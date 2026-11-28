@@ -98,10 +98,7 @@ pub(super) fn decode_record(payload: &[u8]) -> io::Result<Vec<u8>> {
         .checked_mul(2)
         .and_then(|length| length.checked_add(metadata_len))
         .ok_or_else(|| invalid("expanded bulk length overflow"))?;
-    if wire_len != payload.len()
-        || expanded_len > MAX_JSON_RECORD
-        || wire_len >= expanded_len
-    {
+    if wire_len != payload.len() || expanded_len > MAX_JSON_RECORD || wire_len >= expanded_len {
         return Err(invalid("invalid binary bulk envelope lengths"));
     }
 
@@ -119,7 +116,9 @@ pub(super) fn decode_record(payload: &[u8]) -> io::Result<Vec<u8>> {
     if record.contains(&b'\n')
         || payload_span(&record) != Some(prefix_len..prefix_len + raw_len * 2)
     {
-        return Err(invalid("binary bulk envelope does not name its exact payload field"));
+        return Err(invalid(
+            "binary bulk envelope does not name its exact payload field",
+        ));
     }
     Ok(record)
 }
@@ -137,7 +136,10 @@ fn hex_digit(byte: u8) -> Option<u8> {
 /// Escaped top-level/Chunk keys stay on the original Control path; otherwise
 /// an escaped alias could conceal a duplicate discriminator or payload field.
 fn payload_span(record: &[u8]) -> Option<Range<usize>> {
-    let mut cursor = JsonCursor { bytes: record, at: 0 };
+    let mut cursor = JsonCursor {
+        bytes: record,
+        at: 0,
+    };
     cursor.take(b'{')?;
     let mut kind = None;
     let mut flat = None;
@@ -189,16 +191,14 @@ fn payload_span(record: &[u8]) -> Option<Range<usize>> {
     std::str::from_utf8(record).ok()?;
     match (&record[kind?], flat, nested) {
         (
-            b"source-chunk" | b"toolchain-chunk" | b"artifact-chunk"
-            | b"output-chunk" | b"metadata-prefetch",
+            b"source-chunk" | b"toolchain-chunk" | b"artifact-chunk" | b"output-chunk"
+            | b"metadata-prefetch",
             Some(span),
             None,
         )
-        | (
-            b"source-chunk" | b"toolchain-chunk" | b"artifact-chunk",
-            None,
-            Some(span),
-        ) => Some(span),
+        | (b"source-chunk" | b"toolchain-chunk" | b"artifact-chunk", None, Some(span)) => {
+            Some(span)
+        }
         _ => None,
     }
 }
@@ -472,7 +472,11 @@ mod tests {
         let record = flat("toolchain-chunk", &vec![0xad; MAX_BULK_BYTES]);
         let payload = round_trip(&record);
         assert!(payload.len() * 100 < record.len() * 51);
-        assert!(payload.windows(12).any(|window| window == b"\"request_id\""));
+        assert!(
+            payload
+                .windows(12)
+                .any(|window| window == b"\"request_id\"")
+        );
     }
 
     #[test]
@@ -480,7 +484,10 @@ mod tests {
         let hex = "ab".repeat(32);
         let records = [
             format!(r#"{{"kind":"exec","data_hex":"{hex}"}}"#),
-            format!(r#"{{"kind":"source-chunk","data_hex":"{}"}}"#, "AB".repeat(32)),
+            format!(
+                r#"{{"kind":"source-chunk","data_hex":"{}"}}"#,
+                "AB".repeat(32)
+            ),
             format!(r#"{{"kind":"source-chunk","data_hex":"{hex}0"}}"#),
             format!(r#"{{"kind":"source-chunk","data_hex":"{hex}gg"}}"#),
             format!(r#"{{"kind":"source-chunk","data_hex":"{hex}\u0061\u0062"}}"#),
@@ -498,20 +505,34 @@ mod tests {
             format!(r#"{{"kind":"source-chunk","data_hex":"{hex}","extra":"\uD800"}}"#),
         ];
         for record in records {
-            assert!(encode_record(record.as_bytes()).unwrap().is_none(), "{record}");
+            assert!(
+                encode_record(record.as_bytes()).unwrap().is_none(),
+                "{record}"
+            );
         }
         for count in [0, 1, HEADER_LEN] {
-            assert!(encode_record(&flat("output-chunk", &vec![0; count])).unwrap().is_none());
+            assert!(
+                encode_record(&flat("output-chunk", &vec![0; count]))
+                    .unwrap()
+                    .is_none()
+            );
         }
         round_trip(&flat("output-chunk", &[0; HEADER_LEN + 1]));
-        assert!(encode_record(&flat("source-chunk", &vec![0; MAX_BULK_BYTES + 1])).unwrap().is_none());
+        assert!(
+            encode_record(&flat("source-chunk", &vec![0; MAX_BULK_BYTES + 1]))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
     fn all_truncated_headers_and_bodies_and_trailing_bytes_are_refused() {
         let payload = round_trip(&flat("artifact-chunk", &[0xff; 128]));
         for length in 0..payload.len() {
-            assert!(decode_record(&payload[..length]).is_err(), "accepted prefix {length}");
+            assert!(
+                decode_record(&payload[..length]).is_err(),
+                "accepted prefix {length}"
+            );
         }
         let mut trailing = payload.clone();
         trailing.push(0);
@@ -519,13 +540,19 @@ mod tests {
         for offset in 0..MAGIC.len() {
             let mut invalid = payload.clone();
             invalid[offset] ^= 1;
-            assert!(decode_record(&invalid).is_err(), "magic/version offset {offset}");
+            assert!(
+                decode_record(&invalid).is_err(),
+                "magic/version offset {offset}"
+            );
         }
         for offset in [8, 12, 16] {
             for length in [0, 1, u32::MAX] {
                 let mut invalid = payload.clone();
                 invalid[offset..offset + 4].copy_from_slice(&length.to_be_bytes());
-                assert!(decode_record(&invalid).is_err(), "length at {offset} = {length}");
+                assert!(
+                    decode_record(&invalid).is_err(),
+                    "length at {offset} = {length}"
+                );
             }
         }
     }
@@ -570,7 +597,9 @@ mod tests {
 
         let nested = format!(
             r#"{{"kind":"source-chunk","data_hex":"{}","extra":{}0{}}}"#,
-            "ab".repeat(32), "[".repeat(MAX_JSON_DEPTH + 1), "]".repeat(MAX_JSON_DEPTH + 1),
+            "ab".repeat(32),
+            "[".repeat(MAX_JSON_DEPTH + 1),
+            "]".repeat(MAX_JSON_DEPTH + 1),
         );
         assert!(encode_record(nested.as_bytes()).unwrap().is_none());
     }

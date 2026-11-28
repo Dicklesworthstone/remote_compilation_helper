@@ -197,8 +197,9 @@ impl FrameDeadline {
 ///
 /// `new` does not authenticate its input. Production callers use `accept_peer`
 /// or `connect_worker`, which complete TLS before constructing this adapter.
-/// At most one outbound record is buffered; flush-before-read avoids the
-/// request/reply deadlock that a buffering byte-stream adapter could introduce.
+/// At most one outbound record is buffered. Reads drive pending output to avoid
+/// request/reply deadlock, but remain available while the peer stops receiving
+/// that output so cancellation and lease controls can still be admitted.
 pub struct JsonAtpStream<S> {
     io: S,
     decoder: AtpFrameCodec,
@@ -357,7 +358,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for JsonAtpStream<S> {
         if destination.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        ready!(this.flush_output(cx))?;
+        // Make request/reply progress without coupling inbound control to the
+        // peer's ability to receive our current outbound record. A pending
+        // flush keeps its original offset, deadline and registered waker.
+        if let Poll::Ready(Err(error)) = this.flush_output(cx) {
+            return Poll::Ready(Err(error));
+        }
         for _ in 0..32 {
             this.check_live(cx)?;
             if this.ready_offset < this.ready.len() {
@@ -1531,6 +1537,102 @@ mod tests {
         let sent = stream.io.output.len();
         assert!(read_once(&mut stream).is_pending());
         assert_eq!(stream.io.output.len(), sent);
+    }
+
+    #[test]
+    fn incoming_control_is_read_while_bulk_write_or_flush_is_blocked() {
+        let record = format!(
+            "{{\"kind\":\"artifact-chunk\",\"data_hex\":\"{}\"}}",
+            "ab".repeat(64 * 1024)
+        );
+        let line = format!("{record}\n");
+        for partially_sent in [true, false] {
+            let mut stream = JsonAtpStream::new(Wire::default());
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(matches!(
+                Pin::new(&mut stream).poll_write(&mut cx, line.as_bytes()),
+                Poll::Ready(Ok(count)) if count == line.len()
+            ));
+            let until = stream.write_deadline.as_ref().unwrap().until;
+            if partially_sent {
+                assert!(stream.drain_output(&mut cx).is_pending());
+                assert!(stream.output_offset > 0);
+                assert!(stream.output_offset < stream.output.len());
+            } else {
+                while stream.drain_output(&mut cx).is_pending() {}
+                assert!(stream.output.is_empty());
+            }
+            let sent_prefix = stream.io.output.clone();
+            stream.io.blocked = true;
+            stream.io.input.extend(encoded(
+                br#"{"kind":"cancel","request_id":7}"#,
+                FrameType::Control,
+            ));
+            assert!(matches!(
+                read_once(&mut stream),
+                Poll::Ready(Ok(bytes)) if bytes.as_slice() == b"{\"kind\":\"cancel\",\"request_id\":7}\n"
+            ));
+            assert_eq!(stream.io.output, sent_prefix);
+            assert_eq!(stream.write_deadline.as_ref().unwrap().until, until);
+
+            stream.io.blocked = false;
+            for _ in 0..2048 {
+                match Pin::new(&mut stream).poll_flush(&mut cx) {
+                    Poll::Ready(result) => {
+                        result.unwrap();
+                        break;
+                    }
+                    Poll::Pending => {}
+                }
+            }
+            assert!(stream.output.is_empty());
+            assert!(stream.write_deadline.is_none());
+            let mut wire = BytesMut::new();
+            wire.extend_from_slice(&stream.io.output);
+            let frame = AtpFrameCodec::new().decode(&mut wire).unwrap().unwrap();
+            assert_eq!(frame.frame_type(), FrameType::ObjectData);
+            assert_eq!(
+                bulk::decode_record(&frame.payload).unwrap(),
+                record.as_bytes()
+            );
+            assert!(wire.is_empty(), "a partial frame must never be replayed");
+            let sent = stream.io.output.len();
+            assert!(matches!(
+                Pin::new(&mut stream).poll_flush(&mut cx),
+                Poll::Ready(Ok(()))
+            ));
+            assert_eq!(stream.io.output.len(), sent);
+        }
+    }
+
+    #[test]
+    fn incoming_controls_cannot_renew_a_blocked_write_deadline() {
+        let mut stream = JsonAtpStream::new(Wire::default());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut cx, b"{}\n"),
+            Poll::Ready(Ok(3))
+        ));
+        let until = stream.write_deadline.as_ref().unwrap().until;
+        stream.io.blocked = true;
+        for _ in 0..3 {
+            stream
+                .io
+                .input
+                .extend(encoded(br#"{"kind":"ping"}"#, FrameType::Control));
+            assert!(matches!(read_once(&mut stream), Poll::Ready(Ok(_))));
+            assert_eq!(stream.write_deadline.as_ref().unwrap().until, until);
+        }
+        stream.write_deadline.as_mut().unwrap().until =
+            TransportInstant(runtime_transport_now().as_nanos());
+        stream
+            .io
+            .input
+            .extend(encoded(br#"{"kind":"cancel"}"#, FrameType::Control));
+        assert!(matches!(read_once(&mut stream), Poll::Ready(Err(error))
+            if error.kind() == io::ErrorKind::TimedOut));
+        assert!(stream.failed);
+        assert!(stream.io.output.is_empty());
     }
 
     #[test]

@@ -67,6 +67,8 @@ use std::time::{Duration, Instant};
 mod reconnect;
 
 #[cfg(test)]
+mod backpressure_session_tests;
+#[cfg(test)]
 mod execution_lease_session_tests;
 #[cfg(test)]
 mod input_deadline_session_tests;
@@ -1277,28 +1279,165 @@ async fn standby_io<T>(
     .await
 }
 
-/// A timed-out write can have emitted a prefix. Return directly to joined
-/// session cleanup; never append a second control frame to that partial record.
-async fn write_session_frame<W: AsyncWrite + Unpin>(
-    stream: &mut W,
+/// Preserve the current record's offset while applying urgent incoming
+/// controls. Replies follow the entire current record; ordinary requests keep
+/// their receive order in the bounded session queue. A failed or timed-out
+/// write goes directly to joined cleanup and never restarts a partial record.
+async fn write_session_frame<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    reader: &mut FrameReader,
     line: &str,
     input_deadline: &mut InputDeadline,
+    deferred: &mut DeferredFrames,
+    mut control_reply: impl FnMut(&serde_json::Value) -> Option<String>,
     stage: &str,
 ) -> Result<(), String> {
-    let mut write = pin!(write_frame(stream, line));
+    let mut bytes = line.as_bytes().to_vec();
+    bytes.push(b'\n');
+    let mut offset = 0;
+    let mut controls = DeferredFrames::default();
     poll_fn(|cx| {
-        if Cx::current().is_some_and(|cx| cx.checkpoint().is_err()) {
-            return Poll::Ready(Err("session cancelled".to_owned()));
+        for _ in 0..FrameReader::READS_PER_YIELD {
+            if Cx::current().is_some_and(|cx| cx.checkpoint().is_err()) {
+                return Poll::Ready(Err("session cancelled".to_owned()));
+            }
+            if input_deadline.poll_expired(cx) {
+                return Poll::Ready(Err(INPUT_DEADLINE_EXCEEDED.to_owned()));
+            }
+            // A readable control flood must still poll the original writer.
+            if offset < bytes.len() {
+                match Pin::new(&mut *stream).poll_write(cx, &bytes[offset..]) {
+                    Poll::Ready(Ok(count)) => {
+                        if count == 0 || count > bytes.len() - offset {
+                            return Poll::Ready(Err(format!("{stage}: invalid write progress")));
+                        }
+                        offset += count;
+                        continue;
+                    }
+                    Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {
+                        continue;
+                    }
+                    Poll::Ready(Err(error)) => {
+                        return Poll::Ready(Err(format!("{stage}: {error}")));
+                    }
+                    Poll::Pending => {}
+                }
+            } else {
+                match Pin::new(&mut *stream).poll_flush(cx) {
+                    Poll::Ready(Ok(())) => {
+                        let Some(reply) = controls.pop() else {
+                            return Poll::Ready(Ok(()));
+                        };
+                        bytes = reply.into_bytes();
+                        bytes.push(b'\n');
+                        offset = 0;
+                        continue;
+                    }
+                    Poll::Ready(Err(error)) => {
+                        return Poll::Ready(Err(format!("{stage}: {error}")));
+                    }
+                    Poll::Pending => {}
+                }
+            }
+            // FrameReader owns partial input across this disposable read
+            // future. No consumed bytes are lost when a pending read is dropped.
+            let incoming = {
+                let mut read = pin!(reader.read(&mut *stream));
+                read.as_mut().poll(cx)
+            };
+            match incoming {
+                Poll::Ready(Ok(Some(frame))) => {
+                    if let Some(reply) = serde_json::from_str(&frame)
+                        .ok()
+                        .and_then(|value| control_reply(&value))
+                    {
+                        controls
+                            .push(reply)
+                            .map_err(|_| "control-reply-limit".to_owned())?;
+                    } else {
+                        deferred.push(frame)?;
+                    }
+                }
+                Poll::Ready(Ok(None)) => {
+                    return Poll::Ready(Err(format!("{stage}: peer closed during pending write")));
+                }
+                Poll::Ready(Err(error)) => {
+                    return Poll::Ready(Err(format!("{stage}: frame read: {error}")));
+                }
+                Poll::Pending => return Poll::Pending,
+            }
         }
-        if input_deadline.poll_expired(cx) {
-            return Poll::Ready(Err(INPUT_DEADLINE_EXCEEDED.to_owned()));
-        }
-        write
-            .as_mut()
-            .poll(cx)
-            .map(|result| result.map_err(|error| format!("{stage}: {error}")))
+        cx.waker().wake_by_ref();
+        Poll::Pending
     })
     .await
+}
+
+fn cancellation_reply(
+    value: &serde_json::Value,
+    active: Option<&ExecutionTask>,
+    source: &mut SourceTransferTask,
+    toolchain: &mut ToolchainTransferTask,
+) -> String {
+    let request_id = value.get("request_id").and_then(serde_json::Value::as_u64);
+    match (active, request_id) {
+        (Some(task), Some(id)) if task.request_id() == id => {
+            let accepted = task.cancel(StopReason::Cancelled);
+            serde_json::json!({"kind":"cancel-accepted", "request_id":id,
+                "accepted":accepted, "cleanup_pending":true})
+            .to_string()
+        }
+        (_, Some(id)) => {
+            // Revoke both input owners, including a sealed owner, so cancelled
+            // uploads cannot subsequently become execution authority.
+            let source = source.cancel(id);
+            let toolchain = toolchain.cancel(id);
+            if source.is_some() || toolchain.is_some() {
+                serde_json::json!({"kind":"cancel-accepted", "request_id":id,
+                    "accepted":source.unwrap_or(false) || toolchain.unwrap_or(false),
+                    "stage":if toolchain.is_some() {"toolchain-upload"} else {"source-upload"},
+                    "cleanup_pending":true})
+                .to_string()
+            } else {
+                request_error(request_id, "unknown-request")
+            }
+        }
+        _ => request_error(request_id, "unknown-request"),
+    }
+}
+
+fn urgent_control_reply(
+    value: &serde_json::Value,
+    active: Option<&ExecutionTask>,
+    source: &mut SourceTransferTask,
+    toolchain: &mut ToolchainTransferTask,
+    execution_lease: &ExecutionLeaseSelection,
+) -> Option<String> {
+    match value.get("kind").and_then(serde_json::Value::as_str) {
+        Some("cancel") => Some(cancellation_reply(value, active, source, toolchain)),
+        Some("execution-lease-renew") => Some(execution_lease.renew(value, active).unwrap_or_else(
+            |reason| {
+                request_error(
+                    value.get("request_id").and_then(serde_json::Value::as_u64),
+                    &reason,
+                )
+            },
+        )),
+        // A request received while busy must not gain admission merely because
+        // a later urgent cancellation overtakes it in the deferred input queue.
+        // This path refuses admission only; all actual execution stays in the
+        // normal, fully validated and journaled admission path.
+        Some("canonical-exec") => active.map(|task| {
+            let request_id = value.get("request_id").and_then(serde_json::Value::as_u64);
+            let reason = if request_id.is_some_and(|id| id <= task.request_id()) {
+                "stale-request-id"
+            } else {
+                "worker-busy"
+            };
+            request_error(request_id, reason)
+        }),
+        _ => None,
+    }
 }
 
 enum SessionEvent {
@@ -1934,14 +2073,21 @@ where
                 SessionEvent::InputExpired => return Err(INPUT_DEADLINE_EXCEEDED.to_owned()),
                 SessionEvent::Cancelled => return Err("session cancelled".to_owned()),
                 SessionEvent::MetadataPrefetch(frame) => {
-                    // A stalled optional bulk write must not indefinitely
-                    // prevent the session from reading a cancellation. A
-                    // partial timed-out frame poisons this connection; joined
+                    // Apply urgent controls during this optional bulk write
+                    // while preserving its original two-second cap. A partial
+                    // timed-out frame still poisons this connection; joined
                     // cleanup below remains responsible for its compiler.
                     asupersync::time::timeout(
                         asupersync::time::wall_now(), Duration::from_secs(2),
-                        write_session_frame(stream, &frame.to_string(),
-                            &mut input_deadline, "metadata prefetch write"),
+                        write_session_frame(
+                            stream, &mut reader, &frame.to_string(),
+                            &mut input_deadline, &mut deferred,
+                            |value| urgent_control_reply(
+                                value, active.as_ref(), &mut source_transfer,
+                                &mut toolchain_transfer, execution_lease,
+                            ),
+                            "metadata prefetch write",
+                        ),
                     ).await.map_err(|_| "metadata prefetch write deadline exceeded".to_owned())??;
                     continue;
                 }
@@ -1976,7 +2122,14 @@ where
                             "execution_may_have_run": !proven_unstarted, "stage": "execution-completion",
                         }).to_string(),
                     };
-                    write_session_frame(stream, &reply, &mut input_deadline, "result write").await?;
+                    write_session_frame(
+                        stream, &mut reader, &reply, &mut input_deadline, &mut deferred,
+                        |value| urgent_control_reply(
+                            value, active.as_ref(), &mut source_transfer,
+                            &mut toolchain_transfer, execution_lease,
+                        ),
+                        "result write",
+                    ).await?;
                     if once && pending_output.is_none() && !artifact_transfer.is_pending() { return Ok(()); }
                     continue;
                 }
@@ -1986,8 +2139,15 @@ where
                     let value = match serde_json::from_str::<serde_json::Value>(&frame) {
                         Ok(value) => value,
                         Err(_) => {
-                            write_session_frame(stream, &request_error(None, "malformed"),
-                                &mut input_deadline, "error write").await?;
+                            write_session_frame(
+                                stream, &mut reader, &request_error(None, "malformed"),
+                                &mut input_deadline, &mut deferred,
+                                |value| urgent_control_reply(
+                                    value, active.as_ref(), &mut source_transfer,
+                                    &mut toolchain_transfer, execution_lease,
+                                ),
+                                "error write",
+                            ).await?;
                             continue;
                         }
                     };
@@ -2130,28 +2290,9 @@ where
                             }
                             _ => request_error(request_id, "output-ack-mismatch"),
                         },
-                        Some("cancel") => match (&active, request_id) {
-                            (Some(task), Some(id)) if task.request_id() == id => {
-                                let accepted = task.cancel(StopReason::Cancelled);
-                                serde_json::json!({"kind": "cancel-accepted", "request_id": id, "accepted": accepted, "cleanup_pending": true}).to_string()
-                            }
-                            (_, Some(id)) => {
-                                // One execution can own both inputs. Revoke both
-                                // even when one has already sealed; a cancelled
-                                // upload cannot later become execution authority.
-                                let source = source_transfer.cancel(id);
-                                let toolchain = toolchain_transfer.cancel(id);
-                                if source.is_some() || toolchain.is_some() {
-                                    serde_json::json!({
-                                        "kind":"cancel-accepted", "request_id":id,
-                                        "accepted":source.unwrap_or(false) || toolchain.unwrap_or(false),
-                                        "stage":if toolchain.is_some() { "toolchain-upload" } else { "source-upload" },
-                                        "cleanup_pending":true,
-                                    }).to_string()
-                                } else { request_error(request_id, "unknown-request") }
-                            },
-                            _ => request_error(request_id, "unknown-request"),
-                        },
+                        Some("cancel") => cancellation_reply(
+                            &value, active.as_ref(), &mut source_transfer, &mut toolchain_transfer,
+                        ),
                         Some("execution-lease-renew") => execution_lease.renew(&value, active.as_ref())
                             .unwrap_or_else(|reason| request_error(request_id, &reason)),
                         Some("output-preview") => {
@@ -2276,7 +2417,14 @@ where
                     .map_err(|error| format!("persist result acceptance: {error}"))?;
                 retained_result = None;
             }
-            write_session_frame(stream, &reply, &mut input_deadline, "control write").await?;
+            write_session_frame(
+                stream, &mut reader, &reply, &mut input_deadline, &mut deferred,
+                |value| urgent_control_reply(
+                    value, active.as_ref(), &mut source_transfer,
+                    &mut toolchain_transfer, execution_lease,
+                ),
+                "control write",
+            ).await?;
             if exit_after_reply { return Ok(()); }
         }
     }.await;

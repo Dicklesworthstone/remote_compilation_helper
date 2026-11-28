@@ -1733,6 +1733,11 @@ drivers, including its offsets, digests, identity fields and extension fields.
 The application protocol and its publication checks are unchanged. Generation 1
 peers cannot negotiate this ALPN: update both endpoints together. The
 edge/coordinator plane uses its separate `rabs-edge-coordinator-atp/2` ALPN.
+The worker continues admitting cancellation and execution-lease renewal while
+an outbound write or flush is blocked. A partial outbound record keeps its
+original offset and deadline; control replies follow the complete record and
+cannot splice into it. Requests received while execution is active retain the
+existing stale-request or worker-busy refusal, including during cancellation.
 Binary chunks reduce wire expansion; they do not by themselves establish
 independent control capacity on the underlying TCP connection.
 

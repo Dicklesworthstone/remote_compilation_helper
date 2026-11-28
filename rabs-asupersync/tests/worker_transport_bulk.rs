@@ -14,7 +14,8 @@ use asupersync::runtime::RuntimeBuilder;
 use asupersync::tls::{Certificate, CertificateChain, PrivateKey, TlsConnectorBuilder};
 use rabs_asupersync::daemon_runtime::block_on_top_level;
 use rabs_asupersync::worker_transport::{
-    JsonAtpStream, MAX_WIRE_FRAME, TlsFiles, WORKER_ALPN, certificate_identity, runtime_transport_now,
+    JsonAtpStream, MAX_WIRE_FRAME, TlsFiles, WORKER_ALPN, certificate_identity,
+    runtime_transport_now,
 };
 use std::io;
 use std::path::Path;
