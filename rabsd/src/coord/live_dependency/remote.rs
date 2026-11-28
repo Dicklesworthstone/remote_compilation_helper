@@ -503,31 +503,35 @@ impl DependencyWorkerPool {
                 if attempted.contains(worker.worker()) {
                     return None;
                 }
-                worker.placement_load(generation, now).map(|load| {
-                    let reusable_bytes = sources.map_or(0, |demand| {
-                        worker.placement_source_bytes(generation, demand, now)
-                    });
-                    let toolchain_reuse = worker.placement_toolchain_file_reuse(generation);
-                    let eval = evaluate_worker_placement(
-                        worker.worker(),
-                        generation,
-                        load,
-                        reusable_bytes,
-                        toolchain_reuse,
-                        demand_objects,
-                        true,
-                        AdminIntent::Active,
-                        10 << 30,
-                    );
-                    (
-                        position,
-                        (index, readiness),
-                        load,
-                        reusable_bytes,
-                        toolchain_reuse,
-                        eval,
-                    )
-                })
+                worker
+                    .placement_load(generation, now)
+                    .map(|(load, free_disk_bytes)| {
+                        let reusable_bytes = sources.map_or(0, |demand| {
+                            worker.placement_source_bytes(generation, demand, now)
+                        });
+                        let toolchain_reuse = worker.placement_toolchain_file_reuse(generation);
+                        let eval = evaluate_worker_placement(
+                            worker.worker(),
+                            generation,
+                            load,
+                            reusable_bytes,
+                            toolchain_reuse,
+                            demand_objects,
+                            true,
+                            AdminIntent::Active,
+                            // Older workers provide no disk evidence. Preserve their
+                            // ordinary placement without fabricating an exclusion.
+                            free_disk_bytes.unwrap_or(u64::MAX),
+                        );
+                        (
+                            position,
+                            (index, readiness),
+                            load,
+                            reusable_bytes,
+                            toolchain_reuse,
+                            eval,
+                        )
+                    })
             })
             .collect();
         // Unknown/expired measurements keep their original round-robin
@@ -3311,6 +3315,44 @@ mod worker_pool_tests {
             }],
             observed,
         );
+    }
+
+    #[test]
+    fn measured_staging_headroom_excludes_full_peers_on_every_reservation_pass() {
+        let state = crate::test_util::private_tempdir();
+        let pool = pool(state.path(), 2);
+        let request = scheduling_request(false);
+        let mut full = scheduling_hello();
+        full["free_disk_mib"] = json!(0);
+        let mut roomy = scheduling_hello();
+        roomy["free_disk_mib"] = json!(320);
+        let first = pool.workers[0].advertise_for_test(&full);
+        let second = pool.workers[1].advertise_for_test(&roomy);
+        let (reserved, claim) = pool.try_reserve_for(&key(1), Some(&request), None).unwrap();
+        assert_eq!(reserved.worker(), "worker-2");
+        // The fallback pass cannot pick the full peer while its sibling is busy.
+        assert_eq!(
+            pool.try_reserve_for(&key(2), Some(&request), None)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop((reserved, claim, second));
+        let second = pool.workers[1].advertise_for_test(&full);
+        assert_eq!(
+            pool.try_reserve_for(&key(3), Some(&request), None)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+        drop(first);
+        let stale = Instant::now()
+            - rabs_protocol::worker_standby::LOAD_MAX_AGE
+            - std::time::Duration::from_secs(1);
+        let _older = pool.workers[0].advertise_at_for_test(&full, stale);
+        let (available, _claim) = pool.try_reserve_for(&key(4), Some(&request), None).unwrap();
+        assert_eq!(available.worker(), "worker-1");
+        drop(second);
     }
 
     #[test]

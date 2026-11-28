@@ -881,11 +881,40 @@ impl StandbyLoad {
     }
 }
 
+/// One sample from the authenticated staging filesystem and CPU monitor. Either
+/// measurement may be unavailable independently of the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StandbyPressure {
+    pub(crate) cpu: Option<StandbyLoad>,
+    pub(crate) free_disk_bytes: Option<u64>,
+    received: Instant,
+}
+
+impl StandbyPressure {
+    pub(crate) fn observe(hello: &Value, record: &Value, received: Instant) -> Option<Self> {
+        let cpu = StandbyLoad::observe(hello, &record["load_x100"], received);
+        let free_disk_bytes = record["free_disk_mib"]
+            .as_u64()
+            .and_then(|mib| mib.checked_mul(1 << 20));
+        (cpu.is_some() || free_disk_bytes.is_some()).then_some(Self {
+            cpu,
+            free_disk_bytes,
+            received,
+        })
+    }
+
+    pub(crate) fn fresh_disk_bytes(self, now: Instant) -> Option<u64> {
+        now.checked_duration_since(self.received)
+            .filter(|age| *age <= worker_standby::LOAD_MAX_AGE)
+            .and(self.free_disk_bytes)
+    }
+}
+
 struct StandbyState {
     hello: Value,
     buffered: Vec<u8>,
     supported: bool,
-    load: Option<StandbyLoad>,
+    load: Option<StandbyPressure>,
     completed_heartbeats: u64,
     next_ping: Instant,
     failed: bool,
@@ -954,7 +983,7 @@ async fn prepare_standby_records<S: AsyncRead + AsyncWrite + Unpin>(
             .await?;
         }
         let load = if supported {
-            StandbyLoad::observe(&hello, &hello["load_x100"], received)
+            StandbyPressure::observe(&hello, &hello, received)
         } else {
             None
         };
@@ -1001,7 +1030,7 @@ impl StandbyState {
     async fn wait_for_work<
         S: AsyncRead + AsyncWrite + Unpin,
         F: Future<Output = ()>,
-        U: FnMut(Option<StandbyLoad>),
+        U: FnMut(Option<StandbyPressure>),
     >(
         &mut self,
         stream: &mut S,
@@ -1068,14 +1097,15 @@ impl StandbyState {
                 asupersync::time::wall_now(),
                 worker_standby::PONG_TIMEOUT,
                 async {
-                    write_standby_record(
-                        stream,
-                        &json!({
-                            "kind":"standby-ping", "version":worker_standby::VERSION,
-                            "sequence":sequence,
-                        }),
-                    )
-                    .await?;
+                    let disk_requested = self.hello["standby_disk_pressure_v1"] == true;
+                    let mut ping = json!({
+                        "kind":"standby-ping", "version":worker_standby::VERSION,
+                        "sequence":sequence,
+                    });
+                    if disk_requested {
+                        ping["report_free_disk_mib"] = json!(true);
+                    }
+                    write_standby_record(stream, &ping).await?;
                     let pong = read_record(stream, &mut self.buffered).await?;
                     require(
                         pong.as_object().is_some_and(|fields| {
@@ -1084,18 +1114,14 @@ impl StandbyState {
                                     matches!(
                                         key.as_str(),
                                         "kind" | "version" | "sequence" | "load_x100"
-                                    )
+                                    ) || (disk_requested && key == "free_disk_mib")
                                 })
                         }) && pong["kind"] == "standby-pong"
                             && pong["version"] == worker_standby::VERSION
                             && pong["sequence"].as_u64() == Some(sequence),
                         "invalid worker standby pong",
                     )?;
-                    Ok(StandbyLoad::observe(
-                        &self.hello,
-                        &pong["load_x100"],
-                        Instant::now(),
-                    ))
+                    Ok(StandbyPressure::observe(&self.hello, &pong, Instant::now()))
                 },
             ));
             // After a ping starts, consume its exact pong before assignment.
@@ -1131,7 +1157,7 @@ impl StandbyPeer {
         &self.state.hello
     }
 
-    pub(crate) fn scheduling_load(&self) -> Option<StandbyLoad> {
+    pub(crate) fn scheduling_load(&self) -> Option<StandbyPressure> {
         self.state.load
     }
 
@@ -1146,7 +1172,7 @@ impl StandbyPeer {
     }
 
     /// Await assignment with bounded heartbeats, peer EOF detection and shutdown.
-    pub(crate) async fn wait_for_work<F: Future<Output = ()>, U: FnMut(Option<StandbyLoad>)>(
+    pub(crate) async fn wait_for_work<F: Future<Output = ()>, U: FnMut(Option<StandbyPressure>)>(
         &mut self,
         work: F,
         shutdown: OperationCancellation,
@@ -4082,9 +4108,11 @@ mod tests {
             .unwrap();
         let mut offered = standby_hello();
         offered["load_x100"] = json!(1200);
+        offered["free_disk_mib"] = json!(2048);
+        offered["standby_disk_pressure_v1"] = json!(true);
         let pong = json!({
             "kind":"standby-pong", "version":worker_standby::VERSION,
-            "sequence":1, "load_x100":125,
+            "sequence":1, "load_x100":125, "free_disk_mib":16,
         });
         let assignment = OperationCancellation::new();
         let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -4099,7 +4127,7 @@ mod tests {
             prepare_standby_records(&mut wire, standby_identity(), "worker", [1; 32]),
         )
         .unwrap();
-        assert_eq!(prepared.load.unwrap().load_x100, 1200);
+        assert_eq!(prepared.load.unwrap().cpu.unwrap().load_x100, 1200);
         let mut observed_loads = Vec::new();
         prepared.next_ping = Instant::now();
         rabs_asupersync::daemon_runtime::block_on_top_level(
@@ -4114,8 +4142,13 @@ mod tests {
         .unwrap();
         assert_eq!(prepared.completed_heartbeats, 1);
         assert_eq!(observed_loads, vec![prepared.load]);
-        assert_eq!(prepared.load.unwrap().load_x100, 125);
-        assert!(prepared.load.unwrap().fresh_at(Instant::now()));
+        assert_eq!(prepared.load.unwrap().cpu.unwrap().load_x100, 125);
+        assert_eq!(
+            prepared.load.unwrap().fresh_disk_bytes(Instant::now()),
+            Some(16 << 20)
+        );
+        assert_eq!(sent.lock().unwrap()[1]["report_free_disk_mib"], true);
+        assert!(prepared.load.unwrap().cpu.unwrap().fresh_at(Instant::now()));
         assert_eq!(prepared.buffered, format!("{}\n", response()).as_bytes());
         assert_eq!(
             sent.lock()
@@ -4231,6 +4264,7 @@ mod tests {
             json!({"kind":"standby-pong", "version":"other", "sequence":1}),
             json!({"kind":"worker-auth", "version":worker_standby::VERSION, "sequence":1}),
             json!({"kind":"standby-pong", "version":worker_standby::VERSION, "sequence":1, "request_id":7}),
+            json!({"kind":"standby-pong", "version":worker_standby::VERSION, "sequence":1, "free_disk_mib":0}),
         ] {
             let assignment = OperationCancellation::new();
             let sent = Arc::new(std::sync::Mutex::new(Vec::new()));

@@ -1190,7 +1190,12 @@ async fn wait_for_worker_admission<S: AsyncRead + AsyncWrite + Unpin>(
                 if !authenticated {
                     return Err("worker standby requires authenticated transport".to_owned());
                 }
-                if value.as_object().is_none_or(|object| object.len() != 3) {
+                let disk_requested =
+                    value.get("report_free_disk_mib") == Some(&serde_json::Value::Bool(true));
+                if value
+                    .as_object()
+                    .is_none_or(|object| object.len() != 3 + usize::from(disk_requested))
+                {
                     return Err("invalid worker standby-ping fields".to_owned());
                 }
                 let version = value["version"]
@@ -1202,12 +1207,20 @@ async fn wait_for_worker_admission<S: AsyncRead + AsyncWrite + Unpin>(
                 let sequence = standby
                     .accept_ping(version, sequence)
                     .map_err(|error| format!("worker standby ping: {error}"))?;
-                let pong = serde_json::json!({
+                let sample = pressure.snapshot();
+                let mut pong = serde_json::json!({
                     "kind":"standby-pong", "version":worker_standby::VERSION,
-                    "sequence":sequence, "load_x100":pressure.snapshot().load_x100,
-                })
-                .to_string();
-                standby_io(pong_timeout, "pong write", write_frame(stream, &pong)).await?;
+                    "sequence":sequence, "load_x100":sample.load_x100,
+                });
+                if disk_requested {
+                    pong["free_disk_mib"] = serde_json::json!(sample.free_disk_mib);
+                }
+                standby_io(
+                    pong_timeout,
+                    "pong write",
+                    write_frame(stream, &pong.to_string()),
+                )
+                .await?;
                 *confirmed_standby_for = standby_started.map(|start| start.elapsed());
                 eprintln!(
                     "{}",
@@ -2425,11 +2438,12 @@ async fn session_loop(
         async {
             // Extend, rather than replace, the journal/artifact hello: transport
             // authentication does not replace durable execution ownership.
+            let sample = pressure.snapshot();
             let mut hello: serde_json::Value = serde_json::from_str(&worker_hello(
                 report,
                 journal,
                 resources.toolchain_file_cache.is_some(),
-                pressure.snapshot().load_x100,
+                sample.load_x100,
             ))
             .map_err(|e| format!("local worker hello: {e}"))?;
             if let Some(identity) = local_identity {
@@ -2443,6 +2457,9 @@ async fn session_loop(
                 hello["transport"] = serde_json::json!({"minimum_compatible":1,"current":1});
                 hello["application"] = serde_json::json!({"minimum_compatible":1,"current":1});
                 hello["standby_protocols"] = serde_json::json!([worker_standby::VERSION]);
+                // Only send extended pongs when an upgraded coordinator asks.
+                hello["standby_disk_pressure_v1"] = serde_json::json!(true);
+                hello["free_disk_mib"] = serde_json::json!(sample.free_disk_mib);
                 hello
                     .as_object_mut()
                     .ok_or("local worker hello is not an object")?
@@ -3993,7 +4010,11 @@ mod tests {
                 format!(
                     "{ready}\n{}\n{}\n{challenge}\n{ack}\n{{\"kind\":\"ping\"}}\n{{\"kind\":\"unknown\",\"request_id\":9}}\n",
                     ping(1),
-                    ping(2),
+                    {
+                        let mut extended = ping(2);
+                        extended["report_free_disk_mib"] = serde_json::json!(true);
+                        extended
+                    },
                 )
                 .into_bytes(),
                 FrameReader::READ_BYTES,
@@ -4052,6 +4073,7 @@ mod tests {
                 assert_eq!(reply["kind"], "standby-pong");
                 assert_eq!(reply["version"], worker_standby::VERSION);
                 assert_eq!(reply["sequence"], index + 1);
+                assert_eq!(reply.get("free_disk_mib").is_some(), index == 1);
                 assert!(reply.get("load_x100").is_some());
                 assert!(reply["load_x100"].is_null() || reply["load_x100"].as_u64().is_some());
             }

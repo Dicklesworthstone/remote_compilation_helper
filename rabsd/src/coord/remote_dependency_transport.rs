@@ -265,6 +265,17 @@ impl RemoteDependencyTransport {
         let Some(snapshot) = self.readiness.snapshot() else {
             return PlacementReadiness::Unknown;
         };
+        let envelope = rabs_protocol::resource_envelope::ResourceEnvelope::unobserved_prior();
+        let required = envelope
+            .temp_space_bytes
+            .saturating_add(envelope.disk_write_bytes);
+        if snapshot
+            .load
+            .and_then(|pressure| pressure.fresh_disk_bytes(Instant::now()))
+            .is_some_and(|available| available < required)
+        {
+            return PlacementReadiness::Incompatible;
+        }
         if request.is_some_and(|request| {
             validate_authenticated_worker_execution_capabilities(&snapshot.hello, request).is_err()
         }) {
@@ -276,12 +287,18 @@ impl RemoteDependencyTransport {
 
     /// Pressure is advisory and belongs only to this still-current connection.
     /// Stale, absent or malformed samples leave ordinary placement available.
-    pub(crate) fn placement_load(&self, generation: u64, now: Instant) -> Option<StandbyLoad> {
+    pub(crate) fn placement_load(
+        &self,
+        generation: u64,
+        now: Instant,
+    ) -> Option<(StandbyLoad, Option<u64>)> {
         let snapshot = self.readiness.snapshot()?;
         if snapshot.generation != generation {
             return None;
         }
-        snapshot.load.filter(|load| load.fresh_at(now))
+        let pressure = snapshot.load?;
+        let cpu = pressure.cpu.filter(|load| load.fresh_at(now))?;
+        Some((cpu, pressure.fresh_disk_bytes(now)))
     }
 
     /// Whether this exact authenticated standby connection can reuse verified

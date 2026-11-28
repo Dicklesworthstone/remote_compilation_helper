@@ -6,8 +6,8 @@
 
 use super::{cancelled, failure, until_cancelled};
 use crate::coord::secure_worker_delivery::{
-    OperationCancellation, PinnedWorkerAdmission, StandbyLoad, StandbyPeer, WorkerAdmissionHook,
-    prepare_standby, receive_standby_with_admission,
+    OperationCancellation, PinnedWorkerAdmission, StandbyPeer, StandbyPressure,
+    WorkerAdmissionHook, prepare_standby, receive_standby_with_admission,
 };
 use crate::coord::source_delivery::SourceUpload;
 use crate::coord::worker_delivery::{
@@ -36,7 +36,7 @@ use std::time::Instant;
 pub(super) struct Advertisement {
     pub generation: u64,
     pub hello: Value,
-    pub load: Option<StandbyLoad>,
+    pub load: Option<StandbyPressure>,
 }
 
 #[derive(Debug, Default)]
@@ -66,7 +66,7 @@ impl Readiness {
     fn publish(
         self: &Arc<Self>,
         hello: &Value,
-        load: Option<StandbyLoad>,
+        load: Option<StandbyPressure>,
         changed: Arc<dyn Fn() + Send + Sync>,
     ) -> io::Result<AdvertisementOwner> {
         let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
@@ -116,7 +116,7 @@ impl Readiness {
     ) -> AdvertisementOwner {
         self.publish(
             hello,
-            StandbyLoad::observe(hello, &hello["load_x100"], received),
+            StandbyPressure::observe(hello, hello, received),
             Arc::new(|| {}),
         )
         .unwrap()
@@ -132,7 +132,7 @@ pub(super) struct AdvertisementOwner {
 }
 
 impl AdvertisementOwner {
-    fn refresh_load(&self, load: Option<StandbyLoad>) {
+    fn refresh_load(&self, load: Option<StandbyPressure>) {
         let updated = {
             let mut state = self
                 .readiness
@@ -967,7 +967,7 @@ mod tests {
         let hello = json!({"slots":4, "load_x100":400});
         let first = readiness.publish_for_test(&hello);
         let original = readiness.snapshot().unwrap();
-        let updated = StandbyLoad::observe(&hello, &json!(125), Instant::now());
+        let updated = StandbyPressure::observe(&hello, &json!({"load_x100":125}), Instant::now());
         first.refresh_load(updated);
         let refreshed = readiness.snapshot().unwrap();
         assert_eq!(refreshed.generation, original.generation);
