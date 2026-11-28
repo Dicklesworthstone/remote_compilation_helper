@@ -1,8 +1,10 @@
 //! Authenticated S5 worker transport on native Asupersync TLS and ATP frames.
 //!
 //! The execution driver continues to consume bounded JSON records. On the
-//! network, each record is an ATP Control frame inside a mutually authenticated
-//! TLS connection; the JSON newline is an in-process adapter boundary only.
+//! network, control records use ATP Control frames and bulk chunk records use
+//! bounded binary ATP ObjectData frames inside a mutually authenticated TLS
+//! connection. The JSON newline is an in-process adapter boundary only, and
+//! decoding a bulk frame restores the exact original record bytes.
 //! This adapter deliberately does not grant execution or publication authority.
 //! Its peer identity is derived from the public key TLS actually authenticated,
 //! never from the worker label or a self-asserted hello field.
@@ -34,6 +36,8 @@ use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
+
+mod bulk;
 
 /// Injectable runtime clock for transport deadlines (bead J011).
 ///
@@ -68,11 +72,13 @@ pub fn runtime_transport_now() -> asupersync::types::Time {
     asupersync::cx::Cx::current().map_or_else(asupersync::time::wall_now, |cx| cx.now())
 }
 
-/// Both endpoints must negotiate this exact protocol. There is no downgrade.
-pub const WORKER_ALPN: &[u8] = b"rabs-worker-atp/1";
+/// Both endpoints must negotiate this exact transport generation. Generation 2
+/// adds binary bulk records; a control-only generation-1 peer must fail the
+/// handshake before either endpoint submits work. There is no downgrade.
+pub const WORKER_ALPN: &[u8] = b"rabs-worker-atp/2";
 /// Canonical operations submitted by explicitly enrolled edges. Worker control
 /// messages cannot negotiate this protocol, or vice versa.
-pub const EDGE_COORDINATOR_ALPN: &[u8] = b"rabs-edge-coordinator-atp/1";
+pub const EDGE_COORDINATOR_ALPN: &[u8] = b"rabs-edge-coordinator-atp/2";
 
 #[derive(Clone, Copy)]
 enum PeerProtocol {
@@ -96,7 +102,7 @@ impl PeerProtocol {
     }
 }
 
-/// Includes ATP header bytes, not just the JSON payload.
+/// Includes ATP header bytes, not just the control or binary bulk payload.
 pub const MAX_WIRE_FRAME: usize = 1024 * 1024;
 /// Reserve more than the extension-free ATP header's maximum encoded length.
 pub const MAX_JSON_RECORD: usize = MAX_WIRE_FRAME - 64;
@@ -369,11 +375,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for JsonAtpStream<S> {
             match this.decoder.decode(&mut this.input) {
                 Ok(Some(frame)) => {
                     if frame.version() != ProtocolVersion::CURRENT
-                        || frame.frame_type() != FrameType::Control
                         || !frame.header.extensions.is_empty()
-                        || frame.payload.len() > MAX_JSON_RECORD
-                        || frame.payload.contains(&b'\n')
                     {
+                        return Poll::Ready(Err(
+                            this.poison(invalid("unsupported worker ATP record"))
+                        ));
+                    }
+                    let record = match frame.frame_type() {
+                        FrameType::Control => frame.payload,
+                        FrameType::ObjectData => match bulk::decode_record(&frame.payload) {
+                            Ok(record) => record,
+                            Err(error) => return Poll::Ready(Err(this.poison(error))),
+                        },
+                        _ => {
+                            return Poll::Ready(Err(
+                                this.poison(invalid("unsupported worker ATP record"))
+                            ));
+                        }
+                    };
+                    if record.len() > MAX_JSON_RECORD || record.contains(&b'\n') {
                         return Poll::Ready(Err(
                             this.poison(invalid("unsupported worker ATP record"))
                         ));
@@ -381,7 +401,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for JsonAtpStream<S> {
                     this.boundary_bytes = this.input.len();
                     this.read_deadline = None;
                     this.idle_deadline = None;
-                    this.ready = frame.payload;
+                    this.ready = record;
                     this.ready.push(b'\n');
                     continue;
                 }
@@ -458,11 +478,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for JsonAtpStream<S> {
         }
         this.line.extend_from_slice(&bytes[..payload_count]);
         if newline.is_some() {
-            let frame = match Frame::new(
-                ProtocolVersion::CURRENT,
-                FrameType::Control,
-                std::mem::take(&mut this.line),
-            ) {
+            let record = std::mem::take(&mut this.line);
+            let (kind, payload) = match bulk::encode_record(&record) {
+                Ok(Some(payload)) => (FrameType::ObjectData, payload),
+                Ok(None) => (FrameType::Control, record),
+                Err(error) => return Poll::Ready(Err(this.poison(error))),
+            };
+            let frame = match Frame::new(ProtocolVersion::CURRENT, kind, payload) {
                 Ok(frame) => frame,
                 Err(error) => return Poll::Ready(Err(this.poison(invalid(error.to_string())))),
             };
@@ -1463,13 +1485,21 @@ mod tests {
     }
 
     #[test]
-    fn no_non_control_or_record_injection_frames_are_accepted() {
+    fn unsupported_or_record_injection_frames_poison_the_connection() {
         for (payload, kind) in [
             (&b"{}"[..], FrameType::Capabilities),
             (&b"{}\n{}"[..], FrameType::Control),
+            (&b"{}"[..], FrameType::ObjectData),
+            (&b"RABSBIN\x01"[..], FrameType::ObjectData),
         ] {
             let mut stream = JsonAtpStream::new(Wire::default());
             stream.io.input.extend(encoded(payload, kind));
+            assert!(matches!(read_once(&mut stream), Poll::Ready(Err(_))));
+            // No later valid control record may revive a malformed session.
+            stream
+                .io
+                .input
+                .extend(encoded(br#"{"kind":"ping"}"#, FrameType::Control));
             assert!(matches!(read_once(&mut stream), Poll::Ready(Err(_))));
         }
     }

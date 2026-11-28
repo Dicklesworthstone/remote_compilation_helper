@@ -1722,9 +1722,19 @@ transport-admitted peer. It does not run a compiler, TLS session, or fleet gate.
 
 Provision an explicit CA plus server and worker certificates with the appropriate
 serverAuth/clientAuth uses. The worker verifies the server's configured DNS name;
-both endpoints require the native `rabs-worker-atp/1` ALPN. Use existing trusted
+both endpoints require the native `rabs-worker-atp/2` ALPN. Use existing trusted
 credential provisioning; do not accept a certificate or key pin learned from an
 untrusted worker connection.
+
+Transport generation 2 carries bulk chunks as bounded binary ATP `ObjectData`
+frames and keeps ordinary protocol records in `Control` frames. The adapter
+restores the exact original JSON record for the execution and verification
+drivers, including its offsets, digests, identity fields and extension fields.
+The application protocol and its publication checks are unchanged. Generation 1
+peers cannot negotiate this ALPN: update both endpoints together. The
+edge/coordinator plane uses its separate `rabs-edge-coordinator-atp/2` ALPN.
+Binary chunks reduce wire expansion; they do not by themselves establish
+independent control capacity on the underlying TCP connection.
 
 Obtain the expected worker public-key pin from its independently trusted
 certificate. This hashes DER SubjectPublicKeyInfo, not the whole certificate:
