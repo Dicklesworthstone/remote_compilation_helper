@@ -1928,10 +1928,6 @@ fn parse(arguments: &[OsString]) -> io::Result<Options> {
         )?;
         if verify {
             require(
-                from_targets.is_empty(),
-                "--from-target cannot be combined with --verify",
-            )?;
-            require(
                 ssh_reserve_mib.is_none(),
                 "--ssh-reserve-mib is only valid for --ssh deployment",
             )?;
@@ -2006,6 +2002,9 @@ pub(crate) fn run(arguments: &[OsString]) -> io::Result<(Value, bool)> {
     }
     if let Some(ssh_opts) = &options.ssh {
         if options.verify {
+            if !options.from_targets.is_empty() {
+                return ssh::verify_targets(&options.from_targets, options.root.as_deref(), ssh_opts);
+            }
             if let Some(image_path) = &options.from_image {
                 let header = ssh::load_transfer_image(image_path)?;
                 let bin_dir =

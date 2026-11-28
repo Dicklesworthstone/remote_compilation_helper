@@ -948,3 +948,121 @@ fn check_release_assets_validates_unwind_wrappers_and_rejects_abort_or_wrong_arc
         String::from_utf8_lossy(&abort_check.stderr)
     );
 }
+
+#[test]
+fn ssh_verify_selects_trusted_archives_from_each_workers_uname() {
+    use sha2::{Digest, Sha256};
+
+    let fixture = Fixture::new();
+    let (ssh_dir, hosts, log) = install_fake_ssh(&fixture);
+    let mut specs = Vec::new();
+    // The two workers hold small, deliberately non-runnable ELF-shaped files.
+    // Verification must hash them without installing or executing a tool.
+    for (arch, machine) in [("x86_64", 62_u16), ("aarch64", 183_u16)] {
+        let host = hosts.join(arch);
+        let bin = host.join("home/.local/bin");
+        let versions = bin.join(".rabs-versions");
+        let generation = versions.join("gen-fixture");
+        fs::create_dir_all(&generation).unwrap();
+        for directory in [&bin, &versions, &generation] {
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        symlink(".rabs-versions/gen-fixture", bin.join(".rabs-current")).unwrap();
+        let shim = host.join("shim");
+        fs::create_dir(&shim).unwrap();
+        fs::write(
+            shim.join("uname"),
+            format!("#!/bin/sh\nif [ \"$1\" = -m ]; then echo {arch}; else exec /usr/bin/uname \"$@\"; fi\n"),
+        )
+        .unwrap();
+        fs::set_permissions(shim.join("uname"), fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path = fixture.temporary.path().join(format!("{arch}.tar.gz"));
+        let encoder = GzEncoder::new(fs::File::create(&path).unwrap(), Compression::default());
+        let mut archive = tar::Builder::new(encoder);
+        let mut files = serde_json::Map::new();
+        for tool in TOOLS {
+            let mut bytes = fixture.bytes[..64].to_vec();
+            bytes[18..20].copy_from_slice(&machine.to_le_bytes());
+            bytes.extend_from_slice(tool.as_bytes());
+            let installed = generation.join(tool);
+            fs::write(&installed, &bytes).unwrap();
+            fs::set_permissions(&installed, fs::Permissions::from_mode(0o555)).unwrap();
+            archive.append_path_with_name(&installed, tool).unwrap();
+            symlink(format!(".rabs-current/{tool}"), bin.join(tool)).unwrap();
+            let digest: String = Sha256::digest(&bytes)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            files.insert(
+                tool.to_owned(),
+                serde_json::json!({"bytes": bytes.len(), "sha256": digest}),
+            );
+        }
+        archive.into_inner().unwrap().finish().unwrap();
+        let manifest = generation.join("manifest.json");
+        let record = serde_json::json!({"schema": 1, "machine": machine, "files": files});
+        fs::write(&manifest, serde_json::to_vec(&record).unwrap()).unwrap();
+        fs::set_permissions(manifest, fs::Permissions::from_mode(0o600)).unwrap();
+        specs.push(format!("{arch}-unknown-linux-gnu={}", path.display()));
+    }
+    let verify = |specs: &[String]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rabs-install"));
+        command
+            .env("PATH", &ssh_dir)
+            .env("FAKE_SSH_HOSTS", &hosts)
+            .env("FAKE_SSH_LOG", &log)
+            .args([
+                "--verify", "--ssh", "aarch64", "--ssh", "x86_64", "--ssh-jobs", "2",
+            ]);
+        for spec in specs {
+            command.arg("--from-target").arg(spec);
+        }
+        command.output().unwrap()
+    };
+
+    // A mislabeled second archive invalidates the entire request before SSH.
+    let wrong = specs[0].replacen("x86_64-", "aarch64-", 1);
+    let rejected = verify(&[specs[0].clone(), wrong]);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("archive ELF machine"));
+    assert!(!log.exists());
+
+    let ok = verify(&specs);
+    success(&ok);
+    let receipt: Value = serde_json::from_slice(&ok.stdout).unwrap();
+    assert_eq!(receipt["installation_changed"], false);
+    assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 2);
+    for (i, arch) in ["aarch64", "x86_64"].into_iter().enumerate() {
+        let target = format!("{arch}-unknown-linux-gnu");
+        let worker = &receipt["workers"][i];
+        assert_eq!(worker["host"], arch);
+        assert_eq!(worker["state"], "verified");
+        assert_eq!(worker["receipt"]["target"], target);
+        let digest = receipt["expected_toolset_sha256_by_target"][target.as_str()]
+            .as_str()
+            .unwrap();
+        assert_eq!(worker["receipt"]["expected_toolset_sha256"], digest);
+    }
+
+    let partial = verify(&specs[..1]);
+    assert!(!partial.status.success());
+    let receipt: Value = serde_json::from_slice(&partial.stdout).unwrap();
+    assert_eq!(receipt["workers"][0]["state"], "unverified");
+    assert_eq!(receipt["workers"][1]["state"], "verified");
+
+    // With both architectures supplied a changed installed file still fails,
+    // and the healthy worker still has its verified receipt.
+    let damaged = hosts.join("x86_64/home/.local/bin/.rabs-versions/gen-fixture/rabsd");
+    fs::set_permissions(&damaged, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut bytes = fs::read(&damaged).unwrap();
+    bytes[63] ^= 1;
+    fs::write(&damaged, &bytes).unwrap();
+    fs::set_permissions(&damaged, fs::Permissions::from_mode(0o555)).unwrap();
+    let partial = verify(&specs);
+    assert!(!partial.status.success());
+    let receipt: Value = serde_json::from_slice(&partial.stdout).unwrap();
+    assert_eq!(receipt["workers"][0]["state"], "verified");
+    assert_eq!(receipt["workers"][1]["state"], "unverified");
+    assert_eq!(fs::read(damaged).unwrap(), bytes);
+}

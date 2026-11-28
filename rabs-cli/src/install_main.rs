@@ -19,7 +19,7 @@ Usage: rabs-install (--from-build DIR | --from-bundle DIR | --from-archive TAR_G
                     [--ssh-timeout SECONDS] [--ssh-jobs N] [--ssh-reserve-mib MIB]
        rabs-install --from-target TARGET=TAR_GZ [--from-target TARGET=TAR_GZ ...]
                     --ssh HOST [--ssh HOST ...]
-                    [--bin-dir ABSOLUTE_DIRECTORY] [--probe]
+                    [--bin-dir ABSOLUTE_DIRECTORY] [--probe | --verify]
                     [--ssh-timeout SECONDS] [--ssh-jobs N] [--ssh-reserve-mib MIB]
        rabs-install --from-image FILE --verify
                     [--ssh HOST ...] [--bin-dir ABSOLUTE_DIRECTORY]
@@ -33,7 +33,7 @@ Options:
   --from-build DIR           Split wrapper-release and daemon-release output directory
   --from-bundle DIR          Extracted, authenticated release bundle
   --from-archive FILE        Authenticated flat gzip release archive
-  --from-target TARGET=FILE  Per-architecture archive for mixed-arch --ssh deployment (repeatable)
+  --from-target TARGET=FILE  Per-target archive for SSH deployment or read-only verification (repeatable)
   --from-image FILE          Retained sealed transfer image for lost-ACK --verify recovery
   --package FILE             Produce and self-verify a deterministic flat release archive
   --target TARGET            Target triple for --package (x86_64-unknown-linux-gnu | aarch64-unknown-linux-gnu)
@@ -45,7 +45,7 @@ Options:
   --ssh HOST                 Deploy or verify over authenticated SSH (repeatable)
   --ssh-timeout SECONDS      Per-worker SSH deadline (1..=3600, default 600)
   --ssh-jobs N               Parallel SSH worker count (1..=8, default 1)
-  --ssh-reserve-mib MIB      Minimum remote free disk headroom in MiB (64..=65536, default 1024)
+  --ssh-reserve-mib MIB      Deployment-only remote free disk headroom in MiB (64..=65536, default 1024)
   --version                  Print version
   -h, --help                 Print help
 

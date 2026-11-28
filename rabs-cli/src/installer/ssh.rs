@@ -9,7 +9,7 @@
 //! (`--verify --ssh`) never executes any installed binary on the remote host.
 
 use super::{
-    CURRENT, MAX_ARCHIVE_BYTES, MAX_MANIFEST_BYTES, Manifest, ProbeChild, Sources, Stamp, TOOLS,
+    CURRENT, MAX_ARCHIVE_BYTES, MAX_MANIFEST_BYTES, Manifest, ProbeChild, Source, Sources, Stamp, TOOLS,
     VERSIONS, check_directory, copy_staged_tools, digest_hex, directory_flags, generation_name,
     hash_regular_file, invalid, parse_unique_json, read_flags, require, require_child_ownership,
     source_paths, target_machine, unpack_archive,
@@ -920,9 +920,14 @@ fn check_stat_dir(stat_line: &str, expected_uid: &str, private: bool) -> io::Res
     )
 }
 
+enum TrustedToolsets<'a> {
+    Single(&'a Manifest),
+    ByTarget(BTreeMap<String, Manifest>),
+}
+
 fn verify_remote_output(
     stdout: &[u8],
-    expected: &Manifest,
+    toolsets: &TrustedToolsets<'_>,
     expected_bin_dir: Option<&Path>,
 ) -> io::Result<Value> {
     let text = std::str::from_utf8(stdout)
@@ -954,6 +959,7 @@ fn verify_remote_output(
         match fields.as_slice() {
             ["UID", val] => uid = Some(*val),
             ["UNAME", sys, mach] => {
+                require(remote_machine.is_none(), "duplicate remote architecture")?;
                 require(*sys == "Linux", "remote verification target is not Linux")?;
                 remote_machine = Some(match *mach {
                     "x86_64" => 62_u16,
@@ -995,6 +1001,13 @@ fn verify_remote_output(
     }
     let current = current.ok_or_else(|| invalid("missing remote active generation link"))?;
     let machine = remote_machine.ok_or_else(|| invalid("missing remote architecture"))?;
+    let target = target_for_machine(machine)?;
+    let expected = match toolsets {
+        TrustedToolsets::Single(expected) => *expected,
+        TrustedToolsets::ByTarget(targets) => targets.get(target).ok_or_else(|| {
+            invalid(format!("no trusted archive supplied for remote target {target}"))
+        })?,
+    };
     require(
         machine == expected.machine,
         "expected toolset is not native to remote host",
@@ -1089,7 +1102,7 @@ fn verify_remote_output(
         )?;
     }
 
-    Ok(json!({
+    let mut receipt = json!({
         "kind": "rabs-install-verification",
         "state": "verified",
         "transport": "ssh",
@@ -1101,7 +1114,11 @@ fn verify_remote_output(
         "installation_changed": false,
         "services_started": false,
         "cargo_config_changed": false,
-    }))
+    });
+    if matches!(toolsets, TrustedToolsets::ByTarget(_)) {
+        receipt["target"] = json!(target);
+    }
+    Ok(receipt)
 }
 
 pub(super) fn verify_hosts(
@@ -1109,16 +1126,48 @@ pub(super) fn verify_hosts(
     bin_dir: Option<&Path>,
     ssh: &SshOptions,
 ) -> io::Result<(Value, bool)> {
-    expected.validate()?;
+    let digest = expected.digest()?;
+    let (mut report, verified) = verify_fleet(&TrustedToolsets::Single(expected), bin_dir, ssh)?;
+    report["expected_toolset_sha256"] = json!(digest);
+    Ok((report, verified))
+}
+
+pub(super) fn verify_targets(
+    specs: &[(String, PathBuf)],
+    bin_dir: Option<&Path>,
+    ssh: &SshOptions,
+) -> io::Result<(Value, bool)> {
+    // Check each declared target against the ELF bytes in its local archive
+    // before the first SSH call. Each extraction is dropped before the next.
+    let mut manifests = BTreeMap::new();
+    let mut digests = BTreeMap::new();
+    for (target, archive) in specs {
+        let manifest = Source::Archive(archive.clone()).capture()?.expected;
+        require(
+            manifest.machine == target_machine(target)?,
+            format!("archive ELF machine does not match declared target {target}"),
+        )?;
+        digests.insert(target, manifest.digest()?);
+        manifests.insert(target.clone(), manifest);
+    }
+    let (mut report, verified) = verify_fleet(&TrustedToolsets::ByTarget(manifests), bin_dir, ssh)?;
+    report["expected_toolset_sha256_by_target"] = json!(digests);
+    Ok((report, verified))
+}
+
+fn verify_fleet(
+    toolsets: &TrustedToolsets<'_>,
+    bin_dir: Option<&Path>,
+    ssh: &SshOptions,
+) -> io::Result<(Value, bool)> {
     let ssh_bin = external_ssh()?;
-    let expected_digest = expected.digest()?;
     let script = build_remote_verify_script(bin_dir);
     let timeout = Duration::from_secs(ssh.timeout_secs);
     let workers = run_parallel_hosts(&ssh.hosts, ssh.jobs, |host| {
         let deadline = Instant::now() + timeout;
         match run_ssh(&ssh_bin, host, &script, StdinPayload::Empty, deadline) {
             Ok(reply) if reply.status.success() => {
-                match verify_remote_output(&reply.stdout, expected, bin_dir) {
+                match verify_remote_output(&reply.stdout, toolsets, bin_dir) {
                     Ok(receipt) => json!({
                         "host": host,
                         "state": "verified",
@@ -1148,7 +1197,6 @@ pub(super) fn verify_hosts(
         json!({
             "kind": "rabs-verified",
             "workers": workers,
-            "expected_toolset_sha256": expected_digest,
             "installation_changed": false,
             "services_started": false,
             "cargo_config_changed": false,
