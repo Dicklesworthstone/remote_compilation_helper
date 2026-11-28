@@ -34,6 +34,7 @@ use crate::coord::action_actor::{JoinRequest, SubscriptionRequirements};
 use crate::coord::live::{
     ActionSubmission, CoordLive, ExpectedOutputs, ServeError, ServeMode, ServeOutcome,
     SubmissionRefusal, load_manifest, read_live_object, store_blob_with_compression_policy,
+    store_small_blobs_packed,
 };
 use crate::edge::live_facts::{
     DependencyFacts, FileSig, GENERATED_ROOT, PACKAGE_ROOT, PackageFacts, ToolchainGuard,
@@ -41,7 +42,7 @@ use crate::edge::live_facts::{
 };
 use rabs_action::state_machines::AttemptState;
 use rabs_cas::blob_store::{DurabilityPolicy, PutLimits, put_if_absent};
-use rabs_cas::compression_policy::{CpuPressure, ObjectClass};
+use rabs_cas::compression_policy::{CpuPressure, MIN_COMPRESS_BYTES, ObjectClass};
 use rabs_cas::digest_set::{DigestRequest, digest_set};
 use rabs_cas::manifest_codec::encode_manifest_v1;
 use rabs_cas::metadata_store::{ActionEntryRow, RabsMetadataStore, SqlValue, digest_key};
@@ -822,17 +823,16 @@ struct CapturedLocalResult {
 enum StagedCaptureObject {
     Output(Box<output_capture::StagedCapture>),
     Bytes(Vec<u8>),
-    Metadata {
-        bytes: Vec<u8>,
-        class: ObjectClass,
-    },
+    Metadata { bytes: Vec<u8>, class: ObjectClass },
     BundleRoot(Vec<LogicalOutput>),
 }
 
 impl CapturedLocalResult {
-    /// Make every staged object a durable, pinned CAS object, in capture
-    /// order. Publication re-verifies the complete durable closure anyway.
+    /// Make every staged object durable and pinned before publication. Small
+    /// replay metadata shares a bounded pack; larger metadata uses compression.
+    /// Publication re-verifies the complete durable closure afterward.
     fn store_staged(&mut self, cas: &crate::janitor::store::LiveCas) -> Result<(), String> {
+        let mut small_metadata = Vec::new();
         for object in std::mem::take(&mut self.staged) {
             match object {
                 StagedCaptureObject::Output(capture) => {
@@ -842,14 +842,18 @@ impl CapturedLocalResult {
                     put_bytes(cas, &bytes, &mut self.pins)?;
                 }
                 StagedCaptureObject::Metadata { bytes, class } => {
-                    put_metadata(cas, &bytes, class, &mut self.pins)?;
+                    if (bytes.len() as u64) < MIN_COMPRESS_BYTES {
+                        small_metadata.push(bytes);
+                    } else {
+                        put_metadata(cas, &bytes, class, &mut self.pins)?;
+                    }
                 }
                 StagedCaptureObject::BundleRoot(outputs) => {
                     put_bundle_root(cas, &outputs, &mut self.pins)?;
                 }
             }
         }
-        Ok(())
+        put_small_metadata(cas, &small_metadata, &mut self.pins)
     }
 }
 
@@ -960,6 +964,88 @@ fn put_bytes(
     )
     .map_err(|error| format!("put: {error:?}"))?;
     Ok(ObjectId(id))
+}
+
+/// Pack newly captured small replay objects only after custody acknowledgment.
+/// Reuse verified durable copies instead of repeatedly putting a shared empty
+/// transcript into every result's pack: one live common member must not retain
+/// an ever-growing family of otherwise obsolete backing files.
+fn put_small_metadata(
+    cas: &crate::janitor::store::LiveCas,
+    metadata: &[Vec<u8>],
+    pins: &mut CapturePins,
+) -> Result<(), String> {
+    if metadata.is_empty() {
+        return Ok(());
+    }
+    let mut store = cas.store().lock().map_err(|_| "store lock poisoned")?;
+    let mut pending = Vec::new();
+    let mut seen = BTreeSet::new();
+    for bytes in metadata {
+        let id = object_id(bytes)?;
+        if !seen.insert(digest_key(&id)) {
+            continue;
+        }
+        pins.protect(&mut *store, &id)?;
+        let locations = store
+            .object_locations(&id)
+            .map_err(|error| format!("metadata locations: {error:?}"))?;
+        if locations.is_empty() {
+            pending.push((id, bytes.as_slice()));
+            continue;
+        }
+        // The reader chooses among all nonquarantined copies. Only when all
+        // are durable can its successful read prove we may reuse the result
+        // without introducing a new durable representation.
+        if locations.iter().all(|(_, _, durable)| *durable)
+            && read_live_object(&mut *store, &id, bytes.len() as u64)
+                .map_err(|error| format!("read metadata: {error:?}"))?
+                .as_deref()
+                == Some(bytes.as_slice())
+        {
+            continue;
+        }
+        // Existing but unavailable/volatile copies do not justify another
+        // pack. Repair with the ordinary independently verified raw writer.
+        put_if_absent(
+            cas.layout(),
+            &mut *store,
+            &id,
+            &mut bytes.as_slice(),
+            PutLimits {
+                max_logical_bytes: Some(bytes.len() as u64),
+                expected_size: Some(bytes.len() as u64),
+            },
+            DurabilityPolicy::FULL,
+        )
+        .map_err(|error| format!("repair small metadata: {error:?}"))?;
+    }
+    if pending.len() > 1 {
+        // The store lock spans both pack publication and all member locations.
+        // Capture pins protect members; their current backing dependency is
+        // part of every GC snapshot before this lock can be released.
+        store_small_blobs_packed(
+            cas.layout(),
+            &mut *store,
+            &pending,
+            DurabilityPolicy::FULL,
+        )
+        .map_err(|error| format!("pack small metadata: {error:?}"))?;
+    } else if let Some((id, bytes)) = pending.pop() {
+        put_if_absent(
+            cas.layout(),
+            &mut *store,
+            &id,
+            &mut &bytes[..],
+            PutLimits {
+                max_logical_bytes: Some(bytes.len() as u64),
+                expected_size: Some(bytes.len() as u64),
+            },
+            DurabilityPolicy::FULL,
+        )
+        .map_err(|error| format!("put small metadata: {error:?}"))?;
+    }
+    Ok(())
 }
 
 /// Publish replay metadata through the existing compression policy, under
@@ -2125,6 +2211,52 @@ mod installed_output_tests {
                 b"compiler transcript\n".to_vec(),
                 installed,
             )
+        }
+    }
+
+    #[test]
+    fn a_common_small_metadata_object_is_not_repacked_with_each_new_result() {
+        let directory = crate::test_util::private_tempdir();
+        let cas = Arc::new(mount_and_reconcile(directory.path()).unwrap());
+        let authority = rabs_cas::test_support::sample_offer().authority;
+        let mut pins = CapturePins::new(Arc::clone(&cas), &authority);
+        let common = Vec::new();
+        let first = b"first small manifest".to_vec();
+        let second = b"second small manifest".to_vec();
+        put_small_metadata(&cas, &[common.clone(), first.clone()], &mut pins).unwrap();
+        let common_id = object_id(&common).unwrap();
+        let original = cas
+            .store()
+            .lock()
+            .unwrap()
+            .object_locations(&common_id)
+            .unwrap();
+        assert_eq!(original.len(), 1);
+        assert_eq!(original[0].1, rabs_cas::pack::PACK_PROFILE_V1);
+        put_small_metadata(&cas, &[common.clone(), second.clone()], &mut pins).unwrap();
+        let mut store = cas.store().lock().unwrap();
+        assert_eq!(store.object_locations(&common_id).unwrap(), original);
+        let new_locations = store
+            .object_locations(&object_id(&second).unwrap())
+            .unwrap();
+        assert_eq!(new_locations.len(), 1);
+        assert_eq!(new_locations[0].1, rabs_cas::blob_store::RAW_PROFILE_V1);
+        let pack_members = store
+            .reconciliation_scan()
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.encoding == rabs_cas::pack::PACK_PROFILE_V1)
+            .count();
+        assert_eq!(
+            pack_members, 2,
+            "shared transcript must not accumulate backing packs"
+        );
+        for bytes in [&common, &first, &second] {
+            assert_eq!(
+                read_live_object(&mut *store, &object_id(bytes).unwrap(), bytes.len() as u64)
+                    .unwrap(),
+                Some(bytes.to_vec())
+            );
         }
     }
 

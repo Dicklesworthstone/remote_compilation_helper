@@ -7,7 +7,10 @@
 //! and transcript quarantine enforcement through every replay frontier.
 #![cfg(target_os = "linux")]
 
-use rabs_cas::blob_store::RAW_PROFILE_V1;
+use rabs_cas::blob_store::{
+    DecodedObject, DurabilityPolicy, PutLimits, PutOutcome, RAW_PROFILE_V1, put_if_absent,
+    read_verified_object,
+};
 use rabs_cas::digest_set::{DigestRequest, digest_set};
 use rabs_cas::metadata_store::{
     QuarantineScope, RabsMetadataStore, RusqliteEngine, SqlEngine, SqlValue, digest_key,
@@ -323,16 +326,41 @@ impl Fixture {
     }
 
     fn transcript_replica(&self, transcript: &TypedDigest) -> (String, PathBuf, Vec<u8>) {
-        let primary = self
-            .cas
-            .store()
-            .lock()
-            .unwrap()
-            .object_locations(transcript)
-            .unwrap()[0]
-            .0
-            .clone();
-        let bytes = std::fs::read(&primary).unwrap();
+        // These pre-existing corruption/budget tests deliberately exercise
+        // raw replica semantics. Production capture now packs small metadata:
+        // materialize a verified durable raw copy before injecting their raw
+        // faults, keeping the live packed-path regression separate below.
+        let mut store = self.cas.store().lock().unwrap();
+        let locations = store.object_locations(transcript).unwrap();
+        let bytes = read_verified_object(
+            &mut *store,
+            transcript,
+            MAX_TRANSCRIPT_BYTES as u64,
+            |_, _| DecodedObject::UnsupportedEncoding,
+        )
+        .unwrap()
+        .unwrap();
+        let outcome = put_if_absent(
+            self.cas.layout(),
+            &mut *store,
+            transcript,
+            &mut bytes.as_slice(),
+            PutLimits::default(),
+            DurabilityPolicy::FULL,
+        )
+        .unwrap();
+        let (
+            PutOutcome::Stored { path: primary }
+            | PutOutcome::IdempotentDuplicate { path: primary }
+        ) = outcome;
+        for (location, encoding, _) in locations {
+            if encoding != RAW_PROFILE_V1 {
+                store
+                    .remove_location_by_key(&digest_key(transcript), &location)
+                    .unwrap();
+            }
+        }
+        drop(store);
         // The primary sorts before this replica, exercising refusal/failover
         // rather than accidentally succeeding on the healthy copy first.
         let replica = self.cas.cas_root().join("zz-transcript-replica");
@@ -717,6 +745,93 @@ fn transcript_store_read_failure_revokes_preview_without_destination_writes() {
         );
         fixture.assert_no_outputs();
     }
+}
+
+#[test]
+fn live_capture_packs_small_metadata_reuses_it_and_replays_exactly() {
+    if run_with_fixed_sampling(
+        "live_capture_packs_small_metadata_reuses_it_and_replays_exactly",
+    ) {
+        return;
+    }
+    let (fixture, report, transcript) = Fixture::replayable();
+    let key = fixture.request().key.action_key;
+    let manifest_key = fixture.published(&key).unwrap();
+    let backing_key = {
+        let mut store = fixture.cas.store().lock().unwrap();
+        let transcript_locations = store.object_locations(&transcript).unwrap();
+        assert_eq!(
+            transcript_locations.len(),
+            1,
+            "repeated captures reuse one durable copy"
+        );
+        assert_eq!(transcript_locations[0].1, rabs_cas::pack::PACK_PROFILE_V1);
+        assert!(transcript_locations[0].2);
+        let (backing_path, _) =
+            rabs_cas::pack::parse_member_location(&transcript_locations[0].0).unwrap();
+        let manifest = rabsd::coord::live::load_manifest(&mut *store, &manifest_key).unwrap();
+        let manifest_bytes = rabs_cas::manifest_codec::encode_manifest_v1(&manifest);
+        let manifest_object = digest_set(&manifest_bytes, DigestRequest::default(), None)
+            .unwrap()
+            .atp_content_id;
+        let manifest_locations = store.object_locations(&manifest_object).unwrap();
+        assert_eq!(manifest_locations.len(), 1);
+        assert_eq!(manifest_locations[0].1, rabs_cas::pack::PACK_PROFILE_V1);
+        assert!(manifest_locations[0].2);
+        assert_eq!(
+            rabs_cas::pack::parse_member_location(&manifest_locations[0].0)
+                .unwrap()
+                .0,
+            backing_path
+        );
+        let bytes = std::fs::read(backing_path).unwrap();
+        let index = rabs_cas::pack::PackIndex::parse(&bytes).unwrap();
+        assert_eq!(index.members.len(), 2);
+        assert_eq!(
+            index.member_bytes(&bytes, &manifest_object),
+            Some(manifest_bytes.as_slice())
+        );
+        for output in &manifest.logical_outputs {
+            assert!(
+                store
+                    .object_locations(&output.object.0)
+                    .unwrap()
+                    .iter()
+                    .all(|(_, encoding, durable)| encoding == RAW_PROFILE_V1 && *durable)
+            );
+        }
+        digest_key(
+            &digest_set(&bytes, DigestRequest::default(), None)
+                .unwrap()
+                .atp_content_id,
+        )
+    };
+    let candidates = gc_candidates(&fixture);
+    assert!(!candidates.contains(&digest_key(&transcript)));
+    assert!(
+        !candidates.contains(&backing_key),
+        "publication's member pin must retain its physical pack"
+    );
+    let mut replayed = Vec::new();
+    let result = fixture.hit().install_with_metadata(|prefix| {
+        replayed.extend_from_slice(prefix);
+        Ok(())
+    });
+    let InstallResult::Served {
+        transcript: suffix,
+        installed,
+    } = result
+    else {
+        panic!("packed publication failed to replay: {result:?}");
+    };
+    replayed.extend_from_slice(&suffix);
+    assert_eq!(replayed, report.stderr);
+    assert_eq!(installed.len(), 1);
+    assert_eq!(
+        std::fs::read(&installed[0].path).unwrap(),
+        b"original metadata fixture"
+    );
+    assert!(fixture.out.join("foo-123.d").is_file());
 }
 
 #[test]
