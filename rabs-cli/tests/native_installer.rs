@@ -499,6 +499,8 @@ fn install_fake_ssh(fixture: &Fixture) -> (PathBuf, PathBuf, PathBuf) {
         &ssh_script,
         r#"#!/bin/sh
 set -eu
+PATH=/usr/bin:/bin
+export PATH
 while [ "$#" -gt 0 ]; do
     if [ "$1" = "--" ]; then
         shift
@@ -525,6 +527,74 @@ exec env HOME="$host_home" TMPDIR="$host_tmp" PATH="${path_prefix}/usr/bin:/bin"
     .unwrap();
     fs::set_permissions(&ssh_script, fs::Permissions::from_mode(0o755)).unwrap();
     (ssh_dir, hosts_root, log_file)
+}
+
+#[test]
+fn ssh_headroom_accounts_for_overlapping_expanded_copies_on_one_device() {
+    let fixture = Fixture::new();
+    let (ssh_dir, hosts, _) = install_fake_ssh(&fixture);
+    let expanded: u64 = TOOLS
+        .iter()
+        .map(|tool| {
+            fs::metadata(Fixture::tool(&fixture.build, tool))
+                .unwrap()
+                .len()
+        })
+        .sum();
+    let bootstrap = fs::metadata(Fixture::tool(&fixture.build, "rabs-install"))
+        .unwrap()
+        .len();
+    // Enough for either filesystem separately, but not the compressed archive
+    // on top of both expanded copies and the bootstrap installer.
+    let available_kib = (64 * 1024 * 1024 + 2 * expanded + bootstrap) / 1024;
+    for host in ["shared", "split"] {
+        let shim = hosts.join(host).join("shim");
+        fs::create_dir_all(&shim).unwrap();
+        let df = shim.join("df");
+        fs::write(
+            &df,
+            format!("#!/bin/sh\nprintf 'headers\\nfs 0 0 {available_kib} 0%% /\\n'\n"),
+        )
+        .unwrap();
+        fs::set_permissions(df, fs::Permissions::from_mode(0o755)).unwrap();
+        if host == "split" {
+            let stat = shim.join("stat");
+            fs::write(
+                &stat,
+                "#!/bin/sh\nif [ \"$1 $2\" = '-Lc %d' ]; then\n  case \"$3\" in */rabs-deploy-recv-*) echo 1;; *) echo 2;; esac\nelse exec /usr/bin/stat \"$@\"; fi\n",
+            )
+            .unwrap();
+            fs::set_permissions(stat, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    let result = Command::new(env!("CARGO_BIN_EXE_rabs-install"))
+        .env("PATH", ssh_dir)
+        .env("TMPDIR", fixture.temporary.path())
+        .env("FAKE_SSH_HOSTS", &hosts)
+        .arg("--from-build")
+        .arg(&fixture.build)
+        .args([
+            "--ssh",
+            "shared",
+            "--ssh",
+            "split",
+            "--ssh-reserve-mib",
+            "64",
+        ])
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let workers = &report["workers"];
+    assert!(!result.status.success());
+    assert_eq!(workers[0]["state"], "failed");
+    assert!(
+        workers[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("insufficient deployment headroom")
+    );
+    assert!(!hosts.join("shared/home/.local/bin/.rabs-current").exists());
+    assert_eq!(workers[1]["state"], "installed", "{report}");
 }
 
 #[test]

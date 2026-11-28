@@ -598,12 +598,16 @@ fn build_remote_deploy_script(image: &SealedTransferImage, probe: bool) -> Strin
         Some(dir) => shell_quote(dir),
         None => "\"${HOME:?HOME is unavailable}/.local/bin\"".to_owned(),
     };
-    let required_bytes = image
-        .header
-        .archive_bytes
-        .saturating_mul(2)
-        .saturating_add(image.header.reserve_bytes);
-    let required_kib = required_bytes.div_ceil(1024);
+    // The receiver holds the archive, a bootstrap installer and the unpacked
+    // toolset in TMPDIR while copying a second toolset into the new generation.
+    // These sizes come from the validated manifest and are bounded by the archive limits.
+    let files = &image.header.toolset.files;
+    let expanded_bytes: u64 = files.values().map(|tool| tool.bytes).sum();
+    let stage_bytes = image.header.archive_bytes + files["rabs-install"].bytes + expanded_bytes;
+    let reserve = image.header.reserve_bytes;
+    let stage_kib = (stage_bytes + reserve).div_ceil(1024);
+    let install_kib = (expanded_bytes + reserve).div_ceil(1024);
+    let shared_kib = (stage_bytes + expanded_bytes + reserve).div_ceil(1024);
     let probe_arg = if probe { " --probe" } else { "" };
     format!(
         "set -eu\n\
@@ -612,10 +616,18 @@ fn build_remote_deploy_script(image: &SealedTransferImage, probe: bool) -> Strin
          stage=\"$(mktemp -d \"${{TMPDIR:-/tmp}}/rabs-deploy-recv-XXXXXX\")\"\n\
          check_dir=\"$bin_dir\"\n\
          while [ ! -d \"$check_dir\" ] && [ \"$check_dir\" != \"/\" ]; do check_dir=\"$(dirname \"$check_dir\")\"; done\n\
-         avail_kib=\"$(df -Pk \"$stage\" | awk 'NR==2 {{print $4}}')\"\n\
-         [ \"$avail_kib\" -ge {required_kib} ] || {{ printf 'insufficient deployment headroom on %s\\n' \"$stage\" >&2; exit 1; }}\n\
-         avail_bin_kib=\"$(df -Pk \"$check_dir\" | awk 'NR==2 {{print $4}}')\"\n\
-         [ \"$avail_bin_kib\" -ge {required_kib} ] || {{ printf 'insufficient deployment headroom on %s\\n' \"$check_dir\" >&2; exit 1; }}\n\
+         check_space() {{\n\
+             avail_kib=\"$(df -Pk \"$1\" | awk 'NR==2 {{print $4}}')\"\n\
+             [ \"$avail_kib\" -ge \"$2\" ] || {{ printf 'insufficient deployment headroom on %s (need %s KiB, available %s)\\n' \"$1\" \"$2\" \"$avail_kib\" >&2; exit 1; }}\n\
+         }}\n\
+         stage_device=\"$(stat -Lc %d \"$stage\")\"\n\
+         bin_device=\"$(stat -Lc %d \"$check_dir\")\"\n\
+         if [ \"$stage_device\" = \"$bin_device\" ]; then\n\
+             check_space \"$stage\" {shared_kib}\n\
+         else\n\
+             check_space \"$stage\" {stage_kib}\n\
+             check_space \"$check_dir\" {install_kib}\n\
+         fi\n\
          cat > \"$stage/release.tar.gz\"\n\
          actual_bytes=\"$(wc -c < \"$stage/release.tar.gz\" | tr -d '[:space:]')\"\n\
          [ \"$actual_bytes\" = \"{archive_bytes}\" ] || {{ printf 'truncated or oversized deployment stream\\n' >&2; exit 1; }}\n\
