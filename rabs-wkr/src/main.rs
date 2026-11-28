@@ -771,17 +771,7 @@ fn main() {
         return;
     }
     #[cfg(target_os = "linux")]
-    {
-        let mut args = std::env::args_os().skip(1);
-        if args
-            .next()
-            .is_some_and(|arg| arg == rabs_wkr::root_admission::WORKER_ATTACH_ARG)
-        {
-            // No runtime or background thread exists yet. This same process
-            // joins its pinned cgroup before exec can enter bubblewrap.
-            rabs_wkr::root_admission::worker_attach_main_entry(args.collect());
-        }
-    }
+    rabs_wkr::root_admission::initialize_worker_launcher();
     // Preserve native path bytes for this operator mode. It owns no worker
     // incarnation or execution journal, and cannot run beside a supervisor
     // holding the configured durable cache's ordinary exclusive lock.

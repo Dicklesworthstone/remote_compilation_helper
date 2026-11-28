@@ -572,6 +572,29 @@ fn verify_worker_receipt(
     Ok(())
 }
 
+// Only an executable that dispatches the internal mode at process startup may
+// re-execute itself on behalf of a library caller.
+static WORKER_EXECUTABLE: std::sync::OnceLock<&'static Path> = std::sync::OnceLock::new();
+
+/// Dispatch worker attachment before starting threads or parsing ordinary
+/// options. Embedders using worker cgroup limits must call this at startup.
+pub fn initialize_worker_launcher() {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|arg| arg == WORKER_ATTACH_ARG) {
+        worker_attach_main_entry(args.collect());
+    }
+    // The kernel resolves this to the running executable's inode, even when
+    // an installer has atomically replaced or unlinked its former pathname.
+    WORKER_EXECUTABLE.get_or_init(|| Path::new("/proc/self/exe"));
+}
+
+fn worker_executable() -> io::Result<&'static Path> {
+    WORKER_EXECUTABLE
+        .get()
+        .copied()
+        .ok_or_else(|| invalid("worker cgroup launcher was not initialized at executable startup"))
+}
+
 /// The parent retains this owner until the managed process and both output
 /// drains finish. The receipt is outside every mounted source/output subtree.
 pub(crate) struct WorkerAttachment {
@@ -612,7 +635,7 @@ impl WorkerAttachment {
             return Err(invalid("worker attachment requires a command"));
         }
         let mut wrapped = vec![
-            std::env::current_exe()?.into_os_string(),
+            worker_executable()?.as_os_str().to_owned(),
             WORKER_ATTACH_ARG.into(),
             self.group.path.clone().into_os_string(),
             self.group.identity.device.to_string().into(),
@@ -993,6 +1016,43 @@ mod tests {
         assert_eq!(
             pidfd_send_signal(&descriptor, Signal::TERM),
             Err(rustix::io::Errno::SRCH)
+        );
+    }
+
+    #[test]
+    fn worker_self_exec_requires_dispatch_and_survives_an_upgrade() {
+        const INSTALLED: &str = "RABS_TEST_WORKER_SELF_EXEC_PATH";
+        const TEST: &str =
+            "root_admission::tests::worker_self_exec_requires_dispatch_and_survives_an_upgrade";
+        if let Some(path) = std::env::var_os(INSTALLED) {
+            // This fresh process embeds the library but has not installed its
+            // dispatcher. It must refuse before it can start another binary.
+            assert!(worker_executable().is_err());
+            initialize_worker_launcher();
+            let installed = PathBuf::from(path);
+            fs::rename(installed.with_extension("new"), &installed).unwrap();
+            let listing = Command::new(worker_executable().unwrap())
+                .arg("--list")
+                .output()
+                .unwrap();
+            assert!(listing.status.success());
+            assert!(String::from_utf8(listing.stdout).unwrap().contains(TEST));
+            return;
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let installed = directory.path().join("worker");
+        fs::copy("/proc/self/exe", &installed).unwrap();
+        fs::write(installed.with_extension("new"), b"replacement generation").unwrap();
+        let output = Command::new(&installed)
+            .args(["--exact", TEST])
+            .env(INSTALLED, &installed)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
         );
     }
 
