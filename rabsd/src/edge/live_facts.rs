@@ -36,7 +36,7 @@ use rabs_protocol::result_identity::{ObjectId, TypedDigest};
 use rabs_sandbox::snapshot_capture::{
     MemberDisposition, MemberKind, SealedSourceSnapshot, capture_sealed_source, member_disposition,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -73,7 +73,7 @@ const MAX_PACKAGE_BYTES: u64 = 64 * 1024 * 1024;
 const SYNCHRONOUS_PACKAGE_BYTES: u64 = 4 * 1024 * 1024;
 /// Most files one package may contain.
 const MAX_PACKAGE_FILES: usize = 20_000;
-/// Bound on memoized file digests before the memo is reset.
+/// Maximum number of file generations with a retained digest.
 const MAX_MEMOIZED_FILES: usize = 65_536;
 /// Bound on retained package snapshots (their bytes stay in memory).
 const MAX_RETAINED_PACKAGE_BYTES: u64 = 512 * 1024 * 1024;
@@ -1366,10 +1366,34 @@ fn probe_toolchain(compiler: &Path, env: &[(String, String)]) -> Result<ProbedTo
     Ok(probed)
 }
 
+/// A hardlinked Cargo artifact can appear in several inventories. Keep one
+/// digest per exact generation, with its original path for the same-path
+/// fast path. Evict one old generation at capacity, even during long builds.
+#[derive(Debug, Default)]
+struct FileDigests {
+    entries: HashMap<FileSig, (PathBuf, TypedDigest)>,
+    order: VecDeque<FileSig>,
+}
+
+impl FileDigests {
+    fn insert(&mut self, path: &Path, sig: FileSig, digest: TypedDigest, capacity: usize) {
+        if self.entries.contains_key(&sig) {
+            return;
+        }
+        if self.entries.len() >= capacity
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(sig, (path.to_path_buf(), digest));
+        self.order.push_back(sig);
+    }
+}
+
 /// The memoized observation state shared by every edge connection.
 #[derive(Debug, Default)]
 pub struct LiveFacts {
-    files: Mutex<HashMap<PathBuf, (FileSig, TypedDigest)>>,
+    files: Mutex<FileDigests>,
     toolchains: Mutex<HashMap<PathBuf, Slot<ProbedToolchain>>>,
     packages: Mutex<package_capture::PackageMemos>,
     dependencies: Mutex<DependencyMemos>,
@@ -1561,11 +1585,7 @@ impl LiveFacts {
             DependencyReservation::insert(self, &mut memos, Arc::clone(&observation))
         };
 
-        let captured = if self.dependency_budget_fits(
-            &observation.roots,
-            &observation.members,
-            SYNCHRONOUS_PACKAGE_BYTES,
-        ) {
+        let captured = if self.dependency_budget_fits(&observation.members, SYNCHRONOUS_PACKAGE_BYTES) {
             capture_dependencies(
                 self,
                 observation.roots.clone(),
@@ -1595,29 +1615,42 @@ impl LiveFacts {
 
     /// Scheduling estimate only. The foreground capture independently charges
     /// each actual cache miss, without holding this mutex over filesystem I/O.
-    fn dependency_budget_fits(
-        &self,
-        roots: &DependencyRoots,
-        members: &DependencyMembers,
-        mut budget: u64,
-    ) -> bool {
+    fn dependency_budget_fits(&self, members: &DependencyMembers, mut budget: u64) -> bool {
         let files = self.files.lock().ok();
-        for ((root, _, _), inventory) in roots.iter().zip(members) {
-            for (name, sig) in inventory {
-                if files
-                    .as_ref()
-                    .and_then(|files| files.get(&root.join(name)))
-                    .is_some_and(|(cached, _)| cached == sig)
-                {
-                    continue;
-                }
-                let Some(remaining) = budget.checked_sub(sig.size) else {
-                    return false;
-                };
-                budget = remaining;
+        let mut cold = HashSet::new();
+        for (_, sig) in members.iter().flatten() {
+            if files
+                .as_ref()
+                .is_some_and(|files| files.entries.contains_key(sig))
+                || !cold.insert(*sig)
+            {
+                continue;
             }
+            let Some(remaining) = budget.checked_sub(sig.size) else {
+                return false;
+            };
+            budget = remaining;
         }
         true
+    }
+
+    /// Callers have already checked the requested path's signature. A new
+    /// spelling must also open successfully in its own right before sharing
+    /// another path's digest. Never hold the memo lock during that open.
+    fn cached_digest(&self, path: &Path, sig: FileSig) -> std::io::Result<Option<TypedDigest>> {
+        let hit = self.files.lock().ok().and_then(|files| {
+            files
+                .entries
+                .get(&sig)
+                .map(|(original, digest)| (original.as_path() != path, digest.clone()))
+        });
+        let Some((alias, digest)) = hit else {
+            return Ok(None);
+        };
+        if alias {
+            drop(stable_file::open(path, sig)?);
+        }
+        Ok(Some(digest))
     }
 
     /// Charge only a real memo miss, using the inventory's admitted size.
@@ -1634,11 +1667,11 @@ impl LiveFacts {
                 "dependency changed after enumeration".into(),
             ));
         }
-        if let Ok(files) = self.files.lock()
-            && let Some((sig, digest)) = files.get(path)
-            && *sig == expected
+        if let Some(digest) = self
+            .cached_digest(path, expected)
+            .map_err(|error| FactsMiss::Refused(error.to_string()))?
         {
-            return Ok(digest.clone());
+            return Ok(digest);
         }
         if let Some(remaining) = cold_budget {
             *remaining = remaining
@@ -1679,13 +1712,10 @@ impl LiveFacts {
     /// I/O failures and identity movement while hashing.
     pub fn file_digest(&self, path: &Path) -> std::io::Result<TypedDigest> {
         let now = lstat_regular(path)?;
-        if let Ok(files) = self.files.lock()
-            && let Some((sig, digest)) = files.get(path)
-            && *sig == now
-        {
-            return Ok(digest.clone());
+        if let Some(digest) = self.cached_digest(path, now)? {
+            return Ok(digest);
         }
-        let (sig, digest) = digest_stable(path)?;
+        let (sig, digest) = digest_stable_at(path, now)?;
         self.remember(path, sig, digest.clone());
         Ok(digest)
     }
@@ -1694,10 +1724,7 @@ impl LiveFacts {
     /// exact bytes (ingested outputs, materialized hits).
     pub fn remember(&self, path: &Path, sig: FileSig, digest: TypedDigest) {
         if let Ok(mut files) = self.files.lock() {
-            if files.len() >= MAX_MEMOIZED_FILES {
-                files.clear();
-            }
-            files.insert(path.to_path_buf(), (sig, digest));
+            files.insert(path, sig, digest, MAX_MEMOIZED_FILES);
         }
     }
 
@@ -1887,6 +1914,48 @@ mod tests {
     }
 
     #[test]
+    fn hardlinked_candidates_share_one_cold_read_but_keep_both_names() {
+        let size = SYNCHRONOUS_PACKAGE_BYTES / 2 + 1;
+        let (_dir, plan, paths) = dependency_budget_fixture(&[size]);
+        let alias = Path::new(&plan.out_dir).join("libalias.rmeta");
+        std::fs::hard_link(&paths[0], &alias).unwrap();
+        let facts = LiveFacts::new();
+        *facts.warming.lock().unwrap() = MAX_WARMING;
+        let captured = facts.dependencies(&plan).expect("one cold generation fits");
+        let artifacts = &captured.directories[0].artifacts;
+        assert_eq!(artifacts.len(), 2);
+        assert_ne!(artifacts[0].path, artifacts[1].path);
+        assert_eq!(artifacts[0].content_digest, artifacts[1].content_digest);
+        captured.verify_unchanged().unwrap();
+
+        std::fs::remove_file(&alias).unwrap();
+        std::fs::write(&alias, b"replacement").unwrap();
+        assert!(captured.verify_unchanged().is_err());
+        assert_eq!(
+            facts.dependency_digest(&alias, lstat_regular(&alias).unwrap(), &mut Some(0)),
+            Err(FactsMiss::Pending)
+        );
+    }
+
+    #[test]
+    fn refreshing_a_full_file_memo_preserves_unrelated_warm_generations() {
+        let (_dir, _plan, paths) = dependency_budget_fixture(&[1, 2, 3]);
+        let mut memo = FileDigests::default();
+        let known: Vec<_> = paths
+            .iter()
+            .map(|path| digest_stable(path).unwrap())
+            .collect();
+        for &i in &[0, 1, 0, 2] {
+            memo.insert(&paths[i], known[i].0, known[i].1.clone(), 2);
+        }
+        assert_eq!(memo.entries.len(), 2);
+        assert_eq!(memo.order.len(), 2);
+        assert!(!memo.entries.contains_key(&known[0].0));
+        assert!(memo.entries.contains_key(&known[1].0));
+        assert!(memo.entries.contains_key(&known[2].0));
+    }
+
+    #[test]
     fn dependency_read_budget_is_shared_and_memo_hits_are_free() {
         let (_dir, _plan, paths) = dependency_budget_fixture(&[9, 7]);
         let facts = LiveFacts::new();
@@ -1909,7 +1978,7 @@ mod tests {
             Err(FactsMiss::Pending)
         );
         assert_eq!(budget, Some(0));
-        assert!(!facts.files.lock().unwrap().contains_key(&paths[1]));
+        assert!(!facts.files.lock().unwrap().entries.contains_key(&second));
     }
 
     #[test]
@@ -1919,8 +1988,8 @@ mod tests {
         facts.file_digest(&paths[0]).unwrap();
         let roots = dependency_roots(&plan);
         let (members, _) = walk_dependencies(&roots).unwrap();
-        assert!(facts.dependency_budget_fits(&roots, &members, 0));
-        facts.files.lock().unwrap().clear();
+        assert!(facts.dependency_budget_fits(&members, 0));
+        *facts.files.lock().unwrap() = FileDigests::default();
         assert!(matches!(
             capture_dependencies(
                 &facts,
@@ -1931,7 +2000,7 @@ mod tests {
             ),
             Err(FactsMiss::Pending)
         ));
-        assert!(!facts.files.lock().unwrap().contains_key(&paths[0]));
+        assert!(facts.files.lock().unwrap().entries.is_empty());
     }
 
     #[test]
@@ -1947,7 +2016,7 @@ mod tests {
             Err(FactsMiss::Refused(reason)) if reason.contains("after enumeration")
         ));
         assert_eq!(budget, Some(17));
-        assert!(facts.files.lock().unwrap().is_empty());
+        assert!(facts.files.lock().unwrap().entries.is_empty());
     }
 
     #[test]
@@ -2020,7 +2089,7 @@ mod tests {
         let facts = LiveFacts::new();
         *facts.warming.lock().unwrap() = MAX_WARMING;
         assert!(matches!(facts.dependencies(&plan), Err(FactsMiss::Pending)));
-        assert!(facts.files.lock().unwrap().is_empty());
+        assert!(facts.files.lock().unwrap().entries.is_empty());
     }
 
     #[test]
@@ -2046,7 +2115,7 @@ mod tests {
             facts.dependencies.lock().unwrap().len(),
             MAX_DEPENDENCY_MEMOS
         );
-        assert!(facts.files.lock().unwrap().is_empty());
+        assert!(facts.files.lock().unwrap().entries.is_empty());
         assert_eq!(*facts.warming.lock().unwrap(), 0);
     }
 
@@ -3286,7 +3355,8 @@ mod tests {
                 ));
             } else {
                 assert!(matches!(facts.dependencies(&plan), Err(FactsMiss::Pending)));
-                assert!(!facts.files.lock().unwrap().contains_key(&archive));
+                let sig = lstat_regular(&archive).unwrap();
+                assert!(!facts.files.lock().unwrap().entries.contains_key(&sig));
                 facts.file_digest(&archive).unwrap();
                 assert_eq!(
                     facts.dependencies(&plan).unwrap().directories[0]
