@@ -3809,7 +3809,12 @@ impl RecoverySession {
 
     fn declared_publication_directories(&self, root: &Path) -> anyhow::Result<BTreeSet<PathBuf>> {
         let mut directories = BTreeSet::from([root.to_owned()]);
-        for phase in self.recipe.phases.iter().filter(|phase| phase.local == root) {
+        for phase in self
+            .recipe
+            .phases
+            .iter()
+            .filter(|phase| phase.local == root)
+        {
             if let Some(contract) = &phase.native_outputs {
                 for relative in &contract.required_files {
                     publication_runtime::checkpoint()?;

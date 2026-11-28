@@ -32,6 +32,8 @@ pub const BUDGET_ENV: &str = "CARGO_RABS_ROOT_BUDGET_DIR";
 pub const CAPACITY_ENV: &str = "CARGO_RABS_ROOT_CAPACITY";
 pub const CGROUP_ENV: &str = "CARGO_RABS_ROOT_CGROUP";
 pub const ACTIVE_ENV: &str = "CARGO_RABS_ROOT_ACTIVE";
+/// Internal self-exec entry; attachment runs before the worker runtime starts.
+pub const WORKER_ATTACH_ARG: &str = "--attach-worker-cgroup";
 const CGROUP_MOUNT: &str = "/sys/fs/cgroup";
 const CGROUP2_MAGIC: i64 = 0x6367_7270;
 const MAX_CONTROL_BYTES: u64 = 64 * 1024;
@@ -132,7 +134,7 @@ impl Identity {
     }
 }
 
-fn open_directory(path: &Path) -> io::Result<File> {
+fn open_directory_components(path: &Path) -> io::Result<File> {
     if !path.is_absolute() {
         return Err(invalid("cgroup path must be absolute"));
     }
@@ -151,6 +153,11 @@ fn open_directory(path: &Path) -> io::Result<File> {
             _ => return Err(invalid("cgroup path contains a non-normal component")),
         }
     }
+    Ok(directory)
+}
+
+fn open_directory(path: &Path) -> io::Result<File> {
+    let directory = open_directory_components(path)?;
     if fstatfs(&directory)?.f_type as i64 != CGROUP2_MAGIC {
         return Err(invalid(
             "root delegation must be on a real cgroup-v2 filesystem",
@@ -337,6 +344,357 @@ fn process_cgroup(pid: i32) -> io::Result<PathBuf> {
     absolute_path(Path::new(CGROUP_MOUNT).join(path).into_os_string())
 }
 
+/// A read-only, descriptor-pinned control directory. Ancestor observations
+/// never acquire authority to kill, migrate processes or remove that ancestor.
+pub(crate) struct CgroupControl {
+    path: PathBuf,
+    directory: File,
+    identity: Identity,
+}
+
+impl CgroupControl {
+    fn open(path: &Path, require_cgroup: bool) -> io::Result<Self> {
+        let directory = if require_cgroup {
+            open_directory(path)?
+        } else {
+            open_directory_components(path)?
+        };
+        let identity = Identity::of(&directory)?;
+        Ok(Self {
+            path: path.to_owned(),
+            directory,
+            identity,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(path: &Path) -> io::Result<Self> {
+        Self::open(path, false)
+    }
+
+    pub(crate) fn verify_identity(&self) -> io::Result<()> {
+        if Identity::of(&self.directory)? != self.identity
+            || Identity::of(&open_directory_components(&self.path)?)? != self.identity
+        {
+            return Err(invalid("worker cgroup identity changed"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read_control(&self, name: &str) -> io::Result<String> {
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte == b'.' || byte == b'_')
+        {
+            return Err(invalid("invalid cgroup control name"));
+        }
+        self.verify_identity()?;
+        let result = control(&self.directory, name, false).and_then(|file| read_bounded(&file));
+        self.verify_identity()?;
+        result
+    }
+}
+
+/// Cleanup ownership for one freshly created attempt. Counter tests may use
+/// ordinary private directories; actual admission separately requires cgroup2.
+/// No cleanup falls back to a pathname after the pinned identity is lost.
+pub(crate) struct PinnedCgroupCleanup {
+    control: CgroupControl,
+    parent: CgroupControl,
+    name: OsString,
+}
+
+impl PinnedCgroupCleanup {
+    pub(crate) fn new(path: &Path) -> io::Result<Self> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| invalid("cgroup has no parent"))?;
+        let name = path
+            .file_name()
+            .ok_or_else(|| invalid("cgroup has no basename"))?
+            .to_owned();
+        let pin = Self {
+            parent: CgroupControl::open(parent, false)?,
+            control: CgroupControl::open(path, false)?,
+            name,
+        };
+        pin.verify_identity()?;
+        Ok(pin)
+    }
+
+    pub(crate) fn verify_identity(&self) -> io::Result<()> {
+        self.parent.verify_identity()?;
+        self.control.verify_identity()?;
+        let child = File::from(openat(
+            &self.parent.directory,
+            &self.name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        if Identity::of(&child)? != self.control.identity {
+            return Err(invalid(
+                "worker cgroup name no longer denotes its owned directory",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read_control(&self, name: &str) -> io::Result<String> {
+        self.control.read_control(name)
+    }
+
+    pub(crate) fn ancestor_controls(&self) -> io::Result<Vec<CgroupControl>> {
+        self.verify_identity()?;
+        if !self.control.path.starts_with(CGROUP_MOUNT) {
+            return Err(invalid(
+                "worker cgroup lies outside the mounted cgroup hierarchy",
+            ));
+        }
+        let mut controls = Vec::new();
+        for path in self.control.path.ancestors() {
+            if controls.len() >= 64 {
+                return Err(invalid("worker cgroup ancestry exceeds the control bound"));
+            }
+            controls.push(CgroupControl::open(path, true)?);
+            if path == Path::new(CGROUP_MOUNT) {
+                self.verify_identity()?;
+                return Ok(controls);
+            }
+        }
+        Err(invalid(
+            "worker cgroup ancestry did not reach its mounted root",
+        ))
+    }
+
+    pub(crate) fn cleanup(&self) -> Vec<String> {
+        let cleanup = (|| {
+            self.verify_identity()?;
+            match control(&self.control.directory, "cgroup.kill", true) {
+                Ok(mut kill) => kill.write_all(b"1\n")?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            self.verify_identity()?;
+            // Names are exclusive attempt allocations in trusted coordinator
+            // state. Do not re-resolve ancestor pathnames for removal.
+            rustix::fs::unlinkat(
+                &self.parent.directory,
+                &self.name,
+                rustix::fs::AtFlags::REMOVEDIR,
+            )
+            .map_err(io::Error::from)
+        })();
+        cleanup
+            .err()
+            .map(|error| error.to_string())
+            .into_iter()
+            .collect()
+    }
+}
+
+fn parse_attachment_identity(device: &OsString, inode: &OsString) -> io::Result<Identity> {
+    let parse = |value: &OsString| -> io::Result<u64> {
+        value
+            .to_str()
+            .and_then(|text| text.parse().ok())
+            .ok_or_else(|| invalid("invalid attachment identity"))
+    };
+    Ok(Identity {
+        device: parse(device)?,
+        inode: parse(inode)?,
+    })
+}
+
+fn attach_current_process(path: &Path, expected: Identity) -> io::Result<()> {
+    if !path.starts_with(CGROUP_MOUNT) || path == Path::new(CGROUP_MOUNT) {
+        return Err(invalid("attachment requires a child cgroup"));
+    }
+    let directory = open_directory(path)?;
+    if Identity::of(&directory)? != expected {
+        return Err(invalid("attachment cgroup identity changed"));
+    }
+    control(&directory, "cgroup.procs", true)?
+        .write_all(format!("{}\n", std::process::id()).as_bytes())?;
+    let observed = open_directory(&process_cgroup(std::process::id() as i32)?)?;
+    if Identity::of(&observed)? != expected || Identity::of(&open_directory(path)?)? != expected {
+        return Err(invalid("cgroup attachment was not enforced"));
+    }
+    Ok(())
+}
+
+fn worker_receipt(pid: u32, group: Identity) -> String {
+    format!(
+        "rabs-worker-cgroup-admission-v1\n{pid}\n{}\n{}\n",
+        group.device, group.inode
+    )
+}
+
+fn open_worker_receipt(path: &Path, expected: Identity) -> io::Result<File> {
+    let file = File::from(openat(
+        rustix::fs::CWD,
+        path,
+        OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )?);
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.nlink() != 1
+        || metadata.mode() & 0o077 != 0
+        || metadata.uid() != rustix::process::geteuid().as_raw()
+        || Identity::of(&file)? != expected
+    {
+        return Err(invalid("worker admission receipt identity changed"));
+    }
+    Ok(file)
+}
+
+fn verify_worker_receipt(
+    file: &File,
+    receipt_identity: Identity,
+    pid: u32,
+    group: Identity,
+    exit_code: Option<i32>,
+) -> io::Result<()> {
+    // The receipt proves attachment, not a successful exec. The trampoline
+    // reserves 127 for infrastructure failure, including an exec failure whose
+    // receipt invalidation itself failed. Conservatively decline a user command
+    // returning that conventional command-not-found status as well.
+    if exit_code == Some(127) {
+        return Err(invalid("worker attachment or command resolution failed"));
+    }
+    if Identity::of(file)? != receipt_identity || read_bounded(file)? != worker_receipt(pid, group)
+    {
+        return Err(invalid(
+            "worker cgroup admission was not proven for this process",
+        ));
+    }
+    Ok(())
+}
+
+/// The parent retains this owner until the managed process and both output
+/// drains finish. The receipt is outside every mounted source/output subtree.
+pub(crate) struct WorkerAttachment {
+    group: Cgroup,
+    receipt: tempfile::NamedTempFile,
+    receipt_identity: Identity,
+}
+
+impl WorkerAttachment {
+    pub(crate) fn prepare(path: &Path, private_receipts: &Path) -> io::Result<Self> {
+        let directory = open_directory(path)?;
+        let identity = Identity::of(&directory)?;
+        let group = Cgroup {
+            path: path.to_owned(),
+            events: control(&directory, "cgroup.events", false)?,
+            kill: control(&directory, "cgroup.kill", true)?,
+            directory,
+            identity,
+        };
+        if group.populated()? {
+            return Err(invalid("new worker cgroup unexpectedly contains processes"));
+        }
+        let _procs = control(&group.directory, "cgroup.procs", true)?;
+        let receipt = tempfile::Builder::new()
+            .prefix("worker-cgroup-admission-")
+            .tempfile_in(private_receipts)?;
+        let receipt_identity = Identity::of(receipt.as_file())?;
+        Ok(Self {
+            group,
+            receipt,
+            receipt_identity,
+        })
+    }
+
+    pub(crate) fn wrap_argv(&self, argv: &mut Vec<OsString>) -> io::Result<()> {
+        self.group.validate()?;
+        if argv.is_empty() {
+            return Err(invalid("worker attachment requires a command"));
+        }
+        let mut wrapped = vec![
+            std::env::current_exe()?.into_os_string(),
+            WORKER_ATTACH_ARG.into(),
+            self.group.path.clone().into_os_string(),
+            self.group.identity.device.to_string().into(),
+            self.group.identity.inode.to_string().into(),
+            self.receipt.path().as_os_str().to_owned(),
+            self.receipt_identity.device.to_string().into(),
+            self.receipt_identity.inode.to_string().into(),
+            "--".into(),
+        ];
+        wrapped.append(argv);
+        *argv = wrapped;
+        Ok(())
+    }
+
+    /// Reap/drain is the caller's first barrier; this checks the wider kernel
+    /// tree before host capacity can be released. Return true if descendants
+    /// outlived the ordinary process-group proof and had to be killed.
+    pub(crate) fn settle(&mut self) -> io::Result<bool> {
+        if !self.group.populated()? {
+            return Ok(false);
+        }
+        self.group.kill()?;
+        let deadline = Instant::now() + CLEANUP_BUDGET;
+        while self.group.populated()? {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "worker cgroup descendants did not drain; host capacity remains quarantined",
+                ));
+            }
+            std::thread::sleep(POLL);
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn verify_admission(&self, pid: u32, exit_code: Option<i32>) -> io::Result<()> {
+        self.group.validate()?;
+        let _receipt = open_worker_receipt(self.receipt.path(), self.receipt_identity)?;
+        verify_worker_receipt(
+            self.receipt.as_file(),
+            self.receipt_identity,
+            pid,
+            self.group.identity,
+            exit_code,
+        )
+    }
+}
+
+fn worker_attach_and_exec_with(
+    args: &[OsString],
+    attach: impl FnOnce(&Path, Identity) -> io::Result<()>,
+) -> io::Result<()> {
+    if args.len() < 8 || args[6] != "--" {
+        return Err(invalid("invalid internal worker attachment command"));
+    }
+    let group = absolute_path(args[0].clone())?;
+    let group_identity = parse_attachment_identity(&args[1], &args[2])?;
+    let receipt_path = absolute_path(args[3].clone())?;
+    let receipt_identity = parse_attachment_identity(&args[4], &args[5])?;
+    let mut receipt = open_worker_receipt(&receipt_path, receipt_identity)?;
+    if receipt.metadata()?.len() != 0 {
+        return Err(invalid("worker admission receipt is not fresh"));
+    }
+    // The trampoline has not spawned any child. Only after the kernel confirms
+    // this process's membership may exec enter bubblewrap and the user program.
+    attach(&group, group_identity)?;
+    receipt.write_all(worker_receipt(std::process::id(), group_identity).as_bytes())?;
+    let error = Command::new(&args[7]).args(&args[8..]).exec();
+    // CLOEXEC closes the receipt on success. A returned exec is infrastructure
+    // failure; make the exact admission record unusable before exiting.
+    let _ = receipt.write_all(b"exec-failed\n");
+    Err(error)
+}
+
+/// Run the internal trampoline before creating a runtime, threads or workers.
+pub fn worker_attach_main_entry(args: Vec<OsString>) -> ! {
+    let error = worker_attach_and_exec_with(&args, attach_current_process)
+        .expect_err("successful worker attachment exec does not return");
+    eprintln!("rabs-wkr: cgroup attachment/exec: {error}");
+    std::process::exit(127);
+}
+
 struct Signals {
     value: Arc<AtomicUsize>,
     registrations: Vec<signal_hook::SigId>,
@@ -515,29 +873,8 @@ fn attach_and_exec(args: &[OsString]) -> io::Result<()> {
         return Err(invalid("invalid internal Cargo attachment command"));
     }
     let path = absolute_path(args[0].clone())?;
-    if !path.starts_with(CGROUP_MOUNT) || path == Path::new(CGROUP_MOUNT) {
-        return Err(invalid("attachment requires a child cgroup"));
-    }
-    let parse = |value: &OsString| -> io::Result<u64> {
-        value
-            .to_str()
-            .and_then(|text| text.parse().ok())
-            .ok_or_else(|| invalid("invalid attachment identity"))
-    };
-    let expected = Identity {
-        device: parse(&args[1])?,
-        inode: parse(&args[2])?,
-    };
-    let directory = open_directory(&path)?;
-    if Identity::of(&directory)? != expected {
-        return Err(invalid("Cargo attachment cgroup identity changed"));
-    }
-    control(&directory, "cgroup.procs", true)?
-        .write_all(format!("{}\n", std::process::id()).as_bytes())?;
-    let observed = open_directory(&process_cgroup(std::process::id() as i32)?)?;
-    if Identity::of(&observed)? != expected || Identity::of(&open_directory(&path)?)? != expected {
-        return Err(invalid("Cargo attachment was not enforced"));
-    }
+    let expected = parse_attachment_identity(&args[1], &args[2])?;
+    attach_current_process(&path, expected)?;
     let error = Command::new(&args[4])
         .args(&args[5..])
         // This marker prevents recursive admission; it is not authority and
@@ -657,6 +994,305 @@ mod tests {
             pidfd_send_signal(&descriptor, Signal::TERM),
             Err(rustix::io::Errno::SRCH)
         );
+    }
+
+    const WORKER_FIXTURE_MODE: &str = "RABS_WORKER_CGROUP_FIXTURE_MODE";
+
+    // This subprocess runs the production argument parser, receipt binding and
+    // exec tail. Only the kernel attachment verifier is replaced in the admitted
+    // and blocked cases, so these tests do not claim a delegated-kernel proof.
+    #[test]
+    fn worker_attachment_child_fixture() {
+        let Some(mode) = std::env::var_os(WORKER_FIXTURE_MODE) else {
+            return;
+        };
+        let value = |name: &str| {
+            std::env::var_os(format!("RABS_WORKER_CGROUP_FIXTURE_{name}"))
+                .expect("subprocess fixture value")
+        };
+        let args = vec![
+            value("GROUP"),
+            value("GROUP_DEVICE"),
+            value("GROUP_INODE"),
+            value("RECEIPT"),
+            value("RECEIPT_DEVICE"),
+            value("RECEIPT_INODE"),
+            "--".into(),
+            value("PROGRAM"),
+            "-c".into(),
+            value("SCRIPT"),
+            "worker-cgroup-fixture".into(),
+            value("ATTACHED"),
+            value("RECEIPT"),
+            value("EFFECT"),
+        ];
+        let result = worker_attach_and_exec_with(&args, |path, identity| {
+            if mode == "native" {
+                return attach_current_process(path, identity);
+            }
+            if mode == "reject" {
+                return Err(invalid("fixture attachment refused"));
+            }
+            fs::write(PathBuf::from(value("ATTACHED")), b"attachment verified\n")?;
+            if mode == "blocked" {
+                loop {
+                    std::thread::park();
+                }
+            }
+            if mode == "admit" {
+                Ok(())
+            } else {
+                Err(invalid("unknown attachment fixture mode"))
+            }
+        });
+        eprintln!("worker attachment fixture: {}", result.unwrap_err());
+        std::process::exit(127);
+    }
+
+    struct WorkerGateFixture {
+        directory: tempfile::TempDir,
+        group: PathBuf,
+        group_identity: Identity,
+        receipt: tempfile::NamedTempFile,
+        receipt_identity: Identity,
+        attached: PathBuf,
+        effect: PathBuf,
+    }
+
+    impl WorkerGateFixture {
+        fn new() -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            let group = directory.path().join("attempt");
+            fs::create_dir(&group).unwrap();
+            let group_identity = Identity::of(&File::open(&group).unwrap()).unwrap();
+            let receipt = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
+            let receipt_identity = Identity::of(receipt.as_file()).unwrap();
+            let attached = directory.path().join("attachment barrier");
+            let effect = directory.path().join("compiler fork with ' quotes");
+            Self {
+                directory,
+                group,
+                group_identity,
+                receipt,
+                receipt_identity,
+                attached,
+                effect,
+            }
+        }
+
+        fn command(&self, mode: &str) -> Command {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "root_admission::tests::worker_attachment_child_fixture",
+                    "--nocapture",
+                ])
+                .env(WORKER_FIXTURE_MODE, mode)
+                .env("RABS_WORKER_CGROUP_FIXTURE_GROUP", &self.group)
+                .env(
+                    "RABS_WORKER_CGROUP_FIXTURE_GROUP_DEVICE",
+                    self.group_identity.device.to_string(),
+                )
+                .env(
+                    "RABS_WORKER_CGROUP_FIXTURE_GROUP_INODE",
+                    self.group_identity.inode.to_string(),
+                )
+                .env("RABS_WORKER_CGROUP_FIXTURE_RECEIPT", self.receipt.path())
+                .env(
+                    "RABS_WORKER_CGROUP_FIXTURE_RECEIPT_DEVICE",
+                    self.receipt_identity.device.to_string(),
+                )
+                .env(
+                    "RABS_WORKER_CGROUP_FIXTURE_RECEIPT_INODE",
+                    self.receipt_identity.inode.to_string(),
+                )
+                .env("RABS_WORKER_CGROUP_FIXTURE_PROGRAM", "/bin/sh")
+                .env("RABS_WORKER_CGROUP_FIXTURE_ATTACHED", &self.attached)
+                .env("RABS_WORKER_CGROUP_FIXTURE_EFFECT", &self.effect)
+                .env(
+                    "RABS_WORKER_CGROUP_FIXTURE_SCRIPT",
+                    r#"test -s "$1" || exit 81
+IFS= read -r header < "$2"
+test "$header" = rabs-worker-cgroup-admission-v1 || exit 82
+for descriptor in /proc/self/fd/*; do
+    resolved=$(readlink "$descriptor" 2>/dev/null) || continue
+    test "$resolved" != "$2" || exit 83
+done
+(printf 'forked after admission' > "$3") & wait
+cat
+printf 'compiler-stdout'
+printf 'compiler-stderr' >&2"#,
+                )
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            command
+        }
+
+        fn run(&self, mut command: Command) -> (u32, std::process::Output) {
+            let mut child = command.spawn().unwrap();
+            let pid = child.id();
+            if let Err(error) = child.stdin.take().unwrap().write_all(b"input:\0\xff\n") {
+                assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+            }
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while child.try_wait().unwrap().is_none() {
+                if Instant::now() >= deadline {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    panic!("worker attachment fixture exceeded its deadline");
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            (pid, child.wait_with_output().unwrap())
+        }
+
+        fn verify(&self, pid: u32, exit_code: Option<i32>) -> io::Result<()> {
+            verify_worker_receipt(
+                self.receipt.as_file(),
+                self.receipt_identity,
+                pid,
+                self.group_identity,
+                exit_code,
+            )
+        }
+    }
+
+    #[test]
+    fn worker_trampoline_attaches_before_first_user_fork_and_preserves_stdio() {
+        let fixture = WorkerGateFixture::new();
+        let (pid, output) = fixture.run(fixture.command("admit"));
+        assert!(output.status.success(), "{:?}", output);
+        assert_eq!(
+            fs::read(&fixture.effect).unwrap(),
+            b"forked after admission"
+        );
+        assert!(output.stdout.ends_with(b"input:\0\xff\ncompiler-stdout"));
+        assert_eq!(output.stderr, b"compiler-stderr");
+        fixture.verify(pid, output.status.code()).unwrap();
+        assert!(
+            fixture.verify(pid + 1, output.status.code()).is_err(),
+            "another PID cannot adopt the receipt"
+        );
+    }
+
+    #[test]
+    fn worker_trampoline_attachment_refusal_and_fake_cgroup_never_start_user_code() {
+        for mode in ["reject", "native"] {
+            let fixture = WorkerGateFixture::new();
+            let (pid, output) = fixture.run(fixture.command(mode));
+            assert_eq!(output.status.code(), Some(127));
+            assert!(!fixture.effect.exists());
+            assert!(!fixture.attached.exists());
+            assert_eq!(fixture.receipt.as_file().metadata().unwrap().len(), 0);
+            assert!(fixture.verify(pid, output.status.code()).is_err());
+        }
+    }
+
+    #[test]
+    fn worker_trampoline_exec_failure_invalidates_its_receipt() {
+        let fixture = WorkerGateFixture::new();
+        let mut command = fixture.command("admit");
+        command.env(
+            "RABS_WORKER_CGROUP_FIXTURE_PROGRAM",
+            fixture.directory.path().join("missing compiler"),
+        );
+        let (pid, output) = fixture.run(command);
+        assert_eq!(output.status.code(), Some(127));
+        assert!(fixture.attached.exists(), "attachment itself succeeded");
+        assert!(!fixture.effect.exists());
+        assert!(fixture.verify(pid, output.status.code()).is_err());
+        assert!(
+            read_bounded(fixture.receipt.as_file())
+                .unwrap()
+                .ends_with("exec-failed\n")
+        );
+    }
+
+    #[test]
+    fn worker_trampoline_exit_127_is_refused_even_with_an_exact_attachment_receipt() {
+        let fixture = WorkerGateFixture::new();
+        let mut command = fixture.command("admit");
+        command.env("RABS_WORKER_CGROUP_FIXTURE_SCRIPT", "exit 127");
+        let (pid, output) = fixture.run(command);
+        assert_eq!(output.status.code(), Some(127));
+        // Exec succeeded: no failure marker was appended by the trampoline.
+        assert_eq!(
+            read_bounded(fixture.receipt.as_file()).unwrap(),
+            worker_receipt(pid, fixture.group_identity)
+        );
+        assert!(fixture.verify(pid, output.status.code()).is_err());
+    }
+
+    #[test]
+    fn worker_trampoline_rejects_replayed_replaced_and_symlinked_receipts() {
+        for alteration in ["replay", "identity", "symlink"] {
+            let fixture = WorkerGateFixture::new();
+            let mut command = fixture.command("admit");
+            match alteration {
+                "replay" => fs::write(fixture.receipt.path(), b"old receipt").unwrap(),
+                "identity" => {
+                    command.env(
+                        "RABS_WORKER_CGROUP_FIXTURE_RECEIPT_INODE",
+                        fixture.receipt_identity.inode.wrapping_add(1).to_string(),
+                    );
+                }
+                "symlink" => {
+                    let alias = fixture.directory.path().join("receipt alias");
+                    std::os::unix::fs::symlink(fixture.receipt.path(), &alias).unwrap();
+                    command.env("RABS_WORKER_CGROUP_FIXTURE_RECEIPT", alias);
+                }
+                _ => unreachable!(),
+            }
+            let (_, output) = fixture.run(command);
+            assert_eq!(output.status.code(), Some(127), "{alteration}");
+            assert!(!fixture.effect.exists(), "{alteration}");
+            assert!(!fixture.attached.exists(), "{alteration}");
+        }
+    }
+
+    #[test]
+    fn worker_trampoline_cancellation_before_attachment_cannot_fork_a_workload() {
+        let fixture = WorkerGateFixture::new();
+        let mut child = fixture.command("blocked").spawn().unwrap();
+        let pid = child.id();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !fixture.attached.exists() {
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("worker trampoline did not reach the attachment barrier");
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        child.kill().unwrap();
+        let status = child.wait().unwrap();
+        assert_eq!(status.signal(), Some(9));
+        assert!(!fixture.effect.exists());
+        assert_eq!(fixture.receipt.as_file().metadata().unwrap().len(), 0);
+        assert!(fixture.verify(pid, status.code()).is_err());
+    }
+
+    #[test]
+    fn worker_cgroup_cleanup_and_counter_reads_refuse_a_replaced_directory() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("attempt");
+        let retained = fixture.path().join("original-attempt");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("memory.events"), "oom_kill 0\n").unwrap();
+        let pin = PinnedCgroupCleanup::new(&path).unwrap();
+        assert_eq!(pin.read_control("memory.events").unwrap(), "oom_kill 0\n");
+        fs::rename(&path, &retained).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("cgroup.kill"), "0\n").unwrap();
+        fs::write(path.join("memory.events"), "oom_kill 100\n").unwrap();
+        assert!(pin.verify_identity().is_err());
+        assert!(pin.read_control("memory.events").is_err());
+        assert!(!pin.cleanup().is_empty());
+        assert_eq!(fs::read_to_string(path.join("cgroup.kill")).unwrap(), "0\n");
+        assert!(path.exists());
+        assert!(retained.exists());
     }
 
     #[test]

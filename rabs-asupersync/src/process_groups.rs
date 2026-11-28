@@ -383,11 +383,44 @@ impl ManagedProcessGroup {
     /// preview is never a complete transcript, durable output or process result.
     /// Cancellation, quota failures, final capture and cleanup are unchanged.
     pub fn wait_with_bounded_drain_preview(
+        self,
+        limits: &crate::stream_drain::DrainLimits,
+        maximum: u64,
+        preview: Option<std::sync::Arc<crate::stream_drain::preview::LiveOutputPreview>>,
+        stop_requested: impl FnMut() -> bool,
+    ) -> io::Result<crate::stream_drain::DrainedOutput> {
+        self.wait_with_bounded_drain_preview_and_cleanup(
+            limits,
+            maximum,
+            preview,
+            stop_requested,
+            || Ok(()),
+        )
+    }
+
+    /// Supervised capture with an additional owned kernel-tree closer.
+    ///
+    /// The closer runs exactly once after leader wait and process-group
+    /// cleanup, before either output lane is joined. A descendant that
+    /// changed its session can retain a pipe after leaving the owned PGID, so
+    /// wider containment (such as a cgroup) must close before a drain can wait
+    /// for EOF. The closer also runs when the wait or stop predicate fails.
+    ///
+    /// A closer failure aborts and joins both drains and returns an error;
+    /// partial capture is never successful. An unwinding closer is resumed
+    /// after the same drain cleanup. Callers retain resource ownership until
+    /// this method has returned successfully.
+    ///
+    /// # Errors
+    /// Capture, process wait, process-group census, or kernel-tree cleanup
+    /// failure. Unresolved process-group members also prevent success.
+    pub fn wait_with_bounded_drain_preview_and_cleanup(
         mut self,
         limits: &crate::stream_drain::DrainLimits,
         maximum: u64,
         preview: Option<std::sync::Arc<crate::stream_drain::preview::LiveOutputPreview>>,
         stop_requested: impl FnMut() -> bool,
+        cleanup: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<crate::stream_drain::DrainedOutput> {
         use crate::stream_drain::MonitoredLanes;
 
@@ -397,7 +430,7 @@ impl ManagedProcessGroup {
             }
             None => MonitoredLanes::spawn(&mut self.leader, limits, maximum),
         };
-        self.wait_with_lanes(lanes, stop_requested)
+        self.wait_with_lanes(lanes, stop_requested, cleanup)
     }
 
     /// Capture both streams and copy each accepted chunk to private ordinary
@@ -422,18 +455,20 @@ impl ManagedProcessGroup {
             maximum,
             files,
         );
-        self.wait_with_lanes(lanes, stop_requested)
+        self.wait_with_lanes(lanes, stop_requested, || Ok(()))
     }
 
     fn wait_with_lanes(
         mut self,
         lanes: crate::stream_drain::MonitoredLanes,
         mut stop_requested: impl FnMut() -> bool,
+        cleanup: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<crate::stream_drain::DrainedOutput> {
         use std::time::{Duration, Instant};
 
         let mut stopping_at = None;
         let mut killed = false;
+        let mut stop_panic = None;
         let status = loop {
             match self.leader.try_wait() {
                 Ok(Some(status)) => break Ok(status),
@@ -455,10 +490,12 @@ impl ManagedProcessGroup {
                     Ok(stop) => stop,
                     Err(panic) => {
                         // Do not let an execution owner's unwind detach live
-                        // subprocesses or blocked output drain threads.
-                        kill_and_reap_spawned(&mut self.leader);
-                        let _ = lanes.join();
-                        std::panic::resume_unwind(panic);
+                        // subprocesses or blocked output drain threads. The
+                        // shared tail still closes the wider kernel tree.
+                        stop_panic = Some(panic);
+                        let _ = self.signal_group(GroupSignal::Kill);
+                        let _ = self.leader.kill();
+                        break self.leader.wait();
                     }
                 }
             };
@@ -479,11 +516,52 @@ impl ManagedProcessGroup {
             std::thread::sleep(Duration::from_millis(10));
         };
         let residual_group_members = reap_residuals(self.pgid);
-        // Join both lanes even when waiting for the process itself failed.
+        // Run this before any lane join: escaped descendants can retain both
+        // pipe writers even after the leader and PGID are completely gone.
+        let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(cleanup));
+        if stop_panic.is_some() {
+            // Unwinding has no successful capture to preserve. Even a caller
+            // without wider containment must not block on an escaped writer.
+            lanes.abort(io::Error::other("owned process stop predicate panicked"));
+        }
+        if let Err(error) = &status {
+            lanes.abort(io::Error::new(
+                error.kind(),
+                format!("owned process wait failed: {error}"),
+            ));
+        }
+        match &residual_group_members {
+            Err(error) => lanes.abort(io::Error::new(
+                error.kind(),
+                format!("owned process-group cleanup failed: {error}"),
+            )),
+            Ok(remaining) if *remaining != 0 => lanes.abort(io::Error::other(format!(
+                "owned process group retained {remaining} live members"
+            ))),
+            Ok(_) => {}
+        }
+        match &cleanup {
+            Ok(Err(error)) => lanes.abort(io::Error::new(
+                error.kind(),
+                format!("owned kernel-tree cleanup failed: {error}"),
+            )),
+            Err(_) => lanes.abort(io::Error::other("owned kernel-tree cleanup panicked")),
+            Ok(Ok(())) => {}
+        }
+        // Join both lanes even on failed cleanup; abort makes idle pipe reads
+        // cancellable without detaching a thread or inventing complete output.
         let streams = lanes.join();
+        if let Some(panic) = stop_panic {
+            std::panic::resume_unwind(panic);
+        }
+        let cleanup = match cleanup {
+            Ok(result) => result,
+            Err(panic) => std::panic::resume_unwind(panic),
+        };
         let status = status?;
-        let (stdout, stderr) = streams?;
+        cleanup?;
         let residual_group_members = residual_group_members?;
+        let (stdout, stderr) = streams?;
         Ok(crate::stream_drain::DrainedOutput {
             status,
             stdout,
@@ -699,6 +777,300 @@ fn group_member_from_stat(pid: i32, pgid: u32, stat: &str) -> io::Result<Option<
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[cfg(target_os = "linux")]
+    const ESCAPED_PIPE_FIXTURE: &str = "process_groups::tests::escaped_pipe_writer_fixture";
+
+    /// Re-enter this test executable to create a real descendant outside its
+    /// launcher's PGID while deliberately retaining both inherited pipe ends.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn escaped_pipe_writer_fixture() {
+        use std::io::Write;
+
+        let Ok(mode) = std::env::var("RABS_ESCAPED_PIPE_FIXTURE") else {
+            return;
+        };
+        let ready = std::path::PathBuf::from(
+            std::env::var_os("RABS_ESCAPED_PIPE_READY").expect("fixture marker"),
+        );
+        if mode == "writer" {
+            rustix::process::setsid().expect("leave the launcher's session and PGID");
+            std::io::stdout().write_all(b"escaped stdout\n").unwrap();
+            std::io::stdout().flush().unwrap();
+            std::io::stderr().write_all(b"escaped stderr\n").unwrap();
+            std::io::stderr().flush().unwrap();
+            std::fs::write(&ready, std::process::id().to_string()).unwrap();
+            // The timeout bounds a regression in the test itself. Correct
+            // production cleanup kills this process within a few milliseconds.
+            std::thread::sleep(Duration::from_secs(15));
+        } else if mode == "leader" {
+            let mut writer = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", ESCAPED_PIPE_FIXTURE, "--nocapture"])
+                .env("RABS_ESCAPED_PIPE_FIXTURE", "writer")
+                .stdin(Stdio::null())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !ready.exists() {
+                assert!(writer.try_wait().unwrap().is_none());
+                if Instant::now() >= deadline {
+                    let _ = writer.kill();
+                    let _ = writer.wait();
+                    panic!("escaped writer did not become ready");
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if std::env::var_os("RABS_ESCAPED_PIPE_HOLD_LEADER").is_some() {
+                std::thread::sleep(Duration::from_secs(15));
+            }
+            // Intentionally exit without waiting: the test's pinned pidfd
+            // owns the escaped writer, exactly as the wider cgroup would.
+            std::process::exit(0);
+        } else {
+            panic!("unknown escaped-pipe fixture mode");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    struct EscapedPipeWriter {
+        pid: u32,
+        pidfd: std::os::fd::OwnedFd,
+        stopped: bool,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl EscapedPipeWriter {
+        fn stop(&mut self) -> io::Result<()> {
+            if self.stopped {
+                return Ok(());
+            }
+            match rustix::process::pidfd_send_signal(&self.pidfd, rustix::process::Signal::KILL) {
+                Ok(()) | Err(rustix::io::Errno::SRCH) => {}
+                Err(error) => return Err(error.into()),
+            }
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                if members_from_proc(self.pid)?.is_empty() {
+                    self.stopped = true;
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "escaped fixture writer survived its pinned kill",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for EscapedPipeWriter {
+        fn drop(&mut self) {
+            let _ = self.stop();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn spawn_escaped_pipe_writer(
+        root: &std::path::Path,
+        hold_leader: bool,
+    ) -> (ManagedProcessGroup, EscapedPipeWriter) {
+        let ready = root.join("escaped-writer");
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", ESCAPED_PIPE_FIXTURE, "--nocapture"])
+            .env("RABS_ESCAPED_PIPE_FIXTURE", "leader")
+            .env("RABS_ESCAPED_PIPE_READY", &ready)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if hold_leader {
+            command.env("RABS_ESCAPED_PIPE_HOLD_LEADER", "1");
+        }
+        let mut group =
+            ManagedProcessGroup::spawn_command(command, Attribution::default()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let pid = loop {
+            if let Ok(raw) = std::fs::read_to_string(&ready)
+                && let Ok(pid) = raw.parse::<u32>()
+            {
+                break pid;
+            }
+            if Instant::now() >= deadline {
+                kill_and_reap_spawned(&mut group.leader);
+                panic!("escaped pipe writer did not publish its PID");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let process = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+        let pidfd =
+            rustix::process::pidfd_open(process, rustix::process::PidfdFlags::empty()).unwrap();
+        assert_ne!(pid, group.pgid());
+        assert!(!members_from_proc(pid).unwrap().is_empty());
+        (
+            group,
+            EscapedPipeWriter {
+                pid,
+                pidfd,
+                stopped: false,
+            },
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wider_tree_cleanup_precedes_join_of_escaped_descendant_pipes() {
+        use std::io::Read;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (group, mut writer) = spawn_escaped_pipe_writer(dir.path(), false);
+        let pgid = group.pgid();
+        let started = Instant::now();
+        let mut cleaned = false;
+        let output = group
+            .wait_with_bounded_drain_preview_and_cleanup(
+                &crate::stream_drain::DrainLimits {
+                    resident_bound: 0,
+                    spill_dir: dir.path().join("capture"),
+                },
+                64 * 1024,
+                None,
+                || false,
+                || {
+                    assert!(members_from_proc(pgid)?.is_empty());
+                    writer.stop()?;
+                    cleaned = true;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(cleaned);
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(output.status.success());
+        assert_eq!(output.residual_group_members, 0);
+        let mut stdout = String::new();
+        output
+            .stdout
+            .reader()
+            .unwrap()
+            .read_to_string(&mut stdout)
+            .unwrap();
+        let mut stderr = String::new();
+        output
+            .stderr
+            .reader()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        assert!(stdout.contains("escaped stdout\n"));
+        assert!(stderr.contains("escaped stderr\n"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_wider_tree_cleanup_aborts_and_joins_idle_escaped_pipes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (group, writer) = spawn_escaped_pipe_writer(dir.path(), false);
+        let started = Instant::now();
+        let error = group
+            .wait_with_bounded_drain_preview_and_cleanup(
+                &crate::stream_drain::DrainLimits {
+                    resident_bound: 0,
+                    spill_dir: dir.path().join("capture"),
+                },
+                64 * 1024,
+                None,
+                || false,
+                || Err(io::Error::other("injected wider-tree cleanup refusal")),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("wider-tree cleanup refusal"));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(
+            !members_from_proc(writer.pid).unwrap().is_empty(),
+            "the test must retain an idle writer until after both joins"
+        );
+    }
+
+    #[cfg(all(target_os = "linux", panic = "unwind"))]
+    #[test]
+    fn stop_predicate_unwind_still_closes_the_wider_tree_before_join() {
+        let dir = tempfile::tempdir().unwrap();
+        let (group, mut writer) = spawn_escaped_pipe_writer(dir.path(), true);
+        let pgid = group.pgid();
+        let started = Instant::now();
+        let mut cleaned = false;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            group.wait_with_bounded_drain_preview_and_cleanup(
+                &crate::stream_drain::DrainLimits {
+                    resident_bound: 0,
+                    spill_dir: dir.path().join("capture"),
+                },
+                64 * 1024,
+                None,
+                || panic!("injected stop predicate unwind with escaped pipes"),
+                || {
+                    writer.stop()?;
+                    cleaned = true;
+                    Ok(())
+                },
+            )
+        }));
+        assert!(outcome.is_err());
+        assert!(cleaned);
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(members_from_proc(pgid).unwrap().is_empty());
+    }
+
+    #[cfg(all(target_os = "linux", panic = "unwind"))]
+    #[test]
+    fn stop_predicate_unwind_aborts_idle_pipes_without_a_wider_tree_closer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (group, writer) = spawn_escaped_pipe_writer(dir.path(), true);
+        let pgid = group.pgid();
+        let started = Instant::now();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            group.wait_with_bounded_drain_controlled(
+                &crate::stream_drain::DrainLimits {
+                    resident_bound: 0,
+                    spill_dir: dir.path().join("capture"),
+                },
+                || panic!("injected stop predicate unwind without wider containment"),
+            )
+        }));
+        assert!(outcome.is_err());
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(members_from_proc(pgid).unwrap().is_empty());
+        assert!(!members_from_proc(writer.pid).unwrap().is_empty());
+    }
+
+    #[cfg(all(target_os = "linux", panic = "unwind"))]
+    #[test]
+    fn wider_tree_cleanup_unwind_aborts_both_idle_escaped_pipes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (group, writer) = spawn_escaped_pipe_writer(dir.path(), false);
+        let started = Instant::now();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            group.wait_with_bounded_drain_preview_and_cleanup(
+                &crate::stream_drain::DrainLimits {
+                    resident_bound: 0,
+                    spill_dir: dir.path().join("capture"),
+                },
+                64 * 1024,
+                None,
+                || false,
+                || panic!("injected wider-tree cleanup unwind"),
+            )
+        }));
+        assert!(outcome.is_err());
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(!members_from_proc(writer.pid).unwrap().is_empty());
+    }
 
     #[test]
     fn caller_configuration_cannot_override_fresh_process_group_formation() {

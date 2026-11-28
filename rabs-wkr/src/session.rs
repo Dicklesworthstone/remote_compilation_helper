@@ -849,15 +849,18 @@ const MAX_CGROUP_CPU_WEIGHT: u64 = 10_000;
 
 /// Parse optional worker cgroup v2 envelope configuration strictly.
 ///
-/// Returns `Ok(None)` when neither bound is requested. Malformed or out-of-range
+/// Returns `Ok(None)` when no bound is requested. Malformed or out-of-range
 /// values refuse explicitly instead of silently running unbounded.
 ///
 /// # Errors
-/// Returns a human-readable diagnostic when either string is not a valid
-/// integer within kernel bounds.
+/// Returns a diagnostic when a configured bound is invalid. RABS_WORKER_PIDS_MAX
+/// counts processes and threads and requires canonical positive decimal input.
+/// The host kernel may impose a smaller ceiling and must confirm the value by
+/// read-back. Task-limit accounting requires a fully visible cgroup v2 hierarchy.
 pub fn parse_cgroup_envelope_env(
     memory_max: Option<&str>,
     cpu_weight: Option<&str>,
+    pids_max: Option<&str>,
 ) -> Result<Option<rabs_sandbox::cgroup_envelope::ResourceEnvelope>, String> {
     let memory_max_bytes = match memory_max.map(str::trim) {
         None | Some("") => None,
@@ -887,7 +890,23 @@ pub fn parse_cgroup_envelope_env(
             Some(parsed)
         }
     };
-    if memory_max_bytes.is_none() && cpu_weight.is_none() {
+    let pids_max = match pids_max {
+        None => None,
+        Some(raw) => {
+            let parsed = raw
+                .parse::<u64>()
+                .map_err(|_| format!("invalid RABS_WORKER_PIDS_MAX: {raw:?}"))?;
+            if !(1..=rabs_sandbox::cgroup_envelope::MAX_PIDS_LIMIT).contains(&parsed)
+                || parsed.to_string() != raw
+            {
+                return Err(format!(
+                    "RABS_WORKER_PIDS_MAX must be a canonical positive decimal task limit, got {raw:?}"
+                ));
+            }
+            Some(parsed)
+        }
+    };
+    if memory_max_bytes.is_none() && cpu_weight.is_none() && pids_max.is_none() {
         return Ok(None);
     }
     Ok(Some(rabs_sandbox::cgroup_envelope::ResourceEnvelope {
@@ -897,6 +916,7 @@ pub fn parse_cgroup_envelope_env(
         // lacking swap accounting record this cleanly as a skipped facet.
         memory_swap_max_bytes: memory_max_bytes.map(|_| 0),
         cpu_weight,
+        pids_max,
         io_max: Vec::new(),
     }))
 }
@@ -905,13 +925,132 @@ fn configured_cgroup_envelope()
 -> Result<Option<rabs_sandbox::cgroup_envelope::ResourceEnvelope>, String> {
     let memory_max = std::env::var("RABS_WORKER_MEMORY_MAX_BYTES").ok();
     let cpu_weight = std::env::var("RABS_WORKER_CPU_WEIGHT").ok();
-    parse_cgroup_envelope_env(memory_max.as_deref(), cpu_weight.as_deref())
+    let pids_max = match std::env::var("RABS_WORKER_PIDS_MAX") {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err("invalid non-Unicode RABS_WORKER_PIDS_MAX".to_owned());
+        }
+    };
+    parse_cgroup_envelope_env(
+        memory_max.as_deref(),
+        cpu_weight.as_deref(),
+        pids_max.as_deref(),
+    )
+}
+
+/// Sample through an identity-pinned reader. Unlimited ancestors still retain
+/// their bound so a limit introduced during execution invalidates the evidence.
+#[cfg(target_os = "linux")]
+fn sample_pids_control(
+    mut read: impl FnMut(&str) -> std::io::Result<String>,
+) -> Result<rabs_sandbox::cgroup_envelope::PidsEventSample, String> {
+    use rabs_sandbox::cgroup_envelope::{PidsEventSample, parse_event_count, parse_pids_max};
+
+    let raw_limit =
+        read("pids.max").map_err(|error| format!("cannot verify worker pids.max: {error}"))?;
+    let limit = parse_pids_max(&raw_limit)?;
+    let max_events = if limit.is_some() {
+        let raw_events = read("pids.events")
+            .map_err(|error| format!("cannot verify worker pids.events: {error}"))?;
+        parse_event_count(&raw_events, "max")?
+    } else {
+        0
+    };
+    Ok(PidsEventSample { limit, max_events })
+}
+
+#[cfg(target_os = "linux")]
+struct AttemptPidsEvidence {
+    // Read-only handles: none can kill or remove any ancestor.
+    ancestors: Vec<(
+        crate::root_admission::CgroupControl,
+        rabs_sandbox::cgroup_envelope::PidsEventSample,
+    )>,
+    hierarchy_root: crate::root_admission::CgroupControl,
+}
+
+#[cfg(target_os = "linux")]
+impl AttemptPidsEvidence {
+    fn verify_root(root: &crate::root_admission::CgroupControl) -> Result<(), String> {
+        match root.read_control("pids.max") {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Absence is proof only in the same pinned directory. Errors
+                // must not bypass the identity check performed after a read.
+                root.verify_identity()
+                    .map_err(|error| format!("cannot verify cgroup hierarchy root: {error}"))
+            }
+            Ok(_) => Err(
+                "RABS_WORKER_PIDS_MAX requires the complete cgroup hierarchy; the visible mount root has hidden ancestors"
+                    .to_owned(),
+            ),
+            Err(error) => Err(format!("cannot establish cgroup hierarchy root: {error}")),
+        }
+    }
+
+    fn arm(
+        pin: &crate::root_admission::PinnedCgroupCleanup,
+        envelope: &rabs_sandbox::cgroup_envelope::AppliedEnvelope,
+    ) -> Result<Self, String> {
+        use rabs_sandbox::cgroup_envelope::parse_pids_max;
+
+        let expected = envelope
+            .enforced
+            .iter()
+            .find(|bound| bound.file == "pids.max")
+            .ok_or_else(|| "worker task limit was not applied".to_owned())?;
+        let expected_limit = parse_pids_max(&expected.value)?;
+        if expected_limit.is_none() || expected_limit == Some(0) {
+            return Err("worker task limit is not finite and positive".to_owned());
+        }
+        let mut controls = pin
+            .ancestor_controls()
+            .map_err(|error| format!("cannot pin worker cgroup ancestors: {error}"))?;
+        let hierarchy_root = controls
+            .pop()
+            .ok_or_else(|| "worker cgroup ancestry is empty".to_owned())?;
+        Self::verify_root(&hierarchy_root)?;
+        if controls.is_empty() {
+            return Err("worker attempt cannot be the cgroup hierarchy root".to_owned());
+        }
+        let mut ancestors = Vec::with_capacity(controls.len());
+        for control in controls {
+            let sample = sample_pids_control(|name| control.read_control(name))?;
+            if ancestors.is_empty() && sample.limit != expected_limit {
+                return Err("worker pids.max changed after verified application".to_owned());
+            }
+            ancestors.push((control, sample));
+        }
+        Ok(Self {
+            ancestors,
+            hierarchy_root,
+        })
+    }
+
+    fn delta(&self) -> Result<u64, String> {
+        Self::verify_root(&self.hierarchy_root)?;
+        let mut largest_delta = 0;
+        for (control, before) in &self.ancestors {
+            let after = sample_pids_control(|name| control.read_control(name))?;
+            // Ancestor events can include sibling workloads. Refusing that
+            // ambiguous interval is conservative; never call it deterministic.
+            // A single failure can also advance several ancestors, so do not
+            // sum counters and misreport duplicate observations as more tasks.
+            largest_delta = largest_delta.max(after.delta_since(*before)?);
+        }
+        Self::verify_root(&self.hierarchy_root)?;
+        Ok(largest_delta)
+    }
 }
 
 struct AttemptCgroupGuard {
     envelope: rabs_sandbox::cgroup_envelope::AppliedEnvelope,
     baseline_oom_kills: u64,
+    #[cfg(target_os = "linux")]
+    pids_evidence: Option<AttemptPidsEvidence>,
     request_id: u64,
+    #[cfg(target_os = "linux")]
+    cleanup_pin: crate::root_admission::PinnedCgroupCleanup,
 }
 
 impl AttemptCgroupGuard {
@@ -919,20 +1058,66 @@ impl AttemptCgroupGuard {
         envelope: rabs_sandbox::cgroup_envelope::AppliedEnvelope,
         request_id: u64,
     ) -> Result<Self, String> {
+        #[cfg(target_os = "linux")]
+        let cleanup_pin = crate::root_admission::PinnedCgroupCleanup::new(&envelope.path)
+            .map_err(|error| format!("cannot retain worker cgroup identity: {error}"))?;
         // Own cleanup before the first fallible sample. A missing counter
         // refuses the unstarted attempt and tears down its new subgroup.
         let mut guard = Self {
             envelope,
             baseline_oom_kills: 0,
+            #[cfg(target_os = "linux")]
+            pids_evidence: None,
             request_id,
+            #[cfg(target_os = "linux")]
+            cleanup_pin,
         };
-        guard.baseline_oom_kills = rabs_sandbox::cgroup_envelope::oom_kill_count(&guard.envelope)
+        guard.baseline_oom_kills = guard
+            .event_count("memory.events", "oom_kill")
             .map_err(|error| format!("cannot establish worker OOM baseline: {error}"))?;
+        if guard.envelope.pids_enforced() {
+            #[cfg(target_os = "linux")]
+            {
+                guard.pids_evidence = Some(AttemptPidsEvidence::arm(
+                    &guard.cleanup_pin,
+                    &guard.envelope,
+                )?);
+            }
+            #[cfg(not(target_os = "linux"))]
+            return Err("worker task-limit evidence requires Linux cgroup v2".to_owned());
+        }
         Ok(guard)
     }
 
+    fn event_count(&self, file: &str, key: &str) -> Result<u64, String> {
+        #[cfg(target_os = "linux")]
+        let raw = self.cleanup_pin.read_control(file);
+        #[cfg(not(target_os = "linux"))]
+        let raw = std::fs::read_to_string(self.envelope.path.join(file));
+        let raw = raw.map_err(|error| format!("cannot read worker {file}: {error}"))?;
+        rabs_sandbox::cgroup_envelope::parse_event_count(&raw, key)
+    }
+
+    fn resource_event_deltas(&self) -> Result<(u64, u64), String> {
+        let oom_delta = self.oom_delta()?;
+        #[cfg(target_os = "linux")]
+        let pids_delta = match &self.pids_evidence {
+            Some(evidence) => evidence.delta()?,
+            None if !self.envelope.pids_enforced() => 0,
+            None => return Err("worker task-limit baseline is unavailable".to_owned()),
+        };
+        #[cfg(not(target_os = "linux"))]
+        let pids_delta = if self.envelope.pids_enforced() {
+            return Err("worker task-limit evidence requires Linux cgroup v2".to_owned());
+        } else {
+            0
+        };
+        Ok((oom_delta, pids_delta))
+    }
+
     fn oom_delta(&self) -> Result<u64, String> {
-        let after = rabs_sandbox::cgroup_envelope::oom_kill_count(&self.envelope)
+        let after = self
+            .event_count("memory.events", "oom_kill")
             .map_err(|error| format!("cannot verify worker OOM count: {error}"))?;
         after.checked_sub(self.baseline_oom_kills).ok_or_else(|| {
             format!(
@@ -945,6 +1130,9 @@ impl AttemptCgroupGuard {
 
 impl Drop for AttemptCgroupGuard {
     fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        let notes = self.cleanup_pin.cleanup();
+        #[cfg(not(target_os = "linux"))]
         let notes = rabs_sandbox::cgroup_envelope::cleanup_best_effort(&self.envelope);
         if !notes.is_empty() {
             eprintln!(
@@ -1107,8 +1295,7 @@ fn cgroup_memory_available_mib(
                 // not an atomic snapshot; clamp racy counters to the observed
                 // charge. Missing reclaimability evidence remains unknown.
                 let working_set_estimate = used.saturating_sub(reclaimable.min(used));
-                available =
-                    available.min(limit.saturating_sub(working_set_estimate) / (1 << 20));
+                available = available.min(limit.saturating_sub(working_set_estimate) / (1 << 20));
             }
             // The actual hierarchy root has no memory.max. A namespaced
             // mount root can have one, so read it before allowing this case.
@@ -2058,8 +2245,8 @@ fn execute_canonical_inner(
         }
     };
 
-    // Managed process-group execution (G006) with concurrent bounded G007 drains.
-    let mut command = command_for(&launch);
+    // Preserve the captured stdin until the final, possibly cgroup-wrapped
+    // command is built. The trampoline never consumes the caller's input.
     let stdin = match captured_stdin
         .as_mut()
         .map(|input| input.take_stdio(&|| control.reason().is_some()))
@@ -2071,10 +2258,6 @@ fn execute_canonical_inner(
             return exec_error(request.request_id);
         }
     };
-    command
-        .stdin(stdin)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
     let attribution = Attribution {
         attempt: Some(request.request_id.to_string()),
         ..Attribution::default()
@@ -2191,7 +2374,7 @@ fn execute_canonical_inner(
     let mut attempt_cgroup = match configured_cgroup_envelope() {
         Ok(None) => None,
         Ok(Some(requested)) => {
-            let setup = rabs_sandbox::cgroup_envelope::probe_delegation()
+            let setup = rabs_sandbox::cgroup_envelope::probe_delegation_for(&requested)
                 .map_err(|error| error.to_string())
                 .and_then(|delegation| {
                     static NEXT_CGROUP_ATTEMPT: std::sync::atomic::AtomicU64 =
@@ -2261,8 +2444,52 @@ fn execute_canonical_inner(
             return exec_error(request.request_id);
         }
     };
+    #[cfg(target_os = "linux")]
+    let (launch, mut cgroup_attachment) = {
+        let mut launch = launch;
+        let attachment = attempt_cgroup
+            .as_ref()
+            .map(|guard| {
+                let attachment = crate::root_admission::WorkerAttachment::prepare(
+                    &guard.envelope.path,
+                    capture_directory.path(),
+                )?;
+                attachment.wrap_argv(&mut launch.argv)?;
+                Ok::<_, std::io::Error>(attachment)
+            })
+            .transpose();
+        match attachment {
+            Ok(attachment) => (launch, attachment),
+            Err(error) => {
+                let cleanup_error = host_lease
+                    .take()
+                    .and_then(|lease| lease.abandon_unstarted().err());
+                let _ = control.retain_outputs(Err(format!(
+                    "cgroup startup admission refused: {error}; host lease cleanup: {cleanup_error:?}"
+                )));
+                execution.refuse_unstarted();
+                return exec_error(request.request_id);
+            }
+        }
+    };
+    if control.reason().is_some() {
+        if let Some(lease) = host_lease.take()
+            && let Err(error) = lease.abandon_unstarted()
+        {
+            let _ = control.retain_outputs(Err(format!("unstarted host lease cleanup: {error}")));
+        }
+        execution.refuse_unstarted();
+        return exec_error(request.request_id);
+    }
+    // The fresh process group belongs to the trampoline itself. Its exec of
+    // the original bwrap argv preserves that PID, all stdio and parent lifetime.
+    let mut command = command_for(&launch);
+    command
+        .stdin(stdin)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     execution.spawning();
-    let Ok(mut group) = ManagedProcessGroup::spawn_command(command, attribution) else {
+    let Ok(group) = ManagedProcessGroup::spawn_command(command, attribution) else {
         // The spawn adapter can fail after creating a child. Its error does not
         // carry complete cleanup evidence, so an armed host lease stays fenced.
         return exec_error(request.request_id);
@@ -2271,42 +2498,8 @@ fn execute_canonical_inner(
         resident_bound: EXEC_STREAM_RESIDENT_BOUND,
         spill_dir: spill_root.join(format!("attempt-{}", request.request_id)),
     };
-    if let Some(guard) = attempt_cgroup.as_ref()
-        && let Err(error) = rabs_sandbox::cgroup_envelope::attach(&guard.envelope, group.pgid())
-    {
-        let still_alive = group.leader_try_wait().ok().flatten().is_none();
-        if still_alive {
-            // Refusing to let a live process run outside an explicitly requested
-            // cgroup envelope: kill, drain, and fail closed.
-            let _ = group.signal_group(rabs_asupersync::process_groups::GroupSignal::Kill);
-            let _ = group.kill_leader();
-            let drained = group.wait_with_bounded_drain_preview(
-                &limits,
-                rabs_asupersync::stream_drain::DEFAULT_MAX_CAPTURE_BYTES,
-                None,
-                || true,
-            );
-            drop(bridge);
-            let residuals = drained.as_ref().map_or(0, |out| out.residual_group_members);
-            if let (Ok(_), Some(lease)) = (&drained, host_lease.take()) {
-                let _ = lease.finish(residuals);
-            }
-            let _ = control.retain_outputs(Err(format!(
-                "cgroup v2 attach failed on live workload: {error}"
-            )));
-            let mut result = exec_error(request.request_id);
-            result.residual_group_members = residuals;
-            return result;
-        }
-        eprintln!(
-            "{}",
-            serde_json::json!({
-                "kind": "worker-cgroup-attach-missed-fast-exit",
-                "request_id": request.request_id,
-                "error": error.to_string(),
-            })
-        );
-    }
+    #[cfg(target_os = "linux")]
+    let launched_pid = group.pgid();
     #[cfg(target_os = "linux")]
     let mut metadata_prefetch = artifacts.as_ref().and_then(|artifacts| {
         let visible = request.dependency_context.as_ref().map_or_else(
@@ -2317,7 +2510,9 @@ fn execute_canonical_inner(
     });
     // Live tails are observational only. The SAME managed wait still owns the
     // aggregate capture budget, cancellation, descendant cleanup and full spools.
-    let waited = group.wait_with_bounded_drain_preview(
+    #[cfg(target_os = "linux")]
+    let mut escaped_cgroup_descendants = false;
+    let waited = group.wait_with_bounded_drain_preview_and_cleanup(
         &limits,
         rabs_asupersync::stream_drain::DEFAULT_MAX_CAPTURE_BYTES,
         Some(control.output_observer()),
@@ -2328,12 +2523,35 @@ fn execute_canonical_inner(
             }
             control.reason().is_some()
         },
+        || {
+            #[cfg(target_os = "linux")]
+            if let Some(attachment) = cgroup_attachment.as_mut() {
+                // A setsid descendant can leave the PGID while retaining an
+                // output pipe. Close the cgroup before either drain is joined.
+                // Failure leaves the host lease armed and aborts both drains.
+                escaped_cgroup_descendants = attachment.settle()?;
+            }
+            Ok(())
+        },
     );
     drop(bridge);
     match waited {
         Ok(output) => {
-            // Ok means the leader was reaped AND both bounded drain lanes
-            // joined. Residual descendants are a separate required zero proof.
+            #[cfg(target_os = "linux")]
+            let cgroup_admission_error = if let Some(attachment) = cgroup_attachment.as_mut() {
+                match attachment.verify_admission(launched_pid, output.status.code()) {
+                    Err(error) => Some(format!("worker cgroup startup refused: {error}")),
+                    Ok(()) if escaped_cgroup_descendants => Some(
+                        "worker cgroup descendants outlived process-group completion".to_owned(),
+                    ),
+                    Ok(()) => None,
+                }
+            } else {
+                None
+            };
+            // Ok means the leader was reaped, the wider cgroup settled, AND
+            // both bounded drain lanes joined. Residual descendants are a
+            // separate required zero proof.
             // Generic wait/drain errors and unwinds never enter this release.
             if let Some(lease) = host_lease.take() {
                 if let Err(error) = lease.finish(output.residual_group_members) {
@@ -2351,9 +2569,18 @@ fn execute_canonical_inner(
                     })
                 );
             }
+            #[cfg(target_os = "linux")]
+            if let Some(error) = cgroup_admission_error {
+                // This is an infrastructure refusal after a spawn attempt,
+                // never evidence that the original execution was unstarted.
+                let _ = control.retain_outputs(Err(error));
+                let mut result = exec_error(request.request_id);
+                result.residual_group_members = output.residual_group_members;
+                return result;
+            }
             if let Some(guard) = attempt_cgroup.take() {
-                let oom_delta = match guard.oom_delta() {
-                    Ok(delta) => delta,
+                let (oom_delta, pids_delta) = match guard.resource_event_deltas() {
+                    Ok(deltas) => deltas,
                     Err(error) => {
                         let _ = control.retain_outputs(Err(error));
                         let mut result = exec_error(request.request_id);
@@ -2372,32 +2599,43 @@ fn execute_canonical_inner(
                     output.status.code(),
                     status_signal,
                     oom_delta,
+                    pids_delta,
                 );
                 drop(guard);
-                // Invariant I16: ANY kernel OOM kill inside this dedicated
-                // per-attempt cgroup (including when a child compiler such as
-                // `rustc` is SIGKILLed while outer `cargo` exits 101) is an
-                // environment event, NEVER an admitted deterministic failure
-                // or reusable artifact/target seed.
+                // Invariant I16: an OOM kill or failed task creation inside
+                // the attempt, including a stricter ancestor's pids.max,
+                // is environmental. Even a compiler that recovers and exits
+                // zero cannot offer reusable output from that interval.
                 if matches!(
                     termination,
                     rabs_sandbox::cgroup_envelope::Termination::OomKilled
+                        | rabs_sandbox::cgroup_envelope::Termination::ProcessLimitExceeded
                 ) || oom_delta > 0
                 {
+                    let (kind, reason) = if pids_delta > 0 {
+                        (
+                            "worker-cgroup-task-limit-exceeded",
+                            "worker cgroup v2 task limit prevented process or thread creation (I16)",
+                        )
+                    } else {
+                        (
+                            "worker-cgroup-oom-killed",
+                            "worker cgroup v2 memory envelope OOM-killed workload (I16)",
+                        )
+                    };
                     eprintln!(
                         "{}",
                         serde_json::json!({
-                            "kind": "worker-cgroup-oom-killed",
+                            "kind": kind,
                             "request_id": request.request_id,
                             "exit_code": output.status.code(),
                             "signal": status_signal,
                             "oom_delta": oom_delta,
+                            "pids_delta": pids_delta,
                             "residual_group_members": output.residual_group_members,
                         })
                     );
-                    let _ = control.retain_outputs(Err(
-                        "worker cgroup v2 memory envelope OOM-killed workload (I16)".to_owned(),
-                    ));
+                    let _ = control.retain_outputs(Err(reason.to_owned()));
                     let mut result = exec_error(request.request_id);
                     result.residual_group_members = output.residual_group_members;
                     return result;
@@ -2771,9 +3009,7 @@ mod tests {
             Some(2560)
         );
         assert_eq!(
-            cgroup_reclaimable_file_bytes(
-                "inactive_file 1\nfile_dirty 2\nfile_writeback 3\n"
-            ),
+            cgroup_reclaimable_file_bytes("inactive_file 1\nfile_dirty 2\nfile_writeback 3\n"),
             Some(0)
         );
         for invalid in [
@@ -2953,7 +3189,10 @@ mod tests {
 
         std::fs::create_dir(&path).unwrap();
         assert!(AttemptCgroupGuard::arm(envelope.clone(), 1).is_err());
-        assert!(!path.exists(), "failed baseline must retire the empty group");
+        assert!(
+            !path.exists(),
+            "failed baseline must retire the empty group"
+        );
 
         std::fs::create_dir(&path).unwrap();
         let events = path.join("memory.events");
@@ -2974,17 +3213,20 @@ mod tests {
 
     #[test]
     fn parse_cgroup_envelope_env_validates_strictly_without_silent_fallback() {
-        assert_eq!(parse_cgroup_envelope_env(None, None), Ok(None));
-        assert_eq!(parse_cgroup_envelope_env(Some(""), Some("  ")), Ok(None));
+        assert_eq!(parse_cgroup_envelope_env(None, None, None), Ok(None));
+        assert_eq!(
+            parse_cgroup_envelope_env(Some(""), Some("  "), None),
+            Ok(None)
+        );
 
-        let mem_only = parse_cgroup_envelope_env(Some("268435456"), None)
+        let mem_only = parse_cgroup_envelope_env(Some("268435456"), None, None)
             .unwrap()
             .expect("memory envelope");
         assert_eq!(mem_only.memory_max_bytes, Some(268_435_456));
         assert_eq!(mem_only.memory_swap_max_bytes, Some(0));
         assert_eq!(mem_only.cpu_weight, None);
 
-        let both = parse_cgroup_envelope_env(Some("1048576"), Some("500"))
+        let both = parse_cgroup_envelope_env(Some("1048576"), Some("500"), None)
             .unwrap()
             .expect("full envelope");
         assert_eq!(both.memory_max_bytes, Some(1_048_576));
@@ -2999,10 +3241,193 @@ mod tests {
             (None, Some("-5")),
         ] {
             assert!(
-                parse_cgroup_envelope_env(mem, cpu).is_err(),
+                parse_cgroup_envelope_env(mem, cpu, None).is_err(),
                 "invalid envelope ({mem:?}, {cpu:?}) must fail closed"
             );
         }
+    }
+
+    #[test]
+    fn parse_worker_pids_max_is_opt_in_finite_and_canonical() {
+        let pids = parse_cgroup_envelope_env(None, None, Some("32"))
+            .unwrap()
+            .expect("task-only envelope");
+        assert_eq!(pids.pids_max, Some(32));
+        assert_eq!(pids.memory_max_bytes, None);
+        assert_eq!(pids.cpu_weight, None);
+        assert_eq!(
+            parse_cgroup_envelope_env(None, None, Some("1"))
+                .unwrap()
+                .unwrap()
+                .pids_max,
+            Some(1)
+        );
+        let all = parse_cgroup_envelope_env(Some("1048576"), Some("500"), Some("64"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(all.memory_max_bytes, Some(1_048_576));
+        assert_eq!(all.cpu_weight, Some(500));
+        assert_eq!(all.pids_max, Some(64));
+        for invalid in [
+            "",
+            " ",
+            "0",
+            "00",
+            "01",
+            "+1",
+            "-1",
+            " 32",
+            "32 ",
+            "32\n",
+            "max",
+            "1.5",
+            "9223372036854775808",
+            "18446744073709551616",
+        ] {
+            assert!(
+                parse_cgroup_envelope_env(None, None, Some(invalid)).is_err(),
+                "{invalid:?} must not disable or weaken a requested task limit"
+            );
+        }
+    }
+
+    // These are ordinary private directories used to exercise real descriptor
+    // identity checks and kernel-record parsing, not a live kernel quota proof.
+    #[cfg(target_os = "linux")]
+    fn pids_evidence_fixture(
+        parent_limit: &str,
+    ) -> (
+        tempfile::TempDir,
+        AttemptPidsEvidence,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ) {
+        use crate::root_admission::CgroupControl;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let hierarchy = temporary.path().join("hierarchy");
+        let parent = hierarchy.join("parent");
+        let leaf = parent.join("attempt");
+        std::fs::create_dir_all(&leaf).unwrap();
+        std::fs::write(leaf.join("pids.max"), "32\n").unwrap();
+        std::fs::write(leaf.join("pids.events"), "max 3\n").unwrap();
+        std::fs::write(parent.join("pids.max"), parent_limit).unwrap();
+        std::fs::write(parent.join("pids.events"), "max 7\n").unwrap();
+        let leaf_control = CgroupControl::fixture(&leaf).unwrap();
+        let parent_control = CgroupControl::fixture(&parent).unwrap();
+        let leaf_before = sample_pids_control(|name| leaf_control.read_control(name)).unwrap();
+        let parent_before = sample_pids_control(|name| parent_control.read_control(name)).unwrap();
+        let evidence = AttemptPidsEvidence {
+            ancestors: vec![(leaf_control, leaf_before), (parent_control, parent_before)],
+            hierarchy_root: CgroupControl::fixture(&hierarchy).unwrap(),
+        };
+        (temporary, evidence, leaf, parent, hierarchy)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pids_evidence_detects_leaf_and_ancestor_exhaustion_independently() {
+        for ancestor_limit in [false, true] {
+            let (_temporary, evidence, leaf, parent, _hierarchy) = pids_evidence_fixture("128");
+            assert_eq!(evidence.delta(), Ok(0));
+            if ancestor_limit {
+                std::fs::write(parent.join("pids.events"), "max 9\n").unwrap();
+                // Modern default v2 may leave the forking leaf unchanged.
+                assert_eq!(
+                    std::fs::read_to_string(leaf.join("pids.events")).unwrap(),
+                    "max 3\n"
+                );
+            } else {
+                std::fs::write(leaf.join("pids.events"), "max 5\n").unwrap();
+                // pids_localevents can report only the forking leaf.
+                assert_eq!(
+                    std::fs::read_to_string(parent.join("pids.events")).unwrap(),
+                    "max 7\n"
+                );
+            }
+            assert_eq!(evidence.delta(), Ok(2));
+        }
+        let (_temporary, evidence, leaf, parent, _hierarchy) = pids_evidence_fixture("128");
+        std::fs::write(leaf.join("pids.events"), "max 5\n").unwrap();
+        std::fs::write(parent.join("pids.events"), "max 9\n").unwrap();
+        assert_eq!(
+            evidence.delta(),
+            Ok(2),
+            "one event must not be counted once per ancestor"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pids_evidence_refuses_missing_malformed_and_regressed_ancestor_counts() {
+        for invalid in [
+            "max 6\n",
+            "other 0\n",
+            "max 7\nmax 7\n",
+            "max 18446744073709551616\n",
+        ] {
+            let (_temporary, evidence, _leaf, parent, _hierarchy) = pids_evidence_fixture("128");
+            std::fs::write(parent.join("pids.events"), invalid).unwrap();
+            assert!(evidence.delta().is_err(), "{invalid:?}");
+        }
+        let (_temporary, evidence, _leaf, parent, _hierarchy) = pids_evidence_fixture("128");
+        std::fs::rename(parent.join("pids.events"), parent.join("prior-events")).unwrap();
+        assert!(
+            evidence.delta().is_err(),
+            "missing evidence must never become a zero delta"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pids_evidence_refuses_bound_changes_hidden_roots_and_replaced_directories() {
+        for replacement in ["max", "0", "256"] {
+            let (_temporary, evidence, _leaf, parent, _hierarchy) = pids_evidence_fixture("128");
+            std::fs::write(parent.join("pids.max"), replacement).unwrap();
+            assert!(evidence.delta().is_err(), "{replacement:?}");
+        }
+        let (_temporary, evidence, _leaf, parent, _hierarchy) = pids_evidence_fixture("max");
+        std::fs::write(parent.join("pids.max"), "128").unwrap();
+        assert!(
+            evidence.delta().is_err(),
+            "new finite ancestor invalidates the baseline"
+        );
+
+        let (_temporary, evidence, _leaf, _parent, hierarchy) = pids_evidence_fixture("128");
+        std::fs::write(hierarchy.join("pids.max"), "max").unwrap();
+        assert!(
+            evidence.delta().is_err(),
+            "a visible root with pids.max hides real ancestors"
+        );
+
+        let (_temporary, evidence, leaf, parent, _hierarchy) = pids_evidence_fixture("128");
+        std::fs::rename(&leaf, parent.join("retired-attempt")).unwrap();
+        std::fs::create_dir(&leaf).unwrap();
+        std::fs::write(leaf.join("pids.max"), "32\n").unwrap();
+        std::fs::write(leaf.join("pids.events"), "max 3\n").unwrap();
+        assert!(
+            evidence.delta().is_err(),
+            "replacement counters do not belong to this attempt"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pids_sample_requires_events_for_finite_limits_and_preserves_unlimited_bounds() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path();
+        std::fs::write(path.join("pids.max"), "32").unwrap();
+        assert!(sample_pids_control(|name| std::fs::read_to_string(path.join(name))).is_err());
+        std::fs::write(path.join("pids.max"), "max").unwrap();
+        let before = sample_pids_control(|name| std::fs::read_to_string(path.join(name))).unwrap();
+        assert_eq!(before.limit, None);
+        assert_eq!(before.max_events, 0);
+        std::fs::write(path.join("pids.max"), "0").unwrap();
+        std::fs::write(path.join("pids.events"), "max 0\n").unwrap();
+        let after = sample_pids_control(|name| std::fs::read_to_string(path.join(name))).unwrap();
+        assert_eq!(after.limit, Some(0));
+        assert!(after.delta_since(before).is_err());
     }
 
     #[cfg(target_os = "linux")]

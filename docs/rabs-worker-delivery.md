@@ -657,6 +657,35 @@ seal still run. Compilation, result publication and Cargo target-state policies
 retain their existing checks. This is input materialization reuse and grants no
 additional action-cache eligibility.
 
+### Enforce a task limit for each worker attempt
+
+Set `RABS_WORKER_PIDS_MAX=512` in the worker process or service environment to
+enforce a Linux cgroup v2 `pids.max` for each canonical execution attempt.
+The limit counts **tasks: processes and their threads**, including sandbox
+supervision. Choose room for the compiler's threads and subprocesses.
+The value must be a finite, positive decimal integer with no signs, spaces or
+leading zeros. Zero, `max`, malformed values and host-kernel limits that cannot
+be applied refuse execution. Leaving the variable unset preserves the existing
+behavior. It can be combined with `RABS_WORKER_MEMORY_MAX_BYTES` and
+`RABS_WORKER_CPU_WEIGHT`.
+
+The worker requires a writable delegation with the `pids` controller, verifies
+the exact limit by kernel read-back, and attaches its single-process trampoline
+before entering the sandbox or starting compiler descendants. The requested
+limit is mandatory; an unavailable controller cannot silently run the job
+without it.
+
+Task-limit accounting requires the complete cgroup v2 hierarchy to be visible.
+A namespace or restricted mount that hides real ancestors refuses this mode.
+The worker pins the attempt and visible ancestor identities, checks that their
+limits remain stable, and compares the attempt's and every finite ancestor's
+`pids.events` before and after execution. Missing, incomplete, regressed or
+changed evidence refuses reusable output. Any observed limit event is an
+environment failure, even when the compiler recovers and exits zero; it cannot
+publish a deterministic compiler failure, reusable artifacts or a target seed.
+A shared ancestor's counter can also advance because of another workload, so
+that ambiguous interval is refused conservatively.
+
 ### Share a CPU budget between workers on the same host
 
 Separate worker processes can serve different coordinators or worker-pool slots

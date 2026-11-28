@@ -770,6 +770,18 @@ fn main() {
         println!("{info}");
         return;
     }
+    #[cfg(target_os = "linux")]
+    {
+        let mut args = std::env::args_os().skip(1);
+        if args
+            .next()
+            .is_some_and(|arg| arg == rabs_wkr::root_admission::WORKER_ATTACH_ARG)
+        {
+            // No runtime or background thread exists yet. This same process
+            // joins its pinned cgroup before exec can enter bubblewrap.
+            rabs_wkr::root_admission::worker_attach_main_entry(args.collect());
+        }
+    }
     // Preserve native path bytes for this operator mode. It owns no worker
     // incarnation or execution journal, and cannot run beside a supervisor
     // holding the configured durable cache's ordinary exclusive lock.
@@ -1194,12 +1206,12 @@ async fn wait_for_worker_admission<S: AsyncRead + AsyncWrite + Unpin>(
                 }
                 let disk_requested =
                     value.get("report_free_disk_mib") == Some(&serde_json::Value::Bool(true));
-                let resources_requested =
-                    value.get("report_resource_pressure_v1") == Some(&serde_json::Value::Bool(true));
+                let resources_requested = value.get("report_resource_pressure_v1")
+                    == Some(&serde_json::Value::Bool(true));
                 if value.as_object().is_none_or(|object| {
-                    object.len() != 3 + usize::from(disk_requested) + usize::from(resources_requested)
-                })
-                {
+                    object.len()
+                        != 3 + usize::from(disk_requested) + usize::from(resources_requested)
+                }) {
                     return Err("invalid worker standby-ping fields".to_owned());
                 }
                 let version = value["version"]
@@ -1738,7 +1750,9 @@ impl PendingOutput {
     #[cfg(test)]
     fn read_frame(&mut self, value: &serde_json::Value) -> Result<String, String> {
         let (chunk, frame) = self.prepare_read_frame(value)?;
-        chunk.read_frame(frame).map_err(|error| format!("output read: {error}"))
+        chunk
+            .read_frame(frame)
+            .map_err(|error| format!("output read: {error}"))
     }
 
     fn prepare_read_frame(
@@ -1777,9 +1791,12 @@ impl PendingOutput {
         let chunk = stream
             .prepare_chunk(offset, max_bytes)
             .map_err(|error| format!("output read: {error}"))?;
-        Ok((chunk, serde_json::json!({
-            "kind": "output-chunk", "request_id": self.identity.request_id, "stream": name,
-        })))
+        Ok((
+            chunk,
+            serde_json::json!({
+                "kind": "output-chunk", "request_id": self.identity.request_id, "stream": name,
+            }),
+        ))
     }
 }
 
@@ -1842,7 +1859,10 @@ impl ResultRangeTask {
                     }));
                     let fatal = outcome.is_err();
                     let result = match outcome {
-                        Ok(response) => Ok(ResultRangeReply { request_id, response }),
+                        Ok(response) => Ok(ResultRangeReply {
+                            request_id,
+                            response,
+                        }),
                         Err(_) => Err("result range filesystem worker panicked".to_owned()),
                     };
                     let wake = {
@@ -1864,10 +1884,7 @@ impl ResultRangeTask {
         Ok(())
     }
 
-    fn submit(
-        &mut self,
-        (chunk, frame): (PreparedChunk, serde_json::Value),
-    ) -> Result<(), String> {
+    fn submit(&mut self, (chunk, frame): (PreparedChunk, serde_json::Value)) -> Result<(), String> {
         if self.pending {
             return Err("result range operation pending".to_owned());
         }
@@ -1881,8 +1898,17 @@ impl ResultRangeTask {
             self.start_worker(ResultRangeJob::read)
                 .map_err(|error| format!("start result range filesystem worker: {error}"))?;
         }
-        let job = ResultRangeJob { request_id, chunk, frame };
-        match self.sender.as_ref().expect("range worker started").try_send(job) {
+        let job = ResultRangeJob {
+            request_id,
+            chunk,
+            frame,
+        };
+        match self
+            .sender
+            .as_ref()
+            .expect("range worker started")
+            .try_send(job)
+        {
             Ok(()) => {
                 self.pending = true;
                 Ok(())
@@ -1894,19 +1920,21 @@ impl ResultRangeTask {
         }
     }
 
-    fn poll_completion(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<ResultRangeReply, String>> {
+    fn poll_completion(&mut self, cx: &mut Context<'_>) -> Poll<Result<ResultRangeReply, String>> {
         if !self.pending {
             return Poll::Pending;
         }
         let result = {
-            let mut shared =
-                self.completion.lock().unwrap_or_else(|error| error.into_inner());
+            let mut shared = self
+                .completion
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
             let result = shared.result.take();
             if result.is_none()
-                && shared.waker.as_ref().is_none_or(|waker| !waker.will_wake(cx.waker()))
+                && shared
+                    .waker
+                    .as_ref()
+                    .is_none_or(|waker| !waker.will_wake(cx.waker()))
             {
                 shared.waker = Some(cx.waker().clone());
             }
@@ -1918,7 +1946,11 @@ impl ResultRangeTask {
                 self.failed |= result.is_err();
                 Poll::Ready(result)
             }
-            None if self.thread.as_ref().is_some_and(std::thread::JoinHandle::is_finished) => {
+            None if self
+                .thread
+                .as_ref()
+                .is_some_and(std::thread::JoinHandle::is_finished) =>
+            {
                 self.pending = false;
                 self.failed = true;
                 Poll::Ready(Err("result range filesystem worker exited".to_owned()))
@@ -1934,7 +1966,8 @@ impl ResultRangeTask {
 
 impl Drop for ResultRangeTask {
     fn drop(&mut self) {
-        self.stopped.store(true, std::sync::atomic::Ordering::Release);
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::Release);
         drop(self.sender.take());
         if let Some(thread) = self.thread.take() {
             // Kernel filesystem I/O is not cancellable. Keep its descriptor
@@ -4446,7 +4479,10 @@ mod tests {
                 assert_eq!(reply["kind"], "standby-pong");
                 assert_eq!(reply["version"], worker_standby::VERSION);
                 assert_eq!(reply["sequence"], index + 1);
-                assert_eq!(reply.get("free_disk_mib").is_some(), index == 1 || index == 3);
+                assert_eq!(
+                    reply.get("free_disk_mib").is_some(),
+                    index == 1 || index == 3
+                );
                 assert_eq!(reply["load_x100"], 10);
                 for field in [
                     "memory_available_mib",

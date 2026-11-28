@@ -489,12 +489,7 @@ async fn selected_destination_symlink_still_refuses_without_pruning_the_journal(
 fn prepared_suitability_session(
     local: &Path,
 ) -> (tempfile::TempDir, RecoverySession, TransferPipeline) {
-    prepared_suitability_session_for(
-        local,
-        None,
-        "fixture-suitability",
-        &[PathBuf::from("doc")],
-    )
+    prepared_suitability_session_for(local, None, "fixture-suitability", &[PathBuf::from("doc")])
 }
 
 fn prepared_suitability_session_for(
@@ -518,13 +513,9 @@ fn prepared_suitability_session_for(
         tools: Vec::new(),
         remote_base: None,
     };
-    let writer = DurableLeaseWriter::create_in(
-        &directory.path().join("journals"),
-        command,
-        true,
-        false,
-    )
-    .unwrap();
+    let writer =
+        DurableLeaseWriter::create_in(&directory.path().join("journals"), command, true, false)
+            .unwrap();
     writer.admit(41, &worker.id).unwrap();
     let identity = uuid::Uuid::new_v4().simple().to_string();
     let remote = "/data/projects/publication-suitability".to_owned();
@@ -1424,7 +1415,10 @@ async fn publication_suitability_refuses_known_native_and_job_destination_ancest
             assert_eq!(calls.load(Ordering::SeqCst), 0);
             assert_suitability_preserved(&session, &before_recipe, &before_disk);
             assert_eq!(std::fs::symlink_metadata(&nested).unwrap().ino(), inode);
-            assert_eq!(std::fs::read(outside.join("sentinel")).unwrap(), b"untouched");
+            assert_eq!(
+                std::fs::read(outside.join("sentinel")).unwrap(),
+                b"untouched"
+            );
             assert!(find_probe_files(&local).is_empty());
             assert!(find_probe_files(&outside).is_empty());
         }
@@ -1481,7 +1475,11 @@ async fn publication_suitability_probes_only_declared_nested_prefixes_once() {
     std::fs::create_dir_all(&existing).unwrap();
     let local = root.path().join("caller-symlink");
     symlink(&physical, &local).unwrap();
-    symlink(root.path().join("unrelated-missing"), local.join("unrelated")).unwrap();
+    symlink(
+        root.path().join("unrelated-missing"),
+        local.join("unrelated"),
+    )
+    .unwrap();
     let (_directory, mut session, _pipeline) = prepared_suitability_session_for(
         &local,
         Some(CompilationKind::Gcc),
@@ -1515,7 +1513,11 @@ async fn publication_suitability_probes_only_declared_nested_prefixes_once() {
         .await
         .unwrap();
     let observed = observed.lock().unwrap();
-    assert_eq!(observed.len(), 2, "shared missing suffixes need only one probe");
+    assert_eq!(
+        observed.len(),
+        2,
+        "shared missing suffixes need only one probe"
+    );
     assert_eq!(
         observed.iter().cloned().collect::<BTreeSet<_>>(),
         BTreeSet::from([
@@ -1524,7 +1526,11 @@ async fn publication_suitability_probes_only_declared_nested_prefixes_once() {
         ])
     );
     assert!(!existing.join("nested").exists());
-    assert!(std::fs::symlink_metadata(local.join("unrelated")).unwrap().is_symlink());
+    assert!(
+        std::fs::symlink_metadata(local.join("unrelated"))
+            .unwrap()
+            .is_symlink()
+    );
     assert!(find_probe_files(&physical).is_empty());
     assert!(find_probe_files(&existing).is_empty());
     assert_suitability_preserved(&session, &before_recipe, &before_disk);
@@ -1630,7 +1636,10 @@ async fn publication_suitability_refuses_protected_native_and_job_parents_before
             "native={native}: the actual permission error must survive: {error:#}"
         );
         assert_suitability_preserved(&session, &before_recipe, &before_disk);
-        assert_eq!(std::fs::read(parent.join("sentinel")).unwrap(), b"untouched");
+        assert_eq!(
+            std::fs::read(parent.join("sentinel")).unwrap(),
+            b"untouched"
+        );
         assert!(find_probe_files(&local).is_empty());
         assert!(find_probe_files(&parent).is_empty());
         session.verify_publication_suitability().await.unwrap();
@@ -1694,7 +1703,10 @@ async fn publication_suitability_preserves_changed_nested_probes_and_parents() {
             "mode" => {
                 let probes = find_probe_files(&parent);
                 assert_eq!(probes.len(), 1);
-                assert_eq!(std::fs::metadata(&probes[0]).unwrap().mode() & 0o7777, 0o644);
+                assert_eq!(
+                    std::fs::metadata(&probes[0]).unwrap().mode() & 0o7777,
+                    0o644
+                );
             }
             "file" => {
                 let probes = find_probe_files(&parent);
@@ -1703,7 +1715,10 @@ async fn publication_suitability_preserves_changed_nested_probes_and_parents() {
                 assert!(displaced.is_file());
             }
             "parent" => {
-                assert_eq!(std::fs::read(parent.join("unowned-entry")).unwrap(), b"keep");
+                assert_eq!(
+                    std::fs::read(parent.join("unowned-entry")).unwrap(),
+                    b"keep"
+                );
                 assert_eq!(find_probe_files(&displaced).len(), 1);
             }
             _ => unreachable!(),
@@ -1751,7 +1766,10 @@ async fn publication_suitability_rechecks_earlier_destinations_after_later_probe
         let error = session
             .verify_publication_suitability_with(uid, move |probe| {
                 let parent = probe.parent().unwrap();
-                observed_for_obs.lock().unwrap().insert(parent.to_path_buf());
+                observed_for_obs
+                    .lock()
+                    .unwrap()
+                    .insert(parent.to_path_buf());
                 if parent == last_for_obs {
                     std::fs::rename(&first_for_obs, &displaced_for_obs)?;
                     if replacement == "symlink" {
@@ -1786,7 +1804,10 @@ async fn publication_suitability_rechecks_earlier_destinations_after_later_probe
             std::fs::read(displaced.join("program")).unwrap(),
             b"previous output"
         );
-        assert_eq!(std::fs::read(outside.join("sentinel")).unwrap(), b"untouched");
+        assert_eq!(
+            std::fs::read(outside.join("sentinel")).unwrap(),
+            b"untouched"
+        );
         if replacement == "symlink" {
             assert!(std::fs::symlink_metadata(&first).unwrap().is_symlink());
         } else {

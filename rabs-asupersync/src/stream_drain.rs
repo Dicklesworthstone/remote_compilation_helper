@@ -36,9 +36,12 @@
 //! failures while the compiler is alive. Storage exhaustion, quota exhaustion,
 //! or thread startup failure stops execution and returns an error after cleanup;
 //! incomplete output is never represented by a successful `DrainedOutput`.
+//! On Unix, monitored lanes own nonblocking pipe readers. If process cleanup
+//! cannot close every writer, their owner can abort capture and still join both
+//! threads; that path always returns a failure, never partial successful output.
 //! The standalone `spawn_lanes` primitive retains its caller-supervised contract.
 //!
-//! Safety posture: pure `std`, no `unsafe`, no allocation growth tied to
+//! Safety posture: safe `std`/`rustix`, no `unsafe`, no allocation growth tied to
 //! input volume (one fixed 64 KiB read buffer plus the bounded resident
 //! vector per lane).
 
@@ -58,6 +61,12 @@ use std::sync::{Arc, Mutex};
 /// bounded resident vector. 64 KiB amortizes syscalls without approaching
 /// any plausible resident bound from below.
 const READ_CHUNK: usize = 64 * 1024;
+
+/// Bound idle-pipe cancellation latency without spinning. The owner unparks
+/// both readers on explicit abort; ordinary sibling failures need at most this
+/// interval before an idle reader observes the shared failure.
+#[cfg(unix)]
+const PIPE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// Default aggregate stdout + stderr capture budget for managed execution.
 /// This includes resident prefixes and spill tails, not just bytes on disk.
@@ -127,7 +136,8 @@ pub enum DrainFailure {
     },
     /// A stream could not be read, retained, or assigned a drain thread.
     Io {
-        /// The affected stream's fixed spill name.
+        /// The affected stream's fixed spill name, or `process-cleanup` when
+        /// the owning process cannot establish complete writer cleanup.
         stream: &'static str,
         /// Original operating-system error classification.
         kind: io::ErrorKind,
@@ -503,6 +513,50 @@ pub type LaneHandle = std::thread::JoinHandle<io::Result<LaneDrain>>;
 
 type LaneJob = Box<dyn FnOnce() -> io::Result<LaneDrain> + Send>;
 
+/// Only managed child pipes use this adapter. Standalone readers keep their
+/// ordinary `Read` contract, while a failed managed capture can stop even when
+/// an escaped descendant keeps an otherwise idle write descriptor open.
+#[cfg(unix)]
+struct InterruptiblePipe<R> {
+    reader: R,
+    control: DrainControl,
+}
+
+#[cfg(unix)]
+impl<R: Read> Read for InterruptiblePipe<R> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if let Some(error) = self.control.error() {
+                return Err(error);
+            }
+            match self.reader.read(bytes) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::park_timeout(PIPE_POLL_INTERVAL);
+                }
+                result => return result,
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn monitored_pipe<R: Read + std::os::fd::AsFd + Send + 'static>(
+    reader: R,
+    control: DrainControl,
+) -> io::Result<Box<dyn Read + Send>> {
+    let flags = rustix::fs::fcntl_getfl(&reader)?;
+    rustix::fs::fcntl_setfl(&reader, flags | rustix::fs::OFlags::NONBLOCK)?;
+    Ok(Box::new(InterruptiblePipe { reader, control }))
+}
+
+#[cfg(not(unix))]
+fn monitored_pipe<R: Read + Send + 'static>(
+    reader: R,
+    _control: DrainControl,
+) -> io::Result<Box<dyn Read + Send>> {
+    Ok(Box::new(reader))
+}
+
 fn monitored_lane<R: Read>(
     reader: R,
     limits: DrainLimits,
@@ -612,7 +666,18 @@ impl MonitoredLanes {
         control: DrainControl,
         mut spawn: impl FnMut(&'static str, LaneJob) -> io::Result<LaneHandle>,
     ) -> Self {
-        let mut start = |reader: Box<dyn Read + Send>, name| {
+        let mut start = |reader: io::Result<Box<dyn Read + Send>>, name| {
+            let reader = match reader {
+                Ok(reader) => reader,
+                Err(error) => {
+                    control.record(DrainFailure::Io {
+                        stream: name,
+                        kind: error.kind(),
+                        detail: error.to_string(),
+                    });
+                    return None;
+                }
+            };
             let lane_control = control.clone();
             let limits = limits.clone();
             let job: LaneJob =
@@ -632,11 +697,11 @@ impl MonitoredLanes {
         let stdout = child
             .stdout
             .take()
-            .and_then(|reader| start(Box::new(reader), "stdout.spill"));
+            .and_then(|reader| start(monitored_pipe(reader, control.clone()), "stdout.spill"));
         let stderr = child
             .stderr
             .take()
-            .and_then(|reader| start(Box::new(reader), "stderr.spill"));
+            .and_then(|reader| start(monitored_pipe(reader, control.clone()), "stderr.spill"));
         Self {
             stdout,
             stderr,
@@ -646,6 +711,25 @@ impl MonitoredLanes {
 
     pub(crate) fn failed(&self) -> bool {
         self.control.failed()
+    }
+
+    /// Record failed process cleanup before joining. On Unix, both owned pipe
+    /// readers wake even if a surviving writer never produces another byte.
+    /// The first capture failure wins, and every started thread must still join.
+    pub(crate) fn abort(&self, error: io::Error) {
+        let failure = error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<DrainFailure>())
+            .cloned()
+            .unwrap_or_else(|| DrainFailure::Io {
+                stream: "process-cleanup",
+                kind: error.kind(),
+                detail: error.to_string(),
+            });
+        self.control.record(failure);
+        for lane in [&self.stdout, &self.stderr].into_iter().flatten() {
+            lane.thread().unpark();
+        }
     }
 
     /// Call only after process cleanup. Evaluate BOTH joins before propagating
@@ -967,6 +1051,209 @@ mod tests {
                 .contains("thread exhaustion")
         );
         assert!(joined.load(Ordering::Acquire), "started lane was detached");
+    }
+
+    #[cfg(unix)]
+    struct PipeCaptureFixture {
+        child: Child,
+        lanes: Option<MonitoredLanes>,
+    }
+
+    #[cfg(unix)]
+    impl PipeCaptureFixture {
+        fn join_while_writer_lives(&mut self) -> io::Result<(LaneDrain, LaneDrain)> {
+            let lanes = self.lanes.take().unwrap();
+            let (send, receive) = std::sync::mpsc::sync_channel(1);
+            let joiner = std::thread::spawn(move || {
+                send.send(lanes.join()).unwrap();
+            });
+            let outcome = receive.recv_timeout(std::time::Duration::from_secs(2));
+            if outcome.is_err() {
+                // A regression must fail without leaving a blocked joiner or
+                // its two lane threads behind. Closing this owned writer
+                // provides the old blocking-read implementation's EOF escape.
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+            joiner.join().unwrap();
+            outcome.expect("failed capture must join while the idle writer remains alive")
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for PipeCaptureFixture {
+        fn drop(&mut self) {
+            if let Some(lanes) = &self.lanes {
+                lanes.abort(io::Error::other("test capture owner stopped"));
+            }
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            if let Some(lanes) = self.lanes.take() {
+                let _ = lanes.join();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn observed_live_bytes(path: &std::path::Path, expected: &[u8]) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if std::fs::read(path).is_ok_and(|bytes| bytes == expected) {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn monitored_abort_joins_both_idle_pipes_without_reporting_partial_success() {
+        let root = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let stdout_path = root.path().join("live-stdout");
+        let stderr_path = root.path().join("live-stderr");
+        let files = LiveOutputFiles::new(
+            File::create(&stdout_path).unwrap(),
+            File::create(&stderr_path).unwrap(),
+        )
+        .unwrap();
+        let limits = DrainLimits {
+            resident_bound: 1,
+            spill_dir: root.path().join("capture"),
+        };
+        let mut child = Command::new("sh")
+            .args([
+                "-c",
+                "printf before-out; printf before-err >&2; exec sleep 30",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let lanes = MonitoredLanes::spawn_live_files(&mut child, &limits, 64, files);
+        let mut fixture = PipeCaptureFixture {
+            child,
+            lanes: Some(lanes),
+        };
+        assert!(observed_live_bytes(&stdout_path, b"before-out"));
+        assert!(observed_live_bytes(&stderr_path, b"before-err"));
+        std::thread::sleep(PIPE_POLL_INTERVAL * 2);
+        fixture.lanes.as_ref().unwrap().abort(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "cannot stop escaped writer",
+        ));
+        let error = fixture.join_while_writer_lives().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("cannot stop escaped writer"));
+        assert!(fixture.child.try_wait().unwrap().is_none());
+        assert_eq!(std::fs::read(&stdout_path).unwrap(), b"before-out");
+        assert_eq!(std::fs::read(&stderr_path).unwrap(), b"before-err");
+        assert_eq!(
+            std::fs::read(limits.spill_dir.join("stdout.spill")).unwrap(),
+            b"efore-out"
+        );
+        assert_eq!(
+            std::fs::read(limits.spill_dir.join("stderr.spill")).unwrap(),
+            b"efore-err"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn monitored_quota_failure_wakes_idle_sibling_and_keeps_first_failure() {
+        let (_root, limits) = temp_limits("idle-sibling", 1);
+        let mut child = Command::new("sh")
+            .args(["-c", "printf too-much-output; exec sleep 30"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let lanes = MonitoredLanes::spawn(&mut child, &limits, 1);
+        let mut fixture = PipeCaptureFixture {
+            child,
+            lanes: Some(lanes),
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !fixture.lanes.as_ref().unwrap().failed() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "quota failure was not observed"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        fixture
+            .lanes
+            .as_ref()
+            .unwrap()
+            .abort(io::Error::other("later cleanup error"));
+        let error = fixture.join_while_writer_lives().unwrap_err();
+        assert!(matches!(
+            error
+                .get_ref()
+                .and_then(|error| error.downcast_ref::<DrainFailure>()),
+            Some(DrainFailure::OutputLimitExceeded { maximum: 1 })
+        ));
+        assert!(fixture.child.try_wait().unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn monitored_nonblocking_pipes_keep_complete_output_across_idle_gaps() {
+        let root = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let stdout_path = root.path().join("live-stdout");
+        let stderr_path = root.path().join("live-stderr");
+        let files = LiveOutputFiles::new(
+            File::create(&stdout_path).unwrap(),
+            File::create(&stderr_path).unwrap(),
+        )
+        .unwrap();
+        let limits = DrainLimits {
+            resident_bound: 1,
+            spill_dir: root.path().join("capture"),
+        };
+        let mut child = Command::new("sh")
+            .args([
+                "-c",
+                "printf first; read -r resume; printf last; printf err >&2",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let lanes = MonitoredLanes::spawn_live_files(&mut child, &limits, 12, files);
+        let mut fixture = PipeCaptureFixture {
+            child,
+            lanes: Some(lanes),
+        };
+        assert!(observed_live_bytes(&stdout_path, b"first"));
+        std::thread::sleep(PIPE_POLL_INTERVAL * 2);
+        fixture
+            .child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"resume\n")
+            .unwrap();
+        assert!(fixture.child.wait().unwrap().success());
+        let (stdout, stderr) = fixture.lanes.take().unwrap().join().unwrap();
+        let mut bytes = Vec::new();
+        stdout.reader().unwrap().read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"firstlast");
+        bytes.clear();
+        stderr.reader().unwrap().read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"err");
+        assert_eq!(stdout.total_bytes() + stderr.total_bytes(), 12);
+        assert_eq!(std::fs::read(&stdout_path).unwrap(), b"firstlast");
+        assert_eq!(std::fs::read(&stderr_path).unwrap(), b"err");
     }
 
     fn temp_limits(tag: &str, bound: usize) -> (tempfile::TempDir, DrainLimits) {

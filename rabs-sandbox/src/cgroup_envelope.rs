@@ -1,6 +1,6 @@
 //! cgroup v2 resource envelope setup (bead E004; plan §186, §2235; I16).
 //!
-//! Per action attempt, the sandbox applies CPU/memory(/IO) bounds inside a
+//! Per action attempt, the sandbox applies CPU/memory/task-count(/IO) bounds inside a
 //! dedicated cgroup-v2 subgroup created under a MEASURED delegation point —
 //! never an assumed one. The same subgroup is the anchor E029 builds the
 //! ultimate descendant-containment proof on (`cgroup.kill`, PID-namespace
@@ -43,6 +43,11 @@ use std::path::{Path, PathBuf};
 const REQUIRED_CONTROLLERS: [&str; 2] = ["memory", "cpu"];
 /// The optional controller this module applies when the hierarchy offers it.
 const OPTIONAL_CONTROLLERS: [&str; 1] = ["io"];
+/// Configuration ceiling for finite task limits. A host kernel can impose a
+/// smaller limit; a rejected write refuses the envelope rather than weakening it.
+pub const MAX_PIDS_LIMIT: u64 = i64::MAX as u64;
+/// Resource event files are small kernel-generated records.
+const MAX_EVENT_BYTES: usize = 64 * 1024;
 
 /// A measured delegation point: a writable cgroup-v2 directory that offers
 /// the required controllers and accepts child subgroups.
@@ -109,6 +114,9 @@ pub struct ResourceEnvelope {
     pub memory_swap_max_bytes: Option<u64>,
     /// CPU weight 1..=10000 (`cpu.weight`); clamped, `None` = 100.
     pub cpu_weight: Option<u64>,
+    /// Maximum tasks, including processes and their threads (pids.max).
+    /// None leaves the kernel default unchanged and does not require pids.
+    pub pids_max: Option<u64>,
     /// Per-device IO ceilings (`io.max`), applied only when the `io`
     /// controller is available; otherwise recorded as skipped.
     pub io_max: Vec<IoLimit>,
@@ -118,6 +126,18 @@ pub struct ResourceEnvelope {
 /// point.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EnvelopeError {
+    /// A configured finite task limit is zero or outside the signed range.
+    InvalidPidsLimit {
+        /// The refused limit.
+        value: u64,
+    },
+    /// A requested controller is unavailable at the delegation point.
+    MissingController {
+        /// The required controller.
+        controller: &'static str,
+        /// The delegation point.
+        root: PathBuf,
+    },
     /// A required controller exists at the root but is not yet
     /// distributing, and the root still holds processes — enabling it
     /// would violate the no-internal-process rule. Move the workload or
@@ -144,6 +164,17 @@ pub enum EnvelopeError {
 impl std::fmt::Display for EnvelopeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::InvalidPidsLimit { value } => {
+                write!(
+                    f,
+                    "pids.max must be within 1..={MAX_PIDS_LIMIT}, got {value}"
+                )
+            }
+            Self::MissingController { controller, root } => write!(
+                f,
+                "required {controller} controller unavailable at {}",
+                root.display()
+            ),
             Self::RootHasProcesses { root } => write!(
                 f,
                 "root {} holds processes; cannot enable controllers",
@@ -197,6 +228,12 @@ impl AppliedEnvelope {
     pub fn memory_enforced(&self) -> bool {
         self.enforced.iter().any(|b| b.file == "memory.max")
     }
+
+    /// Whether an explicitly requested task limit was verified by read-back.
+    #[must_use]
+    pub fn pids_enforced(&self) -> bool {
+        self.enforced.iter().any(|bound| bound.file == "pids.max")
+    }
 }
 
 /// Probe for a usable delegation point: the nearest writable,
@@ -206,6 +243,16 @@ impl AppliedEnvelope {
 /// [`DelegationRefusal`] when the hierarchy is not unified v2 or no
 /// ancestor qualifies (the refusal names every candidate tried).
 pub fn probe_delegation() -> Result<Delegation, DelegationRefusal> {
+    probe_delegation_for(&ResourceEnvelope::default())
+}
+
+/// Probe for a delegation point that offers every requested controller.
+/// A configured task limit also requires pids, so a nearer CPU/memory-only
+/// ancestor cannot conceal a usable ancestor farther up the hierarchy.
+///
+/// # Errors
+/// Returns the measured delegation refusal when no ancestor qualifies.
+pub fn probe_delegation_for(envelope: &ResourceEnvelope) -> Result<Delegation, DelegationRefusal> {
     if !cfg!(target_os = "linux") {
         return Err(DelegationRefusal::NotUnifiedV2);
     }
@@ -229,7 +276,7 @@ pub fn probe_delegation() -> Result<Delegation, DelegationRefusal> {
         // root-owned 0755 ancestors show owner-write to every reader yet
         // refuse unprivileged mkdir outright (nsdelegate-hardened hosts).
         if can_create_children(candidate)
-            && let Some(delegation) = accept_candidate(candidate)
+            && let Some(delegation) = accept_candidate(candidate, envelope.pids_max.is_some())
         {
             return Ok(delegation);
         }
@@ -259,12 +306,12 @@ fn can_create_children(dir: &Path) -> bool {
 
 /// Validate one candidate root: required controllers present. Returns the
 /// delegation record or `None` to keep walking upward.
-fn accept_candidate(candidate: &Path) -> Option<Delegation> {
+fn accept_candidate(candidate: &Path, require_pids: bool) -> Option<Delegation> {
     let available = read_lines(&candidate.join("cgroup.controllers"))?;
     let has_all = REQUIRED_CONTROLLERS
         .iter()
         .all(|need| available.iter().any(|c| c == need));
-    if !has_all {
+    if !has_all || (require_pids && !available.iter().any(|controller| controller == "pids")) {
         return None;
     }
     let enabled = read_lines(&candidate.join("cgroup.subtree_control")).unwrap_or_default();
@@ -333,6 +380,18 @@ pub fn create_envelope(
     name: &str,
     envelope: &ResourceEnvelope,
 ) -> Result<AppliedEnvelope, EnvelopeError> {
+    validate_pids_limit(envelope.pids_max)?;
+    if envelope.pids_max.is_some()
+        && !delegation
+            .available
+            .iter()
+            .any(|controller| controller == "pids")
+    {
+        return Err(EnvelopeError::MissingController {
+            controller: "pids",
+            root: delegation.root.clone(),
+        });
+    }
     let group = delegation.root.join(name);
 
     // Enable what is needed and possible BEFORE the subgroup exists, so a
@@ -340,6 +399,9 @@ pub fn create_envelope(
     let mut skipped = Vec::new();
     for controller in REQUIRED_CONTROLLERS {
         enable_controller(&delegation.root, controller)?;
+    }
+    if envelope.pids_max.is_some() {
+        enable_controller(&delegation.root, "pids")?;
     }
     for controller in OPTIONAL_CONTROLLERS {
         let offered = delegation.available.iter().any(|c| c == controller);
@@ -381,12 +443,46 @@ pub fn create_envelope(
     }
 }
 
+fn validate_pids_limit(value: Option<u64>) -> Result<(), EnvelopeError> {
+    if let Some(value) = value
+        && !(1..=MAX_PIDS_LIMIT).contains(&value)
+    {
+        return Err(EnvelopeError::InvalidPidsLimit { value });
+    }
+    Ok(())
+}
+
+fn verify_pids_read_back(value: &str, expected: u64) -> Result<(), EnvelopeError> {
+    if value != expected.to_string() {
+        return Err(EnvelopeError::Io {
+            action: "verify pids.max read-back".to_owned(),
+            source: format!("requested {expected}, kernel reported {value:?}"),
+        });
+    }
+    Ok(())
+}
+
 fn apply_bounds(
     group: &Path,
     envelope: &ResourceEnvelope,
     skipped: &mut Vec<SkippedBound>,
 ) -> Result<Vec<AppliedBound>, EnvelopeError> {
+    validate_pids_limit(envelope.pids_max)?;
     let mut enforced = Vec::new();
+
+    // A requested task limit is mandatory, never an optional/skipped facet.
+    if let Some(limit) = envelope.pids_max {
+        let path = group.join("pids.max");
+        if !path.exists() {
+            return Err(EnvelopeError::MissingControlFile { path });
+        }
+        let value = write_and_read_back(&path, &limit.to_string())?;
+        verify_pids_read_back(&value, limit)?;
+        enforced.push(AppliedBound {
+            file: "pids.max".to_owned(),
+            value,
+        });
+    }
 
     // Memory hard cap.
     let memory_max = envelope
@@ -500,19 +596,142 @@ pub fn attach(env: &AppliedEnvelope, pid: u32) -> Result<(), EnvelopeError> {
 /// [`EnvelopeError::MissingControlFile`] when the memory controller was
 /// not enforced for this envelope.
 pub fn oom_kill_count(env: &AppliedEnvelope) -> Result<u64, EnvelopeError> {
-    const FILE: &str = "memory.events";
-    let path = env.path.join(FILE);
-    let raw = fs::read_to_string(&path)
-        .map_err(|_| EnvelopeError::MissingControlFile { path: path.clone() })?;
+    read_event_count(&env.path.join("memory.events"), "oom_kill")
+}
+
+/// Current max counter in this envelope's pids.events.
+///
+/// This counter alone does not cover a more restrictive ancestor limit on
+/// modern kernels. Workers also retain evidence from each finite ancestor.
+///
+/// # Errors
+/// Refuses missing, malformed, duplicate, or overflowing counter evidence.
+pub fn pids_max_count(env: &AppliedEnvelope) -> Result<u64, EnvelopeError> {
+    read_event_count(&env.path.join("pids.events"), "max")
+}
+
+/// Parse one counter from a bounded kernel event record. Unknown keys are
+/// permitted, but the selected key must occur exactly once with an unsigned
+/// canonical decimal value and no trailing fields.
+///
+/// # Errors
+/// Missing or ambiguous evidence is an error, never a zero count.
+pub fn parse_event_count(raw: &str, key: &str) -> Result<u64, String> {
+    if raw.len() > MAX_EVENT_BYTES {
+        return Err(format!(
+            "{key} event record exceeds {MAX_EVENT_BYTES} bytes"
+        ));
+    }
+    if !raw.ends_with('\n') {
+        return Err(format!("incomplete {key} event record"));
+    }
+    let mut found = None;
     for line in raw.lines() {
         let mut fields = line.split_whitespace();
-        if fields.next() == Some("oom_kill")
-            && let Some(count) = fields.next().and_then(|n| n.parse::<u64>().ok())
-        {
-            return Ok(count);
+        if fields.next() != Some(key) {
+            continue;
         }
+        if found.is_some() {
+            return Err(format!("duplicate {key} event counter"));
+        }
+        let value = fields
+            .next()
+            .ok_or_else(|| format!("missing {key} event value"))?;
+        if fields.next().is_some() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(format!("invalid {key} event value {value:?}"));
+        }
+        let count = value
+            .parse::<u64>()
+            .map_err(|_| format!("invalid {key} event value {value:?}"))?;
+        if count.to_string() != value {
+            return Err(format!("noncanonical {key} event value {value:?}"));
+        }
+        found = Some(count);
     }
-    Err(EnvelopeError::MissingControlFile { path })
+    found.ok_or_else(|| format!("missing {key} event counter"))
+}
+
+fn read_event_count(path: &Path, key: &str) -> Result<u64, EnvelopeError> {
+    use std::io::Read;
+
+    let file = fs::File::open(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            EnvelopeError::MissingControlFile {
+                path: path.to_path_buf(),
+            }
+        } else {
+            EnvelopeError::Io {
+                action: format!("open {}", path.display()),
+                source: error.to_string(),
+            }
+        }
+    })?;
+    let mut raw = String::new();
+    file.take(MAX_EVENT_BYTES as u64 + 1)
+        .read_to_string(&mut raw)
+        .map_err(|error| EnvelopeError::Io {
+            action: format!("read {}", path.display()),
+            source: error.to_string(),
+        })?;
+    parse_event_count(&raw, key).map_err(|source| EnvelopeError::Io {
+        action: format!("parse {}", path.display()),
+        source,
+    })
+}
+
+/// Parse a kernel pids.max value. Unlike configured worker limits, zero is
+/// valid evidence: an ancestor can deny all new tasks.
+///
+/// # Errors
+/// Refuses malformed or noncanonical values rather than treating them as max.
+pub fn parse_pids_max(raw: &str) -> Result<Option<u64>, String> {
+    let value = raw.trim();
+    if value == "max" {
+        return Ok(None);
+    }
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(format!("invalid pids.max value {value:?}"));
+    }
+    let limit = value
+        .parse::<u64>()
+        .map_err(|_| format!("invalid pids.max value {value:?}"))?;
+    if limit > MAX_PIDS_LIMIT || limit.to_string() != value {
+        return Err(format!("invalid pids.max value {value:?}"));
+    }
+    Ok(Some(limit))
+}
+
+/// A finite ancestor's task-limit evidence, or an unlimited ancestor whose
+/// bound still must remain stable throughout the attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PidsEventSample {
+    /// None means the kernel reported max.
+    pub limit: Option<u64>,
+    /// The max event counter; zero for an unlimited ancestor.
+    pub max_events: u64,
+}
+
+impl PidsEventSample {
+    /// Compare samples of the same pinned cgroup.
+    ///
+    /// # Errors
+    /// A changed limit or regressed counter invalidates the observation.
+    pub fn delta_since(self, before: Self) -> Result<u64, String> {
+        if self.limit != before.limit {
+            return Err(format!(
+                "pids.max changed during attempt from {:?} to {:?}",
+                before.limit, self.limit
+            ));
+        }
+        self.max_events
+            .checked_sub(before.max_events)
+            .ok_or_else(|| {
+                format!(
+                    "pids.events max counter regressed from {} to {}",
+                    before.max_events, self.max_events
+                )
+            })
+    }
 }
 
 /// How an attached process's run ended, with the OOM verdict the
@@ -531,6 +750,9 @@ pub enum Termination {
     /// Kernel OOM kill inside the envelope (SIGKILL + advancing
     /// `oom_kill`).
     OomKilled,
+    /// A task creation hit this envelope's or an ancestor's pids.max.
+    /// Even a recovered zero exit is resource-influenced and not reusable.
+    ProcessLimitExceeded,
     /// Killed by this signal without OOM evidence.
     Signalled(i32),
 }
@@ -539,12 +761,18 @@ pub enum Termination {
 ///
 /// `exit_code`: `status.code()`; `signal`: `status.signal()` on Unix;
 /// `oom_delta`: `after - before` of [`oom_kill_count`] around the run.
+/// `pids_delta`: largest verified max-counter increase across the attempt
+/// and its finite ancestors. Any increase is an environment failure.
 #[must_use]
 pub fn classify_termination(
     exit_code: Option<i32>,
     signal: Option<i32>,
     oom_delta: u64,
+    pids_delta: u64,
 ) -> Termination {
+    if pids_delta > 0 {
+        return Termination::ProcessLimitExceeded;
+    }
     const SIGKILL: i32 = 9;
     let killed_by_sigkill = signal == Some(SIGKILL) || exit_code == Some(128 + SIGKILL);
     if oom_delta > 0 && killed_by_sigkill {
@@ -853,12 +1081,12 @@ mod tests {
     #[test]
     fn oom_kill_with_sigkill_classifies_oom_killed() {
         assert_eq!(
-            classify_termination(None, Some(9), 1),
+            classify_termination(None, Some(9), 1, 0),
             Termination::OomKilled
         );
         // Shell-style: SIGKILL observed as exit 137.
         assert_eq!(
-            classify_termination(Some(137), None, 3),
+            classify_termination(Some(137), None, 3, 0),
             Termination::OomKilled
         );
     }
@@ -867,7 +1095,7 @@ mod tests {
     fn sigkill_without_oom_evidence_is_not_oom() {
         // I16 cuts both ways: OOM classification REQUIRES the counter.
         assert_eq!(
-            classify_termination(None, Some(9), 0),
+            classify_termination(None, Some(9), 0, 0),
             Termination::Signalled(9)
         );
     }
@@ -875,16 +1103,214 @@ mod tests {
     #[test]
     fn ordinary_exits_keep_their_meaning_despite_stale_counters() {
         assert_eq!(
-            classify_termination(Some(1), None, 5),
+            classify_termination(Some(1), None, 5, 0),
             Termination::Exited(1)
         );
         assert_eq!(
-            classify_termination(Some(0), None, 0),
+            classify_termination(Some(0), None, 0, 0),
             Termination::Exited(0)
         );
         assert_eq!(
-            classify_termination(None, Some(15), 0),
+            classify_termination(None, Some(15), 0, 0),
             Termination::Signalled(15)
+        );
+    }
+
+    #[test]
+    fn configured_pids_requires_available_controller_before_any_side_effect() {
+        let dir = tempfile::tempdir().unwrap();
+        let controls = dir.path().join("cgroup.subtree_control");
+        fs::write(&controls, "cpu memory").unwrap();
+        let delegation = Delegation {
+            root: dir.path().to_path_buf(),
+            available: vec!["cpu".to_owned(), "memory".to_owned()],
+            enabled: vec!["cpu".to_owned(), "memory".to_owned()],
+        };
+        let requested = ResourceEnvelope {
+            pids_max: Some(32),
+            ..ResourceEnvelope::default()
+        };
+        assert!(matches!(
+            create_envelope(&delegation, "attempt", &requested),
+            Err(EnvelopeError::MissingController {
+                controller: "pids",
+                ..
+            })
+        ));
+        assert!(!dir.path().join("attempt").exists());
+        assert_eq!(fs::read_to_string(&controls).unwrap(), "cpu memory");
+        for invalid in [0, MAX_PIDS_LIMIT + 1, u64::MAX] {
+            let invalid = ResourceEnvelope {
+                pids_max: Some(invalid),
+                ..ResourceEnvelope::default()
+            };
+            assert!(matches!(
+                create_envelope(&delegation, "attempt", &invalid),
+                Err(EnvelopeError::InvalidPidsLimit { .. })
+            ));
+            assert!(!dir.path().join("attempt").exists());
+        }
+        assert_eq!(fs::read_to_string(&controls).unwrap(), "cpu memory");
+    }
+
+    #[test]
+    fn candidate_selection_requires_pids_only_for_a_requested_task_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let controllers = dir.path().join("cgroup.controllers");
+        fs::write(&controllers, "cpu memory io").unwrap();
+        fs::write(dir.path().join("cgroup.subtree_control"), "cpu memory").unwrap();
+        assert!(accept_candidate(dir.path(), false).is_some());
+        assert!(accept_candidate(dir.path(), true).is_none());
+        fs::write(&controllers, "cpu memory io pids").unwrap();
+        assert!(accept_candidate(dir.path(), true).is_some());
+    }
+
+    #[test]
+    fn pids_bound_is_mandatory_and_unrequested_default_is_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("memory.max"), "max").unwrap();
+        fs::write(dir.path().join("cpu.weight"), "100").unwrap();
+        let pids = dir.path().join("pids.max");
+        fs::write(&pids, "max").unwrap();
+        let mut skipped = Vec::new();
+        let default = apply_bounds(dir.path(), &ResourceEnvelope::default(), &mut skipped).unwrap();
+        assert!(!default.iter().any(|bound| bound.file == "pids.max"));
+        assert_eq!(fs::read_to_string(&pids).unwrap(), "max");
+
+        let requested = ResourceEnvelope {
+            pids_max: Some(32),
+            ..ResourceEnvelope::default()
+        };
+        let enforced = apply_bounds(dir.path(), &requested, &mut skipped).unwrap();
+        assert_eq!(fs::read_to_string(&pids).unwrap(), "32");
+        assert!(
+            enforced
+                .iter()
+                .any(|bound| bound.file == "pids.max" && bound.value == "32")
+        );
+        assert!(!skipped.iter().any(|bound| bound.facet == "pids.max"));
+
+        let missing = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            apply_bounds(missing.path(), &requested, &mut skipped),
+            Err(EnvelopeError::MissingControlFile { path }) if path == missing.path().join("pids.max")
+        ));
+        assert!(!missing.path().join("pids.max").exists());
+    }
+
+    #[test]
+    fn pids_read_back_must_prove_the_exact_finite_limit() {
+        assert!(verify_pids_read_back("32", 32).is_ok());
+        for observed in ["max", "0", "31", "33", "032", "invalid"] {
+            assert!(verify_pids_read_back(observed, 32).is_err(), "{observed:?}");
+        }
+    }
+
+    #[test]
+    fn resource_event_evidence_rejects_missing_ambiguous_and_malformed_counts() {
+        assert_eq!(parse_event_count("max 0\n", "max"), Ok(0));
+        assert_eq!(parse_event_count("high 2\nmax 7\n", "max"), Ok(7));
+        assert_eq!(parse_event_count("oom 8\noom_kill 3\n", "oom_kill"), Ok(3));
+        assert_eq!(
+            parse_event_count("max 18446744073709551615\n", "max"),
+            Ok(u64::MAX)
+        );
+        for raw in [
+            "",
+            "other 0\n",
+            "max 1",
+            "max\n",
+            "max -1\n",
+            "max +1\n",
+            "max 01\n",
+            "max 1 extra\n",
+            "max 1\nmax 1\n",
+            "max 18446744073709551616\n",
+        ] {
+            assert!(parse_event_count(raw, "max").is_err(), "{raw:?}");
+        }
+        let oversized = format!("{}max 0\n", " ".repeat(MAX_EVENT_BYTES));
+        assert!(parse_event_count(&oversized, "max").is_err());
+    }
+
+    #[test]
+    fn pids_samples_require_stable_limits_and_monotonic_evidence() {
+        assert_eq!(parse_pids_max("max\n"), Ok(None));
+        assert_eq!(parse_pids_max("0\n"), Ok(Some(0)));
+        assert_eq!(parse_pids_max("32\n"), Ok(Some(32)));
+        for invalid in [
+            "",
+            "-1",
+            "+1",
+            "01",
+            "MAX",
+            "32 extra",
+            "18446744073709551615",
+        ] {
+            assert!(parse_pids_max(invalid).is_err(), "{invalid:?}");
+        }
+        let before = PidsEventSample {
+            limit: Some(32),
+            max_events: 7,
+        };
+        assert_eq!(before.delta_since(before), Ok(0));
+        assert_eq!(
+            PidsEventSample {
+                max_events: 10,
+                ..before
+            }
+            .delta_since(before),
+            Ok(3)
+        );
+        assert!(
+            PidsEventSample {
+                max_events: 6,
+                ..before
+            }
+            .delta_since(before)
+            .is_err()
+        );
+        assert!(
+            PidsEventSample {
+                limit: Some(31),
+                ..before
+            }
+            .delta_since(before)
+            .is_err()
+        );
+        assert!(
+            PidsEventSample {
+                limit: None,
+                ..before
+            }
+            .delta_since(before)
+            .is_err()
+        );
+        let unlimited = PidsEventSample {
+            limit: None,
+            max_events: 0,
+        };
+        assert_eq!(unlimited.delta_since(unlimited), Ok(0));
+        assert!(before.delta_since(unlimited).is_err());
+    }
+
+    #[test]
+    fn any_pids_exhaustion_is_environmental_even_after_a_successful_exit() {
+        for (code, signal) in [
+            (Some(0), None),
+            (Some(1), None),
+            (Some(137), None),
+            (None, Some(9)),
+            (None, Some(15)),
+        ] {
+            assert_eq!(
+                classify_termination(code, signal, 0, 1),
+                Termination::ProcessLimitExceeded
+            );
+        }
+        assert_eq!(
+            classify_termination(Some(0), None, 0, 0),
+            Termination::Exited(0)
         );
     }
 
