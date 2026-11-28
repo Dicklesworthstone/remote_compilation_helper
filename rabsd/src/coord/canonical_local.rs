@@ -61,6 +61,7 @@ use rabs_sandbox::source_transfer::{
     SourceReceiver,
 };
 use rabs_sandbox::toolchain_cache::{CAPACITY as TOOLCHAIN_CAPACITY, ToolchainPool};
+use rabs_scheduler::fairness::TenantKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -417,6 +418,15 @@ fn acquire_target_cache_lock<'a>(
     }
 }
 
+fn next_root_tick(sequence: &AtomicU64) -> io::Result<u64> {
+    sequence
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            value.checked_add(1)
+        })
+        .map(|previous| previous + 1)
+        .map_err(|_| io::Error::other("canonical Cargo root sequence exhausted"))
+}
+
 impl SharedRuntime {
     pub(super) fn start(
         state_root: &Path,
@@ -564,6 +574,14 @@ impl SharedRuntime {
             self.roots.active() == 0,
             "canonical service still owns active Cargo roots",
         )?;
+        let broker = self
+            .coord
+            .cargo_root_broker_telemetry()
+            .map_err(|error| io::Error::other(format!("inspect cargo root broker: {error:?}")))?;
+        require(
+            broker.active_cargo_roots == 0 && broker.queued_requests == 0,
+            "canonical service still owns unresolved Cargo root broker requests",
+        )?;
         self.stopped.store(true, Ordering::Release);
         // Connections own subscriber interest, not the compiler. Finish every
         // service-owned transport before releasing coordinator authority or the
@@ -614,44 +632,88 @@ impl SharedRuntime {
             match waiter.wait_timeout(&mut obligations, remaining.min(Duration::from_millis(50))) {
                 Err(waiting) => waiter = waiting,
                 Ok(permit) => {
-                    let seq = self.root_sequence.fetch_add(1, Ordering::Relaxed) + 1;
-                    let term = self.coord.authority().map_or(0, |authority| authority.term);
-                    let root_id = format!("canonical-root-t{term}-s{seq}");
-                    let tenant = rabs_scheduler::fairness::TenantKey {
-                        agent: "canonical-service".to_owned(),
-                        project: self.parent.display().to_string(),
-                        ci: std::env::var_os("CI").is_some(),
-                    };
-                    let broker_root = match self.coord.enqueue_cargo_root_request(
-                        tenant,
-                        &root_id,
-                        u64::from(self.jobs_per_root),
-                        seq,
-                        None,
-                    ) {
-                        Ok(_) => match self.coord.admit_next_cargo_root(seq) {
-                            Ok(Some(receipt)) => Some((
-                                Arc::clone(&self.coord),
-                                receipt.root_id,
-                                Arc::clone(&self.root_sequence),
-                            )),
-                            _ => None,
-                        },
-                        Err(_) => None,
-                    };
-                    let admitted = RootAdmission {
+                    // From this point every error resolves the local obligation.
+                    // The guard also withdraws its own queued request, or releases
+                    // its granted coordinator root, before returning local capacity.
+                    let mut admitted = RootAdmission {
                         permit: Some(permit),
                         obligations,
-                        broker_root,
+                        broker_root: None,
                         _state: Arc::clone(&self.state),
                     };
-                    if stopped.load(Ordering::Acquire) || !self.healthy() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::Interrupted,
-                            "canonical Cargo root admission cancelled",
-                        ));
+                    let seq = next_root_tick(&self.root_sequence)?;
+                    let authority = self
+                        .coord
+                        .authority()
+                        .ok_or_else(|| io::Error::other("canonical coordinator authority lost"))?;
+                    let root = BrokerRoot {
+                        coord: Arc::clone(&self.coord),
+                        root_id: format!("canonical-root-t{}-s{seq}", authority.term),
+                        tenant: TenantKey {
+                            agent: "canonical-service".to_owned(),
+                            project: self.parent.display().to_string(),
+                            ci: std::env::var_os("CI").is_some(),
+                        },
+                        sequence: Arc::clone(&self.root_sequence),
+                        stopped: Arc::clone(&self.stopped),
+                        granted: false,
+                    };
+                    root.coord
+                        .enqueue_cargo_root_request(
+                            root.tenant.clone(),
+                            &root.root_id,
+                            u64::from(self.jobs_per_root),
+                            seq,
+                            None,
+                        )
+                        .map_err(|error| {
+                            io::Error::other(format!("enqueue canonical Cargo root: {error:?}"))
+                        })?;
+                    admitted.broker_root = Some(root);
+                    loop {
+                        if stopped.load(Ordering::Acquire) || !self.healthy() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "canonical Cargo root admission cancelled",
+                            ));
+                        }
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "canonical Cargo root admission timed out",
+                            ));
+                        }
+                        let root = admitted.broker_root.as_mut().expect("queued root owner");
+                        let tick = next_root_tick(&root.sequence)?;
+                        let receipt = root
+                            .coord
+                            .admit_cargo_root_request(&root.tenant, &root.root_id, tick)
+                            .map_err(|error| {
+                                io::Error::other(format!("admit canonical Cargo root: {error:?}"))
+                            })?;
+                        if let Some(receipt) = receipt {
+                            root.granted = true;
+                            require(
+                                receipt.capacity == self.jobs_per_root,
+                                "canonical Cargo root grant differs from the configured job budget",
+                            )?;
+                            if stopped.load(Ordering::Acquire) || !self.healthy() {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::Interrupted,
+                                    "canonical Cargo root admission cancelled",
+                                ));
+                            }
+                            if Instant::now() >= deadline {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    "canonical Cargo root admission timed out",
+                                ));
+                            }
+                            return Ok(admitted);
+                        }
+                        std::thread::sleep(remaining.min(Duration::from_millis(50)));
                     }
-                    return Ok(admitted);
                 }
             }
         }
@@ -681,24 +743,67 @@ impl Drop for SharedRuntime {
 }
 
 #[derive(Debug)]
+struct BrokerRoot {
+    coord: Arc<CoordLive>,
+    root_id: String,
+    tenant: TenantKey,
+    sequence: Arc<AtomicU64>,
+    stopped: Arc<AtomicBool>,
+    granted: bool,
+}
+
+#[derive(Debug)]
 struct RootAdmission {
     permit: Option<RootPermit>,
     obligations: ObligationSet,
-    broker_root: Option<(Arc<CoordLive>, String, Arc<AtomicU64>)>,
-    // Failed cleanup retains the charge and this lock together. A new service
-    // cannot acquire the same authority while an unresolved root still exists.
+    broker_root: Option<BrokerRoot>,
+    // Failed process cleanup retains the charge and this lock together. A new
+    // service cannot acquire authority while an unresolved process still exists.
     _state: Arc<StateOwner>,
+}
+
+impl RootAdmission {
+    fn release_broker(&mut self) -> io::Result<()> {
+        let Some(root) = self.broker_root.take() else {
+            return Ok(());
+        };
+        let result = next_root_tick(&root.sequence).and_then(|tick| {
+            if root.granted {
+                root.coord
+                    .complete_cargo_root(&root.root_id, tick)
+                    .map(|_| ())
+            } else {
+                root.coord
+                    .cancel_cargo_root_request(&root.tenant, &root.root_id, tick)
+                    .map(|_| ())
+            }
+            .map_err(|error| {
+                io::Error::other(format!("canonical Cargo root broker cleanup: {error:?}"))
+            })
+        });
+        if let Err(error) = &result {
+            // The coordinator keeps the unresolved charge. Seal new admission
+            // before returning local capacity; shutdown checks that charge too.
+            // Process cleanup itself was already confirmed before this guard
+            // can be dropped; an uncertain process retains the entire guard.
+            root.stopped.store(true, Ordering::Release);
+            report_cli_error(format_args!(
+                "rabsd: {error}; canonical service admission stopped"
+            ));
+        }
+        result
+    }
+
+    fn finish(mut self) -> io::Result<()> {
+        self.release_broker()
+    }
 }
 
 impl Drop for RootAdmission {
     fn drop(&mut self) {
-        // Release the durable CoordLive root-broker grant BEFORE releasing the
-        // in-process RootPermit so a waking waiter always observes free broker
-        // capacity.
-        if let Some((coord, root_id, seq_counter)) = self.broker_root.take() {
-            let done_tick = seq_counter.fetch_add(1, Ordering::Relaxed) + 1;
-            let _ = coord.complete_cargo_root(&root_id, done_tick);
-        }
+        // Complete or withdraw coordinator ownership BEFORE releasing local
+        // capacity. A failure seals admission instead of hiding a leaked grant.
+        let _ = self.release_broker();
         if let Some(permit) = self.permit.take() {
             let result = permit.release_into(&mut self.obligations);
             debug_assert!(
@@ -2847,6 +2952,9 @@ fn execute_controlled(
         )));
     }
     let output = drained?;
+    if let Some(root) = root {
+        root.finish()?;
+    }
     if streamed {
         // The exact prefixes already reached the service's private files.
         // Charge them once, without appending the final capture again. The
@@ -4802,6 +4910,265 @@ fn consume_current_input() {
             authority.incarnation_id
         );
         restarted.shutdown().unwrap();
+    }
+
+    fn reject_root_receipt(
+        runtime: &SharedRuntime,
+        decision: &str,
+    ) -> rabs_cas::metadata_store::RusqliteEngine {
+        use rabs_cas::metadata_store::{RusqliteEngine, SqlEngine};
+
+        // Inject an actual SQLite write failure at the durable boundary. No
+        // admission or coordinator method is replaced by a test double.
+        let path = runtime
+            .coord
+            .live_cas()
+            .unwrap()
+            .cas_root()
+            .join("meta.sqlite");
+        let mut engine = RusqliteEngine::open(&path).unwrap();
+        engine
+            .execute(
+                &format!(
+                    "CREATE TRIGGER refuse_root_receipt BEFORE INSERT ON decision_receipts \
+                     WHEN NEW.kind = 'cargo_root_permit_broker' AND NEW.decision = '{decision}' \
+                     BEGIN SELECT RAISE(ABORT, 'injected root receipt failure'); END"
+                ),
+                &[],
+            )
+            .unwrap();
+        engine
+    }
+
+    #[test]
+    fn shared_root_receipt_failures_cannot_admit_cargo_or_abandon_a_queue_entry() {
+        use rabs_cas::metadata_store::SqlEngine;
+
+        for decision in ["enqueued", "root_granted"] {
+            let owner = crate::test_util::private_tempdir();
+            let runtime = shared_runtime(owner.path(), 1);
+            let running = AtomicBool::new(false);
+            let mut fault = reject_root_receipt(&runtime, decision);
+            let error = runtime
+                .acquire_root(&running, Duration::from_secs(2))
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("injected root receipt failure"),
+                "{decision}: {error}"
+            );
+            assert_eq!(runtime.roots.active(), 0);
+            let broker = runtime.coord.cargo_root_broker_telemetry().unwrap();
+            assert_eq!(broker.active_cargo_roots, 0);
+            assert_eq!(broker.queued_requests, 0);
+            assert_eq!(broker.total_granted, 0);
+            assert!(runtime.healthy());
+
+            fault.execute("DROP TRIGGER refuse_root_receipt", &[]).unwrap();
+            runtime
+                .acquire_root(&running, Duration::from_secs(2))
+                .unwrap()
+                .finish()
+                .unwrap();
+            let recovered = runtime.coord.cargo_root_broker_telemetry().unwrap();
+            assert_eq!(recovered.active_cargo_roots, 0);
+            assert_eq!(recovered.queued_requests, 0);
+            assert_eq!(recovered.total_granted, 1);
+            assert_eq!(recovered.total_completed, 1);
+            runtime.shutdown().unwrap();
+        }
+    }
+
+    #[test]
+    fn shared_root_admission_cannot_take_another_owner_or_bypass_the_broker_limit() {
+        let owner = crate::test_util::private_tempdir();
+        let runtime = shared_runtime(owner.path(), 2);
+        let running = AtomicBool::new(false);
+        let foreign = TenantKey {
+            agent: "another-client".into(),
+            project: "another-project".into(),
+            ci: false,
+        };
+        runtime
+            .coord
+            .enqueue_cargo_root_request(foreign.clone(), "foreign-root", 1, 0, None)
+            .unwrap();
+
+        let error = runtime
+            .acquire_root(&running, Duration::from_millis(75))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(runtime.roots.active(), 0);
+        let queued = runtime.coord.cargo_root_broker_telemetry().unwrap();
+        assert_eq!(queued.queued_requests, 1);
+        assert_eq!(queued.active_cargo_roots, 0);
+        assert_eq!(queued.total_granted, 0);
+        assert!(runtime.healthy());
+        let foreign_grant = runtime
+            .coord
+            .admit_cargo_root_request(&foreign, "foreign-root", 10)
+            .unwrap()
+            .unwrap();
+        assert_eq!(foreign_grant.root_id, "foreign-root");
+
+        // Deliberately make the authoritative limit smaller than the local
+        // semaphore. A free local slot is not permission to start Cargo.
+        runtime
+            .coord
+            .configure_cargo_root_broker(1, runtime.jobs_per_root, 16, 1_000)
+            .unwrap();
+        let error = runtime
+            .acquire_root(&running, Duration::from_millis(75))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(runtime.roots.active(), 0);
+        let capped = runtime.coord.cargo_root_broker_telemetry().unwrap();
+        assert_eq!(capped.active_cargo_roots, 1);
+        assert_eq!(capped.queued_requests, 0);
+        assert_eq!(capped.total_granted, 1);
+        assert!(runtime.healthy());
+
+        runtime.coord.complete_cargo_root("foreign-root", 20).unwrap();
+        runtime
+            .acquire_root(&running, Duration::from_secs(2))
+            .unwrap()
+            .finish()
+            .unwrap();
+        runtime.shutdown().unwrap();
+    }
+
+    #[test]
+    fn shared_root_broker_wait_cancels_only_its_own_pending_invocation() {
+        let owner = crate::test_util::private_tempdir();
+        let runtime = shared_runtime(owner.path(), 1);
+        let foreign = TenantKey {
+            agent: "active-client".into(),
+            project: "active-project".into(),
+            ci: false,
+        };
+        runtime
+            .coord
+            .enqueue_cargo_root_request(foreign.clone(), "active-root", 1, 0, None)
+            .unwrap();
+        runtime
+            .coord
+            .admit_cargo_root_request(&foreign, "active-root", 1)
+            .unwrap()
+            .unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let waiter = {
+            let runtime = Arc::clone(&runtime);
+            let cancelled = Arc::clone(&cancelled);
+            std::thread::spawn(move || runtime.acquire_root(&cancelled, Duration::from_secs(5)))
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let saw_queued = loop {
+            if runtime
+                .coord
+                .cargo_root_broker_telemetry()
+                .unwrap()
+                .queued_requests
+                == 1
+            {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        cancelled.store(true, Ordering::Release);
+        let result = waiter.join().unwrap();
+        assert!(saw_queued, "caller must reach the authoritative broker wait");
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(runtime.roots.active(), 0);
+        let broker = runtime.coord.cargo_root_broker_telemetry().unwrap();
+        assert_eq!(broker.active_cargo_roots, 1);
+        assert_eq!(broker.queued_requests, 0);
+        assert_eq!(broker.total_granted, 1);
+        assert!(runtime.healthy());
+        runtime.coord.complete_cargo_root("active-root", 20).unwrap();
+        runtime.shutdown().unwrap();
+    }
+
+    #[test]
+    fn shared_root_completion_failure_seals_admission_and_blocks_clean_shutdown() {
+        use rabs_cas::metadata_store::SqlEngine;
+
+        for explicit_finish in [true, false] {
+            let owner = crate::test_util::private_tempdir();
+            let runtime = shared_runtime(owner.path(), 1);
+            let running = AtomicBool::new(false);
+            let root = runtime
+                .acquire_root(&running, Duration::from_secs(2))
+                .unwrap();
+            let root_id = root.broker_root.as_ref().unwrap().root_id.clone();
+            let mut fault = reject_root_receipt(&runtime, "root_completed");
+            if explicit_finish {
+                assert!(
+                    root.finish()
+                        .unwrap_err()
+                        .to_string()
+                        .contains("injected root receipt failure")
+                );
+            } else {
+                drop(root);
+            }
+            assert!(!runtime.healthy());
+            assert_eq!(runtime.roots.active(), 0);
+            let broker = runtime.coord.cargo_root_broker_telemetry().unwrap();
+            assert_eq!(broker.active_cargo_roots, 1);
+            assert_eq!(broker.queued_requests, 0);
+            assert_eq!(broker.total_completed, 0);
+            assert!(runtime.shutdown().is_err());
+            assert_eq!(
+                runtime
+                    .acquire_root(&running, Duration::from_secs(1))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::Interrupted
+            );
+
+            // The charge is retained and retryable; no StateOwner or permit
+            // is leaked. Clearing the real persistence failure allows drain.
+            fault.execute("DROP TRIGGER refuse_root_receipt", &[]).unwrap();
+            runtime
+                .coord
+                .complete_cargo_root(&root_id, next_root_tick(&runtime.root_sequence).unwrap())
+                .unwrap();
+            runtime.shutdown().unwrap();
+            drop(runtime);
+            shared_runtime(owner.path(), 1).shutdown().unwrap();
+        }
+    }
+
+    #[test]
+    fn shared_root_grant_must_back_the_configured_cargo_job_budget() {
+        let owner = crate::test_util::private_tempdir();
+        let runtime = shared_runtime(owner.path(), 1);
+        runtime
+            .coord
+            .configure_cargo_root_broker(1, 1, 16, 1_000)
+            .unwrap();
+        let error = runtime
+            .acquire_root(&AtomicBool::new(false), Duration::from_secs(2))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(runtime.roots.active(), 0);
+        let broker = runtime.coord.cargo_root_broker_telemetry().unwrap();
+        assert_eq!(broker.active_cargo_roots, 0);
+        assert_eq!(broker.queued_requests, 0);
+        assert_eq!(broker.total_granted, 1);
+        assert_eq!(broker.total_completed, 1);
+        assert!(runtime.healthy());
+        runtime.shutdown().unwrap();
+    }
+
+    #[test]
+    fn root_sequence_exhaustion_never_reuses_an_invocation_identity() {
+        let sequence = AtomicU64::new(u64::MAX - 1);
+        assert_eq!(next_root_tick(&sequence).unwrap(), u64::MAX);
+        assert!(next_root_tick(&sequence).is_err());
+        assert_eq!(sequence.load(Ordering::Relaxed), u64::MAX);
     }
 
     #[test]

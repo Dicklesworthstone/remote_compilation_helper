@@ -1750,7 +1750,8 @@ struct CargoRootBrokerState {
     max_concurrent_cargo_roots: u32,
     per_root_capacity: u32,
     queue: FairQueue,
-    queued_count: u64,
+    /// Exact owners for withdrawing queued requests without taking a fair turn.
+    queued: BTreeMap<String, TenantKey>,
     active_grants: BTreeMap<String, RootGrant>,
     peak_active_cargo_roots: u32,
     total_enqueued: u64,
@@ -1768,7 +1769,7 @@ impl Default for CargoRootBrokerState {
             max_concurrent_cargo_roots: 4,
             per_root_capacity: 4,
             queue: FairQueue::new(64, 16),
-            queued_count: 0,
+            queued: BTreeMap::new(),
             active_grants: BTreeMap::new(),
             peak_active_cargo_roots: 0,
             total_enqueued: 0,
@@ -3060,7 +3061,7 @@ impl CoordLive {
         broker
             .queue
             .enqueue(tenant.clone(), root_id, cost, now_tick, deadline);
-        broker.queued_count = broker.queued_count.saturating_add(1);
+        broker.queued.insert(root_id.to_owned(), tenant.clone());
         broker.total_enqueued = broker.total_enqueued.saturating_add(1);
         Ok(CargoRootEnqueueReceipt {
             tenant,
@@ -3078,6 +3079,25 @@ impl CoordLive {
         &self,
         now_tick: u64,
     ) -> Result<Option<CargoRootGrantReceipt>, SubmissionRefusal> {
+        self.admit_cargo_root(None, now_tick)
+    }
+
+    /// Grant only this owner's queued request when its fair turn is ready.
+    /// Polling another request never consumes or takes custody of that turn.
+    pub(crate) fn admit_cargo_root_request(
+        &self,
+        tenant: &TenantKey,
+        root_id: &str,
+        now_tick: u64,
+    ) -> Result<Option<CargoRootGrantReceipt>, SubmissionRefusal> {
+        self.admit_cargo_root(Some((tenant, root_id)), now_tick)
+    }
+
+    fn admit_cargo_root(
+        &self,
+        requested: Option<(&TenantKey, &str)>,
+        now_tick: u64,
+    ) -> Result<Option<CargoRootGrantReceipt>, SubmissionRefusal> {
         if !self.available() || self.cas.is_none() || self.authority().is_none() {
             return Err(SubmissionRefusal::Unavailable);
         }
@@ -3085,6 +3105,13 @@ impl CoordLive {
             .cargo_root_broker
             .lock()
             .map_err(|_| SubmissionRefusal::Unavailable)?;
+        if let Some((tenant, root_id)) = requested
+            && broker.queued.get(root_id) != Some(tenant)
+        {
+            return Err(SubmissionRefusal::Admission(format!(
+                "unknown or foreign queued cargo root: {root_id}"
+            )));
+        }
         let active_count = u32::try_from(broker.active_grants.len()).unwrap_or(u32::MAX);
         let max_roots = broker.max_concurrent_cargo_roots;
         if active_count >= max_roots {
@@ -3102,6 +3129,11 @@ impl CoordLive {
         let Some(item) = broker.queue.peek(now_tick) else {
             return Ok(None);
         };
+        if let Some((tenant, root_id)) = requested
+            && (&item.tenant != tenant || item.label != root_id)
+        {
+            return Ok(None);
+        }
         let capacity = broker.per_root_capacity;
         let grant = RootGrant::open(capacity).map_err(|error| {
             SubmissionRefusal::Admission(format!("root grant open failed: {error:?}"))
@@ -3121,7 +3153,7 @@ impl CoordLive {
             .dequeue(now_tick)
             .expect("turn inspected under broker lock");
         let root_id = item.label;
-        broker.queued_count = broker.queued_count.saturating_sub(1);
+        broker.queued.remove(&root_id);
         broker.active_grants.insert(root_id.clone(), grant);
         broker.peak_active_cargo_roots = broker.peak_active_cargo_roots.max(new_active);
         if wait_ticks > broker.queue.starvation_bound {
@@ -3144,6 +3176,48 @@ impl CoordLive {
             max_concurrent_cargo_roots: max_roots,
             receipt_seq,
         }))
+    }
+
+    /// Withdraw this owner's queued invocation without consuming a fair turn.
+    /// Persistence failure leaves it queued and retryable. An active grant must
+    /// be completed instead; cancellation cannot release another execution.
+    pub(crate) fn cancel_cargo_root_request(
+        &self,
+        tenant: &TenantKey,
+        root_id: &str,
+        now_tick: u64,
+    ) -> Result<bool, SubmissionRefusal> {
+        if !self.available() || self.cas.is_none() || self.authority().is_none() {
+            return Err(SubmissionRefusal::Unavailable);
+        }
+        let mut broker = self
+            .cargo_root_broker
+            .lock()
+            .map_err(|_| SubmissionRefusal::Unavailable)?;
+        let Some(owner) = broker.queued.get(root_id) else {
+            if broker.active_grants.contains_key(root_id) {
+                return Err(SubmissionRefusal::Admission(format!(
+                    "cargo root is already admitted: {root_id}"
+                )));
+            }
+            return Ok(false);
+        };
+        if owner != tenant {
+            return Err(SubmissionRefusal::Admission(format!(
+                "foreign queued cargo root: {root_id}"
+            )));
+        }
+        self.record_cargo_root_decision(
+            root_id,
+            "root_cancelled",
+            &format!("queued invocation withdrawn at tick={now_tick}"),
+        )?;
+        broker
+            .queue
+            .cancel(tenant, root_id)
+            .expect("queued owner indexed under broker lock");
+        broker.queued.remove(root_id);
+        Ok(true)
     }
 
     /// Issue one transferable jobserver token from an active Cargo root's `C - 1` budget (`bd-d4uqa`).
@@ -3232,7 +3306,7 @@ impl CoordLive {
             per_root_capacity: broker.per_root_capacity,
             active_cargo_roots: u32::try_from(broker.active_grants.len()).unwrap_or(u32::MAX),
             peak_active_cargo_roots: broker.peak_active_cargo_roots,
-            queued_requests: broker.queued_count,
+            queued_requests: u64::try_from(broker.queued.len()).unwrap_or(u64::MAX),
             total_enqueued: broker.total_enqueued,
             total_granted: broker.total_granted,
             total_completed: broker.total_completed,
@@ -5691,6 +5765,153 @@ mod tests {
         assert_eq!(telemetry.total_granted, 3);
         assert_eq!(telemetry.total_completed, 1);
         assert_eq!(telemetry.active_cargo_roots, 2);
+    }
+
+    #[test]
+    fn cargo_root_owner_polling_and_cancellation_preserve_other_fair_turns() {
+        let (_state, coord) = submission_coordinator();
+        coord.configure_cargo_root_broker(2, 4, 64, 16).unwrap();
+        let first = TenantKey {
+            agent: "first-agent".into(),
+            project: "first-project".into(),
+            ci: false,
+        };
+        let second = TenantKey {
+            agent: "second-agent".into(),
+            project: "second-project".into(),
+            ci: false,
+        };
+        coord
+            .enqueue_cargo_root_request(first.clone(), "first", 1, 0, None)
+            .unwrap();
+        coord
+            .enqueue_cargo_root_request(second.clone(), "second", 1, 1, None)
+            .unwrap();
+        let queued = coord.cargo_root_broker_telemetry().unwrap();
+        assert!(
+            coord
+                .admit_cargo_root_request(&second, "second", 1)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            coord
+                .admit_cargo_root_request(&first, "second", 1)
+                .is_err()
+        );
+        assert!(
+            coord
+                .cancel_cargo_root_request(&first, "second", 1)
+                .is_err()
+        );
+        assert_eq!(coord.cargo_root_broker_telemetry().unwrap(), queued);
+
+        let grant = coord
+            .admit_cargo_root_request(&first, "first", 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(grant.root_id, "first");
+        assert_eq!(grant.tenant, first);
+        assert!(
+            coord
+                .cancel_cargo_root_request(&first, "first", 3)
+                .is_err(),
+            "withdrawing a queue entry cannot release an active execution"
+        );
+        assert!(
+            coord
+                .cancel_cargo_root_request(&second, "second", 3)
+                .unwrap()
+        );
+        let withdrawn = coord.cargo_root_broker_telemetry().unwrap();
+        assert_eq!(withdrawn.queued_requests, 0);
+        assert_eq!(withdrawn.active_cargo_roots, 1);
+        assert_eq!(withdrawn.total_granted, 1);
+        assert!(
+            !coord
+                .cancel_cargo_root_request(&second, "second", 4)
+                .unwrap()
+        );
+        assert_eq!(coord.cargo_root_broker_telemetry().unwrap(), withdrawn);
+        assert!(
+            coord
+                .enqueue_cargo_root_request(second, "second", 1, 4, None)
+                .is_err(),
+            "cancelled invocation IDs remain fenced"
+        );
+        coord.complete_cargo_root("first", 5).unwrap();
+        assert_eq!(
+            coord.cargo_root_broker_telemetry().unwrap().total_completed,
+            1
+        );
+    }
+
+    #[test]
+    fn cargo_root_owner_cancellation_and_admission_retry_real_receipt_failures() {
+        let (_state, coord) = submission_coordinator();
+        coord.configure_cargo_root_broker(1, 2, 64, 16).unwrap();
+        let tenant = TenantKey {
+            agent: "agent".into(),
+            project: "project".into(),
+            ci: false,
+        };
+        for root_id in ["cancelled", "granted"] {
+            coord
+                .enqueue_cargo_root_request(tenant.clone(), root_id, 1, 0, None)
+                .unwrap();
+        }
+        let conflict = |root_id| {
+            coord
+                .cas
+                .as_ref()
+                .unwrap()
+                .store()
+                .lock()
+                .unwrap()
+                .record_decision_receipt(
+                    CARGO_ROOT_BROKER_RECEIPT_KIND,
+                    root_id,
+                    coord.next_seq.load(Ordering::Relaxed),
+                    "conflicting-decision",
+                    "test",
+                )
+                .unwrap();
+        };
+
+        let queued = coord.cargo_root_broker_telemetry().unwrap();
+        conflict("cancelled");
+        assert!(
+            coord
+                .cancel_cargo_root_request(&tenant, "cancelled", 1)
+                .is_err()
+        );
+        assert_eq!(coord.cargo_root_broker_telemetry().unwrap(), queued);
+        assert!(
+            coord
+                .cancel_cargo_root_request(&tenant, "cancelled", 2)
+                .unwrap()
+        );
+
+        let remaining = coord.cargo_root_broker_telemetry().unwrap();
+        conflict("granted");
+        assert!(
+            coord
+                .admit_cargo_root_request(&tenant, "granted", 3)
+                .is_err()
+        );
+        assert_eq!(coord.cargo_root_broker_telemetry().unwrap(), remaining);
+        let grant = coord
+            .admit_cargo_root_request(&tenant, "granted", 4)
+            .unwrap()
+            .unwrap();
+        assert_eq!(grant.root_id, "granted");
+        coord.complete_cargo_root("granted", 5).unwrap();
+        let finished = coord.cargo_root_broker_telemetry().unwrap();
+        assert_eq!(finished.queued_requests, 0);
+        assert_eq!(finished.active_cargo_roots, 0);
+        assert_eq!(finished.total_enqueued, 2);
+        assert_eq!(finished.total_granted, 1);
+        assert_eq!(finished.total_completed, 1);
     }
 
     #[test]
