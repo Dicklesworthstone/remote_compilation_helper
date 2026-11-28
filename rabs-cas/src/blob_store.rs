@@ -2203,8 +2203,7 @@ mod tests {
                 );
             }
             assert_eq!(
-                read_verified_object(&mut store, &declared, bytes.len() as u64, decode)
-                    .unwrap(),
+                read_verified_object(&mut store, &declared, bytes.len() as u64, decode).unwrap(),
                 Some(bytes.to_vec()),
                 "{encoding}: a later reader with an adequate budget must succeed"
             );
@@ -2252,12 +2251,9 @@ mod tests {
         assert!(called);
         assert_eq!(store.object_locations(&declared).unwrap(), locations);
         assert_eq!(
-            read_verified_object(
-                &mut store,
-                &declared,
-                bytes.len() as u64,
-                |_, input| DecodedObject::Decoded(rev_decoder(input).unwrap()),
-            )
+            read_verified_object(&mut store, &declared, bytes.len() as u64, |_, input| {
+                DecodedObject::Decoded(rev_decoder(input).unwrap())
+            },)
             .unwrap(),
             Some(bytes.to_vec())
         );
@@ -2278,12 +2274,9 @@ mod tests {
         corrupted[0] ^= 0xff;
         fs::write(&path, corrupted).unwrap();
         assert_eq!(
-            read_verified_object(
-                &mut store,
-                &declared,
-                bytes.len() as u64,
-                |_, input| DecodedObject::Decoded(rev_decoder(input).unwrap()),
-            )
+            read_verified_object(&mut store, &declared, bytes.len() as u64, |_, input| {
+                DecodedObject::Decoded(rev_decoder(input).unwrap())
+            },)
             .unwrap(),
             Some(bytes.to_vec())
         );

@@ -842,6 +842,7 @@ mod tests {
                             || PressureSample {
                                 load_x100: Some(0),
                                 free_disk_mib: Some(100),
+                                ..PressureSample::default()
                             },
                         )
                         .await
@@ -997,7 +998,11 @@ mod tests {
                             }
                         })
                     },
-                    || PressureSample { load_x100:Some(0), free_disk_mib:Some(100) },
+                    || PressureSample {
+                        load_x100: Some(0),
+                        free_disk_mib: Some(100),
+                        ..PressureSample::default()
+                    },
                 );
                 assert!(drain_on_shutdown(&cx, controller.subscribe(), driver).await.is_err());
                 let status = journal.status(42);

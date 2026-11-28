@@ -505,7 +505,8 @@ impl DependencyWorkerPool {
                 }
                 worker
                     .placement_load(generation, now)
-                    .map(|(load, free_disk_bytes)| {
+                    .and_then(|pressure| {
+                        let load = pressure.cpu?;
                         let reusable_bytes = sources.map_or(0, |demand| {
                             worker.placement_source_bytes(generation, demand, now)
                         });
@@ -521,16 +522,18 @@ impl DependencyWorkerPool {
                             AdminIntent::Active,
                             // Older workers provide no disk evidence. Preserve their
                             // ordinary placement without fabricating an exclusion.
-                            free_disk_bytes.unwrap_or(u64::MAX),
+                            pressure.free_disk_bytes.unwrap_or(u64::MAX),
+                            pressure.memory_psi_permille,
+                            pressure.io_psi_permille,
                         );
-                        (
+                        Some((
                             position,
                             (index, readiness),
                             load,
                             reusable_bytes,
                             toolchain_reuse,
                             eval,
-                        )
+                        ))
                     })
             })
             .collect();
@@ -574,6 +577,32 @@ impl DependencyWorkerPool {
             },
         );
         for (position, (_, candidate, _, _, _, _)) in positions.into_iter().zip(measured) {
+            order[position] = candidate;
+        }
+        // A worker stalled on memory or I/O can look idle by CPU load. Prefer
+        // lower observed stalls before the load/locality ranking above, even
+        // when its independent CPU probe is unavailable. Only measured
+        // positions move; unknown evidence never becomes zero PSI. A separate
+        // stable pass also avoids a non-transitive comparator across missing
+        // measurements and retains the previous order for equal stalls.
+        let mut stalled: Vec<_> = order
+            .iter()
+            .enumerate()
+            .filter_map(|(position, &(index, readiness))| {
+                let PlacementReadiness::Ready(generation) = readiness else {
+                    return None;
+                };
+                let worker = &self.workers[index];
+                if attempted.contains(worker.worker()) {
+                    return None;
+                }
+                let pressure = worker.placement_load(generation, now)?;
+                Some((position, (index, readiness), pressure.stall_permille()?))
+            })
+            .collect();
+        let positions: Vec<_> = stalled.iter().map(|(position, _, _)| *position).collect();
+        stalled.sort_by_key(|(_, _, stall)| *stall);
+        for (position, (_, candidate, _)) in positions.into_iter().zip(stalled) {
             order[position] = candidate;
         }
         order
@@ -721,6 +750,8 @@ pub(crate) fn evaluate_worker_placement(
     fresh: bool,
     admin_intent: AdminIntent,
     free_disk_bytes: u64,
+    memory_psi_permille: Option<u16>,
+    io_psi_permille: Option<u16>,
 ) -> WorkerPlacementEvaluation {
     let freshness = if fresh {
         Freshness::Fresh
@@ -750,8 +781,11 @@ pub(crate) fn evaluate_worker_placement(
         isolation_profiles: vec!["rabs-isolated-worker".to_owned()],
         queue_depth,
         cpu_utilization_permille: cpu_util,
-        memory_psi_permille: 0,
-        io_psi_permille: 0,
+        // The legacy scoring schema requires numeric inputs. Unknown probes
+        // contribute no penalty; the independently optional observations above
+        // remain authoritative for placement and hard eligibility.
+        memory_psi_permille: memory_psi_permille.unwrap_or(0),
+        io_psi_permille: io_psi_permille.unwrap_or(0),
         free_disk_bytes,
         cache_warmth_permille,
         toolchain_inventory_digest: TypedDigest {
@@ -819,7 +853,8 @@ pub(crate) fn evaluate_worker_placement(
         toolchain_materialization_ms: if toolchain_file_reuse { 0 } else { 400 },
         output_bytes: 2 << 20,
         reliability_penalty_ms: 10,
-        pressure_penalty_ms: u64::from(cpu_util) / 4,
+        pressure_penalty_ms: u64::from(cpu_util) / 4
+            + u64::from(memory_psi_permille.max(io_psi_permille).unwrap_or(0)),
         uncertainty_permille: 150,
         subscriber_count: fanout.clamp(1, 16),
     });
@@ -3353,6 +3388,135 @@ mod worker_pool_tests {
         let (available, _claim) = pool.try_reserve_for(&key(4), Some(&request), None).unwrap();
         assert_eq!(available.worker(), "worker-1");
         drop(second);
+    }
+
+    #[test]
+    fn measured_memory_headroom_excludes_without_cpu_evidence_and_recovers_when_stale() {
+        let state = crate::test_util::private_tempdir();
+        let pool = pool(state.path(), 2);
+        let request = scheduling_request(false);
+        let mut constrained = scheduling_hello();
+        constrained["load_x100"] = Value::Null;
+        constrained["memory_available_mib"] = json!(1023);
+        constrained["memory_psi_permille"] = json!(0);
+        let mut roomy = scheduling_hello();
+        roomy["load_x100"] = json!("unavailable");
+        roomy["memory_available_mib"] = json!(1024);
+        let first = pool.workers[0].advertise_for_test(&constrained);
+        let second = pool.workers[1].advertise_for_test(&roomy);
+        let (reserved, claim) = pool.try_reserve_for(&key(1), Some(&request), None).unwrap();
+        assert_eq!(reserved.worker(), "worker-2");
+        assert_eq!(
+            pool.try_reserve_for(&key(2), Some(&request), None)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop((reserved, claim, second));
+        let second = pool.workers[1].advertise_for_test(&constrained);
+        assert_eq!(
+            pool.try_reserve_for(&key(3), Some(&request), None)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert!(pool.pending.lock().unwrap().is_empty());
+        assert_eq!(std::fs::read_dir(state.path()).unwrap().count(), 0);
+        drop(first);
+        let stale = Instant::now()
+            - rabs_protocol::worker_standby::LOAD_MAX_AGE
+            - std::time::Duration::from_secs(1);
+        let older = pool.workers[0].advertise_at_for_test(&constrained, stale);
+        let (available, claim) = pool.try_reserve_for(&key(4), Some(&request), None).unwrap();
+        assert_eq!(available.worker(), "worker-1");
+        drop((available, claim, older, second));
+    }
+
+    #[test]
+    fn actual_memory_and_io_stalls_precede_cpu_load_without_scoring_unknown_as_idle() {
+        let request = scheduling_request(true);
+        for field in ["memory_psi_permille", "io_psi_permille"] {
+            let state = crate::test_util::private_tempdir();
+            let pool = pool(state.path(), 3);
+            let mut stalled = scheduling_hello();
+            stalled["load_x100"] = json!(0);
+            stalled[field] = json!(800);
+            stalled["toolchain_file_reuses"] = json!([TOOLCHAIN_FILE_REUSE_VERSION]);
+            let unknown = scheduling_hello();
+            let mut unstalled = scheduling_hello();
+            unstalled["load_x100"] = json!(400);
+            unstalled[field] = json!(0);
+            let first = pool.workers[0].advertise_for_test(&stalled);
+            let second = pool.workers[1].advertise_for_test(&unknown);
+            let third = pool.workers[2].advertise_for_test(&unstalled);
+            let order = pool.ready_worker_order(
+                0,
+                &HashSet::new(),
+                Some(&request),
+                None,
+                Instant::now(),
+            );
+            assert_eq!(
+                order.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
+                [2, 1, 0],
+                "{field}"
+            );
+            let (reserved, claim) =
+                pool.try_reserve_for(&key(1), Some(&request), None).unwrap();
+            assert_eq!(reserved.worker(), "worker-3", "{field}");
+            drop((reserved, claim, first, second, third));
+            assert_eq!(std::fs::read_dir(state.path()).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn observed_stalls_work_without_cpu_samples_and_expire_with_the_connection() {
+        let request = scheduling_request(true);
+        for expired in [false, true] {
+            let pool = pool(Path::new("/private/psi-only-worker-pool"), 2);
+            let mut stalled = scheduling_hello();
+            stalled["memory_psi_permille"] = json!(900);
+            let mut unstalled = scheduling_hello();
+            unstalled["memory_psi_permille"] = json!(0);
+            let received = if expired {
+                Instant::now()
+                    - rabs_protocol::worker_standby::LOAD_MAX_AGE
+                    - std::time::Duration::from_secs(1)
+            } else {
+                Instant::now()
+            };
+            let first = pool.workers[0].advertise_at_for_test(&stalled, received);
+            let second = pool.workers[1].advertise_for_test(&unstalled);
+            let (reserved, claim) =
+                pool.try_reserve_for(&key(1), Some(&request), None).unwrap();
+            assert_eq!(
+                reserved.worker(),
+                if expired { "worker-1" } else { "worker-2" }
+            );
+            drop((reserved, claim, first, second));
+        }
+    }
+
+    #[test]
+    fn malformed_memory_and_psi_samples_do_not_make_workers_ineligible() {
+        let request = scheduling_request(true);
+        for invalid in [Value::Null, json!("unknown"), json!(-1), json!(u64::MAX)] {
+            let pool = pool(Path::new("/private/unknown-memory-worker-pool"), 2);
+            let mut unknown = scheduling_hello();
+            unknown["memory_available_mib"] = invalid.clone();
+            unknown["memory_psi_permille"] = invalid.clone();
+            unknown["io_psi_permille"] = invalid;
+            let mut idle = scheduling_hello();
+            idle["memory_available_mib"] = json!(4096);
+            idle["memory_psi_permille"] = json!(0);
+            idle["io_psi_permille"] = json!(0);
+            let first = pool.workers[0].advertise_for_test(&unknown);
+            let second = pool.workers[1].advertise_for_test(&idle);
+            let (reserved, claim) =
+                pool.try_reserve_for(&key(1), Some(&request), None).unwrap();
+            assert_eq!(reserved.worker(), "worker-1");
+            drop((reserved, claim, first, second));
+        }
     }
 
     #[test]
@@ -7195,6 +7359,8 @@ mod execution_resource_tests {
             false,
             AdminIntent::Active,
             10 << 30,
+            None,
+            None,
         );
         assert_eq!(
             stale.hard_exclusion,
@@ -7218,6 +7384,8 @@ mod execution_resource_tests {
             true,
             AdminIntent::Draining,
             10 << 30,
+            None,
+            None,
         );
         assert_eq!(draining.hard_exclusion, Err(HardExclusion::AdminExcluded));
         assert!(matches!(
@@ -7238,6 +7406,8 @@ mod execution_resource_tests {
             true,
             AdminIntent::Active,
             1024,
+            None,
+            None,
         );
         assert_eq!(
             full_disk.hard_exclusion,
@@ -7268,6 +7438,8 @@ mod execution_resource_tests {
             true,
             AdminIntent::Active,
             10 << 30,
+            None,
+            None,
         );
         let cold_busy = evaluate_worker_placement(
             "worker-busy",
@@ -7279,6 +7451,8 @@ mod execution_resource_tests {
             true,
             AdminIntent::Active,
             10 << 30,
+            None,
+            None,
         );
         let small_fanout = evaluate_worker_placement(
             "worker-warm",
@@ -7290,6 +7464,8 @@ mod execution_resource_tests {
             true,
             AdminIntent::Active,
             10 << 30,
+            None,
+            None,
         );
 
         assert_eq!(warm_idle.hard_exclusion, Ok(()));

@@ -5794,11 +5794,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert!(
-            coord
-                .admit_cargo_root_request(&first, "second", 1)
-                .is_err()
-        );
+        assert!(coord.admit_cargo_root_request(&first, "second", 1).is_err());
         assert!(
             coord
                 .cancel_cargo_root_request(&first, "second", 1)
@@ -5813,9 +5809,7 @@ mod tests {
         assert_eq!(grant.root_id, "first");
         assert_eq!(grant.tenant, first);
         assert!(
-            coord
-                .cancel_cargo_root_request(&first, "first", 3)
-                .is_err(),
+            coord.cancel_cargo_root_request(&first, "first", 3).is_err(),
             "withdrawing a queue entry cannot release an active execution"
         );
         assert!(

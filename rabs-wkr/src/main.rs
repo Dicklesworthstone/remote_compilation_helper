@@ -1194,9 +1194,11 @@ async fn wait_for_worker_admission<S: AsyncRead + AsyncWrite + Unpin>(
                 }
                 let disk_requested =
                     value.get("report_free_disk_mib") == Some(&serde_json::Value::Bool(true));
-                if value
-                    .as_object()
-                    .is_none_or(|object| object.len() != 3 + usize::from(disk_requested))
+                let resources_requested =
+                    value.get("report_resource_pressure_v1") == Some(&serde_json::Value::Bool(true));
+                if value.as_object().is_none_or(|object| {
+                    object.len() != 3 + usize::from(disk_requested) + usize::from(resources_requested)
+                })
                 {
                     return Err("invalid worker standby-ping fields".to_owned());
                 }
@@ -1216,6 +1218,11 @@ async fn wait_for_worker_admission<S: AsyncRead + AsyncWrite + Unpin>(
                 });
                 if disk_requested {
                     pong["free_disk_mib"] = serde_json::json!(sample.free_disk_mib);
+                }
+                if resources_requested {
+                    pong["memory_available_mib"] = serde_json::json!(sample.memory_available_mib);
+                    pong["memory_psi_permille"] = serde_json::json!(sample.memory_psi_permille);
+                    pong["io_psi_permille"] = serde_json::json!(sample.io_psi_permille);
                 }
                 standby_io(
                     pong_timeout,
@@ -2599,7 +2606,11 @@ async fn session_loop(
                 hello["standby_protocols"] = serde_json::json!([worker_standby::VERSION]);
                 // Only send extended pongs when an upgraded coordinator asks.
                 hello["standby_disk_pressure_v1"] = serde_json::json!(true);
+                hello["standby_resource_pressure_v1"] = serde_json::json!(true);
                 hello["free_disk_mib"] = serde_json::json!(sample.free_disk_mib);
+                hello["memory_available_mib"] = serde_json::json!(sample.memory_available_mib);
+                hello["memory_psi_permille"] = serde_json::json!(sample.memory_psi_permille);
+                hello["io_psi_permille"] = serde_json::json!(sample.io_psi_permille);
                 hello
                     .as_object_mut()
                     .ok_or("local worker hello is not an object")?
@@ -3211,6 +3222,7 @@ mod tests {
         let partial = PressureSample {
             load_x100: Some(0),
             free_disk_mib: None,
+            ..PressureSample::default()
         };
         monitor.shared.state.lock().unwrap().sample = Some((started, partial));
         assert_eq!(monitor.snapshot_at(started), partial);
@@ -3672,6 +3684,9 @@ mod tests {
         rabs_wkr::session::PressureSample {
             load_x100: Some(10),
             free_disk_mib: Some(100),
+            memory_available_mib: Some(4096),
+            memory_psi_permille: Some(120),
+            io_psi_permille: Some(30),
         }
     }
     fn result(id: u64) -> rabs_wkr::session::ExecResult {
@@ -4159,11 +4174,22 @@ mod tests {
             let ack = serde_json::json!({"kind":"session-ok", "session_id":7}).to_string();
             let mut wire = BulkWire::new(
                 format!(
-                    "{ready}\n{}\n{}\n{challenge}\n{ack}\n{{\"kind\":\"ping\"}}\n{{\"kind\":\"unknown\",\"request_id\":9}}\n",
+                    "{ready}\n{}\n{}\n{}\n{}\n{challenge}\n{ack}\n{{\"kind\":\"ping\"}}\n{{\"kind\":\"unknown\",\"request_id\":9}}\n",
                     ping(1),
                     {
                         let mut extended = ping(2);
                         extended["report_free_disk_mib"] = serde_json::json!(true);
+                        extended
+                    },
+                    {
+                        let mut extended = ping(3);
+                        extended["report_resource_pressure_v1"] = serde_json::json!(true);
+                        extended
+                    },
+                    {
+                        let mut extended = ping(4);
+                        extended["report_free_disk_mib"] = serde_json::json!(true);
+                        extended["report_resource_pressure_v1"] = serde_json::json!(true);
                         extended
                     },
                 )
@@ -4173,6 +4199,8 @@ mod tests {
             let mut reader = FrameReader::default();
             let first = wait(reader.read(&mut wire)).unwrap().unwrap();
             let mut health = reconnect::SessionHealth::default();
+            let monitor = PressureMonitor::default();
+            monitor.shared.state.lock().unwrap().sample = Some((Instant::now(), pressure()));
             assert_eq!(
                 wait(wait_for_worker_admission(
                     &mut wire,
@@ -4182,7 +4210,7 @@ mod tests {
                     &mut health.confirmed_standby_for,
                     worker_standby::IDLE_TIMEOUT,
                     worker_standby::PONG_TIMEOUT,
-                    PressureMonitor::default(),
+                    monitor,
                 ))
                 .unwrap(),
                 challenge,
@@ -4219,18 +4247,29 @@ mod tests {
                 .filter(|line| !line.is_empty())
                 .map(|line| serde_json::from_slice(line).unwrap())
                 .collect();
-            assert_eq!(replies.len(), 4);
-            for (index, reply) in replies[..2].iter().enumerate() {
+            assert_eq!(replies.len(), 6);
+            for (index, reply) in replies[..4].iter().enumerate() {
                 assert_eq!(reply["kind"], "standby-pong");
                 assert_eq!(reply["version"], worker_standby::VERSION);
                 assert_eq!(reply["sequence"], index + 1);
-                assert_eq!(reply.get("free_disk_mib").is_some(), index == 1);
-                assert!(reply.get("load_x100").is_some());
-                assert!(reply["load_x100"].is_null() || reply["load_x100"].as_u64().is_some());
+                assert_eq!(reply.get("free_disk_mib").is_some(), index == 1 || index == 3);
+                assert_eq!(reply["load_x100"], 10);
+                for field in [
+                    "memory_available_mib",
+                    "memory_psi_permille",
+                    "io_psi_permille",
+                ] {
+                    assert_eq!(reply.get(field).is_some(), index >= 2, "{field}");
+                }
+                if index >= 2 {
+                    assert_eq!(reply["memory_available_mib"], 4096);
+                    assert_eq!(reply["memory_psi_permille"], 120);
+                    assert_eq!(reply["io_psi_permille"], 30);
+                }
             }
-            assert_eq!(replies[2]["kind"], "heartbeat");
-            assert_eq!(replies[3]["kind"], "error");
-            assert_eq!(replies[3]["request_id"], 9);
+            assert_eq!(replies[4]["kind"], "heartbeat");
+            assert_eq!(replies[5]["kind"], "error");
+            assert_eq!(replies[5]["request_id"], 9);
         }
 
         #[test]

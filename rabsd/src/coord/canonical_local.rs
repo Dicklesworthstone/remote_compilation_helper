@@ -4963,7 +4963,9 @@ fn consume_current_input() {
             assert_eq!(broker.total_granted, 0);
             assert!(runtime.healthy());
 
-            fault.execute("DROP TRIGGER refuse_root_receipt", &[]).unwrap();
+            fault
+                .execute("DROP TRIGGER refuse_root_receipt", &[])
+                .unwrap();
             runtime
                 .acquire_root(&running, Duration::from_secs(2))
                 .unwrap()
@@ -5027,7 +5029,10 @@ fn consume_current_input() {
         assert_eq!(capped.total_granted, 1);
         assert!(runtime.healthy());
 
-        runtime.coord.complete_cargo_root("foreign-root", 20).unwrap();
+        runtime
+            .coord
+            .complete_cargo_root("foreign-root", 20)
+            .unwrap();
         runtime
             .acquire_root(&running, Duration::from_secs(2))
             .unwrap()
@@ -5078,7 +5083,10 @@ fn consume_current_input() {
         };
         cancelled.store(true, Ordering::Release);
         let result = waiter.join().unwrap();
-        assert!(saw_queued, "caller must reach the authoritative broker wait");
+        assert!(
+            saw_queued,
+            "caller must reach the authoritative broker wait"
+        );
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
         assert_eq!(runtime.roots.active(), 0);
         let broker = runtime.coord.cargo_root_broker_telemetry().unwrap();
@@ -5086,7 +5094,10 @@ fn consume_current_input() {
         assert_eq!(broker.queued_requests, 0);
         assert_eq!(broker.total_granted, 1);
         assert!(runtime.healthy());
-        runtime.coord.complete_cargo_root("active-root", 20).unwrap();
+        runtime
+            .coord
+            .complete_cargo_root("active-root", 20)
+            .unwrap();
         runtime.shutdown().unwrap();
     }
 
@@ -5130,7 +5141,9 @@ fn consume_current_input() {
 
             // The charge is retained and retryable; no StateOwner or permit
             // is leaked. Clearing the real persistence failure allows drain.
-            fault.execute("DROP TRIGGER refuse_root_receipt", &[]).unwrap();
+            fault
+                .execute("DROP TRIGGER refuse_root_receipt", &[])
+                .unwrap();
             runtime
                 .coord
                 .complete_cargo_root(&root_id, next_root_tick(&runtime.root_sequence).unwrap())

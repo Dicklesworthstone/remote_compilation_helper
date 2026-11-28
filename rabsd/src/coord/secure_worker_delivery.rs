@@ -884,32 +884,69 @@ impl StandbyLoad {
     }
 }
 
-/// One sample from the authenticated staging filesystem and CPU monitor. Either
-/// measurement may be unavailable independently of the other.
+/// One authenticated, coordinator-timestamped pressure sample. Every facet
+/// remains independently optional; a failed probe cannot erase another one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StandbyPressure {
     pub(crate) cpu: Option<StandbyLoad>,
     pub(crate) free_disk_bytes: Option<u64>,
+    pub(crate) memory_available_bytes: Option<u64>,
+    pub(crate) memory_psi_permille: Option<u16>,
+    pub(crate) io_psi_permille: Option<u16>,
     received: Instant,
 }
 
 impl StandbyPressure {
     pub(crate) fn observe(hello: &Value, record: &Value, received: Instant) -> Option<Self> {
         let cpu = StandbyLoad::observe(hello, &record["load_x100"], received);
-        let free_disk_bytes = record["free_disk_mib"]
-            .as_u64()
-            .and_then(|mib| mib.checked_mul(1 << 20));
-        (cpu.is_some() || free_disk_bytes.is_some()).then_some(Self {
+        let bytes = |name: &str| {
+            record[name]
+                .as_u64()
+                .and_then(|mib| mib.checked_mul(1 << 20))
+        };
+        let psi = |name: &str| {
+            record[name]
+                .as_u64()
+                .filter(|value| *value <= 1_000)
+                .and_then(|value| u16::try_from(value).ok())
+        };
+        let free_disk_bytes = bytes("free_disk_mib");
+        let memory_available_bytes = bytes("memory_available_mib");
+        let memory_psi_permille = psi("memory_psi_permille");
+        let io_psi_permille = psi("io_psi_permille");
+        (cpu.is_some()
+            || free_disk_bytes.is_some()
+            || memory_available_bytes.is_some()
+            || memory_psi_permille.is_some()
+            || io_psi_permille.is_some())
+        .then_some(Self {
             cpu,
             free_disk_bytes,
+            memory_available_bytes,
+            memory_psi_permille,
+            io_psi_permille,
             received,
         })
     }
 
-    pub(crate) fn fresh_disk_bytes(self, now: Instant) -> Option<u64> {
+    pub(crate) fn fresh_at(self, now: Instant) -> Option<Self> {
         now.checked_duration_since(self.received)
             .filter(|age| *age <= worker_standby::LOAD_MAX_AGE)
-            .and(self.free_disk_bytes)
+            .map(|_| self)
+    }
+
+    pub(crate) fn fresh_disk_bytes(self, now: Instant) -> Option<u64> {
+        self.fresh_at(now).and_then(|sample| sample.free_disk_bytes)
+    }
+
+    pub(crate) fn fresh_memory_bytes(self, now: Instant) -> Option<u64> {
+        self.fresh_at(now)
+            .and_then(|sample| sample.memory_available_bytes)
+    }
+
+    /// The worst observed recent stall fraction; missing probes stay unknown.
+    pub(crate) fn stall_permille(self) -> Option<u16> {
+        self.memory_psi_permille.max(self.io_psi_permille)
     }
 }
 
@@ -1101,12 +1138,16 @@ impl StandbyState {
                 worker_standby::PONG_TIMEOUT,
                 async {
                     let disk_requested = self.hello["standby_disk_pressure_v1"] == true;
+                    let resources_requested = self.hello["standby_resource_pressure_v1"] == true;
                     let mut ping = json!({
                         "kind":"standby-ping", "version":worker_standby::VERSION,
                         "sequence":sequence,
                     });
                     if disk_requested {
                         ping["report_free_disk_mib"] = json!(true);
+                    }
+                    if resources_requested {
+                        ping["report_resource_pressure_v1"] = json!(true);
                     }
                     write_standby_record(stream, &ping).await?;
                     let pong = read_record(stream, &mut self.buffered).await?;
@@ -1118,6 +1159,13 @@ impl StandbyState {
                                         key.as_str(),
                                         "kind" | "version" | "sequence" | "load_x100"
                                     ) || (disk_requested && key == "free_disk_mib")
+                                        || (resources_requested
+                                            && matches!(
+                                                key.as_str(),
+                                                "memory_available_mib"
+                                                    | "memory_psi_permille"
+                                                    | "io_psi_permille"
+                                            ))
                                 })
                         }) && pong["kind"] == "standby-pong"
                             && pong["version"] == worker_standby::VERSION
@@ -4146,10 +4194,15 @@ mod tests {
         let mut offered = standby_hello();
         offered["load_x100"] = json!(1200);
         offered["free_disk_mib"] = json!(2048);
+        offered["memory_available_mib"] = json!(8192);
+        offered["memory_psi_permille"] = json!(0);
         offered["standby_disk_pressure_v1"] = json!(true);
+        offered["standby_resource_pressure_v1"] = json!(true);
         let pong = json!({
             "kind":"standby-pong", "version":worker_standby::VERSION,
             "sequence":1, "load_x100":125, "free_disk_mib":16,
+            "memory_available_mib":2048, "memory_psi_permille":125,
+            "io_psi_permille":30,
         });
         let assignment = OperationCancellation::new();
         let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -4185,6 +4238,13 @@ mod tests {
             Some(16 << 20)
         );
         assert_eq!(sent.lock().unwrap()[1]["report_free_disk_mib"], true);
+        assert_eq!(sent.lock().unwrap()[1]["report_resource_pressure_v1"], true);
+        assert_eq!(
+            prepared.load.unwrap().fresh_memory_bytes(Instant::now()),
+            Some(2048 << 20)
+        );
+        assert_eq!(prepared.load.unwrap().memory_psi_permille, Some(125));
+        assert_eq!(prepared.load.unwrap().io_psi_permille, Some(30));
         assert!(prepared.load.unwrap().cpu.unwrap().fresh_at(Instant::now()));
         assert_eq!(prepared.buffered, format!("{}\n", response()).as_bytes());
         assert_eq!(
@@ -4240,6 +4300,61 @@ mod tests {
     }
 
     #[test]
+    fn standby_resource_observations_validate_and_expire_independently() {
+        let now = Instant::now();
+        let hello = json!({"slots":4});
+        let sample = StandbyPressure::observe(
+            &hello,
+            &json!({
+                "load_x100":"unavailable", "free_disk_mib":16,
+                "memory_available_mib":4096, "memory_psi_permille":1001,
+                "io_psi_permille":30,
+            }),
+            now,
+        )
+        .unwrap();
+        assert!(sample.cpu.is_none());
+        assert_eq!(sample.free_disk_bytes, Some(16 << 20));
+        assert_eq!(sample.memory_available_bytes, Some(4096 << 20));
+        assert_eq!(sample.memory_psi_permille, None);
+        assert_eq!(sample.io_psi_permille, Some(30));
+        assert_eq!(sample.stall_permille(), Some(30));
+        let expires = now + worker_standby::LOAD_MAX_AGE;
+        assert!(sample.fresh_at(expires).is_some());
+        assert!(sample.fresh_at(now - Duration::from_nanos(1)).is_none());
+        assert!(sample.fresh_at(expires + Duration::from_nanos(1)).is_none());
+        assert_eq!(sample.fresh_memory_bytes(expires), Some(4096 << 20));
+        assert_eq!(
+            sample.fresh_memory_bytes(expires + Duration::from_nanos(1)),
+            None
+        );
+        for invalid in [Value::Null, json!("unknown"), json!(-1), json!(u64::MAX)] {
+            let partial = StandbyPressure::observe(
+                &hello,
+                &json!({
+                    "memory_available_mib":invalid, "memory_psi_permille":125,
+                    "io_psi_permille":invalid,
+                }),
+                now,
+            )
+            .unwrap();
+            assert_eq!(partial.memory_available_bytes, None);
+            assert_eq!(partial.memory_psi_permille, Some(125));
+            assert_eq!(partial.io_psi_permille, None);
+            assert_eq!(partial.stall_permille(), Some(125));
+        }
+        assert!(StandbyPressure::observe(&hello, &json!({}), now).is_none());
+        let idle = StandbyPressure::observe(
+            &hello,
+            &json!({"memory_available_mib":0, "memory_psi_permille":0}),
+            now,
+        )
+        .unwrap();
+        assert_eq!(idle.fresh_memory_bytes(now), Some(0));
+        assert_eq!(idle.stall_permille(), Some(0));
+    }
+
+    #[test]
     fn standby_unknown_pressure_clears_previous_load_without_blocking_assignment() {
         let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
             .build()
@@ -4252,6 +4367,9 @@ mod tests {
         ] {
             let mut offered = standby_hello();
             offered["load_x100"] = json!(500);
+            offered["memory_available_mib"] = json!(4096);
+            offered["memory_psi_permille"] = json!(125);
+            offered["standby_resource_pressure_v1"] = json!(true);
             let mut pong = json!({
                 "kind":"standby-pong", "version":worker_standby::VERSION, "sequence":1,
             });
@@ -4302,6 +4420,9 @@ mod tests {
             json!({"kind":"worker-auth", "version":worker_standby::VERSION, "sequence":1}),
             json!({"kind":"standby-pong", "version":worker_standby::VERSION, "sequence":1, "request_id":7}),
             json!({"kind":"standby-pong", "version":worker_standby::VERSION, "sequence":1, "free_disk_mib":0}),
+            json!({"kind":"standby-pong", "version":worker_standby::VERSION, "sequence":1, "memory_available_mib":4096}),
+            json!({"kind":"standby-pong", "version":worker_standby::VERSION, "sequence":1, "memory_psi_permille":0}),
+            json!({"kind":"standby-pong", "version":worker_standby::VERSION, "sequence":1, "io_psi_permille":0}),
         ] {
             let assignment = OperationCancellation::new();
             let sent = Arc::new(std::sync::Mutex::new(Vec::new()));

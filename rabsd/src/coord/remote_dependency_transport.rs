@@ -13,7 +13,7 @@
 //! result, with the original transfer deadline and authenticated incarnation.
 
 use super::secure_worker_delivery::{
-    OperationCancellation, PinnedWorkerAdmission, StandbyLoad, WorkerAdmissionHook,
+    OperationCancellation, PinnedWorkerAdmission, StandbyPressure, WorkerAdmissionHook,
     parse_worker_pin, validate_authenticated_worker_execution_capabilities,
 };
 use super::source_delivery::SourceUpload;
@@ -269,10 +269,15 @@ impl RemoteDependencyTransport {
         let required = envelope
             .temp_space_bytes
             .saturating_add(envelope.disk_write_bytes);
+        let now = Instant::now();
         if snapshot
             .load
-            .and_then(|pressure| pressure.fresh_disk_bytes(Instant::now()))
+            .and_then(|pressure| pressure.fresh_disk_bytes(now))
             .is_some_and(|available| available < required)
+            || snapshot
+                .load
+                .and_then(|pressure| pressure.fresh_memory_bytes(now))
+                .is_some_and(|available| available < envelope.memory_bytes)
         {
             return PlacementReadiness::Incompatible;
         }
@@ -291,14 +296,14 @@ impl RemoteDependencyTransport {
         &self,
         generation: u64,
         now: Instant,
-    ) -> Option<(StandbyLoad, Option<u64>)> {
+    ) -> Option<StandbyPressure> {
         let snapshot = self.readiness.snapshot()?;
         if snapshot.generation != generation {
             return None;
         }
-        let pressure = snapshot.load?;
-        let cpu = pressure.cpu.filter(|load| load.fresh_at(now))?;
-        Some((cpu, pressure.fresh_disk_bytes(now)))
+        let mut pressure = snapshot.load?.fresh_at(now)?;
+        pressure.cpu = pressure.cpu.filter(|load| load.fresh_at(now));
+        Some(pressure)
     }
 
     /// Whether this exact authenticated standby connection can reuse verified
@@ -988,13 +993,19 @@ mod tests {
     fn placement_pressure_expires_without_revoking_readiness_or_capacity() {
         let transport = transport();
         let now = Instant::now();
-        let hello = serde_json::json!({"slots":4, "load_x100":1200});
+        let hello = serde_json::json!({
+            "slots":4, "load_x100":1200, "memory_available_mib":2048,
+            "memory_psi_permille":125, "io_psi_permille":30,
+        });
         let first = transport.advertise_at_for_test(&hello, now);
         let PlacementReadiness::Ready(generation) = transport.placement_readiness(None) else {
             panic!("the authenticated connection should be ready");
         };
         let expires = now + rabs_protocol::worker_standby::LOAD_MAX_AGE;
-        assert!(transport.placement_load(generation, now).is_some());
+        let pressure = transport.placement_load(generation, now).unwrap();
+        assert_eq!(pressure.memory_available_bytes, Some(2048 << 20));
+        assert_eq!(pressure.memory_psi_permille, Some(125));
+        assert_eq!(pressure.io_psi_permille, Some(30));
         assert!(transport.placement_load(generation, expires).is_some());
         assert!(
             transport
@@ -1016,6 +1027,37 @@ mod tests {
             PlacementReadiness::Unknown
         );
         assert!(transport.placement_load(generation, now).is_none());
+    }
+
+    #[test]
+    fn changed_memory_headroom_is_rechecked_before_reservation_and_does_not_leak_capacity() {
+        let transport = transport();
+        let roomy = serde_json::json!({"slots":4, "memory_available_mib":1024});
+        let first = transport.advertise_for_test(&roomy);
+        let PlacementReadiness::Ready(generation) = transport.placement_readiness(None) else {
+            panic!("boundary headroom should admit the current envelope");
+        };
+        let constrained = serde_json::json!({"slots":4, "memory_available_mib":1023});
+        let replacement = transport.advertise_for_test(&constrained);
+        assert_eq!(
+            transport
+                .try_reserve_for(None, Some(generation))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(!transport.occupied.load(Ordering::Acquire));
+        assert_eq!(
+            transport.placement_readiness(None),
+            PlacementReadiness::Incompatible
+        );
+        drop((first, replacement));
+        let recovered = transport.advertise_for_test(&roomy);
+        let reservation = transport.try_reserve_for(None, None).unwrap();
+        assert!(reservation.request_id.is_none());
+        assert!(reservation.admission.is_none());
+        drop((reservation, recovered));
+        assert!(!transport.occupied.load(Ordering::Acquire));
     }
 
     #[test]

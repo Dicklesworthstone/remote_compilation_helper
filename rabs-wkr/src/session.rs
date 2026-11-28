@@ -67,6 +67,13 @@ pub struct PressureSample {
     pub load_x100: Option<u64>,
     /// Available disk MiB on the staging filesystem; `None` means unknown.
     pub free_disk_mib: Option<u64>,
+    /// Available-memory estimate bounded by visible cgroup-v2 limits, in MiB.
+    /// Unreadable limits remain unknown; swap occupancy is not pressure.
+    pub memory_available_mib: Option<u64>,
+    /// Memory PSI `some avg10`, rounded up to permille; `None` means unknown.
+    pub memory_psi_permille: Option<u16>,
+    /// I/O PSI `some avg10`, rounded up to permille; `None` means unknown.
+    pub io_psi_permille: Option<u16>,
 }
 
 /// A canonical-execution request from the coordinator.
@@ -979,13 +986,176 @@ pub fn sample_load_x100() -> Option<u64> {
         .and_then(|text| parse_load_x100(&text))
 }
 
+fn parse_memory_available_mib(text: &str) -> Option<u64> {
+    let mut total = None;
+    let mut available = None;
+    for line in text.lines() {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let destination = match name {
+            "MemTotal" => &mut total,
+            "MemAvailable" => &mut available,
+            _ => continue,
+        };
+        let mut fields = value.split_whitespace();
+        let digits = fields.next()?;
+        if digits.is_empty()
+            || !digits.bytes().all(|byte| byte.is_ascii_digit())
+            || fields.next() != Some("kB")
+            || fields.next().is_some()
+            || destination.is_some()
+        {
+            return None;
+        }
+        *destination = Some(digits.parse::<u64>().ok()?);
+    }
+    let available = available?;
+    (available <= total?).then_some(available / 1024)
+}
+
+fn parse_psi_some_permille(text: &str) -> Option<u16> {
+    let mut samples = text.lines().filter_map(|line| {
+        let mut fields = line.split_whitespace();
+        (fields.next() == Some("some")).then_some(fields)
+    });
+    let fields = samples.next()?;
+    if samples.next().is_some() {
+        return None;
+    }
+    let mut averages = fields.filter_map(|field| field.strip_prefix("avg10="));
+    let average = parse_load_x100(averages.next()?)?;
+    if averages.next().is_some() || average > 10_000 {
+        return None;
+    }
+    // PSI reports percentages with two decimal places. Preserve a small
+    // nonzero stall rather than rounding it into evidence of no contention.
+    u16::try_from(average.div_ceil(10)).ok()
+}
+
+fn unified_cgroup_path(text: &str) -> Option<std::path::PathBuf> {
+    let mut lines = text.lines().filter(|line| !line.is_empty());
+    let path = lines.next()?.strip_prefix("0::")?;
+    if lines.next().is_some()
+        || !path.starts_with('/')
+        || path.split('/').any(|part| matches!(part, "." | ".."))
+    {
+        return None;
+    }
+    Some(std::path::Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/')))
+}
+
+fn cgroup_reclaimable_file_bytes(text: &str) -> Option<u64> {
+    let mut inactive = None;
+    let mut dirty = None;
+    let mut writeback = None;
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let destination = match fields.next()? {
+            "inactive_file" => &mut inactive,
+            "file_dirty" => &mut dirty,
+            "file_writeback" => &mut writeback,
+            _ => continue,
+        };
+        let digits = fields.next()?;
+        if digits.is_empty()
+            || !digits.bytes().all(|byte| byte.is_ascii_digit())
+            || fields.next().is_some()
+            || destination.is_some()
+        {
+            return None;
+        }
+        *destination = Some(digits.parse::<u64>().ok()?);
+    }
+    // Do not count active file pages or any dirty/writeback pages as readily
+    // reclaimable. Those counters can overlap; subtracting both is conservative.
+    Some(inactive?.saturating_sub(dirty?.saturating_add(writeback?)))
+}
+
+fn cgroup_memory_available_mib(
+    host_available_mib: u64,
+    current: &std::path::Path,
+    mut read: impl FnMut(&std::path::Path) -> std::io::Result<String>,
+) -> Option<u64> {
+    let root = std::path::Path::new("/sys/fs/cgroup");
+    if !current.starts_with(root)
+        || !read(&root.join("cgroup.controllers"))
+            .ok()?
+            .split_whitespace()
+            .any(|controller| controller == "memory")
+    {
+        return None;
+    }
+    let unsigned = |text: &str| {
+        let text = text.trim();
+        (!text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| text.parse::<u64>().ok())
+            .flatten()
+    };
+    let mut available = host_available_mib;
+    let mut cursor = Some(current);
+    while let Some(scope) = cursor {
+        match read(&scope.join("memory.max")) {
+            Ok(limit) if limit.trim() == "max" => {}
+            Ok(limit) => {
+                let limit = unsigned(&limit)?;
+                let used = unsigned(&read(&scope.join("memory.current")).ok()?)?;
+                let reclaimable =
+                    cgroup_reclaimable_file_bytes(&read(&scope.join("memory.stat")).ok()?)?;
+                // A warm build cache is charged to memory.current but can be
+                // reclaimed. This is a conservative working-set estimate,
+                // not an atomic snapshot; clamp racy counters to the observed
+                // charge. Missing reclaimability evidence remains unknown.
+                let working_set_estimate = used.saturating_sub(reclaimable.min(used));
+                available =
+                    available.min(limit.saturating_sub(working_set_estimate) / (1 << 20));
+            }
+            // The actual hierarchy root has no memory.max. A namespaced
+            // mount root can have one, so read it before allowing this case.
+            Err(error) if scope == root && error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+        if scope == root {
+            return Some(available);
+        }
+        cursor = scope.parent();
+    }
+    None
+}
+
+fn sample_stall_pressure(resource: &str, current: Option<&std::path::Path>) -> Option<u16> {
+    let host = std::fs::read_to_string(format!("/proc/pressure/{resource}"))
+        .ok()
+        .and_then(|text| parse_psi_some_permille(&text));
+    let scoped = current
+        .and_then(|path| std::fs::read_to_string(path.join(format!("{resource}.pressure"))).ok())
+        .and_then(|text| parse_psi_some_permille(&text));
+    // Both are observations of tasks stalled on this resource. A missing
+    // scoped probe must not erase a valid host observation, or vice versa.
+    host.max(scoped)
+}
+
 /// Sample this host's real pressure outside the control reactor. Filesystem
 /// probes can block in the kernel; callers must retain and join their sampler.
 #[must_use]
 pub fn sample_pressure(staging_dir: &std::path::Path) -> PressureSample {
+    let current = std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|text| unified_cgroup_path(&text));
+    let memory_available_mib = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|text| parse_memory_available_mib(&text))
+        .and_then(|host| {
+            cgroup_memory_available_mib(host, current.as_deref()?, |path| {
+                std::fs::read_to_string(path)
+            })
+        });
     PressureSample {
         load_x100: sample_load_x100(),
         free_disk_mib: free_disk_mib(staging_dir),
+        memory_available_mib,
+        memory_psi_permille: sample_stall_pressure("memory", current.as_deref()),
+        io_psi_permille: sample_stall_pressure("io", current.as_deref()),
     }
 }
 
@@ -2478,6 +2648,181 @@ mod tests {
         ] {
             assert_eq!(parse_load_x100(invalid), None, "{invalid}");
         }
+    }
+
+    #[test]
+    fn memory_sampling_uses_available_kibibytes_without_penalizing_swap_residue() {
+        assert_eq!(
+            parse_memory_available_mib(
+                "MemTotal: 8388608 kB\nMemAvailable: 2097663 kB\nSwapTotal: 4194304 kB\nSwapFree: 0 kB\n"
+            ),
+            Some(2048)
+        );
+        for invalid in [
+            "",
+            "MemTotal: 4096 kB\n",
+            "MemTotal: 4096 kB\nMemAvailable: 4097 kB\n",
+            "MemTotal: 4096 kB\nMemAvailable: -1 kB\n",
+            "MemTotal: 4096 kB\nMemAvailable: 2048 MB\n",
+            "MemTotal: 4096 kB\nMemAvailable: 2048 kB extra\n",
+            "MemTotal: 4096 kB\nMemAvailable: 2048 kB\nMemAvailable: 2048 kB\n",
+            "MemTotal: 18446744073709551616 kB\nMemAvailable: 2048 kB\n",
+        ] {
+            assert_eq!(parse_memory_available_mib(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn psi_sampling_uses_some_avg10_and_preserves_small_stalls() {
+        assert_eq!(
+            parse_psi_some_permille(
+                "some avg10=12.34 avg60=4.56 avg300=1.23 total=12345\nfull avg10=1.00 avg60=0.00 avg300=0.00 total=10\n"
+            ),
+            Some(124)
+        );
+        for (average, expected) in [("0.00", 0), ("0.01", 1), ("1.00", 10), ("100.00", 1000)] {
+            assert_eq!(
+                parse_psi_some_permille(&format!("some avg10={average} total=0\n")),
+                Some(expected)
+            );
+        }
+        for invalid in [
+            "",
+            "full avg10=50.00",
+            "some avg60=1.00",
+            "some avg10=NaN",
+            "some avg10=-1.00",
+            "some avg10=100.01",
+            "some avg10=0.001",
+            "some avg10=0.00 avg10=1.00",
+            "some avg10=0.00\nsome avg10=1.00\n",
+        ] {
+            assert_eq!(parse_psi_some_permille(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn memory_headroom_includes_ancestor_limits_and_refuses_incomplete_evidence() {
+        use std::collections::BTreeMap;
+        use std::io;
+        use std::path::Path;
+
+        let root = Path::new("/sys/fs/cgroup");
+        let current = root.join("tenant/worker");
+        let mut files = BTreeMap::from([
+            ("cgroup.controllers", "cpu memory io"),
+            ("tenant/memory.max", "2147483648\n"),
+            ("tenant/memory.current", "1610612736\n"),
+            (
+                "tenant/memory.stat",
+                "inactive_file 0\nfile_dirty 0\nfile_writeback 0\n",
+            ),
+            ("tenant/worker/memory.max", "4294967296\n"),
+            ("tenant/worker/memory.current", "1073741824\n"),
+            (
+                "tenant/worker/memory.stat",
+                "inactive_file 0\nfile_dirty 0\nfile_writeback 0\n",
+            ),
+        ]);
+        let sample = |files: &BTreeMap<&str, &str>| {
+            cgroup_memory_available_mib(8192, &current, |path| {
+                files
+                    .get(path.strip_prefix(root).unwrap().to_str().unwrap())
+                    .map(|text| (*text).to_owned())
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+            })
+        };
+        // Host has 8 GiB and the leaf 3 GiB; the shared ancestor only 512 MiB.
+        assert_eq!(sample(&files), Some(512));
+        files.insert("tenant/memory.current", "2147483649");
+        assert_eq!(sample(&files), Some(0));
+        files.insert("tenant/memory.current", "unreadable");
+        assert_eq!(sample(&files), None);
+        files.remove("tenant/memory.current");
+        assert_eq!(sample(&files), None);
+        files.insert("tenant/memory.max", "max");
+        assert_eq!(sample(&files), Some(3072));
+        // A limit filled by clean inactive cache still admits a new action.
+        files.insert("tenant/memory.max", "2147483648");
+        files.insert("tenant/memory.current", "2147483648");
+        files.insert(
+            "tenant/memory.stat",
+            "inactive_file 1610612736\nfile_dirty 0\nfile_writeback 0\n",
+        );
+        assert_eq!(sample(&files), Some(1536));
+        files.insert(
+            "tenant/memory.stat",
+            "inactive_file 1610612736\nfile_dirty 536870912\nfile_writeback 536870912\n",
+        );
+        assert_eq!(sample(&files), Some(512));
+        files.remove("tenant/memory.stat");
+        assert_eq!(sample(&files), None);
+        files.insert("tenant/memory.max", "max");
+        files.remove("tenant/worker/memory.max");
+        assert_eq!(sample(&files), None);
+    }
+
+    #[test]
+    fn reclaimable_file_memory_requires_complete_nonnegative_counters() {
+        assert_eq!(
+            cgroup_reclaimable_file_bytes(
+                "anon 999\ninactive_file 4096\nfile_dirty 1024\nfile_writeback 512\n"
+            ),
+            Some(2560)
+        );
+        assert_eq!(
+            cgroup_reclaimable_file_bytes(
+                "inactive_file 1\nfile_dirty 2\nfile_writeback 3\n"
+            ),
+            Some(0)
+        );
+        for invalid in [
+            "inactive_file 4096\nfile_dirty 0\n",
+            "inactive_file -1\nfile_dirty 0\nfile_writeback 0\n",
+            "inactive_file 1\ninactive_file 2\nfile_dirty 0\nfile_writeback 0\n",
+            "inactive_file 1 extra\nfile_dirty 0\nfile_writeback 0\n",
+        ] {
+            assert_eq!(cgroup_reclaimable_file_bytes(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn namespaced_cgroup_root_limit_is_not_mistaken_for_unbounded_host_memory() {
+        use std::io;
+        use std::path::Path;
+
+        let current = unified_cgroup_path("0::/\n").unwrap();
+        assert_eq!(current, Path::new("/sys/fs/cgroup"));
+        assert_eq!(
+            cgroup_memory_available_mib(8192, &current, |path| {
+                match path.file_name().and_then(|name| name.to_str()) {
+                    Some("cgroup.controllers") => Ok("memory io".to_owned()),
+                    Some("memory.max") => Ok("67108864".to_owned()),
+                    Some("memory.current") => Ok("33554432".to_owned()),
+                    Some("memory.stat") => {
+                        Ok("inactive_file 0\nfile_dirty 0\nfile_writeback 0\n".to_owned())
+                    }
+                    _ => Err(io::Error::from(io::ErrorKind::NotFound)),
+                }
+            }),
+            Some(32)
+        );
+        for unsupported in [
+            "",
+            "1:memory:/worker",
+            "0::worker",
+            "0::/../worker",
+            "0::/a/./b",
+            "0::/a\n0::/b",
+        ] {
+            assert_eq!(unified_cgroup_path(unsupported), None, "{unsupported}");
+        }
+        assert_eq!(
+            cgroup_memory_available_mib(8192, &current, |_| {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            }),
+            None
+        );
     }
 
     #[cfg(target_os = "linux")]
