@@ -223,7 +223,8 @@ check_rabs_archive() {
         else
             for tool in "${RABS_WRAPPER_TOOLS[@]}"; do
                 local bin="$unpack_dir/$tool"
-                if ! readelf --dyn-syms --syms -W "$bin" 2>/dev/null | grep -Eq '\b(_Unwind_Resume|_Unwind_RaiseException|rust_eh_personality)(@|[[:space:]]|$)'; then
+                # Drain readelf output so pipefail also checks its real exit status.
+                if ! readelf --dyn-syms --syms -W "$bin" 2>/dev/null | grep -E '\b(_Unwind_Resume|_Unwind_RaiseException|rust_eh_personality)(@|[[:space:]]|$)' >/dev/null; then
                     echo "RCH-GATE-RABS-ARCHIVE: wrapper binary $tool lacks panic=unwind symbols (likely built with panic=abort, violating A021/I49)" >&2
                     rc=1; break
                 fi
