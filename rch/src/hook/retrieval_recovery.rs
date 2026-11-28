@@ -2756,6 +2756,18 @@ impl RecoverySession {
     pub(in crate::hook) fn cargo_output_capture(&self) -> Option<&CargoOutputCapture> {
         self.recipe.cargo_output_capture.as_ref()
     }
+
+    pub(super) fn cargo_output_contract(
+        &self,
+        custom_target: bool,
+    ) -> Option<&CargoOutputContract> {
+        self.recipe
+            .phases
+            .iter()
+            .find(|phase| phase.output_gate && phase.custom_target == custom_target)
+            .and_then(|phase| phase.cargo_outputs.as_ref())
+    }
+
     /// Complete Cargo evidence authorizes the selected binary executables that
     /// this exact invocation emitted. Persist the contract and transfer policy
     /// together, before either live collection or detached recovery begins.
@@ -6434,11 +6446,13 @@ async fn recover_owned_job_until_retired(writer: &DurableLeaseWriter) -> anyhow:
                 // every retry. Publish nothing further, then retire normally.
                 let rejection = if let Err(error) = session.verify_cargo_outputs(index) {
                     Some(format!("recovered Cargo outputs are incomplete: {error:#}"))
-                } else if sync_back_verified_zero_build_outputs(
+                } else if verified_zero_outputs_after_cargo_receipt(
                     &retrieved.manifest_regular_files,
                     retrieved.matched_regular_files,
                     session.recipe.kind,
                     phase.custom_target,
+                    session.recipe.pinned_triple.as_deref(),
+                    phase.cargo_outputs.as_ref(),
                 ) || (session.recipe.package_archive
                     && retrieved.matched_regular_files == Some(0))
                 {
@@ -13046,7 +13060,7 @@ func TestValue(t *testing.T) {{
             )
             .with_remote_path_override("/data/projects/source-recovery")
             .with_remote_cargo_target_dir_override("/worker/target");
-            let session = RecoverySession::prepare(
+            let mut session = RecoverySession::prepare(
                 &writer,
                 &worker,
                 &pipeline,
@@ -13084,6 +13098,60 @@ func TestValue(t *testing.T) {{
                 assert!(target.output_gate);
                 assert_eq!(target.patterns, expected, "{command}");
                 recipe.validate_cargo_retrieval_policy().unwrap();
+            }
+
+            // A no-dependency package can return only its new-layout executable.
+            // The same command's receipt must survive detachment and must never
+            // credit a sibling output from a previous build.
+            let unit = "debug/build/probe/0123456789abcdef/out/probe-0123456789abcdef";
+            let target_kind = if kind == CompilationKind::CargoTest {
+                "test"
+            } else {
+                "bench"
+            };
+            let absolute = format!("/worker/target/{unit}");
+            let record = serde_json::json!({
+                "reason": "compiler-artifact",
+                "target": {"kind": [target_kind], "name": "probe"},
+                "filenames": [&absolute],
+                "executable": &absolute,
+                "fresh": false,
+            });
+            let receipt = format!("{record}\n{{\"reason\":\"build-finished\",\"success\":true}}\n");
+            session.starting_execution().unwrap();
+            session.completed(0).unwrap();
+            session
+                .install_complete_cargo_evidence(&crate::transfer::CargoArtifactEvidence {
+                    stdout: receipt.into_bytes(),
+                    remote_root: PathBuf::from("/worker/target"),
+                    remote_project_root: None,
+                })
+                .unwrap();
+            let restored = reload_publication(&session);
+            for collector in [&session, &restored] {
+                let contract = collector.cargo_output_contract(true);
+                for (path, empty) in [
+                    (unit, false),
+                    (
+                        "debug/build/probe/0123456789abcdef/out/stale-1111111111111111",
+                        true,
+                    ),
+                    ("CACHEDIR.TAG", true),
+                ] {
+                    assert_eq!(
+                        verified_zero_outputs_after_cargo_receipt(
+                            &[path.to_owned()],
+                            Some(1),
+                            collector.recipe.kind,
+                            true,
+                            None,
+                            contract,
+                        ),
+                        empty,
+                        "{command}: {path}"
+                    );
+                }
+                assert!(collector.cargo_output_contract(false).is_none());
             }
         }
     }

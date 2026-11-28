@@ -28,7 +28,7 @@ use super::artifact_patterns::{
     sync_back_verified_zero_package_archives,
 };
 use super::artifact_triple::{describe_findings, foreign_target_artifacts};
-use super::cargo_output_contract::CargoOutputCapture;
+use super::cargo_output_contract::{CargoOutputCapture, CargoOutputContract};
 use super::cargo_target_dir::{
     cargo_target_env_allowlist, cargo_target_env_overrides, default_host_target_triple,
     explicit_target_triple_for_command, remote_cargo_pooled_target_dir_name,
@@ -390,6 +390,32 @@ fn retrieval_reached_terminal_decision(
     all_result_dirs_retrieved: bool,
 ) -> bool {
     (!artifacts_failed || cargo_evidence_terminal || platform_rejected) && all_result_dirs_retrieved
+}
+
+/// Cargo can place a caller-owned test executable inside its build cache.
+/// Count it only when both Cargo's completed receipt and this transfer identify
+/// the file in the requested target's executable tree. Both collectors still
+/// verify all required staged files before publication.
+fn verified_zero_outputs_after_cargo_receipt(
+    manifest: &[String],
+    matched: Option<u32>,
+    kind: Option<CompilationKind>,
+    custom_target: bool,
+    pinned_triple: Option<&str>,
+    contract: Option<&CargoOutputContract>,
+) -> bool {
+    sync_back_verified_zero_build_outputs(manifest, matched, kind, custom_target)
+        && !contract.is_some_and(|contract| {
+            manifest.iter().any(|path| {
+                contract.required_files.contains(Path::new(path))
+                    && super::artifact_triple::in_scope_output_path(
+                        path,
+                        custom_target,
+                        pinned_triple,
+                    )
+                    .is_some()
+            })
+        })
 }
 
 /// A recovery request can interrupt collection, never execution. Keep the same
@@ -4743,11 +4769,15 @@ async fn execute_remote_compilation_inner(
         EXIT_ARTIFACT_TRANSFER_FAILED
     } else if result.success()
         && !artifacts_failed
-        && (sync_back_verified_zero_build_outputs(
+        && (verified_zero_outputs_after_cargo_receipt(
             &retrieval_manifest,
             retrieval_matched_regular,
             artifact_kind,
             retrieval_custom_target_basis,
+            pinned_triple.as_deref(),
+            recovery_session
+                .as_ref()
+                .and_then(|session| session.cargo_output_contract(retrieval_custom_target_basis)),
         ) || sync_back_verified_zero_package_archives(
             retrieval_matched_regular,
             policy_command,
