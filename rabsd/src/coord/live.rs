@@ -5154,21 +5154,53 @@ fn encode_deflate_v1(
     Ok((DEFLATE_PROFILE_V1.to_owned(), bytes))
 }
 
-fn decode_deflate_v1(encoded: &[u8], max_logical_bytes: u64) -> Result<Vec<u8>, String> {
+fn decode_deflate_object(encoded: &[u8], max_logical_bytes: u64) -> DecodedObject {
     use flate2::read::DeflateDecoder;
     use std::io::Read as _;
 
     let mut decoder = DeflateDecoder::new(encoded);
     let mut out = Vec::new();
-    decoder
+    if let Err(error) = decoder
         .by_ref()
         .take(max_logical_bytes.saturating_add(1))
         .read_to_end(&mut out)
-        .map_err(|e| format!("deflate decode: {e}"))?;
-    if out.len() as u64 > max_logical_bytes {
-        return Err("deflate payload exceeded max logical bytes".to_owned());
+    {
+        return DecodedObject::Corrupt(format!("deflate decode: {error}"));
     }
-    Ok(out)
+    if out.len() as u64 > max_logical_bytes {
+        return DecodedObject::LimitExceeded;
+    }
+    DecodedObject::Decoded(out)
+}
+
+fn decode_deflate_v1(encoded: &[u8], max_logical_bytes: u64) -> Result<Vec<u8>, String> {
+    match decode_deflate_object(encoded, max_logical_bytes) {
+        DecodedObject::Decoded(bytes) => Ok(bytes),
+        DecodedObject::LimitExceeded => {
+            Err("deflate payload exceeded max logical bytes".to_owned())
+        }
+        DecodedObject::Corrupt(error) => Err(error),
+        DecodedObject::UnsupportedEncoding => Err("unsupported deflate encoding".to_owned()),
+    }
+}
+
+/// Read a live CAS object without treating this caller's resource bound as
+/// evidence of corruption. All replicas still require logical-digest verification.
+///
+/// # Errors
+/// Metadata lookup or quarantine-update failures are returned to the caller.
+pub(crate) fn read_live_object(
+    store: &mut dyn RabsMetadataStore,
+    object: &TypedDigest,
+    max_logical_bytes: u64,
+) -> Result<Option<Vec<u8>>, StoreError> {
+    read_verified_object(store, object, max_logical_bytes, |encoding, raw| {
+        if encoding == DEFLATE_PROFILE_V1 {
+            decode_deflate_object(raw, max_logical_bytes)
+        } else {
+            DecodedObject::UnsupportedEncoding
+        }
+    })
 }
 
 /// Publish one logical CAS object under the H005 compression policy using
@@ -5231,15 +5263,7 @@ pub fn load_manifest(
     manifest_key: &str,
 ) -> Option<CanonicalActionResultManifest> {
     let object = object_id_from_key(manifest_key)?;
-    let bytes = read_verified_object(store, &object, MAX_LIVE_MANIFEST_BYTES, |encoding, raw| {
-        if encoding == DEFLATE_PROFILE_V1 {
-            decode_deflate_v1(raw, MAX_LIVE_MANIFEST_BYTES)
-                .map_or_else(DecodedObject::Corrupt, DecodedObject::Decoded)
-        } else {
-            DecodedObject::UnsupportedEncoding
-        }
-    })
-    .ok()??;
+    let bytes = read_live_object(store, &object, MAX_LIVE_MANIFEST_BYTES).ok()??;
     let manifest = decode_manifest_v1(&bytes).ok()?;
     if rabs_key::logical_output_map::verify_manifest_bundle_root(&manifest).is_ok()
         && rabs_cas::publication::semantic_result_digest_v1(&manifest)
@@ -8397,6 +8421,66 @@ mod tests {
         assert_eq!(enqueued_receipts, 90);
         assert_eq!(granted_receipts, 90);
         assert_eq!(completed_receipts, 90);
+    }
+
+    #[test]
+    fn bounded_deflate_reads_preserve_healthy_replicas_for_larger_readers() {
+        let dir = crate::test_util::private_tempdir();
+        let cas = crate::janitor::store::mount_and_reconcile(dir.path()).unwrap();
+        let logical = vec![b'x'; 16 * 1024];
+        let id = digest_set(&logical, DigestRequest::default(), None)
+            .unwrap()
+            .atp_content_id;
+        let mut store = cas.store().lock().unwrap();
+        let put = store_blob_with_compression_policy(
+            cas.layout(),
+            &mut *store,
+            &id,
+            ObjectClass::DepInfo,
+            CpuPressure::Elevated,
+            &logical,
+            DurabilityPolicy::FULL,
+            None,
+        )
+        .unwrap();
+        assert_eq!(put.storage_profile, DEFLATE_PROFILE_V1);
+        let locations = store.object_locations(&id).unwrap();
+        assert_eq!(locations.len(), 1);
+        assert_eq!(
+            read_live_object(&mut *store, &id, 1024).unwrap(),
+            None,
+            "a bounded reader must refuse an oversized logical object"
+        );
+        assert_eq!(
+            store.object_locations(&id).unwrap(),
+            locations,
+            "a resource refusal must not quarantine a healthy representation"
+        );
+        assert_eq!(
+            read_live_object(&mut *store, &id, logical.len() as u64).unwrap(),
+            Some(logical)
+        );
+    }
+
+    #[test]
+    fn bounded_deflate_decode_distinguishes_limits_from_invalid_streams() {
+        let logical = vec![b'x'; 16 * 1024];
+        let (_, encoded) =
+            encode_deflate_v1(&logical, rabs_cas::compression_policy::ZSTD_FAST).unwrap();
+        assert_eq!(
+            decode_deflate_object(&encoded, 1024),
+            DecodedObject::LimitExceeded
+        );
+        assert_eq!(
+            decode_deflate_object(&encoded, logical.len() as u64),
+            DecodedObject::Decoded(logical)
+        );
+        // BTYPE=3 is reserved by DEFLATE and is invalid independently of size.
+        assert!(matches!(
+            decode_deflate_object(&[0x07], 1024),
+            DecodedObject::Corrupt(_)
+        ));
+        assert!(decode_deflate_v1(&encoded, 1024).is_err());
     }
 
     #[test]

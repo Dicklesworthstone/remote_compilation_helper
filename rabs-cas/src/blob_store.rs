@@ -920,16 +920,19 @@ pub struct PackedPutOutcome {
 /// Result of attempting to decode a non-raw, non-pack encoded CAS object in
 /// [`read_verified_object`].
 ///
-/// Separating [`Self::UnsupportedEncoding`] from [`Self::Corrupt`] guarantees
-/// that a reader lacking a codec for a valid representation (e.g. `zstd-3`)
-/// skips that replica instead of falsely quarantining healthy data.
+/// Unsupported codecs and caller-imposed size limits are local read refusals,
+/// not evidence that a stored representation is corrupt. Both leave healthy
+/// replicas available to readers with the required codec and resource budget.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecodedObject {
     /// Decoded logical bytes ready for content-digest verification.
     Decoded(Vec<u8>),
     /// Caller does not support this storage profile; do NOT quarantine.
     UnsupportedEncoding,
-    /// Encoded payload is corrupt or exceeds bounds; quarantine this location.
+    /// Decoding exceeded the caller's logical-byte budget; do NOT quarantine.
+    /// The decoder must stop at its bound without returning a partial object.
+    LimitExceeded,
+    /// Encoded payload is malformed; quarantine this location.
     Corrupt(String),
 }
 
@@ -1134,9 +1137,11 @@ pub fn put_packed_members(
 ///
 /// Enforces logical-object quarantine up front; any regular file whose bytes do
 /// not decode/digest back to `object` is quarantined at the location scope
-/// before trying the next replica. Replicas whose encoding is unrecognized by
-/// `decode_encoded` (`DecodedObject::UnsupportedEncoding`) are skipped without
-/// quarantine. Never follows symlinks or opens FIFOs.
+/// before trying the next replica. Unsupported encodings and objects exceeding
+/// the caller's logical-byte budget are skipped without quarantine. Bounded
+/// decoders report [`DecodedObject::LimitExceeded`] when their output limit is
+/// reached; that refusal must not be reported as corruption. Never follows
+/// symlinks or opens FIFOs.
 ///
 /// # Errors
 /// Store errors from reading quarantine/location rows or flagging a corrupt replica.
@@ -1203,7 +1208,10 @@ where
                 store.set_location_quarantined(object, &path, true)?;
                 continue;
             };
-            if member.len() as u64 <= max_logical_bytes && verify_logical_bytes(member, object) {
+            if member.len() as u64 > max_logical_bytes {
+                continue;
+            }
+            if verify_logical_bytes(member, object) {
                 return Ok(Some(member.to_vec()));
             }
             store.set_location_quarantined(object, &path, true)?;
@@ -1219,14 +1227,15 @@ where
         };
         match decode_encoded(&encoding, &encoded_bytes) {
             DecodedObject::Decoded(decoded) => {
-                if decoded.len() as u64 <= max_logical_bytes
-                    && verify_logical_bytes(&decoded, object)
-                {
+                if decoded.len() as u64 > max_logical_bytes {
+                    continue;
+                }
+                if verify_logical_bytes(&decoded, object) {
                     return Ok(Some(decoded));
                 }
                 store.set_location_quarantined(object, &path, true)?;
             }
-            DecodedObject::UnsupportedEncoding => {
+            DecodedObject::UnsupportedEncoding | DecodedObject::LimitExceeded => {
                 continue;
             }
             DecodedObject::Corrupt(_) => {
@@ -2130,6 +2139,164 @@ mod tests {
             ),
             Err(PutError::EncodingDecodeFailed { .. })
         ));
+    }
+
+    #[test]
+    fn bounded_reads_preserve_healthy_raw_packed_and_encoded_replicas() {
+        let bytes = b"caller budgets are not object corruption";
+        let declared = id_of(bytes);
+        for encoding in [RAW_PROFILE_V1, crate::pack::PACK_PROFILE_V1, "rev-v1"] {
+            let root = tempfile::tempdir().unwrap();
+            let layout = BlobStoreLayout::open(root.path()).unwrap();
+            let mut store = store();
+            match encoding {
+                RAW_PROFILE_V1 => {
+                    put_if_absent(
+                        &layout,
+                        &mut store,
+                        &declared,
+                        &mut bytes.as_slice(),
+                        PutLimits::default(),
+                        DurabilityPolicy::FULL,
+                    )
+                    .unwrap();
+                }
+                crate::pack::PACK_PROFILE_V1 => {
+                    put_packed_members(
+                        &layout,
+                        &mut store,
+                        &[(declared.clone(), bytes.as_slice())],
+                        DurabilityPolicy::FULL,
+                    )
+                    .unwrap();
+                }
+                _ => {
+                    put_encoded_representation(
+                        &layout,
+                        &mut store,
+                        &declared,
+                        encoding,
+                        &mut rev_encode(bytes).as_slice(),
+                        &rev_decoder,
+                        PutLimits::default(),
+                        DurabilityPolicy::FULL,
+                    )
+                    .unwrap();
+                }
+            }
+            let locations = store.object_locations(&declared).unwrap();
+            assert_eq!(locations.len(), 1);
+            let decode = |profile: &str, encoded: &[u8]| {
+                assert_eq!(profile, "rev-v1");
+                DecodedObject::Decoded(rev_decoder(encoded).unwrap())
+            };
+            for limit in [0, bytes.len() as u64 - 1] {
+                assert_eq!(
+                    read_verified_object(&mut store, &declared, limit, decode).unwrap(),
+                    None,
+                    "{encoding}: the caller's size limit must be enforced"
+                );
+                assert_eq!(
+                    store.object_locations(&declared).unwrap(),
+                    locations,
+                    "{encoding}: a bounded refusal must preserve the healthy replica"
+                );
+            }
+            assert_eq!(
+                read_verified_object(&mut store, &declared, bytes.len() as u64, decode)
+                    .unwrap(),
+                Some(bytes.to_vec()),
+                "{encoding}: a later reader with an adequate budget must succeed"
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_decoder_refusals_preserve_replicas_but_digest_mismatches_quarantine() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = BlobStoreLayout::open(root.path()).unwrap();
+        let mut store = store();
+        let bytes = b"verified encoded object";
+        let declared = id_of(bytes);
+        let encoded = rev_encode(bytes);
+        let (_, outcome) = put_encoded_representation(
+            &layout,
+            &mut store,
+            &declared,
+            "a-rev-v1",
+            &mut encoded.as_slice(),
+            &rev_decoder,
+            PutLimits::default(),
+            DurabilityPolicy::FULL,
+        )
+        .unwrap();
+        let PutOutcome::Stored { path } = outcome else {
+            panic!("encoded put must store");
+        };
+        let locations = store.object_locations(&declared).unwrap();
+
+        // A bounded decoder can refuse before materializing the complete
+        // output. Its resource refusal must not disable this stored object.
+        let limit = bytes.len() as u64 - 1;
+        let mut called = false;
+        assert_eq!(
+            read_verified_object(&mut store, &declared, limit, |profile, input| {
+                called = true;
+                assert_eq!(profile, "a-rev-v1");
+                assert!(input.len() as u64 > limit);
+                DecodedObject::LimitExceeded
+            })
+            .unwrap(),
+            None
+        );
+        assert!(called);
+        assert_eq!(store.object_locations(&declared).unwrap(), locations);
+        assert_eq!(
+            read_verified_object(
+                &mut store,
+                &declared,
+                bytes.len() as u64,
+                |_, input| DecodedObject::Decoded(rev_decoder(input).unwrap()),
+            )
+            .unwrap(),
+            Some(bytes.to_vec())
+        );
+
+        // Keep an independently published good replica. The encoded path
+        // sorts first, so an in-budget digest mismatch must quarantine that
+        // location and continue to the healthy raw bytes.
+        put_if_absent(
+            &layout,
+            &mut store,
+            &declared,
+            &mut bytes.as_slice(),
+            PutLimits::default(),
+            DurabilityPolicy::FULL,
+        )
+        .unwrap();
+        let mut corrupted = encoded;
+        corrupted[0] ^= 0xff;
+        fs::write(&path, corrupted).unwrap();
+        assert_eq!(
+            read_verified_object(
+                &mut store,
+                &declared,
+                bytes.len() as u64,
+                |_, input| DecodedObject::Decoded(rev_decoder(input).unwrap()),
+            )
+            .unwrap(),
+            Some(bytes.to_vec())
+        );
+        let remaining = store.object_locations(&declared).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].1, RAW_PROFILE_V1);
+        assert!(
+            store
+                .reconciliation_scan()
+                .unwrap()
+                .iter()
+                .any(|location| location.store_path == path && location.quarantined)
+        );
     }
 
     #[test]
