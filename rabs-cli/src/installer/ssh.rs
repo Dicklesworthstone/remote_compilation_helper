@@ -320,6 +320,21 @@ pub(super) fn seal_transfer_image(
     })
 }
 
+// Hash the same compressed bytes the member validator consumes. A retained
+// header alone is never evidence of which compiler binaries were transferred.
+struct TransferArchiveReader<'a> {
+    input: io::Take<&'a mut File>,
+    hasher: Sha256,
+}
+
+impl Read for TransferArchiveReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let n = self.input.read(buffer)?;
+        self.hasher.update(&buffer[..n]);
+        Ok(n)
+    }
+}
+
 /// Read and cryptographically verify a retained `transfer.bin` image for
 /// read-only lost-acknowledgment verification (`--from-image --verify`).
 pub(super) fn load_transfer_image(path: &Path) -> io::Result<TransferImageHeader> {
@@ -364,18 +379,24 @@ pub(super) fn load_transfer_image(path: &Path) -> io::Result<TransferImageHeader
         )?;
     }
 
-    let mut hasher = Sha256::new();
-    let mut remaining = header.archive_bytes;
-    let mut buf = [0_u8; 64 * 1024];
-    while remaining > 0 {
-        let want = remaining.min(buf.len() as u64) as usize;
-        let n = file.read(&mut buf[..want])?;
-        require(n > 0, "retained transfer image was truncated")?;
-        hasher.update(&buf[..n]);
-        remaining -= n as u64;
-    }
+    let payload_sha256 = {
+        let mut archive = TransferArchiveReader {
+            input: (&mut file).take(header.archive_bytes),
+            hasher: Sha256::new(),
+        };
+        super::read_archive_tools(&mut archive, MAX_ARCHIVE_BYTES, |name, entry, size| {
+            let (identity, machine) = super::inspect_tool_stream(name, entry, size)?;
+            require(
+                machine == header.toolset.machine && identity == header.toolset.files[name],
+                format!("retained transfer image toolset disagrees with archive member: {name}"),
+            )?;
+            Ok(identity.bytes)
+        })?;
+        require(archive.input.limit() == 0, "incomplete transfer image archive")?;
+        digest_hex(&archive.hasher.finalize())
+    };
     require(
-        file.read(&mut buf[..1])? == 0,
+        file.read(&mut [0_u8; 1])? == 0,
         "retained transfer image grew during verification",
     )?;
     require(
@@ -383,7 +404,7 @@ pub(super) fn load_transfer_image(path: &Path) -> io::Result<TransferImageHeader
         "retained transfer image changed during verification",
     )?;
     require(
-        digest_hex(&hasher.finalize()) == header.archive_sha256,
+        payload_sha256 == header.archive_sha256,
         "retained transfer image payload digest mismatch",
     )?;
     Ok(header)

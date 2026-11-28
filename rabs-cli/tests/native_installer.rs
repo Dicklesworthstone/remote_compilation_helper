@@ -643,6 +643,46 @@ fn native_cli_ssh_deploys_probes_retains_image_and_verifies_lost_ack_end_to_end(
         0o700
     );
 
+    // Pair the installed toolset declaration with another valid release body.
+    // Its length and whole-archive hash are correct. Trusting the header alone
+    // would verify the current worker even though the transferred rabsd differs.
+    let tool = Fixture::tool(&fixture.build, "rabsd");
+    let original = fs::read(&tool).unwrap();
+    let mut replacement = original.clone();
+    replacement.push(0);
+    fs::write(&tool, replacement).unwrap();
+    let other_body = fs::read(fixture.archive()).unwrap();
+    fs::write(tool, original).unwrap();
+    let original_image = fs::read(&image_path).unwrap();
+    let mut header: Value = serde_json::from_slice(&original_image[..4096]).unwrap();
+    use sha2::{Digest, Sha256};
+    let digest: String = Sha256::digest(&other_body)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    header["archive_sha256"] = Value::String(digest);
+    header["archive_bytes"] = serde_json::json!(other_body.len());
+    let mut image = serde_json::to_vec(&header).unwrap();
+    assert!(image.len() < 4096);
+    image.resize(4095, b' ');
+    image.push(b'\n');
+    image.extend_from_slice(&other_body);
+    let inconsistent = fixture.temporary.path().join("inconsistent-transfer.bin");
+    fs::write(&inconsistent, image).unwrap();
+    let unexpected_contact = fixture.temporary.path().join("inconsistent-image-ssh.log");
+    let refused = Command::new(env!("CARGO_BIN_EXE_rabs-install"))
+        .env("PATH", &ssh_path)
+        .env("FAKE_SSH_HOSTS", &hosts_root)
+        .env("FAKE_SSH_LOG", &unexpected_contact)
+        .arg("--from-image")
+        .arg(&inconsistent)
+        .args(["--verify", "--ssh", "host-a"])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("disagrees with archive member: rabsd"));
+    assert!(!unexpected_contact.exists());
+
     // Capture manifest inode/timestamps to prove --verify is strictly read-only.
     let manifest_path = host_bin
         .join(fs::read_link(host_bin.join(".rabs-current")).unwrap())

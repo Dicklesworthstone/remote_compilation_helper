@@ -326,6 +326,10 @@ fn executable_metadata(stat: &Stat, installed: bool) -> io::Result<u64> {
 
 fn inspect_bytes(name: &str, reader: &mut File, size: u64) -> io::Result<(ToolIdentity, u16)> {
     reader.seek(SeekFrom::Start(0))?;
+    inspect_tool_stream(name, reader, size)
+}
+
+fn inspect_tool_stream(name: &str, reader: &mut dyn Read, size: u64) -> io::Result<(ToolIdentity, u16)> {
     let mut digest = Sha256::new();
     let mut prefix = Vec::with_capacity(64);
     let mut remaining = size;
@@ -523,13 +527,40 @@ fn unpack_archive(path: &Path, destination: &Path, limit: u64) -> io::Result<()>
         directory_flags(),
         Mode::empty(),
     )?);
+    read_archive_tools(&mut input, limit, |name, entry, _size| {
+        let mut file = File::from(rustix::fs::openat(
+            &destination,
+            name,
+            OFlags::WRONLY
+                | OFlags::CREATE
+                | OFlags::EXCL
+                | OFlags::NOFOLLOW
+                | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o700),
+        )?);
+        let count = io::copy(entry, &mut file)?;
+        rustix::fs::fchmod(&file, Mode::from_raw_mode(0o700))?;
+        Ok(count)
+    })?;
+    require(
+        Stamp::of(&rustix::fs::fstat(&input)?) == Stamp::of(&before)
+            && Stamp::of(&source_stat(path)?) == Stamp::of(&before),
+        "release archive changed during extraction",
+    )
+}
+
+fn read_archive_tools(
+    input: impl Read,
+    limit: u64,
+    mut visit: impl FnMut(&str, &mut dyn Read, u64) -> io::Result<u64>,
+) -> io::Result<()> {
     let mut seen = BTreeSet::new();
     let mut total = 0_u64;
     {
         // Raw iteration rejects GNU/PAX extensions before the tar library can
         // consume their payload. Never unpack filesystem paths from an archive.
         let decoded = ArchiveBudget {
-            inner: MultiGzDecoder::new(&mut input),
+            inner: MultiGzDecoder::new(input),
             remaining: limit + 64 * 1024,
         };
         let mut archive = tar::Archive::new(decoded);
@@ -568,19 +599,7 @@ fn unpack_archive(path: &Path, destination: &Path, limit: u64) -> io::Result<()>
                     entry.header().mode()? & 0o111 != 0,
                     "release tool is not executable",
                 )?;
-                let mut file = File::from(rustix::fs::openat(
-                    &destination,
-                    &name,
-                    OFlags::WRONLY
-                        | OFlags::CREATE
-                        | OFlags::EXCL
-                        | OFlags::NOFOLLOW
-                        | OFlags::CLOEXEC,
-                    Mode::from_raw_mode(0o700),
-                )?);
-                let count = io::copy(&mut entry, &mut file)?;
-                rustix::fs::fchmod(&file, Mode::from_raw_mode(0o700))?;
-                count
+                visit(&name, &mut entry, size)?
             } else {
                 io::copy(&mut entry, &mut io::sink())?
             };
@@ -606,11 +625,6 @@ fn unpack_archive(path: &Path, destination: &Path, limit: u64) -> io::Result<()>
             )?;
         }
     }
-    require(
-        Stamp::of(&rustix::fs::fstat(&input)?) == Stamp::of(&before)
-            && Stamp::of(&source_stat(path)?) == Stamp::of(&before),
-        "release archive changed during extraction",
-    )?;
     require(
         TOOLS.iter().all(|name| seen.contains(*name)),
         "release archive is missing RABS tools",
