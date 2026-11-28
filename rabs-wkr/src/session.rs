@@ -907,6 +907,35 @@ struct AttemptCgroupGuard {
     request_id: u64,
 }
 
+impl AttemptCgroupGuard {
+    fn arm(
+        envelope: rabs_sandbox::cgroup_envelope::AppliedEnvelope,
+        request_id: u64,
+    ) -> Result<Self, String> {
+        // Own cleanup before the first fallible sample. A missing counter
+        // refuses the unstarted attempt and tears down its new subgroup.
+        let mut guard = Self {
+            envelope,
+            baseline_oom_kills: 0,
+            request_id,
+        };
+        guard.baseline_oom_kills = rabs_sandbox::cgroup_envelope::oom_kill_count(&guard.envelope)
+            .map_err(|error| format!("cannot establish worker OOM baseline: {error}"))?;
+        Ok(guard)
+    }
+
+    fn oom_delta(&self) -> Result<u64, String> {
+        let after = rabs_sandbox::cgroup_envelope::oom_kill_count(&self.envelope)
+            .map_err(|error| format!("cannot verify worker OOM count: {error}"))?;
+        after.checked_sub(self.baseline_oom_kills).ok_or_else(|| {
+            format!(
+                "worker OOM counter regressed from {} to {after}",
+                self.baseline_oom_kills
+            )
+        })
+    }
+}
+
 impl Drop for AttemptCgroupGuard {
     fn drop(&mut self) {
         let notes = rabs_sandbox::cgroup_envelope::cleanup_best_effort(&self.envelope);
@@ -2012,15 +2041,7 @@ fn execute_canonical_inner(
                     )
                     .map_err(|error| error.to_string())
                 })
-                .map(|applied| {
-                    let baseline_oom_kills =
-                        rabs_sandbox::cgroup_envelope::oom_kill_count(&applied).unwrap_or(0);
-                    AttemptCgroupGuard {
-                        envelope: applied,
-                        baseline_oom_kills,
-                        request_id: request.request_id,
-                    }
-                });
+                .and_then(|applied| AttemptCgroupGuard::arm(applied, request.request_id));
             match setup {
                 Ok(guard) => {
                     eprintln!(
@@ -2161,9 +2182,15 @@ fn execute_canonical_inner(
                 );
             }
             if let Some(guard) = attempt_cgroup.take() {
-                let oom_after = rabs_sandbox::cgroup_envelope::oom_kill_count(&guard.envelope)
-                    .unwrap_or(guard.baseline_oom_kills);
-                let oom_delta = oom_after.saturating_sub(guard.baseline_oom_kills);
+                let oom_delta = match guard.oom_delta() {
+                    Ok(delta) => delta,
+                    Err(error) => {
+                        let _ = control.retain_outputs(Err(error));
+                        let mut result = exec_error(request.request_id);
+                        result.residual_group_members = output.residual_group_members;
+                        return result;
+                    }
+                };
                 #[cfg(unix)]
                 let status_signal = {
                     use std::os::unix::process::ExitStatusExt;
@@ -2565,6 +2592,39 @@ mod tests {
             Err(HandshakeRefusal::NotCanonicalCapable)
         ));
         assert!(admit_worker(&token(), &[], 50, 7, 3, &weak, false).is_ok());
+    }
+
+    #[test]
+    fn cgroup_oom_evidence_requires_two_monotonic_samples() {
+        use rabs_sandbox::cgroup_envelope::AppliedEnvelope;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("attempt");
+        let envelope = AppliedEnvelope {
+            path: path.clone(),
+            enforced: Vec::new(),
+            skipped: Vec::new(),
+        };
+
+        std::fs::create_dir(&path).unwrap();
+        assert!(AttemptCgroupGuard::arm(envelope.clone(), 1).is_err());
+        assert!(!path.exists(), "failed baseline must retire the empty group");
+
+        std::fs::create_dir(&path).unwrap();
+        let events = path.join("memory.events");
+        std::fs::write(&events, "oom_kill 3\n").unwrap();
+        let guard = AttemptCgroupGuard::arm(envelope, 2).unwrap();
+        assert_eq!(guard.oom_delta(), Ok(0));
+        std::fs::write(&events, "oom_kill 5\n").unwrap();
+        assert_eq!(guard.oom_delta(), Ok(2));
+        std::fs::write(&events, "oom_kill 2\n").unwrap();
+        assert!(guard.oom_delta().is_err());
+        std::fs::write(&events, "oom 0\n").unwrap();
+        assert!(guard.oom_delta().is_err());
+        std::fs::remove_file(&events).unwrap();
+        assert!(guard.oom_delta().is_err());
+        drop(guard);
+        assert!(!path.exists());
     }
 
     #[test]
