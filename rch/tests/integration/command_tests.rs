@@ -3641,6 +3641,45 @@ fn exec_require_remote_refusal_outranks_allow_local_fallback() {
 
 #[cfg(unix)]
 #[test]
+fn exec_honors_command_local_remote_requirement_before_fallback() {
+    for (ambient, prefix, refused) in [
+        (false, vec!["OTHER=unchanged", "RCH_REQUIRE_REMOTE=1"], true),
+        (
+            false,
+            vec!["/usr/bin/env", "--", "RCH_REQUIRE_REMOTE=YES"],
+            true,
+        ),
+        (
+            false,
+            vec![
+                "/usr/bin/env",
+                "RCH_REQUIRE_REMOTE=1",
+                "RCH_REQUIRE_REMOTE=0",
+            ],
+            false,
+        ),
+        (true, vec!["/usr/bin/env", "RCH_REQUIRE_REMOTE=0"], true),
+    ] {
+        let mut args = vec!["--"];
+        args.extend(prefix);
+        args.extend(["cargo", "build", "--artifact-dir", "dist"]);
+        let run = run_isolated_exec("", true, true, ambient, &args);
+        assert_eq!(run.local_cargo_ran, !refused, "{args:?}: {}", run.stderr);
+        assert_eq!(
+            run.envelope()["outcome"],
+            if refused { "refused" } else { "completed" }
+        );
+        assert_eq!(
+            run.status.code(),
+            Some(i32::from(refused)),
+            "{args:?}: {}",
+            run.stderr
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn exec_require_remote_flag_refuses_a_non_compilation_command() {
     init_test_logging();
     // #123: `--require-remote` is RCH_REQUIRE_REMOTE=1 for one call. The

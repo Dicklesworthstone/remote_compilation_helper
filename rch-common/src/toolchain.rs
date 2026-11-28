@@ -113,7 +113,7 @@ struct CommandToolchain {
 }
 
 fn command_toolchain(command: &str) -> Option<CommandToolchain> {
-    let (executable, mut name, cleared) = literal_command_prefix(command)?;
+    let (executable, mut name, cleared) = literal_command_prefix(command, "RUSTUP_TOOLCHAIN")?;
     let (_, executable_end) = next_shell_token_span(command, executable)?;
     let program = literal_shell_word(command.get(executable..executable_end)?)?;
     if matches!(
@@ -171,12 +171,37 @@ fn valid_toolchain_argument(name: &str) -> bool {
         && !name.chars().any(|ch| ch.is_whitespace() || ch.is_control())
 }
 
+/// Return the invoked program and an explicit nonempty environment setting.
+/// Inspect only the literal assignment and env prefixes, leaving argv opaque.
+pub fn explicit_command_env<'a>(
+    mut command: &'a str,
+    variable: &str,
+) -> Option<(Cow<'a, str>, String)> {
+    if !command.contains(variable) {
+        return None;
+    }
+    let mut selected = None;
+    loop {
+        let (start, value, cleared) = literal_command_prefix(command, variable)?;
+        if cleared || value.is_some() {
+            selected = value;
+        }
+        let (_, end) = next_shell_token_span(command, start)?;
+        let program = literal_shell_word(command.get(start..end)?)?;
+        if program.rsplit('/').next() != Some("env") {
+            return Some((program, selected?));
+        }
+        // An inner env can replace or unset a setting from the outer prefix.
+        command = command.get(start..)?;
+    }
+}
+
 /// Find the executable after literal POSIX assignments and an optional env.
 /// This does not evaluate expansion, env split-string options, or env files.
 /// Unknown prefixes cannot authorize rewriting a selector hidden inside them.
-fn literal_command_prefix(command: &str) -> Option<(usize, Option<String>, bool)> {
+fn literal_command_prefix(command: &str, variable: &str) -> Option<(usize, Option<String>, bool)> {
     let mut cursor = 0;
-    let mut toolchain = None;
+    let mut setting = None;
     let mut cleared = false;
     let (start, end) = loop {
         let (start, end) = next_command_prefix_token(command, cursor)?;
@@ -185,9 +210,9 @@ fn literal_command_prefix(command: &str) -> Option<(usize, Option<String>, bool)
             && is_valid_env_key(key)
         {
             let value = literal_shell_word(value)?;
-            if key == "RUSTUP_TOOLCHAIN" {
+            if key == variable {
                 cleared = value.is_empty();
-                toolchain = (!value.is_empty()).then(|| value.into_owned());
+                setting = (!value.is_empty()).then(|| value.into_owned());
             }
             cursor = end;
         } else {
@@ -196,7 +221,7 @@ fn literal_command_prefix(command: &str) -> Option<(usize, Option<String>, bool)
     };
     let program = literal_shell_word(command.get(start..end)?)?;
     if program.rsplit('/').next() != Some("env") {
-        return Some((start, toolchain, cleared));
+        return Some((start, setting, cleared));
     }
 
     cursor = end;
@@ -212,15 +237,15 @@ fn literal_command_prefix(command: &str) -> Option<(usize, Option<String>, bool)
                     continue;
                 }
                 "-" | "-i" | "--ignore-environment" => {
-                    toolchain = None;
+                    setting = None;
                     cleared = true;
                     continue;
                 }
                 "-u" | "--unset" | "-C" | "--chdir" | "-a" | "--argv0" => {
                     let (value_start, value_end) = next_command_prefix_token(command, cursor)?;
                     let value = literal_shell_word(command.get(value_start..value_end)?)?;
-                    if matches!(token.as_ref(), "-u" | "--unset") && value == "RUSTUP_TOOLCHAIN" {
-                        toolchain = None;
+                    if matches!(token.as_ref(), "-u" | "--unset") && value == variable {
+                        setting = None;
                         cleared = true;
                     }
                     cursor = value_end;
@@ -230,8 +255,8 @@ fn literal_command_prefix(command: &str) -> Option<(usize, Option<String>, bool)
                     let key = token
                         .strip_prefix("--unset=")
                         .or_else(|| token.strip_prefix("-u"))?;
-                    if key == "RUSTUP_TOOLCHAIN" {
-                        toolchain = None;
+                    if key == variable {
+                        setting = None;
                         cleared = true;
                     }
                     continue;
@@ -251,12 +276,12 @@ fn literal_command_prefix(command: &str) -> Option<(usize, Option<String>, bool)
             && is_valid_env_key(key)
         {
             options = false;
-            if key == "RUSTUP_TOOLCHAIN" {
+            if key == variable {
                 cleared = value.is_empty();
-                toolchain = (!value.is_empty()).then(|| value.to_owned());
+                setting = (!value.is_empty()).then(|| value.to_owned());
             }
         } else {
-            return Some((start, toolchain, cleared));
+            return Some((start, setting, cleared));
         }
     }
 }
@@ -409,7 +434,7 @@ fn insert_toolchain_runner(command: &str, runner: &str) -> String {
 }
 
 fn toolchain_runner_insert_index(command: &str) -> usize {
-    if let Some((executable, _, _)) = literal_command_prefix(command) {
+    if let Some((executable, _, _)) = literal_command_prefix(command, "RUSTUP_TOOLCHAIN") {
         return executable;
     }
     let Some((start, end)) = next_shell_token_span(command, 0) else {

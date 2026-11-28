@@ -773,6 +773,7 @@ fn fast_passthrough_allows(input: &str) -> bool {
     let command = &hook_input.tool_input.command;
     if crate::cache::classify_hook_command(command, classify_command).is_compilation
         || declined_compilation_due_to_structure(command).is_some()
+        || hook_requires_remote_build(command)
     {
         return false;
     }
@@ -1144,6 +1145,36 @@ async fn await_restart_admission(
         durable_lease.heartbeat("admission")?;
     }
     Ok(outcome)
+}
+
+/// A hook rewrite places the command's environment assignments after `rch exec --`.
+/// Read their policy before choosing a fallback and keep the entire command intact.
+fn inline_remote_program(command: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let (program, value) =
+        rch_common::toolchain::explicit_command_env(command, RCH_REQUIRE_REMOTE_ENV)?;
+    env_flag_enabled(&value).then_some(program)
+}
+
+fn hook_requires_remote_build(command: &str) -> bool {
+    command.contains(RCH_REQUIRE_REMOTE_ENV)
+        && rch_common::split_shell_commands(command)
+            .iter()
+            .any(|segment| {
+                inline_remote_program(segment).is_some_and(|program| {
+                    let executable = program.rsplit('/').next().unwrap_or(&program);
+                    rch_common::patterns::COMPILATION_KEYWORDS.contains(&executable)
+                })
+            })
+}
+
+fn hook_local_fallback(command: &str) -> HookOutput {
+    if hook_requires_remote_build(command) {
+        HookOutput::deny(
+            "RCH_REQUIRE_REMOTE requested for this build; refusing local fallback [RCH-E301]",
+        )
+    } else {
+        HookOutput::allow()
+    }
 }
 
 fn exec_requires_remote() -> bool {
@@ -5157,6 +5188,8 @@ pub async fn run_exec(
     // an explicit argument rather than an inherited env value (the shim bakes
     // RCH_REQUIRE_REMOTE=1 into every agent), it also outranks config local
     // policy below, as `--worker` does.
+    let caller_requires_remote =
+        caller_requires_remote || inline_remote_program(&command).is_some();
     let require_remote = exec_requires_remote()
         || caller_requires_remote
         || clean_overlay
@@ -7468,14 +7501,14 @@ async fn process_hook(input: HookInput) -> HookOutput {
                 );
             }
         }
-        return HookOutput::allow();
+        return hook_local_fallback(command);
     }
 
     let config = match load_config() {
         Ok(cfg) => cfg,
         Err(e) => {
             warn!("Failed to load config: {}, allowing local execution", e);
-            return HookOutput::allow();
+            return hook_local_fallback(command);
         }
     };
 
@@ -7483,7 +7516,7 @@ async fn process_hook(input: HookInput) -> HookOutput {
 
     if !config.general.enabled {
         debug!("RCH disabled via config, allowing local execution");
-        return HookOutput::allow();
+        return hook_local_fallback(command);
     }
 
     // Per-project overrides (bd-1vzb)
@@ -7497,12 +7530,12 @@ async fn process_hook(input: HookInput) -> HookOutput {
             "Invalid config: both general.force_local and general.force_remote are set; allowing local execution"
         );
         reporter.summary("[RCH] local (invalid config: force_local+force_remote)");
-        return HookOutput::allow();
+        return hook_local_fallback(command);
     }
     if config.general.force_local {
         debug!("RCH force_local enabled, allowing local execution");
         reporter.summary("[RCH] local (force_local)");
-        return HookOutput::allow();
+        return hook_local_fallback(command);
     }
 
     // Log compilation decision latency (budget: <5ms per AGENTS.md)
@@ -7536,7 +7569,7 @@ async fn process_hook(input: HookInput) -> HookOutput {
             classification.confidence, confidence_threshold
         );
         reporter.summary("[RCH] local (confidence below threshold)");
-        return HookOutput::allow();
+        return hook_local_fallback(command);
     }
 
     // Check execution allowlist (bd-785w)
@@ -7552,7 +7585,7 @@ async fn process_hook(input: HookInput) -> HookOutput {
                 "[RCH] local (command '{}' not in execution.allowlist)",
                 command_base
             ));
-            return HookOutput::allow();
+            return hook_local_fallback(command);
         }
     }
 
@@ -7583,6 +7616,9 @@ async fn process_hook(input: HookInput) -> HookOutput {
         // compilation segment inside `prefix` (issue #50); wrap the final one.
         // Build-looking segments it could NOT offload stay local — say so.
         for segment in rch_common::compound_local_compilation_segments(command) {
+            if hook_requires_remote_build(&segment) {
+                return hook_local_fallback(&segment);
+            }
             reporter.summary(&format!(
                 "[RCH] local (compound segment not offloadable: '{segment}')"
             ));

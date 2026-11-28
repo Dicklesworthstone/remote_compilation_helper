@@ -3473,6 +3473,41 @@ fn join_exec_command_plain_args_unchanged() {
     assert_eq!(round_trip, parts);
 }
 
+#[test]
+fn explicit_remote_requirement_uses_only_the_effective_command_environment() {
+    for (command, required) in [
+        ("RCH_REQUIRE_REMOTE=1 cargo build", true),
+        (
+            "/usr/bin/env -- RCH_REQUIRE_REMOTE='TrUe' cargo build",
+            true,
+        ),
+        (
+            "OTHER=ok RCH_REQUIRE_REMOTE=1 env -u OTHER cargo build",
+            true,
+        ),
+        (
+            "RCH_REQUIRE_REMOTE=1 env -u RCH_REQUIRE_REMOTE cargo build",
+            false,
+        ),
+        ("env RCH_REQUIRE_REMOTE=1 env -i cargo build", false),
+        (
+            "env RCH_REQUIRE_REMOTE=0 env RCH_REQUIRE_REMOTE=on cargo build",
+            true,
+        ),
+        ("env -C RCH_REQUIRE_REMOTE=1 cargo build", false),
+        ("cargo test -- RCH_REQUIRE_REMOTE=1", false),
+        ("sh -c 'RCH_REQUIRE_REMOTE=1 cargo build'", false),
+        ("env -S 'RCH_REQUIRE_REMOTE=1 cargo build'", false),
+        ("RCH_REQUIRE_REMOTE=$POLICY cargo build", false),
+    ] {
+        assert_eq!(
+            inline_remote_program(command).is_some(),
+            required,
+            "{command}"
+        );
+    }
+}
+
 /// `rch exec -- FOO=1 cmd` must keep FOO=1 an assignment. Quoting it as a
 /// whole word made `sh` run a program named `FOO=1` (exit 127) on every local
 /// fallback and non-cargo remote run. Run the joined text through a real shell.
@@ -19248,6 +19283,26 @@ async fn fast_passthrough_answers_only_what_process_hook_plainly_allows() {
             !super::fast_passthrough_allows(&request("Bash", command)),
             "{command} must reach the full path"
         );
+    }
+    for command in [
+        "RCH_REQUIRE_REMOTE=1 cargo build --artifact-dir dist",
+        "cd project && RCH_REQUIRE_REMOTE='yes' cargo build --out-dir=dist",
+        "env RCH_REQUIRE_REMOTE=ON cargo build --artifact-dir dist && cargo test",
+    ] {
+        let input = request("Bash", command);
+        assert!(!super::fast_passthrough_allows(&input), "{command}");
+        let output = process_hook(serde_json::from_str(&input).unwrap()).await;
+        assert!(
+            matches!(output, HookOutput::Deny(_)),
+            "{command}: {output:?}"
+        );
+    }
+    for command in [
+        "RCH_REQUIRE_REMOTE=0 cargo build --artifact-dir dist",
+        "RCH_REQUIRE_REMOTE=1 rch exec -- cargo check",
+        "echo RCH_REQUIRE_REMOTE=1 cargo build",
+    ] {
+        assert!(!hook_requires_remote_build(command), "{command}");
     }
     assert!(!super::fast_passthrough_allows("{not json"));
 }
