@@ -90,7 +90,9 @@ use crate::ui::theme::StatusIndicator;
 ///
 /// `11` also recognizes the short manifest selector (`-m`), including attached
 /// paths and grouped short options, before sending a build to RCH.
-const SHIM_VERSION: &str = "13";
+///
+/// `14` keeps explicit Cargo artifact exports with their caller.
+const SHIM_VERSION: &str = "14";
 
 /// Marker line embedded in the generated shim, used to recognize an rch-managed
 /// file (vs. a hand-rolled or unrelated `cargo` on `PATH`) and read its version.
@@ -138,14 +140,16 @@ export RCH_QUEUE_WHEN_BUSY
 }
 
 /// Shared argv prefilter for both Cargo entrypoints. It mirrors the shared
-/// classifier's single-file exclusion without starting RCH for every Cargo
+/// classifier's single-file and artifact-export exclusions without starting RCH for every Cargo
 /// call. Option values and test/program arguments are not routing flags.
 /// -Zscript only enables the feature; a .rs manifest/command selects a script.
-fn cargo_script_routing(command_prefix: &str) -> String {
+fn cargo_local_path_routing(command_prefix: &str) -> String {
     format!(
         r#"# RFC 3424 single-file packages have no remotely plannable Cargo.toml.
-cargo_single_file_package() {{
+cargo_needs_local_path() {{
   rch_script_subcommand=0
+  rch_export_build=0
+  rch_local_path_reason='Cargo single-file Rust packages are not supported remotely'
   case "${{1:-}}" in +?*) shift ;; esac
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -157,9 +161,18 @@ cargo_single_file_package() {{
         case "$2" in *.rs) return 0 ;; esac
         shift 2 ;;
       --manifest-path=*.rs) return 0 ;;
+      --artifact-dir|--out-dir|--artifact-dir=*|--out-dir=*)
+        if [ "$rch_export_build" = 1 ]; then
+          rch_local_path_reason="Cargo ${{1%%=*}} requires a caller-local artifact directory"
+          return 0
+        fi
+        case "$1" in
+          *=*) shift ;;
+          *) [ "$#" -ge 2 ] || return 1; shift 2 ;;
+        esac ;;
       --color|--config|-Z|-C|-p|--package|--exclude|-F|--features|-j|--jobs|\
       --target|--target-dir|--build-dir|--lockfile-path|--message-format|\
-      --bin|--example|--test|--bench|--profile|--out-dir|--artifact-dir|\
+      --bin|--example|--test|--bench|--profile|--crate-type|\
       --index|--registry|--token)
         [ "$#" -ge 2 ] || return 1
         shift 2 ;;
@@ -177,7 +190,7 @@ cargo_single_file_package() {{
               shift
               break ;;
             m*.rs) return 0 ;;
-            Z|C|p|F|j)
+            Z|C|p|F|j|o|E|P)
               [ "$#" -ge 2 ] || return 1
               shift
               break ;;
@@ -188,7 +201,11 @@ cargo_single_file_package() {{
       -*|+*) shift ;;
       *)
         if [ "$rch_script_subcommand" = 0 ]; then
-          case "$1" in *.rs) return 0 ;; esac
+          case "$1" in
+            *.rs) return 0 ;;
+            build|b|zigbuild) rch_export_build=1 ;;
+            xwin) [ "${{2:-}}" = build ] && rch_export_build=1 ;;
+          esac
           rch_script_subcommand=1
         fi
         shift ;;
@@ -196,13 +213,13 @@ cargo_single_file_package() {{
   done
   return 1
 }}
-if cargo_single_file_package {command_prefix}"$@"; then
+if cargo_needs_local_path {command_prefix}"$@"; then
   # The installation's default remote policy applies only to supported builds.
   # A caller's explicit remote-only request still forbids local compilation.
   case "${{RCH_REQUIRE_REMOTE:-}}" in
     ""|0|false|FALSE|no|NO|off|OFF) exec_local "$@" ;;
     *)
-      echo "rch shim: Cargo single-file Rust packages are not supported remotely; refusing local execution while RCH_REQUIRE_REMOTE is enabled" >&2
+      echo "rch shim: $rch_local_path_reason; refusing local execution while RCH_REQUIRE_REMOTE is enabled" >&2
       exit 1 ;;
   esac
 fi
@@ -254,7 +271,7 @@ const CARGO_LOCAL_EFFECT: &str = r#"cargo_needs_local_effect() {
 ///     it is normalized to `cargo clippy ...` and offloaded.
 fn cargo_clippy_shim_body(require_remote: bool) -> String {
     let offload = shim_offload(require_remote, "cargo clippy");
-    let script_routing = cargo_script_routing("clippy ");
+    let script_routing = cargo_local_path_routing("clippy ");
     let default_require_remote = if require_remote { "1" } else { "0" };
     format!(
         r##"#!/bin/sh
@@ -326,7 +343,7 @@ fi
 /// A dispatcher box wants fail-closed; that is the default on install.
 fn cargo_shim_body(require_remote: bool) -> String {
     let offload = shim_offload(require_remote, "cargo");
-    let script_routing = cargo_script_routing("");
+    let script_routing = cargo_local_path_routing("");
     let default_require_remote = if require_remote { "1" } else { "0" };
     format!(
         r##"#!/bin/sh
@@ -2828,6 +2845,42 @@ exit "${STUB_RCH_EXIT:-0}"
             let output = record_shim(&body, &argv_bytes(&args), &[]);
             assert!(output.status.success(), "{output:?}");
             assert_eq!(recorded_fields(&output)[0], b"RCH");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_export_paths_preserve_argv_and_honor_explicit_remote_only() {
+        for strict in [false, true] {
+            let shim = cargo_shim_body(strict);
+            for args in [
+                vec!["build", "--artifact-dir", "relative dist"],
+                vec!["b", "--out-dir=/caller/archive"],
+                vec!["-Z", "unstable-options", "build", "--artifact-dir=../out"],
+                vec!["xwin", "build", "--out-dir", "dist"],
+                vec!["zigbuild", "--artifact-dir=release files"],
+            ] {
+                let bytes = argv_bytes(&args);
+                let output = record_shim(&shim, &bytes, &[]);
+                assert!(output.status.success(), "{args:?}: {output:?}");
+                let fields = recorded_fields(&output);
+                assert_eq!(&fields[..2], &[b"LOCAL".as_slice(), b"8"]);
+                assert_eq!(&fields[2..], args.iter().map(|arg| arg.as_bytes()).collect::<Vec<_>>());
+                let refused = record_shim(&shim, &bytes, &[("RCH_REQUIRE_REMOTE", "1")]);
+                assert_eq!(refused.status.code(), Some(1));
+                assert!(refused.stdout.is_empty());
+                assert!(String::from_utf8_lossy(&refused.stderr).contains("caller-local artifact directory"));
+            }
+            for args in [
+                vec!["build", "--target-dir=normal"],
+                vec!["build", "--features", "--artifact-dir=decoy"],
+                vec!["build", "-qvp", "--out-dir", "--release"],
+                vec!["run", "--", "--out-dir", "program-output"],
+            ] {
+                let output = record_shim(&shim, &argv_bytes(&args), &[]);
+                assert!(output.status.success(), "{args:?}: {output:?}");
+                assert_eq!(recorded_fields(&output)[0], b"RCH");
+            }
         }
     }
 

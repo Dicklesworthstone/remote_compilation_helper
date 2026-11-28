@@ -896,20 +896,27 @@ fn try_classify_benign_suffix_command(cmd: &str) -> Option<Classification> {
         return None;
     }
 
-    if matches!(boundary.kind, BoundaryKind::OutputRedirect)
-        && matches!(
-            leading_classification.kind,
-            Some(CompilationKind::CargoClippy | CompilationKind::CargoDoc)
-        )
-    {
-        // In `cargo clippy >log --fix`, --fix still belongs to Clippy.
-        // Only attach a literal log destination and optional descriptor dup.
-        let redirect = suffix
-            .strip_prefix(">>")
-            .or_else(|| suffix.strip_prefix('>'))?;
-        let (_, remaining) = split_wrapper_word(redirect)?;
-        if !matches!(remaining, "" | "2>&1" | "1>&2") {
-            return None;
+    if matches!(boundary.kind, BoundaryKind::OutputRedirect) {
+        match leading_classification.kind {
+            Some(CompilationKind::CargoClippy | CompilationKind::CargoDoc) => {
+                // In `cargo clippy >log --fix`, --fix still belongs to Clippy.
+                // Only attach a literal log destination and optional descriptor dup.
+                let redirect = suffix.trim_start_matches('>');
+                let (_, remaining) = split_wrapper_word(redirect)?;
+                if !matches!(remaining, "" | "2>&1" | "1>&2") {
+                    return None;
+                }
+            }
+            Some(CompilationKind::CargoBuild | CompilationKind::CargoZigbuild) => {
+                // A redirect may precede Cargo flags. Keep the ordinary log
+                // redirections, but never dispatch an explicit export hidden
+                // behind one. The redirect destination itself is not an option.
+                let words = shell_words::split(suffix.trim_start_matches('>')).ok()?;
+                if cargo_requests_artifact_dir(words.iter().skip(1).map(String::as_str)) {
+                    return None;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -3194,6 +3201,10 @@ pub fn cargo_xwin_compilation_kind(command: &str) -> Option<CompilationKind> {
         "clippy" => CompilationKind::CargoClippy,
         _ => return None,
     };
+    if kind == CompilationKind::CargoBuild && cargo_requests_artifact_dir(tokens.clone())
+    {
+        return None;
+    }
     if kind == CompilationKind::CargoClippy
         && cargo_may_request_local_option(cmd, tokens.clone(), "--fix")
     {
@@ -3361,6 +3372,25 @@ fn cargo_single_file_package(cmd: &str) -> bool {
     false
 }
 
+/// Cargo's exported final artifacts are copies outside its ordinary target
+/// tree. The retrieval contract does not publish them to the caller's chosen
+/// directory. Preserve the caller's Cargo version and path semantics locally.
+fn cargo_requests_artifact_dir<'a>(mut args: impl Iterator<Item = &'a str>) -> bool {
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            break;
+        }
+        let option = arg.split_once('=').map_or(arg, |(option, _)| option);
+        if matches!(option, "--artifact-dir" | "--out-dir") {
+            return true;
+        }
+        if crate::cargo_args::takes_separate_value(arg) {
+            let _ = args.next();
+        }
+    }
+    false
+}
+
 /// An expanding shell argument can supply an otherwise invisible option.
 fn cargo_may_request_local_option<'a>(
     command: &str,
@@ -3391,7 +3421,10 @@ fn classify_cargo(cmd: &str) -> Classification {
     classify_cargo_args(cmd, cmd.split_whitespace().skip(1))
 }
 
-fn classify_cargo_args<'a>(cmd: &str, mut tokens: impl Iterator<Item = &'a str>) -> Classification {
+fn classify_cargo_args<'a>(
+    cmd: &str,
+    mut tokens: impl Iterator<Item = &'a str> + Clone,
+) -> Classification {
     // Skip an optional +toolchain override AND any leading global flags that can
     // precede the subcommand (e.g. `cargo --offline build`, `cargo -q test`,
     // `cargo --locked check`, `cargo --color never build`). Without this, a
@@ -3416,6 +3449,12 @@ fn classify_cargo_args<'a>(cmd: &str, mut tokens: impl Iterator<Item = &'a str>)
         }
         break tok;
     };
+
+    if matches!(subcommand, "build" | "b" | "zigbuild") && cargo_requests_artifact_dir(tokens.clone()) {
+        return Classification::not_compilation(
+            "Cargo artifact export requires a caller-local directory",
+        );
+    }
 
     // Clippy switches from check to source-editing fix mode. Cargo doc can
     // open a browser on the executing host. Neither effect is returned by
@@ -3504,10 +3543,16 @@ fn classify_cargo_args<'a>(cmd: &str, mut tokens: impl Iterator<Item = &'a str>)
 /// locally, matching the conservative stance in `classify_cargo` for non-build
 /// forms. All accepted forms map to `CompilationKind::CargoZigbuild`.
 fn classify_cargo_zigbuild(cmd: &str) -> Classification {
-    let mut tokens = cmd.split_whitespace();
-    // Token 0: "cargo-zigbuild" (already validated by caller).
-    let _bin = tokens.next();
+    if cmd.contains(['\'', '"', '\\']) {
+        let Ok(words) = shell_words::split(cmd) else {
+            return Classification::not_compilation("ambiguous cargo-zigbuild arguments");
+        };
+        return classify_cargo_zigbuild_args(words.iter().skip(1).map(String::as_str));
+    }
+    classify_cargo_zigbuild_args(cmd.split_whitespace().skip(1))
+}
 
+fn classify_cargo_zigbuild_args<'a>(mut tokens: impl Iterator<Item = &'a str>) -> Classification {
     // Skip an optional +toolchain override and leading global flags, mirroring
     // classify_cargo so `cargo-zigbuild +nightly zigbuild ...` still classifies.
     const CARGO_VALUE_FLAGS: &[&str] = &["--color", "-Z", "-C", "--config"];
@@ -3527,6 +3572,11 @@ fn classify_cargo_zigbuild(cmd: &str) -> Classification {
         break tok;
     };
 
+    if cargo_requests_artifact_dir(tokens) {
+        return Classification::not_compilation(
+            "Cargo artifact export requires a caller-local directory",
+        );
+    }
     match subcommand {
         "zigbuild" | "build" | "b" => Classification::compilation(
             CompilationKind::CargoZigbuild,
@@ -4265,6 +4315,40 @@ mod tests {
             ("cargo xwin clippy -- --fix", CompilationKind::CargoClippy),
         ] {
             assert_eq!(classify_command(command).kind, Some(expected), "{command}");
+        }
+    }
+
+    #[test]
+    fn cargo_build_export_destinations_stay_local() {
+        let _guard = test_guard!();
+        for command in [
+            "cargo build --artifact-dir dist",
+            "env -- cargo +nightly -Z unstable-options b --out-dir='/absolute/old output'",
+            "cargo -- build --artifact-'dir' 'dist files'",
+            "cd workspace && cargo build --artifact-dir=../deliverables",
+            "cargo build >build.log --out-dir dist",
+            "cargo zigbuild --artifact-dir=dist",
+            "cargo-zigbuild build --artifact-dir='out files'",
+            "cargo xwin build --out-dir foo",
+            "cargo-xwin xwin build '--artifact-dir=dist'",
+        ] {
+            assert!(!classify_command(command).is_compilation, "{command}");
+            assert!(
+                !classify_command_detailed(command).classification.is_compilation,
+                "{command}"
+            );
+        }
+        for command in [
+            "cargo build --target-dir=dist",
+            "cargo build >out.log 2>err.log",
+            "cargo build >'--out-dir' 2>&1",
+            "cargo build --features '--artifact-dir=decoy'",
+            "cargo build -qvp --out-dir --release",
+            "cargo run -- --artifact-dir local-program-output",
+            "cargo-zigbuild build --config 'alias.export = \"--out-dir\"'",
+            "cargo xwin build -- --out-dir",
+        ] {
+            assert!(classify_command(command).is_compilation, "{command}");
         }
     }
 

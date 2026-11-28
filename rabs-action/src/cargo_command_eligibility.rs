@@ -324,6 +324,40 @@ fn concern_tag(concern: &CompatibilityConcern) -> String {
     }
 }
 
+/// Cargo copies final products to this additional caller-selected directory.
+/// Only the post-expansion build argv is available here; flags used as values
+/// or behind Cargo's delimiter cannot grant or revoke remote admission.
+fn build_exports_artifacts(args: &[String]) -> bool {
+    let mut args = args.iter().map(String::as_str);
+    while let Some(word) = args.next() {
+        if word == "--" {
+            break;
+        }
+        let option = word.split_once('=').map_or(word, |(key, _)| key);
+        if matches!(option, "--artifact-dir" | "--out-dir") {
+            return true;
+        }
+
+        // A value-taking short option may follow a group of valueless flags.
+        // Attached operands (e.g. -Ffoo) consume no further word.
+        let short = word.strip_prefix('-').map(|flags| {
+            flags.trim_start_matches(['q', 'v', 'r', 'n', 'l', 'h', 'V'])
+        });
+        if matches!(short, Some("m" | "p" | "F" | "j" | "Z" | "C"))
+            || matches!(
+                word,
+                "--config" | "--manifest-path" | "--lockfile-path" | "--package" | "--exclude"
+                    | "--features" | "--target" | "--target-dir" | "--build-dir" | "--profile"
+                    | "--bin" | "--example" | "--test" | "--bench" | "--jobs" | "--color"
+                    | "--message-format"
+            )
+        {
+            let _ = args.next();
+        }
+    }
+    false
+}
+
 fn classify_family(invocation: &ExpandedCargoInvocation) -> (CargoCommandFamily, BaseEligibility) {
     // Skip a leading driver name ("cargo") and global flags that do
     // not change what the command IS.
@@ -356,6 +390,10 @@ fn classify_family(invocation: &ExpandedCargoInvocation) -> (CargoCommandFamily,
             .any(|arg| arg == option)
     };
     match first {
+        Some("build") if build_exports_artifacts(&args[1..]) => (
+            CargoCommandFamily::Mutating,
+            BaseEligibility::SideEffectingWholeCommandOnly,
+        ),
         Some("clippy") if has_option("--fix") => (
             CargoCommandFamily::Mutating,
             BaseEligibility::SideEffectingWholeCommandOnly,
@@ -453,6 +491,14 @@ mod tests {
     fn source_fix_and_browser_launch_cannot_be_served() {
         for (args, family) in [
             (
+                vec!["cargo", "build", "--artifact-dir", "local products"],
+                CargoCommandFamily::Mutating,
+            ),
+            (
+                vec!["cargo", "build", "--out-dir=/caller/artifacts"],
+                CargoCommandFamily::Mutating,
+            ),
+            (
                 vec!["cargo", "clippy", "--fix", "--allow-dirty"],
                 CargoCommandFamily::Mutating,
             ),
@@ -472,6 +518,9 @@ mod tests {
         }
 
         for args in [
+            vec!["cargo", "build", "--", "--artifact-dir"],
+            vec!["cargo", "build", "-qvp", "--out-dir"],
+            vec!["cargo", "build", "--features", "--artifact-dir=decoy"],
             vec!["cargo", "clippy", "--", "--fix"],
             vec!["cargo", "clippy", "--config=alias.fix=--fix"],
             vec!["cargo", "rustdoc", "--", "--open"],
