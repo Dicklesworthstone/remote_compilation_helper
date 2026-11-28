@@ -343,7 +343,7 @@ fn hello(pin: &str) -> Value {
     json!({"kind":"worker-hello", "worker_id":"worker", "peer_id":pin,
         "canonical":true, "slots":4, "boot_generation":1,
         "incarnation":"00000000000000000000000000000001", "request_high_water":null,
-        "transport":{"minimum_compatible":1,"current":1},
+        "transport":{"minimum_compatible":0,"current":0},
         "application":{"minimum_compatible":1,"current":1},
         "recovery_protocols":["request-journal-v1"],
         "execution_leases":["request-renewal-v1"],

@@ -1726,6 +1726,10 @@ both endpoints require the native `rabs-worker-atp/2` ALPN. Use existing trusted
 credential provisioning; do not accept a certificate or key pin learned from an
 untrusted worker connection.
 
+ALPN generation 2 selects the record encoding below; the actual wire and
+application versions remain ATP/0 and RABS/1. The authenticated handshake
+negotiates these versions separately and rejects unsupported selections.
+
 Transport generation 2 carries bulk chunks as bounded binary ATP `ObjectData`
 frames and keeps ordinary protocol records in `Control` frames. The adapter
 restores the exact original JSON record for the execution and verification

@@ -72,6 +72,11 @@ pub fn runtime_transport_now() -> asupersync::types::Time {
     asupersync::cx::Cx::current().map_or_else(asupersync::time::wall_now, |cx| cx.now())
 }
 
+/// Actual ATP wire version carried in frame headers and authenticated version
+/// negotiation. This is independent of RABS application version 1 and the
+/// record-encoding generation selected by the ALPN below.
+pub const ATP_WIRE_VERSION: u32 = ProtocolVersion::CURRENT.0;
+
 /// Both endpoints must negotiate this exact transport generation. Generation 2
 /// adds binary bulk records; a control-only generation-1 peer must fail the
 /// handshake before either endpoint submits work. There is no downgrade.

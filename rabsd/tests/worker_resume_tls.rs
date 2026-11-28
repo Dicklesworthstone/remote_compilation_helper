@@ -403,7 +403,7 @@ async fn authenticate(
 ) -> u64 {
     send(stream, &json!({"kind":"worker-hello", "worker_id":"worker", "peer_id":pin,
         "canonical":true, "slots":1, "boot_generation":boot, "incarnation":format!("{boot:032x}"), "request_high_water":7,
-        "transport":{"minimum_compatible":1,"current":1}, "application":{"minimum_compatible":1,"current":1},
+        "transport":{"minimum_compatible":0,"current":0}, "application":{"minimum_compatible":1,"current":1},
         "recovery_protocols":["request-journal-v1"], "result_retentions":["durable-result-v1"],
         "output_transfers":["ranges-v1"], "artifact_transfers":["files-v1"]})).await.unwrap();
     let challenge = receive(stream).await.unwrap();

@@ -24,7 +24,7 @@ use super::worker_delivery::{
 };
 use asupersync::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use asupersync::runtime::Runtime;
-use rabs_asupersync::worker_transport::{AuthenticatedPeer, MAX_JSON_RECORD};
+use rabs_asupersync::worker_transport::{ATP_WIRE_VERSION, AuthenticatedPeer, MAX_JSON_RECORD};
 use rabs_protocol::capability_tokens::{CapabilityKind, mint};
 use rabs_protocol::envelope::DEFAULT_LIMITS;
 use rabs_protocol::identity_store::{IdentityStore, TransportIdentity, TrustScope};
@@ -258,14 +258,14 @@ pub fn parse_worker_pin(value: &str) -> io::Result<[u8; 32]> {
 }
 
 fn versions(hello: &Value) -> io::Result<VersionHello> {
-    let range = |field: &str| -> io::Result<VersionRange> {
+    let range = |field: &str, minimum: u32| -> io::Result<VersionRange> {
         let read = |key: &str| -> io::Result<u32> {
             hello
                 .get(field)
                 .and_then(|value| value.get(key))
                 .and_then(Value::as_u64)
                 .and_then(|value| u32::try_from(value).ok())
-                .filter(|value| *value > 0)
+                .filter(|value| *value >= minimum)
                 .ok_or_else(|| invalid(format!("invalid {field}.{key}")))
         };
         let minimum_compatible = read("minimum_compatible")?;
@@ -277,8 +277,11 @@ fn versions(hello: &Value) -> io::Result<VersionHello> {
         })
     };
     Ok(VersionHello {
-        transport: range("transport")?,
-        application: range("application")?,
+        // ATP's concrete wire protocol starts at zero. RABS application
+        // versions start at one; their domains must not share a positivity
+        // check or the worker cannot truthfully negotiate RABS/1 over ATP/0.
+        transport: range("transport", 0)?,
+        application: range("application", 1)?,
     })
 }
 
@@ -556,8 +559,8 @@ impl<P: WorkerPeer> WorkerPeer for AdmittedPeer<P> {
         };
         let ours = VersionHello {
             transport: VersionRange {
-                minimum_compatible: 1,
-                current: 1,
+                minimum_compatible: ATP_WIRE_VERSION,
+                current: ATP_WIRE_VERSION,
             },
             application: VersionRange {
                 minimum_compatible: 1,
@@ -2159,7 +2162,7 @@ mod tests {
             "dependency_execution_hosts":[DependencyExecutionHost::LinuxX86_64.as_str()],
             "recovery_protocols":["request-journal-v1"], "output_transfers":["ranges-v1"],
             "artifact_transfers":["files-v1"],
-            "transport":{"minimum_compatible":1,"current":1},
+            "transport":{"minimum_compatible":0,"current":0},
             "application":{"minimum_compatible":1,"current":1}})
     }
     fn response() -> Value {
@@ -2388,6 +2391,40 @@ mod tests {
         assert!(peer.inner.sent.is_empty());
         assert!(peer.authentication().is_none());
         assert!(peer.send(&request()).is_err());
+    }
+
+    #[test]
+    fn native_worker_negotiates_actual_atp_zero_with_rabs_one() {
+        let mut peer = peer(hello(), response());
+        let offered = peer.receive().unwrap();
+        peer.negotiate(&offered, &grant()).unwrap();
+        assert!(peer.authentication().is_some());
+        assert_eq!(peer.inner.sent.len(), 2);
+        assert_eq!(peer.inner.sent[0]["kind"], "session-challenge");
+        assert_eq!(peer.inner.sent[1]["kind"], "session-ok");
+        assert_eq!(peer.inner.sent[1]["transport"], 0);
+        assert_eq!(peer.inner.sent[1]["application"], 1);
+    }
+
+    #[test]
+    fn malformed_or_unsupported_atp_versions_refuse_before_challenge() {
+        for range in [
+            json!({"minimum_compatible":1,"current":1}),
+            json!({"minimum_compatible":1,"current":0}),
+            json!({"minimum_compatible":0,"current":4294967296_u64}),
+            json!({"minimum_compatible":-1,"current":0}),
+            json!({"minimum_compatible":0,"current":0.5}),
+            json!({"minimum_compatible":0}),
+            Value::Null,
+        ] {
+            let mut offered = hello();
+            offered["transport"] = range;
+            let mut peer = peer(offered, response());
+            let offered = peer.receive().unwrap();
+            assert!(peer.negotiate(&offered, &grant()).is_err());
+            assert!(peer.inner.sent.is_empty());
+            assert!(peer.authentication().is_none());
+        }
     }
 
     #[test]

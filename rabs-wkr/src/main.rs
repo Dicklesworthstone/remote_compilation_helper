@@ -1279,10 +1279,13 @@ async fn standby_io<T>(
     .await
 }
 
-/// Preserve the current record's offset while applying urgent incoming
-/// controls. Replies follow the entire current record; ordinary requests keep
-/// their receive order in the bounded session queue. A failed or timed-out
-/// write goes directly to joined cleanup and never restarts a partial record.
+/// Drain an indivisible outbound record while still applying peer cancellation
+/// and lease renewal. Control acknowledgments follow that record; ordinary
+/// incoming commands retain their order in the bounded deferred queue.
+///
+/// Both offsets and partial input belong to this operation/session, not to a
+/// disposable future. A timeout or EOF returns to joined session cleanup and
+/// never appends another record inside a partially written one.
 async fn write_session_frame<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     reader: &mut FrameReader,
@@ -1304,7 +1307,8 @@ async fn write_session_frame<S: AsyncRead + AsyncWrite + Unpin>(
             if input_deadline.poll_expired(cx) {
                 return Poll::Ready(Err(INPUT_DEADLINE_EXCEEDED.to_owned()));
             }
-            // A readable control flood must still poll the original writer.
+            // Try the writer first, and again after every input record. A
+            // continuously readable peer cannot starve an available socket.
             if offset < bytes.len() {
                 match Pin::new(&mut *stream).poll_write(cx, &bytes[offset..]) {
                     Poll::Ready(Ok(count)) => {
@@ -1339,8 +1343,9 @@ async fn write_session_frame<S: AsyncRead + AsyncWrite + Unpin>(
                     Poll::Pending => {}
                 }
             }
-            // FrameReader owns partial input across this disposable read
-            // future. No consumed bytes are lost when a pending read is dropped.
+
+            // FrameReader retains partial and coalesced bytes, so dropping a
+            // Pending read here never discards a prefix or advances authority.
             let incoming = {
                 let mut read = pin!(reader.read(&mut *stream));
                 read.as_mut().poll(cx)
@@ -1373,6 +1378,8 @@ async fn write_session_frame<S: AsyncRead + AsyncWrite + Unpin>(
     .await
 }
 
+/// The same exact-request cancellation semantics apply in the ordinary reader
+/// and while output is backpressured. No transport event grants extra authority.
 fn cancellation_reply(
     value: &serde_json::Value,
     active: Option<&ExecutionTask>,
@@ -1388,14 +1395,14 @@ fn cancellation_reply(
             .to_string()
         }
         (_, Some(id)) => {
-            // Revoke both input owners, including a sealed owner, so cancelled
-            // uploads cannot subsequently become execution authority.
+            // One execution can own both inputs. Revoke both even when one
+            // has sealed; cancelled input cannot later authorize execution.
             let source = source.cancel(id);
             let toolchain = toolchain.cancel(id);
             if source.is_some() || toolchain.is_some() {
                 serde_json::json!({"kind":"cancel-accepted", "request_id":id,
                     "accepted":source.unwrap_or(false) || toolchain.unwrap_or(false),
-                    "stage":if toolchain.is_some() {"toolchain-upload"} else {"source-upload"},
+                    "stage":if toolchain.is_some() { "toolchain-upload" } else { "source-upload" },
                     "cleanup_pending":true})
                 .to_string()
             } else {
@@ -2073,21 +2080,16 @@ where
                 SessionEvent::InputExpired => return Err(INPUT_DEADLINE_EXCEEDED.to_owned()),
                 SessionEvent::Cancelled => return Err("session cancelled".to_owned()),
                 SessionEvent::MetadataPrefetch(frame) => {
-                    // Apply urgent controls during this optional bulk write
-                    // while preserving its original two-second cap. A partial
-                    // timed-out frame still poisons this connection; joined
-                    // cleanup below remains responsible for its compiler.
+                    // Apply cancellation and renewal even while this optional
+                    // bulk frame is blocked. Its original two-second bound
+                    // still ends the session and joins the compiler on expiry.
                     asupersync::time::timeout(
                         asupersync::time::wall_now(), Duration::from_secs(2),
-                        write_session_frame(
-                            stream, &mut reader, &frame.to_string(),
+                        write_session_frame(stream, &mut reader, &frame.to_string(),
                             &mut input_deadline, &mut deferred,
-                            |value| urgent_control_reply(
-                                value, active.as_ref(), &mut source_transfer,
-                                &mut toolchain_transfer, execution_lease,
-                            ),
-                            "metadata prefetch write",
-                        ),
+                            |value| urgent_control_reply(value, active.as_ref(),
+                                &mut source_transfer, &mut toolchain_transfer, execution_lease),
+                            "metadata prefetch write"),
                     ).await.map_err(|_| "metadata prefetch write deadline exceeded".to_owned())??;
                     continue;
                 }
@@ -2122,14 +2124,10 @@ where
                             "execution_may_have_run": !proven_unstarted, "stage": "execution-completion",
                         }).to_string(),
                     };
-                    write_session_frame(
-                        stream, &mut reader, &reply, &mut input_deadline, &mut deferred,
-                        |value| urgent_control_reply(
-                            value, active.as_ref(), &mut source_transfer,
-                            &mut toolchain_transfer, execution_lease,
-                        ),
-                        "result write",
-                    ).await?;
+                    write_session_frame(stream, &mut reader, &reply, &mut input_deadline,
+                        &mut deferred, |value| urgent_control_reply(value, active.as_ref(),
+                            &mut source_transfer, &mut toolchain_transfer, execution_lease),
+                        "result write").await?;
                     if once && pending_output.is_none() && !artifact_transfer.is_pending() { return Ok(()); }
                     continue;
                 }
@@ -2139,15 +2137,11 @@ where
                     let value = match serde_json::from_str::<serde_json::Value>(&frame) {
                         Ok(value) => value,
                         Err(_) => {
-                            write_session_frame(
-                                stream, &mut reader, &request_error(None, "malformed"),
+                            write_session_frame(stream, &mut reader, &request_error(None, "malformed"),
                                 &mut input_deadline, &mut deferred,
-                                |value| urgent_control_reply(
-                                    value, active.as_ref(), &mut source_transfer,
-                                    &mut toolchain_transfer, execution_lease,
-                                ),
-                                "error write",
-                            ).await?;
+                                |value| urgent_control_reply(value, active.as_ref(),
+                                    &mut source_transfer, &mut toolchain_transfer, execution_lease),
+                                "error write").await?;
                             continue;
                         }
                     };
@@ -2290,9 +2284,8 @@ where
                             }
                             _ => request_error(request_id, "output-ack-mismatch"),
                         },
-                        Some("cancel") => cancellation_reply(
-                            &value, active.as_ref(), &mut source_transfer, &mut toolchain_transfer,
-                        ),
+                        Some("cancel") => cancellation_reply(&value, active.as_ref(),
+                            &mut source_transfer, &mut toolchain_transfer),
                         Some("execution-lease-renew") => execution_lease.renew(&value, active.as_ref())
                             .unwrap_or_else(|reason| request_error(request_id, &reason)),
                         Some("output-preview") => {
@@ -2417,14 +2410,10 @@ where
                     .map_err(|error| format!("persist result acceptance: {error}"))?;
                 retained_result = None;
             }
-            write_session_frame(
-                stream, &mut reader, &reply, &mut input_deadline, &mut deferred,
-                |value| urgent_control_reply(
-                    value, active.as_ref(), &mut source_transfer,
-                    &mut toolchain_transfer, execution_lease,
-                ),
-                "control write",
-            ).await?;
+            write_session_frame(stream, &mut reader, &reply, &mut input_deadline,
+                &mut deferred, |value| urgent_control_reply(value, active.as_ref(),
+                    &mut source_transfer, &mut toolchain_transfer, execution_lease),
+                "control write").await?;
             if exit_after_reply { return Ok(()); }
         }
     }.await;
@@ -2602,7 +2591,10 @@ async fn session_loop(
                         .map(|byte| format!("{byte:02x}"))
                         .collect::<String>()
                 );
-                hello["transport"] = serde_json::json!({"minimum_compatible":1,"current":1});
+                let transport_version = rabs_asupersync::worker_transport::ATP_WIRE_VERSION;
+                hello["transport"] = serde_json::json!({
+                    "minimum_compatible":transport_version,"current":transport_version,
+                });
                 hello["application"] = serde_json::json!({"minimum_compatible":1,"current":1});
                 hello["standby_protocols"] = serde_json::json!([worker_standby::VERSION]);
                 // Only send extended pongs when an upgraded coordinator asks.
@@ -2694,6 +2686,7 @@ async fn session_loop(
                             .ok_or("no authenticated session-ok")?;
                         let value: serde_json::Value = serde_json::from_str(&ack)
                             .map_err(|e| format!("worker session JSON: {e}"))?;
+                        validate_authenticated_session_versions(&value)?;
                         if value["session_id"].as_u64() != Some(session)
                             || value["publication"] != "disabled"
                             || value["resume"] != "unsupported"
@@ -2872,6 +2865,16 @@ async fn session_loop(
     .await;
     journal.clear_result_recipient();
     outcome
+}
+
+fn validate_authenticated_session_versions(value: &serde_json::Value) -> Result<(), String> {
+    let transport = u64::from(rabs_asupersync::worker_transport::ATP_WIRE_VERSION);
+    if value["transport"].as_u64() != Some(transport) || value["application"].as_u64() != Some(1) {
+        return Err(
+            "worker session selected unsupported transport or application version".to_owned(),
+        );
+    }
+    Ok(())
 }
 
 fn session_ack_accepted(frame: &str) -> bool {
@@ -4523,6 +4526,52 @@ mod tests {
                 );
                 assert_eq!(standby.await.unwrap_err(), "worker standby cancelled");
             });
+        }
+    }
+
+    #[test]
+    fn authenticated_worker_accepts_only_native_atp_zero_and_rabs_one() {
+        let valid = serde_json::json!({
+            "kind":"session-ok", "transport":0, "application":1,
+        });
+        assert!(validate_authenticated_session_versions(&valid).is_ok());
+        for (transport, application) in [(1, 1), (0, 0), (0, 2)] {
+            let grant = serde_json::json!({
+                "kind":"session-ok", "transport":transport, "application":application,
+            });
+            assert!(
+                validate_authenticated_session_versions(&grant).is_err(),
+                "{grant}"
+            );
+        }
+    }
+
+    #[test]
+    fn authenticated_worker_refuses_missing_or_malformed_selected_versions() {
+        let valid = serde_json::json!({"transport":0,"application":1});
+        for field in ["transport", "application"] {
+            let mut missing = valid.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(
+                validate_authenticated_session_versions(&missing).is_err(),
+                "{field}"
+            );
+            for invalid in [
+                serde_json::Value::Null,
+                serde_json::json!(-1),
+                serde_json::json!(0.5),
+                serde_json::json!(u64::MAX),
+                serde_json::json!("0"),
+                serde_json::json!(false),
+                serde_json::json!({"current":0}),
+            ] {
+                let mut grant = valid.clone();
+                grant[field] = invalid;
+                assert!(
+                    validate_authenticated_session_versions(&grant).is_err(),
+                    "{field}: {grant}"
+                );
+            }
         }
     }
 
