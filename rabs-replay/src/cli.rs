@@ -75,6 +75,8 @@ pub enum ReplayCliCommand {
         aa_check: bool,
         /// Emit machine-readable JSON instead of human text.
         json: bool,
+        /// Target-relative regular files to compare after every pair.
+        artifacts: Vec<PathBuf>,
         /// Command + arguments to run.
         command: Vec<String>,
     },
@@ -221,6 +223,8 @@ pub struct PairBenchmarkReport {
     pub speedup_permille: Option<u64>,
     /// Total iterations with any outcome/stdout/stderr divergence.
     pub divergences: usize,
+    /// Declared target artifacts verified byte-for-byte in every iteration.
+    pub verified_artifacts: Vec<PathBuf>,
     /// B008 benchmark report JSON string for downstream gate consumers.
     pub b008_report_ndjson: String,
 }
@@ -228,7 +232,7 @@ pub struct PairBenchmarkReport {
 /// Usage text for `rabs-replay`.
 #[must_use]
 pub const fn usage() -> &'static str {
-    "Usage:\n  rabs-replay inspect <invocations.ndjsonl> [--top N] [--json]\n  rabs-replay stratify <invocations.ndjsonl> [--per-stratum N] [--json]\n  rabs-replay pair --workdir <DIR> [--rabs-wrap <PATH>] [--rabs-socket <PATH>] [--iterations N] [--aa-check] [--json] -- <cmd...>\n"
+    "Usage:\n  rabs-replay inspect <invocations.ndjsonl> [--top N] [--json]\n  rabs-replay stratify <invocations.ndjsonl> [--per-stratum N] [--json]\n  rabs-replay pair --workdir <DIR> [--rabs-wrap <PATH>] [--rabs-socket <PATH>] [--iterations N] [--artifact TARGET_RELATIVE_FILE]... [--aa-check] [--json] -- <cmd...>\n"
 }
 
 /// Parse command-line arguments (excluding argv[0]).
@@ -334,6 +338,7 @@ fn parse_pair_args(args: &[String]) -> Result<ReplayCliCommand, String> {
     let mut aa_check = false;
     let mut json = false;
     let mut command: Vec<String> = Vec::new();
+    let mut artifacts = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -361,6 +366,14 @@ fn parse_pair_args(args: &[String]) -> Result<ReplayCliCommand, String> {
                     Some(PathBuf::from(args.get(i).ok_or_else(|| {
                         "--rabs-socket requires a socket path".to_owned()
                     })?));
+            }
+            "--artifact" => {
+                i += 1;
+                let path = args
+                    .get(i)
+                    .filter(|value| value.as_str() != "--")
+                    .ok_or_else(|| "--artifact requires a target-relative file".to_owned())?;
+                artifacts.push(PathBuf::from(path));
             }
             "--iterations" => {
                 i += 1;
@@ -392,6 +405,7 @@ fn parse_pair_args(args: &[String]) -> Result<ReplayCliCommand, String> {
         iterations,
         aa_check,
         json,
+        artifacts,
         command,
     })
 }
@@ -997,6 +1011,60 @@ fn run_one_arm(
     })
 }
 
+/// Open a regular output beneath an arm's private target. Reject symlinks at
+/// every level, including a target directory replaced by the build command.
+fn artifact_reader(root: &Path, relative: &Path) -> std::io::Result<BufReader<File>> {
+    use std::io::{Error, ErrorKind};
+    let mut path = root.to_path_buf();
+    for component in relative.components() {
+        if !fs::symlink_metadata(&path)?.is_dir() {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "expected a plain target directory",
+            ));
+        }
+        path.push(component);
+    }
+    if !fs::symlink_metadata(&path)?.is_file() {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "expected a regular artifact file",
+        ));
+    }
+    File::open(path).map(BufReader::new)
+}
+
+fn verify_artifact(stock: &Path, candidate: &Path, artifact: &Path) -> Result<(), String> {
+    let mut left = artifact_reader(stock, artifact).map_err(|error| format!("stock: {error}"))?;
+    let mut right =
+        artifact_reader(candidate, artifact).map_err(|error| format!("candidate: {error}"))?;
+    let mut offset = 0_u64;
+    loop {
+        let a = left.fill_buf().map_err(|error| format!("stock: {error}"))?;
+        let b = right
+            .fill_buf()
+            .map_err(|error| format!("candidate: {error}"))?;
+        if a.is_empty() && b.is_empty() {
+            return Ok(());
+        }
+        let count = a.len().min(b.len());
+        if count == 0 {
+            return Err(format!(
+                "stock and candidate lengths differ at byte {offset}"
+            ));
+        }
+        if let Some(i) = a[..count].iter().zip(&b[..count]).position(|(x, y)| x != y) {
+            return Err(format!(
+                "stock and candidate differ at byte {}",
+                offset + i as u64
+            ));
+        }
+        left.consume(count);
+        right.consume(count);
+        offset += count as u64;
+    }
+}
+
 fn spread_pct(durations: &[u64]) -> u64 {
     let (Some(min), Some(max)) = (
         durations.iter().copied().min(),
@@ -1020,6 +1088,38 @@ pub fn run_pair_benchmark(
     aa_check: bool,
     command: &[String],
 ) -> Result<PairBenchmarkReport, String> {
+    run_pair_with_artifacts(
+        workdir,
+        rabs_wrap,
+        rabs_socket,
+        iterations,
+        aa_check,
+        command,
+        &[],
+    )
+}
+
+fn run_pair_with_artifacts(
+    workdir: &Path,
+    rabs_wrap: Option<&Path>,
+    rabs_socket: Option<&Path>,
+    iterations: usize,
+    aa_check: bool,
+    command: &[String],
+    artifacts: &[PathBuf],
+) -> Result<PairBenchmarkReport, String> {
+    for artifact in artifacts {
+        if artifact.as_os_str().is_empty()
+            || !artifact
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
+        {
+            return Err(format!(
+                "expected a target-relative artifact file: {}",
+                artifact.display()
+            ));
+        }
+    }
     if !workdir.is_dir() {
         return Err(format!("workdir does not exist: {}", workdir.display()));
     }
@@ -1074,6 +1174,15 @@ pub fn run_pair_benchmark(
             let base = run_one_arm("stock", workdir, command, &base_scratch.path, None, None)?;
             (base, cand)
         };
+        for artifact in artifacts {
+            verify_artifact(&base_scratch.path, &cand_scratch.path, artifact).map_err(|error| {
+                format!(
+                    "iteration {} artifact {}: {error}",
+                    idx + 1,
+                    artifact.display()
+                )
+            })?;
+        }
         let invocation = ReplayCommand {
             command: command_joined.clone(),
             cwd: workdir.display().to_string(),
@@ -1133,6 +1242,7 @@ pub fn run_pair_benchmark(
         median_delta_ms,
         speedup_permille,
         divergences: session.divergences(),
+        verified_artifacts: artifacts.to_vec(),
         b008_report_ndjson: b008.to_ndjson(),
     })
 }
@@ -1166,7 +1276,7 @@ pub fn pair_to_json(report: &PairBenchmarkReport) -> serde_json::Value {
         .collect();
     let b008: serde_json::Value =
         serde_json::from_str(&report.b008_report_ndjson).unwrap_or(serde_json::Value::Null);
-    serde_json::json!({
+    let mut json = serde_json::json!({
         "schema": PAIR_SCHEMA,
         "workdir": report.workdir,
         "command": report.command,
@@ -1183,7 +1293,11 @@ pub fn pair_to_json(report: &PairBenchmarkReport) -> serde_json::Value {
         "speedup_permille": report.speedup_permille,
         "divergences": report.divergences,
         "b008_report": b008,
-    })
+    });
+    if !report.verified_artifacts.is_empty() {
+        json["verified_artifacts"] = serde_json::json!(report.verified_artifacts);
+    }
+    json
 }
 
 /// Format [`PairBenchmarkReport`] for terminal output.
@@ -1222,6 +1336,9 @@ pub fn format_pair(report: &PairBenchmarkReport) -> String {
             "  p50: baseline={}ms candidate={}ms delta={:+}ms speedup={ratio}",
             base.p50_ms, cand.p50_ms, report.median_delta_ms
         ));
+    }
+    for artifact in &report.verified_artifacts {
+        lines.push(format!("  verified artifact: {}", artifact.display()));
     }
     for row in &report.iterations {
         lines.push(format!(
@@ -1275,15 +1392,17 @@ pub fn run_from_args(args: &[String]) -> Result<String, String> {
             iterations,
             aa_check,
             json,
+            artifacts,
             command,
         } => {
-            let report = run_pair_benchmark(
+            let report = run_pair_with_artifacts(
                 &workdir,
                 rabs_wrap.as_deref(),
                 rabs_socket.as_deref(),
                 iterations,
                 aa_check,
                 &command,
+                &artifacts,
             )?;
             if json {
                 serde_json::to_string_pretty(&pair_to_json(&report))

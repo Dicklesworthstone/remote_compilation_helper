@@ -183,3 +183,74 @@ fn pair_requires_the_measurement_command_to_run() {
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("could not run stock arm"));
 }
+
+#[cfg(unix)]
+#[test]
+fn pair_verifies_named_files_even_when_command_outputs_match() {
+    fn pair(script: &str, artifacts: &[&str]) -> std::process::Output {
+        let mut cmd = Command::new(replay_bin());
+        cmd.args([
+            "pair",
+            "--workdir",
+            ".",
+            "--iterations",
+            "1",
+            "--rabs-wrap",
+            "candidate",
+            "--json",
+        ]);
+        for artifact in artifacts {
+            cmd.args(["--artifact", artifact]);
+        }
+        cmd.args(["--", "sh", "-ec", script]).output().unwrap()
+    }
+
+    // One empty file and one multi-buffer binary file. The command produces
+    // identical stdout, stderr and exit status in every executable case.
+    let build = r#"cd "$CARGO_TARGET_DIR"
+        mkdir -p debug && : > debug/empty
+        dd if=/dev/zero of=debug/bin bs=1024 count=32 2>/dev/null"#;
+    let names = ["debug/empty", "debug/bin"];
+    let matched = pair(build, &names);
+    assert!(matched.status.success(), "{:?}", matched.stderr);
+    let report: serde_json::Value = serde_json::from_slice(&matched.stdout).unwrap();
+    assert_eq!(report["verified_artifacts"], serde_json::json!(names));
+    assert_eq!(report["divergences"], 0);
+
+    for (script, diagnostic) in [
+        (
+            "printf %s \"$RUSTC_WRAPPER\" >> debug/bin",
+            "lengths differ at byte 32768",
+        ),
+        (
+            "if test -n \"$RUSTC_WRAPPER\"; then printf X; else printf Y; fi >> debug/bin",
+            "differ at byte 32768",
+        ),
+        (
+            "if test -n \"$RUSTC_WRAPPER\"; then mv debug/bin saved; fi",
+            "candidate:",
+        ),
+        ("mv debug/bin saved", "stock:"),
+        (
+            "mv debug actual && ln -s actual debug",
+            "plain target directory",
+        ),
+        (
+            "mv debug/bin actual && ln -s ../actual debug/bin",
+            "regular artifact file",
+        ),
+    ] {
+        let result = pair(&format!("{build}\n{script}"), &["debug/bin"]);
+        assert!(!result.status.success(), "{script}");
+        assert!(result.stdout.is_empty(), "unverified pair emitted a report");
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(error.contains("iteration 1 artifact debug/bin"), "{error}");
+        assert!(error.contains(diagnostic), "{error}");
+    }
+
+    for path in ["", "../outside", "/outside", "debug/../outside"] {
+        let refused = pair("exit 77", &[path]);
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("target-relative artifact"));
+    }
+}
