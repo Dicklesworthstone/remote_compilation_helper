@@ -489,6 +489,20 @@ async fn selected_destination_symlink_still_refuses_without_pruning_the_journal(
 fn prepared_suitability_session(
     local: &Path,
 ) -> (tempfile::TempDir, RecoverySession, TransferPipeline) {
+    prepared_suitability_session_for(
+        local,
+        None,
+        "fixture-suitability",
+        &[PathBuf::from("doc")],
+    )
+}
+
+fn prepared_suitability_session_for(
+    local: &Path,
+    kind: Option<CompilationKind>,
+    command: &str,
+    result_dirs: &[PathBuf],
+) -> (tempfile::TempDir, RecoverySession, TransferPipeline) {
     let directory = tempfile::Builder::new()
         .disable_cleanup(true)
         .tempdir()
@@ -506,7 +520,7 @@ fn prepared_suitability_session(
     };
     let writer = DurableLeaseWriter::create_in(
         &directory.path().join("journals"),
-        "fixture-suitability",
+        command,
         true,
         false,
     )
@@ -548,13 +562,56 @@ fn prepared_suitability_session(
         transfer,
         local.to_owned(),
         None,
-        None,
-        "fixture-suitability",
-        &[PathBuf::from("doc")],
+        kind,
+        command,
+        result_dirs,
         identity,
     )
     .unwrap();
     (directory, session, pipeline)
+}
+
+fn prepared_nested_suitability_session(
+    local: &Path,
+    native: bool,
+) -> (tempfile::TempDir, RecoverySession, TransferPipeline) {
+    if native {
+        let fixture = prepared_suitability_session_for(
+            local,
+            Some(CompilationKind::Gcc),
+            "gcc -c input.c -o build/nested/program.o",
+            &[],
+        );
+        assert_eq!(
+            fixture.1.recipe.phases[0]
+                .native_outputs
+                .as_ref()
+                .unwrap()
+                .required_files,
+            BTreeSet::from([PathBuf::from("build/nested/program.o")])
+        );
+        fixture
+    } else {
+        prepared_suitability_session_for(
+            local,
+            Some(CompilationKind::Job),
+            "true",
+            &[PathBuf::from("build/nested")],
+        )
+    }
+}
+
+fn assert_suitability_preserved(
+    session: &RecoverySession,
+    recipe: &serde_json::Value,
+    journal: &[u8],
+) {
+    assert!(!session.recipe.execution_started);
+    assert!(session.recipe.prepared);
+    assert!(!session.recipe.sources_released);
+    assert_eq!(serde_json::to_value(&session.recipe).unwrap(), *recipe);
+    assert_eq!(std::fs::read(&session.writer.path).unwrap(), journal);
+    assert_acknowledged(session);
 }
 
 fn find_probe_files(dir: &Path) -> Vec<PathBuf> {
@@ -1321,5 +1378,423 @@ async fn publication_suitability_cancellation_and_consumed_session_guards_preser
         );
         assert_eq!(std::fs::read(&session.writer.path).unwrap(), before_disk);
         session.recipe = original;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn publication_suitability_refuses_known_native_and_job_destination_ancestors() {
+    let _guard = test_guard!();
+    for native in [true, false] {
+        for defect in ["symlink", "dangling-symlink", "file"] {
+            let root = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let local = root.path().join("caller");
+            std::fs::create_dir_all(local.join("build")).unwrap();
+            let nested = local.join("build/nested");
+            let outside = root.path().join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(outside.join("sentinel"), b"untouched").unwrap();
+            match defect {
+                "symlink" => symlink(&outside, &nested).unwrap(),
+                "dangling-symlink" => symlink(outside.join("missing"), &nested).unwrap(),
+                "file" => std::fs::write(&nested, b"not a directory").unwrap(),
+                _ => unreachable!(),
+            }
+            let inode = std::fs::symlink_metadata(&nested).unwrap().ino();
+            let (_directory, mut session, _pipeline) =
+                prepared_nested_suitability_session(&local, native);
+            let before_recipe = serde_json::to_value(&session.recipe).unwrap();
+            let before_disk = std::fs::read(&session.writer.path).unwrap();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_for_obs = Arc::clone(&calls);
+            let uid = rustix::process::geteuid().as_raw();
+            let error = session
+                .verify_publication_suitability_with(uid, move |_| {
+                    calls_for_obs.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("output ancestor"),
+                "native={native}, defect={defect}: {error:#}"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert_suitability_preserved(&session, &before_recipe, &before_disk);
+            assert_eq!(std::fs::symlink_metadata(&nested).unwrap().ino(), inode);
+            assert_eq!(std::fs::read(outside.join("sentinel")).unwrap(), b"untouched");
+            assert!(find_probe_files(&local).is_empty());
+            assert!(find_probe_files(&outside).is_empty());
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn publication_suitability_refuses_nonregular_known_native_output_leaves() {
+    let _guard = test_guard!();
+    for defect in ["directory", "symlink", "dangling-symlink"] {
+        let root = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let local = root.path().join("caller");
+        let parent = local.join("build/nested");
+        std::fs::create_dir_all(&parent).unwrap();
+        let output = parent.join("program.o");
+        let outside = root.path().join("unowned-output");
+        std::fs::write(&outside, b"untouched").unwrap();
+        match defect {
+            "directory" => std::fs::create_dir(&output).unwrap(),
+            "symlink" => symlink(&outside, &output).unwrap(),
+            "dangling-symlink" => symlink(root.path().join("missing"), &output).unwrap(),
+            _ => unreachable!(),
+        }
+        let inode = std::fs::symlink_metadata(&output).unwrap().ino();
+        let (_directory, mut session, _pipeline) =
+            prepared_nested_suitability_session(&local, true);
+        let before_recipe = serde_json::to_value(&session.recipe).unwrap();
+        let before_disk = std::fs::read(&session.writer.path).unwrap();
+        let error = session.verify_publication_suitability().await.unwrap_err();
+        assert!(
+            error.to_string().contains("output is not a regular file"),
+            "defect={defect}: {error:#}"
+        );
+        assert_suitability_preserved(&session, &before_recipe, &before_disk);
+        assert_eq!(std::fs::symlink_metadata(&output).unwrap().ino(), inode);
+        assert_eq!(std::fs::read(&outside).unwrap(), b"untouched");
+        assert!(find_probe_files(&local).is_empty());
+        assert!(find_probe_files(&parent).is_empty());
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn publication_suitability_probes_only_declared_nested_prefixes_once() {
+    let _guard = test_guard!();
+    let root = tempfile::Builder::new()
+        .disable_cleanup(true)
+        .tempdir()
+        .unwrap();
+    let physical = root.path().join("physical");
+    let existing = physical.join("build");
+    std::fs::create_dir_all(&existing).unwrap();
+    let local = root.path().join("caller-symlink");
+    symlink(&physical, &local).unwrap();
+    symlink(root.path().join("unrelated-missing"), local.join("unrelated")).unwrap();
+    let (_directory, mut session, _pipeline) = prepared_suitability_session_for(
+        &local,
+        Some(CompilationKind::Gcc),
+        "gcc -c input.c -o build/nested/program.o -MMD -MF build/nested/program.d",
+        &[PathBuf::from("build/nested/report")],
+    );
+    assert_eq!(
+        session.recipe.phases[0]
+            .native_outputs
+            .as_ref()
+            .unwrap()
+            .required_files,
+        BTreeSet::from([
+            PathBuf::from("build/nested/program.o"),
+            PathBuf::from("build/nested/program.d"),
+        ])
+    );
+    let before_recipe = serde_json::to_value(&session.recipe).unwrap();
+    let before_disk = std::fs::read(&session.writer.path).unwrap();
+    let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed_for_obs = Arc::clone(&observed);
+    let uid = rustix::process::geteuid().as_raw();
+    session
+        .verify_publication_suitability_with(uid, move |probe| {
+            observed_for_obs
+                .lock()
+                .unwrap()
+                .push(probe.parent().unwrap().to_path_buf());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let observed = observed.lock().unwrap();
+    assert_eq!(observed.len(), 2, "shared missing suffixes need only one probe");
+    assert_eq!(
+        observed.iter().cloned().collect::<BTreeSet<_>>(),
+        BTreeSet::from([
+            physical.canonicalize().unwrap(),
+            existing.canonicalize().unwrap(),
+        ])
+    );
+    assert!(!existing.join("nested").exists());
+    assert!(std::fs::symlink_metadata(local.join("unrelated")).unwrap().is_symlink());
+    assert!(find_probe_files(&physical).is_empty());
+    assert!(find_probe_files(&existing).is_empty());
+    assert_suitability_preserved(&session, &before_recipe, &before_disk);
+    drop(observed);
+    session.starting_execution().unwrap();
+    assert!(reload(&session).recipe.execution_started);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn publication_suitability_accepts_read_only_regular_native_predecessors() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _guard = test_guard!();
+    let root = tempfile::Builder::new()
+        .disable_cleanup(true)
+        .tempdir()
+        .unwrap();
+    let local = root.path().join("caller");
+    let parent = local.join("build/nested");
+    std::fs::create_dir_all(&parent).unwrap();
+    let output = parent.join("program.o");
+    std::fs::write(&output, b"previous output").unwrap();
+    std::fs::set_permissions(&output, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let (_directory, mut session, _pipeline) = prepared_nested_suitability_session(&local, true);
+    session.verify_publication_suitability().await.unwrap();
+    assert_eq!(std::fs::read(&output).unwrap(), b"previous output");
+    assert_eq!(std::fs::metadata(&output).unwrap().mode() & 0o7777, 0o444);
+    assert!(find_probe_files(&parent).is_empty());
+    assert_acknowledged(&session);
+    session.starting_execution().unwrap();
+    assert!(reload(&session).recipe.execution_started);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "current_thread")]
+async fn publication_suitability_refuses_protected_native_and_job_parents_before_execution() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const CHILD: &str = "RCH_TEST_PUBLICATION_NESTED_PERMISSION";
+    if rustix::process::geteuid().as_raw() == 0 && std::env::var_os(CHILD).is_none() {
+        // Root bypasses DAC write permissions. Exercise the real filesystem
+        // refusal in an isolated unprivileged child, not an injected error.
+        let state = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir_in("/tmp")
+            .unwrap();
+        std::fs::set_permissions(state.path(), std::fs::Permissions::from_mode(0o733)).unwrap();
+        let output = tokio::time::timeout(
+            Duration::from_secs(30),
+            tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "hook::transfer_orchestration::recovery::publication_runtime_tests::baseline_tests::publication_suitability_refuses_protected_native_and_job_parents_before_execution",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .env("TMPDIR", "/tmp")
+                .env("RCH_STATE_HOME", state.path().join("state"))
+                .current_dir("/tmp")
+                .uid(65534)
+                .gid(65534)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .expect("bounded unprivileged publication subprocess")
+        .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        return;
+    }
+    assert_ne!(rustix::process::geteuid().as_raw(), 0);
+    let _guard = test_guard!();
+    for native in [true, false] {
+        let root = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let local = root.path().join("caller");
+        let parent = local.join("build/nested");
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::write(local.join("root-is-writable"), b"caller owns root").unwrap();
+        std::fs::write(parent.join("sentinel"), b"untouched").unwrap();
+        let (_directory, mut session, _pipeline) =
+            prepared_nested_suitability_session(&local, native);
+        let before_recipe = serde_json::to_value(&session.recipe).unwrap();
+        let before_disk = std::fs::read(&session.writer.path).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let outcome = session.verify_publication_suitability().await;
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let error = outcome.unwrap_err();
+        assert!(
+            error.chain().any(|cause| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+                    || cause.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::ACCES)
+            }),
+            "native={native}: the actual permission error must survive: {error:#}"
+        );
+        assert_suitability_preserved(&session, &before_recipe, &before_disk);
+        assert_eq!(std::fs::read(parent.join("sentinel")).unwrap(), b"untouched");
+        assert!(find_probe_files(&local).is_empty());
+        assert!(find_probe_files(&parent).is_empty());
+        session.verify_publication_suitability().await.unwrap();
+        assert_suitability_preserved(&session, &before_recipe, &before_disk);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn publication_suitability_preserves_changed_nested_probes_and_parents() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _guard = test_guard!();
+    for replacement in ["mode", "file", "parent"] {
+        let root = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let local = root.path().join("caller");
+        let parent = local.join("build/nested");
+        std::fs::create_dir_all(&parent).unwrap();
+        let canonical_parent = parent.canonicalize().unwrap();
+        let displaced = local.join("displaced");
+        let parent_for_obs = parent.clone();
+        let displaced_for_obs = displaced.clone();
+        let (_directory, mut session, _pipeline) =
+            prepared_nested_suitability_session(&local, true);
+        let before_recipe = serde_json::to_value(&session.recipe).unwrap();
+        let before_disk = std::fs::read(&session.writer.path).unwrap();
+        let uid = rustix::process::geteuid().as_raw();
+        let error = session
+            .verify_publication_suitability_with(uid, move |probe| {
+                if probe.parent() != Some(canonical_parent.as_path()) {
+                    return Ok(());
+                }
+                match replacement {
+                    "mode" => {
+                        std::fs::set_permissions(probe, std::fs::Permissions::from_mode(0o644))?;
+                    }
+                    "file" => {
+                        std::fs::rename(probe, &displaced_for_obs)?;
+                        std::fs::write(probe, b"unowned replacement")?;
+                    }
+                    "parent" => {
+                        std::fs::rename(&parent_for_obs, &displaced_for_obs)?;
+                        std::fs::create_dir(&parent_for_obs)?;
+                        std::fs::write(parent_for_obs.join("unowned-entry"), b"keep")?;
+                    }
+                    _ => unreachable!(),
+                }
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("publication copy"),
+            "replacement={replacement}: {error:#}"
+        );
+        assert_suitability_preserved(&session, &before_recipe, &before_disk);
+        assert!(find_probe_files(&local).is_empty());
+        match replacement {
+            "mode" => {
+                let probes = find_probe_files(&parent);
+                assert_eq!(probes.len(), 1);
+                assert_eq!(std::fs::metadata(&probes[0]).unwrap().mode() & 0o7777, 0o644);
+            }
+            "file" => {
+                let probes = find_probe_files(&parent);
+                assert_eq!(probes.len(), 1);
+                assert_eq!(std::fs::read(&probes[0]).unwrap(), b"unowned replacement");
+                assert!(displaced.is_file());
+            }
+            "parent" => {
+                assert_eq!(std::fs::read(parent.join("unowned-entry")).unwrap(), b"keep");
+                assert_eq!(find_probe_files(&displaced).len(), 1);
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn publication_suitability_rechecks_earlier_destinations_after_later_probes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _guard = test_guard!();
+    for replacement in ["symlink", "directory"] {
+        let root = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let local = root.path().join("caller");
+        let first = local.join("build/alpha");
+        let last = local.join("build/zeta");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&last).unwrap();
+        std::fs::write(first.join("program"), b"previous output").unwrap();
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("sentinel"), b"untouched").unwrap();
+        let displaced = local.join("displaced-alpha");
+        let canonical_first = first.canonicalize().unwrap();
+        let canonical_last = last.canonicalize().unwrap();
+        let observed = Arc::new(std::sync::Mutex::new(BTreeSet::new()));
+        let observed_for_obs = Arc::clone(&observed);
+        let first_for_obs = first.clone();
+        let displaced_for_obs = displaced.clone();
+        let outside_for_obs = outside.clone();
+        let last_for_obs = canonical_last.clone();
+        let (_directory, mut session, _pipeline) = prepared_suitability_session_for(
+            &local,
+            Some(CompilationKind::Gcc),
+            "gcc input.c -o build/alpha/program -MMD -MF build/zeta/program.d",
+            &[],
+        );
+        let before_recipe = serde_json::to_value(&session.recipe).unwrap();
+        let before_disk = std::fs::read(&session.writer.path).unwrap();
+        let uid = rustix::process::geteuid().as_raw();
+        let error = session
+            .verify_publication_suitability_with(uid, move |probe| {
+                let parent = probe.parent().unwrap();
+                observed_for_obs.lock().unwrap().insert(parent.to_path_buf());
+                if parent == last_for_obs {
+                    std::fs::rename(&first_for_obs, &displaced_for_obs)?;
+                    if replacement == "symlink" {
+                        symlink(&outside_for_obs, &first_for_obs)?;
+                    } else {
+                        std::fs::create_dir(&first_for_obs)?;
+                        std::fs::write(first_for_obs.join("unowned-entry"), b"keep")?;
+                        std::fs::set_permissions(
+                            &first_for_obs,
+                            std::fs::Permissions::from_mode(0o555),
+                        )?;
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        let expected = if replacement == "symlink" {
+            "output ancestor is a symlink"
+        } else {
+            "output publication directory changed during suitability probe"
+        };
+        assert!(
+            error.to_string().contains(expected),
+            "replacement={replacement}: {error:#}"
+        );
+        let observed = observed.lock().unwrap();
+        assert!(observed.contains(&canonical_first));
+        assert!(observed.contains(&canonical_last));
+        assert_suitability_preserved(&session, &before_recipe, &before_disk);
+        assert_eq!(
+            std::fs::read(displaced.join("program")).unwrap(),
+            b"previous output"
+        );
+        assert_eq!(std::fs::read(outside.join("sentinel")).unwrap(), b"untouched");
+        if replacement == "symlink" {
+            assert!(std::fs::symlink_metadata(&first).unwrap().is_symlink());
+        } else {
+            assert_eq!(std::fs::read(first.join("unowned-entry")).unwrap(), b"keep");
+            assert_eq!(std::fs::metadata(&first).unwrap().mode() & 0o7777, 0o555);
+        }
+        assert!(find_probe_files(&displaced).is_empty());
+        assert!(find_probe_files(&last).is_empty());
+        assert!(find_probe_files(&outside).is_empty());
     }
 }

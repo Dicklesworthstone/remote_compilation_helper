@@ -1339,7 +1339,8 @@ pub(super) struct CargoOutputContractRejected(anyhow::Error);
 #[error("invalid Go coverage evidence: {0:#}")]
 pub(super) struct GoCoverageEvidenceRejected(anyhow::Error);
 
-fn fingerprint(path: &Path) -> anyhow::Result<Option<String>> {
+/// Apply publication's existing-leaf rule without reading predecessor bytes.
+fn existing_output_metadata(path: &Path) -> anyhow::Result<Option<std::fs::Metadata>> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1350,6 +1351,13 @@ fn fingerprint(path: &Path) -> anyhow::Result<Option<String>> {
         "output is not a regular file: {}",
         path.display()
     );
+    Ok(Some(metadata))
+}
+
+fn fingerprint(path: &Path) -> anyhow::Result<Option<String>> {
+    if existing_output_metadata(path)?.is_none() {
+        return Ok(None);
+    }
     let mut file = File::open(path)?;
     let mut hasher = blake3::Hasher::new();
     let mut bytes = [0u8; 65536];
@@ -3654,10 +3662,11 @@ impl RecoverySession {
         self.persist_next_recipe(next_recipe)
     }
     /// Short-lived pre-execution suitability check of every local publication
-    /// destination root. Reuses the output-root lock, canonical prefix/dangling
-    /// symlink resolver, and exclusive `0600` ownership/UID probe before
-    /// crossing the durable `starting_execution` boundary. Final publication
-    /// revalidation remains unchanged.
+    /// root and already-declared destination parent. Reuses the output-root
+    /// lock, final publication ancestry checks, and exclusive `0600`
+    /// ownership/UID probe before crossing `starting_execution`. This does not
+    /// inventory broad artifact globs or reserve outputs across the build.
+    /// Final publication revalidation remains unchanged.
     pub(crate) async fn verify_publication_suitability(&mut self) -> anyhow::Result<()> {
         #[cfg(unix)]
         let expected_uid = rustix::process::geteuid().as_raw();
@@ -3707,33 +3716,121 @@ impl RecoverySession {
             publication_runtime::run(self, publication, move |session| {
                 publication_runtime::checkpoint()?;
                 session.verify_result_destination()?;
-                let (identity, existing) = output_root_identity_and_existing_prefix(&root)?;
+                let directories = session.declared_publication_directories(&root)?;
+                let mut identities = Vec::with_capacity(directories.len());
+                let mut existing_directories = BTreeSet::new();
+                for directory in directories {
+                    publication_runtime::checkpoint()?;
+                    let (identity, existing) =
+                        output_root_identity_and_existing_prefix(&directory)?;
+                    existing_directories.insert(existing.clone());
+                    identities.push((directory, identity, existing));
+                }
+                // Several declared outputs can share the same parent, or the
+                // same existing prefix when their suffixes do not exist yet.
+                // Probe that directory once, without creating any suffix.
                 #[cfg(unix)]
-                publication_copy::probe_output_directory(
-                    &existing,
-                    &session.recipe.identity,
-                    expected_uid,
-                    |temporary| {
-                        observe.lock().map_err(|_| {
-                            anyhow::anyhow!("publication suitability observer poisoned")
-                        })?(temporary)
-                    },
-                )?;
-                #[cfg(not(unix))]
-                let _ = (&existing, expected_uid, &observe);
-                let (after_identity, after_existing) =
-                    output_root_identity_and_existing_prefix(&root)?;
-                anyhow::ensure!(
-                    after_identity == identity && after_existing == existing,
-                    "output publication root changed during suitability probe: {}",
-                    root.display()
-                );
+                let mut probed_directories = Vec::with_capacity(existing_directories.len());
+                for existing in existing_directories {
+                    publication_runtime::checkpoint()?;
+                    #[cfg(unix)]
+                    {
+                        let directory = File::from(rustix::fs::open(
+                            &existing,
+                            rustix::fs::OFlags::RDONLY
+                                | rustix::fs::OFlags::DIRECTORY
+                                | rustix::fs::OFlags::NOFOLLOW
+                                | rustix::fs::OFlags::CLOEXEC
+                                | rustix::fs::OFlags::NONBLOCK,
+                            rustix::fs::Mode::empty(),
+                        )?);
+                        let metadata = directory.metadata()?;
+                        anyhow::ensure!(
+                            metadata.is_dir(),
+                            "output publication prefix is not a directory: {}",
+                            existing.display()
+                        );
+                        publication_copy::probe_output_directory(
+                            &existing,
+                            &session.recipe.identity,
+                            expected_uid,
+                            |temporary| {
+                                observe.lock().map_err(|_| {
+                                    anyhow::anyhow!("publication suitability observer poisoned")
+                                })?(temporary)
+                            },
+                        )?;
+                        // Keep the inode pinned until every sibling probe has
+                        // finished; a later probe may replace an earlier path.
+                        probed_directories.push((existing, directory, metadata));
+                    }
+                    #[cfg(not(unix))]
+                    let _ = (&existing, expected_uid, &observe);
+                }
+                // A successful probe is only a momentary suitability check.
+                // Recheck the caller's exact paths before admitting execution;
+                // final publication will acquire the same root lock again.
+                session.declared_publication_directories(&root)?;
+                #[cfg(unix)]
+                for (path, directory, original) in probed_directories {
+                    use std::os::unix::fs::MetadataExt;
+
+                    publication_runtime::checkpoint()?;
+                    let held = directory.metadata()?;
+                    let named = std::fs::symlink_metadata(&path)?;
+                    anyhow::ensure!(
+                        held.is_dir()
+                            && named.is_dir()
+                            && held.dev() == original.dev()
+                            && held.ino() == original.ino()
+                            && named.dev() == original.dev()
+                            && named.ino() == original.ino(),
+                        "output publication directory changed during suitability probe: {}",
+                        path.display()
+                    );
+                }
+                for (directory, identity, existing) in identities {
+                    publication_runtime::checkpoint()?;
+                    let (after_identity, after_existing) =
+                        output_root_identity_and_existing_prefix(&directory)?;
+                    anyhow::ensure!(
+                        after_identity == identity && after_existing == existing,
+                        "output publication root changed during suitability probe: {}",
+                        directory.display()
+                    );
+                }
                 session.verify_result_destination()?;
                 Ok(())
             })
             .await?;
         }
         Ok(())
+    }
+
+    fn declared_publication_directories(&self, root: &Path) -> anyhow::Result<BTreeSet<PathBuf>> {
+        let mut directories = BTreeSet::from([root.to_owned()]);
+        for phase in self.recipe.phases.iter().filter(|phase| phase.local == root) {
+            if let Some(contract) = &phase.native_outputs {
+                for relative in &contract.required_files {
+                    publication_runtime::checkpoint()?;
+                    validate_output_ancestors(root, relative)?;
+                    let _ = existing_output_metadata(&root.join(relative))?;
+                    let parent = relative
+                        .parent()
+                        .context("native output has no publication parent")?;
+                    directories.insert(root.join(parent));
+                }
+            }
+            if let Some(directory) = &phase.result_dir {
+                publication_runtime::checkpoint()?;
+                // Validate the declared directory itself as well as its
+                // parents. This sentinel is only an ancestry-check input;
+                // no artifact or directory with this name is created.
+                validate_output_ancestors(root, &directory.join(".rch-publication-suitability"))?;
+                directories.insert(root.join(directory));
+            }
+        }
+        Ok(directories)
     }
 
     pub(crate) fn require_prepared_dependencies(
