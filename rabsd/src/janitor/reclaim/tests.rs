@@ -1,9 +1,10 @@
 //! Real CAS/filesystem fixtures; no claimed compiler or fleet execution.
 use super::*;
-use crate::coord::live::CoordLive;
+use crate::coord::live::{CoordLive, read_live_object, store_blob_with_compression_policy};
 use crate::janitor::store::mount_and_reconcile;
 use crate::test_util::private_tempdir;
-use rabs_cas::blob_store::{DurabilityPolicy, PutLimits, put_if_absent};
+use rabs_cas::blob_store::{DurabilityPolicy, PutLimits, PutOutcome, put_if_absent};
+use rabs_cas::compression_policy::{CpuPressure, ObjectClass};
 use rabs_cas::digest_set::{DigestRequest, digest_set};
 use rabs_cas::metadata_store::{ActionEntryRow, QuarantineScope, digest_key};
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -35,6 +36,27 @@ fn put(cas: &LiveCas, bytes: &[u8]) -> (TypedDigest, PathBuf) {
         .layout()
         .published_path(&object, RAW_PROFILE_V1, &object);
     (object, path)
+}
+
+fn put_compressed(cas: &LiveCas, bytes: &[u8]) -> (TypedDigest, PathBuf) {
+    let object = digest_set(bytes, DigestRequest::default(), None)
+        .unwrap()
+        .atp_content_id;
+    let mut store = cas.store().lock().unwrap();
+    let result = store_blob_with_compression_policy(
+        cas.layout(),
+        &mut *store,
+        &object,
+        ObjectClass::Source,
+        CpuPressure::Elevated,
+        bytes,
+        DurabilityPolicy::FULL,
+        None,
+    )
+    .unwrap();
+    assert_eq!(result.storage_profile, DEFLATE_PROFILE_V1);
+    let (PutOutcome::Stored { path } | PutOutcome::IdempotentDuplicate { path }) = result.outcome;
+    (object, PathBuf::from(path))
 }
 
 fn sweep(collector: &mut Reclaimer, cas: &LiveCas, at: Instant, limit: usize) -> ReclaimReport {
@@ -69,6 +91,148 @@ fn physical_gc_unlinks_bytes_only_after_monotonic_grace_and_keeps_object_identit
         )
         .unwrap();
     assert_eq!(rows, vec![vec![SqlValue::Int(19)]]);
+}
+
+#[test]
+fn compressed_metadata_is_readable_and_reclaimed_only_after_its_pin_and_grace() {
+    let (_dir, cas) = fixture();
+    let bytes = b"retained compiler transcript metadata\n".repeat(512);
+    let (object, path) = put_compressed(&cas, &bytes);
+    let encoded_bytes = fs::metadata(&path).unwrap().len();
+    assert!(encoded_bytes < bytes.len() as u64);
+    {
+        let mut store = cas.store().lock().unwrap();
+        assert_eq!(
+            read_live_object(&mut *store, &object, bytes.len() as u64).unwrap(),
+            Some(bytes.clone())
+        );
+        store
+            .create_pin(
+                29,
+                &object,
+                "encoded-gc-test",
+                "result-metadata",
+                None,
+                None,
+                true,
+                "metadata still belongs to a live result",
+            )
+            .unwrap();
+    }
+    let mut collector = Reclaimer::default();
+    let start = Instant::now();
+    assert_eq!(sweep(&mut collector, &cas, start, 4).observed, 0);
+    assert_eq!(
+        sweep(&mut collector, &cas, start + Duration::from_secs(100), 4).unlinked_files,
+        0
+    );
+    assert!(path.is_file());
+    cas.store()
+        .lock()
+        .unwrap()
+        .release_pin(29, "encoded-gc-test")
+        .unwrap();
+    let unpinned = start + Duration::from_secs(200);
+    assert_eq!(sweep(&mut collector, &cas, unpinned, 4).unlinked_files, 0);
+    assert_eq!(
+        sweep(&mut collector, &cas, unpinned + Duration::from_secs(9), 4).unlinked_files,
+        0
+    );
+    let result = sweep(&mut collector, &cas, unpinned + Duration::from_secs(10), 4);
+    assert_eq!(result.unlinked_files, 1);
+    assert_eq!(result.unlinked_bytes, encoded_bytes);
+    assert!(!path.exists());
+    let mut store = cas.store().lock().unwrap();
+    assert!(store.object_locations(&object).unwrap().is_empty());
+    assert_eq!(
+        read_live_object(&mut *store, &object, bytes.len() as u64).unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .query(
+                "SELECT logical_size FROM objects WHERE key = ?1",
+                &[SqlValue::Text(digest_key(&object))],
+            )
+            .unwrap(),
+        vec![vec![SqlValue::Int(bytes.len() as i64)]]
+    );
+}
+
+#[test]
+fn encoded_reclamation_admits_only_its_exact_supported_canonical_path() {
+    let (_dir, cas) = fixture();
+    let (object, path) = put_compressed(&cas, &b"bounded metadata\n".repeat(512));
+    let location = LocationRef {
+        object_key: digest_key(&object),
+        store_path: path.to_str().unwrap().to_owned(),
+    };
+    assert_eq!(
+        canonical_blob_path(cas.layout(), &location, DEFLATE_PROFILE_V1),
+        Some(path.clone())
+    );
+    assert!(canonical_blob_path(cas.layout(), &location, RAW_PROFILE_V1).is_none());
+    assert!(canonical_blob_path(cas.layout(), &location, "unknown-v1").is_none());
+    let basename = path.file_name().unwrap().to_str().unwrap();
+    let (prefix, _) = basename.rsplit_once('.').unwrap();
+    for candidate in [
+        cas.cas_root().join(basename),
+        cas.cas_root().join("objects/wrong-shard").join(basename),
+        path.with_file_name(format!("{prefix}.{}", "A".repeat(64))),
+        path.with_file_name(format!("{basename}#0")),
+    ] {
+        let changed = LocationRef {
+            object_key: location.object_key.clone(),
+            store_path: candidate.to_str().unwrap().to_owned(),
+        };
+        assert!(canonical_blob_path(cas.layout(), &changed, DEFLATE_PROFILE_V1).is_none());
+    }
+    let packed = LocationRef {
+        object_key: location.object_key,
+        store_path: format!("{}#0", path.display()),
+    };
+    assert!(canonical_blob_path(cas.layout(), &packed, rabs_cas::pack::PACK_PROFILE_V1).is_none());
+    assert!(path.is_file());
+}
+
+#[test]
+fn interrupted_encoded_unlink_recovers_without_counting_physical_bytes_twice() {
+    let (dir, cas) = fixture();
+    let bytes = b"recover compressed metadata\n".repeat(512);
+    let (object, path) = put_compressed(&cas, &bytes);
+    let location = LocationRef {
+        object_key: digest_key(&object),
+        store_path: path.to_str().unwrap().to_owned(),
+    };
+    cas.store()
+        .lock()
+        .unwrap()
+        .record_decision_receipt(
+            INTENT,
+            &intent_subject(&location),
+            0,
+            "unlink",
+            "canonical-blob-v1",
+        )
+        .unwrap();
+    fs::rename(&path, dir.path().join("preserved-encoded-fixture")).unwrap();
+    let mut collector = Reclaimer::default();
+    let result = sweep(&mut collector, &cas, Instant::now(), 4);
+    assert_eq!(result.unlinked_files, 0);
+    assert_eq!(result.unlinked_bytes, 0);
+    assert_eq!(result.recovered_locations, 1);
+    assert!(
+        cas.store()
+            .lock()
+            .unwrap()
+            .object_locations(&object)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        sweep(&mut collector, &cas, Instant::now(), 4).recovered_locations,
+        0
+    );
 }
 
 #[test]

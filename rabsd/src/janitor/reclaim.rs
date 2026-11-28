@@ -1,8 +1,9 @@
-//! Physical reclamation of unpinned raw CAS blobs (H014/H022, bd-hfhq2).
+//! Physical reclamation of unpinned CAS blobs (H014/H022, bd-hfhq2).
 //!
 //! The generic GC executor retires metadata locations; it does not unlink
 //! filesystem bytes. This adapter uses the SAME planner and pin closure, then
-//! unlinks only the exact raw-v1 pathname derived from a typed object identity.
+//! unlinks only canonical raw-v1 or deflate-v1 paths bound to a typed logical
+//! object and representation identity. Packed members are never unlinked here.
 //! No staging directory, quarantine tree, external replica, packed file, pin,
 //! publication, or object/edge record is deleted.
 //!
@@ -21,7 +22,8 @@
 //! not a filesystem sandbox against a malicious process with the same UID.
 
 use super::store::LiveCas;
-use rabs_cas::blob_store::{BlobStoreLayout, RAW_PROFILE_V1};
+use crate::coord::live::DEFLATE_PROFILE_V1;
+use rabs_cas::blob_store::{BlobStoreLayout, ENCODED_REPRESENTATION_DOMAIN, RAW_PROFILE_V1};
 use rabs_cas::digest_set::ATP_OBJECT_CONTENT_DOMAIN;
 use rabs_cas::gc::{GcMode, GcWorld, LocationRef, mark_plan, plan_gc};
 use rabs_cas::metadata_store::{GcReceiptRow, RabsMetadataStore, SqlValue};
@@ -42,7 +44,7 @@ const INTENT_SQL: &str = "SELECT decision FROM decision_receipts \
     WHERE kind = ?1 AND subject = ?2 AND seq = 0";
 
 /// Actual filesystem work, not a count of deleted metadata rows. Unlinked
-/// logical bytes need not equal freed blocks (an open fd may retain blocks).
+/// representation bytes need not equal logical bytes or freed blocks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReclaimReport {
     pub state: &'static str,
@@ -104,7 +106,7 @@ pub struct Reclaimer {
 }
 
 impl Reclaimer {
-    /// Reclaim at most `limit` canonical raw locations, after `grace`. A busy
+    /// Reclaim at most `limit` canonical blob locations, after `grace`. A busy
     /// store is deferred rather than queued behind foreground compilation.
     pub fn sweep(
         &mut self,
@@ -171,7 +173,7 @@ impl Reclaimer {
             &mut report,
         );
         result.map_err(|error| format!(
-            "physical GC interrupted after {} unlinks ({} logical bytes) and {} metadata recoveries: {error}",
+            "physical GC interrupted after {} unlinks ({} stored bytes) and {} metadata recoveries: {error}",
             report.unlinked_files, report.unlinked_bytes, report.recovered_locations,
         ))?;
         Ok(report)
@@ -217,21 +219,24 @@ impl Reclaimer {
             if selected.len() == limit {
                 break;
             }
-            let Some(path) = canonical_raw_path(layout, location) else {
-                report.retained += 1;
-                continue;
-            };
             let parameters = [
                 SqlValue::Text(location.object_key.clone()),
                 SqlValue::Text(location.store_path.clone()),
             ];
             let rows = store.query(LOCATION_SQL, &parameters).map_err(db_error)?;
-            if !matches!(rows.as_slice(), [row] if matches!(row.as_slice(),
-                [SqlValue::Text(encoding), SqlValue::Int(0)] if encoding == RAW_PROFILE_V1))
-            {
+            let path = match rows.as_slice() {
+                [row] => match row.as_slice() {
+                    [SqlValue::Text(encoding), SqlValue::Int(0)] => {
+                        canonical_blob_path(layout, location, encoding)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            let Some(path) = path else {
                 report.retained += 1;
                 continue;
-            }
+            };
             let stamp = match inspect(layout, &path, uid) {
                 Ok(stamp) => stamp,
                 Err(_) => {
@@ -312,7 +317,7 @@ impl Reclaimer {
                     &intent_subject(location),
                     0,
                     "unlink",
-                    "canonical-raw-v1",
+                    "canonical-blob-v1",
                 )
                 .map_err(db_error)?;
             // Recheck both component types and inode/version immediately before
@@ -331,7 +336,7 @@ impl Reclaimer {
         store
             .record_gc_receipt(&GcReceiptRow {
                 seq,
-                mode: "physical-raw-v1".into(),
+                mode: "physical-blob-v1".into(),
                 planned: report.observed as u64,
                 reclaimed: report.unlinked_files,
                 skipped: (report.observed as u64).saturating_sub(report.unlinked_files),
@@ -399,11 +404,31 @@ fn retire_location(
     Ok(())
 }
 
-fn canonical_raw_path(layout: &BlobStoreLayout, location: &LocationRef) -> Option<PathBuf> {
+fn canonical_blob_path(
+    layout: &BlobStoreLayout,
+    location: &LocationRef,
+    encoding: &str,
+) -> Option<PathBuf> {
     let hex = location
         .object_key
         .strip_prefix(ATP_OBJECT_CONTENT_DOMAIN)?
         .strip_prefix(':')?;
+    let object = digest_from_hex(hex, ATP_OBJECT_CONTENT_DOMAIN)?;
+    let encoded = match encoding {
+        RAW_PROFILE_V1 => object.clone(),
+        DEFLATE_PROFILE_V1 => {
+            let name = Path::new(&location.store_path).file_name()?.to_str()?;
+            let prefix = format!("{hex}.{DEFLATE_PROFILE_V1}.");
+            let encoded_hex = name.strip_prefix(&prefix)?;
+            digest_from_hex(encoded_hex, ENCODED_REPRESENTATION_DOMAIN)?
+        }
+        _ => return None,
+    };
+    let expected = layout.published_path(&object, encoding, &encoded);
+    (expected.as_os_str() == Path::new(&location.store_path).as_os_str()).then_some(expected)
+}
+
+fn digest_from_hex(hex: &str, domain: &'static str) -> Option<TypedDigest> {
     if hex.len() != 64
         || !hex
             .bytes()
@@ -415,13 +440,11 @@ fn canonical_raw_path(layout: &BlobStoreLayout, location: &LocationRef) -> Optio
     for (index, byte) in bytes.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).ok()?;
     }
-    let object = TypedDigest {
+    Some(TypedDigest {
         algorithm: DigestAlgorithm::Sha256V1,
-        domain: ATP_OBJECT_CONTENT_DOMAIN,
+        domain,
         bytes,
-    };
-    let expected = layout.published_path(&object, RAW_PROFILE_V1, &object);
-    (expected.as_os_str() == Path::new(&location.store_path).as_os_str()).then_some(expected)
+    })
 }
 
 fn inspect(layout: &BlobStoreLayout, path: &Path, uid: u32) -> Result<Option<Stamp>, String> {

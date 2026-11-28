@@ -33,7 +33,7 @@
 use crate::coord::action_actor::{JoinRequest, SubscriptionRequirements};
 use crate::coord::live::{
     ActionSubmission, CoordLive, ExpectedOutputs, ServeError, ServeMode, ServeOutcome,
-    SubmissionRefusal, load_manifest,
+    SubmissionRefusal, load_manifest, read_live_object, store_blob_with_compression_policy,
 };
 use crate::edge::live_facts::{
     DependencyFacts, FileSig, GENERATED_ROOT, PACKAGE_ROOT, PackageFacts, ToolchainGuard,
@@ -41,6 +41,7 @@ use crate::edge::live_facts::{
 };
 use rabs_action::state_machines::AttemptState;
 use rabs_cas::blob_store::{DurabilityPolicy, PutLimits, put_if_absent};
+use rabs_cas::compression_policy::{CpuPressure, ObjectClass};
 use rabs_cas::digest_set::{DigestRequest, digest_set};
 use rabs_cas::manifest_codec::encode_manifest_v1;
 use rabs_cas::metadata_store::{ActionEntryRow, RabsMetadataStore, SqlValue, digest_key};
@@ -821,6 +822,10 @@ struct CapturedLocalResult {
 enum StagedCaptureObject {
     Output(Box<output_capture::StagedCapture>),
     Bytes(Vec<u8>),
+    Metadata {
+        bytes: Vec<u8>,
+        class: ObjectClass,
+    },
     BundleRoot(Vec<LogicalOutput>),
 }
 
@@ -836,6 +841,9 @@ impl CapturedLocalResult {
                 StagedCaptureObject::Bytes(bytes) => {
                     put_bytes(cas, &bytes, &mut self.pins)?;
                 }
+                StagedCaptureObject::Metadata { bytes, class } => {
+                    put_metadata(cas, &bytes, class, &mut self.pins)?;
+                }
                 StagedCaptureObject::BundleRoot(outputs) => {
                     put_bundle_root(cas, &outputs, &mut self.pins)?;
                 }
@@ -849,6 +857,19 @@ impl CapturedLocalResult {
 fn stage_bytes(staged: &mut Vec<StagedCaptureObject>, bytes: Vec<u8>) -> Result<ObjectId, String> {
     let id = object_id(&bytes)?;
     staged.push(StagedCaptureObject::Bytes(bytes));
+    Ok(ObjectId(id))
+}
+
+/// Only manifests and transcripts use encoded storage: their live readers
+/// verify decoded logical bytes. Artifact and evidence readers retain their
+/// existing raw representation contract.
+fn stage_metadata(
+    staged: &mut Vec<StagedCaptureObject>,
+    bytes: Vec<u8>,
+    class: ObjectClass,
+) -> Result<ObjectId, String> {
+    let id = object_id(&bytes)?;
+    staged.push(StagedCaptureObject::Metadata { bytes, class });
     Ok(ObjectId(id))
 }
 
@@ -939,6 +960,34 @@ fn put_bytes(
     )
     .map_err(|error| format!("put: {error:?}"))?;
     Ok(ObjectId(id))
+}
+
+/// Publish replay metadata through the existing compression policy, under
+/// the same logical-object pin as a raw capture. Compression happens only
+/// after custody acknowledgment and never changes publication identity.
+fn put_metadata(
+    cas: &crate::janitor::store::LiveCas,
+    bytes: &[u8],
+    class: ObjectClass,
+    pins: &mut CapturePins,
+) -> Result<(), String> {
+    let id = object_id(bytes)?;
+    let mut store = cas.store().lock().map_err(|_| "store lock poisoned")?;
+    pins.protect(&mut *store, &id)?;
+    // This foreground completion path has no local pressure sample. Use the
+    // conservative fast profile rather than assuming an idle coordinator.
+    store_blob_with_compression_policy(
+        cas.layout(),
+        &mut *store,
+        &id,
+        class,
+        CpuPressure::Elevated,
+        bytes,
+        DurabilityPolicy::FULL,
+        None,
+    )
+    .map_err(|error| format!("put metadata: {error:?}"))?;
+    Ok(())
 }
 
 /// Persist the canonical bundle-root bytes so the derived root is a
@@ -1064,36 +1113,9 @@ fn load_bound_transcript(
     store: &mut dyn RabsMetadataStore,
     manifest: &CanonicalActionResultManifest,
 ) -> Option<(TypedDigest, Vec<u8>)> {
-    use std::io::Read;
-
     let id = bound_transcript_id(store, manifest)?;
-    for (path, encoding, _) in store.object_locations(&id).ok()? {
-        if encoding != rabs_cas::blob_store::RAW_PROFILE_V1
-            || !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file())
-        {
-            continue;
-        }
-        let Ok(file) = std::fs::File::open(&path) else {
-            continue;
-        };
-        let mut transcript = Vec::new();
-        if file
-            .take(MAX_TRANSCRIPT_BYTES as u64 + 1)
-            .read_to_end(&mut transcript)
-            .is_err()
-            || transcript.len() > MAX_TRANSCRIPT_BYTES
-        {
-            // A bounded refusal is not evidence of corrupt content: placement
-            // canonicalization may expand an admitted raw transcript beyond
-            // this reader's bound. Preserve its location until fully verified.
-            continue;
-        }
-        if object_id(&transcript).ok()? == id {
-            return Some((id, transcript));
-        }
-        store.set_location_quarantined(&id, &path, true).ok()?;
-    }
-    None
+    let transcript = read_live_object(store, &id, MAX_TRANSCRIPT_BYTES as u64).ok()??;
+    Some((id, transcript))
 }
 
 fn verify_canonical_surface_free_of_staging_roots(
@@ -1711,7 +1733,7 @@ impl ExecutionAttempt {
         // until commit. The commit transaction re-verifies the durable closure.
         let (transcript_id, evidence_parts) = {
             staged.push(StagedCaptureObject::BundleRoot(logical_outputs.clone()));
-            let transcript_id = stage_bytes(&mut staged, transcript)?;
+            let transcript_id = stage_metadata(&mut staged, transcript, ObjectClass::Source)?;
             let hex =
                 |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
             let snapshot = serde_json::to_vec(&serde_json::json!({
@@ -1831,7 +1853,8 @@ impl ExecutionAttempt {
             }))
             .map_err(|error| error.to_string())
         };
-        let manifest_id = stage_bytes(&mut staged, manifest_bytes.clone())?;
+        let manifest_id =
+            stage_metadata(&mut staged, manifest_bytes.clone(), ObjectClass::DepInfo)?;
         let evidence_id = stage_bytes(&mut staged, evidence_bytes(&manifest_id)?)?;
         let offer = OfferPreparedActionResult::build(
             authority,
@@ -2103,6 +2126,86 @@ mod installed_output_tests {
                 installed,
             )
         }
+    }
+
+    #[test]
+    fn staged_large_manifest_uses_encoded_storage_and_loads_exactly() {
+        use rabs_cas::compression_policy::MIN_COMPRESS_BYTES;
+        use rabs_cas::test_support::{sample_evidence, sample_offer};
+
+        // Exercise the actual staged-capture storage path with a large valid
+        // manifest. Authority/output identities are explicit test fixtures;
+        // this case does not publish an action or execute a compiler.
+        let directory = crate::test_util::private_tempdir();
+        let cas = Arc::new(mount_and_reconcile(directory.path()).unwrap());
+        let base = sample_offer();
+        let mut manifest = base.manifest.clone();
+        let object = ObjectId(object_id(b"manifest storage fixture output").unwrap());
+        manifest.logical_outputs = (0..48)
+            .map(|index| LogicalOutput {
+                role: OutputRole::Materializable,
+                virtual_path: RawBytes::new(
+                    format!("out/generated_metadata_{index:02}.rmeta").into_bytes(),
+                ),
+                object: object.clone(),
+            })
+            .collect();
+        manifest.artifact_bundle_root =
+            rabs_key::logical_output_map::compute_bundle_root(&manifest.logical_outputs);
+        let declared: Vec<_> = manifest
+            .logical_outputs
+            .iter()
+            .map(|output| (output.role, output.virtual_path.clone()))
+            .collect();
+        let build = |id: ObjectId| {
+            OfferPreparedActionResult::build(
+                base.authority.clone(),
+                manifest.clone(),
+                id.clone(),
+                sample_evidence(&id),
+                base.evidence_id.clone(),
+                base.canonical_observations.clone(),
+                &declared,
+                Vec::new(),
+            )
+            .unwrap()
+        };
+        let expected = build(base.manifest_id.clone()).manifest;
+        let bytes = encode_manifest_v1(&expected);
+        assert!(bytes.len() as u64 > MIN_COMPRESS_BYTES);
+        let mut staged = Vec::new();
+        let id = stage_metadata(&mut staged, bytes.clone(), ObjectClass::DepInfo).unwrap();
+        assert_eq!(id.0, object_id(&bytes).unwrap());
+        let manifest_key = digest_key(&id.0);
+        let mut captured = CapturedLocalResult {
+            offer: build(id.clone()),
+            transcript: ObjectId(base.canonical_observations.clone()),
+            manifest_key: manifest_key.clone(),
+            known: Vec::new(),
+            pins: CapturePins::new(Arc::clone(&cas), &base.authority),
+            staged,
+        };
+        assert!(
+            cas.store()
+                .lock()
+                .unwrap()
+                .object_locations(&id.0)
+                .unwrap()
+                .is_empty()
+        );
+        captured.store_staged(&cas).unwrap();
+        assert!(captured.staged.is_empty());
+        let mut store = cas.store().lock().unwrap();
+        let locations = store.object_locations(&id.0).unwrap();
+        assert_eq!(locations.len(), 1);
+        assert_eq!(locations[0].1, crate::coord::live::DEFLATE_PROFILE_V1);
+        assert!(locations[0].2);
+        assert!(std::fs::metadata(&locations[0].0).unwrap().len() < bytes.len() as u64);
+        assert_eq!(load_manifest(&mut *store, &manifest_key), Some(expected));
+        assert_eq!(
+            read_live_object(&mut *store, &id.0, bytes.len() as u64).unwrap(),
+            Some(bytes)
+        );
     }
 
     #[test]

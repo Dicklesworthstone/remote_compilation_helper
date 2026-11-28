@@ -259,19 +259,23 @@ impl Fixture {
     /// These are scripted identity/artifact fixtures, not real rustc or fleet
     /// evidence; all capture, comparison and publication code is production.
     fn replayable() -> (Self, CompletionReport, TypedDigest) {
+        Self::replayable_with_diagnostic(b"fixture diagnostic after metadata\n")
+    }
+
+    fn replayable_with_diagnostic(diagnostic: &[u8]) -> (Self, CompletionReport, TypedDigest) {
         let mut fixture = Self::new();
         fixture.argv.push("--json=artifacts".into());
-        let report = CompletionReport {
+        let mut report = CompletionReport {
             stderr: format!(
                 "{{\"$message_type\":\"artifact\",\"artifact\":\"{}/foo-123.d\",\"emit\":\"dep-info\"}}\n\
-                 {{\"$message_type\":\"artifact\",\"artifact\":\"{}/libfoo-123.rmeta\",\"emit\":\"metadata\"}}\n\
-                 fixture diagnostic after metadata\n",
+                 {{\"$message_type\":\"artifact\",\"artifact\":\"{}/libfoo-123.rmeta\",\"emit\":\"metadata\"}}\n",
                 fixture.out.display(),
                 fixture.out.display(),
             )
             .into_bytes(),
             ..success()
         };
+        report.stderr.extend_from_slice(diagnostic);
         let canonical =
             canonicalize_compiler_transcript(&report.stderr, &fixture.request().plan).unwrap();
         let transcript = digest_set(&canonical, DigestRequest::default(), None)
@@ -713,6 +717,66 @@ fn transcript_store_read_failure_revokes_preview_without_destination_writes() {
         );
         fixture.assert_no_outputs();
     }
+}
+
+#[test]
+fn live_capture_compresses_metadata_and_preserves_exact_transcript_replay() {
+    if run_with_fixed_sampling(
+        "live_capture_compresses_metadata_and_preserves_exact_transcript_replay",
+    ) {
+        return;
+    }
+    let diagnostic = b"fixture repeated compiler diagnostic\n".repeat(512);
+    let (fixture, report, transcript) = Fixture::replayable_with_diagnostic(&diagnostic);
+    let key = fixture.request().key.action_key;
+    let manifest_key = fixture.published(&key).unwrap();
+    let canonical =
+        canonicalize_compiler_transcript(&report.stderr, &fixture.request().plan).unwrap();
+    {
+        let mut store = fixture.cas.store().lock().unwrap();
+        let locations = store.object_locations(&transcript).unwrap();
+        assert_eq!(locations.len(), 1);
+        assert_eq!(locations[0].1, rabsd::coord::live::DEFLATE_PROFILE_V1);
+        assert!(locations[0].2, "compressed transcript must be durable");
+        assert!(std::fs::metadata(&locations[0].0).unwrap().len() < canonical.len() as u64);
+        let manifest = rabsd::coord::live::load_manifest(&mut *store, &manifest_key).unwrap();
+        assert_eq!(manifest.action_key, key);
+        assert!(!manifest.logical_outputs.is_empty());
+        for output in &manifest.logical_outputs {
+            let copies = store.object_locations(&output.object.0).unwrap();
+            assert!(!copies.is_empty());
+            assert!(
+                copies
+                    .iter()
+                    .all(|(_, encoding, durable)| encoding == RAW_PROFILE_V1 && *durable)
+            );
+        }
+    }
+    assert!(
+        !gc_candidates(&fixture).contains(&digest_key(&transcript)),
+        "publication must protect the logical object behind its encoded location"
+    );
+    fixture.assert_no_outputs();
+    let mut prefix = Vec::new();
+    let result = fixture.hit().install_with_metadata(|bytes| {
+        prefix.extend_from_slice(bytes);
+        Ok(())
+    });
+    let InstallResult::Served {
+        transcript: tail,
+        installed,
+    } = result
+    else {
+        panic!("compressed publication must remain replayable: {result:?}");
+    };
+    prefix.extend_from_slice(&tail);
+    assert_eq!(prefix, report.stderr, "encoding cannot change Cargo output");
+    assert_eq!(installed.len(), 1);
+    assert_eq!(
+        std::fs::read(&installed[0].path).unwrap(),
+        b"original metadata fixture"
+    );
+    assert!(fixture.out.join("foo-123.d").is_file());
 }
 
 #[test]
