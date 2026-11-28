@@ -8,7 +8,7 @@
 //! diagnostic-range storage. This is a transport offer, not a CAS publication.
 
 use crate::output::{
-    CapturedRange, MAX_OUTPUT_CHUNK_BYTES, MAX_RETAINED_STREAM_BYTES, snapshot_file,
+    CapturedRange, MAX_OUTPUT_CHUNK_BYTES, MAX_RETAINED_STREAM_BYTES, PreparedChunk, snapshot_file,
 };
 use crate::source_transfer::DependencyOutputInputs;
 use rabs_sandbox::artifact_tree::{
@@ -786,6 +786,21 @@ impl CapturedArtifacts {
             .read_chunk(&mut self.data, offset, size)
     }
 
+    /// Retain exactly one captured extent for the session's blocking I/O task.
+    /// Its descriptor stays valid independently of the bundle's ownership.
+    pub fn prepare_chunk(
+        &self,
+        name: &str,
+        offset: u64,
+        size: usize,
+    ) -> io::Result<PreparedChunk> {
+        self.files
+            .get(name)
+            .ok_or_else(|| invalid("unknown artifact"))?
+            .bytes
+            .prepare_chunk(&self.data, offset, size)
+    }
+
     /// Stable COMPLETE descriptors for negotiation/ACK; no physical backing is
     /// disclosed. Both declaration modes use the same exact-set manifest hash.
     #[must_use]
@@ -1014,7 +1029,17 @@ impl ArtifactTransferState {
     /// Serve a bounded, repeatable range of a captured name. No caller-selected
     /// path is reopened; replacing original compiler files cannot affect reads.
     pub fn read_frame(&mut self, value: &serde_json::Value) -> Result<String, String> {
-        let (identity, bundle) = self.pending.as_mut().ok_or("unknown-artifact-request")?;
+        let (chunk, frame) = self.prepare_read_frame(value)?;
+        chunk.read_frame(frame).map_err(|error| error.to_string())
+    }
+
+    /// Validate routing/ranges and retain their exact snapshot descriptor
+    /// without reading disk or encoding payload bytes on the control reactor.
+    pub fn prepare_read_frame(
+        &self,
+        value: &serde_json::Value,
+    ) -> Result<(PreparedChunk, serde_json::Value), String> {
+        let (identity, bundle) = self.pending.as_ref().ok_or("unknown-artifact-request")?;
         if value.get("request_id").and_then(serde_json::Value::as_u64) != Some(identity.request_id)
         {
             return Err("unknown-artifact-request".to_owned());
@@ -1038,23 +1063,14 @@ impl ArtifactTransferState {
                 .filter(|size| *size > 0 && *size <= MAX_OUTPUT_CHUNK_BYTES)
                 .ok_or("invalid artifact chunk size")?,
         };
-        let bytes = bundle
-            .read_chunk(name, offset, size)
-            .map_err(|e| e.to_string())?;
-        let (total_bytes, sha256, executable) =
-            bundle.file_identity(name).ok_or("unknown artifact")?;
-        let next_offset = offset
-            .checked_add(bytes.len() as u64)
-            .ok_or("artifact offset overflow")?;
-        let data_hex = rabs_protocol::raw_bytes::encode_hex(&bytes);
-        Ok(serde_json::json!({
+        let chunk = bundle
+            .prepare_chunk(name, offset, size)
+            .map_err(|error| error.to_string())?;
+        let (_, _, executable) = bundle.file_identity(name).ok_or("unknown artifact")?;
+        Ok((chunk, serde_json::json!({
             "kind": "artifact-chunk", "request_id": identity.request_id, "name": name,
-            "offset": offset, "next_offset": next_offset, "total_bytes": total_bytes,
-            "eof": next_offset == total_bytes, "data_hex": data_hex, "sha256": sha256,
-            "executable": executable, "chunk_sha256": crate::session::sha256_hex(&bytes),
-            "manifest_sha256": identity.manifest_sha256,
-        })
-        .to_string())
+            "executable": executable, "manifest_sha256": identity.manifest_sha256,
+        })))
     }
 
     /// Release only an exactly acknowledged bundle. The last ACK may be retried
@@ -1088,6 +1104,44 @@ mod tests {
 
     fn plan(paths: &[&str]) -> ArtifactPlan {
         ArtifactPlan::new("dep".into(), paths.iter().map(|s| (*s).into()).collect()).unwrap()
+    }
+
+    #[test]
+    fn prepared_artifact_range_retains_only_its_original_extent_and_identity() {
+        let prepared = PreparedArtifacts::new(plan(&["a.rlib", "z.rmeta"])).unwrap();
+        std::fs::write(prepared.backing().join("a.rlib"), b"earlier artifact extent").unwrap();
+        std::fs::write(prepared.backing().join("z.rmeta"), b"metadata\0\xff").unwrap();
+        let captured = prepared.capture(|| false).unwrap();
+        let manifest = captured.manifest();
+        let mut state = ArtifactTransferState::default();
+        state.retain(42, captured).unwrap();
+        let (range, routing) = state
+            .prepare_read_frame(&serde_json::json!({
+                "kind":"artifact-read", "request_id":42, "name":"z.rmeta",
+                "offset":3, "max_bytes":6
+            }))
+            .unwrap();
+        let ack = serde_json::json!({
+            "kind":"artifact-ack", "request_id":42,
+            "manifest_sha256":manifest["manifest_sha256"], "total_bytes":manifest["total_bytes"]
+        });
+        state.acknowledge(&ack).unwrap();
+        assert!(!state.is_pending());
+        assert!(state.prepare_read_frame(&serde_json::json!({
+            "kind":"artifact-read", "request_id":42, "name":"z.rmeta",
+            "offset":0, "max_bytes":6
+        })).is_err());
+        let frame = range.read_frame(routing).unwrap();
+        let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
+        assert_eq!(frame["data_hex"], crate::source_transfer::hex(b"adata\0"));
+        assert_eq!(frame["sha256"], crate::session::sha256_hex(b"metadata\0\xff"));
+        assert_eq!(frame["chunk_sha256"], crate::session::sha256_hex(b"adata\0"));
+        assert_eq!(frame["manifest_sha256"], manifest["manifest_sha256"]);
+        assert_eq!(frame["name"], "z.rmeta");
+        assert_eq!(frame["offset"], 3);
+        assert_eq!(frame["next_offset"], 9);
+        assert_eq!(frame["total_bytes"], 10);
+        assert_eq!(frame["eof"], false);
     }
 
     #[cfg(unix)]

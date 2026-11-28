@@ -576,3 +576,270 @@ fn backpressured_driver_eof_joins_execution_during_write_and_flush() {
         assert_eq!(evidence.launches.load(Ordering::SeqCst), 1);
     }
 }
+
+const RANGE_DIAGNOSTIC: &[u8] = b"diagnostic\0\xff";
+const RANGE_ARTIFACT: &[u8] = b"archive\0\xff";
+
+fn range_request(id: u64) -> Value {
+    let mut frame = request(id);
+    frame["artifacts"] = json!({"unit":"dep", "files":["lib.rlib"]});
+    frame
+}
+
+fn range_launch(
+    request: CanonicalExecRequest,
+    timeout: Duration,
+    artifacts: Option<ArtifactPlan>,
+    source: Option<SourceOwner>,
+    toolchain: Option<ToolchainOwner>,
+    lease: Option<(RequestExecutionLeaseIdentity, u64)>,
+) -> io::Result<ExecutionTask> {
+    assert!(source.is_none() && toolchain.is_none() && lease.is_none());
+    ExecutionTask::spawn_with_artifacts(
+        request.request_id,
+        timeout,
+        artifacts.unwrap(),
+        move |control| {
+            let prepared =
+                artifacts::PreparedArtifacts::new(control.artifact_plan().unwrap()).unwrap();
+            std::fs::write(prepared.backing().join("lib.rlib"), RANGE_ARTIFACT).unwrap();
+            control.retain_artifacts(Ok(prepared.capture(|| false).unwrap())).unwrap();
+            let outputs = CapturedOutputs {
+                stdout: rabs_wkr::output::CapturedStream::from_reader(
+                    RANGE_DIAGNOSTIC, RANGE_DIAGNOSTIC.len() as u64,
+                ).unwrap(),
+                stderr: rabs_wkr::output::CapturedStream::from_reader(&b""[..], 0).unwrap(),
+            };
+            let result = rabs_wkr::session::ExecResult {
+                request_id: request.request_id,
+                exit_code: 0,
+                stdout_sha256: outputs.stdout.sha256().to_owned(),
+                stderr_sha256: outputs.stderr.sha256().to_owned(),
+                executed: true,
+                residual_group_members: 0,
+                stdout_spill_bytes: 0,
+                stderr_spill_bytes: 0,
+                stdout_spill_path: None,
+                stderr_spill_path: None,
+            };
+            control.retain_outputs(Ok(outputs)).unwrap();
+            result
+        },
+    )
+}
+
+fn result_read(kind: &str, id: u64, offset: u64, size: usize) -> Value {
+    let mut frame = json!({
+        "kind":kind, "request_id":id, "offset":offset, "max_bytes":size
+    });
+    frame[if kind == "artifact-read" { "name" } else { "stream" }] =
+        json!(if kind == "artifact-read" { "lib.rlib" } else { "stdout" });
+    frame
+}
+
+fn result_ack(kind: &str, offer: &Value) -> Value {
+    if kind == "artifact-read" {
+        json!({
+            "kind":"artifact-ack", "request_id":offer["request_id"],
+            "manifest_sha256":offer["artifact_manifest"]["manifest_sha256"],
+            "total_bytes":offer["artifact_manifest"]["total_bytes"]
+        })
+    } else {
+        json!({
+            "kind":"output-ack", "request_id":offer["request_id"],
+            "stdout_sha256":offer["stdout_sha256"], "stderr_sha256":offer["stderr_sha256"],
+            "stdout_bytes":offer["stdout_bytes"], "stderr_bytes":offer["stderr_bytes"]
+        })
+    }
+}
+
+#[derive(Clone, Default)]
+struct RangeGate {
+    entered: Arc<AtomicBool>,
+    release: Arc<AtomicBool>,
+    completed: Arc<AtomicUsize>,
+    exited: Arc<AtomicBool>,
+}
+
+struct RangeThreadExit(Arc<AtomicBool>);
+
+impl Drop for RangeThreadExit {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+impl RangeGate {
+    fn task(&self) -> ResultRangeTask {
+        let gate = self.clone();
+        let lifetime = RangeThreadExit(Arc::clone(&self.exited));
+        let mut first = true;
+        let mut task = ResultRangeTask::default();
+        task.start_worker(move |job| {
+            let _lifetime = &lifetime;
+            if first {
+                first = false;
+                gate.entered.store(true, Ordering::Release);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !gate.release.load(Ordering::Acquire) {
+                    if Instant::now() >= deadline {
+                        return Err("test range I/O gate timed out".to_owned());
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            // The scheduling gate delays the actual production descriptor read,
+            // hash and encoding; it never manufactures a response or its bytes.
+            let result = job.read();
+            gate.completed.fetch_add(1, Ordering::Release);
+            result
+        }).unwrap();
+        task
+    }
+}
+
+#[test]
+fn blocked_result_filesystem_keeps_controls_live_and_orders_ranges_before_release() {
+    for kind in ["output-read", "artifact-read"] {
+        let mut wire = Wire::default();
+        let peer = wire.clone();
+        peer.frame(&range_request(81));
+        let gate = RangeGate::default();
+        let report = report();
+        let lease = ExecutionLeaseSelection::default();
+        let launches = AtomicUsize::new(0);
+        let mut driver = Box::pin(drive_session_with_reader(
+            &mut wire, FrameReader::default(), gate.task(), &report,
+            false, None, true, false, false, false, &lease,
+            false, None, InputBudgets::default(), None, None, false,
+            |request, timeout, artifacts, source, toolchain, lease| {
+                launches.fetch_add(1, Ordering::SeqCst);
+                range_launch(request, timeout, artifacts, source, toolchain, lease)
+            },
+            pressure,
+        ));
+        pump_until(driver.as_mut(), || peer.replies().len() == 1);
+        let offer = peer.replies()[0].clone();
+        assert_eq!(offer["kind"], "exec-result");
+        peer.frame(&result_read(kind, 81, 0, 64));
+        pump_until(driver.as_mut(), || gate.entered.load(Ordering::Acquire));
+        peer.frame(&result_read(kind, 81, 2, 3));
+        peer.frame(&request(82));
+        peer.frame(&result_ack(kind, &offer));
+        peer.frame(&json!({"kind":"ping"}));
+        peer.frame(&json!({"kind":"cancel", "request_id":81}));
+        pump_until(driver.as_mut(), || {
+            let replies = peer.replies();
+            replies.iter().any(|frame| frame["kind"] == "heartbeat")
+                && replies.iter().any(|frame| frame["reason"] == "unknown-request")
+        });
+        assert_eq!(gate.completed.load(Ordering::Acquire), 0);
+        let replies = peer.replies();
+        let heartbeat = replies.iter().find(|frame| frame["kind"] == "heartbeat").unwrap();
+        assert_eq!(heartbeat["pending_output_request_id"], 81);
+        assert_eq!(heartbeat["pending_artifact_request_id"], 81);
+        assert!(replies.iter().all(|frame| {
+            !matches!(frame["kind"].as_str(),
+                Some("output-chunk" | "artifact-chunk" | "output-acknowledged" | "artifact-acknowledged"))
+        }));
+
+        gate.release.store(true, Ordering::Release);
+        let acknowledged = if kind == "artifact-read" {
+            "artifact-acknowledged"
+        } else {
+            "output-acknowledged"
+        };
+        pump_until(driver.as_mut(), || {
+            peer.replies().iter().any(|frame| frame["kind"] == acknowledged)
+        });
+        let replies = peer.replies();
+        let chunk_kind = if kind == "artifact-read" { "artifact-chunk" } else { "output-chunk" };
+        let payload = if kind == "artifact-read" { RANGE_ARTIFACT } else { RANGE_DIAGNOSTIC };
+        let chunks: Vec<_> = replies.iter().enumerate()
+            .filter(|(_, frame)| frame["kind"] == chunk_kind).collect();
+        assert_eq!(chunks.len(), 2);
+        for ((_, frame), (offset, bytes)) in chunks.iter().zip([(0, payload), (2, &payload[2..5])]) {
+            assert_eq!(frame["offset"], offset);
+            assert_eq!(frame["data_hex"], rabs_protocol::raw_bytes::encode_hex(bytes));
+            assert_eq!(frame["chunk_sha256"], rabs_wkr::session::sha256_hex(bytes));
+            assert_eq!(frame["sha256"], rabs_wkr::session::sha256_hex(payload));
+        }
+        let ack_at = replies.iter().position(|frame| frame["kind"] == acknowledged).unwrap();
+        assert!(chunks[1].0 < ack_at, "release cannot overtake its pending reads");
+        assert!(replies.iter().any(|frame| {
+            frame["request_id"] == 82 && frame["reason"] == "output-unacknowledged"
+        }));
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+        peer.close();
+        wait(driver).unwrap();
+        assert!(gate.exited.load(Ordering::Acquire), "range I/O thread must be joined");
+        assert_eq!(gate.completed.load(Ordering::Acquire), 2);
+    }
+}
+
+#[test]
+fn disconnect_joins_blocked_range_and_never_sends_queued_ack_or_late_bytes() {
+    let mut wire = Wire::default();
+    let peer = wire.clone();
+    peer.frame(&range_request(91));
+    let gate = RangeGate::default();
+    let task = gate.task();
+    let stopped = Arc::clone(&task.stopped);
+    let report = report();
+    let lease = ExecutionLeaseSelection::default();
+    let mut driver = Box::pin(drive_session_with_reader(
+        &mut wire, FrameReader::default(), task, &report,
+        false, None, true, false, false, false, &lease,
+        false, None, InputBudgets::default(), None, None, false,
+        range_launch, pressure,
+    ));
+    pump_until(driver.as_mut(), || peer.replies().len() == 1);
+    let offer = peer.replies()[0].clone();
+    peer.frame(&result_read("output-read", 91, 0, 64));
+    pump_until(driver.as_mut(), || gate.entered.load(Ordering::Acquire));
+    peer.frame(&result_ack("output-read", &offer));
+    peer.frame(&json!({"kind":"ping"}));
+    pump_until(driver.as_mut(), || {
+        peer.replies().iter().any(|frame| frame["kind"] == "heartbeat")
+    });
+    let release = Arc::clone(&gate.release);
+    let release_after_stop = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !stopped.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let observed = stopped.load(Ordering::Acquire);
+        release.store(true, Ordering::Release);
+        assert!(observed, "EOF must start joined range cleanup before disk resumes");
+    });
+    peer.close();
+    wait(driver).unwrap();
+    release_after_stop.join().unwrap();
+    assert!(gate.exited.load(Ordering::Acquire));
+    assert_eq!(gate.completed.load(Ordering::Acquire), 1);
+    assert!(peer.replies().iter().all(|frame| {
+        !matches!(frame["kind"].as_str(), Some("output-chunk" | "output-acknowledged"))
+    }));
+}
+
+#[test]
+fn result_range_worker_panic_wakes_owner_and_rejects_further_submissions() {
+    let retained = rabs_wkr::output::CapturedStream::from_reader(&b"retained"[..], 8).unwrap();
+    let prepare = || (
+        retained.prepare_chunk(0, 8).unwrap(),
+        json!({"kind":"output-chunk", "request_id":101, "stream":"stdout"}),
+    );
+    let mut task = ResultRangeTask::default();
+    task.start_worker(|_| panic!("injected result range I/O failure")).unwrap();
+    task.submit(prepare()).unwrap();
+    assert!(task.submit(prepare()).is_err(), "only one range may be in flight");
+    let error = wait(poll_fn(|cx| task.poll_completion(cx))).err().unwrap();
+    assert!(error.contains("panicked") || error.contains("exited"), "{error}");
+    assert!(!task.is_pending());
+    assert!(task.submit(prepare()).is_err());
+    drop(task);
+    let bytes = retained.prepare_chunk(0, 8).unwrap()
+        .read_frame(json!({"kind":"output-chunk"})).unwrap();
+    let bytes: Value = serde_json::from_str(&bytes).unwrap();
+    assert_eq!(bytes["data_hex"], rabs_protocol::raw_bytes::encode_hex(b"retained"));
+}

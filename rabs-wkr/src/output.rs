@@ -25,6 +25,79 @@ pub struct CapturedStream {
     bytes: CapturedRange,
 }
 
+/// One bounded range retained by descriptor for a session-owned I/O task.
+/// Preparing it never reads file contents or reopens a path. The immutable
+/// snapshot and its full-file identity remain owned through the final read.
+#[derive(Debug)]
+pub struct PreparedChunk {
+    file: File,
+    position: u64,
+    count: usize,
+    offset: u64,
+    total_bytes: u64,
+    sha256: String,
+}
+
+impl PreparedChunk {
+    /// Read and encode on the blocking I/O owner, never the control reactor.
+    /// The caller supplies only routing fields; all range/digest fields come
+    /// from the retained snapshot, including the valid empty range at EOF.
+    pub fn read_frame(self, mut frame: serde_json::Value) -> io::Result<String> {
+        if !frame.is_object() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "chunk routing must be an object"));
+        }
+        let bytes = read_range(&self.file, self.position, self.count)?;
+        let next_offset = self.offset + bytes.len() as u64;
+        frame["offset"] = serde_json::json!(self.offset);
+        frame["next_offset"] = serde_json::json!(next_offset);
+        frame["total_bytes"] = serde_json::json!(self.total_bytes);
+        frame["eof"] = serde_json::json!(next_offset == self.total_bytes);
+        frame["sha256"] = serde_json::json!(self.sha256);
+        frame["chunk_sha256"] = serde_json::json!(crate::session::sha256_hex(&bytes));
+        frame["data_hex"] = serde_json::json!(rabs_protocol::raw_bytes::encode_hex(&bytes));
+        serde_json::to_string(&frame).map_err(io::Error::other)
+    }
+}
+
+fn read_range(file: &File, mut position: u64, count: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = vec![0; count];
+    let mut filled = 0;
+    while filled < bytes.len() {
+        // A duplicated descriptor may share its cursor with the capture owner.
+        // Every operation therefore names its own offset, never seek + read.
+        #[cfg(unix)]
+        let result = {
+            use std::os::unix::fs::FileExt;
+            file.read_at(&mut bytes[filled..], position)
+        };
+        #[cfg(windows)]
+        let result = {
+            use std::os::windows::fs::FileExt;
+            file.seek_read(&mut bytes[filled..], position)
+        };
+        #[cfg(not(any(unix, windows)))]
+        let result: io::Result<usize> = Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "positioned output reads are unavailable",
+        ));
+        match result {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "retained output range was truncated",
+                ));
+            }
+            Ok(read) => {
+                filled += read;
+                position += read as u64;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(bytes)
+}
+
 /// One immutable extent in a private snapshot. Artifact bundles append multiple
 /// extents to a single anonymous file, then expose only per-extent reads.
 #[derive(Debug)]
@@ -93,12 +166,7 @@ impl CapturedRange {
         &self.sha256
     }
 
-    pub(crate) fn read_chunk(
-        &self,
-        file: &mut File,
-        offset: u64,
-        max_bytes: usize,
-    ) -> io::Result<Vec<u8>> {
+    fn range(&self, offset: u64, max_bytes: usize) -> io::Result<(u64, usize)> {
         if offset > self.len || max_bytes == 0 || max_bytes > MAX_OUTPUT_CHUNK_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -111,10 +179,37 @@ impl CapturedRange {
             .start
             .checked_add(offset)
             .ok_or_else(|| io::Error::other("output range position overflow"))?;
-        file.seek(SeekFrom::Start(position))?;
-        let mut bytes = vec![0; count];
-        file.read_exact(&mut bytes)?;
-        Ok(bytes)
+        position
+            .checked_add(count as u64)
+            .ok_or_else(|| io::Error::other("output range end overflow"))?;
+        Ok((position, count))
+    }
+
+    pub(crate) fn read_chunk(
+        &self,
+        file: &mut File,
+        offset: u64,
+        max_bytes: usize,
+    ) -> io::Result<Vec<u8>> {
+        let (position, count) = self.range(offset, max_bytes)?;
+        read_range(file, position, count)
+    }
+
+    pub(crate) fn prepare_chunk(
+        &self,
+        file: &File,
+        offset: u64,
+        max_bytes: usize,
+    ) -> io::Result<PreparedChunk> {
+        let (position, count) = self.range(offset, max_bytes)?;
+        Ok(PreparedChunk {
+            file: file.try_clone()?,
+            position,
+            count,
+            offset,
+            total_bytes: self.len,
+            sha256: self.sha256.clone(),
+        })
     }
 }
 
@@ -174,6 +269,12 @@ impl CapturedStream {
     #[must_use]
     pub fn sha256(&self) -> &str {
         self.bytes.sha256()
+    }
+
+    /// Retain a bounded range for a blocking I/O owner without reading it.
+    /// A later drop of the capture cannot revoke this descriptor's inode.
+    pub fn prepare_chunk(&self, offset: u64, max_bytes: usize) -> io::Result<PreparedChunk> {
+        self.bytes.prepare_chunk(&self.file, offset, max_bytes)
     }
 
     /// Read a replayable range. Offset at EOF is a valid empty final chunk;
@@ -355,6 +456,67 @@ mod tests {
                 io::ErrorKind::InvalidInput
             );
         }
+    }
+
+    #[test]
+    fn prepared_ranges_keep_exact_bytes_after_capture_drop_and_cursor_changes() {
+        let bytes: Vec<u8> = (0..=u8::MAX)
+            .cycle()
+            .take(2 * MAX_OUTPUT_CHUNK_BYTES + 37)
+            .collect();
+        let mut stream =
+            CapturedStream::from_reader(bytes.as_slice(), bytes.len() as u64).unwrap();
+        let first = stream.prepare_chunk(19, MAX_OUTPUT_CHUNK_BYTES).unwrap();
+        let second = stream.prepare_chunk(MAX_OUTPUT_CHUNK_BYTES as u64 + 7, 23).unwrap();
+        let empty = stream.prepare_chunk(bytes.len() as u64, 1).unwrap();
+        // The original owner and all duplicate handles may share a cursor.
+        stream.file.seek(SeekFrom::Start(113)).unwrap();
+        assert_eq!(stream.read_chunk(3, 4).unwrap(), bytes[3..7]);
+        drop(stream);
+        let read = |chunk: PreparedChunk| {
+            std::thread::spawn(move || {
+                let frame = chunk
+                    .read_frame(serde_json::json!({
+                        "kind":"output-chunk", "request_id":42, "stream":"stdout"
+                    }))
+                    .unwrap();
+                serde_json::from_str::<serde_json::Value>(&frame).unwrap()
+            })
+        };
+        let first = read(first);
+        let second = read(second);
+        for (frame, offset, count) in [
+            (first.join().unwrap(), 19, MAX_OUTPUT_CHUNK_BYTES),
+            (second.join().unwrap(), MAX_OUTPUT_CHUNK_BYTES + 7, 23),
+            (read(empty).join().unwrap(), bytes.len(), 0),
+        ] {
+            let expected = &bytes[offset..offset + count];
+            assert_eq!(frame["offset"], offset);
+            assert_eq!(frame["next_offset"], offset + count);
+            assert_eq!(frame["total_bytes"], bytes.len());
+            assert_eq!(frame["eof"], offset + count == bytes.len());
+            assert_eq!(frame["data_hex"], rabs_protocol::raw_bytes::encode_hex(expected));
+            assert_eq!(frame["chunk_sha256"], crate::session::sha256_hex(expected));
+            assert_eq!(frame["sha256"], crate::session::sha256_hex(&bytes));
+            assert_eq!(frame["request_id"], 42);
+        }
+    }
+
+    #[test]
+    fn prepared_ranges_validate_before_io_and_refuse_a_truncated_snapshot() {
+        let stream = CapturedStream::from_reader(&b"original bytes"[..], 14).unwrap();
+        for (offset, size) in [(0, 0), (0, MAX_OUTPUT_CHUNK_BYTES + 1), (15, 1)] {
+            assert_eq!(
+                stream.prepare_chunk(offset, size).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        let pending = stream.prepare_chunk(3, 10).unwrap();
+        stream.file.set_len(5).unwrap();
+        let error = pending
+            .read_frame(serde_json::json!({"kind":"output-chunk", "request_id":9}))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     }
 
     #[test]

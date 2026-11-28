@@ -40,7 +40,7 @@ use rabs_wkr::execution::{
     StopReason, UnstartedExecution, output_preview_reply, unstarted_launch_proof,
 };
 use rabs_wkr::host_budget::HostBudget;
-use rabs_wkr::output::{CapturedOutputs, MAX_OUTPUT_CHUNK_BYTES};
+use rabs_wkr::output::{CapturedOutputs, MAX_OUTPUT_CHUNK_BYTES, PreparedChunk};
 use rabs_wkr::request_journal::{RECOVERY_PROTOCOL, WorkerJournal};
 #[cfg(test)]
 use rabs_wkr::result_spool::RetentionTarget;
@@ -1467,6 +1467,7 @@ enum SessionEvent {
     },
     SourceCompleted(Box<Result<SourceReply, String>>),
     ToolchainCompleted(Box<Result<ToolchainReply, String>>),
+    ResultRangeCompleted(Result<ResultRangeReply, String>),
     MetadataPrefetch(serde_json::Value),
 }
 
@@ -1502,6 +1503,7 @@ impl DeferredFrames {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn next_event<R: AsyncRead + Unpin>(
     reader: &mut FrameReader,
     stream: &mut R,
@@ -1510,6 +1512,7 @@ async fn next_event<R: AsyncRead + Unpin>(
     toolchain: &mut ToolchainTransferTask,
     deferred: &mut DeferredFrames,
     input_deadline: &mut InputDeadline,
+    result_ranges: &mut ResultRangeTask,
 ) -> SessionEvent {
     let mut read = pin!(reader.read(stream));
     poll_fn(|cx| {
@@ -1536,8 +1539,12 @@ async fn next_event<R: AsyncRead + Unpin>(
         if let Poll::Ready(result) = toolchain.poll_completion(cx) {
             return Poll::Ready(SessionEvent::ToolchainCompleted(Box::new(result)));
         }
+        if let Poll::Ready(result) = result_ranges.poll_completion(cx) {
+            return Poll::Ready(SessionEvent::ResultRangeCompleted(result));
+        }
         if !source.is_pending()
             && !toolchain.is_pending()
+            && !result_ranges.is_pending()
             && let Some(frame) = deferred.pop()
         {
             return Poll::Ready(SessionEvent::Frame(Ok(Some(frame))));
@@ -1728,7 +1735,16 @@ impl PendingOutput {
             outputs,
         }
     }
+    #[cfg(test)]
     fn read_frame(&mut self, value: &serde_json::Value) -> Result<String, String> {
+        let (chunk, frame) = self.prepare_read_frame(value)?;
+        chunk.read_frame(frame).map_err(|error| format!("output read: {error}"))
+    }
+
+    fn prepare_read_frame(
+        &self,
+        value: &serde_json::Value,
+    ) -> Result<(PreparedChunk, serde_json::Value), String> {
         if value.get("request_id").and_then(serde_json::Value::as_u64)
             != Some(self.identity.request_id)
         {
@@ -1742,8 +1758,8 @@ impl PendingOutput {
             .and_then(serde_json::Value::as_str)
             .ok_or("output stream must be stdout or stderr")?;
         let stream = match name {
-            "stdout" => &mut self.outputs.stdout,
-            "stderr" => &mut self.outputs.stderr,
+            "stdout" => &self.outputs.stdout,
+            "stderr" => &self.outputs.stderr,
             _ => return Err("output stream must be stdout or stderr".to_owned()),
         };
         let offset = value
@@ -1758,20 +1774,173 @@ impl PendingOutput {
                 .filter(|size| *size > 0 && *size <= MAX_OUTPUT_CHUNK_BYTES)
                 .ok_or("invalid output chunk size")?,
         };
-        let bytes = stream
-            .read_chunk(offset, max_bytes)
+        let chunk = stream
+            .prepare_chunk(offset, max_bytes)
             .map_err(|error| format!("output read: {error}"))?;
-        let next_offset = offset
-            .checked_add(bytes.len() as u64)
-            .ok_or("output offset overflow")?;
-        let data_hex = rabs_protocol::raw_bytes::encode_hex(&bytes);
-        Ok(serde_json::json!({
+        Ok((chunk, serde_json::json!({
             "kind": "output-chunk", "request_id": self.identity.request_id, "stream": name,
-            "offset": offset, "next_offset": next_offset, "total_bytes": stream.len(),
-            "eof": next_offset == stream.len(), "data_hex": data_hex,
-            "sha256": stream.sha256(), "chunk_sha256": rabs_wkr::session::sha256_hex(&bytes),
-        })
-        .to_string())
+        })))
+    }
+}
+
+struct ResultRangeJob {
+    request_id: u64,
+    chunk: PreparedChunk,
+    frame: serde_json::Value,
+}
+
+impl ResultRangeJob {
+    fn read(self) -> Result<String, String> {
+        self.chunk
+            .read_frame(self.frame)
+            .map_err(|error| format!("result range read: {error}"))
+    }
+}
+
+struct ResultRangeReply {
+    request_id: u64,
+    response: Result<String, String>,
+}
+
+#[derive(Default)]
+struct ResultRangeCompletion {
+    result: Option<Result<ResultRangeReply, String>>,
+    waker: Option<std::task::Waker>,
+}
+
+/// One accepted bounded read and one completion per session. The reactor owns
+/// routing and ACK order; this joined worker owns the retained descriptor and
+/// all payload reads, hashing and encoding. No filesystem mutex is shared.
+#[derive(Default)]
+struct ResultRangeTask {
+    completion: Arc<Mutex<ResultRangeCompletion>>,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+    sender: Option<std::sync::mpsc::SyncSender<ResultRangeJob>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    pending: bool,
+    failed: bool,
+}
+
+impl ResultRangeTask {
+    fn start_worker(
+        &mut self,
+        mut read: impl FnMut(ResultRangeJob) -> Result<String, String> + Send + 'static,
+    ) -> io::Result<()> {
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<ResultRangeJob>(1);
+        let completion = Arc::clone(&self.completion);
+        let stopped = Arc::clone(&self.stopped);
+        let thread = std::thread::Builder::new()
+            .name("rabs-result-io".to_owned())
+            .spawn(move || {
+                while let Ok(job) = receiver.recv() {
+                    let request_id = job.request_id;
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if stopped.load(std::sync::atomic::Ordering::Acquire) {
+                            return Err("result range read cancelled".to_owned());
+                        }
+                        read(job)
+                    }));
+                    let fatal = outcome.is_err();
+                    let result = match outcome {
+                        Ok(response) => Ok(ResultRangeReply { request_id, response }),
+                        Err(_) => Err("result range filesystem worker panicked".to_owned()),
+                    };
+                    let wake = {
+                        let mut shared =
+                            completion.lock().unwrap_or_else(|error| error.into_inner());
+                        shared.result = Some(result);
+                        shared.waker.take()
+                    };
+                    if let Some(wake) = wake {
+                        wake.wake();
+                    }
+                    if fatal {
+                        break;
+                    }
+                }
+            })?;
+        self.sender = Some(sender);
+        self.thread = Some(thread);
+        Ok(())
+    }
+
+    fn submit(
+        &mut self,
+        (chunk, frame): (PreparedChunk, serde_json::Value),
+    ) -> Result<(), String> {
+        if self.pending {
+            return Err("result range operation pending".to_owned());
+        }
+        if self.failed {
+            return Err("result range filesystem worker failed".to_owned());
+        }
+        let request_id = frame["request_id"]
+            .as_u64()
+            .ok_or("result range lacks request identity")?;
+        if self.sender.is_none() {
+            self.start_worker(ResultRangeJob::read)
+                .map_err(|error| format!("start result range filesystem worker: {error}"))?;
+        }
+        let job = ResultRangeJob { request_id, chunk, frame };
+        match self.sender.as_ref().expect("range worker started").try_send(job) {
+            Ok(()) => {
+                self.pending = true;
+                Ok(())
+            }
+            Err(_) => {
+                self.failed = true;
+                Err("result range filesystem worker unavailable".to_owned())
+            }
+        }
+    }
+
+    fn poll_completion(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<ResultRangeReply, String>> {
+        if !self.pending {
+            return Poll::Pending;
+        }
+        let result = {
+            let mut shared =
+                self.completion.lock().unwrap_or_else(|error| error.into_inner());
+            let result = shared.result.take();
+            if result.is_none()
+                && shared.waker.as_ref().is_none_or(|waker| !waker.will_wake(cx.waker()))
+            {
+                shared.waker = Some(cx.waker().clone());
+            }
+            result
+        };
+        match result {
+            Some(result) => {
+                self.pending = false;
+                self.failed |= result.is_err();
+                Poll::Ready(result)
+            }
+            None if self.thread.as_ref().is_some_and(std::thread::JoinHandle::is_finished) => {
+                self.pending = false;
+                self.failed = true;
+                Poll::Ready(Err("result range filesystem worker exited".to_owned()))
+            }
+            None => Poll::Pending,
+        }
+    }
+
+    fn is_pending(&self) -> bool {
+        self.pending
+    }
+}
+
+impl Drop for ResultRangeTask {
+    fn drop(&mut self) {
+        self.stopped.store(true, std::sync::atomic::Ordering::Release);
+        drop(self.sender.take());
+        if let Some(thread) = self.thread.take() {
+            // Kernel filesystem I/O is not cancellable. Keep its descriptor
+            // owned until return; never detach a read during session teardown.
+            let _ = thread.join();
+        }
     }
 }
 
@@ -1982,6 +2151,7 @@ where
     drive_session_with_reader(
         stream,
         FrameReader::default(),
+        ResultRangeTask::default(),
         report,
         once,
         journal,
@@ -2010,6 +2180,7 @@ where
 async fn drive_session_with_reader<S, L, H>(
     stream: &mut S,
     mut reader: FrameReader,
+    mut result_ranges: ResultRangeTask,
     report: &rabs_wkr::session::CapabilityReport,
     once: bool,
     mut journal: Option<&mut WorkerJournal>,
@@ -2082,7 +2253,8 @@ where
             if Cx::current().is_some_and(|cx| cx.checkpoint().is_err()) { return Err("session cancelled".to_owned()); }
             let mut exit_after_reply = false;
             let reply = match next_event(&mut reader, stream, &mut active,
-                &mut source_transfer, &mut toolchain_transfer, &mut deferred, &mut input_deadline).await
+                &mut source_transfer, &mut toolchain_transfer, &mut deferred, &mut input_deadline,
+                &mut result_ranges).await
             {
                 SessionEvent::InputExpired => return Err(INPUT_DEADLINE_EXCEEDED.to_owned()),
                 SessionEvent::Cancelled => return Err("session cancelled".to_owned()),
@@ -2111,6 +2283,11 @@ where
                     input_deadline.toolchain_completed(&completed)?;
                     completed.response.map(|reply| reply.to_string())
                         .unwrap_or_else(|reason| request_error(Some(completed.request_id), &reason))
+                }
+                SessionEvent::ResultRangeCompleted(result) => {
+                    let completed = result?;
+                    completed.response.unwrap_or_else(|reason|
+                        request_error(Some(completed.request_id), &reason))
                 }
                 SessionEvent::Completed { request_id, result } => {
                     let digest = active.as_ref().and_then(ExecutionTask::retained_result_digest);
@@ -2153,13 +2330,15 @@ where
                         }
                     };
                     let request_id = value.get("request_id").and_then(serde_json::Value::as_u64);
-                    if (source_transfer.is_pending() || toolchain_transfer.is_pending())
-                        && !matches!(value.get("kind").and_then(serde_json::Value::as_str),
-                            Some("ping" | "cancel"))
+                    let kind = value.get("kind").and_then(serde_json::Value::as_str);
+                    if ((source_transfer.is_pending() || toolchain_transfer.is_pending())
+                        && !matches!(kind, Some("ping" | "cancel")))
+                        || (result_ranges.is_pending()
+                            && !matches!(kind, Some("ping" | "cancel" | "execution-lease-renew" | "request-status")))
                     {
-                        // Do not reorder a pipelined seal/execute ahead of its
-                        // preceding write. An observed EOF abandons queued
-                        // frames rather than launching them during cleanup.
+                        // Keep seals, range reads and release ACKs behind their
+                        // accepted filesystem operation. Controls stay live; EOF
+                        // abandons queued frames instead of executing them in cleanup.
                         deferred.push(frame)?;
                         continue;
                     }
@@ -2267,8 +2446,12 @@ where
                                 Err(reason) => request_error(request_id, &reason),
                             }
                         }
-                        Some("artifact-read") => artifact_transfer.read_frame(&value)
-                            .unwrap_or_else(|reason| request_error(request_id, &reason)),
+                        Some("artifact-read") => match artifact_transfer.prepare_read_frame(&value)
+                            .and_then(|range| result_ranges.submit(range))
+                        {
+                            Ok(()) => continue,
+                            Err(reason) => request_error(request_id, &reason),
+                        },
                         Some("artifact-ack") => match artifact_transfer.acknowledge(&value) {
                             Ok(reply) => {
                                 exit_after_reply = once && pending_output.is_none() && !artifact_transfer.is_pending();
@@ -2276,9 +2459,13 @@ where
                             }
                             Err(reason) => request_error(request_id, &reason),
                         },
-                        Some("output-read") => match pending_output.as_mut() {
-                            Some(output) => output.read_frame(&value).unwrap_or_else(|reason| request_error(request_id, &reason)),
-                            None => request_error(request_id, "unknown-output-request"),
+                        Some("output-read") => match pending_output.as_ref()
+                            .ok_or_else(|| "unknown-output-request".to_owned())
+                            .and_then(|output| output.prepare_read_frame(&value))
+                            .and_then(|range| result_ranges.submit(range))
+                        {
+                            Ok(()) => continue,
+                            Err(reason) => request_error(request_id, &reason),
                         },
                         Some("output-ack") => match OutputIdentity::from_ack(&value) {
                             Some(ack) if pending_output.as_ref().is_some_and(|output| output.identity == ack) => {
@@ -2450,6 +2637,9 @@ where
             cleanup.map_err(|e| format!("session cleanup: {e}"))?;
         }
     }
+    // Join the bounded range read before releasing its original output owners.
+    // The retained journal is unchanged; disconnect never acknowledges data.
+    drop(result_ranges);
     drop(pending_output);
     drop(artifact_transfer);
     // Closing the task joins its single accepted filesystem operation before
@@ -2795,6 +2985,7 @@ async fn session_loop(
     let outcome = drive_session_with_reader(
         &mut stream,
         reader,
+        ResultRangeTask::default(),
         report,
         once,
         Some(&mut *journal),
@@ -3897,6 +4088,7 @@ mod tests {
         let mut deferred = DeferredFrames::default();
         let mut input_deadline = InputDeadline::new(InputBudgets::default());
         let mut reader = FrameReader::default();
+        let mut result_ranges = ResultRangeTask::default();
         let mut event = Box::pin(next_event(
             &mut reader,
             &mut wire,
@@ -3905,6 +4097,7 @@ mod tests {
             &mut toolchain,
             &mut deferred,
             &mut input_deadline,
+            &mut result_ranges,
         ));
         let waker = Waker::from(Arc::new(ThreadWake(std::thread::current())));
         assert!(
@@ -4223,6 +4416,7 @@ mod tests {
             wait(drive_session_with_reader(
                 &mut wire,
                 reader,
+                ResultRangeTask::default(),
                 &report(),
                 false,
                 None,
@@ -4294,6 +4488,7 @@ mod tests {
             wait(drive_session_with_reader(
                 &mut wire,
                 reader,
+                ResultRangeTask::default(),
                 &report(),
                 false,
                 None,
