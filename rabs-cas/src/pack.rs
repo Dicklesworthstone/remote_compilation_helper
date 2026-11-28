@@ -43,6 +43,19 @@ pub const PACK_MAGIC_V1: &[u8; 8] = b"RBSPACK1";
 /// Storage-profile / encoding tag for pack-resident member copies.
 pub const PACK_PROFILE_V1: &str = "pack-v1";
 
+/// Decode a member location into its physical pack path and payload offset.
+/// The suffix is location evidence, never a filesystem pathname. Shared by
+/// startup reconciliation and GC so both resolve the same backing file that
+/// the verified object reader opens.
+#[must_use]
+pub fn parse_member_location(location: &str) -> Option<(&str, u64)> {
+    let (path, offset) = location.rsplit_once('#')?;
+    if path.is_empty() {
+        return None;
+    }
+    Some((path, offset.parse().ok()?))
+}
+
 /// Hard cap on members per pack (bounded index; R95).
 pub const MAX_PACK_MEMBERS: u32 = 4096;
 

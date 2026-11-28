@@ -233,6 +233,42 @@ fn preserved_set(snapshot: &crate::metadata_store::GcSnapshot) -> BTreeSet<Strin
         .collect()
 }
 
+/// A logical member's lifetime protects every current backing representation.
+/// Runtime-only and policy roots are not part of the durable pin walk, so carry
+/// their protection through the same snapshot's storage dependencies here.
+/// This also handles a chain or cycle without assuming packs stay unnested.
+fn protected_backings(
+    snapshot: &crate::metadata_store::GcSnapshot,
+    world: &GcWorld,
+    mode: GcMode,
+) -> BTreeMap<String, ProtectionReason> {
+    let preserved = preserved_set(snapshot);
+    let mut backings: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut frontier = Vec::new();
+    for (member, backing) in &snapshot.storage_dependencies {
+        backings.entry(member).or_default().push(backing);
+        let policy = world
+            .policies
+            .get(member)
+            .copied()
+            .unwrap_or_else(default_policy);
+        if let Some(reason) = protection_for(&preserved, world, mode, member, policy) {
+            frontier.push((member.as_str(), reason));
+        }
+    }
+    let mut protected = BTreeMap::new();
+    while let Some((object, reason)) = frontier.pop() {
+        if protected.contains_key(object) {
+            continue;
+        }
+        protected.insert(object.to_owned(), reason);
+        if let Some(children) = backings.get(object) {
+            frontier.extend(children.iter().map(|child| (*child, reason)));
+        }
+    }
+    protected
+}
+
 /// Compute a GC plan from one consistent store snapshot. PURE given the
 /// snapshot: calling it twice on an unchanged store yields the identical
 /// plan (the dry-run parity guarantee).
@@ -248,6 +284,7 @@ pub fn plan_gc(
     let snapshot = store.gc_snapshot(seq)?;
     let scan = store.reconciliation_scan()?;
     let preserved = preserved_set(&snapshot);
+    let storage_protected = protected_backings(&snapshot, world, mode);
 
     let mut candidates: Vec<(LocationRef, ObjectPolicy)> = Vec::new();
     let mut protected: Vec<(LocationRef, ProtectionReason)> = Vec::new();
@@ -261,7 +298,9 @@ pub fn plan_gc(
             .get(&row.object_key)
             .copied()
             .unwrap_or_else(default_policy);
-        match protection_for(&preserved, world, mode, &row.object_key, policy) {
+        match protection_for(&preserved, world, mode, &row.object_key, policy)
+            .or_else(|| storage_protected.get(&row.object_key).copied())
+        {
             Some(reason) => protected.push((location, reason)),
             None => candidates.push((location, policy)),
         }
@@ -424,6 +463,7 @@ pub fn unlink_due(
     // the plan was computed from.
     let snapshot = store.gc_snapshot(now_seq)?;
     let preserved = preserved_set(&snapshot);
+    let storage_protected = protected_backings(&snapshot, world, mode);
     let mut attempted = 0;
     for tombstone in due {
         let location = LocationRef {
@@ -435,7 +475,9 @@ pub fn unlink_due(
             .get(&tombstone.object_key)
             .copied()
             .unwrap_or_else(default_policy);
-        match protection_for(&preserved, world, mode, &tombstone.object_key, policy) {
+        match protection_for(&preserved, world, mode, &tombstone.object_key, policy)
+            .or_else(|| storage_protected.get(&tombstone.object_key).copied())
+        {
             Some(reason) => {
                 store.remove_gc_tombstone(&tombstone.object_key, &tombstone.store_path)?;
                 receipt.rescued.push((location, reason));
@@ -577,6 +619,278 @@ mod tests {
             .iter()
             .find(|(l, _)| l.object_key == object_key)
             .map(|(_, r)| *r)
+    }
+
+    fn packed_member_fixture() -> (
+        tempfile::TempDir,
+        SqlMetadataStore<RusqliteEngine>,
+        TypedDigest,
+        TypedDigest,
+    ) {
+        use crate::blob_store::{BlobStoreLayout, DurabilityPolicy, put_packed_members};
+        use crate::digest_set::{DigestRequest, digest_set};
+        let directory = tempfile::tempdir().unwrap();
+        let layout = BlobStoreLayout::open(&directory.path().join("blobs")).unwrap();
+        let mut store = SqlMetadataStore::open(RusqliteEngine::open_in_memory().unwrap()).unwrap();
+        let bytes = b"live packed metadata";
+        let other = b"unretained companion";
+        let member = digest_set(bytes, DigestRequest::default(), None)
+            .unwrap()
+            .atp_content_id;
+        let companion = digest_set(other, DigestRequest::default(), None)
+            .unwrap()
+            .atp_content_id;
+        let packed = put_packed_members(
+            &layout,
+            &mut store,
+            &[(member.clone(), bytes.as_slice()), (companion, other.as_slice())],
+            DurabilityPolicy::FULL,
+        )
+        .unwrap();
+        (directory, store, member, packed.pack_digest)
+    }
+
+    #[test]
+    fn a_late_transitive_member_pin_rescues_its_pack_from_a_stale_plan() {
+        let (_directory, mut store, member, backing) = packed_member_fixture();
+        let world = GcWorld {
+            reclaim_budget: usize::MAX,
+            ..GcWorld::default()
+        };
+        let stale = plan_gc(&mut store, &world, GcMode::Normal, 1).unwrap();
+        assert!(
+            stale
+                .reclaim
+                .iter()
+                .any(|row| row.object_key == digest_key(&backing))
+        );
+        store.record_object(&digest(90), 1).unwrap();
+        store
+            .add_object_edge(&digest(90), &member, "manifest-entry")
+            .unwrap();
+        store
+            .create_pin(
+                90,
+                &digest(90),
+                "capture",
+                "publication",
+                None,
+                None,
+                true,
+                "live result",
+            )
+            .unwrap();
+        let snapshot = store.gc_snapshot(2).unwrap();
+        assert!(snapshot.reachable_from_pins.contains(&digest_key(&backing)));
+        assert!(
+            snapshot
+                .storage_dependencies
+                .contains(&(digest_key(&member), digest_key(&backing)))
+        );
+        let receipt = execute_gc(&mut store, &stale).unwrap();
+        for object in [&member, &backing] {
+            assert!(
+                receipt
+                    .skipped
+                    .iter()
+                    .any(|row| row.object_key == digest_key(object))
+            );
+            assert!(store.object_durably_located(object).unwrap());
+        }
+        store.release_pin(90, "capture").unwrap();
+        let unpinned = plan_gc(&mut store, &world, GcMode::Normal, 3).unwrap();
+        execute_gc(&mut store, &unpinned).unwrap();
+        assert!(!store.object_located(&member).unwrap());
+        assert!(!store.object_located(&backing).unwrap());
+        assert!(store.gc_snapshot(4).unwrap().storage_dependencies.is_empty());
+    }
+
+    #[test]
+    fn runtime_and_policy_member_protections_reach_backings_at_plan_and_unlink() {
+        for case in 0..8 {
+            let (_directory, mut store, member, backing) = packed_member_fixture();
+            let member_key = digest_key(&member);
+            let backing_key = digest_key(&backing);
+            let mut world = GcWorld {
+                reclaim_budget: usize::MAX,
+                ..GcWorld::default()
+            };
+            let initial = plan_gc(&mut store, &world, GcMode::Normal, 1).unwrap();
+            mark_plan(&mut store, &initial, 1).unwrap();
+            let reason = match case {
+                0 => {
+                    world.protections.active_builds.insert(member_key.clone());
+                    ProtectionReason::ActiveBuild
+                }
+                1 => {
+                    world.protections.materializations.insert(member_key.clone());
+                    ProtectionReason::Materialization
+                }
+                2 => {
+                    world.protections.transfers.insert(member_key.clone());
+                    ProtectionReason::Transfer
+                }
+                3 => {
+                    world.protections.open_readers.insert(member_key.clone());
+                    ProtectionReason::OpenReader
+                }
+                _ => {
+                    let (class, reason) = match case {
+                        4 => (
+                            PolicyClass::AuthoritativeEvidence,
+                            ProtectionReason::AuthoritativeEvidence,
+                        ),
+                        5 => (
+                            PolicyClass::ProvisionalStaging,
+                            ProtectionReason::AwaitingReconciliation,
+                        ),
+                        6 => (PolicyClass::HotDependency, ProtectionReason::RetainedByPolicy),
+                        _ => (PolicyClass::Toolchain, ProtectionReason::RetainedByPolicy),
+                    };
+                    world.policies.insert(
+                        member_key,
+                        ObjectPolicy {
+                            class,
+                            last_use_seq: 0,
+                        },
+                    );
+                    reason
+                }
+            };
+            let protected = plan_gc(&mut store, &world, GcMode::Normal, 2).unwrap();
+            assert_eq!(
+                reason_for(&protected, &backing_key),
+                Some(reason),
+                "case {case}"
+            );
+            let receipt = unlink_due(&mut store, &world, GcMode::Normal, 2).unwrap();
+            assert!(
+                receipt
+                    .rescued
+                    .iter()
+                    .any(|(row, why)| row.object_key == backing_key && *why == reason)
+            );
+            assert!(store.object_durably_located(&member).unwrap());
+            assert!(store.object_durably_located(&backing).unwrap());
+        }
+    }
+
+    #[test]
+    fn metadata_gc_of_a_pack_makes_bounded_progress_with_a_one_location_budget() {
+        let (_directory, mut store, _member, backing) = packed_member_fixture();
+        let backing_path = store.object_locations(&backing).unwrap()[0].0.clone();
+        let world = GcWorld {
+            reclaim_budget: 1,
+            ..GcWorld::default()
+        };
+        for seq in 1..=3 {
+            let plan = plan_gc(&mut store, &world, GcMode::Normal, seq).unwrap();
+            assert_eq!(plan.reclaim.len(), 1);
+            let receipt = execute_gc(&mut store, &plan).unwrap();
+            assert_eq!(receipt.reclaimed.len(), 1);
+        }
+        assert!(store.reconciliation_scan().unwrap().is_empty());
+        assert!(
+            plan_gc(&mut store, &world, GcMode::Normal, 4)
+                .unwrap()
+                .reclaim
+                .is_empty()
+        );
+        // Generic GC retires metadata only; its orphaned backing is never
+        // interpreted as an indexed candidate by the physical collector.
+        assert!(std::path::Path::new(&backing_path).is_file());
+    }
+
+    #[test]
+    fn a_new_member_after_a_backing_only_plan_stays_readable_and_reindex_restores_protection() {
+        use crate::blob_store::{
+            BlobStoreLayout, DecodedObject, DurabilityPolicy, PutLimits, put_if_absent,
+            read_verified_object,
+        };
+        let (directory, mut store, member, backing) = packed_member_fixture();
+        let backing_path = store.object_locations(&backing).unwrap()[0].0.clone();
+        let bytes = std::fs::read(&backing_path).unwrap();
+        let index = crate::pack::PackIndex::parse(&bytes).unwrap();
+        for row in store.reconciliation_scan().unwrap() {
+            if row.encoding == crate::pack::PACK_PROFILE_V1 {
+                store
+                    .remove_location_by_key(&row.object_key, &row.store_path)
+                    .unwrap();
+            }
+        }
+        let world = GcWorld {
+            reclaim_budget: 1,
+            ..GcWorld::default()
+        };
+        let stale = plan_gc(&mut store, &world, GcMode::Normal, 1).unwrap();
+        assert_eq!(stale.reclaim.len(), 1);
+        crate::pack::record_pack_member_locations(
+            &mut store,
+            &backing_path,
+            &index,
+            std::slice::from_ref(&member),
+            true,
+        )
+        .unwrap();
+        assert_eq!(execute_gc(&mut store, &stale).unwrap().reclaimed.len(), 1);
+        store
+            .create_pin(
+                91,
+                &member,
+                "reader",
+                "result",
+                None,
+                None,
+                true,
+                "live orphan",
+            )
+            .unwrap();
+        let orphan = plan_gc(&mut store, &world, GcMode::Normal, 2).unwrap();
+        assert!(orphan.reclaim.is_empty());
+        assert_eq!(
+            read_verified_object(&mut store, &member, 1024, |_, _| {
+                DecodedObject::UnsupportedEncoding
+            })
+            .unwrap(),
+            Some(b"live packed metadata".to_vec())
+        );
+        let layout = BlobStoreLayout::open(&directory.path().join("blobs")).unwrap();
+        put_if_absent(
+            &layout,
+            &mut store,
+            &backing,
+            &mut bytes.as_slice(),
+            PutLimits::default(),
+            DurabilityPolicy::FULL,
+        )
+        .unwrap();
+        let restored = plan_gc(&mut store, &world, GcMode::Normal, 3).unwrap();
+        assert_eq!(
+            reason_for(&restored, &digest_key(&backing)),
+            Some(ProtectionReason::PinnedOrReachable)
+        );
+        assert!(store.object_durably_located(&backing).unwrap());
+    }
+
+    #[test]
+    fn malformed_pack_locators_refuse_gc_before_retirement() {
+        let mut store = SqlMetadataStore::open(RusqliteEngine::open_in_memory().unwrap()).unwrap();
+        store
+            .record_object_location(
+                &digest(77),
+                1,
+                "/cas/pack#bad",
+                None,
+                crate::pack::PACK_PROFILE_V1,
+                true,
+            )
+            .unwrap();
+        let world = GcWorld {
+            reclaim_budget: 100,
+            ..GcWorld::default()
+        };
+        assert!(plan_gc(&mut store, &world, GcMode::Normal, 1).is_err());
+        assert_eq!(store.object_locations(&digest(77)).unwrap().len(), 1);
     }
 
     #[test]

@@ -151,11 +151,30 @@ pub fn reconcile_startup(
     let mut repaired = Vec::new();
     let mut reported = Vec::new();
 
+    // Resolve every physical backing before repairing any metadata. A pack
+    // location's #offset suffix is not part of its filesystem pathname, and a
+    // malformed locator is uncertainty, not evidence of a missing file.
+    let locations = store
+        .reconciliation_scan()?
+        .into_iter()
+        .map(|row| {
+            let physical = if row.encoding == crate::pack::PACK_PROFILE_V1 {
+                crate::pack::parse_member_location(&row.store_path)
+                    .map(|(path, _)| path.to_owned())
+                    .ok_or_else(|| {
+                        StoreError::Corruption("malformed pack member location".into())
+                    })?
+            } else {
+                row.store_path.clone()
+            };
+            Ok((row, physical))
+        })
+        .collect::<Result<Vec<_>, StoreError>>()?;
     // 1. Location rows vs reality: vanished copies are repaired away.
     let mut claimed_paths = std::collections::BTreeSet::new();
-    for row in store.reconciliation_scan()? {
-        claimed_paths.insert(row.store_path.clone());
-        if !filesystem.exists(&row.store_path) {
+    for (row, physical) in locations {
+        claimed_paths.insert(physical.clone());
+        if !filesystem.exists(&physical) {
             store.remove_location_by_key(&row.object_key, &row.store_path)?;
             repaired.push(Drift::MissingLocationRepaired {
                 object_key: row.object_key,
@@ -429,6 +448,71 @@ mod tests {
                 .map(|s| (*s).to_owned())
                 .collect(),
         }
+    }
+
+    #[test]
+    fn packed_locations_reconcile_their_backing_without_reporting_a_false_orphan() {
+        let mut store = SqlMetadataStore::open(RusqliteEngine::open_in_memory().unwrap()).unwrap();
+        store
+            .record_object_location(
+                &object(60),
+                5,
+                "/cas/pack#17",
+                None,
+                crate::pack::PACK_PROFILE_V1,
+                true,
+            )
+            .unwrap();
+        store
+            .record_object_location(
+                &object(61),
+                80,
+                "/cas/pack",
+                None,
+                crate::blob_store::RAW_PROFILE_V1,
+                true,
+            )
+            .unwrap();
+        let present = SetFilesystem {
+            paths: ["/cas/pack".to_owned()].into(),
+        };
+        let report = reconcile_startup(&mut store, &present).unwrap();
+        assert!(report.repaired.is_empty());
+        assert!(report.reported.is_empty());
+        assert!(store.object_durably_located(&object(60)).unwrap());
+
+        let missing = reconcile_startup(&mut store, &SetFilesystem::default()).unwrap();
+        assert_eq!(missing.repaired.len(), 2);
+        assert!(!store.object_located(&object(60)).unwrap());
+        assert!(!store.object_located(&object(61)).unwrap());
+    }
+
+    #[test]
+    fn malformed_pack_locator_refuses_before_any_startup_location_repairs() {
+        let mut store = SqlMetadataStore::open(RusqliteEngine::open_in_memory().unwrap()).unwrap();
+        store
+            .record_object_location(
+                &object(60),
+                1,
+                "/cas/missing",
+                None,
+                crate::blob_store::RAW_PROFILE_V1,
+                true,
+            )
+            .unwrap();
+        store
+            .record_object_location(
+                &object(61),
+                1,
+                "/cas/pack#invalid",
+                None,
+                crate::pack::PACK_PROFILE_V1,
+                true,
+            )
+            .unwrap();
+        let before = store.differential_snapshot().unwrap();
+        assert!(reconcile_startup(&mut store, &SetFilesystem::default()).is_err());
+        assert_eq!(store.differential_snapshot().unwrap(), before);
     }
 
     #[test]

@@ -3,9 +3,11 @@
 //! The generic GC executor retires metadata locations; it does not unlink
 //! filesystem bytes. This adapter uses the SAME planner and pin closure, then
 //! unlinks only canonical raw-v1 or deflate-v1 paths bound to a typed logical
-//! object and representation identity. Packed members are never unlinked here.
-//! No staging directory, quarantine tree, external replica, packed file, pin,
-//! publication, or object/edge record is deleted.
+//! object and representation identity. Pack backings are ordinary raw objects
+//! protected by every live member. Their member locations retire only after the
+//! backing unlink is synced; a member locator is never itself a pathname.
+//! No staging directory, quarantine tree, external replica, pin, publication,
+//! or object/edge record is deleted.
 //!
 //! Initial live scope is deliberately quiescent: any open action generation,
 //! quarantine, divergence incident, failed startup reconciliation, or missing
@@ -200,6 +202,10 @@ impl Reclaimer {
             ..GcWorld::default()
         };
         let mut plan = plan_gc(store, &world, GcMode::Normal, seq).map_err(db_error)?;
+        // Capture current member locators under the same store lock as the
+        // protection judgment. Do this before the first unlink, and only once
+        // per pass rather than rescanning the index for every reclaimed pack.
+        let packed_locations = packed_locations(store)?;
         // Give already-observed candidates priority over newly arriving blobs.
         plan.reclaim.sort_by(|a, b| {
             (!self.observed.contains_key(a), a).cmp(&(!self.observed.contains_key(b), b))
@@ -283,7 +289,7 @@ impl Reclaimer {
                     return Err("missing candidate reappeared before metadata recovery".into());
                 }
                 sync_parent(path)?;
-                retire_location(store, location)?;
+                retire_location(store, location, &packed_locations)?;
                 self.observed.remove(location);
                 report.recovered_locations += 1;
                 continue;
@@ -330,7 +336,7 @@ impl Reclaimer {
             report.unlinked_files += 1;
             report.unlinked_bytes = total;
             sync_parent(path)?;
-            retire_location(store, location)?;
+            retire_location(store, location, &packed_locations)?;
             self.observed.remove(location);
         }
         store
@@ -391,15 +397,58 @@ fn has_intent(store: &mut dyn RabsMetadataStore, location: &LocationRef) -> Resu
     }
 }
 
+fn packed_locations(
+    store: &mut dyn RabsMetadataStore,
+) -> Result<BTreeMap<String, Vec<LocationRef>>, String> {
+    let rows = store
+        .query(
+            "SELECT object_key, store_path FROM object_locations WHERE encoding = ?1",
+            &[SqlValue::Text(rabs_cas::pack::PACK_PROFILE_V1.into())],
+        )
+        .map_err(db_error)?;
+    let mut locations: BTreeMap<String, Vec<LocationRef>> = BTreeMap::new();
+    for row in rows {
+        let [SqlValue::Text(object_key), SqlValue::Text(store_path)] = row.as_slice() else {
+            return Err("invalid pack member location row".into());
+        };
+        let (backing, _) = rabs_cas::pack::parse_member_location(store_path)
+            .ok_or("invalid pack member locator")?;
+        locations
+            .entry(backing.to_owned())
+            .or_default()
+            .push(LocationRef {
+                object_key: object_key.clone(),
+                store_path: store_path.clone(),
+            });
+    }
+    Ok(locations)
+}
+
 fn retire_location(
     store: &mut dyn RabsMetadataStore,
     location: &LocationRef,
+    packed_locations: &BTreeMap<String, Vec<LocationRef>>,
 ) -> Result<(), String> {
-    store
-        .remove_location_by_key(&location.object_key, &location.store_path)
-        .map_err(db_error)?;
+    // The physical file is absent and its parent synced. Retire members first:
+    // if a metadata write fails, the backing location and durable unlink intent
+    // remain available for the next pass to finish this exact retirement.
+    for member in packed_locations
+        .get(&location.store_path)
+        .into_iter()
+        .flatten()
+    {
+        store
+            .remove_gc_tombstone(&member.object_key, &member.store_path)
+            .map_err(db_error)?;
+        store
+            .remove_location_by_key(&member.object_key, &member.store_path)
+            .map_err(db_error)?;
+    }
     store
         .remove_gc_tombstone(&location.object_key, &location.store_path)
+        .map_err(db_error)?;
+    store
+        .remove_location_by_key(&location.object_key, &location.store_path)
         .map_err(db_error)?;
     Ok(())
 }

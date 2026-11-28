@@ -454,8 +454,16 @@ pub fn mount_and_reconcile(cas_root: &Path) -> Result<LiveCas, String> {
         .reconciliation_scan()
         .map_err(|error| format!("reconciliation inventory metadata: {error:?}"))?
         .into_iter()
-        .map(|row| row.store_path)
-        .collect();
+        .map(|row| {
+            if row.encoding == rabs_cas::pack::PACK_PROFILE_V1 {
+                rabs_cas::pack::parse_member_location(&row.store_path)
+                    .map(|(path, _)| path.to_owned())
+                    .ok_or_else(|| "malformed pack member location".to_owned())
+            } else {
+                Ok(row.store_path)
+            }
+        })
+        .collect::<Result<_, _>>()?;
     let filesystem = OsFilesystem::new(vec![layout.root().to_path_buf()], &claimed)?;
     let report =
         reconcile_startup(&mut store, &filesystem).map_err(|e| format!("reconcile: {e:?}"))?;
@@ -841,6 +849,64 @@ mod tests {
         let error = OsFilesystem::new(vec![root], &[]).unwrap_err();
         assert!(error.contains("UTF-8"));
         assert_eq!(std::fs::read(path).unwrap(), b"preserved");
+    }
+
+    #[test]
+    fn real_packed_metadata_survives_restart_with_its_member_pin() {
+        use rabs_cas::blob_store::{
+            DecodedObject, DurabilityPolicy, put_packed_members, read_verified_object,
+        };
+        use rabs_cas::digest_set::{DigestRequest, digest_set};
+        use rabs_cas::metadata_store::digest_key;
+        let dir = private_tempdir();
+        let root = dir.path().join("cas");
+        let cas = mount_and_reconcile(&root).unwrap();
+        let bytes = b"retained transcript";
+        let companion = b"retained manifest";
+        let member = digest_set(bytes, DigestRequest::default(), None)
+            .unwrap()
+            .atp_content_id;
+        let other = digest_set(companion, DigestRequest::default(), None)
+            .unwrap()
+            .atp_content_id;
+        let (packed, locations) = {
+            let mut store = cas.store().lock().unwrap();
+            let packed = put_packed_members(
+                cas.layout(),
+                &mut *store,
+                &[(member.clone(), bytes.as_slice()), (other, companion.as_slice())],
+                DurabilityPolicy::FULL,
+            )
+            .unwrap();
+            store
+                .create_pin(81, &member, "restart", "result", None, None, true, "retained")
+                .unwrap();
+            let locations = store.object_locations(&member).unwrap();
+            (packed, locations)
+        };
+        drop(cas);
+
+        let reopened = mount_and_reconcile(&root).unwrap();
+        assert!(!reopened.serving_refused);
+        assert_eq!(reopened.repaired, 0);
+        assert_eq!(reopened.reported, 0);
+        let mut store = reopened.store().lock().unwrap();
+        assert_eq!(store.object_locations(&member).unwrap(), locations);
+        assert_eq!(
+            read_verified_object(&mut *store, &member, bytes.len() as u64, |_, _| {
+                DecodedObject::UnsupportedEncoding
+            })
+            .unwrap(),
+            Some(bytes.to_vec())
+        );
+        assert!(
+            store
+                .gc_snapshot(1)
+                .unwrap()
+                .reachable_from_pins
+                .contains(&digest_key(&packed.pack_digest))
+        );
+        assert!(Path::new(&packed.pack_path).is_file());
     }
 
     #[cfg(unix)]

@@ -1092,9 +1092,14 @@ pub struct GcSnapshot {
     pub pinned_roots: Vec<String>,
     /// Objects with at least one recorded location (digest keys).
     pub located_objects: Vec<String>,
-    /// Closure of the unreleased pin roots over `object_edges` (digest
-    /// keys, sorted): what GC must preserve beyond the roots themselves.
+    /// Closure of the unreleased pin roots over logical and current storage
+    /// dependencies (digest keys, sorted): what GC must preserve beyond roots.
     pub reachable_from_pins: Vec<String>,
+    /// Current pack-member -> raw-backing object dependencies (digest keys).
+    /// Derived from location rows in this same snapshot, never added to the
+    /// immutable logical-object graph. Runtime and policy protections must
+    /// follow these edges as well as durable pin reachability.
+    pub storage_dependencies: Vec<(String, String)>,
 }
 
 /// One row of a reconciliation scan (checked against filesystem reality).
@@ -4756,8 +4761,9 @@ impl<E: SqlEngine> RabsMetadataStore for SqlMetadataStore<E> {
                 "SELECT root_key FROM pins WHERE released = 0 ORDER BY root_key",
                 &[],
             )?;
-            let located = engine.query(
-                "SELECT DISTINCT object_key FROM object_locations ORDER BY object_key",
+            let locations = engine.query(
+                "SELECT object_key, store_path, encoding FROM object_locations \
+                 ORDER BY object_key, store_path",
                 &[],
             )?;
             let text_col = |rows: Vec<Vec<SqlValue>>| -> Result<Vec<String>, StoreError> {
@@ -4769,9 +4775,49 @@ impl<E: SqlEngine> RabsMetadataStore for SqlMetadataStore<E> {
                     .collect()
             };
             let pinned_roots = text_col(pinned)?;
-            let located_objects = text_col(located)?;
-            // Reachability closure over object_edges from the unreleased
-            // pin roots (cycle-safe via the visited set).
+            let mut located_objects = std::collections::BTreeSet::new();
+            let mut raw_locations: std::collections::BTreeMap<String, Vec<String>> =
+                std::collections::BTreeMap::new();
+            let mut members = Vec::new();
+            for row in locations {
+                let [SqlValue::Text(object), SqlValue::Text(path), SqlValue::Text(encoding)] =
+                    row.as_slice()
+                else {
+                    return Err(StoreError::Corruption("GC location shape".into()));
+                };
+                located_objects.insert(object.clone());
+                if encoding == crate::blob_store::RAW_PROFILE_V1 {
+                    raw_locations
+                        .entry(path.clone())
+                        .or_default()
+                        .push(object.clone());
+                } else if encoding == crate::pack::PACK_PROFILE_V1 {
+                    let (backing, _) = crate::pack::parse_member_location(path).ok_or_else(|| {
+                        StoreError::Corruption("malformed pack member location".into())
+                    })?;
+                    members.push((object.clone(), backing.to_owned()));
+                }
+            }
+            let located_objects: Vec<String> = located_objects.into_iter().collect();
+            let mut storage_dependencies = std::collections::BTreeSet::new();
+            for (member, backing_path) in members {
+                // Metadata-only GC may have retired the backing row before
+                // a member row (including one added after its plan). An
+                // unindexed physical path is not a physical-GC candidate, so
+                // this is an orphan, not permission to unlink its bytes or to
+                // wedge future GC. Reindexing a raw backing restores these
+                // dependencies in the next consistent snapshot.
+                let Some(backings) = raw_locations.get(&backing_path) else {
+                    continue;
+                };
+                for backing in backings {
+                    storage_dependencies.insert((member.clone(), backing.clone()));
+                }
+            }
+            let storage_dependencies: Vec<(String, String)> =
+                storage_dependencies.into_iter().collect();
+            // Reachability closure over logical edges plus current storage
+            // dependencies from unreleased pins (cycle-safe via visited set).
             let edges = engine.query(
                 "SELECT parent_key, child_key FROM object_edges ORDER BY parent_key, child_key",
                 &[],
@@ -4786,6 +4832,12 @@ impl<E: SqlEngine> RabsMetadataStore for SqlMetadataStore<E> {
                     .entry(parent.clone())
                     .or_default()
                     .push(child.clone());
+            }
+            for (member, backing) in &storage_dependencies {
+                children
+                    .entry(member.clone())
+                    .or_default()
+                    .push(backing.clone());
             }
             let mut reachable: std::collections::BTreeSet<String> =
                 std::collections::BTreeSet::new();
@@ -4819,6 +4871,7 @@ impl<E: SqlEngine> RabsMetadataStore for SqlMetadataStore<E> {
                 pinned_roots,
                 located_objects,
                 reachable_from_pins,
+                storage_dependencies,
             })
         })
     }

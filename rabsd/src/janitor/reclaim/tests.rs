@@ -3,10 +3,14 @@ use super::*;
 use crate::coord::live::{CoordLive, read_live_object, store_blob_with_compression_policy};
 use crate::janitor::store::mount_and_reconcile;
 use crate::test_util::private_tempdir;
-use rabs_cas::blob_store::{DurabilityPolicy, PutLimits, PutOutcome, put_if_absent};
+use rabs_cas::blob_store::{
+    DurabilityPolicy, PackedPutOutcome, PutLimits, PutOutcome, put_if_absent, put_packed_members,
+};
 use rabs_cas::compression_policy::{CpuPressure, ObjectClass};
 use rabs_cas::digest_set::{DigestRequest, digest_set};
-use rabs_cas::metadata_store::{ActionEntryRow, QuarantineScope, digest_key};
+use rabs_cas::metadata_store::{
+    ActionEntryRow, QuarantineScope, RusqliteEngine, SqlEngine, digest_key,
+};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::sync::Arc;
 
@@ -57,6 +61,29 @@ fn put_compressed(cas: &LiveCas, bytes: &[u8]) -> (TypedDigest, PathBuf) {
     assert_eq!(result.storage_profile, DEFLATE_PROFILE_V1);
     let (PutOutcome::Stored { path } | PutOutcome::IdempotentDuplicate { path }) = result.outcome;
     (object, PathBuf::from(path))
+}
+
+fn put_pack(cas: &LiveCas) -> (TypedDigest, TypedDigest, PackedPutOutcome) {
+    let bytes = b"small transcript";
+    let companion = b"small manifest";
+    let member = digest_set(bytes, DigestRequest::default(), None)
+        .unwrap()
+        .atp_content_id;
+    let other = digest_set(companion, DigestRequest::default(), None)
+        .unwrap()
+        .atp_content_id;
+    let mut store = cas.store().lock().unwrap();
+    let packed = put_packed_members(
+        cas.layout(),
+        &mut *store,
+        &[
+            (member.clone(), bytes.as_slice()),
+            (other.clone(), companion.as_slice()),
+        ],
+        DurabilityPolicy::FULL,
+    )
+    .unwrap();
+    (member, other, packed)
 }
 
 fn sweep(collector: &mut Reclaimer, cas: &LiveCas, at: Instant, limit: usize) -> ReclaimReport {
@@ -157,6 +184,105 @@ fn compressed_metadata_is_readable_and_reclaimed_only_after_its_pin_and_grace() 
             .unwrap(),
         vec![vec![SqlValue::Int(bytes.len() as i64)]]
     );
+}
+
+#[test]
+fn a_late_member_pin_protects_real_pack_bytes_then_gc_retires_all_member_locations() {
+    let (_dir, cas) = fixture();
+    let (member, other, packed) = put_pack(&cas);
+    let mut collector = Reclaimer::default();
+    let start = Instant::now();
+    assert_eq!(sweep(&mut collector, &cas, start, 4).observed, 1);
+    cas.store()
+        .lock()
+        .unwrap()
+        .create_pin(83, &member, "pack-gc", "result", None, None, true, "reader")
+        .unwrap();
+    let retained = sweep(&mut collector, &cas, start + Duration::from_secs(100), 4);
+    assert_eq!(retained.unlinked_files, 0);
+    assert_eq!(retained.observed, 0);
+    {
+        let mut store = cas.store().lock().unwrap();
+        assert_eq!(
+            read_live_object(&mut *store, &member, 1024).unwrap(),
+            Some(b"small transcript".to_vec())
+        );
+        store.release_pin(83, "pack-gc").unwrap();
+    }
+    let unpinned = start + Duration::from_secs(200);
+    assert_eq!(sweep(&mut collector, &cas, unpinned, 4).unlinked_files, 0);
+    assert!(Path::new(&packed.pack_path).is_file());
+    let result = sweep(&mut collector, &cas, unpinned + Duration::from_secs(10), 4);
+    assert_eq!(result.unlinked_files, 1);
+    assert_eq!(result.unlinked_bytes, packed.pack_bytes);
+    assert!(!Path::new(&packed.pack_path).exists());
+    let mut store = cas.store().lock().unwrap();
+    for object in [&member, &other, &packed.pack_digest] {
+        assert!(store.object_locations(object).unwrap().is_empty());
+        assert_eq!(
+            store
+                .query(
+                    "SELECT 1 FROM objects WHERE key = ?1",
+                    &[SqlValue::Text(digest_key(object))],
+                )
+                .unwrap()
+                .len(),
+            1,
+            "physical GC must keep logical identity"
+        );
+    }
+    assert!(store.due_gc_tombstones(u64::MAX).unwrap().is_empty());
+}
+
+#[test]
+fn failed_pack_member_retirement_keeps_the_backing_intent_for_recovery() {
+    let (_dir, cas) = fixture();
+    let (member, other, packed) = put_pack(&cas);
+    let location = LocationRef {
+        object_key: digest_key(&packed.pack_digest),
+        store_path: packed.pack_path.clone(),
+    };
+    let mut collector = Reclaimer::default();
+    let start = Instant::now();
+    sweep(&mut collector, &cas, start, 4);
+    {
+        let _store = cas.store().lock().unwrap();
+        let mut engine = RusqliteEngine::open(&cas.cas_root().join("meta.sqlite")).unwrap();
+        engine
+            .execute(
+                "CREATE TRIGGER refuse_member_retirement BEFORE DELETE ON object_locations \
+                 WHEN OLD.encoding = 'pack-v1' BEGIN \
+                 SELECT RAISE(ABORT, 'fixture member retirement'); END",
+                &[],
+            )
+            .unwrap();
+    }
+    let failure = collector
+        .sweep_clock(&cas, Duration::from_secs(10), 4, &|| {
+            start + Duration::from_secs(10)
+        })
+        .unwrap_err();
+    assert!(failure.contains("after 1 unlinks"), "{failure}");
+    assert!(!Path::new(&packed.pack_path).exists());
+    {
+        let mut store = cas.store().lock().unwrap();
+        assert!(has_intent(&mut *store, &location).unwrap());
+        for object in [&member, &other, &packed.pack_digest] {
+            assert_eq!(store.object_locations(object).unwrap().len(), 1);
+        }
+        let mut engine = RusqliteEngine::open(&cas.cas_root().join("meta.sqlite")).unwrap();
+        engine
+            .execute("DROP TRIGGER refuse_member_retirement", &[])
+            .unwrap();
+    }
+    let recovered = sweep(&mut collector, &cas, start + Duration::from_secs(11), 4);
+    assert_eq!(recovered.unlinked_files, 0);
+    assert_eq!(recovered.unlinked_bytes, 0);
+    assert_eq!(recovered.recovered_locations, 1);
+    let mut store = cas.store().lock().unwrap();
+    for object in [&member, &other, &packed.pack_digest] {
+        assert!(store.object_locations(object).unwrap().is_empty());
+    }
 }
 
 #[test]
