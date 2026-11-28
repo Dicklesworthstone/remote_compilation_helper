@@ -305,6 +305,22 @@ pub struct KnownOutput {
     pub digest: TypedDigest,
 }
 
+impl KnownOutput {
+    /// A digest established by a stable read is still valid only for the
+    /// same regular file generation at this subscriber's destination.
+    fn verify_generation(&self) -> Result<(), String> {
+        let metadata = std::fs::symlink_metadata(&self.path)
+            .map_err(|error| format!("installed output {}: {error}", self.path.display()))?;
+        if !metadata.is_file() || FileSig::of(&metadata) != self.sig {
+            return Err(format!(
+                "installed output {} changed during delivery",
+                self.path.display()
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// The materializer has returned, so another writer may already have replaced
 /// an output. A fresh metadata signature alone cannot be paired with the old
 /// committed digest: doing so would poison the edge's file-digest memo and key
@@ -324,6 +340,23 @@ fn known_installed_output(path: &Path, expected: &TypedDigest) -> Result<KnownOu
         sig,
         digest,
     })
+}
+
+/// After early notification, Cargo may already be compiling against the
+/// installed metadata. Require that exact generation through tail delivery.
+fn output_after_metadata(
+    path: &Path,
+    expected: &TypedDigest,
+    head: &[KnownOutput],
+) -> Result<KnownOutput, String> {
+    if let Some(known) = head.iter().find(|output| output.path == path) {
+        if &known.digest != expected {
+            return Err("installed metadata does not match the terminal manifest".into());
+        }
+        known.verify_generation()?;
+        return Ok(known.clone());
+    }
+    known_installed_output(path, expected)
 }
 
 fn committed_output<'a>(
@@ -349,7 +382,7 @@ fn verify_metadata_head(
     plan: &DependencyActionPlan,
     manifest: &CanonicalActionResultManifest,
     files: &[PathBuf],
-) -> Result<(), String> {
+) -> Result<Vec<KnownOutput>, String> {
     let expected_head: std::collections::BTreeMap<_, _> = plan
         .outputs
         .declarations
@@ -362,6 +395,7 @@ fn verify_metadata_head(
         })
         .map(|output| (output.virtual_path.as_bytes(), output_role(output.class)))
         .collect();
+    let mut verified = Vec::new();
     let mut installed_head = std::collections::BTreeMap::new();
     for path in files {
         let committed = committed_output(manifest, path)?;
@@ -373,13 +407,14 @@ fn verify_metadata_head(
             if installed.sig.size() == 0 {
                 return Err("zero-length metadata cannot authorize compiler notification".into());
             }
+            verified.push(installed);
         }
         installed_head.insert(committed.virtual_path.as_bytes(), committed.role);
     }
     if installed_head != expected_head || files.len() != expected_head.len() {
         return Err("metadata notification head outputs are not all installed".into());
     }
-    Ok(())
+    Ok(verified)
 }
 
 /// Register only physically installed nonempty metadata of an eligible
@@ -389,7 +424,7 @@ fn remember_committed_metadata(
     request: &LiveDependencyRequest,
     manifest: &CanonicalActionResultManifest,
     manifest_key: &str,
-    files: &[PathBuf],
+    installed: &[KnownOutput],
     remote: Option<&remote::RemoteValidation>,
 ) -> Result<(), String> {
     if !request.plan.source_kind.is_workspace() && remote.is_none() {
@@ -402,14 +437,7 @@ fn remember_committed_metadata(
             Ok(())
         };
     };
-    let mut installed = Vec::new();
-    for path in files {
-        let output = committed_output(manifest, path)?;
-        if output.role == OutputRole::ProvisionalMetadata {
-            installed.push(known_installed_output(path, &output.object.0)?);
-        }
-    }
-    paths.remember_committed_outputs(coord, request, manifest, manifest_key, &installed, remote)
+    paths.remember_committed_outputs(coord, request, manifest, manifest_key, installed, remote)
 }
 
 fn remember_committed_installation(
@@ -528,6 +556,11 @@ fn finish_installation(
             "dependency inputs changed during installation: {reason}"
         ));
     }
+    for output in &installed {
+        if let Err(reason) = output.verify_generation() {
+            return InstallResult::Fault(reason);
+        }
+    }
     InstallResult::Served {
         transcript,
         installed,
@@ -618,13 +651,14 @@ impl PendingServe {
             None
         };
         let mut metadata_exposed = false;
+        let mut verified_head = Vec::new();
         let outcome = {
             let mut notify = |files: &[PathBuf]| -> Result<(), String> {
                 // Sticky before any verification or callback: the coordinator
                 // has already made metadata visible in the target namespace.
                 metadata_exposed = true;
                 self.verify_inputs()?;
-                verify_metadata_head(&self.request.plan, &self.manifest, files)?;
+                verified_head = verify_metadata_head(&self.request.plan, &self.manifest, files)?;
                 // Recheck the original observations after reading every head
                 // file; no refreshed memo can bless a changed package/input.
                 self.verify_inputs()?;
@@ -633,10 +667,13 @@ impl PendingServe {
                     &self.request,
                     &self.manifest,
                     &self.manifest_key,
-                    files,
+                    &verified_head,
                     self.remote_validation.as_ref(),
                 )?;
                 self.verify_transcript()?;
+                for output in &verified_head {
+                    output.verify_generation()?;
+                }
                 let callback = metadata_ready.as_mut().ok_or("missing metadata receiver")?;
                 callback(&transcript[..prefix_len.ok_or("missing metadata prefix")?])
             };
@@ -664,7 +701,7 @@ impl PendingServe {
                     if committed.role == OutputRole::DepInfo {
                         continue;
                     };
-                    match known_installed_output(path, &committed.object.0) {
+                    match output_after_metadata(path, &committed.object.0, &verified_head) {
                         Ok(output) => installed.push(output),
                         Err(reason) => return install_fault(reason, metadata_exposed),
                     }
@@ -2599,6 +2636,30 @@ mod installed_output_tests {
                 FileSig::of(&std::fs::symlink_metadata(&path).unwrap())
             );
         }
+    }
+
+    #[test]
+    fn exposed_metadata_keeps_its_exact_generation_until_terminal_delivery() {
+        let dir = crate::test_util::private_tempdir();
+        let path = dir.path().join("libfoo.rmeta");
+        std::fs::write(&path, b"metadata").unwrap();
+        let expected = object_id(b"metadata").unwrap();
+        let known = known_installed_output(&path, &expected).unwrap();
+        let head = std::slice::from_ref(&known);
+        assert_eq!(
+            output_after_metadata(&path, &expected, head).unwrap().sig,
+            known.sig
+        );
+        assert!(output_after_metadata(&path, &object_id(b"other").unwrap(), head).is_err());
+
+        // An identical independent replacement could pass a fresh hash, but
+        // Cargo's early notification concerned the original installed inode.
+        let replacement = dir.path().join("replacement");
+        std::fs::write(&replacement, b"metadata").unwrap();
+        std::fs::rename(replacement, &path).unwrap();
+        assert!(known.verify_generation().is_err());
+        assert!(output_after_metadata(&path, &expected, head).is_err());
+        assert!(output_after_metadata(&path, &expected, &[]).is_ok());
     }
 
     #[test]

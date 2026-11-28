@@ -14,7 +14,7 @@ use super::{
     LiveDependencyKey, LiveDependencyLane, LiveDependencyRequest, MAX_TRANSCRIPT_BYTES,
     MetadataReadyCallback, Path, PathBuf, ServeError, ServeOutcome, ToolchainGuard, TypedDigest,
     WorkerSessionOffer, canonicalize_compiler_transcript, committed_output, install_fault,
-    known_installed_output, metadata_replay_prefix_len, now_micros, read_stable,
+    metadata_replay_prefix_len, now_micros, output_after_metadata, read_stable,
     render_compiler_transcript, verify_metadata_head,
 };
 use crate::coord::live::RequestOwnedInstallError;
@@ -2970,12 +2970,13 @@ impl PendingRemoteInstall {
         };
         let published = matches!(&self.result, RemoteInstallAuthority::Published);
         let mut metadata_exposed = false;
+        let mut verified_head = Vec::new();
         let mut notify = |files: &[PathBuf]| -> Result<(), String> {
             // The complete reserved head is already visible, even if an
             // input check or the exact wrapper acknowledgment subsequently fails.
             metadata_exposed = true;
             verify_request(request)?;
-            verify_metadata_head(plan, &self.output.manifest, files)?;
+            verified_head = verify_metadata_head(plan, &self.output.manifest, files)?;
             self.validation.verify(request)?;
             verify_request(request)?;
             if published {
@@ -2984,9 +2985,12 @@ impl PendingRemoteInstall {
                     request,
                     &self.output.manifest,
                     &self.output.manifest_key,
-                    files,
+                    &verified_head,
                     Some(&self.validation),
                 )?;
+            }
+            for output in &verified_head {
+                output.verify_generation()?;
             }
             let callback = metadata_ready.as_mut().ok_or("missing metadata receiver")?;
             callback(&transcript[..prefix_len.ok_or("missing metadata prefix")?])
@@ -3054,7 +3058,7 @@ impl PendingRemoteInstall {
                         Err(reason) => return install_fault(reason, metadata_exposed),
                     };
                     if output.role != OutputRole::DepInfo {
-                        match known_installed_output(&path, &output.object.0) {
+                        match output_after_metadata(&path, &output.object.0, &verified_head) {
                             Ok(output) => installed.push(output),
                             Err(reason) => return install_fault(reason, metadata_exposed),
                         }
