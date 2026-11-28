@@ -122,3 +122,64 @@ fn binary_inspect_stratify_and_pair_emit_valid_json() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[cfg(unix)]
+#[test]
+fn pair_isolates_stock_and_selects_the_candidate_daemon() {
+    let output = Command::new(replay_bin())
+        .args([
+            "pair",
+            "--workdir",
+            ".",
+            "--iterations",
+            "2",
+            "--rabs-wrap",
+            "/candidate/wrap",
+            "--rabs-socket",
+            "/candidate/socket",
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            r#"test -z "$RUSTC_WORKSPACE_WRAPPER" || exit 1
+               case "$RUSTC_WRAPPER" in
+                 "") test -z "${RABS_SOCKET_PATH+x}" ;;
+                 /candidate/wrap) test "$RABS_SOCKET_PATH" = /candidate/socket ;;
+                 *) exit 1 ;;
+               esac || exit 1
+               printf '%s' "$RUSTC_WRAPPER""#,
+        ])
+        .env("RUSTC_WRAPPER", "/inherited/wrap")
+        .env("RUSTC_WORKSPACE_WRAPPER", "/inherited/workspace-wrap")
+        .env("RABS_SOCKET_PATH", "/inherited/socket")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["aa_mode"], false);
+    for row in report["iterations"].as_array().unwrap() {
+        assert_eq!(row["baseline_outcome"], "exited(0)");
+        assert_eq!(row["candidate_outcome"], "exited(0)");
+        // Different stdout proves the two arms actually took different branches.
+        assert_eq!(row["diverged"], true);
+    }
+}
+
+#[test]
+fn pair_requires_the_measurement_command_to_run() {
+    let output = Command::new(replay_bin())
+        .args([
+            "pair",
+            "--workdir",
+            ".",
+            "--aa-check",
+            "--json",
+            "--",
+            "./nonexistent-benchmark-program",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("could not run stock arm"));
+}

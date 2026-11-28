@@ -67,7 +67,7 @@ pub enum ReplayCliCommand {
         workdir: PathBuf,
         /// Optional path to `rabs-wrap` (sets `RUSTC_WRAPPER` on candidate runs).
         rabs_wrap: Option<PathBuf>,
-        /// Optional daemon socket path (sets `RABS_SOCKET` on candidate runs).
+        /// Optional daemon socket path (sets `RABS_SOCKET_PATH` on candidate runs).
         rabs_socket: Option<PathBuf>,
         /// Number of paired iterations (1..=50).
         iterations: usize,
@@ -956,55 +956,45 @@ fn run_one_arm(
     target_dir: &Path,
     rabs_wrap: Option<&Path>,
     rabs_socket: Option<&Path>,
-) -> PathObservation {
+) -> Result<PathObservation, String> {
     let started = Instant::now();
     let mut cmd = Command::new(&command[0]);
     cmd.args(&command[1..])
         .current_dir(workdir)
         .env("CARGO_TARGET_DIR", target_dir)
         .env("CARGO_INCREMENTAL", "0");
-    if let Some(wrap) = rabs_wrap {
-        cmd.env("RUSTC_WRAPPER", wrap);
-    } else {
-        cmd.env_remove("RUSTC_WRAPPER");
-    }
+    // Cargo treats an empty override as an explicit request to disable a
+    // wrapper configured in .cargo/config.toml. Removing the variable alone
+    // can silently benchmark the configured wrapper on the stock arm.
+    cmd.env("RUSTC_WRAPPER", rabs_wrap.unwrap_or(Path::new("")))
+        .env("RUSTC_WORKSPACE_WRAPPER", "");
     if let Some(socket) = rabs_socket {
-        cmd.env("RABS_SOCKET", socket);
-    } else {
-        cmd.env_remove("RABS_SOCKET");
+        cmd.env("RABS_SOCKET_PATH", socket);
+    } else if rabs_wrap.is_none() {
+        cmd.env_remove("RABS_SOCKET_PATH");
     }
-    let output = cmd.output();
+    let output = cmd
+        .output()
+        .map_err(|error| format!("could not run {path_name} arm `{}`: {error}", command[0]))?;
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    match output {
-        Ok(output) => {
-            #[cfg(unix)]
-            let outcome = {
-                use std::os::unix::process::ExitStatusExt;
-                output.status.code().map_or_else(
-                    || NormalizedOutcome::Signaled(output.status.signal().unwrap_or(0)),
-                    NormalizedOutcome::Exited,
-                )
-            };
-            #[cfg(not(unix))]
-            let outcome = NormalizedOutcome::Exited(output.status.code().unwrap_or(-1));
-            PathObservation {
-                path_name: path_name.to_owned(),
-                availability: Availability::Executed,
-                outcome: Some(outcome),
-                stdout_digest: correlation_hash(&output.stdout),
-                stderr_digest: correlation_hash(&output.stderr),
-                duration_ms,
-            }
-        }
-        Err(_) => PathObservation {
-            path_name: path_name.to_owned(),
-            availability: Availability::Unavailable,
-            outcome: None,
-            stdout_digest: 0,
-            stderr_digest: 0,
-            duration_ms,
-        },
-    }
+    #[cfg(unix)]
+    let outcome = {
+        use std::os::unix::process::ExitStatusExt;
+        output.status.code().map_or_else(
+            || NormalizedOutcome::Signaled(output.status.signal().unwrap_or(0)),
+            NormalizedOutcome::Exited,
+        )
+    };
+    #[cfg(not(unix))]
+    let outcome = NormalizedOutcome::Exited(output.status.code().unwrap_or(-1));
+    Ok(PathObservation {
+        path_name: path_name.to_owned(),
+        availability: Availability::Executed,
+        outcome: Some(outcome),
+        stdout_digest: correlation_hash(&output.stdout),
+        stderr_digest: correlation_hash(&output.stderr),
+        duration_ms,
+    })
 }
 
 fn spread_pct(durations: &[u64]) -> u64 {
@@ -1021,7 +1011,7 @@ fn spread_pct(durations: &[u64]) -> u64 {
 /// per-iteration target directories and parity/noise-floor verification.
 ///
 /// # Errors
-/// Invalid workdir, missing command, or scratch directory creation failures.
+/// Invalid arguments, scratch directory creation failures, or a command that cannot run.
 pub fn run_pair_benchmark(
     workdir: &Path,
     rabs_wrap: Option<&Path>,
@@ -1035,6 +1025,12 @@ pub fn run_pair_benchmark(
     }
     if command.is_empty() {
         return Err("command must not be empty".to_owned());
+    }
+    if !(1..=50).contains(&iterations) {
+        return Err("iterations must be between 1 and 50".to_owned());
+    }
+    if !aa_check && rabs_socket.is_some() && rabs_wrap.is_none() {
+        return Err("--rabs-socket requires --rabs-wrap".to_owned());
     }
     let effective_aa = aa_check || rabs_wrap.is_none();
     let cand_wrap = if effective_aa { None } else { rabs_wrap };
@@ -1056,7 +1052,7 @@ pub fn run_pair_benchmark(
         let cand_scratch = ScratchDir::create("cand")?;
         let stock_first = idx.is_multiple_of(2);
         let (base_obs, cand_obs) = if stock_first {
-            let base = run_one_arm("stock", workdir, command, &base_scratch.path, None, None);
+            let base = run_one_arm("stock", workdir, command, &base_scratch.path, None, None)?;
             let cand = run_one_arm(
                 cand_name,
                 workdir,
@@ -1064,7 +1060,7 @@ pub fn run_pair_benchmark(
                 &cand_scratch.path,
                 cand_wrap,
                 cand_socket,
-            );
+            )?;
             (base, cand)
         } else {
             let cand = run_one_arm(
@@ -1074,8 +1070,8 @@ pub fn run_pair_benchmark(
                 &cand_scratch.path,
                 cand_wrap,
                 cand_socket,
-            );
-            let base = run_one_arm("stock", workdir, command, &base_scratch.path, None, None);
+            )?;
+            let base = run_one_arm("stock", workdir, command, &base_scratch.path, None, None)?;
             (base, cand)
         };
         let invocation = ReplayCommand {
