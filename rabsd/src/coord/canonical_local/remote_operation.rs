@@ -311,6 +311,17 @@ pub(super) struct RemoteOperationOwner {
 }
 
 impl RemoteOperationOwner {
+    #[cfg(test)]
+    pub(super) fn from_test_thread(
+        stopped: Arc<AtomicBool>,
+        thread: JoinHandle<io::Result<RemoteOperationOutcome>>,
+    ) -> Self {
+        Self {
+            stopped,
+            thread: Some(thread),
+        }
+    }
+
     pub(super) fn finished(&self) -> bool {
         self.thread.as_ref().is_none_or(JoinHandle::is_finished)
     }

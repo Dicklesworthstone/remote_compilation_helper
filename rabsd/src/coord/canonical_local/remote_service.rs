@@ -2145,6 +2145,301 @@ mod tests {
         assert!(admissions.enqueue().unwrap().try_start().unwrap().is_some());
     }
 
+    #[test]
+    fn outbound_backpressure_cancellation_drains_attached_operation_without_replay() {
+        /// Only transport readiness is scripted. The coordinator, attachment,
+        /// diagnostic frontier, operation owner and admission are production
+        /// implementations; this does not qualify TLS or compiler execution.
+        struct BackpressuredProgress {
+            poll: Vec<u8>,
+            polls_read: usize,
+            input_offset: usize,
+            terminal: Option<Vec<u8>>,
+            progress_records: usize,
+            remaining: usize,
+            partial: bool,
+            output: Arc<Mutex<Vec<u8>>>,
+            attempts: Arc<Mutex<Vec<Value>>>,
+        }
+
+        impl AsyncRead for BackpressuredProgress {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                output: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                let peer = self.get_mut();
+                let bytes = if peer.polls_read < 2 {
+                    // The second ordinary poll can arrive only while the
+                    // first Progress has a partially accepted outbound frame.
+                    if peer.polls_read == 1 && peer.progress_records == 0 {
+                        return Poll::Pending;
+                    }
+                    &peer.poll
+                } else {
+                    if peer.progress_records < 2 || !peer.partial {
+                        return Poll::Pending;
+                    }
+                    let Some(terminal) = &peer.terminal else {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::ConnectionReset,
+                            "connection lost during the second progress record",
+                        )));
+                    };
+                    terminal
+                };
+                let count = output
+                    .remaining()
+                    .min(3)
+                    .min(bytes.len() - peer.input_offset);
+                output.put_slice(&bytes[peer.input_offset..peer.input_offset + count]);
+                peer.input_offset += count;
+                if peer.polls_read < 2 && peer.input_offset == peer.poll.len() {
+                    peer.polls_read += 1;
+                    peer.input_offset = 0;
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl AsyncWrite for BackpressuredProgress {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                bytes: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                let peer = self.get_mut();
+                if peer.remaining == 0 {
+                    let message: Value = serde_json::from_slice(bytes).unwrap();
+                    if message["kind"] == "progress" {
+                        peer.progress_records += 1;
+                    }
+                    peer.attempts.lock().unwrap().push(message);
+                    peer.remaining = bytes.len();
+                    peer.partial = false;
+                }
+                if peer.partial
+                    && (peer.progress_records == 2
+                        || (peer.progress_records == 1 && peer.polls_read < 2))
+                {
+                    return Poll::Pending;
+                }
+                let count = if peer.progress_records != 0 && !peer.partial {
+                    bytes.len().min(5)
+                } else {
+                    bytes.len()
+                };
+                peer.output
+                    .lock()
+                    .unwrap()
+                    .extend_from_slice(&bytes[..count]);
+                peer.remaining -= count;
+                peer.partial = peer.remaining != 0;
+                Poll::Ready(Ok(count))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                self.poll_flush(cx)
+            }
+        }
+
+        let state = crate::test_util::private_tempdir();
+        let runtime = SharedRuntime::start_with_remote(
+            state.path(),
+            ReleaseAuthorizationMode::Advisory,
+            "backpressured-attachment-test".into(),
+            1,
+            1,
+            |_| Ok(None),
+        )
+        .unwrap();
+        let authority = runtime.coord.authority().unwrap();
+        for (terminal, expected) in [
+            (Some(Message::Cancel {}), io::ErrorKind::Interrupted),
+            (
+                Some(Message::Failure {
+                    message: "client cannot retain more output".into(),
+                }),
+                io::ErrorKind::InvalidData,
+            ),
+            (None, io::ErrorKind::ConnectionReset),
+        ] {
+            let transport_failure = terminal.is_none();
+            let operations = Registry::new(authority.clone(), 1, Duration::from_secs(60)).unwrap();
+            let admissions = OperationAdmissions::new(1, 1);
+            let admission = admissions.enqueue().unwrap().try_start().unwrap().unwrap();
+            let mut waiting = admissions.enqueue().unwrap();
+            assert!(waiting.try_start().unwrap().is_none());
+            let stopped = Arc::new(AtomicBool::new(false));
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let reservation = operations
+                .reserve([1; 32], Arc::clone(&stopped), deadline, Instant::now())
+                .unwrap();
+            let token = reservation.token().clone();
+            let operation_stop = reservation.operation_stop();
+            let joined = Arc::new(AtomicBool::new(false));
+            let child_stop = Arc::clone(&operation_stop);
+            let child_joined = Arc::clone(&joined);
+            let operation = remote_operation::RemoteOperationOwner::from_test_thread(
+                Arc::clone(&operation_stop),
+                std::thread::spawn(move || {
+                    let exit_deadline = Instant::now() + Duration::from_secs(5);
+                    while !child_stop.load(Ordering::Acquire) {
+                        assert!(
+                            Instant::now() < exit_deadline,
+                            "operation was not cancelled"
+                        );
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    child_joined.store(true, Ordering::Release);
+                    Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "cancelled owned operation writer",
+                    ))
+                }),
+            );
+            let owner = Arc::new(crate::test_util::private_tempdir());
+            let stdout = output_file(owner.path(), "stdout").unwrap();
+            let diagnostic = b"one retained diagnostic\n";
+            stdout.write_all_at(diagnostic, 0).unwrap();
+            let stderr = output_file(owner.path(), "stderr").unwrap();
+            let operation = reservation
+                .activate(
+                    RemoteBuild {
+                        operation: Some(operation),
+                        outcome: None,
+                        target: None,
+                        stdout,
+                        stderr,
+                        diagnostics: DiagnosticFrontier::default(),
+                        delivery_deadline: None,
+                        commit_authorized: false,
+                        _owner: owner,
+                        _admission: admission,
+                    },
+                    deadline,
+                    Instant::now(),
+                )
+                .unwrap();
+            let output = Arc::new(Mutex::new(Vec::new()));
+            let attempts = Arc::new(Mutex::new(Vec::new()));
+            let mut wire = Wire::new(BackpressuredProgress {
+                poll: record(&Message::Poll {}),
+                polls_read: 0,
+                input_offset: 0,
+                terminal: terminal.as_ref().map(record),
+                progress_records: 0,
+                remaining: 0,
+                partial: false,
+                output: Arc::clone(&output),
+                attempts: Arc::clone(&attempts),
+            });
+            let error = ready(serve_attachment(
+                &mut wire,
+                &runtime,
+                operation,
+                &stopped,
+                (0, 0),
+            ))
+            .unwrap_err();
+            assert_eq!(error.kind(), expected);
+            assert_eq!(wire.can_resume_after(&error), transport_failure);
+            assert!(!stopped.load(Ordering::Acquire));
+            let attempted = attempts.lock().unwrap();
+            assert_eq!(attempted.len(), 3);
+            assert_eq!(attempted[0]["kind"], "accepted");
+            assert_eq!(attempted[1]["kind"], "progress");
+            assert_eq!(attempted[1]["stdout"]["offset"], 0);
+            assert_eq!(attempted[1]["stdout"]["bytes"], encode_hex(diagnostic));
+            assert_eq!(attempted[2]["kind"], "progress");
+            assert_eq!(attempted[2]["stdout"]["offset"], diagnostic.len());
+            assert_eq!(attempted[2]["stdout"]["bytes"], "");
+            // Compare decoded complete records because serde_json::Value uses
+            // a different field ordering from the typed wire declaration.
+            let bytes = output.lock().unwrap();
+            let mut records = bytes.split(|byte| *byte == b'\n');
+            assert_eq!(
+                serde_json::from_slice::<Value>(records.next().unwrap()).unwrap(),
+                attempted[0]
+            );
+            assert_eq!(
+                serde_json::from_slice::<Value>(records.next().unwrap()).unwrap(),
+                attempted[1]
+            );
+            assert_eq!(records.next().unwrap().len(), 5);
+            assert!(records.next().is_none());
+            drop(bytes);
+            drop(attempted);
+
+            if transport_failure {
+                assert!(!operation_stop.load(Ordering::Acquire));
+                assert!(!joined.load(Ordering::Acquire));
+                assert!(waiting.try_start().unwrap().is_none());
+                let resumed_stop = Arc::new(AtomicBool::new(false));
+                let Claim::Attached(resumed) = operations
+                    .claim(
+                        &authority,
+                        [1; 32],
+                        &token,
+                        Arc::clone(&resumed_stop),
+                        Instant::now(),
+                    )
+                    .unwrap()
+                else {
+                    panic!("transport loss must retain exactly the existing operation");
+                };
+                assert!(Arc::ptr_eq(&resumed.operation_stop(), &operation_stop));
+                let peer = AdmissionPeer::new(
+                    [record(&Message::Poll {}), record(&Message::Cancel {})].concat(),
+                );
+                let resumed_output = Arc::clone(&peer.output);
+                let mut resumed_wire = Wire::new(peer);
+                let error = ready(serve_attachment(
+                    &mut resumed_wire,
+                    &runtime,
+                    resumed,
+                    &resumed_stop,
+                    (diagnostic.len() as u64, 0),
+                ))
+                .unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+                assert!(!resumed_wire.can_resume_after(&error));
+                let resumed_messages = messages(&resumed_output);
+                assert_eq!(resumed_messages.len(), 2);
+                assert_eq!(resumed_messages[0]["kind"], "accepted");
+                assert_eq!(resumed_messages[1]["stdout"]["offset"], diagnostic.len());
+                assert_eq!(resumed_messages[1]["stdout"]["bytes"], "");
+            }
+            // Peer terminal records must reach actual cancellation and join,
+            // release the service slot and make the old token non-resumable.
+            assert!(operation_stop.load(Ordering::Acquire));
+            assert!(joined.load(Ordering::Acquire));
+            assert!(
+                operations
+                    .claim(
+                        &authority,
+                        [1; 32],
+                        &token,
+                        Arc::new(AtomicBool::new(false)),
+                        Instant::now(),
+                    )
+                    .is_err()
+            );
+            drop(
+                waiting
+                    .try_start()
+                    .unwrap()
+                    .expect("joined owner released admission"),
+            );
+            assert!(admissions.enqueue().unwrap().try_start().unwrap().is_some());
+        }
+        runtime.shutdown().unwrap();
+    }
+
     /// An explicitly scripted transport, not a TLS/compiler substitute. Tests
     /// exercise the production queue's frame handling and permit ownership.
     struct AdmissionPeer {

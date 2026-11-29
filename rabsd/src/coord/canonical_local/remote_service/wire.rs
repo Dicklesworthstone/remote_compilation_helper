@@ -7,7 +7,7 @@
 
 use super::super::remote_artifacts::ArtifactPrefix;
 use super::super::remote_operation::RemoteOperationSettings;
-use asupersync::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf};
 use rabs_asupersync::worker_transport::{MAX_JSON_RECORD, runtime_transport_now};
 use rabs_protocol::durable_ids::BuildOperationId;
 use rabs_protocol::raw_bytes::encode_hex;
@@ -28,12 +28,13 @@ use rabs_sandbox::toolchain_transfer::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
 use std::fmt;
 use std::future::{Future, poll_fn};
 use std::io;
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::Poll;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 pub(super) const VERSION: &str = "canonical-compile-remote-v1";
@@ -60,6 +61,11 @@ pub(super) const ADMISSION_POLL: Duration = Duration::from_millis(100);
 pub(super) const RESUME_GRACE: Duration = Duration::from_secs(60);
 const CANCELLATION_POLL: Duration = Duration::from_millis(100);
 const READS_BEFORE_YIELD: usize = 32;
+// Both directions send at most four data records before a window boundary.
+// Leave room for that boundary and ordinary replies without allowing a peer
+// to turn a blocked writer into an unbounded second receive queue.
+const MAX_DEFERRED_RECORDS: usize = 8;
+const MAX_DEFERRED_BYTES: usize = 2 * MAX_JSON_RECORD;
 
 pub(super) fn invalid(detail: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, detail.into())
@@ -1246,6 +1252,8 @@ impl Message {
 pub(super) struct Wire<S> {
     stream: S,
     buffered: Vec<u8>,
+    deferred: VecDeque<(Message, usize)>,
+    deferred_bytes: usize,
     failed: bool,
 }
 
@@ -1254,6 +1262,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
         Self {
             stream,
             buffered: Vec::new(),
+            deferred: VecDeque::new(),
+            deferred_bytes: 0,
             failed: false,
         }
     }
@@ -1292,10 +1302,74 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
             )?;
             bytes.push(b'\n');
             let write_deadline = deadline.min(Instant::now() + IO_BUDGET);
-            controlled_future(stopped, write_deadline, async {
-                self.stream.write_all(&bytes).await?;
-                self.stream.flush().await
-            })
+            let mut offset = 0;
+            let mut scanned = 0;
+            controlled_future(
+                stopped,
+                write_deadline,
+                poll_fn(|cx| {
+                    for _ in 0..READS_BEFORE_YIELD {
+                        checkpoint(stopped, write_deadline)?;
+                        // An accepted prefix is never written twice. Try output
+                        // again after each incoming record so readable traffic
+                        // cannot starve a writer that has regained capacity.
+                        if offset < bytes.len() {
+                            match Pin::new(&mut self.stream).poll_write(cx, &bytes[offset..]) {
+                                Poll::Ready(Ok(0)) => {
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::WriteZero,
+                                        "remote record write made no progress",
+                                    )));
+                                }
+                                Poll::Ready(Ok(count)) => {
+                                    require(
+                                        count <= bytes.len() - offset,
+                                        "invalid remote write progress",
+                                    )?;
+                                    offset += count;
+                                    continue;
+                                }
+                                Poll::Ready(Err(error))
+                                    if error.kind() == io::ErrorKind::Interrupted =>
+                                {
+                                    continue;
+                                }
+                                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                                Poll::Pending => {}
+                            }
+                        } else {
+                            match Pin::new(&mut self.stream).poll_flush(cx) {
+                                Poll::Ready(result) => return Poll::Ready(result),
+                                Poll::Pending => {}
+                            }
+                        }
+
+                        // A peer can stop reading our bulk/progress bytes while
+                        // sending cancellation. Read it now: waiting for the write
+                        // timeout would detach this operation as a resumable I/O
+                        // failure instead of cancelling and joining its execution.
+                        // No response is appended to an incomplete outbound frame.
+                        match poll_record(&mut self.stream, &mut self.buffered, &mut scanned, cx) {
+                            Poll::Ready(Ok((message, size))) => {
+                                let message = peer_message(message)?;
+                                require(
+                                    self.deferred.len() < MAX_DEFERRED_RECORDS
+                                        && size
+                                            <= MAX_DEFERRED_BYTES
+                                                .saturating_sub(self.deferred_bytes),
+                                    "remote pending-write input queue exceeds its bound",
+                                )?;
+                                self.deferred_bytes += size;
+                                self.deferred.push_back((message, size));
+                            }
+                            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                            Poll::Pending => return Poll::Pending,
+                        }
+                    }
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }),
+            )
             .await
         }
         .await;
@@ -1329,29 +1403,41 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
             "remote connection is terminal after an I/O failure",
         )?;
         let result = async {
-            let message = controlled_future(
-                stopped,
-                deadline,
-                read_record(&mut self.stream, &mut self.buffered),
-            )
-            .await?;
-            match message {
-                Message::Failure { message } => Err(invalid(format!(
-                    "remote canonical service: {}",
-                    message.chars().take(4096).collect::<String>()
-                ))),
-                Message::Cancel {} => Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "remote client cancelled its operation",
-                )),
-                message => Ok(message),
-            }
+            checkpoint(stopped, deadline)?;
+            let message = if let Some((message, size)) = self.deferred.pop_front() {
+                self.deferred_bytes -= size;
+                message
+            } else {
+                controlled_future(
+                    stopped,
+                    deadline,
+                    read_record(&mut self.stream, &mut self.buffered),
+                )
+                .await?
+            };
+            let message = peer_message(message)?;
+            checkpoint(stopped, deadline)?;
+            Ok(message)
         }
         .await;
         if result.is_err() {
             self.failed = true;
         }
         result
+    }
+}
+
+fn peer_message(message: Message) -> io::Result<Message> {
+    match message {
+        Message::Failure { message } => Err(invalid(format!(
+            "remote canonical service: {}",
+            message.chars().take(4096).collect::<String>()
+        ))),
+        Message::Cancel {} => Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "remote client cancelled its operation",
+        )),
+        message => Ok(message),
     }
 }
 
@@ -1394,12 +1480,25 @@ async fn read_record<S: AsyncRead + Unpin>(
     buffered: &mut Vec<u8>,
 ) -> io::Result<Message> {
     let mut scanned = 0;
-    // Heap, not the future's state: read_record nests in every receive loop.
-    let mut chunk = vec![0_u8; 16 * 1024];
-    let mut reads = 0;
-    loop {
-        if let Some(offset) = buffered[scanned..].iter().position(|byte| *byte == b'\n') {
-            let end = scanned + offset;
+    poll_fn(|cx| poll_record(stream, buffered, &mut scanned, cx))
+        .await
+        .map(|(message, _)| message)
+}
+
+/// The caller retains both the byte buffer and scan offset across polls. This
+/// permits the same socket to make inbound progress while an outbound write is
+/// pending without dropping a partial record or repeatedly scanning its prefix.
+fn poll_record<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    buffered: &mut Vec<u8>,
+    scanned: &mut usize,
+    cx: &mut Context<'_>,
+) -> Poll<io::Result<(Message, usize)>> {
+    // Stack-local, never retained in the async future's state.
+    let mut chunk = [0_u8; 16 * 1024];
+    for _ in 0..READS_BEFORE_YIELD {
+        if let Some(offset) = buffered[*scanned..].iter().position(|byte| *byte == b'\n') {
+            let end = *scanned + offset;
             require(
                 end <= MAX_JSON_RECORD,
                 "remote record exceeds its ATP bound",
@@ -1407,40 +1506,32 @@ async fn read_record<S: AsyncRead + Unpin>(
             let message = serde_json::from_slice(&buffered[..end])
                 .map_err(|error| invalid(error.to_string()))?;
             buffered.drain(..=end);
-            return Ok(message);
+            *scanned = 0;
+            return Poll::Ready(Ok((message, end)));
         }
         require(
             buffered.len() <= MAX_JSON_RECORD,
             "remote record exceeds its ATP bound",
         )?;
-        scanned = buffered.len();
+        *scanned = buffered.len();
         let capacity = chunk.len().min(MAX_JSON_RECORD + 1 - buffered.len());
-        let count = stream.read(&mut chunk[..capacity]).await?;
-        if count == 0 {
-            return Err(io::Error::new(
+        let mut read = ReadBuf::new(&mut chunk[..capacity]);
+        match Pin::new(&mut *stream).poll_read(cx, &mut read) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+            Poll::Pending => return Poll::Pending,
+        }
+        if read.filled().is_empty() {
+            return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "remote connection ended without a terminal receipt",
-            ));
+            )));
         }
-        buffered.extend_from_slice(&chunk[..count]);
-        reads += 1;
-        if reads == READS_BEFORE_YIELD {
-            reads = 0;
-            // A continuously ready socket must return to the owning poll so
-            // its deadline and cancellation win over more buffered input.
-            let mut yielded = false;
-            poll_fn(|cx| {
-                if yielded {
-                    Poll::Ready(())
-                } else {
-                    yielded = true;
-                    cx.waker().wake_by_ref();
-                    Poll::Pending
-                }
-            })
-            .await;
-        }
+        buffered.extend_from_slice(read.filled());
     }
+    // A continuously ready socket still yields to cancellation and deadlines.
+    cx.waker().wake_by_ref();
+    Poll::Pending
 }
 
 /// Both directions acknowledge exact cumulative counts after at most four
@@ -1818,6 +1909,8 @@ mod tests {
         output: Vec<u8>,
         write_gate: Option<Arc<AtomicBool>>,
         write_prefix: usize,
+        flush_gate: Option<Arc<AtomicBool>>,
+        release_on_read: Option<Arc<AtomicBool>>,
     }
 
     impl MemoryStream {
@@ -1831,6 +1924,8 @@ mod tests {
                 output: Vec::new(),
                 write_gate: None,
                 write_prefix: usize::MAX,
+                flush_gate: None,
+                release_on_read: None,
             }
         }
     }
@@ -1854,6 +1949,11 @@ mod tests {
                 .min(stream.input.len() - stream.offset);
             output.put_slice(&stream.input[stream.offset..stream.offset + count]);
             stream.offset += count;
+            if count != 0
+                && let Some(gate) = &stream.release_on_read
+            {
+                gate.store(true, Ordering::Release);
+            }
             Poll::Ready(Ok(()))
         }
     }
@@ -1883,7 +1983,15 @@ mod tests {
         }
 
         fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
+            if self
+                .flush_gate
+                .as_ref()
+                .is_some_and(|open| !open.load(Ordering::Acquire))
+            {
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(()))
+            }
         }
 
         fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -2176,6 +2284,9 @@ mod tests {
                 release.store(true, Ordering::Release);
             });
             let mut stream = MemoryStream::new(Vec::new(), 3);
+            // This is a quiet duplex peer, not a peer that has closed its
+            // sending direction. Pending output now observes real EOF.
+            stream.eof = false;
             stream.write_gate = Some(gate);
             stream.write_prefix = 5;
             let mut wire = Wire::new(stream);
@@ -2224,6 +2335,284 @@ mod tests {
                 } else {
                     assert_eq!(wire.buffered, prefix);
                 }
+            }
+        });
+    }
+
+    #[test]
+    fn peer_cancel_and_failure_interrupt_backpressured_output_without_replay() {
+        native_timer_test(async {
+            for flushing in [false, true] {
+                for (terminal, expected) in [
+                    (record(&Message::Cancel {}), io::ErrorKind::Interrupted),
+                    (
+                        record(&Message::Failure {
+                            message: "client cannot receive its artifacts".into(),
+                        }),
+                        io::ErrorKind::InvalidData,
+                    ),
+                    (b"{malformed}\n".to_vec(), io::ErrorKind::InvalidData),
+                ] {
+                    // An already received ordinary reply stays ordered, but
+                    // cannot hide the stop that follows while output is blocked.
+                    let mut input = record(&Message::Window { count: 4 });
+                    input.extend(terminal);
+                    let gate = Arc::new(AtomicBool::new(false));
+                    let mut stream = MemoryStream::new(input, 3);
+                    stream.eof = false;
+                    if flushing {
+                        stream.flush_gate = Some(Arc::clone(&gate));
+                    } else {
+                        stream.write_gate = Some(Arc::clone(&gate));
+                        stream.write_prefix = 7;
+                    }
+                    let mut wire = Wire::new(stream);
+                    let stopped = AtomicBool::new(false);
+                    let deadline = Instant::now() + Duration::from_secs(60);
+                    let outgoing = Message::ArtifactChunk {
+                        chunk: Chunk::new("output.rlib", 0, b"verified artifact bytes").unwrap(),
+                    };
+                    let error = wire.send(&outgoing, &stopped, deadline).await.unwrap_err();
+                    assert_eq!(error.kind(), expected);
+                    assert!(!wire.can_resume_after(&error));
+                    assert!(wire.failed);
+                    assert_eq!(wire.deferred.len(), 1);
+                    let complete = record(&outgoing);
+                    let sent = wire.stream.output.clone();
+                    assert_eq!(sent, complete[..if flushing { complete.len() } else { 7 }]);
+
+                    let reads = wire.stream.reads.load(Ordering::Relaxed);
+                    gate.store(true, Ordering::Release);
+                    assert!(
+                        wire.send(
+                            &Message::Failure {
+                                message: "cancelled".into(),
+                            },
+                            &stopped,
+                            deadline,
+                        )
+                        .await
+                        .is_err()
+                    );
+                    assert!(wire.receive(&stopped, deadline).await.is_err());
+                    assert_eq!(wire.stream.output, sent);
+                    assert_eq!(wire.stream.reads.load(Ordering::Relaxed), reads);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn backpressured_send_preserves_ordinary_record_order_and_partial_tail() {
+        native_timer_test(async {
+            for flushing in [false, true] {
+                let incoming = [
+                    Message::Window { count: 4 },
+                    Message::Progress {
+                        stdout: Output {
+                            offset: 5,
+                            bytes: "00ff".into(),
+                        },
+                        stderr: Output {
+                            offset: 7,
+                            bytes: "ab12".into(),
+                        },
+                    },
+                    Message::ArtifactEnd {},
+                    Message::Poll {},
+                ];
+                let mut input: Vec<u8> = incoming.iter().flat_map(record).collect();
+                let tail = br#"{"kind":"#;
+                input.extend(tail);
+                let gate = Arc::new(AtomicBool::new(false));
+                let mut stream = MemoryStream::new(input, 17);
+                stream.eof = false;
+                if flushing {
+                    stream.flush_gate = Some(Arc::clone(&gate));
+                } else {
+                    stream.write_gate = Some(Arc::clone(&gate));
+                    stream.write_prefix = 5;
+                }
+                let mut wire = Wire::new(stream);
+                let stopped = AtomicBool::new(false);
+                let deadline = Instant::now() + Duration::from_secs(1);
+                let outgoing = Message::WindowEnd { count: 8 };
+                {
+                    let mut sending = pin!(wire.send(&outgoing, &stopped, deadline));
+                    let pending = poll_fn(|cx| Poll::Ready(sending.as_mut().poll(cx))).await;
+                    assert!(pending.is_pending());
+                    gate.store(true, Ordering::Release);
+                    sending.await.unwrap();
+                }
+                assert_eq!(wire.stream.output, record(&outgoing));
+                assert_eq!(wire.deferred.len(), incoming.len());
+                assert_eq!(wire.buffered, tail);
+                let expected_debt: usize = incoming
+                    .iter()
+                    .map(|message| record(message).len() - 1)
+                    .sum();
+                assert_eq!(wire.deferred_bytes, expected_debt);
+                let reads = wire.stream.reads.load(Ordering::Relaxed);
+                for expected in &incoming {
+                    let observed = wire.receive(&stopped, deadline).await.unwrap();
+                    assert_eq!(record(&observed), record(expected));
+                    assert_eq!(wire.stream.reads.load(Ordering::Relaxed), reads);
+                }
+                assert_eq!(wire.deferred_bytes, 0);
+                wire.stream.input.extend_from_slice(b"\"poll\"}\n");
+                assert!(matches!(
+                    wire.receive(&stopped, deadline).await.unwrap(),
+                    Message::Poll {}
+                ));
+                assert!(wire.buffered.is_empty());
+            }
+        });
+    }
+
+    #[test]
+    fn readable_traffic_cannot_starve_a_writer_that_regains_capacity() {
+        native_timer_test(async {
+            for flushing in [false, true] {
+                let incoming = record(&Message::Poll {});
+                // More records than the queue can hold stay ready throughout
+                // the test. The first read releases the blocked output.
+                let input = incoming.repeat(MAX_DEFERRED_RECORDS * 4);
+                let gate = Arc::new(AtomicBool::new(false));
+                let mut stream = MemoryStream::new(input, incoming.len());
+                stream.release_on_read = Some(Arc::clone(&gate));
+                if flushing {
+                    stream.flush_gate = Some(gate);
+                } else {
+                    stream.write_gate = Some(gate);
+                    stream.write_prefix = 5;
+                }
+                let mut wire = Wire::new(stream);
+                let outgoing = Message::WindowEnd { count: 4 };
+                wire.send(
+                    &outgoing,
+                    &AtomicBool::new(false),
+                    Instant::now() + Duration::from_secs(1),
+                )
+                .await
+                .unwrap();
+                assert_eq!(wire.stream.output, record(&outgoing));
+                assert_eq!(wire.deferred.len(), 1);
+                assert_eq!(wire.stream.reads.load(Ordering::Relaxed), 1);
+                assert_eq!(wire.stream.offset, incoming.len());
+            }
+        });
+    }
+
+    #[test]
+    fn peer_eof_interrupts_blocked_output_as_resumable_transport_loss() {
+        native_timer_test(async {
+            for flushing in [false, true] {
+                let gate = Arc::new(AtomicBool::new(false));
+                let mut stream = MemoryStream::new(Vec::new(), 3);
+                if flushing {
+                    stream.flush_gate = Some(gate);
+                } else {
+                    stream.write_gate = Some(gate);
+                    stream.write_prefix = 5;
+                }
+                let mut wire = Wire::new(stream);
+                let outgoing = Message::Commit {
+                    manifest_sha256: "ab".repeat(32),
+                };
+                let error = wire
+                    .send(
+                        &outgoing,
+                        &AtomicBool::new(false),
+                        Instant::now() + Duration::from_secs(60),
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+                assert!(wire.can_resume_after(&error));
+                assert!(wire.failed);
+                let complete = record(&outgoing);
+                assert_eq!(
+                    wire.stream.output,
+                    complete[..if flushing { complete.len() } else { 5 }]
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn backpressured_input_queue_enforces_frame_and_byte_limits() {
+        native_timer_test(async {
+            for byte_limit in [false, true] {
+                let ordinary = if byte_limit {
+                    Message::Progress {
+                        stdout: Output {
+                            offset: 0,
+                            bytes: "ab".repeat((MAX_JSON_RECORD - 256) / 2),
+                        },
+                        stderr: Output {
+                            offset: 0,
+                            bytes: String::new(),
+                        },
+                    }
+                } else {
+                    Message::Poll {}
+                };
+                let raw = record(&ordinary);
+                assert!(raw.len() - 1 <= MAX_JSON_RECORD);
+                let allowed = if byte_limit { 2 } else { MAX_DEFERRED_RECORDS };
+                let input = raw.repeat(allowed + 1);
+                let mut stream = MemoryStream::new(input, 16 * 1024);
+                stream.eof = false;
+                stream.write_gate = Some(Arc::new(AtomicBool::new(false)));
+                stream.write_prefix = 0;
+                let mut wire = Wire::new(stream);
+                let error = wire
+                    .send(
+                        &Message::Accepted {},
+                        &AtomicBool::new(false),
+                        Instant::now() + Duration::from_secs(60),
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                assert!(error.to_string().contains("input queue exceeds its bound"));
+                assert!(!wire.can_resume_after(&error));
+                assert_eq!(wire.deferred.len(), allowed);
+                assert!(wire.deferred_bytes <= MAX_DEFERRED_BYTES);
+                assert!(wire.stream.output.is_empty());
+            }
+        });
+    }
+
+    #[test]
+    fn queued_input_cannot_revive_a_cancelled_or_expired_receive() {
+        native_timer_test(async {
+            for cancelled in [false, true] {
+                let mut wire = Wire::new(MemoryStream::new(Vec::new(), 3));
+                let message = Message::Window { count: 4 };
+                let size = record(&message).len() - 1;
+                wire.deferred.push_back((message, size));
+                wire.deferred_bytes = size;
+                let deadline = if cancelled {
+                    Instant::now() + Duration::from_secs(60)
+                } else {
+                    Instant::now() - Duration::from_millis(1)
+                };
+                let error = wire
+                    .receive_until(&AtomicBool::new(cancelled), deadline)
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    error.kind(),
+                    if cancelled {
+                        io::ErrorKind::Interrupted
+                    } else {
+                        io::ErrorKind::TimedOut
+                    }
+                );
+                assert_eq!(wire.deferred.len(), 1);
+                assert_eq!(wire.deferred_bytes, size);
+                assert_eq!(wire.stream.reads.load(Ordering::Relaxed), 0);
             }
         });
     }
