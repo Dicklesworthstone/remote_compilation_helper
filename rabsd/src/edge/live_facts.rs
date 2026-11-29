@@ -75,6 +75,8 @@ const SYNCHRONOUS_PACKAGE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PACKAGE_FILES: usize = 20_000;
 /// Maximum number of file generations with a retained digest.
 const MAX_MEMOIZED_FILES: usize = 65_536;
+/// Bound simultaneous dependency digest reservations independently of memo retention.
+const MAX_DEPENDENCY_READS: usize = 128;
 /// Bound on retained package snapshots (their bytes stay in memory).
 const MAX_RETAINED_PACKAGE_BYTES: u64 = 512 * 1024 * 1024;
 /// A failed toolchain probe is retried after this long.
@@ -1373,9 +1375,16 @@ fn probe_toolchain(compiler: &Path, env: &[(String, String)]) -> Result<ProbedTo
 struct FileDigests {
     entries: HashMap<FileSig, (PathBuf, TypedDigest)>,
     order: VecDeque<FileSig>,
+    reading: HashMap<FileSig, Arc<()>>,
 }
 
 impl FileDigests {
+    fn cached(&self, path: &Path, sig: FileSig) -> Option<(bool, TypedDigest)> {
+        self.entries
+            .get(&sig)
+            .map(|(original, digest)| (original.as_path() != path, digest.clone()))
+    }
+
     fn insert(&mut self, path: &Path, sig: FileSig, digest: TypedDigest, capacity: usize) {
         if self.entries.contains_key(&sig) {
             return;
@@ -1387,6 +1396,30 @@ impl FileDigests {
         }
         self.entries.insert(sig, (path.to_path_buf(), digest));
         self.order.push_back(sig);
+    }
+}
+
+/// Own one exact dependency file read, independently of its inventory/output
+/// mapping. Background followers return Pending rather than blocking a warm
+/// thread; foreground followers retain their bounded synchronous read. The
+/// completed digest enters the existing memo before this owner retires;
+/// failure and unwinding release only this reservation's token.
+struct DependencyRead<'a> {
+    files: &'a Mutex<FileDigests>,
+    signature: FileSig,
+    token: Arc<()>,
+}
+
+impl Drop for DependencyRead<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut files) = self.files.lock()
+            && files
+                .reading
+                .get(&self.signature)
+                .is_some_and(|token| Arc::ptr_eq(token, &self.token))
+        {
+            files.reading.remove(&self.signature);
+        }
     }
 }
 
@@ -1585,17 +1618,18 @@ impl LiveFacts {
             DependencyReservation::insert(self, &mut memos, Arc::clone(&observation))
         };
 
-        let captured = if self.dependency_budget_fits(&observation.members, SYNCHRONOUS_PACKAGE_BYTES) {
-            capture_dependencies(
-                self,
-                observation.roots.clone(),
-                observation.members.clone(),
-                observation.output.clone(),
-                Some(SYNCHRONOUS_PACKAGE_BYTES),
-            )
-        } else {
-            Err(FactsMiss::Pending)
-        };
+        let captured =
+            if self.dependency_budget_fits(&observation.members, SYNCHRONOUS_PACKAGE_BYTES) {
+                capture_dependencies(
+                    self,
+                    observation.roots.clone(),
+                    observation.members.clone(),
+                    observation.output.clone(),
+                    Some(SYNCHRONOUS_PACKAGE_BYTES),
+                )
+            } else {
+                Err(FactsMiss::Pending)
+            };
         if !matches!(captured, Err(FactsMiss::Pending)) {
             return reservation.finish(captured, false);
         }
@@ -1638,12 +1672,11 @@ impl LiveFacts {
     /// spelling must also open successfully in its own right before sharing
     /// another path's digest. Never hold the memo lock during that open.
     fn cached_digest(&self, path: &Path, sig: FileSig) -> std::io::Result<Option<TypedDigest>> {
-        let hit = self.files.lock().ok().and_then(|files| {
-            files
-                .entries
-                .get(&sig)
-                .map(|(original, digest)| (original.as_path() != path, digest.clone()))
-        });
+        let hit = self
+            .files
+            .lock()
+            .ok()
+            .and_then(|files| files.cached(path, sig));
         let Some((alias, digest)) = hit else {
             return Ok(None);
         };
@@ -1661,16 +1694,63 @@ impl LiveFacts {
         expected: FileSig,
         cold_budget: &mut Option<u64>,
     ) -> Result<TypedDigest, FactsMiss> {
+        self.dependency_digest_with(path, expected, cold_budget, digest_stable_at)
+    }
+
+    fn dependency_digest_with(
+        &self,
+        path: &Path,
+        expected: FileSig,
+        cold_budget: &mut Option<u64>,
+        read: impl FnOnce(&Path, FileSig) -> std::io::Result<(FileSig, TypedDigest)>,
+    ) -> Result<TypedDigest, FactsMiss> {
         let now = lstat_regular(path).map_err(|error| FactsMiss::Refused(error.to_string()))?;
         if now != expected {
             return Err(FactsMiss::Refused(
                 "dependency changed after enumeration".into(),
             ));
         }
-        if let Some(digest) = self
-            .cached_digest(path, expected)
-            .map_err(|error| FactsMiss::Refused(error.to_string()))?
-        {
+        // Lookup and read reservation are atomic, but no filesystem operation
+        // runs under this mutex. In particular an alias must still open using
+        // its OWN name before borrowing the completed generation's digest.
+        let (cached, _reservation) = match self.files.lock() {
+            Ok(mut files) => match files.cached(path, expected) {
+                Some(cached) => (Some(cached), None),
+                None if files.reading.contains_key(&expected) => {
+                    if cold_budget.is_none() {
+                        return Err(FactsMiss::Pending);
+                    }
+                    // A small foreground capture can still complete within
+                    // its byte budget. Turning contention into Pending here
+                    // would forfeit this request's cache lookup/offload. Keep
+                    // the existing owner while allowing that bounded read.
+                    (None, None)
+                }
+                None if files.reading.len() < MAX_DEPENDENCY_READS => {
+                    let token = Arc::new(());
+                    files.reading.insert(expected, Arc::clone(&token));
+                    (
+                        None,
+                        Some(DependencyRead {
+                            files: &self.files,
+                            signature: expected,
+                            token,
+                        }),
+                    )
+                }
+                // Saturated/poisoned advisory state falls back to an ordinary
+                // budgeted verified read. Existing owners are never evicted.
+                None => (None, None),
+            },
+            Err(_) => (None, None),
+        };
+        if let Some((alias, digest)) = cached {
+            if alias {
+                drop(
+                    stable_file::open(path, expected)
+                        .map_err(|error| FactsMiss::Refused(error.to_string()))?,
+                );
+            }
             return Ok(digest);
         }
         if let Some(remaining) = cold_budget {
@@ -1678,8 +1758,8 @@ impl LiveFacts {
                 .checked_sub(expected.size)
                 .ok_or(FactsMiss::Pending)?;
         }
-        let (sig, digest) = digest_stable_at(path, expected)
-            .map_err(|error| FactsMiss::Refused(error.to_string()))?;
+        let (sig, digest) =
+            read(path, expected).map_err(|error| FactsMiss::Refused(error.to_string()))?;
         self.remember(path, sig, digest.clone());
         Ok(digest)
     }
@@ -1979,6 +2059,376 @@ mod tests {
         );
         assert_eq!(budget, Some(0));
         assert!(!facts.files.lock().unwrap().entries.contains_key(&second));
+    }
+
+    #[test]
+    fn concurrent_background_dependency_inventories_share_one_read_without_waiting() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        let size = SYNCHRONOUS_PACKAGE_BYTES + 1;
+        let (dir, plan, paths) = dependency_budget_fixture(&[size]);
+        let alias = Path::new(&plan.out_dir).join("libshared.rmeta");
+        std::fs::hard_link(&paths[0], &alias).unwrap();
+        let signature = lstat_regular(&paths[0]).unwrap();
+        assert_eq!(lstat_regular(&alias).unwrap(), signature);
+        let expected = digest_stable(&paths[0]).unwrap().1;
+        let facts = LiveFacts::new();
+        let reads = AtomicUsize::new(0);
+        let (entered, entering) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let mut other_plan = plan.clone();
+        let other_output = dir.path().join("another-output");
+        std::fs::create_dir(&other_output).unwrap();
+        other_plan.out_dir = other_output.to_str().unwrap().to_owned();
+        // Pending input must release its inventory reservation even when the
+        // warm pool is already full. Neither output mapping owns this read.
+        *facts.warming.lock().unwrap() = MAX_WARMING;
+
+        std::thread::scope(|scope| {
+            let owner_facts = &facts;
+            let owner_path = &paths[0];
+            let owner_reads = &reads;
+            let owner = scope.spawn(move || {
+                let mut budget = None;
+                let digest = owner_facts.dependency_digest_with(
+                    owner_path,
+                    signature,
+                    &mut budget,
+                    |path, observed| {
+                        owner_reads.fetch_add(1, Ordering::SeqCst);
+                        assert!(
+                            owner_facts.files.try_lock().is_ok(),
+                            "read holds the memo mutex"
+                        );
+                        entered.send(()).unwrap();
+                        released.recv_timeout(Duration::from_secs(5)).unwrap();
+                        digest_stable_at(path, observed)
+                    },
+                );
+                assert_eq!(budget, None);
+                digest
+            });
+            entering.recv_timeout(Duration::from_secs(5)).unwrap();
+            for path in [&paths[0], &alias] {
+                let mut budget = None;
+                assert_eq!(
+                    facts.dependency_digest_with(path, signature, &mut budget, |_, _| {
+                        reads.fetch_add(1, Ordering::SeqCst);
+                        panic!("an active generation must not start another read")
+                    }),
+                    Err(FactsMiss::Pending)
+                );
+                assert_eq!(budget, None);
+            }
+            for mapping in [&plan, &other_plan] {
+                assert!(matches!(
+                    facts.dependencies(mapping),
+                    Err(FactsMiss::Pending)
+                ));
+                assert!(facts.dependencies.lock().unwrap().is_empty());
+            }
+            assert_eq!(reads.load(Ordering::SeqCst), 1);
+            assert_eq!(facts.files.lock().unwrap().reading.len(), 1);
+            release.send(()).unwrap();
+            assert_eq!(owner.join().unwrap().unwrap(), expected);
+        });
+
+        assert!(facts.files.lock().unwrap().reading.is_empty());
+        // The alias must independently open, but no bytes are read or charged.
+        let mut budget = Some(0);
+        assert_eq!(
+            facts
+                .dependency_digest_with(&alias, signature, &mut budget, |_, _| {
+                    panic!("completed shared bytes must remain memoized")
+                })
+                .unwrap(),
+            expected
+        );
+        for mapping in [&plan, &other_plan] {
+            let captured = facts.dependencies(mapping).unwrap();
+            captured.verify_unchanged().unwrap();
+            assert!(
+                captured.directories[0]
+                    .artifacts
+                    .iter()
+                    .all(|artifact| artifact.content_digest == expected)
+            );
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert_eq!(*facts.warming.lock().unwrap(), MAX_WARMING);
+    }
+
+    #[test]
+    fn foreground_dependency_follower_keeps_bounded_read_and_original_owner() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        let (_dir, plan, paths) = dependency_budget_fixture(&[17]);
+        let signature = lstat_regular(&paths[0]).unwrap();
+        let expected = digest_stable(&paths[0]).unwrap().1;
+        let facts = LiveFacts::new();
+        let reads = AtomicUsize::new(0);
+        let (entered, entering) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        *facts.warming.lock().unwrap() = MAX_WARMING;
+
+        std::thread::scope(|scope| {
+            let owner_facts = &facts;
+            let owner_path = &paths[0];
+            let owner_reads = &reads;
+            let owner = scope.spawn(move || {
+                let mut budget = Some(17);
+                let result = owner_facts.dependency_digest_with(
+                    owner_path,
+                    signature,
+                    &mut budget,
+                    |path, observed| {
+                        owner_reads.fetch_add(1, Ordering::SeqCst);
+                        entered.send(()).unwrap();
+                        released.recv_timeout(Duration::from_secs(5)).unwrap();
+                        digest_stable_at(path, observed)
+                    },
+                );
+                assert_eq!(budget, Some(0));
+                result
+            });
+            entering.recv_timeout(Duration::from_secs(5)).unwrap();
+            let owner_token = facts.files.lock().unwrap().reading[&signature].clone();
+            assert_eq!(
+                facts.dependency_digest_with(&paths[0], signature, &mut None, |_, _| {
+                    panic!("background work should share the foreground owner")
+                }),
+                Err(FactsMiss::Pending)
+            );
+
+            let mut budget = Some(17);
+            let actual = facts
+                .dependency_digest_with(&paths[0], signature, &mut budget, |path, observed| {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    assert!(facts.files.try_lock().is_ok());
+                    digest_stable_at(path, observed)
+                })
+                .expect("a bounded foreground follower must still complete");
+            assert_eq!(budget, Some(0));
+            assert_eq!(actual, expected);
+            assert!(Arc::ptr_eq(
+                facts.files.lock().unwrap().reading.get(&signature).unwrap(),
+                &owner_token
+            ));
+            assert_eq!(reads.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                facts
+                    .dependency_digest_with(&paths[0], signature, &mut Some(0), |_, _| {
+                        panic!("foreground completion must publish its verified digest")
+                    })
+                    .unwrap(),
+                expected
+            );
+            let captured = facts.dependencies(&plan).unwrap();
+            captured.verify_unchanged().unwrap();
+            assert_eq!(
+                captured.directories[0].artifacts[0].content_digest,
+                expected
+            );
+            assert_eq!(*facts.warming.lock().unwrap(), MAX_WARMING);
+
+            release.send(()).unwrap();
+            assert_eq!(owner.join().unwrap().unwrap(), expected);
+        });
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        assert!(facts.files.lock().unwrap().reading.is_empty());
+    }
+
+    #[test]
+    fn changed_dependency_generation_and_unrelated_files_do_not_wait_for_old_reader() {
+        use std::sync::mpsc;
+
+        let (dir, _plan, paths) = dependency_budget_fixture(&[17, 7]);
+        let facts = LiveFacts::new();
+        let original = lstat_regular(&paths[0]).unwrap();
+        let (entered, entering) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let owner_facts = &facts;
+            let owner_path = &paths[0];
+            let owner = scope.spawn(move || {
+                owner_facts.dependency_digest_with(
+                    owner_path,
+                    original,
+                    &mut None,
+                    |path, observed| {
+                        entered.send(()).unwrap();
+                        released.recv_timeout(Duration::from_secs(5)).unwrap();
+                        digest_stable_at(path, observed)
+                    },
+                )
+            });
+            entering.recv_timeout(Duration::from_secs(5)).unwrap();
+            let unrelated = facts
+                .dependency_digest(&paths[1], lstat_regular(&paths[1]).unwrap(), &mut Some(7))
+                .unwrap();
+            assert_eq!(unrelated, digest_stable(&paths[1]).unwrap().1);
+
+            std::fs::rename(&paths[0], dir.path().join("prior-generation")).unwrap();
+            std::fs::write(&paths[0], b"new-generation").unwrap();
+            let current = lstat_regular(&paths[0]).unwrap();
+            assert_ne!(original, current);
+            let actual = facts
+                .dependency_digest(&paths[0], current, &mut Some(current.size))
+                .unwrap();
+            assert_eq!(actual, digest_stable(&paths[0]).unwrap().1);
+            assert_eq!(facts.files.lock().unwrap().reading.len(), 1);
+            release.send(()).unwrap();
+            assert!(matches!(owner.join().unwrap(), Err(FactsMiss::Refused(_))));
+            assert!(facts.files.lock().unwrap().reading.is_empty());
+            assert!(!facts.files.lock().unwrap().entries.contains_key(&original));
+            assert_eq!(
+                facts
+                    .dependency_digest(&paths[0], current, &mut Some(0))
+                    .unwrap(),
+                actual
+            );
+        });
+    }
+
+    #[test]
+    fn memoized_dependency_alias_must_still_open_independently() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_dir, _plan, paths) = dependency_budget_fixture(&[17]);
+        let alias = paths[0].with_file_name("libunreadable-alias.rmeta");
+        std::fs::hard_link(&paths[0], &alias).unwrap();
+        let digest = digest_stable(&paths[0]).unwrap().1;
+        std::fs::set_permissions(&paths[0], std::fs::Permissions::from_mode(0)).unwrap();
+        if std::fs::File::open(&alias).is_ok() {
+            // Root/CAP_DAC_OVERRIDE can bypass this ordinary DAC denial.
+            eprintln!("unreadable alias check requires an unprivileged test user");
+            return;
+        }
+        let facts = LiveFacts::new();
+        let signature = lstat_regular(&paths[0]).unwrap();
+        // chmod changed no bytes. This models a caller that already established
+        // them, while the new alias has never supplied an independent open.
+        facts.remember(&paths[0], signature, digest);
+        let mut budget = Some(0);
+        assert!(matches!(
+            facts.dependency_digest_with(&alias, signature, &mut budget, |_, _| {
+                panic!("an alias hit must not turn into a cold read")
+            }),
+            Err(FactsMiss::Refused(_))
+        ));
+        assert_eq!(budget, Some(0));
+        assert!(facts.files.lock().unwrap().reading.is_empty());
+    }
+
+    #[test]
+    fn failed_or_panicking_dependency_reads_release_their_exact_reservations() {
+        let (_dir, _plan, paths) = dependency_budget_fixture(&[17]);
+        let signature = lstat_regular(&paths[0]).unwrap();
+        for panic in [false, true] {
+            let facts = LiveFacts::new();
+            let mut budget = Some(17);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                facts.dependency_digest_with(&paths[0], signature, &mut budget, |_, _| {
+                    assert!(facts.files.try_lock().is_ok());
+                    if panic {
+                        panic!("injected dependency reader unwind");
+                    }
+                    Err(std::io::Error::other("injected dependency read failure"))
+                })
+            }));
+            if panic {
+                assert!(result.is_err());
+            } else {
+                assert!(matches!(result.unwrap(), Err(FactsMiss::Refused(_))));
+            }
+            assert_eq!(budget, Some(0));
+            let files = facts.files.lock().unwrap();
+            assert!(files.reading.is_empty());
+            assert!(files.entries.is_empty());
+            drop(files);
+            assert_eq!(
+                facts
+                    .dependency_digest(&paths[0], signature, &mut Some(17))
+                    .unwrap(),
+                digest_stable(&paths[0]).unwrap().1
+            );
+        }
+    }
+
+    #[test]
+    fn insufficient_dependency_budget_releases_read_ownership_without_reading() {
+        let (_dir, _plan, paths) = dependency_budget_fixture(&[17]);
+        let facts = LiveFacts::new();
+        let signature = lstat_regular(&paths[0]).unwrap();
+        let mut budget = Some(16);
+        assert_eq!(
+            facts.dependency_digest_with(&paths[0], signature, &mut budget, |_, _| {
+                panic!("an exhausted foreground budget cannot authorize a read")
+            }),
+            Err(FactsMiss::Pending)
+        );
+        assert_eq!(budget, Some(16));
+        assert!(facts.files.lock().unwrap().reading.is_empty());
+        assert!(facts.files.lock().unwrap().entries.is_empty());
+        facts
+            .dependency_digest(&paths[0], signature, &mut None)
+            .unwrap();
+    }
+
+    #[test]
+    fn saturated_dependency_read_tracking_preserves_owners_and_falls_back_to_verified_reads() {
+        let (_dir, _plan, paths) = dependency_budget_fixture(&[17]);
+        let facts = LiveFacts::new();
+        let signature = lstat_regular(&paths[0]).unwrap();
+        {
+            let mut files = facts.files.lock().unwrap();
+            for index in 0..MAX_DEPENDENCY_READS {
+                files.reading.insert(
+                    FileSig {
+                        size: index as u64 + 100,
+                        ..signature
+                    },
+                    Arc::new(()),
+                );
+            }
+        }
+        assert_eq!(
+            facts
+                .dependency_digest(&paths[0], signature, &mut Some(17))
+                .unwrap(),
+            digest_stable(&paths[0]).unwrap().1
+        );
+        assert_eq!(
+            facts.files.lock().unwrap().reading.len(),
+            MAX_DEPENDENCY_READS
+        );
+        assert!(facts.files.lock().unwrap().entries.contains_key(&signature));
+    }
+
+    #[test]
+    fn obsolete_dependency_read_owner_cannot_retire_a_successor() {
+        let (_dir, _plan, paths) = dependency_budget_fixture(&[17]);
+        let facts = LiveFacts::new();
+        let signature = lstat_regular(&paths[0]).unwrap();
+        let previous = Arc::new(());
+        let successor = Arc::new(());
+        facts
+            .files
+            .lock()
+            .unwrap()
+            .reading
+            .insert(signature, Arc::clone(&successor));
+        drop(DependencyRead {
+            files: &facts.files,
+            signature,
+            token: previous,
+        });
+        assert!(Arc::ptr_eq(
+            facts.files.lock().unwrap().reading.get(&signature).unwrap(),
+            &successor
+        ));
     }
 
     #[test]
