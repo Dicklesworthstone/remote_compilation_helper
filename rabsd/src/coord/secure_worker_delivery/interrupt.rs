@@ -13,7 +13,7 @@ use super::{
     EncodedWorkerFrame, Phase, RecordPeer, TRANSFER_BUDGET, WorkerPeer, read_record, require,
     worker_transport_error,
 };
-use asupersync::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use asupersync::io::{AsyncRead, AsyncWrite};
 use asupersync::signal::{Signal, sigint, sigterm};
 use serde_json::{Value, json};
 use std::future::{Future, poll_fn};
@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 const CANCEL_DRAIN_BUDGET: Duration = Duration::from_secs(60);
 const PREVIEW_WRITE_BUDGET: Duration = Duration::from_secs(1);
+const WRITE_POLLS_PER_TURN: usize = 16;
 
 pub(super) trait Interrupts {
     fn wait(&mut self) -> impl Future<Output = io::Result<()>>;
@@ -269,18 +270,57 @@ impl<S: AsyncRead + AsyncWrite + Unpin, I: Interrupts> OperatorPeer<'_, S, I> {
         rabs_asupersync::daemon_runtime::block_on_top_level(self.inner.runtime, async {
             asupersync::time::timeout(asupersync::time::wall_now(), budget, async {
                 let mut stopped = pin!(interrupts.wait());
-                let mut writing = pin!(async {
-                    stream.write_all(&bytes).await.map_err(worker_transport_error)?;
-                    stream.flush().await.map_err(worker_transport_error)
-                });
+                let mut written = 0;
                 poll_fn(|cx| {
-                    if let Poll::Ready(result) = stopped.as_mut().poll(cx) {
-                        return Poll::Ready(result.and(Err(io::Error::new(
-                            io::ErrorKind::ConnectionAborted,
-                            "operation cancelled during worker write; reconcile any uncertain dispatch",
-                        ))));
+                    // write_all may accept many ready prefixes before yielding.
+                    // Observe stops between those writes too, and yield often
+                    // enough for the absolute timeout and runtime signal driver
+                    // to advance.
+                    for _ in 0..WRITE_POLLS_PER_TURN {
+                        if written == bytes.len() {
+                            // A ready flush establishes a complete dispatch.
+                            // Preserve that boundary so the next receive can
+                            // cancel the exact execution and drain its result.
+                            // A pending flush still observes interruption below.
+                            if let Poll::Ready(result) =
+                                std::pin::Pin::new(&mut *stream).poll_flush(cx)
+                            {
+                                return Poll::Ready(result.map_err(worker_transport_error));
+                            }
+                        }
+                        if let Poll::Ready(result) = stopped.as_mut().poll(cx) {
+                            return Poll::Ready(result.and(Err(io::Error::new(
+                                io::ErrorKind::ConnectionAborted,
+                                "operation cancelled during worker write; reconcile any uncertain dispatch",
+                            ))));
+                        }
+                        if written == bytes.len() {
+                            return Poll::Pending;
+                        }
+                        match std::pin::Pin::new(&mut *stream).poll_write(cx, &bytes[written..]) {
+                            Poll::Ready(Ok(0)) => {
+                                return Poll::Ready(Err(worker_transport_error(io::Error::new(
+                                    io::ErrorKind::WriteZero,
+                                    "worker write made no progress",
+                                ))));
+                            }
+                            Poll::Ready(Ok(count)) if count <= bytes.len() - written => {
+                                written += count;
+                            }
+                            Poll::Ready(Ok(_)) => {
+                                return Poll::Ready(Err(worker_transport_error(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "worker writer reported more bytes than supplied",
+                                ))));
+                            }
+                            Poll::Ready(Err(error)) => {
+                                return Poll::Ready(Err(worker_transport_error(error)));
+                            }
+                            Poll::Pending => return Poll::Pending,
+                        }
                     }
-                    writing.as_mut().poll(cx)
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
                 }).await
             }).await.map_err(|_| worker_transport_error(io::Error::new(io::ErrorKind::TimedOut, "worker write deadline")))?
         })
@@ -317,7 +357,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin, I: Interrupts> OperatorPeer<'_, S, I> {
         self.inner.until = self.inner.until.min(Instant::now() + CANCEL_DRAIN_BUDGET);
         // Phase::Execution can only follow the authenticated adapter's exact
         // canonical dispatch. Result resume enters Transfer and never gets here.
-        self.inner.send(&json!({"kind":"cancel", "request_id":id}))
+        self.send_interruptibly(
+            EncodedWorkerFrame::new(&json!({"kind":"cancel", "request_id":id}))?,
+            None,
+        )
     }
 
     fn lease_tick(&mut self) -> io::Result<()> {
@@ -415,8 +458,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin, I: Interrupts> OperatorPeer<'_, S, I> {
             // Before a complete dispatch, cancellation may abandon a partially
             // written frame. Poison this connection; never insert a cancel
             // record inside it or retry an uncertain canonical-exec. After a
-            // completed dispatch, the read path owns cancellation and drain.
-            if self.execution.is_none() && self.interrupts.finish_verified_delivery() {
+            // completed dispatch, a daemon stop preserves verified delivery.
+            // An explicit operator signal can still abandon uploads, range
+            // requests and acknowledgments while their writer is stalled.
+            if self.execution.is_none() || !self.interrupts.finish_verified_delivery() {
                 self.send_interruptibly(encoded, None)?;
             } else {
                 self.inner.send_encoded(encoded)?;
@@ -1087,6 +1132,235 @@ mod tests {
                 );
             }
         }
+    }
+
+    // Controlled transport, real OperatorPeer/runtime: stop before a write,
+    // after a prefix, during flush, or while every short write stays ready.
+    struct InterruptingWrite {
+        sent: Vec<u8>,
+        reply: VecDeque<u8>,
+        fragment: usize,
+        stop_after: Option<usize>,
+        stop_on_flush: bool,
+        stall: bool,
+        stopped: bool,
+        interrupt: Box<dyn Fn()>,
+    }
+
+    impl InterruptingWrite {
+        fn new(interrupt: impl Fn() + 'static) -> Self {
+            Self {
+                sent: Vec::new(),
+                reply: VecDeque::new(),
+                fragment: usize::MAX,
+                stop_after: None,
+                stop_on_flush: false,
+                stall: false,
+                stopped: false,
+                interrupt: Box::new(interrupt),
+            }
+        }
+
+        fn arm(&mut self, stage: usize) {
+            self.stall = stage != 3;
+            match stage {
+                0 => self.stop_after = Some(self.sent.len()),
+                1 => self.stop_after = Some(self.sent.len() + 3),
+                2 => self.stop_on_flush = true,
+                _ => {
+                    self.fragment = 1;
+                    self.stop_after = Some(self.sent.len() + 3);
+                }
+            }
+        }
+
+        fn stop(&mut self) {
+            if !self.stopped {
+                self.stopped = true;
+                self.stop_after = None;
+                (self.interrupt)();
+            }
+        }
+    }
+
+    impl AsyncRead for InterruptingWrite {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            output: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.reply.is_empty() {
+                return Poll::Pending;
+            }
+            let count = self.reply.len().min(output.remaining());
+            output.put_slice(&self.reply.drain(..count).collect::<Vec<_>>());
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for InterruptingWrite {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.stop_after == Some(self.sent.len()) {
+                self.stop();
+            }
+            if self.stopped && self.stall {
+                return Poll::Pending;
+            }
+            let mut count = bytes.len().min(self.fragment);
+            if let Some(limit) = self.stop_after {
+                count = count.min(limit - self.sent.len());
+            }
+            self.sent.extend_from_slice(&bytes[..count]);
+            if self.stop_after == Some(self.sent.len()) {
+                self.stop();
+            }
+            Poll::Ready(Ok(count))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if self.stop_on_flush {
+                self.stop();
+            }
+            if self.stopped && self.stall {
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn explicit_stop_interrupts_upload_dispatch_and_delivery_writes_without_retry() {
+        let runtime = runtime();
+        for kind in [
+            "source-begin",
+            "canonical-exec",
+            "output-read",
+            "output-ack",
+        ] {
+            for (stage, pre_encoded) in
+                (0..4).flat_map(|stage| [false, true].map(|encoded| (stage, encoded)))
+            {
+                let trigger = Trigger::default();
+                let notification = trigger.clone();
+                let wire = InterruptingWrite::new(move || notification.fire());
+                let mut peer = OperatorPeer::with_interrupts(
+                    RecordPeer::new(&runtime, wire, &request()),
+                    trigger,
+                );
+                if matches!(kind, "output-read" | "output-ack") {
+                    peer.send(&request()).unwrap();
+                    peer.inner.stream.reply = format!("{}\n", result()).into_bytes().into();
+                    assert_eq!(peer.receive().unwrap(), result());
+                    assert!(peer.inner.phase == Phase::Transfer);
+                }
+                let before = peer.inner.stream.sent.clone();
+                peer.inner.stream.arm(stage);
+                // A broken implementation must terminate with its deadline,
+                // not hang the suite waiting for a deliberately stalled peer.
+                peer.inner.absolute_deadline = Some(Instant::now() + Duration::from_secs(1));
+                let frame = if kind == "canonical-exec" {
+                    request()
+                } else {
+                    json!({"kind":kind, "request_id":7})
+                };
+                let error = if pre_encoded {
+                    peer.send_encoded(EncodedWorkerFrame::new(&frame).unwrap())
+                } else {
+                    peer.send(&frame)
+                }
+                .unwrap_err();
+                assert_eq!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionAborted,
+                    "{kind}/{stage}"
+                );
+                assert!(!super::super::transport_interrupted(&error));
+                assert!(peer.inner.failed);
+                assert!(
+                    !peer.cancel_sent,
+                    "never insert a control in a partial frame"
+                );
+                let expected = format!("{frame}\n").into_bytes();
+                let suffix = &peer.inner.stream.sent[before.len()..];
+                assert!(expected.starts_with(suffix));
+                assert_eq!(
+                    suffix.len(),
+                    match stage {
+                        0 => 0,
+                        2 => expected.len(),
+                        _ => 3,
+                    }
+                );
+                let sent = peer.inner.stream.sent.clone();
+                assert!(peer.send(&frame).is_err());
+                assert!(
+                    peer.send_encoded(EncodedWorkerFrame::new(&frame).unwrap())
+                        .is_err()
+                );
+                assert_eq!(
+                    peer.inner.stream.sent, sent,
+                    "uncertain frames are never retried"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ready_short_dispatch_writes_observe_daemon_stop_between_prefixes() {
+        let runtime = runtime();
+        let cancellation = super::super::OperationCancellation::default();
+        let stop = cancellation.clone();
+        let mut wire = InterruptingWrite::new(move || stop.cancel());
+        wire.arm(3);
+        let mut peer = OperatorPeer::with_interrupts(
+            RecordPeer::new(&runtime, wire, &request()),
+            OperationInterrupts::new(cancellation),
+        );
+        let error = peer.send(&request()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+        assert!(peer.inner.failed);
+        assert!(peer.execution.is_none());
+        assert_eq!(
+            peer.inner.stream.sent,
+            &format!("{}\n", request()).as_bytes()[..3]
+        );
+        assert!(!peer.cancel_sent);
+    }
+
+    #[test]
+    fn daemon_stop_during_verified_delivery_finishes_the_exact_record() {
+        let runtime = runtime();
+        let cancellation = super::super::OperationCancellation::default();
+        let stop = cancellation.clone();
+        let wire = InterruptingWrite::new(move || stop.cancel());
+        let mut peer = OperatorPeer::with_interrupts(
+            RecordPeer::new(&runtime, wire, &request()),
+            OperationInterrupts::new(cancellation),
+        );
+        peer.send(&request()).unwrap();
+        peer.inner.stream.reply = format!("{}\n", result()).into_bytes().into();
+        assert_eq!(peer.receive().unwrap(), result());
+        let before = peer.inner.stream.sent.len();
+        peer.inner.stream.arm(3);
+        let frame = json!({"kind":"output-read", "request_id":7, "stream":"stdout", "offset":0});
+        peer.send(&frame).unwrap();
+        assert_eq!(
+            &peer.inner.stream.sent[before..],
+            format!("{frame}\n").as_bytes()
+        );
+        peer.checkpoint().unwrap();
+        assert!(!peer.inner.failed);
+        assert!(!peer.cancel_sent);
+        assert!(peer.inner.phase == Phase::Transfer);
     }
 
     #[test]
