@@ -6,25 +6,33 @@
 //! paths to the existing project retrieval policy. That policy still returns
 //! undeclared sidecars from known build roots. Backend regeneration rules
 //! retain worker paths and must not replace a caller's local build graph.
-//! Some targets may not have been selected, so the new paths are optional
-//! files, not a required-file contract. Existing runtime and source-integrity
-//! filters still apply.
+//! Direct Ninja builds with a self-contained static manifest also exclude
+//! declared outputs outside their selected graph when optional probes prove
+//! its scope. Imported/dynamic graphs retain the established policy, as do
+//! unsupported graph shapes. Outputs remain optional files, not a
+//! required-file contract; runtime and source-integrity filters still apply.
 
 use super::direct_compiler::{compiler_arguments, literal_file_pattern};
 use rch_common::CompilationKind;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
-/// Bound the actual worker query and parser together. A large graph never
-/// becomes an unbounded SSH reply or publication-pattern list.
+/// Bound each worker query and parser together. Optional graph evidence has
+/// its own budget and never consumes the authoritative inventory's allowance.
 pub(in crate::hook) const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_TARGETS: usize = 16_384;
 const MAX_PATH_BYTES: usize = 4096;
 const OUTPUT_HEADER: &str = "RCH_NINJA_OUTPUTS_V1";
+const GRAPH_HEADER: &str = "RCH_NINJA_SELECTED_GRAPH_V1";
+const SCOPE_HEADER: &str = "RCH_NINJA_SCOPE_V1";
+const SCOPE_END: &str = "RCH_NINJA_SCOPE_END_V1";
+const MAX_SCOPE_QUERY_BYTES: usize = 64 * 1024;
 
 pub(in crate::hook) struct BuildSystemOutputDiscovery {
     directory: PathBuf,
     query: String,
+    scope_command: Option<(Vec<String>, String)>,
+    selection_query: Option<String>,
 }
 
 impl BuildSystemOutputDiscovery {
@@ -39,21 +47,21 @@ impl BuildSystemOutputDiscovery {
             _ => return None,
         };
         let arguments = compiler_arguments(command, &[executable])?;
-        let (directory, manifest, configuration) = match executable {
+        let (directory, manifest, configuration, targets) = match executable {
             "cmake" => {
                 let (directory, configuration) = cmake_directory(&arguments)?;
-                (directory, "build.ninja".into(), configuration)
+                (directory, "build.ninja".into(), configuration, None)
             }
             "ninja" => {
-                let (directory, manifest) = changed_directory(&arguments, false)?;
-                (directory, manifest, None)
+                let (directory, manifest, targets) = changed_directory(&arguments, false)?;
+                (directory, manifest, None, Some(targets))
             }
             "meson" => {
                 if arguments.first()?.as_str() != "compile" {
                     return None;
                 }
-                let (directory, manifest) = changed_directory(&arguments[1..], true)?;
-                (directory, manifest, None)
+                let (directory, manifest, _) = changed_directory(&arguments[1..], true)?;
+                (directory, manifest, None, None)
             }
             _ => return None,
         };
@@ -67,6 +75,28 @@ impl BuildSystemOutputDiscovery {
             words[executable_index] = "ninja".into();
         }
         let ninja = manifest_query(&directory, &manifest, &words)?;
+        let scope_command = if targets.is_some() {
+            Some((
+                ninja_command(&directory, &manifest, &words),
+                static_manifest_guard(&directory, &manifest)?,
+            ))
+        } else {
+            None
+        };
+        let selection_query = if let (Some(targets), Some((command, guard))) =
+            (targets, scope_command.as_ref())
+        {
+            let mut command = command.clone();
+            command.extend(["-t".into(), "graph".into()]);
+            command.extend(targets);
+            let query = format!(
+                "if {guard}; then printf '%s\\n' '{GRAPH_HEADER}' && pwd -L && pwd -P && {} 2>&1; else exit 3; fi",
+                super::super::join_exec_command(&command),
+            );
+            (query.len() <= MAX_SCOPE_QUERY_BYTES).then_some(query)
+        } else {
+            None
+        };
         let query = if executable == "cmake" {
             let (multi, legacy) = if let Some(configuration) = configuration {
                 let manifest = format!("build-{configuration}.ninja");
@@ -84,11 +114,55 @@ impl BuildSystemOutputDiscovery {
         } else {
             ninja
         };
-        Some(Self { directory, query })
+        Some(Self {
+            directory,
+            query,
+            scope_command,
+            selection_query,
+        })
     }
 
     pub(in crate::hook) fn query(&self) -> &str {
         &self.query
+    }
+
+    /// A graph can have many more source nodes than declared outputs. Keep
+    /// this bounded optional probe separate from the inventory query.
+    pub(in crate::hook) fn selection_query(&self) -> Option<&str> {
+        self.selection_query.as_deref()
+    }
+
+    /// Ninja's graph tool omits validation dependencies. Query each selected
+    /// declared node before treating that graph as a publication scope.
+    /// Unresolved co-outputs and ambiguous/oversized operands keep the old policy.
+    pub(in crate::hook) fn scope_query(
+        &self,
+        stdout: &[u8],
+        graph_reply: &[u8],
+    ) -> anyhow::Result<Option<String>> {
+        let listing = OutputListing::parse(stdout)?;
+        let Some(selected) = listing.selected_graph(graph_reply)? else {
+            return Ok(None);
+        };
+        let Some((command, guard)) = self.scope_command.as_ref() else {
+            return Ok(None);
+        };
+        let targets = listing.selected_targets(&selected);
+        if targets.is_empty()
+            || targets
+                .iter()
+                .any(|target| target.ends_with('^') || target.starts_with(char::is_whitespace))
+        {
+            return Ok(None);
+        }
+        let mut command = command.clone();
+        command.extend(["-t".into(), "query".into()]);
+        command.extend(targets.into_iter().map(str::to_owned));
+        let query = format!(
+            "if {guard}; then printf '%s\\n' '{SCOPE_HEADER}' && pwd -L && pwd -P && {} 2>&1 && printf '%s\\n' '{SCOPE_END}'; else exit 3; fi",
+            super::super::join_exec_command(&command),
+        );
+        Ok((query.len() <= MAX_SCOPE_QUERY_BYTES).then_some(query))
     }
 
     /// Every returned include names a file that the actual graph declares as
@@ -96,13 +170,108 @@ impl BuildSystemOutputDiscovery {
     /// source inputs and the selected directory itself never acquire new
     /// publication authority from this query.
     pub(in crate::hook) fn resolve(&self, stdout: &[u8]) -> anyhow::Result<Vec<String>> {
+        self.output_patterns(&OutputListing::parse(stdout)?, None)
+    }
+
+    /// Optional evidence can narrow a valid inventory, but cannot make it
+    /// unavailable. Unsupported, malformed, truncated or changed proofs keep
+    /// the legacy result; an invalid authoritative inventory still fails.
+    pub(in crate::hook) fn resolve_with_scope(
+        &self,
+        stdout: &[u8],
+        graph_reply: &[u8],
+        scope_reply: &[u8],
+    ) -> anyhow::Result<Vec<String>> {
+        let listing = OutputListing::parse(stdout)?;
+        let legacy = self.output_patterns(&listing, None)?;
+        let narrowed: anyhow::Result<Option<Vec<String>>> = (|| {
+            if self.scope_query(stdout, graph_reply)?.is_none() {
+                return Ok(None);
+            }
+            let Some(selected) = listing.selected_graph(graph_reply)? else {
+                return Ok(None);
+            };
+            if !listing.verify_scope(&selected, scope_reply)? {
+                return Ok(None);
+            }
+            self.output_patterns(&listing, Some(&selected)).map(Some)
+        })();
+        Ok(narrowed.ok().flatten().unwrap_or(legacy))
+    }
+
+    fn output_patterns(
+        &self,
+        listing: &OutputListing<'_>,
+        selected: Option<&BTreeSet<&str>>,
+    ) -> anyhow::Result<Vec<String>> {
         use anyhow::Context;
-        anyhow::ensure!(
-            stdout.len() <= MAX_OUTPUT_BYTES && (stdout.is_empty() || stdout.ends_with(b"\n")),
-            "incomplete or oversized Ninja output listing"
+        let mut outputs = BTreeSet::new();
+        let mut excluded = BTreeSet::new();
+        let mut unselected = BTreeSet::new();
+        for &(name, rule) in &listing.outputs {
+            // Backend regeneration writes worker-specific files. Match the
+            // rule, not a suffix: custom outputs can legitimately be .cmake
+            // or .ninja assets. Phony aliases are never transferable files.
+            if rule == "phony" {
+                continue;
+            }
+            let regeneration = matches!(rule, "RERUN_CMAKE" | "REGENERATE_BUILD");
+            let path = if Path::new(name).is_absolute() {
+                // Strip complete components from the roots captured by the
+                // inventory query, never a textual prefix.
+                let relative = Path::new(name)
+                    .strip_prefix(&listing.logical_root)
+                    .or_else(|_| Path::new(name).strip_prefix(&listing.physical_root));
+                if regeneration && relative.is_err() {
+                    continue;
+                }
+                relative
+                    .ok()
+                    .and_then(Path::to_str)
+                    .and_then(|relative| relative_output(Path::new(""), relative))
+            } else {
+                relative_output(&self.directory, name)
+            }
+            .context("Ninja output leaves the project or has an ambiguous path")?;
+            let pattern = literal_file_pattern(path.to_str().context("non-UTF-8 Ninja output")?)
+                .context("invalid Ninja output filename")?;
+            if regeneration {
+                // Anchor exact exclusions so a same-named output elsewhere
+                // remains governed by its own graph and the established policy.
+                excluded.insert(format!("- /{pattern}"));
+            } else if selected.is_some_and(|selected| !selected.contains(name)) {
+                unselected.insert(pattern);
+            } else {
+                outputs.insert(pattern);
+            }
+        }
+        // Relative, logical-root and physical-root graph names can describe
+        // the same local file. A selected spelling wins over an unselected
+        // alias; regeneration exclusions retain their higher priority.
+        excluded.extend(
+            unselected
+                .difference(&outputs)
+                .map(|pattern| format!("- /{pattern}")),
         );
-        let text = std::str::from_utf8(stdout).context("non-UTF-8 Ninja output listing")?;
-        let mut lines = text.split_terminator('\n');
+        let mut patterns: Vec<_> = excluded.into_iter().chain(outputs).collect();
+        if !patterns.is_empty() {
+            super::clean_overlay::exclude_source_archive(&mut patterns);
+        }
+        Ok(patterns)
+    }
+}
+
+struct OutputListing<'a> {
+    logical_root: PathBuf,
+    physical_root: PathBuf,
+    outputs: Vec<(&'a str, &'a str)>,
+    ninja: bool,
+}
+
+impl<'a> OutputListing<'a> {
+    fn parse(stdout: &'a [u8]) -> anyhow::Result<Self> {
+        use anyhow::Context;
+        let mut lines = bounded_reply(stdout)?.split_terminator('\n');
         let header = lines.next();
         anyhow::ensure!(
             header == Some(OUTPUT_HEADER)
@@ -117,11 +286,10 @@ impl BuildSystemOutputDiscovery {
             .next()
             .and_then(absolute_root)
             .context("invalid Ninja physical output root")?;
-        let mut outputs = BTreeSet::new();
-        let mut excluded = BTreeSet::new();
-        for (index, line) in lines.enumerate() {
+        let mut outputs = Vec::new();
+        for line in lines {
             anyhow::ensure!(
-                index < MAX_TARGETS,
+                outputs.len() < MAX_TARGETS,
                 "Ninja output listing exceeds target limit"
             );
             let (path, rule) = line
@@ -133,50 +301,200 @@ impl BuildSystemOutputDiscovery {
                     && !line.chars().any(char::is_control),
                 "invalid Ninja output rule"
             );
-            // CMake/Meson's regeneration rules write worker-specific Ninja
-            // manifests and install scripts, not transferable build outputs.
-            // Match the rule rather than a suffix: a real custom command may
-            // legitimately generate a .cmake or .ninja user asset.
-            if rule == "phony" {
-                continue;
-            }
-            let regeneration = matches!(rule, "RERUN_CMAKE" | "REGENERATE_BUILD");
-            let path = if Path::new(path).is_absolute() {
-                // These roots were captured by the very query which listed
-                // the graph, after entering the source-granted project cwd.
-                // Strip complete path components, never a textual prefix.
-                let relative = Path::new(path)
-                    .strip_prefix(&logical_root)
-                    .or_else(|_| Path::new(path).strip_prefix(&physical_root));
-                if regeneration && relative.is_err() {
-                    // An external backend file cannot be reached by the
-                    // project policy, and never receives new authority here.
-                    continue;
-                }
-                relative
-                    .ok()
-                    .and_then(Path::to_str)
-                    .and_then(|relative| relative_output(Path::new(""), relative))
-            } else {
-                relative_output(&self.directory, path)
-            }
-            .context("Ninja output leaves the project or has an ambiguous path")?;
-            let pattern = literal_file_pattern(path.to_str().context("non-UTF-8 Ninja output")?)
-                .context("invalid Ninja output filename")?;
-            if regeneration {
-                // Root-anchor exclusions too: a root build.ninja must not
-                // hide an unrelated generated asset with the same basename.
-                excluded.insert(format!("- /{pattern}"));
-            } else {
-                outputs.insert(pattern);
-            }
+            outputs.push((path, rule));
         }
-        let mut patterns: Vec<_> = excluded.into_iter().chain(outputs).collect();
-        if !patterns.is_empty() {
-            super::clean_overlay::exclude_source_archive(&mut patterns);
-        }
-        Ok(patterns)
+        Ok(Self {
+            logical_root,
+            physical_root,
+            outputs,
+            ninja: header == Some(OUTPUT_HEADER),
+        })
     }
+
+    fn selected_graph<'g>(&self, stdout: &'g [u8]) -> anyhow::Result<Option<BTreeSet<&'g str>>> {
+        anyhow::ensure!(self.ninja, "Ninja scope requires a Ninja output inventory");
+        let mut lines = bounded_reply(stdout)?.split_terminator('\n');
+        anyhow::ensure!(
+            lines.next() == Some(GRAPH_HEADER),
+            "missing selected Ninja graph header"
+        );
+        anyhow::ensure!(
+            lines.next().and_then(absolute_root).as_ref() == Some(&self.logical_root)
+                && lines.next().and_then(absolute_root).as_ref() == Some(&self.physical_root),
+            "selected Ninja graph changed its invocation roots"
+        );
+        let declared = self.outputs.iter().map(|&(path, _)| path).collect();
+        selected_graph(lines, &declared)
+    }
+
+    fn selected_targets(&self, selected: &BTreeSet<&str>) -> BTreeSet<&'a str> {
+        self.outputs
+            .iter()
+            .filter_map(|&(path, _)| selected.contains(path).then_some(path))
+            .collect()
+    }
+
+    /// A complete query receipt covers every selected build edge. Validation
+    /// dependencies are absent from Ninja's graph output; changed rules or
+    /// newly discovered inputs also make that earlier graph insufficient.
+    fn verify_scope(&self, selected: &BTreeSet<&str>, stdout: &[u8]) -> anyhow::Result<bool> {
+        use anyhow::Context;
+        let mut lines = bounded_reply(stdout)?.split_terminator('\n').peekable();
+        anyhow::ensure!(
+            lines.next() == Some(SCOPE_HEADER),
+            "missing Ninja scope header"
+        );
+        anyhow::ensure!(
+            lines.next().and_then(absolute_root).as_ref() == Some(&self.logical_root)
+                && lines.next().and_then(absolute_root).as_ref() == Some(&self.physical_root),
+            "Ninja scope query changed its invocation roots"
+        );
+        let mut complete = true;
+        for target in self.selected_targets(selected) {
+            anyhow::ensure!(
+                lines.next().and_then(|line| line.strip_suffix(':')) == Some(target),
+                "incomplete Ninja scope target receipt"
+            );
+            let rule = lines
+                .next()
+                .and_then(|line| line.strip_prefix("  input: "))
+                .context("missing Ninja scope input rule")?;
+            complete &= self.outputs.contains(&(target, rule));
+            while let Some(input) = lines.peek().and_then(|line| line.strip_prefix("    ")) {
+                let input = input
+                    .strip_prefix("|| ")
+                    .or_else(|| input.strip_prefix("| "))
+                    .unwrap_or(input);
+                complete &= selected.contains(input);
+                lines.next();
+            }
+            if lines.peek() == Some(&"  validations:") {
+                complete = false;
+                lines.next();
+                while lines.peek().is_some_and(|line| line.starts_with("    ")) {
+                    lines.next();
+                }
+            }
+            anyhow::ensure!(
+                lines.next() == Some("  outputs:"),
+                "missing Ninja scope outputs"
+            );
+            while lines.peek().is_some_and(|line| line.starts_with("    ")) {
+                lines.next();
+            }
+            if lines.peek() == Some(&"  validation for:") {
+                lines.next();
+                while lines.peek().is_some_and(|line| line.starts_with("    ")) {
+                    lines.next();
+                }
+            }
+        }
+        anyhow::ensure!(
+            lines.next() == Some(SCOPE_END) && lines.next().is_none(),
+            "incomplete Ninja scope receipt"
+        );
+        Ok(complete)
+    }
+}
+
+fn bounded_reply(stdout: &[u8]) -> anyhow::Result<&str> {
+    use anyhow::Context;
+    anyhow::ensure!(
+        stdout.len() <= MAX_OUTPUT_BYTES && (stdout.is_empty() || stdout.ends_with(b"\n")),
+        "incomplete or oversized Ninja output listing"
+    );
+    let text = std::str::from_utf8(stdout).context("non-UTF-8 Ninja output listing")?;
+    anyhow::ensure!(
+        !text.chars().any(|ch| ch != '\n' && ch.is_control()),
+        "invalid control character in Ninja output listing"
+    );
+    Ok(text)
+}
+
+/// Ninja references every co-output, but does not necessarily label it.
+/// Missing labels or generated paths absent from the authoritative inventory
+/// make the optional scope unsupported; never guess names from sibling outputs.
+fn selected_graph<'a>(
+    mut lines: impl Iterator<Item = &'a str>,
+    declared: &BTreeSet<&str>,
+) -> anyhow::Result<Option<BTreeSet<&'a str>>> {
+    use anyhow::Context;
+    for expected in [
+        "digraph ninja {",
+        "rankdir=\"LR\"",
+        "node [fontsize=10, shape=box, height=0.25]",
+        "edge [fontsize=10]",
+    ] {
+        anyhow::ensure!(lines.next() == Some(expected), "invalid Ninja graph header");
+    }
+    let mut nodes = BTreeMap::new();
+    let mut references = BTreeSet::new();
+    let mut destinations = BTreeSet::new();
+    let mut finished = false;
+    for line in lines.by_ref() {
+        if line == "}" {
+            finished = true;
+            break;
+        }
+        let (id, rest) = line
+            .strip_prefix('"')
+            .and_then(|line| line.split_once('"'))
+            .context("invalid Ninja graph node")?;
+        anyhow::ensure!(graph_id(id), "invalid Ninja graph node identifier");
+        if let Some(label) = rest.strip_prefix(" [label=\"") {
+            let path = if let Some(rule) = label.strip_suffix("\", shape=ellipse]") {
+                anyhow::ensure!(!rule.is_empty(), "invalid Ninja graph rule");
+                None
+            } else {
+                let path = label
+                    .strip_suffix("\"]")
+                    .context("invalid Ninja graph label")?;
+                anyhow::ensure!(
+                    !path.is_empty() && path.len() <= MAX_PATH_BYTES,
+                    "invalid Ninja graph path"
+                );
+                Some(path)
+            };
+            anyhow::ensure!(
+                nodes.len() < MAX_TARGETS && nodes.insert(id, path).is_none(),
+                "duplicate or excessive Ninja graph nodes"
+            );
+        } else {
+            let (destination, attributes) = rest
+                .strip_prefix(" -> \"")
+                .and_then(|rest| rest.split_once('"'))
+                .context("invalid Ninja graph edge")?;
+            anyhow::ensure!(
+                graph_id(destination)
+                    && (matches!(
+                        attributes,
+                        "" | " [arrowhead=none]" | " [arrowhead=none style=dotted]"
+                    ) || (attributes.starts_with(" [label=\" ")
+                        && attributes.ends_with("\"]"))),
+                "invalid Ninja graph edge attributes"
+            );
+            references.insert(id);
+            references.insert(destination);
+            destinations.insert(destination);
+        }
+    }
+    anyhow::ensure!(finished && lines.next().is_none(), "incomplete Ninja graph");
+    if references.iter().any(|id| !nodes.contains_key(id))
+        || destinations.iter().any(|id| {
+            nodes
+                .get(id)
+                .and_then(|path| *path)
+                .is_some_and(|path| !declared.contains(path))
+        })
+    {
+        return Ok(None);
+    }
+    Ok(Some(nodes.into_values().flatten().collect()))
+}
+
+fn graph_id(id: &str) -> bool {
+    id.strip_prefix("0x")
+        .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
 fn cmake_backend_query(
@@ -238,8 +556,7 @@ fn cmake_makefiles_query(directory: &Path, executable: &[String]) -> Option<Stri
     Some(super::super::join_exec_command(&words))
 }
 
-fn manifest_query(directory: &Path, manifest: &str, executable: &[String]) -> Option<String> {
-    let manifest_path = relative_output(directory, manifest)?;
+fn ninja_command(directory: &Path, manifest: &str, executable: &[String]) -> Vec<String> {
     let mut words = executable.to_vec();
     words.extend([
         "-C".into(),
@@ -250,10 +567,12 @@ fn manifest_query(directory: &Path, manifest: &str, executable: &[String]) -> Op
             .into(),
         "-f".into(),
         manifest.into(),
-        "-t".into(),
-        "targets".into(),
-        "all".into(),
     ]);
+    words
+}
+
+fn manifest_guard(directory: &Path, manifest: &str) -> Option<String> {
+    let manifest_path = relative_output(directory, manifest)?;
     // A symlink in the selected working-directory chain would make leading
     // ../ outputs refer to a different physical ancestor. Prove the lexical
     // mapping before asking Ninja to interpret its graph.
@@ -270,13 +589,40 @@ fn manifest_query(directory: &Path, manifest: &str, executable: &[String]) -> Op
     }
     let manifest = shell_words::quote(manifest_path.to_str()?);
     guards.push(format!("test -f {manifest} && test ! -L {manifest}"));
+    Some(guards.join(" && "))
+}
+
+fn manifest_query(directory: &Path, manifest: &str, executable: &[String]) -> Option<String> {
+    let mut words = ninja_command(directory, manifest, executable);
+    words.extend(["-t".into(), "targets".into(), "all".into()]);
     // CMake emits absolute outputs even for ordinary generated files. Bind
     // both spellings of this invocation root before listing them: worker
     // mirrors may expose the physical tree through a logical path.
     Some(format!(
         "if {}; then printf '%s\\n' '{OUTPUT_HEADER}' && pwd -L && pwd -P && {}; else exit 3; fi",
-        guards.join(" && "),
+        manifest_guard(directory, manifest)?,
         super::super::join_exec_command(&words),
+    ))
+}
+
+fn static_manifest_guard(directory: &Path, manifest: &str) -> Option<String> {
+    let guard = manifest_guard(directory, manifest)?;
+    let path = relative_output(directory, manifest)?;
+    let path = shell_words::quote(path.to_str()?);
+    // Ninja's graph/query tools omit depfile and deps-log edges. Even its
+    // missingdeps tool can report success while skipping generated inputs
+    // when a depfile also names build.ninja. Prove those features absent in
+    // one bounded manifest instead of treating tool success as full closure.
+    // Binding names and include keywords are literal Ninja identifiers.
+    // Reject continuations and controls, including CRLF, before matching;
+    // comments/commands containing these words conservatively opt out too.
+    let unsupported = shell_words::quote(
+        "[[:cntrl:]]|(^|[^[:alnum:]_.-])(include|subninja|deps|depfile|dyndep)([^[:alnum:]_.-]|$)|[$][[:space:]]*$",
+    );
+    Some(format!(
+        "{guard} && test \"$(wc -c < {path})\" -le {MAX_OUTPUT_BYTES} && \
+         test -z \"$(tail -c 1 < {path})\" && \
+         (LC_ALL=C grep -aEq {unsupported} < {path}; test \"$?\" -eq 1)"
     ))
 }
 
@@ -428,12 +774,14 @@ fn cmake_directory(arguments: &[String]) -> Option<(String, Option<String>)> {
 /// Parse a single literal -C selection, consuming option operands so a target,
 /// diagnostic setting or backend argument can never masquerade as a directory.
 /// Repeated -C has tool-specific semantics and is left to the legacy policy.
-fn changed_directory(arguments: &[String], meson: bool) -> Option<(String, String)> {
+fn changed_directory(arguments: &[String], meson: bool) -> Option<(String, String, Vec<String>)> {
     let mut directory = None;
     let mut manifest = None;
+    let mut targets = Vec::new();
     let mut index = 0;
     while let Some(argument) = arguments.get(index) {
         if argument == "--" {
+            targets.extend_from_slice(&arguments[index + 1..]);
             break;
         }
         let selected = if argument == "-C" {
@@ -482,12 +830,15 @@ fn changed_directory(arguments: &[String], meson: bool) -> Option<(String, Strin
                 // they do not declare an ordinary build at this directory.
                 return None;
             }
+        } else {
+            targets.push(argument.clone());
         }
         index += 1;
     }
     Some((
         directory.unwrap_or_else(|| ".".into()),
         manifest.unwrap_or_else(|| "build.ninja".into()),
+        targets,
     ))
 }
 
@@ -503,6 +854,756 @@ mod tests {
             format!("{OUTPUT_HEADER}\n/worker/project\n/physical/project\n").into_bytes();
         framed.extend_from_slice(outputs);
         framed
+    }
+
+    fn graph_reply(nodes: &str) -> Vec<u8> {
+        format!(
+            "{GRAPH_HEADER}\n/worker/project\n/physical/project\n\
+             digraph ninja {{\nrankdir=\"LR\"\n\
+             node [fontsize=10, shape=box, height=0.25]\nedge [fontsize=10]\n{nodes}}}\n"
+        )
+        .into_bytes()
+    }
+
+    fn scope_reply(targets: &str) -> Vec<u8> {
+        format!("{SCOPE_HEADER}\n/worker/project\n/physical/project\n{targets}{SCOPE_END}\n")
+            .into_bytes()
+    }
+
+    #[test]
+    fn ninja_scope_excludes_unselected_outputs_before_broad_build_roots() {
+        let discovery = BuildSystemOutputDiscovery::for_command(
+            Some(CompilationKind::Ninja),
+            "env MODE=debug ninja -C build -j 2 bundle",
+        )
+        .unwrap();
+        assert!(discovery.query().contains("-t targets all"));
+        assert!(!discovery.query().contains(GRAPH_HEADER));
+        assert!(
+            discovery
+                .selection_query()
+                .unwrap()
+                .contains("-t graph bundle")
+        );
+        assert!(discovery.selection_query().unwrap().contains("2>&1"));
+        assert!(!discovery.selection_query().unwrap().contains("-j"));
+        let inventory = listing(b"app: link\napp.o: cc\nbundle: phony\nunrelated[?]*: link\n");
+        let graph = graph_reply(concat!(
+            "\"0x1\" [label=\"bundle\"]\n",
+            "\"0x2\" -> \"0x1\" [label=\" phony\"]\n",
+            "\"0x2\" [label=\"app\"]\n",
+            "\"0x3\" -> \"0x2\" [label=\" link\"]\n",
+            "\"0x3\" [label=\"app.o\"]\n",
+            "\"0x4\" -> \"0x3\" [label=\" cc\"]\n",
+            "\"0x4\" [label=\"../source.c\"]\n",
+        ));
+        let query = discovery.scope_query(&inventory, &graph).unwrap().unwrap();
+        assert!(query.contains("2>&1"));
+        assert!(
+            query
+                .contains("env MODE=debug ninja -C build -f build.ninja -t query app app.o bundle")
+        );
+        let reply = scope_reply(concat!(
+            "app:\n  input: link\n    app.o\n  outputs:\n    bundle\n",
+            "app.o:\n  input: cc\n    ../source.c\n  outputs:\n    app\n",
+            "bundle:\n  input: phony\n    app\n  outputs:\n",
+        ));
+        let patterns = discovery
+            .resolve_with_scope(&inventory, &graph, &reply)
+            .unwrap();
+        assert_eq!(
+            patterns,
+            [
+                "- .rch-clean-overlay-base.tar",
+                "- /build/unrelated[[][?][]][*]",
+                "build/app",
+                "build/app.o",
+            ]
+        );
+
+        let root = tempfile::tempdir().unwrap();
+        let pipeline = TransferPipeline::new(
+            root.path().to_owned(),
+            "scope".into(),
+            "scope-identity".into(),
+            TransferConfig::default(),
+        );
+        let merged = merge_patterns(&default_c_cpp_artifact_patterns(), &patterns);
+        let paths = [
+            "build/app",
+            "build/app.o",
+            "build/app.dwo",
+            "build/nested/unrelated[?]*",
+            "build/unrelated[?]*",
+        ]
+        .map(PathBuf::from);
+        let (admitted, rejected) = pipeline
+            .partition_staged_artifact_paths(&paths, &merged)
+            .unwrap();
+        assert_eq!(admitted, paths[..4]);
+        assert_eq!(rejected, paths[4..]);
+    }
+
+    #[test]
+    fn ninja_selection_preserves_default_and_literal_target_operands() {
+        for (command, suffix) in [
+            ("ninja -C build -j2", "-t graph"),
+            (
+                "ninja -C build -k 3 -- 'bundle [v1]' -literal",
+                "-t graph 'bundle [v1]' -literal",
+            ),
+            ("ninja -f graph.ninja -C build source.c^", "source.c^"),
+        ] {
+            let discovery =
+                BuildSystemOutputDiscovery::for_command(Some(CompilationKind::Ninja), command)
+                    .unwrap();
+            assert!(
+                discovery.selection_query().unwrap().contains(suffix),
+                "{}",
+                discovery.selection_query().unwrap()
+            );
+            assert!(!discovery.query().contains(GRAPH_HEADER));
+        }
+        for (kind, command) in [
+            (
+                CompilationKind::CmakeBuild,
+                "cmake --build build --target app",
+            ),
+            (CompilationKind::Meson, "meson compile -C build app"),
+        ] {
+            let discovery = BuildSystemOutputDiscovery::for_command(Some(kind), command).unwrap();
+            assert!(discovery.selection_query().is_none());
+        }
+        let oversized = format!("ninja {}", "a".repeat(MAX_SCOPE_QUERY_BYTES));
+        let discovery =
+            BuildSystemOutputDiscovery::for_command(Some(CompilationKind::Ninja), &oversized)
+                .unwrap();
+        assert!(discovery.selection_query().is_none());
+        assert!(discovery.query().contains("-t targets all"));
+    }
+
+    #[test]
+    fn ninja_selected_projected_aliases_survive_unselected_spellings() {
+        let discovery = BuildSystemOutputDiscovery::for_command(
+            Some(CompilationKind::Ninja),
+            "ninja -C build app",
+        )
+        .unwrap();
+        let inventory = listing(
+            concat!(
+                "app: link\n/worker/project/build/app: link\n",
+                "/physical/project/build/app: link\nunrelated: link\n",
+            )
+            .as_bytes(),
+        );
+        for selected in [
+            "app",
+            "/worker/project/build/app",
+            "/physical/project/build/app",
+        ] {
+            let graph = graph_reply(&format!(
+                "\"0x1\" [label=\"{selected}\"]\n\
+                 \"0x2\" [label=\"link\", shape=ellipse]\n\
+                 \"0x2\" -> \"0x1\"\n"
+            ));
+            let proof = scope_reply(&format!("{selected}:\n  input: link\n  outputs:\n"));
+            assert_eq!(
+                discovery
+                    .resolve_with_scope(&inventory, &graph, &proof)
+                    .unwrap(),
+                [
+                    "- .rch-clean-overlay-base.tar",
+                    "- /build/unrelated",
+                    "build/app"
+                ],
+                "{selected}"
+            );
+        }
+        // Regeneration remains excluded even if a second declared spelling
+        // of the same physical path appears in the selected graph.
+        let inventory = listing(
+            concat!(
+                "asset.ninja: CUSTOM_COMMAND\n",
+                "/worker/project/build/asset.ninja: RERUN_CMAKE\n",
+            )
+            .as_bytes(),
+        );
+        let graph = graph_reply(concat!(
+            "\"0x1\" [label=\"asset.ninja\"]\n",
+            "\"0x2\" [label=\"CUSTOM_COMMAND\", shape=ellipse]\n",
+            "\"0x2\" -> \"0x1\"\n",
+        ));
+        let proof = scope_reply("asset.ninja:\n  input: CUSTOM_COMMAND\n  outputs:\n");
+        let patterns = discovery
+            .resolve_with_scope(&inventory, &graph, &proof)
+            .unwrap();
+        assert!(patterns.contains(&"- /build/asset.ninja".to_owned()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ninja_static_scope_guard_rejects_imports_dynamic_bindings_and_ambiguous_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let simple = b"rule copy\n  command = cp $in $out\nbuild result: copy source\n";
+        for manifest in ["build.ninja", "-rules.ninja"] {
+            let path = root.path().join(manifest);
+            let guard = static_manifest_guard(Path::new(""), manifest).unwrap();
+            for (content, allowed) in [
+                (simple.to_vec(), true),
+                (b"include other.ninja\n".to_vec(), false),
+                (b"subninja other.ninja\n".to_vec(), false),
+                (b"depfile = output.d\n".to_vec(), false),
+                (b"deps=gcc\n".to_vec(), false),
+                (b"dyndep = generated.dd\n".to_vec(), false),
+                (b"depfile$\n = output.d\n".to_vec(), false),
+                (b"command = echo $\n  continuation\n".to_vec(), false),
+                (b"command = echo $\r\n  continuation\r\n".to_vec(), false),
+                (b"# CRLF\r\n".to_vec(), false),
+                (b"# tab\t\n".to_vec(), false),
+                (b"# nul\0\n".to_vec(), false),
+                (b"# no final newline".to_vec(), false),
+                (vec![b'#'; MAX_OUTPUT_BYTES + 1], false),
+            ] {
+                std::fs::write(&path, &content).unwrap();
+                let output = std::process::Command::new("sh")
+                    .current_dir(root.path())
+                    .args(["-c", &guard])
+                    .output()
+                    .unwrap();
+                assert_eq!(output.status.success(), allowed, "{manifest}: {output:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn ninja_scope_keeps_legacy_for_cooutputs_validations_and_changed_inputs() {
+        let discovery =
+            BuildSystemOutputDiscovery::for_command(Some(CompilationKind::Ninja), "ninja").unwrap();
+        let inventory = listing(b"first: generate\nsecond: generate\nunrelated: copy\n");
+        let legacy = discovery.resolve(&inventory).unwrap();
+        let cooutputs = graph_reply(concat!(
+            "\"0x1\" [label=\"first\"]\n",
+            "\"0x2\" [label=\"generate\", shape=ellipse]\n",
+            "\"0x2\" -> \"0x1\"\n\"0x2\" -> \"0x3\"\n",
+        ));
+        assert!(
+            discovery
+                .scope_query(&inventory, &cooutputs)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            discovery
+                .resolve_with_scope(&inventory, &cooutputs, b"")
+                .unwrap(),
+            legacy
+        );
+
+        let graph = graph_reply(concat!(
+            "\"0x1\" [label=\"first\"]\n",
+            "\"0x2\" [label=\"generate\", shape=ellipse]\n",
+            "\"0x2\" -> \"0x1\"\n",
+        ));
+        for receipt in [
+            "first:\n  input: generate\n  validations:\n    second\n  outputs:\n",
+            "first:\n  input: generate\n    new-dyndep-input\n  outputs:\n",
+            "first:\n  input: changed-rule\n  outputs:\n",
+        ] {
+            assert_eq!(
+                discovery
+                    .resolve_with_scope(&inventory, &graph, &scope_reply(receipt))
+                    .unwrap(),
+                legacy
+            );
+        }
+
+        let source_only = graph_reply("\"0x1\" [label=\"source.c\"]\n");
+        assert!(
+            discovery
+                .scope_query(&inventory, &source_only)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            discovery
+                .resolve_with_scope(&inventory, &source_only, b"")
+                .unwrap(),
+            legacy
+        );
+        // A newly generated name, or a differently encoded graph label, is
+        // not evidence that a declared artifact was outside the selection.
+        let changed_output = graph_reply(concat!(
+            "\"0x1\" [label=\"first\"]\n",
+            "\"0x2\" [label=\"generate\", shape=ellipse]\n",
+            "\"0x2\" -> \"0x1\"\n\"0x2\" -> \"0x3\"\n",
+            "\"0x3\" [label=\"not-in-inventory\"]\n",
+        ));
+        assert!(
+            discovery
+                .scope_query(&inventory, &changed_output)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            discovery
+                .resolve_with_scope(&inventory, &changed_output, b"")
+                .unwrap(),
+            legacy
+        );
+    }
+
+    #[test]
+    fn ninja_optional_probe_failures_cannot_break_a_valid_output_inventory() {
+        let discovery =
+            BuildSystemOutputDiscovery::for_command(Some(CompilationKind::Ninja), "ninja").unwrap();
+        let inventory = listing(b"app: link\nunrelated: link\n");
+        let legacy = discovery.resolve(&inventory).unwrap();
+        let graph = graph_reply(concat!(
+            "\"0x1\" [label=\"app\"]\n",
+            "\"0x2\" [label=\"link\", shape=ellipse]\n",
+            "\"0x2\" -> \"0x1\"\n",
+        ));
+        let proof = scope_reply("app:\n  input: link\n  outputs:\n");
+        for end in [0, graph.len() - 1, graph.len() - 2] {
+            assert_eq!(
+                discovery
+                    .resolve_with_scope(&inventory, &graph[..end], &proof)
+                    .unwrap(),
+                legacy
+            );
+        }
+        for end in [0, proof.len() - 1, proof.len() - SCOPE_END.len() - 1] {
+            assert_eq!(
+                discovery
+                    .resolve_with_scope(&inventory, &graph, &proof[..end])
+                    .unwrap(),
+                legacy
+            );
+        }
+        let oversized = vec![b'x'; MAX_OUTPUT_BYTES + 1];
+        assert_eq!(
+            discovery
+                .resolve_with_scope(&inventory, &oversized, &proof)
+                .unwrap(),
+            legacy
+        );
+        assert_eq!(
+            discovery
+                .resolve_with_scope(&inventory, &graph, &oversized)
+                .unwrap(),
+            legacy
+        );
+
+        let mut nodes = String::new();
+        for index in 0..=MAX_TARGETS {
+            nodes.push_str(&format!("\"0x{index:x}\" [label=\"source-{index}\"]\n"));
+        }
+        let excessive_nodes = graph_reply(&nodes);
+        assert!(excessive_nodes.len() < MAX_OUTPUT_BYTES);
+        assert_eq!(
+            discovery
+                .resolve_with_scope(&inventory, &excessive_nodes, &proof)
+                .unwrap(),
+            legacy
+        );
+        let changed_root = String::from_utf8(graph.clone()).unwrap().replacen(
+            "/worker/project",
+            "/worker/other",
+            1,
+        );
+        assert_eq!(
+            discovery
+                .resolve_with_scope(&inventory, changed_root.as_bytes(), &proof)
+                .unwrap(),
+            legacy
+        );
+        for (graph, proof) in [
+            (
+                [b"ninja: warning: incomplete dyndep\n".as_slice(), &graph].concat(),
+                proof.clone(),
+            ),
+            (
+                graph.clone(),
+                [b"ninja: warning: incomplete dyndep\n".as_slice(), &proof].concat(),
+            ),
+        ] {
+            assert_eq!(
+                discovery
+                    .resolve_with_scope(&inventory, &graph, &proof)
+                    .unwrap(),
+                legacy
+            );
+        }
+        assert!(
+            discovery
+                .resolve_with_scope(b"broken\n", &graph, &proof)
+                .is_err()
+        );
+
+        let make_inventory = format!(
+            "{}\n/worker/project\n/physical/project\napp: link\nunrelated: link\n",
+            rch_common::cmake_outputs::OUTPUT_HEADER
+        );
+        assert_eq!(
+            discovery
+                .resolve_with_scope(make_inventory.as_bytes(), &graph, &proof)
+                .unwrap(),
+            legacy
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "requires Ninja and rsync"]
+    async fn real_ninja_selected_targets_preserve_unrelated_outputs() {
+        use std::time::Duration;
+        use tokio::process::Command;
+
+        async fn run(command: &mut Command) -> std::process::Output {
+            let output = rch_common::ssh::capture_control_output(
+                command,
+                None,
+                MAX_OUTPUT_BYTES,
+                64 * 1024,
+                tokio::time::Instant::now() + Duration::from_secs(30),
+            )
+            .await
+            .expect("Ninja/retrieval fixture failed or exceeded its deadline");
+            assert!(output.status.success(), "{command:?}: {output:?}");
+            output
+        }
+
+        for (target, selects_executable) in [
+            (" bundle", true),
+            ("", true),
+            (" 'bundle [v1]'", true),
+            (" -- -literal", true),
+            (" '../selected.in^'", false),
+        ] {
+            let owner = tempfile::tempdir().unwrap();
+            let worker = owner.path().join("worker");
+            let local = owner.path().join("caller");
+            for root in [&worker, &local] {
+                std::fs::create_dir_all(root.join("build")).unwrap();
+            }
+            std::fs::write(
+                worker.join("build/build.ninja"),
+                concat!(
+                    "rule copy\n  command = cp $in $out\n",
+                    "build selected.o: copy ../selected.in\n",
+                    "build selected: copy selected.o\n",
+                    "build unrelated: copy ../unrelated.in\n",
+                    "build unrelated[?]*: copy ../unrelated.in\n",
+                    "build bundle: phony selected\n",
+                    "build bundle$ [v1]: phony selected\n",
+                    "build -literal: phony selected\ndefault bundle\n",
+                ),
+            )
+            .unwrap();
+            std::fs::write(worker.join("selected.in"), b"old selected artifact\n").unwrap();
+            std::fs::write(
+                worker.join("unrelated.in"),
+                b"stale unrelated worker artifact\n",
+            )
+            .unwrap();
+            run(Command::new("ninja").current_dir(&worker).args([
+                "-C",
+                "build",
+                "selected",
+                "unrelated",
+                "unrelated[?]*",
+            ]))
+            .await;
+            for path in ["selected", "selected.o", "unrelated", "unrelated[?]*"] {
+                std::fs::write(
+                    local.join("build").join(path),
+                    b"caller artifact sentinel\n",
+                )
+                .unwrap();
+            }
+            std::fs::write(local.join("selected.in"), b"caller source sentinel\n").unwrap();
+            std::fs::write(
+                worker.join("selected.in"),
+                b"fresh selected artifact with changed bytes\n",
+            )
+            .unwrap();
+            let command = format!("ninja -C build{target}");
+            run(Command::new("sh")
+                .current_dir(&worker)
+                .args(["-c", &command]))
+            .await;
+            let discovery =
+                BuildSystemOutputDiscovery::for_command(Some(CompilationKind::Ninja), &command)
+                    .unwrap();
+            let inventory = run(Command::new("sh")
+                .current_dir(&worker)
+                .args(["-c", discovery.query()]))
+            .await;
+            assert!(
+                inventory
+                    .stdout
+                    .starts_with(format!("{OUTPUT_HEADER}\n").as_bytes())
+            );
+            let graph = run(Command::new("sh")
+                .current_dir(&worker)
+                .args(["-c", discovery.selection_query().unwrap()]))
+            .await;
+            let query = discovery
+                .scope_query(&inventory.stdout, &graph.stdout)
+                .unwrap()
+                .unwrap();
+            let scope = run(Command::new("sh").current_dir(&worker).args(["-c", &query])).await;
+            let discovered = discovery
+                .resolve_with_scope(&inventory.stdout, &graph.stdout, &scope.stdout)
+                .unwrap();
+            assert!(discovered.contains(&"- /build/unrelated".to_owned()));
+            let patterns = merge_patterns(&default_c_cpp_artifact_patterns(), &discovered);
+            let pipeline = TransferPipeline::new(
+                local.clone(),
+                "ninja-scope".into(),
+                "ninja-scope-identity".into(),
+                TransferConfig::default(),
+            );
+
+            let mut unchanged = vec!["unrelated", "unrelated[?]*"];
+            if !selects_executable {
+                unchanged.push("selected");
+            }
+            let unchanged: Vec<_> = unchanged
+                .into_iter()
+                .map(|name| {
+                    let path = local.join("build").join(name);
+                    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+                    (path, modified)
+                })
+                .collect();
+            let mut retrieval = pipeline.local_artifact_retrieval_for_test(
+                &rch_common::WorkerConfig::default(),
+                &worker,
+                &patterns,
+            );
+            run(&mut retrieval).await;
+            assert_eq!(
+                std::fs::read(local.join("build/selected.o")).unwrap(),
+                b"fresh selected artifact with changed bytes\n"
+            );
+            if selects_executable {
+                assert_eq!(
+                    std::fs::read(local.join("build/selected")).unwrap(),
+                    b"fresh selected artifact with changed bytes\n"
+                );
+            }
+            for (path, modified) in unchanged {
+                assert_eq!(std::fs::read(&path).unwrap(), b"caller artifact sentinel\n");
+                assert_eq!(
+                    std::fs::metadata(path).unwrap().modified().unwrap(),
+                    modified
+                );
+            }
+            assert_eq!(
+                std::fs::read(local.join("selected.in")).unwrap(),
+                b"caller source sentinel\n"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "requires Ninja and rsync"]
+    async fn real_ninja_dynamic_inputs_keep_legacy_inventory_and_delivery() {
+        use std::time::Duration;
+        use tokio::process::Command;
+
+        async fn capture(command: &mut Command) -> std::process::Output {
+            rch_common::ssh::capture_control_output(
+                command,
+                None,
+                MAX_OUTPUT_BYTES,
+                64 * 1024,
+                tokio::time::Instant::now() + Duration::from_secs(30),
+            )
+            .await
+            .expect("Ninja/retrieval fixture failed or exceeded its deadline")
+        }
+
+        async fn run(command: &mut Command) -> std::process::Output {
+            let output = capture(command).await;
+            assert!(output.status.success(), "{command:?}: {output:?}");
+            output
+        }
+
+        for deps in ["", "  deps = gcc\n"] {
+            let owner = tempfile::tempdir().unwrap();
+            let worker = owner.path().join("worker");
+            let local = owner.path().join("caller");
+            for root in [&worker, &local] {
+                std::fs::create_dir_all(root.join("build")).unwrap();
+            }
+            // The generated header is intentionally only in compiler-discovered
+            // dependencies. Naming build.ninja too exercises the missingdeps
+            // tool's early-success exception, not just an ordinary hidden edge.
+            std::fs::write(
+                worker.join("build/build.ninja"),
+                format!(
+                    concat!(
+                        "rule generate\n  command = cp $in $out\n",
+                        "rule compile\n",
+                        "  command = cp generated.h app && printf 'app: generated.h build.ninja\\n' > app.d\n",
+                        "  depfile = app.d\n{deps}",
+                        "build generated.h: generate ../header.in\n",
+                        "build app: compile ../main.c\ndefault app\n",
+                    ),
+                    deps = deps,
+                ),
+            )
+            .unwrap();
+            std::fs::write(worker.join("header.in"), b"original generated header\n").unwrap();
+            std::fs::write(worker.join("main.c"), b"source input\n").unwrap();
+            run(Command::new("ninja")
+                .current_dir(&worker)
+                .args(["-C", "build", "generated.h"]))
+            .await;
+            run(Command::new("ninja")
+                .current_dir(&worker)
+                .args(["-C", "build", "app"]))
+            .await;
+            std::fs::write(
+                worker.join("header.in"),
+                b"fresh generated header with new bytes\n",
+            )
+            .unwrap();
+            run(Command::new("ninja")
+                .current_dir(&worker)
+                .args(["-C", "build", "app"]))
+            .await;
+            assert_eq!(
+                std::fs::read(worker.join("build/generated.h")).unwrap(),
+                b"fresh generated header with new bytes\n"
+            );
+            std::fs::write(local.join("build/generated.h"), b"stale caller header\n").unwrap();
+            let discovery = BuildSystemOutputDiscovery::for_command(
+                Some(CompilationKind::Ninja),
+                "ninja -C build app",
+            )
+            .unwrap();
+            let inventory = run(Command::new("sh")
+                .current_dir(&worker)
+                .args(["-c", discovery.query()]))
+            .await;
+            let legacy = discovery.resolve(&inventory.stdout).unwrap();
+            assert!(legacy.contains(&"build/generated.h".to_owned()));
+            let graph = capture(
+                Command::new("sh")
+                    .current_dir(&worker)
+                    .args(["-c", discovery.selection_query().unwrap()]),
+            )
+            .await;
+            assert_eq!(graph.status.code(), Some(3));
+            assert!(graph.stdout.is_empty());
+            let patterns = discovery
+                .resolve_with_scope(&inventory.stdout, &graph.stdout, b"")
+                .unwrap();
+            assert_eq!(patterns, legacy);
+            let patterns = merge_patterns(&default_c_cpp_artifact_patterns(), &patterns);
+            let pipeline = TransferPipeline::new(
+                local.clone(),
+                "ninja-dynamic".into(),
+                "ninja-dynamic-identity".into(),
+                TransferConfig::default(),
+            );
+            let mut retrieval = pipeline.local_artifact_retrieval_for_test(
+                &rch_common::WorkerConfig::default(),
+                &worker,
+                &patterns,
+            );
+            run(&mut retrieval).await;
+            assert_eq!(
+                std::fs::read(local.join("build/generated.h")).unwrap(),
+                b"fresh generated header with new bytes\n"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "requires Ninja"]
+    async fn real_ninja_cooutputs_and_validations_keep_legacy_selection() {
+        use std::time::Duration;
+        use tokio::process::Command;
+
+        async fn run(command: &mut Command) -> std::process::Output {
+            let output = rch_common::ssh::capture_control_output(
+                command,
+                None,
+                MAX_OUTPUT_BYTES,
+                64 * 1024,
+                tokio::time::Instant::now() + Duration::from_secs(30),
+            )
+            .await
+            .expect("Ninja fixture failed or exceeded its deadline");
+            assert!(output.status.success(), "{command:?}: {output:?}");
+            output
+        }
+
+        for (manifest, has_scope_query) in [
+            (
+                concat!(
+                    "rule create\n  command = touch $out\n",
+                    "build first second: create\n",
+                    "build unrelated: create\ndefault first\n",
+                ),
+                false,
+            ),
+            (
+                concat!(
+                    "rule create\n  command = touch $out\n",
+                    "build first: create |@ second\n",
+                    "build second: create\n",
+                    "build unrelated: create\ndefault first\n",
+                ),
+                true,
+            ),
+        ] {
+            let owner = tempfile::tempdir().unwrap();
+            std::fs::write(owner.path().join("build.ninja"), manifest).unwrap();
+            run(Command::new("ninja").current_dir(owner.path())).await;
+            assert!(owner.path().join("first").is_file());
+            assert!(owner.path().join("second").is_file());
+            let discovery =
+                BuildSystemOutputDiscovery::for_command(Some(CompilationKind::Ninja), "ninja")
+                    .unwrap();
+            let inventory = run(Command::new("sh")
+                .current_dir(owner.path())
+                .args(["-c", discovery.query()]))
+            .await;
+            let legacy = discovery.resolve(&inventory.stdout).unwrap();
+            assert!(legacy.contains(&"first".to_owned()));
+            assert!(legacy.contains(&"second".to_owned()));
+            assert!(legacy.contains(&"unrelated".to_owned()));
+            let graph = run(Command::new("sh")
+                .current_dir(owner.path())
+                .args(["-c", discovery.selection_query().unwrap()]))
+            .await;
+            let query = discovery
+                .scope_query(&inventory.stdout, &graph.stdout)
+                .unwrap();
+            assert_eq!(query.is_some(), has_scope_query);
+            let proof = if let Some(query) = query {
+                run(Command::new("sh")
+                    .current_dir(owner.path())
+                    .args(["-c", &query]))
+                .await
+                .stdout
+            } else {
+                Vec::new()
+            };
+            assert_eq!(
+                discovery
+                    .resolve_with_scope(&inventory.stdout, &graph.stdout, &proof)
+                    .unwrap(),
+                legacy
+            );
+        }
     }
 
     #[test]

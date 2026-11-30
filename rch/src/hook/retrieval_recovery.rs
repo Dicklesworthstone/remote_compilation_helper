@@ -3268,12 +3268,48 @@ impl RecoverySession {
             .context("build output discovery has no project phase")?
             .remote
             .clone();
-        let listing = pipeline
-            .clone()
-            .with_remote_path_override(remote)
+        let query_pipeline = pipeline.clone().with_remote_path_override(remote);
+        let listing = query_pipeline
             .discover_build_system_outputs(worker, discovery.query())
+            .await?;
+        if let Some(listing) = listing.as_deref() {
+            // Validate the authoritative inventory before attempting optional
+            // scope evidence. Its own errors must still retain unresolved
+            // publication authority.
+            discovery.resolve(listing)?;
+            let scoped: anyhow::Result<Option<Vec<String>>> = async {
+                let Some(query) = discovery.selection_query() else {
+                    return Ok(None);
+                };
+                let Some(graph) = query_pipeline
+                    .discover_build_system_outputs(worker, query)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                let Some(query) = discovery.scope_query(listing, &graph)? else {
+                    return Ok(None);
+                };
+                let Some(scope) = query_pipeline
+                    .discover_build_system_outputs(worker, &query)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                discovery
+                    .resolve_with_scope(listing, &graph, &scope)
+                    .map(Some)
+            }
             .await;
-        self.complete_build_system_output_query(&discovery, listing)
+            match scoped {
+                Ok(Some(patterns)) => return self.install_build_system_outputs(Some(patterns)),
+                Ok(None) => {}
+                Err(error) => {
+                    debug!(%error, "Retaining established build outputs after optional Ninja scope probe");
+                }
+            }
+        }
+        self.complete_build_system_output_query(&discovery, Ok(listing))
     }
 
     fn complete_build_system_output_query(
