@@ -1458,11 +1458,76 @@ struct DependencyObservation {
 #[derive(Debug)]
 enum DependencySlot {
     Warming(Arc<()>),
-    Ready(Arc<DependencyFacts>),
-    Failed { reason: String, at: Instant },
+    Ready {
+        captured: Arc<DependencyFacts>,
+        last_used: Instant,
+    },
+    Failed {
+        reason: String,
+        at: Instant,
+    },
+}
+
+impl DependencySlot {
+    /// Retention recency is advisory: the caller has already reobserved every
+    /// dependency candidate and root before looking up this exact generation.
+    fn reuse(&mut self, now: Instant) -> Option<Result<Arc<DependencyFacts>, FactsMiss>> {
+        match self {
+            Self::Ready {
+                captured,
+                last_used,
+            } => {
+                *last_used = (*last_used).max(now);
+                Some(Ok(Arc::clone(captured)))
+            }
+            Self::Warming(_) => Some(Err(FactsMiss::Pending)),
+            Self::Failed { reason, at } if now.saturating_duration_since(*at) < PROBE_RETRY => {
+                Some(Err(FactsMiss::Refused(reason.clone())))
+            }
+            Self::Failed { .. } => None,
+        }
+    }
+
+    fn eviction_rank(&self, now: Instant) -> Option<(u8, Instant)> {
+        match self {
+            Self::Failed { at, .. } if now.saturating_duration_since(*at) >= PROBE_RETRY => {
+                Some((0, *at))
+            }
+            Self::Ready { last_used, .. } => Some((1, *last_used)),
+            Self::Failed { at, .. } => Some((2, *at)),
+            Self::Warming(_) => None,
+        }
+    }
 }
 
 type DependencyMemos = HashMap<Arc<DependencyObservation>, DependencySlot>;
+
+/// At capacity, make room for one observation rather than discarding every
+/// ready inventory. An expired failure for this key already owns its slot.
+/// Active captures are never evicted, including superseded generations.
+fn make_dependency_entry_room(
+    memos: &mut DependencyMemos,
+    incoming: &Arc<DependencyObservation>,
+    now: Instant,
+) -> bool {
+    if memos.contains_key(incoming) {
+        return true;
+    }
+    while memos.len() >= MAX_DEPENDENCY_MEMOS {
+        let victim = memos
+            .iter()
+            .filter_map(|(observation, slot)| {
+                slot.eviction_rank(now)
+                    .map(|rank| (rank, Arc::clone(observation)))
+            })
+            .min_by_key(|(rank, _)| *rank);
+        let Some((_, victim)) = victim else {
+            return false;
+        };
+        memos.remove(&victim);
+    }
+    true
+}
 
 /// One capture owns only its exact observation and reservation token.
 /// Abandonment must not erase another capture or leave a permanent Warming
@@ -1524,7 +1589,10 @@ impl DependencyReservation {
                 Ok(captured) => {
                     memos.insert(
                         Arc::clone(&self.observation),
-                        DependencySlot::Ready(Arc::clone(captured)),
+                        DependencySlot::Ready {
+                            captured: Arc::clone(captured),
+                            last_used: Instant::now(),
+                        },
                     );
                 }
                 Err(FactsMiss::Refused(reason)) if retain_failure => {
@@ -1596,55 +1664,88 @@ impl LiveFacts {
             members,
             root_identities,
         });
-        let reservation = {
+        let (reservation, warm) = {
             let mut memos = self
                 .dependencies
                 .lock()
                 .map_err(|_| FactsMiss::Refused("dependency memo poisoned".into()))?;
-            match memos.get(&observation) {
-                Some(DependencySlot::Ready(captured)) => return Ok(Arc::clone(captured)),
-                Some(DependencySlot::Warming(_)) => return Err(FactsMiss::Pending),
-                Some(DependencySlot::Failed { reason, at }) if at.elapsed() < PROBE_RETRY => {
-                    return Err(FactsMiss::Refused(reason.clone()));
-                }
-                _ => {}
+            let now = Instant::now();
+            if let Some(result) = memos.get_mut(&observation).and_then(|slot| slot.reuse(now)) {
+                return result;
             }
-            if memos.len() >= MAX_DEPENDENCY_MEMOS {
-                memos.retain(|_, slot| matches!(slot, DependencySlot::Warming(_)));
-            }
-            if memos.len() >= MAX_DEPENDENCY_MEMOS {
+            // A request known to need background hashing must own its warm
+            // capacity BEFORE any useful inventory is evicted. The budget
+            // estimate only reads the digest memo, with no filesystem I/O.
+            // Actual foreground reads independently enforce the same budget.
+            let warm =
+                if self.dependency_budget_fits(&observation.members, SYNCHRONOUS_PACKAGE_BYTES) {
+                    None
+                } else {
+                    let Some(permit) = self.reserve_warm() else {
+                        return Err(FactsMiss::Pending);
+                    };
+                    Some(permit)
+                };
+            if !make_dependency_entry_room(&mut memos, &observation, now) {
                 return Err(FactsMiss::Pending);
             }
-            DependencyReservation::insert(self, &mut memos, Arc::clone(&observation))
+            (
+                DependencyReservation::insert(self, &mut memos, Arc::clone(&observation)),
+                warm,
+            )
         };
 
-        let captured =
-            if self.dependency_budget_fits(&observation.members, SYNCHRONOUS_PACKAGE_BYTES) {
-                capture_dependencies(
+        let warm = match warm {
+            Some(permit) => permit,
+            None => {
+                let captured = capture_dependencies(
                     self,
                     observation.roots.clone(),
                     observation.members.clone(),
                     observation.output.clone(),
                     Some(SYNCHRONOUS_PACKAGE_BYTES),
-                )
-            } else {
-                Err(FactsMiss::Pending)
-            };
-        if !matches!(captured, Err(FactsMiss::Pending)) {
-            return reservation.finish(captured, false);
-        }
-
-        self.start_warm(move |facts| {
-            let captured = capture_dependencies(
-                facts,
-                observation.roots.clone(),
-                observation.members.clone(),
-                observation.output.clone(),
-                None,
-            );
-            let _ = reservation.finish(captured, true);
-        });
+                );
+                if !matches!(captured, Err(FactsMiss::Pending)) {
+                    return reservation.finish(captured, false);
+                }
+                // A digest evicted after the estimate can exhaust the bounded
+                // foreground read. Continue only with real shared capacity;
+                // otherwise dropping this owner releases its exact inventory.
+                let Some(permit) = self.reserve_warm() else {
+                    return Err(FactsMiss::Pending);
+                };
+                permit
+            }
+        };
+        // Keep the already reserved permit across thread creation. Failure to
+        // start, capture failure and unwinding drop both affine reservations.
+        let _ = std::thread::Builder::new()
+            .name("rabs-facts-warm".to_owned())
+            .spawn(move || {
+                let permit = warm;
+                let captured = capture_dependencies(
+                    &permit.facts,
+                    observation.roots.clone(),
+                    observation.members.clone(),
+                    observation.output.clone(),
+                    None,
+                );
+                let _ = reservation.finish(captured, true);
+            });
         Err(FactsMiss::Pending)
+    }
+
+    /// Reserve the existing shared warm pool without starting a thread. This
+    /// lets cold observation admission precede advisory cache eviction.
+    fn reserve_warm(self: &Arc<Self>) -> Option<WarmPermit> {
+        let mut warming = self.warming.lock().ok()?;
+        if *warming >= MAX_WARMING {
+            return None;
+        }
+        *warming += 1;
+        Some(WarmPermit {
+            facts: Arc::clone(self),
+        })
     }
 
     /// Scheduling estimate only. The foreground capture independently charges
@@ -1765,17 +1866,8 @@ impl LiveFacts {
     }
 
     fn start_warm(self: &Arc<Self>, work: impl FnOnce(&Self) + Send + 'static) -> bool {
-        {
-            let Ok(mut warming) = self.warming.lock() else {
-                return false;
-            };
-            if *warming >= MAX_WARMING {
-                return false;
-            }
-            *warming += 1;
-        }
-        let permit = WarmPermit {
-            facts: Arc::clone(self),
+        let Some(permit) = self.reserve_warm() else {
+            return false;
         };
         std::thread::Builder::new()
             .name("rabs-facts-warm".to_owned())
@@ -1952,6 +2044,207 @@ mod tests {
             })
             .collect();
         (dir, plan, paths)
+    }
+
+    fn fill_dependency_memos(
+        facts: &Arc<LiveFacts>,
+        root: &Path,
+        plan: &DependencyActionPlan,
+        count: usize,
+    ) -> Vec<(DependencyActionPlan, Arc<DependencyFacts>)> {
+        (0..count)
+            .map(|index| {
+                let mut mapping = plan.clone();
+                mapping.out_dir = root
+                    .join(format!("output-{index}"))
+                    .to_str()
+                    .unwrap()
+                    .to_owned();
+                let captured = facts.dependencies(&mapping).unwrap();
+                (mapping, captured)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dependency_memo_pressure_keeps_recent_hits_and_active_captures() {
+        let (dir, plan, _paths) = dependency_budget_fixture(&[17]);
+        let facts = LiveFacts::new();
+        let active_observation = dependency_observation(&plan);
+        let active = dependency_reservation(&facts, &active_observation);
+        let ready = fill_dependency_memos(&facts, dir.path(), &plan, MAX_DEPENDENCY_MEMOS - 1);
+        let before = Instant::now() - Duration::from_secs(2);
+        {
+            let mut memos = facts.dependencies.lock().unwrap();
+            for (index, (mapping, _)) in ready.iter().enumerate() {
+                let DependencySlot::Ready { last_used, .. } =
+                    memos.get_mut(&dependency_observation(mapping)).unwrap()
+                else {
+                    panic!("completed dependency capture must remain ready");
+                };
+                *last_used = before + Duration::from_millis(index as u64);
+            }
+        }
+        // The formerly oldest inventory was just used. The next eviction must
+        // choose output-1, not flush it and every unrelated completed capture.
+        assert!(Arc::ptr_eq(
+            &ready[0].1,
+            &facts.dependencies(&ready[0].0).unwrap()
+        ));
+        let mut incoming = plan.clone();
+        incoming.out_dir = dir
+            .path()
+            .join("incoming-output")
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let incoming = facts.dependencies(&incoming).unwrap();
+        incoming.verify_unchanged().unwrap();
+        {
+            let memos = facts.dependencies.lock().unwrap();
+            assert_eq!(memos.len(), MAX_DEPENDENCY_MEMOS);
+            assert!(!memos.contains_key(&dependency_observation(&ready[1].0)));
+            assert!(matches!(memos.get(&active_observation),
+                Some(DependencySlot::Warming(token)) if Arc::ptr_eq(token, &active.token)));
+        }
+        for (index, (mapping, captured)) in ready.iter().enumerate() {
+            if index != 1 {
+                assert!(Arc::ptr_eq(captured, &facts.dependencies(mapping).unwrap()));
+                captured.verify_unchanged().unwrap();
+            }
+        }
+        drop(active);
+        assert_eq!(
+            facts.dependencies.lock().unwrap().len(),
+            MAX_DEPENDENCY_MEMOS - 1
+        );
+    }
+
+    #[test]
+    fn saturated_dependency_warmer_cannot_flush_ready_inventories() {
+        let (dir, plan, _paths) = dependency_budget_fixture(&[17]);
+        let (_cold_dir, cold_plan, cold_paths) =
+            dependency_budget_fixture(&[SYNCHRONOUS_PACKAGE_BYTES + 1]);
+        let facts = LiveFacts::new();
+        let ready = fill_dependency_memos(&facts, dir.path(), &plan, MAX_DEPENDENCY_MEMOS);
+        let permits: Vec<_> = (0..MAX_WARMING)
+            .map(|_| facts.reserve_warm().unwrap())
+            .collect();
+        assert!(matches!(
+            facts.dependencies(&cold_plan),
+            Err(FactsMiss::Pending)
+        ));
+        assert_eq!(
+            facts.dependencies.lock().unwrap().len(),
+            MAX_DEPENDENCY_MEMOS
+        );
+        assert!(
+            !facts
+                .files
+                .lock()
+                .unwrap()
+                .entries
+                .contains_key(&lstat_regular(&cold_paths[0]).unwrap())
+        );
+        for (mapping, captured) in &ready {
+            assert!(Arc::ptr_eq(captured, &facts.dependencies(mapping).unwrap()));
+        }
+        assert_eq!(*facts.warming.lock().unwrap(), MAX_WARMING);
+        drop(permits);
+        assert_eq!(*facts.warming.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn dependency_pressure_reclaims_expired_failures_before_ready_inventories() {
+        let (dir, plan, _paths) = dependency_budget_fixture(&[17]);
+        let facts = LiveFacts::new();
+        let ready = fill_dependency_memos(&facts, dir.path(), &plan, MAX_DEPENDENCY_MEMOS);
+        let expired = dependency_observation(&ready[0].0);
+        let recent = dependency_observation(&ready[1].0);
+        let now = Instant::now();
+        {
+            let mut memos = facts.dependencies.lock().unwrap();
+            memos.insert(
+                Arc::clone(&expired),
+                DependencySlot::Failed {
+                    reason: "expired observation failure".into(),
+                    at: now - PROBE_RETRY,
+                },
+            );
+            memos.insert(
+                Arc::clone(&recent),
+                DependencySlot::Failed {
+                    reason: "recent observation failure".into(),
+                    at: now,
+                },
+            );
+        }
+        facts.dependencies(&plan).unwrap().verify_unchanged().unwrap();
+        assert_eq!(
+            facts.dependencies.lock().unwrap().len(),
+            MAX_DEPENDENCY_MEMOS
+        );
+        assert!(!facts.dependencies.lock().unwrap().contains_key(&expired));
+        assert!(matches!(facts.dependencies(&ready[1].0),
+            Err(FactsMiss::Refused(reason)) if reason == "recent observation failure"));
+        for (mapping, captured) in &ready[2..] {
+            assert!(Arc::ptr_eq(captured, &facts.dependencies(mapping).unwrap()));
+        }
+    }
+
+    #[test]
+    fn dependency_retry_reuses_its_expired_slot_without_evicting_a_neighbor() {
+        let (dir, plan, _paths) = dependency_budget_fixture(&[17]);
+        let facts = LiveFacts::new();
+        let ready = fill_dependency_memos(&facts, dir.path(), &plan, MAX_DEPENDENCY_MEMOS);
+        let expired = dependency_observation(&ready[0].0);
+        facts.dependencies.lock().unwrap().insert(
+            expired,
+            DependencySlot::Failed {
+                reason: "expired observation failure".into(),
+                at: Instant::now() - PROBE_RETRY,
+            },
+        );
+        let retried = facts.dependencies(&ready[0].0).unwrap();
+        assert!(!Arc::ptr_eq(&retried, &ready[0].1));
+        retried.verify_unchanged().unwrap();
+        assert_eq!(
+            facts.dependencies.lock().unwrap().len(),
+            MAX_DEPENDENCY_MEMOS
+        );
+        for (mapping, captured) in &ready[1..] {
+            assert!(Arc::ptr_eq(captured, &facts.dependencies(mapping).unwrap()));
+        }
+    }
+
+    #[test]
+    fn cold_dependency_entry_pressure_returns_its_reserved_warm_capacity() {
+        let (dir, plan, _paths) = dependency_budget_fixture(&[SYNCHRONOUS_PACKAGE_BYTES + 1]);
+        let facts = LiveFacts::new();
+        let owners: Vec<_> = (0..MAX_DEPENDENCY_MEMOS)
+            .map(|index| {
+                let mut mapping = plan.clone();
+                mapping.out_dir = dir
+                    .path()
+                    .join(format!("active-{index}"))
+                    .to_str()
+                    .unwrap()
+                    .to_owned();
+                dependency_reservation(&facts, &dependency_observation(&mapping))
+            })
+            .collect();
+        assert!(matches!(facts.dependencies(&plan), Err(FactsMiss::Pending)));
+        assert_eq!(*facts.warming.lock().unwrap(), 0);
+        assert!(facts.files.lock().unwrap().entries.is_empty());
+        let memos = facts.dependencies.lock().unwrap();
+        assert_eq!(memos.len(), MAX_DEPENDENCY_MEMOS);
+        for owner in &owners {
+            assert!(matches!(memos.get(&owner.observation),
+                Some(DependencySlot::Warming(token)) if Arc::ptr_eq(token, &owner.token)));
+        }
+        drop(memos);
+        drop(owners);
+        assert!(facts.dependencies.lock().unwrap().is_empty());
     }
 
     #[test]
