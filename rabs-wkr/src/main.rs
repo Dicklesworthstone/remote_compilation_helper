@@ -1343,8 +1343,10 @@ async fn write_session_frame<S: AsyncRead + AsyncWrite + Unpin>(
             if input_deadline.poll_expired(cx) {
                 return Poll::Ready(Err(INPUT_DEADLINE_EXCEEDED.to_owned()));
             }
-            // Try the writer first, and again after every input record. A
-            // continuously readable peer cannot starve an available socket.
+            // Try both directions on every iteration. Ready short writes must
+            // not postpone cancellation or lease renewal until a bulk record
+            // finishes, and readable traffic must not starve the writer.
+            let mut write_progress = false;
             if offset < bytes.len() {
                 match Pin::new(&mut *stream).poll_write(cx, &bytes[offset..]) {
                     Poll::Ready(Ok(count)) => {
@@ -1352,7 +1354,12 @@ async fn write_session_frame<S: AsyncRead + AsyncWrite + Unpin>(
                             return Poll::Ready(Err(format!("{stage}: invalid write progress")));
                         }
                         offset += count;
-                        continue;
+                        if offset == bytes.len() {
+                            // Preserve the completed-record boundary: flush
+                            // before interpreting a following EOF or command.
+                            continue;
+                        }
+                        write_progress = true;
                     }
                     Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {
                         continue;
@@ -1405,6 +1412,10 @@ async fn write_session_frame<S: AsyncRead + AsyncWrite + Unpin>(
                 Poll::Ready(Err(error)) => {
                     return Poll::Ready(Err(format!("{stage}: frame read: {error}")));
                 }
+                // A successful short write need not register a waker. Keep
+                // draining up to the existing fairness budget when input is
+                // quiet; otherwise a ready writer could stall permanently.
+                Poll::Pending if write_progress => {}
                 Poll::Pending => return Poll::Pending,
             }
         }

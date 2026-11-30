@@ -15,6 +15,7 @@ struct WireState {
     output: Vec<u8>,
     eof: bool,
     write_budget: Option<usize>,
+    write_fragment: Option<usize>,
     block_flush: bool,
     reader: Option<Waker>,
     writer: Option<Waker>,
@@ -101,7 +102,11 @@ impl AsyncWrite for Wire {
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
         let mut state = self.0.lock().unwrap();
-        let count = state.write_budget.unwrap_or(bytes.len()).min(bytes.len());
+        let count = state
+            .write_budget
+            .unwrap_or(bytes.len())
+            .min(state.write_fragment.unwrap_or(bytes.len()))
+            .min(bytes.len());
         if count == 0 && !bytes.is_empty() {
             state.writer = Some(cx.waker().clone());
             return Poll::Pending;
@@ -325,6 +330,132 @@ fn backpressured_bulk_write_cancels_before_resume_without_interleaving_records()
         wait(task.wait()).unwrap().stop_reason,
         Some(StopReason::Cancelled)
     );
+}
+
+#[test]
+fn ready_short_writes_apply_controls_before_the_bulk_record_finishes() {
+    let mut wire = Wire::default();
+    let peer = wire.clone();
+    // The writer NEVER returns Pending. Cooperative yields alone must not
+    // prevent the session from consuming inbound cancellation and renewal.
+    peer.0.lock().unwrap().write_fragment = Some(17);
+    let identity = RequestExecutionLeaseIdentity {
+        session_id: 71,
+        lease_id: 81,
+        request_id: 7,
+        request_sha256: [3; 32],
+        boot_generation: 1,
+        incarnation: 1,
+    };
+    let ttl_ms = rabs_protocol::lease_semantics::MAX_TTL_MS;
+    let selection = ExecutionLeaseSelection {
+        authenticated: true,
+        grant: Some(ExecutionLeaseGrant { identity, ttl_ms }),
+    };
+    let evidence = Evidence::default();
+    let mut task = launch(
+        parse_exec_request(&request(7)).unwrap(),
+        Duration::from_secs(15),
+        None,
+        None,
+        Some((identity, ttl_ms)),
+        evidence.clone(),
+    )
+    .unwrap();
+    let ordinary = [
+        json!({"kind": "ping"}),
+        json!({"kind": "request-status", "request_id": 9}),
+    ];
+    peer.frame(&ordinary[0]);
+    peer.frame(&json!({
+        "kind": "execution-lease-renew", "session_id": 72,
+        "lease_id": 81, "request_id": 7, "renewal_seq": 1
+    }));
+    peer.frame(&json!({
+        "kind": "execution-lease-renew", "session_id": 71,
+        "lease_id": 81, "request_id": 7, "renewal_seq": 1
+    }));
+    peer.frame(&json!({"kind": "cancel", "request_id": 7}));
+    peer.frame(&ordinary[1]);
+    let bulk = json!({
+        "kind": "metadata-prefetch", "request_id": 7,
+        "data_hex": rabs_protocol::raw_bytes::encode_hex(&vec![0x5a; 64 * 1024])
+    });
+    let line = bulk.to_string();
+    let mut source = SourceTransferTask::default();
+    let mut toolchain = ToolchainTransferTask::default();
+    let mut reader = FrameReader::default();
+    let mut deadline = InputDeadline::new(InputBudgets::default());
+    let mut deferred = DeferredFrames::default();
+    let mut controls = Vec::new();
+    wait(write_session_frame(
+        &mut wire,
+        &mut reader,
+        &line,
+        &mut deadline,
+        &mut deferred,
+        |value| {
+            let reply =
+                urgent_control_reply(value, Some(&task), &mut source, &mut toolchain, &selection);
+            if let Some(reply) = &reply {
+                controls.push((
+                    serde_json::from_str::<Value>(reply).unwrap(),
+                    peer.0.lock().unwrap().output.len(),
+                ));
+            }
+            reply
+        },
+        "progressing bulk write",
+    ))
+    .unwrap();
+    assert_eq!(controls.len(), 3);
+    assert!(controls.iter().all(|(_, offset)| *offset < line.len()));
+    assert_eq!(controls[0].0["kind"], "execution-lease-renewed");
+    assert_eq!(controls[0].0["accepted"], false);
+    assert_eq!(controls[1].0["kind"], "execution-lease-renewed");
+    assert_eq!(controls[1].0["accepted"], true);
+    assert_eq!(controls[2].0["kind"], "cancel-accepted");
+    assert_eq!(controls[2].0["accepted"], true);
+    assert_eq!(deferred.pop(), Some(ordinary[0].to_string()));
+    assert_eq!(deferred.pop(), Some(ordinary[1].to_string()));
+    assert!(deferred.pop().is_none());
+    let mut expected = format!("{line}\n");
+    for (reply, _) in controls {
+        expected.push_str(&format!("{reply}\n"));
+    }
+    assert_eq!(peer.0.lock().unwrap().output, expected.as_bytes());
+    assert_eq!(
+        wait(task.wait()).unwrap().stop_reason,
+        Some(StopReason::Cancelled)
+    );
+    assert!(evidence.cleaned.load(Ordering::Acquire));
+    assert_eq!(evidence.launches.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn ready_short_writes_finish_when_the_reader_has_no_input() {
+    let mut wire = Wire::default();
+    let peer = wire.clone();
+    peer.0.lock().unwrap().write_fragment = Some(7);
+    let frame = json!({"kind": "output-chunk", "data_hex": "ab".repeat(4096)}).to_string();
+    let mut reader = FrameReader::default();
+    let mut deadline = InputDeadline::new(InputBudgets::default());
+    let mut deferred = DeferredFrames::default();
+    wait(write_session_frame(
+        &mut wire,
+        &mut reader,
+        &frame,
+        &mut deadline,
+        &mut deferred,
+        |_| panic!("quiet peer cannot supply a control"),
+        "quiet reader write",
+    ))
+    .unwrap();
+    assert_eq!(
+        peer.0.lock().unwrap().output,
+        format!("{frame}\n").as_bytes()
+    );
+    assert!(deferred.pop().is_none());
 }
 
 #[test]
