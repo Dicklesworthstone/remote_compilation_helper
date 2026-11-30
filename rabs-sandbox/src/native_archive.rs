@@ -8,8 +8,12 @@
 //! before granting it cache or replay authority.
 //!
 //! The supported packed-native profile is deliberately narrower than the
-//! object reader: regular GNU/BSD archives of ELF relocatable objects, without
-//! nested bundles, native LTO, or dependent-library sections. Top-level Rust
+//! object reader: regular GNU/BSD archives of ELF or ordinary x86/x86-64
+//! COFF/BigObj relocatable objects, without nested bundles, native LTO,
+//! dependent-library sections, import objects, linker directives, or external
+//! CodeView state.
+//! GNU DWARF debug information in COFF remains part of the object bytes.
+//! Top-level Rust
 //! metadata/codegen objects are inspected as ELF, COFF, or Mach-O; existing
 //! top-level LLVM bitcode is checked for a bounded container envelope. This is
 //! not a general linker or a validator of LLVM IR semantics.
@@ -21,6 +25,7 @@ use std::fs::File;
 use std::ops::Range;
 
 use object::read::archive::{ArchiveFile, ArchiveKind};
+use object::read::coff::{CoffFile, CoffHeader, Symbol as CoffSymbol};
 use object::read::macho::MachHeader;
 use object::read::{ReadCache, ReadCacheOps, ReadRef};
 use object::{FileKind, Object, ObjectKind, ObjectSection, SectionFlags};
@@ -460,8 +465,8 @@ fn validate_object<'data, R: ReadRef<'data>>(view: View<'_, R>, native: bool) ->
     let kind = FileKind::parse(view)
         .map_err(|_| NativeArchiveError::Unsupported("opaque archive member"))?;
     match kind {
-        FileKind::Elf32 | FileKind::Elf64 => {}
-        FileKind::Coff | FileKind::CoffBig | FileKind::MachO32 | FileKind::MachO64 if !native => {}
+        FileKind::Elf32 | FileKind::Elf64 | FileKind::Coff | FileKind::CoffBig => {}
+        FileKind::MachO32 | FileKind::MachO64 if !native => {}
         _ => {
             return Err(NativeArchiveError::Unsupported(
                 "member is not an admitted relocatable object",
@@ -476,6 +481,37 @@ fn validate_object<'data, R: ReadRef<'data>>(view: View<'_, R>, native: bool) ->
         ));
     }
     match &file {
+        object::File::Coff(file) if native => {
+            let header = file.coff_header();
+            if header
+                .size_of_optional_header
+                .get(object::endian::LittleEndian)
+                != 0
+                || header.characteristics().intersects(
+                    object::pe::IMAGE_FILE_EXECUTABLE_IMAGE | object::pe::IMAGE_FILE_DLL,
+                )
+            {
+                return Err(NativeArchiveError::Unsupported("native COFF image header"));
+            }
+            validate_native_coff(file, view)?;
+        }
+        object::File::CoffBig(file) if native => {
+            let header = file.coff_header();
+            // BigObj shares an anonymous-object envelope with managed objects.
+            // Admit its ordinary version-2 form, not uninspected CLR metadata.
+            let endian = object::endian::LittleEndian;
+            if header.version.get(endian) != 2
+                || header.size_of_data.get(endian) != 0
+                || header.flags.get(endian) != 0
+                || header.meta_data_size.get(endian) != 0
+                || header.meta_data_offset.get(endian) != 0
+            {
+                return Err(NativeArchiveError::DeferredNativeInput(
+                    "native BigObj metadata or extended header",
+                ));
+            }
+            validate_native_coff(file, view)?;
+        }
         object::File::MachO32(file) => validate_macho_commands(file.macho_header(), view)?,
         object::File::MachO64(file) => validate_macho_commands(file.macho_header(), view)?,
         _ => {}
@@ -491,6 +527,28 @@ fn validate_object<'data, R: ReadRef<'data>>(view: View<'_, R>, native: bool) ->
             .file_range()
             .map(|(offset, len)| view.range(offset, len))
             .transpose()?;
+        if native
+            && matches!(kind, FileKind::Coff | FileKind::CoffBig)
+            && (matches!(name, b".drectve" | b".cormeta" | b".idata" | b".didat")
+                || name.starts_with(b".idata$")
+                || name.starts_with(b".didat$")
+                || name.starts_with(b".debug$")
+                || matches!(
+                    section.flags(),
+                    SectionFlags::Coff { characteristics }
+                        if characteristics.contains(object::pe::IMAGE_SCN_LNK_INFO)
+                ))
+        {
+            // PE directives can name additional libraries. CodeView type
+            // records can name a type-server PDB or a precompiled-type object;
+            // they need their own closure model, unlike ordinary DWARF bytes.
+            // Check both names and flags: lld consumes .drectve by name.
+            // Long-format import stubs also use ordinary COFF headers, so
+            // refusing FileKind::CoffImport alone does not exclude imports.
+            return Err(NativeArchiveError::DeferredNativeInput(
+                "native COFF linker directives, imports, managed metadata, or CodeView",
+            ));
+        }
         if native
             && matches!(
                 section.flags(),
@@ -547,6 +605,175 @@ fn validate_object<'data, R: ReadRef<'data>>(view: View<'_, R>, native: bool) ->
         // Only this transition can nest an archive. Native members cannot
         // contain another bundle, so recursion is bounded to two archives.
         validate_archive(payload, true)?;
+    }
+    Ok(())
+}
+
+/// Validate the tables that the generic object iterator can silently skip.
+/// The accepted COFF profile has the same closed-input meaning as ELF; it does
+/// not add authority to old receipts or reinterpret an import object as code.
+fn validate_native_coff<'data, 'budget, R: ReadRef<'data>, Coff: CoffHeader>(
+    file: &CoffFile<'data, View<'budget, R>, Coff>,
+    view: View<'budget, R>,
+) -> Result<()> {
+    let endian = object::endian::LittleEndian;
+    let header = file.coff_header();
+    if !matches!(
+        header.machine(),
+        object::pe::IMAGE_FILE_MACHINE_I386 | object::pe::IMAGE_FILE_MACHINE_AMD64
+    ) {
+        return Err(NativeArchiveError::Unsupported("native COFF machine"));
+    }
+    let symbols = file.coff_symbol_table();
+    if symbols.len() as u64 != u64::from(header.number_of_symbols()) {
+        return Err(NativeArchiveError::Malformed("COFF symbol count"));
+    }
+    view.budget.charge(
+        &view.budget.symbols,
+        symbols.len() as u64,
+        MAX_SYMBOLS,
+        "COFF symbols and relocations",
+    )?;
+    if header.pointer_to_symbol_table() != 0 {
+        let strings = u64::from(header.pointer_to_symbol_table())
+            .checked_add(
+                u64::from(header.number_of_symbols())
+                    * std::mem::size_of::<Coff::SymbolBytes>() as u64,
+            )
+            .ok_or(NativeArchiveError::Malformed("COFF string table offset"))?;
+        let length = u32::from_le_bytes(
+            view.bytes(strings, 4)?
+                .try_into()
+                .map_err(|_| NativeArchiveError::Malformed("COFF string table length"))?,
+        );
+        if length < 4 {
+            return Err(NativeArchiveError::Malformed("COFF string table length"));
+        }
+        view.range(strings, u64::from(length))?;
+    }
+
+    let sections = file.coff_section_table();
+    let mut primary_symbols = Vec::new();
+    let mut index = 0usize;
+    while index < symbols.len() {
+        let symbol = symbols
+            .symbol(object::SymbolIndex(index))
+            .map_err(|_| NativeArchiveError::Malformed("COFF symbol"))?;
+        let next = index
+            .checked_add(1 + usize::from(symbol.number_of_aux_symbols()))
+            .filter(|next| *next <= symbols.len())
+            .ok_or(NativeArchiveError::Malformed("COFF auxiliary symbol range"))?;
+        let name = symbol
+            .name(symbols.strings())
+            .map_err(|_| NativeArchiveError::Malformed("COFF symbol name"))?;
+        if name.is_empty() || name.len() as u64 > MAX_NAME {
+            return Err(NativeArchiveError::Malformed("COFF symbol name length"));
+        }
+        if let Some(section) = symbol.section() {
+            let section = sections
+                .section(section)
+                .map_err(|_| NativeArchiveError::Malformed("COFF symbol section"))?;
+            if symbol.value() > section.size_of_raw_data.get(endian) {
+                return Err(NativeArchiveError::Malformed("COFF symbol section offset"));
+            }
+        }
+        primary_symbols.push(index);
+        index = next;
+    }
+    for &index in &primary_symbols {
+        let index = object::SymbolIndex(index);
+        let symbol = symbols
+            .symbol(index)
+            .map_err(|_| NativeArchiveError::Malformed("COFF symbol"))?;
+        if symbol.storage_class() == object::pe::IMAGE_SYM_CLASS_WEAK_EXTERNAL {
+            if symbol.number_of_aux_symbols() != 1 || !symbol.has_aux_weak_external() {
+                return Err(NativeArchiveError::Malformed(
+                    "COFF weak symbol auxiliary record",
+                ));
+            }
+            let fallback = symbols
+                .aux_weak_external(index)
+                .map_err(|_| NativeArchiveError::Malformed("COFF weak symbol"))?
+                .default_symbol();
+            if primary_symbols.binary_search(&fallback.0).is_err() {
+                return Err(NativeArchiveError::Malformed("COFF weak symbol target"));
+            }
+        }
+    }
+
+    for section in file.sections() {
+        view.budget
+            .charge(&view.budget.sections, 1, MAX_SECTIONS, "object sections")?;
+        let raw = section.coff_section();
+        if raw.number_of_linenumbers.get(endian) != 0 || raw.pointer_to_linenumbers.get(endian) != 0
+        {
+            return Err(NativeArchiveError::Unsupported(
+                "native COFF legacy line table",
+            ));
+        }
+        let count = raw.number_of_relocations.get(endian);
+        let extended = raw
+            .characteristics
+            .get(endian)
+            .contains(object::pe::IMAGE_SCN_LNK_NRELOC_OVFL);
+        if (count != 0 && raw.pointer_to_relocations.get(endian) == 0)
+            || (extended && count != u16::MAX)
+        {
+            return Err(NativeArchiveError::Malformed("COFF relocation header"));
+        }
+        if extended {
+            let first = view
+                .read_at::<object::pe::ImageRelocation>(u64::from(
+                    raw.pointer_to_relocations.get(endian),
+                ))
+                .map_err(|_| NativeArchiveError::Malformed("COFF extended relocation header"))?;
+            if first.virtual_address.get(endian) <= u32::from(u16::MAX)
+                || first.symbol_table_index.get(endian) != 0
+                || first.typ.get(endian).0 != 0
+            {
+                return Err(NativeArchiveError::Malformed(
+                    "COFF extended relocation count",
+                ));
+            }
+        }
+        // ObjectSection::relocations alone converts table read errors into an
+        // empty iterator. Require the fallible raw read before decoding widths.
+        let relocations = section
+            .coff_relocations()
+            .map_err(|_| NativeArchiveError::Malformed("COFF relocation table"))?;
+        view.budget.charge(
+            &view.budget.symbols,
+            relocations.len() as u64,
+            MAX_SYMBOLS,
+            "COFF symbols and relocations",
+        )?;
+        let mut decoded = section.relocations();
+        for relocation in relocations {
+            let (offset, decoded) = decoded
+                .next()
+                .ok_or(NativeArchiveError::Malformed("COFF relocation decoding"))?;
+            // Type zero is padding and does not refer to a symbol or bytes.
+            if relocation.typ.get(endian).0 == 0 {
+                continue;
+            }
+            let width = u64::from(decoded.size()).div_ceil(8);
+            if width == 0 {
+                return Err(NativeArchiveError::Unsupported(
+                    "native COFF relocation type",
+                ));
+            }
+            if !offset
+                .checked_add(width)
+                .is_some_and(|end| end <= section.size())
+                || primary_symbols
+                    .binary_search(&relocation.symbol().0)
+                    .is_err()
+            {
+                return Err(NativeArchiveError::Malformed(
+                    "COFF relocation target or offset",
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -804,6 +1031,75 @@ mod tests {
         bytes
     }
 
+    /// Construct ordinary COFF and BigObj bytes without requiring a cross
+    /// compiler. These are binary-format fixtures, not compiler-run evidence.
+    fn coff_object(big: bool, sections: &[(&[u8], &[u8], u32)]) -> Vec<u8> {
+        let header = if big { 56 } else { 20 };
+        let mut bytes = vec![0; header + sections.len() * 40];
+        if big {
+            put16(&mut bytes, 2, 0xffff);
+            put16(&mut bytes, 4, 2);
+            put16(&mut bytes, 6, 0x8664);
+            bytes[12..28].copy_from_slice(&object::pe::ANON_OBJECT_HEADER_BIGOBJ_CLASS_ID.0);
+            put32(&mut bytes, 44, sections.len() as u32);
+        } else {
+            put16(&mut bytes, 0, 0x8664);
+            put16(&mut bytes, 2, sections.len() as u16);
+        }
+        let mut strings = vec![0; 4];
+        for (index, (name, data, flags)) in sections.iter().enumerate() {
+            let section = header + index * 40;
+            if name.len() <= 8 {
+                bytes[section..section + name.len()].copy_from_slice(name);
+            } else {
+                let offset = format!("/{}", strings.len());
+                bytes[section..section + offset.len()].copy_from_slice(offset.as_bytes());
+                strings.extend_from_slice(name);
+                strings.push(0);
+            }
+            let offset = bytes.len() as u32;
+            put32(&mut bytes, section + 16, data.len() as u32);
+            put32(&mut bytes, section + 20, offset);
+            put32(&mut bytes, section + 36, *flags);
+            bytes.extend_from_slice(data);
+        }
+        let symbols = bytes.len();
+        put32(&mut bytes, if big { 48 } else { 8 }, symbols as u32);
+        put32(&mut bytes, if big { 52 } else { 12 }, 1);
+        bytes.resize(symbols + if big { 20 } else { 18 }, 0);
+        bytes[symbols..symbols + 6].copy_from_slice(b"answer");
+        if big {
+            put32(&mut bytes, symbols + 12, 1);
+            bytes[symbols + 18] = 2;
+        } else {
+            put16(&mut bytes, symbols + 12, 1);
+            bytes[symbols + 16] = 2;
+        }
+        let length = strings.len() as u32;
+        put32(&mut strings, 0, length);
+        bytes.extend(strings);
+        bytes
+    }
+
+    fn coff_with_relocation(big: bool) -> Vec<u8> {
+        let mut bytes = coff_object(big, &[(b".text", &[0; 4], 0x6000_0020)]);
+        let header = if big { 56 } else { 20 };
+        let symbol_field = if big { 48 } else { 8 };
+        let symbols = u32::from_le_bytes(bytes[symbol_field..symbol_field + 4].try_into().unwrap());
+        let mut relocation = [0; 10];
+        // IMAGE_REL_AMD64_ADDR32, targeting the first primary symbol.
+        put16(&mut relocation, 8, 2);
+        bytes.splice(symbols as usize..symbols as usize, relocation);
+        put32(&mut bytes, symbol_field, symbols + 10);
+        put32(&mut bytes, header + 24, symbols);
+        put16(&mut bytes, header + 32, 1);
+        bytes
+    }
+
+    fn packed_native_object(object: &[u8]) -> Vec<u8> {
+        archive(&[(b"native.a", &bundle(&archive(&[(b"answer.o", object)])))])
+    }
+
     fn macho_bundle(payload: &[u8]) -> Vec<u8> {
         let mut bytes = vec![0; 184];
         put32(&mut bytes, 0, 0xfeed_facf);
@@ -901,6 +1197,169 @@ mod tests {
         ] {
             validate_rlib_native_closure(&archive(&[(b"misleading.o", &wrapper)])).unwrap();
         }
+    }
+
+    #[test]
+    fn ordinary_coff_and_bigobj_native_archives_are_closed_with_dwarf_and_relocations() {
+        for big in [false, true] {
+            let object = coff_object(
+                big,
+                &[
+                    (b".text", b"\xc3", 0x6000_0020),
+                    (b".debug_info", b"retained DWARF bytes", 0x4200_0040),
+                ],
+            );
+            let native = archive(&[(b"answer.o", &object)]);
+            for wrapper in [bundle(&native), coff_bundle(&native), macho_bundle(&native)] {
+                validate_rlib_native_closure(&archive(&[(b"native.a", &wrapper)])).unwrap();
+            }
+            let relocated = packed_native_object(&coff_with_relocation(big));
+            validate_rlib_native_closure(&relocated).unwrap();
+
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(&relocated).unwrap();
+            Seek::seek(&mut file, SeekFrom::Start(7)).unwrap();
+            validate_rlib_native_closure_file(&file).unwrap();
+            assert_eq!(file.stream_position().unwrap(), 7);
+        }
+    }
+
+    #[test]
+    fn coff_native_archive_with_gnu_symbol_index_validates_all_members() {
+        let object = coff_with_relocation(false);
+        let mut symbols = Vec::new();
+        symbols.extend_from_slice(&1u32.to_be_bytes());
+        symbols.extend_from_slice(&84u32.to_be_bytes());
+        symbols.extend_from_slice(b"answer\0");
+        let mut native = b"!<arch>\n".to_vec();
+        native.extend(ar_header(b"/", symbols.len() as u64));
+        native.extend(symbols);
+        native.push(b'\n');
+        native.extend(ar_header(b"answer.o/", object.len() as u64));
+        native.extend(&object);
+        if object.len() & 1 != 0 {
+            native.push(b'\n');
+        }
+        validate_rlib_native_closure(&archive(&[(b"native.a", &coff_bundle(&native))])).unwrap();
+        // The accepted COFF payload never bypasses the archive index check.
+        native[72..76].copy_from_slice(&68u32.to_be_bytes());
+        assert!(
+            validate_rlib_native_closure(&archive(&[(b"native.a", &bundle(&native))])).is_err()
+        );
+    }
+
+    #[test]
+    fn native_coff_directives_codeview_and_lto_never_gain_closure_authority() {
+        for big in [false, true] {
+            for (name, flags) in [
+                (&b".drectve"[..], 0),
+                (&b".harmless"[..], 0x200),
+                (&b".cormeta"[..], 0),
+                (&b".idata"[..], 0),
+                (&b".idata$7"[..], 0),
+                (&b".didat"[..], 0),
+                (&b".didat$6"[..], 0),
+                (&b".debug$T"[..], 0),
+                (&b".debug$P"[..], 0),
+                (&b".debug$S"[..], 0),
+                (&b".llvmbc"[..], 0),
+                (&b".llvmcmd"[..], 0),
+                (&b".gnu.lto_body"[..], 0),
+                (&b".deplibs"[..], 0),
+            ] {
+                let object = coff_object(big, &[(name, b"/DEFAULTLIB:outside.lib", flags)]);
+                assert!(
+                    matches!(
+                        validate_rlib_native_closure(&packed_native_object(&object)),
+                        Err(NativeArchiveError::DeferredNativeInput(_))
+                    ),
+                    "BigObj={big}, section={name:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_native_coff_tables_and_relocation_targets_are_refused() {
+        for big in [false, true] {
+            let base = coff_with_relocation(big);
+            let header = if big { 56 } else { 20 };
+            let symbol_field = if big { 48 } else { 8 };
+            let symbols =
+                u32::from_le_bytes(base[symbol_field..symbol_field + 4].try_into().unwrap())
+                    as usize;
+            let relocation = symbols - 10;
+            let mut cases = Vec::new();
+            let mut bad = base.clone();
+            put32(&mut bad, header + 24, u32::MAX);
+            cases.push(bad);
+            let mut bad = base.clone();
+            put32(&mut bad, relocation + 4, 1);
+            cases.push(bad);
+            let mut bad = base.clone();
+            put32(&mut bad, relocation, 1);
+            cases.push(bad);
+            let mut bad = base.clone();
+            put32(&mut bad, header + 36, 0x6100_0020);
+            cases.push(bad);
+            let mut bad = base.clone();
+            put32(&mut bad, symbol_field, 0);
+            cases.push(bad);
+            let mut bad = base.clone();
+            bad[symbols + if big { 19 } else { 17 }] = 1;
+            cases.push(bad);
+            let mut bad = base.clone();
+            put32(&mut bad, symbols, 0);
+            put32(&mut bad, symbols + 4, u32::MAX);
+            cases.push(bad);
+            let mut bad = base.clone();
+            put32(&mut bad, symbols + 8, 5);
+            cases.push(bad);
+            let mut bad = base.clone();
+            put16(&mut bad, symbols + 12, 2);
+            cases.push(bad);
+            let mut bad = base.clone();
+            put32(&mut bad, symbols + if big { 20 } else { 18 }, u32::MAX);
+            cases.push(bad);
+            for (case, bytes) in cases.iter().enumerate() {
+                assert!(
+                    validate_rlib_native_closure(&packed_native_object(bytes)).is_err(),
+                    "BigObj={big}, corrupt table case={case}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn coff_import_objects_extended_metadata_and_msvc_archive_indices_stay_unsupported() {
+        let mut import = vec![0; 20];
+        put16(&mut import, 2, 0xffff);
+        put16(&mut import, 6, 0x8664);
+        let names = b"answer\0outside.dll\0";
+        put32(&mut import, 12, names.len() as u32);
+        put16(&mut import, 18, 4);
+        import.extend_from_slice(names);
+        assert!(validate_rlib_native_closure(&packed_native_object(&import)).is_err());
+
+        for field in [28, 32, 36, 40] {
+            let mut big = coff_object(true, &[(b".text", b"\xc3", 0x6000_0020)]);
+            put32(&mut big, field, 1);
+            assert!(matches!(
+                validate_rlib_native_closure(&packed_native_object(&big)),
+                Err(NativeArchiveError::DeferredNativeInput(_))
+            ));
+        }
+        let mut native = b"!<arch>\n".to_vec();
+        for _ in 0..2 {
+            native.extend(ar_header(b"/", 4));
+            native.extend([0; 4]);
+        }
+        let object = coff_object(false, &[(b".text", b"\xc3", 0x6000_0020)]);
+        native.extend_from_slice(&archive(&[(b"answer.o", &object)])[8..]);
+        assert!(matches!(
+            validate_rlib_native_closure(&archive(&[(b"native.a", &bundle(&native))])),
+            Err(NativeArchiveError::Unsupported(_))
+        ));
     }
 
     #[test]
