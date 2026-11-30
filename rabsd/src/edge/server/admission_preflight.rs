@@ -175,9 +175,10 @@ fn rejection_for(request: LiveRustcRequest<'_>, mode: PreflightMode) -> Option<L
         return Some(refusal);
     }
     if !invocation
-        .passthrough
-        .iter()
-        .any(|arg| arg == "--error-format=json")
+        .passthrough_options()
+        .filter(|option| option.name == "--error-format")
+        .map(|option| option.value)
+        .eq([Some("json")])
     {
         return Some(LiveRefusal::DiagnosticFormat);
     }
@@ -310,6 +311,128 @@ mod tests {
                 };
                 assert_eq!(rejection(request), None);
                 assert!(plan_dependency_action(request, HOST).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn json_diagnostic_options_match_the_full_planner_in_every_live_preflight() {
+        for (options, json) in [
+            (vec!["--error-format=json"], true),
+            (vec!["--error-format", "json"], true),
+            (
+                vec![
+                    "--remap-path-prefix",
+                    "--error-format=human",
+                    "--error-format",
+                    "json",
+                ],
+                true,
+            ),
+            (vec!["--remap-path-prefix", "--error-format=json"], false),
+            (
+                vec![
+                    "--error-format",
+                    "human",
+                    "--remap-path-prefix",
+                    "--error-format=json",
+                ],
+                false,
+            ),
+            (vec!["--error-format=json", "--error-format=human"], false),
+        ] {
+            let (mut argv, env) = fixture(PACKAGE);
+            argv.retain(|arg| arg != "--error-format=json");
+            argv.extend(options.into_iter().map(str::to_owned));
+            let request = LiveRustcRequest {
+                argv: &argv,
+                cwd: PACKAGE,
+                env: &env,
+            };
+            let expected = if json {
+                None
+            } else {
+                Some(LiveRefusal::DiagnosticFormat)
+            };
+            assert_eq!(rejection(request), expected, "{argv:?}");
+            assert_eq!(remote_rejection(request), expected, "{argv:?}");
+            assert_eq!(canonical_remote_rejection(request), expected, "{argv:?}");
+            assert_eq!(workspace_rejection(request), expected, "{argv:?}");
+            assert_eq!(
+                plan_dependency_action(request, HOST).err(),
+                expected,
+                "{argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_test_harnesses_do_not_hide_their_explicit_sysroot() {
+        for (options, native) in [
+            (vec!["--test", "--sysroot=/toolchain"], true),
+            (vec!["--test", "--sysroot", "/toolchain"], true),
+            (
+                vec!["--test", "--remap-path-prefix", "--sysroot=/alternate"],
+                true,
+            ),
+            (vec!["--test", "--sysroot=/alternate"], false),
+            (vec!["--test", "--sysroot", "/alternate"], false),
+        ] {
+            let (mut argv, env) = fixture(PACKAGE);
+            argv.extend(options.into_iter().map(str::to_owned));
+            let request = LiveRustcRequest {
+                argv: &argv,
+                cwd: PACKAGE,
+                env: &env,
+            };
+            let refusal = workspace_rejection(request);
+            if native {
+                assert_eq!(refusal, None, "{argv:?}");
+            } else {
+                assert!(
+                    matches!(refusal, Some(LiveRefusal::Facts(_))),
+                    "{argv:?}: {refusal:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn passthrough_operands_cannot_hide_an_alternate_sysroot() {
+        for operand in ["--color=never", "--out-dir=/other", "source=mapped.rs"] {
+            for root in ["/toolchain", "/alternate"] {
+                let (mut argv, env) = fixture(PACKAGE);
+                argv.extend([
+                    "--remap-path-prefix".to_owned(),
+                    operand.to_owned(),
+                    format!("--sysroot={root}"),
+                ]);
+                let request = LiveRustcRequest {
+                    argv: &argv,
+                    cwd: PACKAGE,
+                    env: &env,
+                };
+                let plan = plan_dependency_action(request, HOST).unwrap();
+                assert_eq!(plan.out_dir, "/target/deps");
+                assert_eq!(
+                    plan.invocation.source,
+                    Some(SourceInput::Path(format!("{PACKAGE}/lib.rs")))
+                );
+                for refusal in [
+                    rejection(request),
+                    remote_rejection(request),
+                    canonical_remote_rejection(request),
+                    workspace_rejection(request),
+                ] {
+                    if root == "/toolchain" {
+                        assert_eq!(refusal, None, "{argv:?}");
+                    } else {
+                        assert!(
+                            matches!(refusal, Some(LiveRefusal::Facts(_))),
+                            "an actual alternate sysroot must be refused: {argv:?}: {refusal:?}"
+                        );
+                    }
+                }
             }
         }
     }

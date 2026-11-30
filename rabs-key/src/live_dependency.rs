@@ -1318,9 +1318,10 @@ fn plan_in_profile(
         ));
     }
     if !invocation
-        .passthrough
-        .iter()
-        .any(|arg| arg == "--error-format=json")
+        .passthrough_options()
+        .filter(|option| option.name == "--error-format")
+        .map(|option| option.value)
+        .eq([Some("json")])
     {
         return Err(LiveRefusal::DiagnosticFormat);
     }
@@ -3272,6 +3273,65 @@ mod tests {
             },
             "x86_64-unknown-linux-gnu",
         )
+    }
+
+    #[test]
+    fn json_diagnostic_spellings_are_admitted_and_payloads_are_not_flags() {
+        let environment = env(&[]);
+        for options in [
+            vec!["--error-format=json"],
+            vec!["--error-format", "json"],
+            vec![
+                "--remap-path-prefix",
+                "--error-format=human",
+                "--error-format",
+                "json",
+            ],
+        ] {
+            let mut args = argv(OUT_A, &[]);
+            args.retain(|arg| arg != "--error-format=json");
+            args.extend(options.into_iter().map(str::to_owned));
+            assert!(
+                plan_dependency_action(
+                    LiveRustcRequest {
+                        argv: &args,
+                        cwd: PACKAGE,
+                        env: &environment,
+                    },
+                    "x86_64-unknown-linux-gnu",
+                )
+                .is_ok(),
+                "JSON diagnostics must recognize option operands: {args:?}"
+            );
+        }
+        for options in [
+            vec!["--remap-path-prefix", "--error-format=json"],
+            vec![
+                "--error-format",
+                "human",
+                "--remap-path-prefix",
+                "--error-format=json",
+            ],
+            vec!["--error-format=json", "--error-format=human"],
+        ] {
+            let mut args = argv(OUT_A, &[]);
+            args.retain(|arg| arg != "--error-format=json");
+            args.extend(options.into_iter().map(str::to_owned));
+            assert!(
+                matches!(
+                    plan_dependency_action(
+                        LiveRustcRequest {
+                            argv: &args,
+                            cwd: PACKAGE,
+                            env: &environment,
+                        },
+                        "x86_64-unknown-linux-gnu",
+                    ),
+                    Err(LiveRefusal::DiagnosticFormat)
+                ),
+                "only one actual JSON option is admitted: {args:?}"
+            );
+        }
     }
 
     fn digest(tag: u8) -> TypedDigest {

@@ -693,16 +693,8 @@ fn loader_paths(
             "compiler must be the observed sysroot's bin/rustc".to_owned(),
         ));
     }
-    let mut passthrough = plan.invocation.passthrough.iter();
-    while let Some(argument) = passthrough.next() {
-        let root = if argument == "--sysroot" {
-            passthrough.next().map(String::as_str)
-        } else {
-            argument.strip_prefix("--sysroot=")
-        };
-        if let Some(root) = root
-            && root != toolchain_root
-        {
+    for option in plan.invocation.passthrough_options() {
+        if option.name == "--sysroot" && option.value != Some(toolchain_root) {
             return Err(RemoteDependencyRefusal::ToolchainPath(
                 "explicit sysroot differs from the retained toolchain".to_owned(),
             ));
@@ -1202,7 +1194,11 @@ mod tests {
     const OUTPUT: &str = "/work/target/debug/deps";
 
     fn plan(out_dir: &str) -> DependencyActionPlan {
-        let argv = [
+        plan_with_args(out_dir, &[])
+    }
+
+    fn plan_with_args(out_dir: &str, extra: &[&str]) -> DependencyActionPlan {
+        let mut argv = vec![
             format!("{TOOLCHAIN}/bin/rustc"),
             "--crate-name=leaf".into(),
             "--crate-type=lib".into(),
@@ -1216,6 +1212,7 @@ mod tests {
             "-L".into(),
             format!("dependency={out_dir}"),
         ];
+        argv.extend(extra.iter().map(|arg| (*arg).to_owned()));
         let env = [
             ("HOME".into(), "/home/test".into()),
             ("CARGO_MANIFEST_DIR".into(), PACKAGE.into()),
@@ -1243,6 +1240,56 @@ mod tests {
                 .into(),
             sysroot_root_digest: compute("rabs.test.v1", b"sysroot"),
             runtime_libraries: vec![compute("rabs.test.v1", b"driver")],
+        }
+    }
+
+    #[test]
+    fn explicit_sysroot_options_are_distinct_from_passthrough_payloads() {
+        for options in [
+            vec!["--sysroot", TOOLCHAIN],
+            vec!["--sysroot=/toolchain"],
+            vec!["--remap-path-prefix", "--sysroot=/alternate"],
+            vec!["--remap-path-prefix=--sysroot=/alternate"],
+            vec!["--remap-path-prefix", "--color=never"],
+            vec!["--remap-path-prefix", "--out-dir=/other"],
+            vec!["--remap-path-prefix", "source=mapped.rs"],
+        ] {
+            let candidate = plan_with_args(OUTPUT, &options);
+            assert!(
+                loader_paths(&candidate, TOOLCHAIN).is_ok(),
+                "an option payload must not select the compiler sysroot: {:?}",
+                candidate.invocation.passthrough
+            );
+        }
+        for options in [
+            vec!["--sysroot", "/alternate"],
+            vec!["--sysroot=/alternate"],
+            vec![
+                "--remap-path-prefix",
+                "--color=never",
+                "--sysroot=/alternate",
+            ],
+            vec![
+                "--remap-path-prefix",
+                "--out-dir=/other",
+                "--sysroot=/alternate",
+            ],
+            vec![
+                "--remap-path-prefix",
+                "source=mapped.rs",
+                "--sysroot=/alternate",
+            ],
+            vec![
+                "--remap-path-prefix",
+                "--sysroot=/alternate",
+                "--sysroot=/other",
+            ],
+        ] {
+            let candidate = plan_with_args(OUTPUT, &options);
+            assert!(matches!(
+                loader_paths(&candidate, TOOLCHAIN),
+                Err(RemoteDependencyRefusal::ToolchainPath(_))
+            ));
         }
     }
 

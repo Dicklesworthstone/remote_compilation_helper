@@ -13,24 +13,15 @@ pub(super) fn rejection(invocation: &NormalizedRustcInvocation) -> Option<LiveRe
     let native = invocation.compiler_argv0.strip_suffix("/bin/rustc");
     let native = native.map(|root| if root.is_empty() { "/" } else { root });
     let mut seen = false;
-    let mut options = invocation.passthrough.iter();
-    while let Some(option) = options.next() {
-        // All passthrough options admitted by the output adapter take a
-        // value. Consume that value even for non-sysroot options: an option's
-        // payload must never be reinterpreted as another compiler option.
-        // Unknown/missing-value options still face the full output adapter.
-        let (name, inline) = option
-            .split_once('=')
-            .map_or((option.as_str(), None), |(name, value)| (name, Some(value)));
-        let value = inline.or_else(|| options.next().map(String::as_str));
-        if name != "--sysroot" {
+    for option in invocation.passthrough_options() {
+        if option.name != "--sysroot" {
             continue;
         }
         let matches_native = native.is_some_and(|root| {
             root.starts_with('/')
                 && !root.contains('\0')
                 && root.split('/').all(|part| part != "." && part != "..")
-                && value == Some(root)
+                && option.value == Some(root)
         });
         if seen || !matches_native {
             return Some(LiveRefusal::Facts(
@@ -109,6 +100,24 @@ mod tests {
             vec!["--sysroot=/toolchain", "--sysroot", "/alternate"],
         ] {
             assert!(rejection(&invocation("/toolchain/bin/rustc", &options)).is_some());
+        }
+    }
+
+    #[test]
+    fn valueless_test_flag_does_not_consume_sysroot_selection() {
+        for options in [
+            vec!["--test", "--sysroot=/alternate"],
+            vec!["--test", "--sysroot", "/alternate"],
+            vec!["--test", "--sysroot=/toolchain", "--sysroot=/toolchain"],
+        ] {
+            assert!(rejection(&invocation("/toolchain/bin/rustc", &options)).is_some());
+        }
+        for options in [
+            vec!["--test", "--sysroot=/toolchain"],
+            vec!["--test", "--sysroot", "/toolchain"],
+            vec!["--test", "--remap-path-prefix", "--sysroot=/alternate"],
+        ] {
+            assert_eq!(rejection(&invocation("/toolchain/bin/rustc", &options)), None);
         }
     }
 

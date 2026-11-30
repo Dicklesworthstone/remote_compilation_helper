@@ -553,25 +553,21 @@ fn check_compilation_output_options(
             )));
         }
     }
-    let mut passthrough = invocation.passthrough.iter();
-    while let Some(arg) = passthrough.next() {
+    for option in invocation.passthrough_options() {
         if profile == CompilationOutputProfile::WorkspaceExecutionOnly
             && exact_metadata_outputs(invocation)
-            && arg == "--test"
+            && option.argument == "--test"
         {
             continue;
         }
-        let (name, inline) = arg
-            .split_once('=')
-            .map_or((arg.as_str(), None), |(name, value)| (name, Some(value)));
         if !matches!(
-            name,
+            option.name,
             "--error-format" | "--json" | "--check-cfg" | "--remap-path-prefix" | "--sysroot"
-        ) || inline
-            .or_else(|| passthrough.next().map(String::as_str))
-            .is_none_or(str::is_empty)
+        ) || option.value.is_none_or(str::is_empty)
         {
-            return Err(DerivationRefusal::UnsupportedOutputOption(arg.clone()));
+            return Err(DerivationRefusal::UnsupportedOutputOption(
+                option.argument.to_owned(),
+            ));
         }
     }
     Ok(())
