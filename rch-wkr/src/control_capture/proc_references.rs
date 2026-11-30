@@ -7,6 +7,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::time::Duration;
 
 pub(super) fn capture() -> io::Result<i32> {
     if !matches!(
@@ -27,7 +28,9 @@ pub(super) fn capture() -> io::Result<i32> {
         if let Some(pid) = decimal_id(&entry.file_name()) {
             scan_process(&entry.path(), pid, &mut paths, |pid| {
                 observe_process(pid) == ProcessObservation::Absent
-            })?;
+            })
+            // Name the process: a bare errno cannot be traced to a holder.
+            .map_err(|error| io::Error::new(error.kind(), format!("/proc/{pid}: {error}")))?;
         }
     }
     paths.output.flush()?;
@@ -137,13 +140,19 @@ fn scan_task<W: Write>(task: &Path, paths: &mut References<W>) -> io::Result<()>
     Ok(())
 }
 
+// An exiting thread loses its cwd, root and descriptors while procfs still
+// lists its task, and an exiting group leader still reads as running. Either
+// gap settles within moments into complete evidence or confirmed absence, so
+// rescan before refusing. A gap that outlasts this budget still refuses.
+const SETTLE_DELAYS_MS: [u64; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+
 fn scan_process<W: Write>(
     process: &Path,
     pid: u32,
     paths: &mut References<W>,
-    absent: impl FnOnce(u32) -> bool,
+    absent: impl Fn(u32) -> bool,
 ) -> io::Result<()> {
-    let mut scan = || -> io::Result<()> {
+    let scan = |paths: &mut References<W>| -> io::Result<()> {
         let mut saw_leader = false;
         for task in fs::read_dir(process.join("task"))? {
             let task = task?;
@@ -151,10 +160,10 @@ fn scan_process<W: Write>(
                 decimal_id(&task.file_name()).ok_or_else(|| io::Error::other("invalid task ID"))?;
             saw_leader |= tid == pid;
             let path = task.path();
-            if let Err(error) = scan_task(&path, paths) {
-                if tid == pid || !vanished_entry(&path, &error) {
-                    return Err(error);
-                }
+            if let Err(error) = scan_task(&path, paths)
+                && (tid == pid || !vanished_entry(&path, &error))
+            {
+                return Err(error);
             }
         }
         if !saw_leader {
@@ -162,11 +171,22 @@ fn scan_process<W: Write>(
         }
         Ok(())
     };
-    match scan() {
-        // The process identity witness also handles single-thread zombies.
-        // A zombie leader with surviving threads is never group absence.
-        Err(error) if disappeared(&error) && absent(pid) => Ok(()),
-        result => result,
+    let mut delays = SETTLE_DELAYS_MS.into_iter();
+    loop {
+        match scan(paths) {
+            // The process identity witness also handles single-thread zombies.
+            // A zombie leader with surviving threads is never group absence.
+            Err(error) if disappeared(&error) => {
+                if absent(pid) {
+                    return Ok(());
+                }
+                let Some(delay) = delays.next() else {
+                    return Err(error);
+                };
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+            result => return result,
+        }
     }
 }
 
@@ -238,6 +258,47 @@ mod tests {
         let vanished = root.path().join("vanished");
         scan_process(&vanished, 12, &mut references(), |pid| pid == 12).unwrap();
         assert!(scan_process(&vanished, 12, &mut references(), |_| false).is_err());
+    }
+
+    #[test]
+    fn an_exiting_thread_is_rescanned_until_procfs_releases_it() {
+        let root = tempfile::tempdir().unwrap();
+        task(root.path(), 10);
+        let exiting = task(root.path(), 11);
+        // procfs still lists an exiting thread after its cwd is released.
+        fs::remove_file(exiting.join("cwd")).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            fs::remove_dir_all(exiting).unwrap();
+        });
+        let mut paths = references();
+        scan_process(root.path(), 10, &mut paths, |_| false).unwrap();
+        release.join().unwrap();
+        let output = std::str::from_utf8(&paths.output).unwrap();
+        assert!(output.lines().any(|line| line == "/working directory"));
+    }
+
+    #[test]
+    fn live_thread_churn_does_not_refuse_the_census() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let churn = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    std::thread::spawn(|| {}).join().unwrap();
+                }
+            })
+        };
+        let pid = std::process::id();
+        let process = Path::new("/proc").join(pid.to_string());
+        let result =
+            (0..300).try_for_each(|_| scan_process(&process, pid, &mut references(), |_| false));
+        stop.store(true, Ordering::Relaxed);
+        churn.join().unwrap();
+        result.unwrap();
     }
 
     #[test]

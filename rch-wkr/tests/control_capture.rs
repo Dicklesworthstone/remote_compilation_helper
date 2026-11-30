@@ -1058,18 +1058,28 @@ fn gc_claim_fixture(fixture: &Fixture) -> (PathBuf, PathBuf, PathBuf, Vec<u8>) {
 #[cfg(target_os = "linux")]
 #[test]
 fn gc_abandoned_claims_keep_ownership_after_incomplete_or_unreadable_snapshots() {
-    for (producers, setup, expected) in [
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // A worker without the native census still runs the checked `find`.
+    const LEGACY: &str = "[ \"$*\" = 'control-capture proc-references-probe' ] && exit 1";
+    const NATIVE_PARTIAL: &str = "if [ \"$*\" = 'control-capture proc-references' ]; then \
+                                  printf '/partial\\n'; exit 1; fi";
+    for (worker, producers, setup, expected) in [
         (
+            LEGACY,
             "find() { printf '/partial\\n'; return 1; };",
             "",
             "RCH_GC_CLAIMS incomplete-handles",
         ),
+        (NATIVE_PARTIAL, "", "", "RCH_GC_CLAIMS incomplete-handles"),
         (
+            "",
             "ps() { printf '999999 partial\\n'; return 1; };",
             "",
             "RCH_GC_CLAIMS incomplete-processes",
         ),
         (
+            "",
             "",
             "awk() { printf free; return 2; };",
             "keep unreadable-handles",
@@ -1077,12 +1087,20 @@ fn gc_abandoned_claims_keep_ownership_after_incomplete_or_unreadable_snapshots()
     ] {
         let fixture = Fixture::new();
         let (registry, _, claim, payload) = gc_claim_fixture(&fixture);
+        let wrapper = fixture.directory.path().join("rch-wkr");
+        std::fs::write(
+            &wrapper,
+            format!("#!/bin/sh\n{worker}\nexec '{WORKER}' \"$@\"\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
         let script = rch_common::stale_target_reap::abandoned_gc_claims_command_with_registry(
             true,
             registry.to_str().unwrap(),
             0,
         );
         let output = gc_shell(&fixture, producers)
+            .env("RCH_WKR_BIN", &wrapper)
             .args(["-c", &format!("{setup}\n{script}")])
             .output()
             .unwrap();
