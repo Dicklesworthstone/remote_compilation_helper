@@ -7,7 +7,8 @@
 //! execution authority; request guards and all downstream gates remain mandatory.
 
 use super::{
-    FactsMiss, LiveFacts, PROBE_RETRY, ProbedToolchain, Slot, ToolchainFacts, probe_toolchain,
+    FactsMiss, LiveFacts, PROBE_RETRY, ProbedToolchain, Slot, ToolchainFacts, WarmPermit,
+    probe_toolchain,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -30,10 +31,37 @@ impl Reservation {
         compiler: &Path,
     ) -> Result<Self, FactsMiss> {
         if !memos.contains_key(compiler) && memos.len() >= MAX_TOOLCHAIN_MEMOS {
-            // Never evict active work: a second caller must not start another
-            // probe merely because a memo reached its bound. Outstanding guards
-            // retain their own ready observations after advisory eviction.
-            memos.retain(|_, slot| matches!(slot, Slot::Warming(_)));
+            // Admit one compiler by evicting one completed observation. Preserve
+            // active probes and every unrelated warm result; a guard retains
+            // its exact observation even if that advisory memo is the victim.
+            // Expired failures go first, and fresh failures retain their retry
+            // backoff in preference to ready entries. Ready ties use path order,
+            // not a claim of recency: Slot carries no ready access timestamp.
+            let now = Instant::now();
+            let victim = memos
+                .iter()
+                .filter_map(|(path, slot)| {
+                    let rank = match slot {
+                        Slot::Failed { at, .. }
+                            if now.saturating_duration_since(*at) >= PROBE_RETRY =>
+                        {
+                            (0_u8, *at)
+                        }
+                        Slot::Ready(_) => (1, now),
+                        Slot::Failed { at, .. } => (2, *at),
+                        Slot::Warming(_) => return None,
+                    };
+                    Some((rank, path))
+                })
+                .min_by(|(left_rank, left_path), (right_rank, right_path)| {
+                    left_rank
+                        .cmp(right_rank)
+                        .then_with(|| left_path.cmp(right_path))
+                })
+                .map(|(_, path)| path.clone());
+            if let Some(victim) = victim {
+                memos.remove(&victim);
+            }
         }
         if !memos.contains_key(compiler) && memos.len() >= MAX_TOOLCHAIN_MEMOS {
             return Err(FactsMiss::Pending);
@@ -93,7 +121,7 @@ impl Drop for Reservation {
 
 enum Lookup {
     Ready(Arc<ProbedToolchain>),
-    Reserved(Reservation),
+    Reserved(Reservation, WarmPermit),
 }
 
 pub(super) fn observe(
@@ -131,11 +159,16 @@ fn observe_with(
             Some(Slot::Failed { reason, at }) if at.elapsed() < PROBE_RETRY => {
                 return Err(FactsMiss::Refused(reason.clone()));
             }
-            _ => Lookup::Reserved(Reservation::insert(facts, &mut memos, compiler)?),
+            _ => {
+                // A cold compiler cannot evict useful observations until its
+                // probe owns capacity in the existing shared warm pool.
+                let warm = facts.reserve_warm().ok_or(FactsMiss::Pending)?;
+                Lookup::Reserved(Reservation::insert(facts, &mut memos, compiler)?, warm)
+            }
         }
     };
-    let reservation = match lookup {
-        Lookup::Reserved(reservation) => reservation,
+    let (reservation, warm) = match lookup {
+        Lookup::Reserved(reservation, warm) => (reservation, warm),
         Lookup::Ready(probed) => {
             // This may do slow filesystem I/O. Other compiler identities and
             // ready-guard acquisitions must remain independent of that latency.
@@ -153,15 +186,22 @@ fn observe_with(
                 // Never overwrite its work using our obsolete validation.
                 return Err(FactsMiss::Pending);
             }
-            Reservation::insert(facts, &mut memos, compiler)?
+            let Some(warm) = facts.reserve_warm() else {
+                // This exact observation was proved stale. Retire only it;
+                // saturation must neither keep stale facts indexed nor evict
+                // an unrelated valid compiler to make room for unstarted work.
+                memos.remove(compiler);
+                return Err(FactsMiss::Pending);
+            };
+            (Reservation::insert(facts, &mut memos, compiler)?, warm)
         }
     };
     let compiler = compiler.to_path_buf();
     let env = env.to_vec();
-    // Reuse the existing bounded warm pool and its permit. The reservation is
-    // in the closure before admission, so spawn failure and unwinding cannot
-    // leave permanent Warming state. No new runtime, queue, or worker pool.
-    facts.start_warm(move |_| {
+    // Both reservations already exist before thread creation. The common
+    // launcher keeps the warm permit through this closure's completion or
+    // unwind, and an unstarted closure releases its exact memo reservation.
+    warm.start(move |_| {
         reservation.finish(probe(&compiler, &env));
     });
     Err(FactsMiss::Pending)
@@ -196,6 +236,28 @@ mod tests {
             .unwrap()
             .insert(compiler.to_path_buf(), Slot::Ready(Arc::clone(&probed)));
         probed
+    }
+
+    fn fill_failures(facts: &Arc<LiveFacts>, count: usize) -> Vec<PathBuf> {
+        let mut memos = facts.toolchains.lock().unwrap();
+        let now = Instant::now();
+        (0..count)
+            .map(|index| {
+                let path = PathBuf::from(format!("/memo-fixture/{index}/bin/rustc"));
+                assert!(
+                    memos
+                        .insert(
+                            path.clone(),
+                            Slot::Failed {
+                                reason: "recent fixture failure".into(),
+                                at: now,
+                            },
+                        )
+                        .is_none()
+                );
+                path
+            })
+            .collect()
     }
 
     #[test]
@@ -389,6 +451,143 @@ mod tests {
     }
 
     #[test]
+    fn saturated_pool_preserves_the_complete_toolchain_memo() {
+        let (_dir, compiler) = toolchain_fixture();
+        let facts = LiveFacts::new();
+        let observed = ready(&facts, &compiler);
+        let failures = fill_failures(&facts, MAX_TOOLCHAIN_MEMOS - 1);
+        let permits: Vec<_> = (0..MAX_WARMING)
+            .map(|_| facts.reserve_warm().unwrap())
+            .collect();
+        let incoming = Path::new("/incoming-fixture/bin/rustc");
+        assert_eq!(
+            observe_with(
+                &facts,
+                incoming,
+                &[],
+                |_| panic!("unknown compiler cannot validate a ready observation"),
+                |_, _| panic!("saturated pool ran an unadmitted probe"),
+            ),
+            Err(FactsMiss::Pending)
+        );
+        {
+            let memos = facts.toolchains.lock().unwrap();
+            assert_eq!(memos.len(), MAX_TOOLCHAIN_MEMOS);
+            assert!(!memos.contains_key(incoming));
+            assert!(matches!(memos.get(&compiler),
+                Some(Slot::Ready(current)) if Arc::ptr_eq(current, &observed)));
+            assert!(failures.iter().all(|path| matches!(
+                memos.get(path),
+                Some(Slot::Failed { reason, .. }) if reason == "recent fixture failure"
+            )));
+        }
+        assert_eq!(facts.toolchain(&compiler, &[]).unwrap(), observed.facts);
+        assert_eq!(*facts.warming.lock().unwrap(), MAX_WARMING);
+        drop(permits);
+        assert_eq!(*facts.warming.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn saturated_pool_retires_only_the_revalidated_stale_observation() {
+        let (_dir, compiler) = toolchain_fixture();
+        let (_other_dir, other) = toolchain_fixture();
+        let facts = LiveFacts::new();
+        let observed = ready(&facts, &compiler);
+        let other_observed = ready(&facts, &other);
+        std::fs::write(&compiler, b"changed fixture compiler").unwrap();
+        assert!(!observed.still_current());
+        let permits: Vec<_> = (0..MAX_WARMING)
+            .map(|_| facts.reserve_warm().unwrap())
+            .collect();
+        assert_eq!(
+            observe_with(
+                &facts,
+                &compiler,
+                &[],
+                ProbedToolchain::still_current,
+                |_, _| panic!("stale generation started a probe without capacity"),
+            ),
+            Err(FactsMiss::Pending)
+        );
+        {
+            let memos = facts.toolchains.lock().unwrap();
+            assert_eq!(memos.len(), 1);
+            assert!(!memos.contains_key(&compiler));
+            assert!(matches!(memos.get(&other),
+                Some(Slot::Ready(current)) if Arc::ptr_eq(current, &other_observed)));
+        }
+        assert!(matches!(
+            facts.toolchain_guard(&compiler, &observed.facts),
+            Err(FactsMiss::Pending)
+        ));
+        assert_eq!(facts.toolchain(&other, &[]).unwrap(), other_observed.facts);
+        drop(permits);
+        assert_eq!(*facts.warming.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn capacity_evicts_only_one_completed_observation_and_preserves_its_guard() {
+        let (_dir, compiler) = toolchain_fixture();
+        let facts = LiveFacts::new();
+        let observed = ready(&facts, &compiler);
+        let guard = facts.toolchain_guard(&compiler, &observed.facts).unwrap();
+        let failures = fill_failures(&facts, MAX_TOOLCHAIN_MEMOS - 1);
+        let incoming = Path::new("/incoming-fixture/bin/rustc");
+        let owner = {
+            let mut memos = facts.toolchains.lock().unwrap();
+            let owner = Reservation::insert(&facts, &mut memos, incoming).unwrap();
+            assert_eq!(memos.len(), MAX_TOOLCHAIN_MEMOS);
+            assert!(!memos.contains_key(&compiler));
+            assert!(failures.iter().all(|path| memos.contains_key(path)));
+            assert!(owner.owns(&memos));
+            owner
+        };
+        // Advisory eviction cannot revoke or replace an already keyed request's
+        // exact toolchain observation. Its original filesystem checks still run.
+        guard.verify_unchanged(&compiler).unwrap();
+        drop(owner);
+        assert_eq!(
+            facts.toolchains.lock().unwrap().len(),
+            MAX_TOOLCHAIN_MEMOS - 1
+        );
+    }
+
+    #[test]
+    fn capacity_reclaims_expired_failures_before_ready_or_warming_observations() {
+        let (_dir, compiler) = toolchain_fixture();
+        let facts = LiveFacts::new();
+        let observed = ready(&facts, &compiler);
+        let failures = fill_failures(&facts, MAX_TOOLCHAIN_MEMOS - 3);
+        let expired = PathBuf::from("/expired-fixture/bin/rustc");
+        let active = PathBuf::from("/active-fixture/bin/rustc");
+        let incoming = Path::new("/incoming-fixture/bin/rustc");
+        let (active, incoming) = {
+            let mut memos = facts.toolchains.lock().unwrap();
+            memos.insert(
+                expired.clone(),
+                Slot::Failed {
+                    reason: "expired fixture failure".into(),
+                    at: Instant::now() - PROBE_RETRY,
+                },
+            );
+            let active = Reservation::insert(&facts, &mut memos, &active).unwrap();
+            assert_eq!(memos.len(), MAX_TOOLCHAIN_MEMOS);
+            let incoming = Reservation::insert(&facts, &mut memos, incoming).unwrap();
+            assert_eq!(memos.len(), MAX_TOOLCHAIN_MEMOS);
+            assert!(!memos.contains_key(&expired));
+            assert!(matches!(memos.get(&compiler),
+                Some(Slot::Ready(current)) if Arc::ptr_eq(current, &observed)));
+            assert!(failures.iter().all(|path| memos.contains_key(path)));
+            assert!(active.owns(&memos));
+            assert!(incoming.owns(&memos));
+            (active, incoming)
+        };
+        drop(active);
+        drop(incoming);
+        assert_eq!(facts.toolchain(&compiler, &[]).unwrap(), observed.facts);
+    }
+
+    #[test]
     fn stale_completion_and_abandonment_preserve_a_new_reservation() {
         let (_dir, compiler) = toolchain_fixture();
         let facts = LiveFacts::new();
@@ -460,6 +659,19 @@ mod tests {
                 Err(FactsMiss::Pending)
             ));
         }
+        // A real observation also returns its warm permit when every memo is
+        // owned by an active capture. Capacity rejection never starts a probe.
+        assert_eq!(
+            observe_with(
+                &facts,
+                Path::new("/fixture/extra/bin/rustc"),
+                &[],
+                |_| panic!("an unobserved compiler cannot have ready state"),
+                |_, _| panic!("full active memo admitted another probe"),
+            ),
+            Err(FactsMiss::Pending)
+        );
+        assert_eq!(*facts.warming.lock().unwrap(), 0);
         let completed = owners.pop().unwrap();
         assert!(completed.finish(Err("fixture failure".into())));
         {

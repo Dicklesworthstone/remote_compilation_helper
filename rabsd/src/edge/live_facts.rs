@@ -1630,6 +1630,21 @@ struct WarmPermit {
     facts: Arc<LiveFacts>,
 }
 
+impl WarmPermit {
+    /// The work closure owns its capture reservations. Calling it inside the
+    /// permit's thread frame retires that work before releasing shared warm
+    /// capacity, including when a capture unwinds.
+    fn start(self, work: impl FnOnce(&LiveFacts) + Send + 'static) -> bool {
+        std::thread::Builder::new()
+            .name("rabs-facts-warm".to_owned())
+            .spawn(move || {
+                let active_permit = self;
+                work(&active_permit.facts);
+            })
+            .is_ok()
+    }
+}
+
 impl Drop for WarmPermit {
     fn drop(&mut self) {
         if let Ok(mut warming) = self.facts.warming.lock() {
@@ -1717,21 +1732,18 @@ impl LiveFacts {
                 permit
             }
         };
-        // Keep the already reserved permit across thread creation. Failure to
-        // start, capture failure and unwinding drop both affine reservations.
-        let _ = std::thread::Builder::new()
-            .name("rabs-facts-warm".to_owned())
-            .spawn(move || {
-                let permit = warm;
-                let captured = capture_dependencies(
-                    &permit.facts,
-                    observation.roots.clone(),
-                    observation.members.clone(),
-                    observation.output.clone(),
-                    None,
-                );
-                let _ = reservation.finish(captured, true);
-            });
+        // Keep the already reserved permit across thread creation. The work
+        // closure retires its inventory owner before the permit is released.
+        warm.start(move |facts| {
+            let captured = capture_dependencies(
+                facts,
+                observation.roots.clone(),
+                observation.members.clone(),
+                observation.output.clone(),
+                None,
+            );
+            let _ = reservation.finish(captured, true);
+        });
         Err(FactsMiss::Pending)
     }
 
@@ -1863,19 +1875,6 @@ impl LiveFacts {
             read(path, expected).map_err(|error| FactsMiss::Refused(error.to_string()))?;
         self.remember(path, sig, digest.clone());
         Ok(digest)
-    }
-
-    fn start_warm(self: &Arc<Self>, work: impl FnOnce(&Self) + Send + 'static) -> bool {
-        let Some(permit) = self.reserve_warm() else {
-            return false;
-        };
-        std::thread::Builder::new()
-            .name("rabs-facts-warm".to_owned())
-            .spawn(move || {
-                let active_permit = permit;
-                work(&active_permit.facts);
-            })
-            .is_ok()
     }
 
     /// The content digest of a regular file, memoized by identity.
