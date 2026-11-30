@@ -254,6 +254,8 @@ impl ToolchainUpload {
     /// Exchange the retained file identities in bounded pages before any tree
     /// entry. Hints select payload bytes only; every namespace entry and the
     /// final complete-dataset seal remain mandatory, including an all-hit tree.
+    /// Pages share a sliding count/byte window, but each reply still pays only
+    /// its exact oldest page's debt before another page can use that credit.
     fn transmit_file_manifest<P: WorkerPeer + ?Sized>(
         &self,
         peer: &mut P,
@@ -282,32 +284,59 @@ impl ToolchainUpload {
         let sha256 = hex(&identity.sha256);
         let mut resumes = BTreeMap::new();
         let mut offset = 0;
-        while offset < files.len() {
-            peer.checkpoint()?;
-            let mut frame = json!({"kind":"toolchain-file-manifest", "request_id":request_id,
-                "sha256":sha256, "offset":offset, "files":[]});
-            let mut encoded_bytes = serde_json::to_vec(&frame)?.len();
-            let page = frame["files"].as_array_mut().unwrap();
-            while offset + page.len() < files.len() && page.len() < MAX_TOOLCHAIN_FILE_PAGE_ENTRIES
-            {
-                let file = &files[offset + page.len()];
-                let value = json!({"path":file.path, "bytes":file.bytes,
-                    "executable":file.executable, "sha256":hex(&file.sha256)});
-                let next = encoded_bytes
-                    + serde_json::to_vec(&value)?.len()
-                    + usize::from(!page.is_empty());
-                if next > MAX_TOOLCHAIN_FILE_PAGE_BYTES {
+        // Retain only page ranges and their newline-inclusive byte charges.
+        // The immutable file inventory already owns every path and digest.
+        let mut pending = std::collections::VecDeque::with_capacity(CHUNK_WINDOW);
+        let mut pending_bytes = 0;
+        while offset < files.len() || !pending.is_empty() {
+            while offset < files.len() && pending.len() < CHUNK_WINDOW {
+                peer.checkpoint()?;
+                let mut frame = json!({"kind":"toolchain-file-manifest", "request_id":request_id,
+                    "sha256":sha256, "offset":offset, "files":[]});
+                let mut encoded_bytes = serde_json::to_vec(&frame)?.len();
+                let page = frame["files"].as_array_mut().unwrap();
+                while offset + page.len() < files.len()
+                    && page.len() < MAX_TOOLCHAIN_FILE_PAGE_ENTRIES
+                {
+                    let file = &files[offset + page.len()];
+                    let value = json!({"path":file.path, "bytes":file.bytes,
+                        "executable":file.executable, "sha256":hex(&file.sha256)});
+                    let next = encoded_bytes
+                        + serde_json::to_vec(&value)?.len()
+                        + usize::from(!page.is_empty());
+                    if next > MAX_TOOLCHAIN_FILE_PAGE_BYTES {
+                        break;
+                    }
+                    page.push(value);
+                    encoded_bytes = next;
+                }
+                require(
+                    !page.is_empty(),
+                    "toolchain file exceeds its manifest page bound",
+                )?;
+                let next = offset + page.len();
+                let encoded = EncodedWorkerFrame::new(&frame)?;
+                let bytes = encoded.encoded_len();
+                require(
+                    bytes <= MAX_TOOLCHAIN_FILE_PAGE_BYTES + 1
+                        && bytes <= pipeline::MAX_IN_FLIGHT_BYTES,
+                    "toolchain file manifest exceeds its encoded byte window",
+                )?;
+                if pending_bytes > pipeline::MAX_IN_FLIGHT_BYTES - bytes {
+                    // Do not overshoot the byte cap with the four framing
+                    // newlines. Rebuild this one bounded page after an ACK.
                     break;
                 }
-                page.push(value);
-                encoded_bytes = next;
+                peer.send_encoded(encoded)?;
+                pending.push_back((offset, next, bytes));
+                pending_bytes += bytes;
+                offset = next;
             }
-            require(
-                !page.is_empty(),
-                "toolchain file exceeds its manifest page bound",
-            )?;
-            let next = offset + page.len();
-            peer.send_encoded(EncodedWorkerFrame::new(&frame)?)?;
+
+            let &(start, next, bytes) = pending
+                .front()
+                .ok_or_else(|| invalid("toolchain manifest credit has no pending page"))?;
+            peer.checkpoint()?;
             let reply = peer.receive()?;
             check_reply(
                 &reply,
@@ -326,7 +355,7 @@ impl ToolchainUpload {
             )?;
             let paths = reply["missing"]
                 .as_array()
-                .filter(|paths| paths.len() <= next - offset)
+                .filter(|paths| paths.len() <= next - start)
                 .ok_or_else(|| {
                     invalid("toolchain file manifest missing set is absent or excessive")
                 })?;
@@ -336,14 +365,14 @@ impl ToolchainUpload {
                     .as_str()
                     .ok_or_else(|| invalid("toolchain missing file is not a path"))?;
                 require(
-                    files[offset..next]
+                    files[start..next]
                         .binary_search_by(|file| file.path.as_str().cmp(path))
                         .is_ok()
                         && missing.insert(path.to_owned()),
                     "toolchain file manifest missing set contains a duplicate or foreign path",
                 )?;
             }
-            for file in &files[offset..next] {
+            for file in &files[start..next] {
                 let resume = if missing.contains(&file.path) {
                     FileResume::empty()
                 } else {
@@ -376,10 +405,10 @@ impl ToolchainUpload {
                     let path = prefix["path"]
                         .as_str()
                         .ok_or_else(|| invalid("toolchain prefix path must be a string"))?;
-                    let index = files[offset..next]
+                    let index = files[start..next]
                         .binary_search_by(|file| file.path.as_str().cmp(path))
                         .map_err(|_| invalid("toolchain prefix names a foreign file"))?;
-                    let file = &files[offset + index];
+                    let file = &files[start + index];
                     let length = prefix["offset"]
                         .as_u64()
                         .filter(|length| *length > 0 && *length < file.bytes)
@@ -400,8 +429,14 @@ impl ToolchainUpload {
                     }
                 }
             }
-            offset = next;
+            // Invalid, lost or out-of-order replies release no credit, and
+            // propagate without retrying, draining or requesting either seal.
+            pending_bytes = pending_bytes
+                .checked_sub(bytes)
+                .ok_or_else(|| invalid("toolchain manifest byte credit underflow"))?;
+            let _ = pending.pop_front();
         }
+        peer.checkpoint()?;
         peer.send(
             &json!({"kind":"toolchain-file-manifest-seal", "request_id":request_id,
             "sha256":sha256}),

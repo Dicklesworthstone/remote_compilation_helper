@@ -618,3 +618,453 @@ fn dropping_an_unfinished_window_neither_accepts_nor_retries_its_tail() {
         .unwrap();
     assert_eq!((peer.writes, peer.reads, peer.bytes), (0, 0, 0));
 }
+
+// Instrument the production sender against ReceiverPeer's real retained tree.
+// Faults alter only transport replies; they never stand in for filesystem work.
+struct ManifestPeer {
+    receiver: ReceiverPeer,
+    attempted: usize,
+    acks: usize,
+    depths: Vec<usize>,
+    pending_bytes: VecDeque<usize>,
+    in_flight_bytes: usize,
+    peak_bytes: usize,
+    fault: Option<(usize, &'static str)>,
+    failed_send: Option<usize>,
+    cancel_after_ack: Option<usize>,
+    previous: Option<Value>,
+    prefix_hints: Option<BTreeMap<String, (u64, [u8; 32])>>,
+}
+
+impl ManifestPeer {
+    fn new() -> Self {
+        let mut receiver = ReceiverPeer::new();
+        receiver.file_reuse_enabled = true;
+        Self {
+            receiver,
+            attempted: 0,
+            acks: 0,
+            depths: Vec::new(),
+            pending_bytes: VecDeque::new(),
+            in_flight_bytes: 0,
+            peak_bytes: 0,
+            fault: None,
+            failed_send: None,
+            cancel_after_ack: None,
+            previous: None,
+            prefix_hints: None,
+        }
+    }
+
+    fn assert_stopped_before_sealing(&self) {
+        assert!(!self.receiver.manifest_sealed);
+        assert!(self.receiver.sealed.is_none());
+        assert!(self.receiver.sent.iter().all(|frame| !matches!(
+            frame["kind"].as_str(),
+            Some(
+                "toolchain-file-manifest-seal"
+                    | "toolchain-entry"
+                    | "toolchain-chunk"
+                    | "toolchain-seal"
+                    | "canonical-exec"
+            )
+        )));
+    }
+}
+
+impl WorkerPeer for ManifestPeer {
+    fn checkpoint(&mut self) -> io::Result<()> {
+        if self
+            .cancel_after_ack
+            .is_some_and(|limit| self.acks >= limit)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "cancelled manifest upload",
+            ));
+        }
+        Ok(())
+    }
+
+    fn send(&mut self, frame: &Value) -> io::Result<()> {
+        match frame["kind"].as_str().unwrap() {
+            "toolchain-file-manifest" => {
+                self.attempted += 1;
+                if self.failed_send == Some(self.attempted) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "partial manifest write",
+                    ));
+                }
+                let bytes = serde_json::to_vec(frame)?.len() + 1;
+                self.pending_bytes.push_back(bytes);
+                self.in_flight_bytes += bytes;
+                self.peak_bytes = self.peak_bytes.max(self.in_flight_bytes);
+                assert!(self.pending_bytes.len() <= CHUNK_WINDOW);
+                assert!(self.in_flight_bytes <= MAX_IN_FLIGHT_BYTES);
+            }
+            "toolchain-file-manifest-seal" => {
+                assert!(self.pending_bytes.is_empty());
+                assert_eq!(self.in_flight_bytes, 0);
+                assert_eq!(self.acks, self.attempted);
+                assert!(self.receiver.replies.is_empty());
+            }
+            _ => {}
+        }
+        self.receiver.send(frame)
+    }
+
+    fn receive(&mut self) -> io::Result<Value> {
+        let mut reply = self.receiver.receive()?;
+        if reply["kind"] != "toolchain-file-manifest-accepted" {
+            return Ok(reply);
+        }
+        self.acks += 1;
+        self.depths.push(self.pending_bytes.len());
+        self.in_flight_bytes -= self.pending_bytes.pop_front().unwrap();
+        if let Some(hints) = &self.prefix_hints {
+            let prefixes = reply["missing"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|path| {
+                    let path = path.as_str().unwrap();
+                    hints.get(path).map(|(offset, digest)| {
+                        json!({"path":path, "offset":offset, "sha256":hex(digest)})
+                    })
+                })
+                .collect::<Vec<_>>();
+            reply["prefixes"] = json!(prefixes);
+        }
+        if let Some((ack, fault)) = self.fault
+            && ack == self.acks
+        {
+            match fault {
+                "request" => reply["request_id"] = json!(999),
+                "identity" => reply["sha256"] = json!("ab".repeat(32)),
+                "kind" => reply["kind"] = json!("toolchain-file-manifest-ready"),
+                "extra" => reply["unexpected"] = json!(true),
+                "offset" => reply["next_offset"] = json!(0),
+                "duplicate" => reply = self.previous.clone().unwrap(),
+                "foreign-page" => {
+                    let first = self
+                        .receiver
+                        .sent
+                        .iter()
+                        .find(|frame| frame["kind"] == "toolchain-file-manifest")
+                        .unwrap();
+                    reply["missing"] = json!([first["files"][0]["path"]]);
+                }
+                "duplicate-path" => {
+                    let path = reply["missing"][0].clone();
+                    reply["missing"] = json!([path, path]);
+                }
+                "missing-type" => reply["missing"] = json!([true]),
+                "missing-absent" => {
+                    reply.as_object_mut().unwrap().remove("missing");
+                }
+                "oversized" => {
+                    reply["missing"] = json!(["x".repeat(MAX_TOOLCHAIN_FILE_PAGE_BYTES)])
+                }
+                "foreign-prefix" => {
+                    let first = self
+                        .receiver
+                        .sent
+                        .iter()
+                        .find(|frame| frame["kind"] == "toolchain-file-manifest")
+                        .unwrap();
+                    reply["prefixes"] = json!([{"path":first["files"][0]["path"],
+                        "offset":1, "sha256":"00".repeat(32)}]);
+                }
+                "lost" => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "lost manifest acknowledgment",
+                    ));
+                }
+                _ => panic!("unknown manifest fault"),
+            }
+        }
+        self.previous = Some(reply.clone());
+        Ok(reply)
+    }
+}
+
+#[test]
+fn manifest_pages_refill_one_slot_and_drain_before_any_tree_entry() {
+    let root = crate::test_util::private_tempdir();
+    let count = MAX_TOOLCHAIN_FILE_PAGE_ENTRIES * (CHUNK_WINDOW + 1) + 7;
+    let (upload, request) = empty_files(root.path(), count);
+    let mut peer = ManifestPeer::new();
+    upload.transmit(&mut peer, &request, false, true).unwrap();
+    let pages = count.div_ceil(MAX_TOOLCHAIN_FILE_PAGE_ENTRIES);
+    let full_reads = pages - CHUNK_WINDOW + 1;
+    assert_eq!(peer.attempted, pages);
+    assert_eq!(peer.depths[..full_reads], vec![CHUNK_WINDOW; full_reads]);
+    assert_eq!(
+        peer.depths[full_reads..],
+        (1..CHUNK_WINDOW).rev().collect::<Vec<_>>()
+    );
+    assert_eq!(peer.acks, pages);
+    assert!(peer.pending_bytes.is_empty());
+    assert_eq!(peer.in_flight_bytes, 0);
+    let sealed = peer.receiver.sealed.as_ref().unwrap();
+    sealed.verify(|| false).unwrap();
+    assert_eq!(sealed.identity(), upload.prepared.identity());
+    assert_eq!(
+        sealed.entries().unwrap(),
+        upload.prepared.entries().unwrap()
+    );
+    assert!(peer.receiver.replies.is_empty());
+}
+
+#[test]
+fn malformed_pipelined_manifest_replies_cannot_release_credit_or_publish() {
+    let root = crate::test_util::private_tempdir();
+    let (upload, request) = empty_files(
+        root.path(),
+        MAX_TOOLCHAIN_FILE_PAGE_ENTRIES * (CHUNK_WINDOW + 1) + 7,
+    );
+    for fault in [
+        "request",
+        "identity",
+        "kind",
+        "extra",
+        "offset",
+        "duplicate",
+        "foreign-page",
+        "duplicate-path",
+        "missing-type",
+        "missing-absent",
+        "oversized",
+    ] {
+        let mut peer = ManifestPeer::new();
+        peer.fault = Some((2, fault));
+        assert!(
+            upload.transmit(&mut peer, &request, false, true).is_err(),
+            "{fault}"
+        );
+        assert_eq!(peer.acks, 2, "{fault}");
+        assert_eq!(peer.attempted, CHUNK_WINDOW + 1, "{fault}");
+        peer.assert_stopped_before_sealing();
+    }
+}
+
+#[test]
+fn every_manifest_ack_loss_including_the_final_tail_stops_the_transfer() {
+    let root = crate::test_util::private_tempdir();
+    let count = MAX_TOOLCHAIN_FILE_PAGE_ENTRIES * (CHUNK_WINDOW + 1) + 7;
+    let (upload, request) = empty_files(root.path(), count);
+    let pages = count.div_ceil(MAX_TOOLCHAIN_FILE_PAGE_ENTRIES);
+    for failed_ack in 1..=pages {
+        let mut peer = ManifestPeer::new();
+        peer.fault = Some((failed_ack, "lost"));
+        assert_eq!(
+            upload
+                .transmit(&mut peer, &request, false, true)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(peer.acks, failed_ack);
+        assert_eq!(peer.attempted, (CHUNK_WINDOW + failed_ack - 1).min(pages));
+        peer.assert_stopped_before_sealing();
+    }
+}
+
+#[test]
+fn partial_manifest_writes_and_cancellation_never_drain_or_retry() {
+    let root = crate::test_util::private_tempdir();
+    let (upload, request) = empty_files(
+        root.path(),
+        MAX_TOOLCHAIN_FILE_PAGE_ENTRIES * (CHUNK_WINDOW + 1) + 7,
+    );
+    let mut failed = ManifestPeer::new();
+    failed.failed_send = Some(3);
+    assert_eq!(
+        upload
+            .transmit(&mut failed, &request, false, true)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::ConnectionAborted
+    );
+    assert_eq!((failed.attempted, failed.acks), (3, 0));
+    assert_eq!(failed.receiver.replies.len(), 2);
+    failed.assert_stopped_before_sealing();
+
+    let mut cancelled = ManifestPeer::new();
+    cancelled.cancel_after_ack = Some(1);
+    assert_eq!(
+        upload
+            .transmit(&mut cancelled, &request, false, true)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::Interrupted
+    );
+    assert_eq!((cancelled.attempted, cancelled.acks), (CHUNK_WINDOW, 1));
+    assert_eq!(cancelled.receiver.replies.len(), CHUNK_WINDOW - 1);
+    cancelled.assert_stopped_before_sealing();
+}
+
+#[test]
+fn empty_manifest_and_short_windows_still_seal_the_exact_tree() {
+    for count in [0, 1, MAX_TOOLCHAIN_FILE_PAGE_ENTRIES + 1] {
+        let root = crate::test_util::private_tempdir();
+        let (upload, request) = empty_files(root.path(), count);
+        let mut peer = ManifestPeer::new();
+        upload.transmit(&mut peer, &request, false, true).unwrap();
+        let pages = count.div_ceil(MAX_TOOLCHAIN_FILE_PAGE_ENTRIES);
+        assert_eq!(peer.attempted, pages);
+        assert_eq!(peer.depths, (1..=pages).rev().collect::<Vec<_>>());
+        assert!(peer.receiver.manifest_sealed);
+        let sealed = peer.receiver.sealed.as_ref().unwrap();
+        sealed.verify(|| false).unwrap();
+        assert_eq!(sealed.identity(), upload.prepared.identity());
+        assert!(peer.receiver.replies.is_empty());
+    }
+}
+
+#[test]
+fn escaped_manifest_pages_obey_the_newline_inclusive_window() {
+    let root = crate::test_util::private_tempdir();
+    let source = root.path().join("source");
+    let component = "quoted\"".repeat(30);
+    let directory = source.join(&component).join(&component).join(&component);
+    fs::create_dir_all(&directory).unwrap();
+    for index in 0..2048 {
+        fs::write(directory.join(format!("file-{index:04}")), []).unwrap();
+    }
+    let retained = capture_toolchain(
+        &source,
+        &root.path().join("retained"),
+        None,
+        &ToolchainLimits::default(),
+        || false,
+    )
+    .unwrap();
+    let request = json!({"kind":"canonical-exec", "request_id":0,
+        "toolchain_transfer":TOOLCHAIN_TRANSFER_VERSION,
+        "toolchain_identity":toolchain_identity_value(retained.identity())});
+    let upload = ToolchainUpload::new(retained, &request).unwrap();
+    let mut peer = ManifestPeer::new();
+    upload.transmit(&mut peer, &request, false, true).unwrap();
+    assert!(peer.attempted > CHUNK_WINDOW);
+    assert!(peer.peak_bytes > MAX_IN_FLIGHT_BYTES / 2);
+    assert!(peer.peak_bytes <= MAX_IN_FLIGHT_BYTES);
+    assert!(peer.depths.iter().all(|depth| *depth <= CHUNK_WINDOW));
+    assert_eq!(peer.acks, peer.attempted);
+    assert_eq!(peer.in_flight_bytes, 0);
+    let sealed = peer.receiver.sealed.as_ref().unwrap();
+    sealed.verify(|| false).unwrap();
+    assert_eq!(sealed.identity(), upload.prepared.identity());
+}
+
+#[test]
+fn pipelined_prefix_hints_stay_page_local_and_are_hashed_before_resuming() {
+    let root = crate::test_util::private_tempdir();
+    let source = root.path().join("source");
+    fs::create_dir(&source).unwrap();
+    let count = MAX_TOOLCHAIN_FILE_PAGE_ENTRIES + 1;
+    for index in 0..count {
+        fs::write(source.join(format!("file-{index:04}")), b"compiler").unwrap();
+    }
+    let retained = capture_toolchain(
+        &source,
+        &root.path().join("retained"),
+        None,
+        &ToolchainLimits::default(),
+        || false,
+    )
+    .unwrap();
+    let request = json!({"kind":"canonical-exec", "request_id":0,
+        "toolchain_transfer":TOOLCHAIN_TRANSFER_VERSION,
+        "toolchain_identity":toolchain_identity_value(retained.identity())});
+    let upload = ToolchainUpload::new(retained, &request).unwrap();
+    for fault in [None, Some((2, "foreign-prefix"))] {
+        let mut peer = ManifestPeer::new();
+        peer.fault = fault;
+        let expected: [u8; 32] = Sha256::digest(b"comp").into();
+        peer.prefix_hints = Some(BTreeMap::from([
+            ("file-0000".to_owned(), (4, expected)),
+            ("file-0001".to_owned(), (4, [0_u8; 32])),
+            (format!("file-{:04}", count - 1), (4, expected)),
+        ]));
+        // Exercise manifest admission only: the untrusted remote hints do not
+        // claim that this fixture retained prefixes or executed a compiler.
+        peer.send(&json!({"kind":"toolchain-begin", "request_id":0,
+            "identity":toolchain_identity_value(upload.prepared.identity()),
+            "entries":upload.entries.len()}))
+            .unwrap();
+        peer.receive().unwrap();
+        let result = upload.transmit_file_manifest(&mut peer, 0, true);
+        assert_eq!(peer.depths, [2, 1]);
+        if fault.is_some() {
+            assert!(result.is_err());
+            peer.assert_stopped_before_sealing();
+        } else {
+            let resumes = result.unwrap();
+            assert_eq!(resumes["file-0000"].offset, 4);
+            assert_eq!(resumes["file-0001"].offset, 0);
+            assert_eq!(resumes[&format!("file-{:04}", count - 1)].offset, 4);
+            assert_eq!(resumes.len(), count);
+            assert!(peer.receiver.manifest_sealed);
+            assert!(peer.receiver.replies.is_empty());
+        }
+    }
+}
+
+#[test]
+fn four_full_manifest_pages_drain_before_the_fourth_framing_newline() {
+    let root = crate::test_util::private_tempdir();
+    let source = root.path().join("source");
+    fs::create_dir(&source).unwrap();
+    for page in 0..CHUNK_WINDOW {
+        for entry in 0..MAX_TOOLCHAIN_FILE_PAGE_ENTRIES {
+            let index = page * MAX_TOOLCHAIN_FILE_PAGE_ENTRIES + entry;
+            let short_entries = if page == 0 { 146 } else { 149 };
+            let name_len = if entry < short_entries { 138 } else { 139 };
+            let prefix = format!("file-{index:04}-");
+            let name = format!("{prefix}{}", "x".repeat(name_len - prefix.len()));
+            fs::write(source.join(name), []).unwrap();
+        }
+    }
+    let retained = capture_toolchain(
+        &source,
+        &root.path().join("retained"),
+        None,
+        &ToolchainLimits::default(),
+        || false,
+    )
+    .unwrap();
+    let request = json!({"kind":"canonical-exec", "request_id":0,
+        "toolchain_transfer":TOOLCHAIN_TRANSFER_VERSION,
+        "toolchain_identity":toolchain_identity_value(retained.identity())});
+    let upload = ToolchainUpload::new(retained, &request).unwrap();
+    let mut peer = ManifestPeer::new();
+    upload.transmit(&mut peer, &request, false, true).unwrap();
+    let pages = peer
+        .receiver
+        .sent
+        .iter()
+        .filter(|frame| frame["kind"] == "toolchain-file-manifest")
+        .collect::<Vec<_>>();
+    assert_eq!(pages.len(), CHUNK_WINDOW);
+    for page in pages {
+        assert_eq!(
+            page["files"].as_array().unwrap().len(),
+            MAX_TOOLCHAIN_FILE_PAGE_ENTRIES
+        );
+        assert_eq!(
+            serde_json::to_vec(page).unwrap().len(),
+            MAX_TOOLCHAIN_FILE_PAGE_BYTES
+        );
+    }
+    // JSON bodies alone fit exactly 1 MiB. Their framing newlines do not.
+    assert_eq!(peer.depths, [3, 3, 2, 1]);
+    assert_eq!(peer.peak_bytes, 3 * (MAX_TOOLCHAIN_FILE_PAGE_BYTES + 1));
+    assert_eq!(peer.in_flight_bytes, 0);
+    let sealed = peer.receiver.sealed.as_ref().unwrap();
+    sealed.verify(|| false).unwrap();
+    assert_eq!(sealed.identity(), upload.prepared.identity());
+    assert!(peer.receiver.replies.is_empty());
+}
