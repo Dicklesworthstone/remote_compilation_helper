@@ -1308,8 +1308,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
                 stopped,
                 write_deadline,
                 poll_fn(|cx| {
-                    for _ in 0..READS_BEFORE_YIELD {
+                    for turn in 0..READS_BEFORE_YIELD {
                         checkpoint(stopped, write_deadline)?;
+                        let mut retry_write = false;
                         // An accepted prefix is never written twice. Try output
                         // again after each incoming record so readable traffic
                         // cannot starve a writer that has regained capacity.
@@ -1327,12 +1328,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
                                         "invalid remote write progress",
                                     )?;
                                     offset += count;
-                                    continue;
+                                    // Finish and flush an accepted record before
+                                    // consulting input at its clean boundary.
+                                    if offset == bytes.len() {
+                                        continue;
+                                    }
+                                    retry_write = true;
                                 }
                                 Poll::Ready(Err(error))
                                     if error.kind() == io::ErrorKind::Interrupted =>
                                 {
-                                    continue;
+                                    retry_write = true;
                                 }
                                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                                 Poll::Pending => {}
@@ -1344,10 +1350,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
                             }
                         }
 
-                        // A peer can stop reading our bulk/progress bytes while
-                        // sending cancellation. Read it now: waiting for the write
-                        // timeout would detach this operation as a resumable I/O
-                        // failure instead of cancelling and joining its execution.
+                        // Ready short writes and EINTR must give input a turn,
+                        // too. Retain a bounded output burst so ordinary input
+                        // cannot crowd out a writer that is making progress.
+                        if retry_write && turn + 1 < READS_BEFORE_YIELD {
+                            continue;
+                        }
+
+                        // A peer can cancel while our bulk/progress write is
+                        // progressing or blocked. Read it now: waiting for the
+                        // write timeout would detach this operation as resumable
+                        // I/O instead of cancelling and joining its execution.
                         // No response is appended to an incomplete outbound frame.
                         match poll_record(&mut self.stream, &mut self.buffered, &mut scanned, cx) {
                             Poll::Ready(Ok((message, size))) => {
@@ -1363,6 +1376,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
                                 self.deferred.push_back((message, size));
                             }
                             Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                            // A ready write/error registered no wakeup. The
+                            // burst's cooperative wake below must retry output
+                            // even if the peer remains silent.
+                            Poll::Pending if retry_write => {}
                             Poll::Pending => return Poll::Pending,
                         }
                     }
@@ -1909,6 +1926,8 @@ mod tests {
         output: Vec<u8>,
         write_gate: Option<Arc<AtomicBool>>,
         write_prefix: usize,
+        write_quantum: usize,
+        write_interruptions: usize,
         flush_gate: Option<Arc<AtomicBool>>,
         release_on_read: Option<Arc<AtomicBool>>,
     }
@@ -1924,6 +1943,8 @@ mod tests {
                 output: Vec::new(),
                 write_gate: None,
                 write_prefix: usize::MAX,
+                write_quantum: 3,
+                write_interruptions: 0,
                 flush_gate: None,
                 release_on_read: None,
             }
@@ -1965,6 +1986,10 @@ mod tests {
             bytes: &[u8],
         ) -> Poll<io::Result<usize>> {
             let stream = self.get_mut();
+            if stream.write_interruptions != 0 {
+                stream.write_interruptions -= 1;
+                return Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
+            }
             let allowed = if stream
                 .write_gate
                 .as_ref()
@@ -1977,7 +2002,7 @@ mod tests {
             if allowed == 0 {
                 return Poll::Pending;
             }
-            let count = bytes.len().min(3).min(allowed);
+            let count = bytes.len().min(stream.write_quantum).min(allowed);
             stream.output.extend_from_slice(&bytes[..count]);
             Poll::Ready(Ok(count))
         }
@@ -2361,6 +2386,9 @@ mod tests {
                     let mut stream = MemoryStream::new(input, 3);
                     stream.eof = false;
                     if flushing {
+                        // Reach flush before exposing the terminal input, so
+                        // this branch tests a blocked flush specifically.
+                        stream.write_quantum = usize::MAX;
                         stream.flush_gate = Some(Arc::clone(&gate));
                     } else {
                         stream.write_gate = Some(Arc::clone(&gate));
@@ -2397,6 +2425,142 @@ mod tests {
                     assert!(wire.receive(&stopped, deadline).await.is_err());
                     assert_eq!(wire.stream.output, sent);
                     assert_eq!(wire.stream.reads.load(Ordering::Relaxed), reads);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn peer_cancel_interrupts_ready_short_writes_before_the_bulk_record_finishes() {
+        native_timer_test(async {
+            for (terminal, expected) in [
+                (record(&Message::Cancel {}), io::ErrorKind::Interrupted),
+                (
+                    record(&Message::Failure {
+                        message: "client cannot receive its artifacts".into(),
+                    }),
+                    io::ErrorKind::InvalidData,
+                ),
+                (b"{malformed}\n".to_vec(), io::ErrorKind::InvalidData),
+            ] {
+                let ordinary = Message::Window { count: 4 };
+                let mut input = record(&ordinary);
+                input.extend(terminal);
+                // Every write accepts a short prefix immediately. Yielding to
+                // the runtime alone cannot consume the peer's cancellation.
+                let mut stream = MemoryStream::new(input, 3);
+                stream.eof = false;
+                let mut wire = Wire::new(stream);
+                let stopped = AtomicBool::new(false);
+                let deadline = Instant::now() + Duration::from_secs(1);
+                let outgoing = Message::ArtifactChunk {
+                    chunk: Chunk::new("output.rlib", 0, &vec![0x5a; MAX_SOURCE_CHUNK]).unwrap(),
+                };
+                let error = wire.send(&outgoing, &stopped, deadline).await.unwrap_err();
+                assert_eq!(error.kind(), expected);
+                assert!(!wire.can_resume_after(&error));
+                assert!(wire.failed);
+                assert_eq!(wire.deferred.len(), 1);
+                assert_eq!(record(&wire.deferred[0].0), record(&ordinary));
+                let complete = record(&outgoing);
+                let sent = wire.stream.output.clone();
+                assert!(!sent.is_empty());
+                assert!(
+                    sent.len() < complete.len(),
+                    "stop waited for the full bulk record"
+                );
+                assert_eq!(sent, complete[..sent.len()]);
+
+                let reads = wire.stream.reads.load(Ordering::Relaxed);
+                assert!(
+                    wire.send(&Message::Poll {}, &stopped, deadline)
+                        .await
+                        .is_err()
+                );
+                assert!(wire.receive(&stopped, deadline).await.is_err());
+                assert_eq!(
+                    wire.stream.output, sent,
+                    "partial output must never be replayed"
+                );
+                assert_eq!(wire.stream.reads.load(Ordering::Relaxed), reads);
+            }
+        });
+    }
+
+    #[test]
+    fn peer_cancel_interrupts_repeated_interrupted_writes() {
+        native_timer_test(async {
+            let mut stream = MemoryStream::new(record(&Message::Cancel {}), 1);
+            stream.eof = false;
+            stream.write_interruptions = usize::MAX;
+            let mut wire = Wire::new(stream);
+            let stopped = AtomicBool::new(false);
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let error = wire
+                .send(&Message::Poll {}, &stopped, deadline)
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+            assert!(!wire.can_resume_after(&error));
+            assert!(wire.failed);
+            assert!(wire.stream.output.is_empty());
+            assert_eq!(wire.stream.offset, wire.stream.input.len());
+            let interruptions = wire.stream.write_interruptions;
+            let reads = wire.stream.reads.load(Ordering::Relaxed);
+            assert!(
+                wire.send(&Message::Poll {}, &stopped, deadline)
+                    .await
+                    .is_err()
+            );
+            assert!(wire.receive(&stopped, deadline).await.is_err());
+            assert_eq!(wire.stream.write_interruptions, interruptions);
+            assert_eq!(wire.stream.reads.load(Ordering::Relaxed), reads);
+        });
+    }
+
+    #[test]
+    fn ready_short_writes_finish_with_quiet_input_and_retain_a_partial_record() {
+        native_timer_test(async {
+            for with_input in [false, true] {
+                let ordinary = Message::Window { count: 4 };
+                let tail = br#"{"kind":"#;
+                let mut input = Vec::new();
+                if with_input {
+                    input.extend(record(&ordinary));
+                    input.extend(tail);
+                }
+                let mut stream = MemoryStream::new(input, 3);
+                // Quiet reads deliberately register no waker. The progressing
+                // writer must reschedule itself when it yields cooperatively.
+                stream.eof = false;
+                stream.write_interruptions = READS_BEFORE_YIELD + 1;
+                let mut wire = Wire::new(stream);
+                let stopped = AtomicBool::new(false);
+                let deadline = Instant::now() + Duration::from_secs(1);
+                let outgoing = Message::ArtifactChunk {
+                    chunk: Chunk::new("output.rlib", 0, &vec![0x5a; MAX_SOURCE_CHUNK]).unwrap(),
+                };
+                wire.send(&outgoing, &stopped, deadline).await.unwrap();
+                assert_eq!(wire.stream.output, record(&outgoing));
+                assert_eq!(wire.stream.write_interruptions, 0);
+                assert!(!wire.failed);
+                assert!(wire.stream.reads.load(Ordering::Relaxed) > 0);
+                if with_input {
+                    assert_eq!(wire.deferred.len(), 1);
+                    assert_eq!(wire.buffered, tail);
+                    assert_eq!(
+                        record(&wire.receive(&stopped, deadline).await.unwrap()),
+                        record(&ordinary)
+                    );
+                    wire.stream.input.extend_from_slice(b"\"poll\"}\n");
+                    assert!(matches!(
+                        wire.receive(&stopped, deadline).await.unwrap(),
+                        Message::Poll {}
+                    ));
+                    assert!(wire.buffered.is_empty());
+                } else {
+                    assert!(wire.deferred.is_empty());
+                    assert!(wire.buffered.is_empty());
                 }
             }
         });
@@ -2510,6 +2674,7 @@ mod tests {
                 let gate = Arc::new(AtomicBool::new(false));
                 let mut stream = MemoryStream::new(Vec::new(), 3);
                 if flushing {
+                    stream.write_quantum = usize::MAX;
                     stream.flush_gate = Some(gate);
                 } else {
                     stream.write_gate = Some(gate);
