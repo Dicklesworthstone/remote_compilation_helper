@@ -831,6 +831,10 @@ fn main() {
                  Change the epoch before updating host tools, libraries or other runtime inputs.\n\
                  Without an epoch, seeds are process-only. CLI values override environment settings.\n\
                  Compatible inputs may reuse local target state; Cargo still executes every time.\n\
+                 RABS_REQUIRE_LANDLOCK=1 requires kernel and /usr/bin/setpriv support for the Landlock filesystem profile.\n\
+                 Required workers accept canonical commands only and disable private Cargo target seeds.\n\
+                 Leave this worker-only setting unset or use 0 for existing behavior; other values refuse startup.\n\
+                 Local rabsd canonical commands are unaffected by this worker setting.\n\
                  Select output_transfer=ranges-v1 and artifact_transfer=files-v1 in session-ok\n\
                  to retrieve diagnostics and declared compiled artifacts.\n\
                  Select source_transfer=source-files-v1 to upload verified source before execution.\n\
@@ -893,6 +897,15 @@ fn main() {
         eprintln!("rabs-wkr: --coordinator <host:port> is required");
         std::process::exit(2);
     };
+    let require_landlock = match rabs_wkr::session::parse_landlock_requirement(
+        std::env::var_os("RABS_REQUIRE_LANDLOCK").as_deref(),
+    ) {
+        Ok(required) => required,
+        Err(error) => {
+            eprintln!("rabs-wkr: {error}");
+            std::process::exit(2);
+        }
+    };
     let target_cache_bytes = match target_cache_limit(
         target_cache_argument,
         std::env::var_os("RABS_WORKER_TARGET_CACHE_BYTES").as_deref(),
@@ -939,6 +952,18 @@ fn main() {
             std::process::exit(1);
         }
     };
+    let report = match bound_execution_capacity(
+        probe_capability(&worker_id),
+        host_budget.as_ref().map(|budget| budget.capacity()),
+    )
+    .with_landlock_requirement(require_landlock)
+    {
+        Ok(report) => report,
+        Err(refusal) => {
+            eprintln!("rabs-wkr: {}", refusal.reason());
+            std::process::exit(1);
+        }
+    };
     // Persist ownership before any runtime task or network advertisement. An IO
     // error never falls back to a fresh temporary journal that forgets history.
     let journal = match worker_state_path(&worker_id, &coordinator)
@@ -972,7 +997,7 @@ fn main() {
             }
         }
     };
-    let target_cache = if target_cache_bytes == 0 {
+    let target_cache = if target_cache_bytes == 0 || require_landlock {
         None
     } else {
         let cache = match target_epoch.as_deref() {
@@ -1005,10 +1030,6 @@ fn main() {
     } else {
         None
     };
-    let report = bound_execution_capacity(
-        probe_capability(&worker_id),
-        host_budget.as_ref().map(|budget| budget.capacity()),
-    );
     eprintln!(
         "{{\"v\":1,\"kind\":\"rabs-wkr-boot\",\"worker_id\":{},\"canonical\":{},\"slots\":{},\"dependency_execution_modes\":{},\"isolation_capabilities\":{}}}",
         json_string(&report.worker_id),
@@ -1025,6 +1046,12 @@ fn main() {
             "cgroup_v2": report.cgroup_v2,
             "cgroup_v2_delegated": report.cgroup_v2_delegated,
             "landlock": report.landlock,
+            "landlock_required": report.landlock_required,
+            "landlock_profiles": if report.landlock {
+                vec![rabs_sandbox::landlock::PROFILE]
+            } else {
+                Vec::<&str>::new()
+            },
             "overlayfs": report.overlayfs,
             "host_runtime_epoch_sha256": report.host_runtime_epoch_sha256,
         }),
@@ -2696,7 +2723,12 @@ fn worker_hello(
         "command_contexts": [rabs_sandbox::process_context::COMMAND_CONTEXT_VERSION],
         "nextest_admission_versions": [rabs_sandbox::cargo_artifacts::nextest::RUNTIME_ADMISSION_VERSION],
         "cargo_test_admission_versions": [rabs_sandbox::cargo_artifacts::test_threads::RUNTIME_ADMISSION_VERSION],
-        "dependency_contexts": [DEPENDENCY_CONTEXT_VERSION, CANONICAL_DEPENDENCY_CONTEXT_VERSION, CANONICAL_WORKSPACE_CONTEXT_VERSION, CANONICAL_WORKSPACE_CLOSED_METADATA_CONTEXT_VERSION],
+        "dependency_contexts": if report.landlock_required {
+            Vec::<&str>::new()
+        } else {
+            vec![DEPENDENCY_CONTEXT_VERSION, CANONICAL_DEPENDENCY_CONTEXT_VERSION,
+                CANONICAL_WORKSPACE_CONTEXT_VERSION, CANONICAL_WORKSPACE_CLOSED_METADATA_CONTEXT_VERSION]
+        },
         "dependency_native_inputs": [CANONICAL_NATIVE_METADATA_CAPABILITY, CANONICAL_NATIVE_ROOTS_CAPABILITY, CANONICAL_NATIVE_MODIFIERS_CAPABILITY],
         "dependency_execution_modes": report.dependency_modes.iter()
             .map(|mode| mode.as_str()).collect::<Vec<_>>(),
@@ -2714,6 +2746,12 @@ fn worker_hello(
             "cgroup_v2": report.cgroup_v2,
             "cgroup_v2_delegated": report.cgroup_v2_delegated,
             "landlock": report.landlock,
+            "landlock_required": report.landlock_required,
+            "landlock_profiles": if report.landlock {
+                vec![rabs_sandbox::landlock::PROFILE]
+            } else {
+                Vec::<&str>::new()
+            },
             "overlayfs": report.overlayfs,
             "host_runtime_epoch_sha256": report.host_runtime_epoch_sha256,
         },
@@ -3031,6 +3069,7 @@ async fn session_loop(
             let home = home.clone();
             let spills = spills.clone();
             let slots = report.slots;
+            let require_landlock = report.landlock_required;
             let host_budget = resources.host_budget.clone();
             let source_cache = resources.source_cache.clone();
             let toolchain_file_cache = resources.toolchain_file_cache.clone();
@@ -3049,6 +3088,7 @@ async fn session_loop(
                 }
                 let resources = ExecutionResources {
                     slots,
+                    require_landlock,
                     host_budget: host_budget.as_deref(),
                     source_cache: source_cache.as_ref(),
                     toolchain_file_cache: toolchain_file_cache.as_ref(),
@@ -3254,6 +3294,12 @@ fn validate_execution_selection(
     report: &rabs_wkr::session::CapabilityReport,
     selected: Option<DependencySelection>,
 ) -> Result<(), String> {
+    rabs_wkr::session::admit_landlock_execution(
+        report.landlock_required,
+        report.landlock,
+        request.dependency_context.is_some(),
+    )
+    .map_err(|refusal| refusal.reason().to_owned())?;
     match (request.dependency_context.as_ref(), selected) {
         (Some(context), Some(selected)) if context.version() != selected.version => {
             Err("dependency context version does not match negotiation".to_owned())
@@ -3916,6 +3962,58 @@ mod tests {
             stdout_spill_path: None,
             stderr_spill_path: None,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn required_landlock_refuses_before_launch_or_durable_admission() {
+        let root = private_root();
+        let mut journal = WorkerJournal::open(root.path(), "session-test", "coord").unwrap();
+        let mut unavailable = report();
+        unavailable.landlock_required = true;
+        unavailable.landlock = false;
+        let mut wire = Wire::default();
+        let peer = wire.clone();
+        peer.frame(request(1));
+        peer.frame(serde_json::json!({"kind":"request-status","request_id":1}));
+        peer.close();
+        wait(drive_session(
+            &mut wire,
+            &unavailable,
+            false,
+            Some(&mut journal),
+            false,
+            |_, _, _| panic!("required isolation refusal must never reach the executor"),
+            pressure,
+        ))
+        .unwrap();
+        let replies = peer.replies();
+        assert_eq!(replies[0]["kind"], "error");
+        assert_eq!(replies[0]["reason"], "required-landlock-unavailable");
+        assert_eq!(replies[1]["status"], "unknown");
+        assert_eq!(journal.high_water(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn required_landlock_hello_describes_only_the_supported_command_profile() {
+        let root = private_root();
+        let journal = WorkerJournal::open(root.path(), "session-test", "coord").unwrap();
+        let mut measured = report();
+        measured.landlock = true;
+        measured.dependency_modes = vec![DependencyExecutionMode::Metadata];
+        let required = measured.with_landlock_requirement(true).unwrap();
+        let hello: serde_json::Value =
+            serde_json::from_str(&worker_hello(&required, &journal, false, None)).unwrap();
+        assert_eq!(hello["canonical"], true);
+        assert_eq!(hello["isolation_capabilities"]["landlock"], true);
+        assert_eq!(hello["isolation_capabilities"]["landlock_required"], true);
+        assert_eq!(
+            hello["isolation_capabilities"]["landlock_profiles"],
+            serde_json::json!([rabs_sandbox::landlock::PROFILE])
+        );
+        assert_eq!(hello["dependency_contexts"], serde_json::json!([]));
+        assert_eq!(hello["dependency_execution_modes"], serde_json::json!([]));
     }
 
     #[test]
@@ -6226,6 +6324,8 @@ mod tests {
                 "cgroup_v2": false,
                 "cgroup_v2_delegated": false,
                 "landlock": false,
+                "landlock_required": false,
+                "landlock_profiles": [],
                 "overlayfs": false,
                 "host_runtime_epoch_sha256": null,
             })

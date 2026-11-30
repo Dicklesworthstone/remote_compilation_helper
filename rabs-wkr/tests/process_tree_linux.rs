@@ -140,6 +140,77 @@ fn worker_budget_floors_at_one_slot() {
 }
 
 #[test]
+fn required_landlock_worker_preserves_jobserver_and_declared_writable_roots() {
+    if !namespace_supported() {
+        return;
+    }
+    let support = rabs_sandbox::landlock::probe();
+    if !support.is_supported() {
+        eprintln!(
+            "SKIP required Landlock worker execution: {}",
+            support.reason().unwrap_or("required profile unavailable")
+        );
+        return;
+    }
+    let toolchain = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let cargo_home = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let spills = tempfile::tempdir().unwrap();
+    std::fs::write(toolchain.path().join("immutable-input"), b"original").unwrap();
+    let request = CanonicalExecRequest {
+        request_id: 424_244,
+        program: "/bin/sh".into(),
+        args: vec![
+            "-c".into(),
+            concat!(
+                "test -p /proc/self/fd/3 || exit 71; ",
+                "test /proc/self/fd/3 -ef /proc/self/fd/4 || exit 72; ",
+                "printf workspace > /__rabs/workspace/result || exit 73; ",
+                "printf home > /__rabs/home/result || exit 74; ",
+                "if (printf changed > /__rabs/toolchain/immutable-input) 2>/dev/null; ",
+                "then exit 75; fi"
+            )
+            .into(),
+        ],
+        command_context: CommandContext::default(),
+        captured_stdin: None,
+        dependency_context: None,
+        toolchain_backing: toolchain.path().display().to_string(),
+        toolchain_identity: None,
+        workspace_backing: workspace.path().display().to_string(),
+        jobserver_grant: Some(2),
+    };
+    let mut resources = ExecutionResources::new(2);
+    resources.require_landlock = true;
+    let result = execute_canonical(
+        &request,
+        cargo_home.path(),
+        home.path(),
+        resources,
+        spills.path(),
+    );
+    assert!(
+        result.executed,
+        "required profile must launch on a supported host"
+    );
+    assert_eq!(
+        result.exit_code, 0,
+        "the restricted bridge must remain usable"
+    );
+    assert_eq!(result.residual_group_members, 0);
+    assert_eq!(
+        std::fs::read(workspace.path().join("result")).unwrap(),
+        b"workspace"
+    );
+    assert_eq!(std::fs::read(home.path().join("result")).unwrap(), b"home");
+    assert_eq!(
+        std::fs::read(toolchain.path().join("immutable-input")).unwrap(),
+        b"original"
+    );
+}
+
+#[test]
 fn canonical_action_observes_only_worker_authored_jobserver_env() {
     if !namespace_supported() {
         return;
@@ -184,6 +255,7 @@ fn canonical_action_observes_only_worker_authored_jobserver_env() {
             home.path(),
             ExecutionResources {
                 slots: 6,
+                require_landlock: false,
                 host_budget: Some(&host_budget),
                 source_cache: None,
                 toolchain_file_cache: None,
@@ -277,6 +349,7 @@ fn canonical_action_observes_only_worker_authored_jobserver_env() {
     };
     let resources = ExecutionResources {
         slots: 6,
+        require_landlock: false,
         host_budget: Some(&host_budget),
         source_cache: None,
         toolchain_file_cache: None,

@@ -50,13 +50,99 @@ pub struct CapabilityReport {
     /// Measured writable, controller-capable delegated cgroup v2 ancestor for
     /// per-attempt resource envelopes (`rabs_sandbox::cgroup_envelope::probe_delegation`).
     pub cgroup_v2_delegated: bool,
-    /// Measured Linux Landlock LSM presence in `/sys/kernel/security/lsm`.
+    /// Measured kernel and launcher support for the required Landlock profile.
+    /// LSM presence alone never authorizes this capability.
     pub landlock: bool,
+    /// Operator-required enforcement for every new canonical command.
+    /// Sparse dependency contexts are unavailable while this is enabled.
+    pub landlock_required: bool,
     /// Measured OverlayFS kernel filesystem availability in `/proc/filesystems`.
     pub overlayfs: bool,
     /// Measured SHA-256 runtime-epoch digest of host `/usr` + `/etc` surfaces
     /// exposed read-only into canonical Cargo namespaces on Linux.
     pub host_runtime_epoch_sha256: Option<String>,
+}
+
+/// A required worker isolation profile that cannot authorize this execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LandlockRefusal {
+    /// The kernel or trusted launcher cannot enforce the requested rules.
+    Unavailable,
+    /// This worker cannot create the canonical namespace required by the rules.
+    CanonicalNamespaceUnavailable,
+    /// Sparse dependency builders have no matching Landlock policy yet.
+    DependencyContextUnsupported,
+}
+
+impl LandlockRefusal {
+    /// Stable refusal reason suitable for a worker admission reply.
+    #[must_use]
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::Unavailable => "required-landlock-unavailable",
+            Self::CanonicalNamespaceUnavailable => {
+                "required-landlock-canonical-namespace-unavailable"
+            }
+            Self::DependencyContextUnsupported => {
+                "required-landlock-dependency-context-unsupported"
+            }
+        }
+    }
+}
+
+/// Parse the worker operator's opt-in without accepting ambiguous spellings.
+/// This setting never comes from a request's command environment.
+///
+/// # Errors
+/// Non-Unicode values and values other than exactly `0` or `1` are refused.
+pub fn parse_landlock_requirement(value: Option<&std::ffi::OsStr>) -> Result<bool, String> {
+    match value {
+        None => Ok(false),
+        Some(value) if value == "0" => Ok(false),
+        Some(value) if value == "1" => Ok(true),
+        Some(_) => Err("RABS_REQUIRE_LANDLOCK must be exactly 0 or 1".to_owned()),
+    }
+}
+
+/// Require the measured profile before any execution can acquire authority.
+/// The independent dependency check prevents a future caller from advertising
+/// sparse modes while silently skipping the canonical-only launcher.
+///
+/// # Errors
+/// Returns the specific unsupported facet without admitting work.
+pub fn admit_landlock_execution(
+    required: bool,
+    supported: bool,
+    dependency_context: bool,
+) -> Result<(), LandlockRefusal> {
+    if !required {
+        Ok(())
+    } else if dependency_context {
+        Err(LandlockRefusal::DependencyContextUnsupported)
+    } else if !supported {
+        Err(LandlockRefusal::Unavailable)
+    } else {
+        Ok(())
+    }
+}
+
+impl CapabilityReport {
+    /// Bind the operator's requirement to this freshly measured report.
+    ///
+    /// # Errors
+    /// A required profile refuses startup unless both namespace and Landlock
+    /// enforcement are available. Default workers retain their existing modes.
+    pub fn with_landlock_requirement(mut self, required: bool) -> Result<Self, LandlockRefusal> {
+        admit_landlock_execution(required, self.landlock, false)?;
+        if required && !self.canonical_namespace {
+            return Err(LandlockRefusal::CanonicalNamespaceUnavailable);
+        }
+        self.landlock_required = required;
+        if required {
+            self.dependency_modes.clear();
+        }
+        Ok(self)
+    }
 }
 
 /// Optional host measurements (heartbeat payload). Missing or expired probes
@@ -834,7 +920,8 @@ pub fn probe_capability(worker_id: &str) -> CapabilityReport {
         slots,
         cgroup_v2: support.cgroup_v2,
         cgroup_v2_delegated,
-        landlock: support.landlock,
+        landlock: rabs_sandbox::landlock::probe().is_supported(),
+        landlock_required: false,
         overlayfs: support.overlayfs,
         host_runtime_epoch_sha256,
     }
@@ -1374,6 +1461,8 @@ const EXEC_STREAM_RESIDENT_BOUND: usize = 1024 * 1024;
 #[derive(Debug, Clone, Copy)]
 pub struct ExecutionResources<'a> {
     pub slots: u32,
+    /// Worker-owned requirement, captured at startup rather than request input.
+    pub require_landlock: bool,
     pub host_budget: Option<&'a crate::host_budget::HostBudget>,
     pub source_cache: Option<&'a crate::source_transfer::SourceCache>,
     pub toolchain_file_cache: Option<&'a crate::toolchain_transfer::ToolchainFileCache>,
@@ -1389,12 +1478,23 @@ impl ExecutionResources<'_> {
     pub const fn new(slots: u32) -> Self {
         Self {
             slots,
+            require_landlock: false,
             host_budget: None,
             source_cache: None,
             toolchain_file_cache: None,
             runtime_pool: None,
             target_cache: None,
         }
+    }
+
+    fn for_isolation(mut self) -> Self {
+        if self.require_landlock {
+            // Existing private seeds may contain effects from an unrestricted
+            // build script. Their keys do not bind this required policy yet.
+            // Immutable source and toolchain byte reuse remains valid.
+            self.target_cache = None;
+        }
+        self
     }
 }
 
@@ -1734,6 +1834,19 @@ fn execute_canonical_inner(
         execution.refuse_unstarted();
         return exec_error(request.request_id);
     }
+    // Recheck at execution as well as startup: replacing the helper or losing
+    // kernel support cannot turn a required profile into ordinary execution.
+    // Reject unsupported sparse contexts before capturing any toolchain inputs.
+    if let Err(refusal) = admit_landlock_execution(
+        resources.require_landlock,
+        !resources.require_landlock || rabs_sandbox::landlock::probe().is_supported(),
+        request.dependency_context.is_some(),
+    ) {
+        execution.refuse_unstarted();
+        let _ = control.retain_outputs(Err(refusal.reason().to_owned()));
+        return exec_error(request.request_id);
+    }
+    let resources = resources.for_isolation();
     let artifact_plan = control.artifact_plan();
     let ExecutionGrants {
         build_grant,
@@ -2235,6 +2348,7 @@ fn execute_canonical_inner(
                 .expect("canonical execution has its own isolation proof"),
             &request.program,
             &request.args,
+            resources.require_landlock,
         )
     };
     let launch = match launch {
@@ -2863,6 +2977,96 @@ pub fn admit_worker(
 mod tests {
     use super::*;
     use rabs_protocol::capability_tokens::{CapabilityKind, mint};
+
+    #[test]
+    fn landlock_requirement_accepts_only_explicit_operator_values() {
+        use std::ffi::OsStr;
+
+        assert!(!parse_landlock_requirement(None).unwrap());
+        assert!(!parse_landlock_requirement(Some(OsStr::new("0"))).unwrap());
+        assert!(parse_landlock_requirement(Some(OsStr::new("1"))).unwrap());
+        for value in ["", "true", "false", "yes", " 1", "1 ", "01"] {
+            assert!(parse_landlock_requirement(Some(OsStr::new(value))).is_err());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+
+            assert!(parse_landlock_requirement(Some(OsStr::from_bytes(b"\xff"))).is_err());
+        }
+    }
+
+    #[test]
+    fn required_landlock_masks_sparse_modes_without_changing_default_workers() {
+        let measured = CapabilityReport {
+            canonical_namespace: true,
+            landlock: true,
+            dependency_modes: vec![
+                DependencyExecutionMode::Metadata,
+                DependencyExecutionMode::Rlib,
+                DependencyExecutionMode::ClosedMetadata,
+            ],
+            ..CapabilityReport::default()
+        };
+        assert_eq!(
+            measured.clone().with_landlock_requirement(false).unwrap(),
+            measured
+        );
+        let required = measured.with_landlock_requirement(true).unwrap();
+        assert!(required.landlock_required);
+        assert!(required.canonical_namespace);
+        assert!(required.dependency_modes.is_empty());
+        assert_eq!(
+            CapabilityReport {
+                canonical_namespace: true,
+                ..CapabilityReport::default()
+            }
+            .with_landlock_requirement(true)
+            .unwrap_err(),
+            LandlockRefusal::Unavailable
+        );
+        assert_eq!(
+            CapabilityReport {
+                landlock: true,
+                ..CapabilityReport::default()
+            }
+            .with_landlock_requirement(true)
+            .unwrap_err(),
+            LandlockRefusal::CanonicalNamespaceUnavailable
+        );
+        // Even a future caller that supplies a stale supported-mode list cannot
+        // send a sparse builder through the canonical-only required profile.
+        assert_eq!(
+            admit_landlock_execution(true, true, true),
+            Err(LandlockRefusal::DependencyContextUnsupported)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn required_landlock_never_reuses_unrestricted_private_target_seeds() {
+        let cache = std::sync::Arc::new(crate::target_cache::TargetCache::new(1024).unwrap());
+        let scope = crate::target_cache::TargetCacheScope::new(
+            "worker",
+            "coordinator",
+            &crate::result_spool::ResultRecipient::LoopbackFixture,
+        );
+        let mut resources = ExecutionResources::new(3);
+        resources.target_cache = Some((&cache, scope));
+        let ordinary = resources.for_isolation();
+        let (retained, retained_scope) = ordinary.target_cache.unwrap();
+        assert!(std::sync::Arc::ptr_eq(retained, &cache));
+        assert_eq!(retained_scope, scope);
+        resources.require_landlock = true;
+        let required = resources.for_isolation();
+        assert!(required.target_cache.is_none());
+        assert!(required.require_landlock);
+        assert_eq!(required.slots, 3);
+        assert!(
+            resources.target_cache.is_some(),
+            "the supplied owner is not consumed"
+        );
+    }
 
     #[test]
     fn cpu_load_sampling_keeps_unavailable_and_invalid_values_distinct_from_idle() {

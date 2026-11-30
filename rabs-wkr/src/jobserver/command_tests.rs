@@ -46,7 +46,7 @@ fn run(
     let mut spec = CanonicalNamespaceSpec::new();
     spec.env = env;
     let launch = bridge
-        .canonical_launch(&spec, &builder_support(), program, args)
+        .canonical_launch(&spec, &builder_support(), program, args, false)
         .unwrap();
     let delimiter = launch.argv.iter().position(|arg| arg == "--").unwrap();
     assert_eq!(launch.argv[delimiter + 1], "/bin/sh");
@@ -227,7 +227,7 @@ fn canonical_launch_refuses_stale_or_ambiguous_authority() {
     spec.env = environment(&bridge);
     let before = spec.clone();
     let launch = bridge
-        .canonical_launch(&spec, &builder_support(), "cargo", &[])
+        .canonical_launch(&spec, &builder_support(), "cargo", &[], false)
         .unwrap();
     assert_eq!(spec, before, "the keyed final environment must stay intact");
     assert!(
@@ -245,7 +245,7 @@ fn canonical_launch_refuses_stale_or_ambiguous_authority() {
         stale.env.iter_mut().find(|(key, _)| key == name).unwrap().1 = replacement.into();
         assert!(
             bridge
-                .canonical_launch(&stale, &builder_support(), "cargo", &[])
+                .canonical_launch(&stale, &builder_support(), "cargo", &[], false)
                 .is_err()
         );
     }
@@ -257,14 +257,14 @@ fn canonical_launch_refuses_stale_or_ambiguous_authority() {
         stale.env.push((extra.0.into(), extra.1.into()));
         assert!(
             bridge
-                .canonical_launch(&stale, &builder_support(), "cargo", &[])
+                .canonical_launch(&stale, &builder_support(), "cargo", &[], false)
                 .is_err()
         );
     }
     for program in ["", "command=assignment"] {
         assert!(
             bridge
-                .canonical_launch(&spec, &builder_support(), program, &[])
+                .canonical_launch(&spec, &builder_support(), program, &[], false)
                 .is_err()
         );
     }

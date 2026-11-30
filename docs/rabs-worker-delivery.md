@@ -657,6 +657,54 @@ seal still run. Compilation, result publication and Cargo target-state policies
 retain their existing checks. This is input materialization reuse and grants no
 additional action-cache eligibility.
 
+### Require Landlock for canonical worker commands
+
+Set `RABS_REQUIRE_LANDLOCK=1` in the **worker's** service environment to require
+the `landlock-fs-abi3-v1` filesystem profile for every new canonical command:
+
+```sh
+RABS_REQUIRE_LANDLOCK=1 rabs-wkr --coordinator coordinator.example.internal:9876
+```
+
+Keep the worker's existing TLS credentials, identity and durable state settings.
+This profile requires a Linux kernel supporting Landlock ABI 3 or newer, a
+compatible `/usr/bin/setpriv`, and the existing canonical bubblewrap namespace.
+The capability probe also requires `/usr/bin/cat`, `/usr/bin/truncate`, and
+`/usr/bin/mv` with `--no-copy` support for its positive and negative controls.
+Startup refuses when the measured profile is unavailable. Only an unset value
+or exactly `0` disables the requirement; other values are configuration errors.
+The setting does not change local `rabsd` canonical commands.
+
+The worker probes actual helper and kernel behavior; finding `landlock` in the
+LSM list is insufficient. Its hello reports measured `landlock` support,
+`landlock_profiles`, and the separate `landlock_required` policy. Execution
+rechecks availability, then installs the rules inside the namespace before the
+jobserver bridge opens its FIFO or enters the requested command. A failed
+required launch never retries without Landlock. These fields describe support
+and the required policy, not a successful-enforcement receipt for an attempt.
+
+This first profile supports canonical commands. Sparse dependency metadata,
+archive and closed-metadata sessions are not advertised or accepted by a
+required worker. Private Cargo target seeding and capture are also disabled,
+including when a target-cache byte budget is configured: existing seeds could
+contain build-script effects produced without this requirement. Verified
+immutable source and toolchain byte reuse remains available.
+
+Rules follow the declared read-only and writable namespace roots, with explicit
+runtime, private proc/device and temporary-directory access. This adds a
+filesystem access boundary; it does not close the host `/usr` runtime, authorize
+result caching, revoke inherited file-descriptor access, or hide every metadata
+operation such as `stat` and `readlink`. The existing namespace, process cleanup,
+resource and publication checks still apply.
+
+Qualify a deployment on its actual kernel and helper with the sandbox's
+`landlock` tests and the worker's
+`required_landlock_worker_preserves_jobserver_and_declared_writable_roots`
+test in `process_tree_linux`. The latter executes the production worker launcher
+and checks its jobserver descriptors and writable roots. An unsupported-host
+refusal or an explicitly skipped namespace test is not positive enforcement
+evidence. This profile does not implement the planned general input observer.
+
 ### Enforce a task limit for each worker attempt
 
 Set `RABS_WORKER_PIDS_MAX=512` in the worker process or service environment to

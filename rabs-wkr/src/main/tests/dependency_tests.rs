@@ -170,6 +170,70 @@ fn closed_workspace_metadata_request() -> Value {
     request
 }
 
+#[cfg(unix)]
+#[test]
+fn required_landlock_never_bypasses_into_a_negotiated_sparse_dependency_builder() {
+    if DependencyExecutionHost::native().is_none() {
+        eprintln!("SKIP Landlock dependency admission: unsupported native compiler ISA");
+        return;
+    }
+    for (request, selected) in [
+        (
+            dependency_request(),
+            original_selection(DependencyExecutionMode::Metadata),
+        ),
+        (
+            archive_request(true),
+            original_selection(DependencyExecutionMode::Rlib),
+        ),
+        (
+            closed_workspace_metadata_request(),
+            DependencySelection {
+                version: CANONICAL_WORKSPACE_CLOSED_METADATA_CONTEXT_VERSION,
+                mode: DependencyExecutionMode::ClosedMetadata,
+            },
+        ),
+    ] {
+        let root = private_root();
+        let mut journal = WorkerJournal::open(root.path(), "session-test", "coord").unwrap();
+        let mut report = report();
+        report.landlock = true;
+        report.landlock_required = true;
+        // Deliberately supply a stale capability/negotiation pair. Per-request
+        // admission must independently reject the uncovered builder.
+        report.dependency_modes = vec![selected.mode];
+        let mut wire = Wire::default();
+        let peer = wire.clone();
+        peer.frame(request);
+        peer.frame(json!({"kind":"request-status","request_id":712}));
+        peer.close();
+        wait(drive_session_with_inputs(
+            &mut wire,
+            &report,
+            false,
+            Some(&mut journal),
+            true,
+            true,
+            true,
+            false,
+            &ExecutionLeaseSelection::default(),
+            false,
+            Some(selected),
+            |_, _, _, _, _, _| panic!("required Landlock reached an uncovered sparse executor"),
+            pressure,
+        ))
+        .unwrap();
+        let replies = peer.replies();
+        assert_eq!(replies[0]["kind"], "error");
+        assert_eq!(
+            replies[0]["reason"],
+            "required-landlock-dependency-context-unsupported"
+        );
+        assert_eq!(replies[1]["status"], "unknown");
+        assert_eq!(journal.high_water(), None);
+    }
+}
+
 #[test]
 fn closed_workspace_metadata_requires_exact_context_mode_and_metadata_outputs() {
     let request = closed_workspace_metadata_request();

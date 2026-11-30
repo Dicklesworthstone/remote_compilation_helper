@@ -297,12 +297,15 @@ impl JobserverBridge {
     /// Program, arguments, environment values and FIFO path are separate argv
     /// entries, never shell program text. This is only for the existing host-/usr
     /// canonical profile; direct compiler closed views must not acquire a shell.
+    /// A required Landlock policy covers the bridge as well as the command,
+    /// before the FIFO is opened or any project-controlled program is entered.
     pub(crate) fn canonical_launch(
         &self,
         spec: &rabs_sandbox::canonical_namespace::CanonicalNamespaceSpec,
         support: &rabs_sandbox::canonical_namespace::HostIsolationSupport,
         program: &str,
         args: &[String],
+        require_landlock: bool,
     ) -> Result<
         rabs_sandbox::canonical_namespace::NamespaceLaunch,
         rabs_sandbox::canonical_namespace::IsolationError,
@@ -341,7 +344,13 @@ impl JobserverBridge {
         let args = command_bridge_arguments(&self.visible_path, &spec.env, program, args);
         let mut launcher = spec.clone();
         launcher.env.clear();
-        build_canonical_argv(&launcher, support, "/bin/sh", &args)
+        if require_landlock {
+            rabs_sandbox::landlock::build_canonical_argv_required(
+                &launcher, support, "/bin/sh", &args,
+            )
+        } else {
+            build_canonical_argv(&launcher, support, "/bin/sh", &args)
+        }
     }
 
     /// A direct rustc dependency has no child build tools whose logical

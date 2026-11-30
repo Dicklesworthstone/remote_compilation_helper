@@ -2178,7 +2178,11 @@ mod tests {
                 },
             );
         }
-        facts.dependencies(&plan).unwrap().verify_unchanged().unwrap();
+        facts
+            .dependencies(&plan)
+            .unwrap()
+            .verify_unchanged()
+            .unwrap();
         assert_eq!(
             facts.dependencies.lock().unwrap().len(),
             MAX_DEPENDENCY_MEMOS
