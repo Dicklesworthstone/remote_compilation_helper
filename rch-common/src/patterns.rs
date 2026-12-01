@@ -3201,8 +3201,7 @@ pub fn cargo_xwin_compilation_kind(command: &str) -> Option<CompilationKind> {
         "clippy" => CompilationKind::CargoClippy,
         _ => return None,
     };
-    if kind == CompilationKind::CargoBuild && cargo_requests_artifact_dir(tokens.clone())
-    {
+    if kind == CompilationKind::CargoBuild && cargo_requests_artifact_dir(tokens.clone()) {
         return None;
     }
     if kind == CompilationKind::CargoClippy
@@ -3450,7 +3449,9 @@ fn classify_cargo_args<'a>(
         break tok;
     };
 
-    if matches!(subcommand, "build" | "b" | "zigbuild") && cargo_requests_artifact_dir(tokens.clone()) {
+    if matches!(subcommand, "build" | "b" | "zigbuild")
+        && cargo_requests_artifact_dir(tokens.clone())
+    {
         return Classification::not_compilation(
             "Cargo artifact export requires a caller-local directory",
         );
@@ -4334,7 +4335,9 @@ mod tests {
         ] {
             assert!(!classify_command(command).is_compilation, "{command}");
             assert!(
-                !classify_command_detailed(command).classification.is_compilation,
+                !classify_command_detailed(command)
+                    .classification
+                    .is_compilation,
                 "{command}"
             );
         }

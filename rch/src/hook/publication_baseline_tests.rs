@@ -1631,7 +1631,7 @@ async fn publication_suitability_refuses_protected_native_and_job_parents_before
                 cause
                     .downcast_ref::<std::io::Error>()
                     .is_some_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
-                    || cause.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::ACCES)
+                    || cause.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::ACCESS)
             }),
             "native={native}: the actual permission error must survive: {error:#}"
         );

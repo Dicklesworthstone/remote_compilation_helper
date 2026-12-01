@@ -2865,11 +2865,17 @@ exit "${STUB_RCH_EXIT:-0}"
                 assert!(output.status.success(), "{args:?}: {output:?}");
                 let fields = recorded_fields(&output);
                 assert_eq!(&fields[..2], &[b"LOCAL".as_slice(), b"8"]);
-                assert_eq!(&fields[2..], args.iter().map(|arg| arg.as_bytes()).collect::<Vec<_>>());
+                assert_eq!(
+                    &fields[2..],
+                    args.iter().map(|arg| arg.as_bytes()).collect::<Vec<_>>()
+                );
                 let refused = record_shim(&shim, &bytes, &[("RCH_REQUIRE_REMOTE", "1")]);
                 assert_eq!(refused.status.code(), Some(1));
                 assert!(refused.stdout.is_empty());
-                assert!(String::from_utf8_lossy(&refused.stderr).contains("caller-local artifact directory"));
+                assert!(
+                    String::from_utf8_lossy(&refused.stderr)
+                        .contains("caller-local artifact directory")
+                );
             }
             for args in [
                 vec!["build", "--target-dir=normal"],
