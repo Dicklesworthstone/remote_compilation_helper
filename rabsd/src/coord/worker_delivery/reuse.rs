@@ -7,9 +7,10 @@
 //! No prefix, file length, old marker or local timestamp authorizes an ACK.
 //!
 //! Like the existing delivery/recovery API, the operator exclusively owns these
-//! directories for the invocation. Component checks detect ordinary substitutions;
-//! this is not a race-proof shared-directory filesystem API. No tree is enumerated
-//! and only names in the newly validated result are considered for reuse.
+//! directories for the invocation. Unix reads stay beneath retained directory
+//! descriptors and never follow substituted links or wait for a FIFO writer.
+//! No tree is enumerated and only names in the newly validated result are
+//! considered for reuse. The complete-file hash still decides byte identity.
 
 use super::{
     ArtifactByteCache, CHUNK_BYTES, MAX_DELIVERY_BYTES, WorkerAuthentication, WorkerPeer, invalid,
@@ -28,6 +29,8 @@ use std::path::{Component, Path, PathBuf};
 pub struct ResumeSource {
     root: PathBuf,
     identity: Metadata,
+    #[cfg(unix)]
+    directory: std::sync::Arc<File>,
 }
 
 fn ordinary_path(path: &Path, allow_missing_leaf: bool) -> io::Result<()> {
@@ -100,18 +103,83 @@ fn same_file(before: &Metadata, after: &Metadata) -> bool {
     }
 }
 
+#[cfg(unix)]
+fn open_root_directory(path: &Path) -> io::Result<File> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut directory = File::from(open("/", flags, Mode::empty())?);
+    for component in path.components().skip(1) {
+        directory = File::from(openat(
+            &directory,
+            component.as_os_str(),
+            flags,
+            Mode::empty(),
+        )?);
+    }
+    Ok(directory)
+}
+
+/// Keep the checked member beneath its retained parent even if a pathname is
+/// replaced between metadata inspection and open. NONBLOCK is essential here:
+/// checking the opened descriptor's type cannot help if opening a FIFO waits
+/// forever and never reaches that check or the next cancellation checkpoint.
+#[cfg(unix)]
+fn open_member(
+    directory: &File,
+    name: &str,
+    expected: &Metadata,
+    is_directory: bool,
+) -> io::Result<File> {
+    use rustix::fs::{Mode, OFlags, openat};
+    let mut flags =
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+    if is_directory {
+        flags |= OFlags::DIRECTORY;
+    }
+    let file = File::from(openat(directory, name, flags, Mode::empty())?);
+    let opened = file.metadata()?;
+    require(
+        if is_directory {
+            opened.is_dir() && same_identity(expected, &opened)
+        } else {
+            opened.is_file() && same_file(expected, &opened)
+        },
+        "resume member changed while opening",
+    )?;
+    Ok(file)
+}
+
 impl ResumeSource {
     /// Inspect local intent before opening a listener. A missing candidate FILE
     /// is a cache miss later; a missing/linked source ROOT is a preflight error.
     pub fn open(root: &Path) -> io::Result<Self> {
         ordinary_path(root, false)?;
-        let root = fs::canonicalize(root)?;
+        // The validated path has no parent traversal or links. Normalize its
+        // spelling without resolving it again through a possibly changed
+        // ancestor before acquiring the descriptor-bound root.
+        let root: PathBuf = root.components().collect();
         let identity = fs::symlink_metadata(&root)?;
         require(
             identity.is_dir(),
             "resume source is not an ordinary directory",
         )?;
-        Ok(Self { root, identity })
+        #[cfg(unix)]
+        let directory = {
+            let directory = open_root_directory(&root)?;
+            require(
+                same_identity(&identity, &directory.metadata()?),
+                "resume source changed while opening",
+            )?;
+            std::sync::Arc::new(directory)
+        };
+        let source = Self {
+            root,
+            identity,
+            #[cfg(unix)]
+            directory,
+        };
+        source.check_root()?;
+        Ok(source)
     }
 
     /// The previous directory is informational only; it is never sent to a peer.
@@ -173,6 +241,8 @@ impl ResumeSource {
         self.check_root()?;
         let mut path = self.root.clone();
         let mut directories = Vec::new();
+        #[cfg(unix)]
+        let mut directory = self.directory.try_clone()?;
         let mut components = std::iter::once(group).chain(name.split('/')).peekable();
         while let Some(component) = components.next() {
             checkpoint()?;
@@ -187,6 +257,11 @@ impl ResumeSource {
                     before.is_dir(),
                     "resume member parent is a link or non-directory",
                 )?;
+                checkpoint()?;
+                #[cfg(unix)]
+                {
+                    directory = open_member(&directory, component, &before, true)?;
+                }
                 directories.push((path.clone(), before));
                 continue;
             }
@@ -199,6 +274,10 @@ impl ResumeSource {
                 use std::os::unix::fs::MetadataExt;
                 require(before.nlink() == 1, "resume member has another hard link")?;
             }
+            checkpoint()?;
+            #[cfg(unix)]
+            let mut source = open_member(&directory, component, &before, false)?;
+            #[cfg(not(unix))]
             let mut source = File::open(&path)?;
             require(
                 same_file(&before, &source.metadata()?),
@@ -370,6 +449,166 @@ mod tests {
         assert!(prefix(&source, owner.path(), "artifacts", "../outside", 8).is_err());
         assert!(prefix(&source, owner.path(), "diagnostics", "other", 8).is_err());
         drop(socket);
+    }
+
+    #[test]
+    fn a_member_changed_to_a_fifo_never_waits_for_a_writer() {
+        use rustix::fs::{Mode, OFlags, mkfifoat, openat};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let owner = tempfile::tempdir().unwrap();
+        let root = owner.path().join("old");
+        fs::create_dir_all(root.join("artifacts")).unwrap();
+        let member = root.join("artifacts/a");
+        fs::write(&member, b"retained compiler output").unwrap();
+        let before = fs::symlink_metadata(&member).unwrap();
+        let directory = File::open(root.join("artifacts")).unwrap();
+        // Reproduce the lstat/open boundary using the same retained parent and
+        // ordinary-file observation consumed by the production helper.
+        fs::rename(&member, root.join("artifacts/original")).unwrap();
+        mkfifoat(&directory, "a", Mode::from_raw_mode(0o600)).unwrap();
+        let reader_directory = directory.try_clone().unwrap();
+        let (sent, received) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            sent.send(open_member(&reader_directory, "a", &before, false))
+                .unwrap();
+        });
+        let result = received.recv_timeout(Duration::from_secs(5));
+        // If a regression performs a blocking open, release that reader before
+        // failing the assertion. The test must not leave an orphaned thread.
+        let _release = result.is_err().then(|| {
+            File::from(
+                openat(
+                    &directory,
+                    "a",
+                    OFlags::RDWR | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .unwrap(),
+            )
+        });
+        reader.join().unwrap();
+        let error = result
+            .expect("recovery waited for a substituted FIFO's writer")
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            fs::read(root.join("artifacts/original")).unwrap(),
+            b"retained compiler output"
+        );
+    }
+
+    #[test]
+    fn opened_members_remain_under_the_checked_directory_generation() {
+        let owner = tempfile::tempdir().unwrap();
+        let root = owner.path().join("old");
+        fs::create_dir_all(root.join("artifacts/nested")).unwrap();
+        let nested = root.join("artifacts/nested");
+        let member = nested.join("a");
+        fs::write(&member, b"original").unwrap();
+        let directory = File::open(root.join("artifacts")).unwrap();
+        let before = fs::symlink_metadata(&nested).unwrap();
+        let held = open_member(&directory, "nested", &before, true).unwrap();
+        let file_before = fs::symlink_metadata(&member).unwrap();
+
+        // An ordinary replacement cannot redirect a read via the old parent.
+        let retired = root.join("retired");
+        fs::rename(&nested, &retired).unwrap();
+        fs::create_dir(&nested).unwrap();
+        fs::write(&member, b"replaced").unwrap();
+        assert!(open_member(&directory, "nested", &before, true).is_err());
+        let mut original = open_member(&held, "a", &file_before, false).unwrap();
+        let mut bytes = Vec::new();
+        original.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"original");
+
+        // A new symlink, including one that resolves to the SAME old inode,
+        // must not satisfy the prior lstat witness by being followed.
+        let saved = retired.join("saved");
+        fs::rename(retired.join("a"), &saved).unwrap();
+        let moved_file = fs::metadata(&saved).unwrap();
+        symlink("saved", retired.join("a")).unwrap();
+        assert!(open_member(&held, "a", &moved_file, false).is_err());
+        let renamed = root.join("replacement");
+        fs::rename(&nested, &renamed).unwrap();
+        symlink(&retired, &nested).unwrap();
+        assert!(open_member(&directory, "nested", &before, true).is_err());
+        assert!(open_root_directory(&nested).is_err());
+        assert_eq!(fs::read(saved).unwrap(), b"original");
+        assert_eq!(fs::read(renamed.join("a")).unwrap(), b"replaced");
+    }
+
+    #[test]
+    fn cancelled_prefix_copy_stops_between_real_reads_and_preserves_the_source() {
+        let owner = tempfile::tempdir().unwrap();
+        let root = owner.path().join("old");
+        fs::create_dir_all(root.join("artifacts")).unwrap();
+        let bytes = vec![0x97; 3 * CHUNK_BYTES + 1];
+        let member = root.join("artifacts/a");
+        fs::write(&member, &bytes).unwrap();
+        let before = fs::metadata(&member).unwrap();
+        let source = ResumeSource::open(&root).unwrap();
+        let output = tempfile::NamedTempFile::new_in(owner.path()).unwrap();
+        let mut hasher = Sha256::new();
+        let error = source
+            .copy_prefix(
+                "artifacts",
+                "a",
+                bytes.len() as u64,
+                &mut output.reopen().unwrap(),
+                &mut hasher,
+                || {
+                    if output.as_file().metadata()?.len() >= CHUNK_BYTES as u64 {
+                        Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(fs::read(output.path()).unwrap(), bytes[..CHUNK_BYTES]);
+        assert_eq!(fs::read(&member).unwrap(), bytes);
+        assert!(same_file(&before, &fs::metadata(member).unwrap()));
+    }
+
+    #[test]
+    fn replacing_the_selected_root_cannot_supply_any_recovery_bytes() {
+        let owner = tempfile::tempdir().unwrap();
+        let root = owner.path().join("old");
+        let retired = owner.path().join("retired");
+        fs::create_dir_all(root.join("artifacts")).unwrap();
+        fs::write(root.join("artifacts/a"), b"original").unwrap();
+        let source = ResumeSource::open(&root).unwrap();
+        let output = tempfile::NamedTempFile::new_in(owner.path()).unwrap();
+        let mut hasher = Sha256::new();
+        let mut checkpoints = 0;
+        let error = source
+            .copy_prefix(
+                "artifacts",
+                "a",
+                8,
+                &mut output.reopen().unwrap(),
+                &mut hasher,
+                || {
+                    checkpoints += 1;
+                    if checkpoints == 3 {
+                        // The initial root check and artifacts-directory
+                        // metadata inspection have completed. Replacing that
+                        // public path cannot redirect the retained descriptor.
+                        fs::rename(&root, &retired)?;
+                        fs::create_dir_all(root.join("artifacts"))?;
+                        fs::write(root.join("artifacts/a"), b"replaced")?;
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(output.as_file().metadata().unwrap().len(), 0);
+        assert_eq!(fs::read(retired.join("artifacts/a")).unwrap(), b"original");
+        assert_eq!(fs::read(root.join("artifacts/a")).unwrap(), b"replaced");
     }
 
     #[test]
