@@ -23,10 +23,10 @@ use super::workers_deploy::{
 // Workers Sync Toolchain Command
 // =============================================================================
 
-/// Synchronize the project's Rust toolchain and declared components to workers.
+/// Synchronize the project's Rust toolchain, components and targets to workers.
 ///
 /// Uses the same channel resolution as the build path. A runnable compiler
-/// alone is not sufficient: every required component must also be installed.
+/// alone is not sufficient: every required component and target must be installed.
 pub async fn workers_sync_toolchain(
     worker_id: Option<String>,
     all: bool,
@@ -55,7 +55,7 @@ pub async fn workers_sync_toolchain(
         return Ok(());
     }
 
-    // Resolve one plan for the whole fleet, including component requirements.
+    // Resolve one plan for the whole fleet, including component and target requirements.
     let toolchain = detect_project_toolchain()?;
 
     // Load workers configuration
@@ -116,6 +116,13 @@ pub async fn workers_sync_toolchain(
             style.muted("→"),
             toolchain.components.join(", ")
         );
+        if !toolchain.targets.is_empty() {
+            println!(
+                "  {} Required targets: {}",
+                style.muted("→"),
+                toolchain.targets.join(", ")
+            );
+        }
         if dry_run {
             println!(
                 "  {} {}",
@@ -141,6 +148,7 @@ pub async fn workers_sync_toolchain(
             serde_json::json!({
                 "toolchain": toolchain.channel,
                 "components": toolchain.components,
+                "targets": toolchain.targets,
                 "dry_run": dry_run,
                 "results": results,
             }),
@@ -284,6 +292,13 @@ pub async fn workers_setup(
                 style.highlight(&tc.channel),
                 tc.components.join(", ")
             );
+            if !tc.targets.is_empty() {
+                println!(
+                    "  {} Required targets: {}",
+                    style.muted("→"),
+                    tc.targets.join(", ")
+                );
+            }
         }
         if dry_run {
             println!(
@@ -337,6 +352,7 @@ pub async fn workers_setup(
             serde_json::json!({
                 "toolchain": toolchain.as_ref().map(|tc| tc.channel.as_str()),
                 "components": toolchain.as_ref().map(|tc| tc.components.as_slice()).unwrap_or(&[]),
+                "targets": toolchain.as_ref().map(|tc| tc.targets.as_slice()).unwrap_or(&[]),
                 "dry_run": dry_run,
                 "results": all_results,
             }),
@@ -509,7 +525,7 @@ async fn setup_single_worker(
         }
 
         if dry_run {
-            // Check the compiler AND all required components without installing.
+            // Check the compiler AND all required components/targets without installing.
             match check_remote_toolchain(worker, tc).await {
                 Ok(true) => {
                     if !ctx.is_json() {
@@ -1469,6 +1485,7 @@ async fn verify_worker_health(worker: &WorkerConfig) -> Result<bool> {
 struct ProjectToolchain {
     channel: String,
     components: Vec<String>,
+    targets: Vec<String>,
 }
 
 fn normalize_toolchain_channel(channel: &str) -> Result<String> {
@@ -1503,6 +1520,8 @@ fn project_toolchain_for_root(root: &Path) -> Result<ProjectToolchain> {
     Ok(ProjectToolchain {
         channel,
         components,
+        targets: crate::toolchain::detect_declared_targets(root)
+            .context("Failed to read project Rust target requirements")?,
     })
 }
 
@@ -1512,12 +1531,23 @@ fn detect_project_toolchain() -> Result<ProjectToolchain> {
 
 /// Read-only probe. Capture the worker's actual host triple so a component
 /// installed for a different target cannot satisfy a host component request.
-fn check_toolchain_command(toolchain: &str) -> String {
-    let toolchain = shell_escape_str(toolchain);
+fn check_toolchain_command(plan: &ProjectToolchain) -> String {
+    let toolchain = shell_escape_str(&plan.channel);
+    // Preserve the component-only probe when no cross targets were declared.
+    // `&&` preserves a failed component inventory rather than letting a later
+    // target query turn the entire SSH command into a false success.
+    let targets = if plan.targets.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " && printf 'RCH_TOOLCHAIN_TARGETS\\n' && \
+             RUSTUP_AUTO_INSTALL=0 rustup target list --installed --toolchain={toolchain}"
+        )
+    };
     format!(
         "if v=$(RUSTUP_AUTO_INSTALL=0 rustup run -- {toolchain} rustc -vV 2>/dev/null); then \
          printf 'RCH_TOOLCHAIN_FOUND\\n%s\\nRCH_TOOLCHAIN_COMPONENTS\\n' \"$v\"; \
-         RUSTUP_AUTO_INSTALL=0 rustup component list --installed --toolchain={toolchain}; \
+         RUSTUP_AUTO_INSTALL=0 rustup component list --installed --toolchain={toolchain}{targets}; \
          else printf 'RCH_TOOLCHAIN_MISSING\\n'; fi"
     )
 }
@@ -1528,7 +1558,7 @@ fn component_key<'a>(component: &'a str, host_suffix: &str) -> &'a str {
     component.strip_suffix("-preview").unwrap_or(component)
 }
 
-fn remote_toolchain_has_components(stdout: &str, required: &[String]) -> Result<bool> {
+fn remote_toolchain_is_ready(stdout: &str, required: &ProjectToolchain) -> Result<bool> {
     if stdout.trim() == "RCH_TOOLCHAIN_MISSING" {
         return Ok(false);
     }
@@ -1547,28 +1577,51 @@ fn remote_toolchain_has_components(stdout: &str, required: &[String]) -> Result<
         .filter(|host| !host.is_empty() && !host.chars().any(char::is_whitespace))
         .context("Toolchain probe omitted compiler host triple")?;
     let host_suffix = format!("-{host}");
-    let installed: Vec<_> = lines[separator + 1..]
+    let target_separator = lines
+        .iter()
+        .position(|line| *line == "RCH_TOOLCHAIN_TARGETS");
+    anyhow::ensure!(
+        target_separator.is_none_or(|index| index > separator),
+        "Toolchain probe target inventory precedes component inventory"
+    );
+    let installed: Vec<_> = lines[separator + 1..target_separator.unwrap_or(lines.len())]
         .iter()
         .filter_map(|line| line.split_whitespace().next())
         .collect();
-    Ok(required.iter().all(|component| {
+    let components_ready = required.components.iter().all(|component| {
         installed.iter().any(|installed| {
             component_key(installed, &host_suffix) == component_key(component, &host_suffix)
         })
-    }))
+    });
+    let targets_ready = if required.targets.is_empty() {
+        true
+    } else {
+        let separator = target_separator.context("Toolchain probe omitted target inventory")?;
+        required
+            .targets
+            .iter()
+            .all(|target| lines[separator + 1..].contains(&target.as_str()))
+    };
+    Ok(components_ready && targets_ready)
 }
 
 fn install_toolchain_command(toolchain: &ProjectToolchain) -> String {
     let channel = shell_escape_str(&toolchain.channel);
-    let components = toolchain
+    let requirements = toolchain
         .components
         .iter()
         .map(|component| format!("--component={}", shell_escape_str(component)))
+        .chain(
+            toolchain
+                .targets
+                .iter()
+                .map(|target| format!("--target={}", shell_escape_str(target))),
+        )
         .collect::<Vec<_>>()
         .join(" ");
-    // Supplying components to install also repairs an existing toolchain and
+    // Supplying requirements to install also repairs an existing toolchain and
     // lets rustup select an available nightly with the complete requested set.
-    format!("rustup toolchain install {components} -- {channel}")
+    format!("rustup toolchain install {requirements} -- {channel}")
 }
 
 /// Sync toolchain to a single worker.
@@ -1588,7 +1641,7 @@ async fn sync_toolchain_to_worker(
         None
     };
 
-    // A runnable compiler without its required components is not ready.
+    // A runnable compiler without its required components/targets is not ready.
     match check_remote_toolchain(worker, toolchain).await {
         Ok(true) => {
             if let Some(s) = spinner {
@@ -1670,7 +1723,7 @@ async fn sync_toolchain_to_worker(
     }
 }
 
-/// Check the toolchain and every required component on a remote worker.
+/// Check the toolchain and every required component/target on a remote worker.
 async fn check_remote_toolchain(
     worker: &WorkerConfig,
     toolchain: &ProjectToolchain,
@@ -1684,7 +1737,7 @@ async fn check_remote_toolchain(
         cmd.args(opts);
     }
     cmd.arg(format!("{}@{}", worker.user, worker.host));
-    cmd.arg(check_toolchain_command(&toolchain.channel));
+    cmd.arg(check_toolchain_command(toolchain));
 
     let output = cmd.output().await.context("Failed to SSH to worker")?;
     anyhow::ensure!(
@@ -1694,13 +1747,10 @@ async fn check_remote_toolchain(
         output.status.code(),
         String::from_utf8_lossy(&output.stderr).trim()
     );
-    remote_toolchain_has_components(
-        &String::from_utf8_lossy(&output.stdout),
-        &toolchain.components,
-    )
+    remote_toolchain_is_ready(&String::from_utf8_lossy(&output.stdout), toolchain)
 }
 
-/// Install a toolchain and its components, then verify the resulting state.
+/// Install a toolchain and its components/targets, then verify the resulting state.
 async fn install_remote_toolchain(
     worker: &WorkerConfig,
     toolchain: &ProjectToolchain,
@@ -1731,8 +1781,9 @@ async fn install_remote_toolchain(
             host: worker.host.clone(),
             toolchain: toolchain.channel.clone(),
             message: format!(
-                "Post-install verification did not find the compiler and required components: {}",
-                toolchain.components.join(", ")
+                "Post-install verification did not find the compiler and required components [{}] / targets [{}]",
+                toolchain.components.join(", "),
+                toolchain.targets.join(", ")
             ),
         }
         .into());
@@ -2224,17 +2275,21 @@ mod tests {
     }
 
     #[test]
-    fn project_toolchain_plan_includes_nearest_declared_components() {
+    fn project_toolchain_plan_includes_nearest_declared_components_and_targets() {
         let root = TempDir::new().unwrap();
         fs::write(
             root.path().join("rust-toolchain.toml"),
-            "[toolchain]\nchannel = 'beta' # pinned\ncomponents = ['rustfmt', 'clippy', 'rust-src', 'clippy']\n",
+            "[toolchain]\nchannel = 'beta' # pinned\ncomponents = ['rustfmt', 'clippy', 'rust-src', 'clippy']\ntargets = ['wasm32-wasip1', 'aarch64-unknown-linux-musl', 'wasm32-wasip1']\n",
         )
         .unwrap();
         let child = root.path().join("member");
         fs::create_dir(&child).unwrap();
         let plan = project_toolchain_for_root(&child).unwrap();
         assert_eq!(plan.components, ["clippy", "rust-src", "rustfmt"]);
+        assert_eq!(
+            plan.targets,
+            ["aarch64-unknown-linux-musl", "wasm32-wasip1"]
+        );
         assert_eq!(
             plan.channel,
             crate::toolchain::detect_toolchain(&child)
@@ -2249,6 +2304,10 @@ mod tests {
             ["rust-src"],
             "nearer declaration shadows ancestor components"
         );
+        assert!(
+            nearer.targets.is_empty(),
+            "nearer declaration shadows ancestor targets"
+        );
         assert!(normalize_toolchain_channel("stable\nwhoops").is_err());
         assert!(normalize_toolchain_channel("").is_err());
     }
@@ -2258,8 +2317,9 @@ mod tests {
         let plan = ProjectToolchain {
             channel: "-nightly".to_string(),
             components: vec!["clippy".into(), "rust-src".into(), "rustfmt".into()],
+            targets: Vec::new(),
         };
-        let check = check_toolchain_command(&plan.channel);
+        let check = check_toolchain_command(&plan);
         assert!(check.contains("rustup run -- '-nightly' rustc -vV"));
         assert!(check.contains("--toolchain='-nightly'"));
         assert_eq!(check.matches("RUSTUP_AUTO_INSTALL=0").count(), 2);
@@ -2276,7 +2336,11 @@ mod tests {
 
     #[test]
     fn remote_toolchain_probe_requires_every_component_for_the_worker_host() {
-        let required = vec!["clippy".into(), "rust-src".into(), "rustfmt".into()];
+        let required = ProjectToolchain {
+            channel: "nightly".into(),
+            components: vec!["clippy".into(), "rust-src".into(), "rustfmt".into()],
+            targets: Vec::new(),
+        };
         let header = "RCH_TOOLCHAIN_FOUND\nrustc 1.99.0\nhost: x86_64-unknown-linux-gnu\nRCH_TOOLCHAIN_COMPONENTS\n";
         for (inventory, expected) in [
             ("rustc-x86_64-unknown-linux-gnu\n", false),
@@ -2298,13 +2362,12 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                remote_toolchain_has_components(&format!("{header}{inventory}"), &required)
-                    .unwrap(),
+                remote_toolchain_is_ready(&format!("{header}{inventory}"), &required).unwrap(),
                 expected,
                 "{inventory}"
             );
         }
-        assert!(!remote_toolchain_has_components("RCH_TOOLCHAIN_MISSING\n", &required).unwrap());
+        assert!(!remote_toolchain_is_ready("RCH_TOOLCHAIN_MISSING\n", &required).unwrap());
         for malformed in [
             "",
             "FOUND\n",
@@ -2313,10 +2376,50 @@ mod tests {
             "RCH_TOOLCHAIN_FOUND\nhost: bad host\nRCH_TOOLCHAIN_COMPONENTS\n",
         ] {
             assert!(
-                remote_toolchain_has_components(malformed, &required).is_err(),
+                remote_toolchain_is_ready(malformed, &required).is_err(),
                 "{malformed:?}"
             );
         }
+    }
+
+    #[test]
+    fn remote_toolchain_probe_requires_every_declared_target_in_its_own_inventory() {
+        let required = ProjectToolchain {
+            channel: "nightly-2026-08-31".into(),
+            components: vec!["rust-src".into()],
+            targets: vec!["aarch64-unknown-linux-musl".into(), "wasm32-wasip1".into()],
+        };
+        // Component inventory entries cannot masquerade as installed targets.
+        let header = "RCH_TOOLCHAIN_FOUND\nrustc 1.99.0\nhost: x86_64-unknown-linux-gnu\nRCH_TOOLCHAIN_COMPONENTS\nrust-src\naarch64-unknown-linux-musl\nwasm32-wasip1\n";
+        assert!(remote_toolchain_is_ready(header, &required).is_err());
+        for (targets, ready) in [
+            ("", false),
+            ("x86_64-unknown-linux-gnu\n", false),
+            ("aarch64-unknown-linux-musl\n", false),
+            ("aarch64-unknown-linux-musl\nwasm32-wasi\n", false),
+            (
+                "aarch64-unknown-linux-musl\nrust-std-wasm32-wasip1\n",
+                false,
+            ),
+            ("aarch64-unknown-linux-musl\nwasm32-wasip1\n", true),
+        ] {
+            assert_eq!(
+                remote_toolchain_is_ready(
+                    &format!("{header}RCH_TOOLCHAIN_TARGETS\n{targets}"),
+                    &required,
+                )
+                .unwrap(),
+                ready,
+                "{targets:?}"
+            );
+        }
+        assert!(
+            remote_toolchain_is_ready(
+                "RCH_TOOLCHAIN_FOUND\nhost: x86_64-unknown-linux-gnu\nRCH_TOOLCHAIN_TARGETS\nRCH_TOOLCHAIN_COMPONENTS\nrust-src\n",
+                &required,
+            )
+            .is_err()
+        );
     }
 
     #[cfg(unix)]
@@ -2337,29 +2440,42 @@ mod tests {
             printf 'clippy-x86_64-unknown-linux-gnu\nrust-src\nrustfmt-x86_64-unknown-linux-gnu\n'
             return "$RCH_TEST_LIST_EXIT"
             ;;
+        target)
+            [ "$#" -eq 4 ] && [ "$2" = list ] && [ "$3" = --installed ] &&
+                [ "$4" = "--toolchain=$RCH_TEST_CHANNEL" ] || return 92
+            printf 'x86_64-unknown-linux-gnu\nwasm32-wasip1\n'
+            return "$RCH_TEST_TARGET_EXIT"
+            ;;
         *) return 91 ;;
     esac
 }
 "#;
         let channel = "nightly'; $cash `echo literal`";
-        let script = format!("{fake}{}", check_toolchain_command(channel));
-        let required = vec!["clippy".into(), "rust-src".into(), "rustfmt".into()];
-        for (present, list_exit, expected_exit) in [("1", "0", 0), ("1", "23", 23), ("0", "0", 0)] {
+        let required = ProjectToolchain {
+            channel: channel.into(),
+            components: vec!["clippy".into(), "rust-src".into(), "rustfmt".into()],
+            targets: vec!["wasm32-wasip1".into()],
+        };
+        let script = format!("{fake}{}", check_toolchain_command(&required));
+        for (present, list_exit, target_exit, expected_exit) in [
+            ("1", "0", "0", 0),
+            ("1", "23", "0", 23),
+            ("1", "0", "24", 24),
+            ("0", "0", "0", 0),
+        ] {
             let output = std::process::Command::new("sh")
                 .args(["-c", &script])
                 .env("RCH_TEST_CHANNEL", channel)
                 .env("RCH_TEST_PRESENT", present)
                 .env("RCH_TEST_LIST_EXIT", list_exit)
+                .env("RCH_TEST_TARGET_EXIT", target_exit)
                 .output()
                 .unwrap();
             assert_eq!(output.status.code(), Some(expected_exit), "{output:?}");
             if output.status.success() {
                 assert_eq!(
-                    remote_toolchain_has_components(
-                        &String::from_utf8_lossy(&output.stdout),
-                        &required,
-                    )
-                    .unwrap(),
+                    remote_toolchain_is_ready(&String::from_utf8_lossy(&output.stdout), &required,)
+                        .unwrap(),
                     present == "1"
                 );
             }
@@ -2368,7 +2484,94 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn remote_toolchain_install_passes_all_components_as_literal_arguments() {
+    fn remote_toolchain_shell_repairs_missing_targets_and_rechecks_readiness() {
+        let plan = ProjectToolchain {
+            channel: "nightly-2026-08-31".into(),
+            components: vec!["rust-src".into()],
+            targets: vec!["aarch64-unknown-linux-musl".into(), "wasm32-wasip1".into()],
+        };
+        let fake = r#"rustup() {
+    case "$1" in
+        run)
+            [ "${RUSTUP_AUTO_INSTALL-}" = 0 ] && [ "$#" -eq 5 ] &&
+                [ "$2" = -- ] && [ "$3" = "$RCH_TEST_CHANNEL" ] &&
+                [ "$4" = rustc ] && [ "$5" = -vV ] || return 81
+            printf 'rustc 1.99.0\nhost: x86_64-unknown-linux-gnu\n'
+            ;;
+        component|target)
+            [ "${RUSTUP_AUTO_INSTALL-}" = 0 ] && [ "$#" -eq 4 ] &&
+                [ "$2" = list ] && [ "$3" = --installed ] &&
+                [ "$4" = "--toolchain=$RCH_TEST_CHANNEL" ] || return 82
+            if [ "$1" = component ]; then
+                printf 'rust-src\n'
+            elif [ -f "$RCH_TEST_TARGETS" ]; then
+                cat "$RCH_TEST_TARGETS"
+            else
+                printf 'x86_64-unknown-linux-gnu\n'
+            fi
+            ;;
+        toolchain)
+            [ "$#" -eq 7 ] && [ "$2" = install ] &&
+                [ "$3" = --component=rust-src ] &&
+                [ "$4" = --target=aarch64-unknown-linux-musl ] &&
+                [ "$5" = --target=wasm32-wasip1 ] &&
+                [ "$6" = -- ] && [ "$7" = "$RCH_TEST_CHANNEL" ] || return 83
+            printf 'install\n' >> "$RCH_TEST_INSTALLS"
+            case "$RCH_TEST_MODE" in
+                complete) printf 'aarch64-unknown-linux-musl\nwasm32-wasip1\n' > "$RCH_TEST_TARGETS" ;;
+                partial) printf 'aarch64-unknown-linux-musl\n' > "$RCH_TEST_TARGETS" ;;
+                noop) : ;;
+                failed) return 29 ;;
+                *) return 84 ;;
+            esac
+            ;;
+        *) return 85 ;;
+    esac
+}
+"#;
+        for mode in ["complete", "partial", "noop", "failed"] {
+            let state = TempDir::new().unwrap();
+            let run = |command: String| {
+                std::process::Command::new("sh")
+                    .args(["-c", &format!("{fake}{command}")])
+                    .env("RCH_TEST_CHANNEL", &plan.channel)
+                    .env("RCH_TEST_TARGETS", state.path().join("targets"))
+                    .env("RCH_TEST_INSTALLS", state.path().join("installs"))
+                    .env("RCH_TEST_MODE", mode)
+                    .output()
+                    .unwrap()
+            };
+            let before = run(check_toolchain_command(&plan));
+            assert!(before.status.success(), "{before:?}");
+            assert!(
+                !remote_toolchain_is_ready(&String::from_utf8_lossy(&before.stdout), &plan)
+                    .unwrap(),
+                "an installed compiler with absent cross targets is not ready"
+            );
+            let installed = run(install_toolchain_command(&plan));
+            assert_eq!(
+                installed.status.code(),
+                Some(if mode == "failed" { 29 } else { 0 })
+            );
+            let after = run(check_toolchain_command(&plan));
+            assert!(after.status.success(), "{after:?}");
+            let ready =
+                remote_toolchain_is_ready(&String::from_utf8_lossy(&after.stdout), &plan).unwrap();
+            assert_eq!(ready, mode == "complete", "{mode}");
+            // A successful install exit alone cannot authorize readiness, and
+            // subsequent read-only probes do not repeat a complete install.
+            let repeated = run(check_toolchain_command(&plan));
+            assert_eq!(repeated.stdout, after.stdout);
+            assert_eq!(
+                fs::read_to_string(state.path().join("installs")).unwrap(),
+                "install\n"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_toolchain_install_passes_components_and_targets_as_literal_arguments() {
         let plan = ProjectToolchain {
             channel: "nightly'bad; echo wrong".into(),
             components: vec![
@@ -2377,6 +2580,7 @@ mod tests {
                 "rustfmt".into(),
                 "literal' $name; `echo no`".into(),
             ],
+            targets: vec!["wasm32-wasip1".into(), "literal' $name; `echo no`".into()],
         };
         let fake = r#"rustup() { printf '%s\0' "$@"; return "$RCH_TEST_EXIT"; }; "#;
         let script = format!("{fake}{}", install_toolchain_command(&plan));
@@ -2385,6 +2589,11 @@ mod tests {
             plan.components
                 .iter()
                 .map(|component| format!("--component={component}")),
+        );
+        expected.extend(
+            plan.targets
+                .iter()
+                .map(|target| format!("--target={target}")),
         );
         expected.extend(["--".to_string(), plan.channel.clone()]);
         for status in [0, 19] {

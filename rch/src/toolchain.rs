@@ -114,9 +114,64 @@ pub fn detect_declared_components(project_root: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Read concrete Rust target triples from the nearest toolchain declaration.
+/// A nearer file replaces the ancestor's complete target set. Malformed target
+/// requirements are errors: ignoring them could report a worker ready without
+/// the standard libraries the project explicitly requested.
+pub fn detect_declared_targets(project_root: &Path) -> Result<Vec<String>, ToolchainError> {
+    let Some(path) = nearest_toolchain_file(project_root)? else {
+        return Ok(Vec::new());
+    };
+    let content = std::fs::read_to_string(&path)?;
+    let value = match toml::from_str::<toml::Value>(&content) {
+        Ok(value) => value,
+        Err(_)
+            if path
+                .file_name()
+                .is_some_and(|name| name == "rust-toolchain")
+                && !content.trim().is_empty()
+                && !content.trim().contains(char::is_whitespace) =>
+        {
+            // Legacy channel-only files cannot declare targets.
+            return Ok(Vec::new());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let Some(targets) = value
+        .get("toolchain")
+        .and_then(|table| table.get("targets"))
+    else {
+        return Ok(Vec::new());
+    };
+    let targets = targets.as_array().ok_or_else(|| {
+        ToolchainError::Resolution("toolchain.targets must be an array of target triples".into())
+    })?;
+    let mut declared = Vec::with_capacity(targets.len());
+    for target in targets {
+        let target = target.as_str().ok_or_else(|| {
+            ToolchainError::Resolution("toolchain.targets must contain only target triples".into())
+        })?;
+        if !target.contains('-')
+            || target.starts_with('-')
+            || target.ends_with('-')
+            || !target
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+        {
+            return Err(ToolchainError::Resolution(format!(
+                "invalid Rust target triple in toolchain.targets: {target:?}"
+            )));
+        }
+        declared.push(target.to_string());
+    }
+    declared.sort();
+    declared.dedup();
+    Ok(declared)
+}
+
 /// Match rustup's ancestor search and same-directory filename precedence.
 /// A nearer declaration shadows the entire ancestor declaration, including
-/// components; unreadable entries must not reveal a farther declaration.
+/// components and targets; unreadable entries must not reveal a farther declaration.
 fn nearest_toolchain_file(project_root: &Path) -> Result<Option<PathBuf>, ToolchainError> {
     let root = project_root.canonicalize()?;
     for directory in root.ancestors() {
@@ -1382,6 +1437,70 @@ mod tests {
         );
         assert_eq!(components, vec!["clippy", "rustfmt"]);
         assert!(parse_declared_components("nightly-2026-07-05").is_empty());
+    }
+
+    #[test]
+    fn declared_targets_use_nearest_file_and_same_directory_precedence() {
+        let root = TempDir::new().unwrap();
+        let child = root.path().join("member");
+        std::fs::create_dir(&child).unwrap();
+        std::fs::write(
+            root.path().join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = 'nightly'\ntargets = ['wasm32-wasip1', 'thumbv8m.base-none-eabi', 'wasm32-wasip1']\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_declared_targets(&child).unwrap(),
+            ["thumbv8m.base-none-eabi", "wasm32-wasip1"]
+        );
+
+        std::fs::write(
+            child.join("rust-toolchain.toml"),
+            "[toolchain]\ntargets = ['aarch64-unknown-linux-musl']\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_declared_targets(&child).unwrap(),
+            ["aarch64-unknown-linux-musl"]
+        );
+        std::fs::write(child.join("rust-toolchain"), "stable\n").unwrap();
+        assert!(detect_declared_targets(&child).unwrap().is_empty());
+        std::fs::write(
+            child.join("rust-toolchain"),
+            "[toolchain]\nchannel = 'stable'\ntargets = []\n",
+        )
+        .unwrap();
+        assert!(detect_declared_targets(&child).unwrap().is_empty());
+    }
+
+    #[test]
+    fn malformed_target_requirements_cannot_disappear_or_reveal_ancestor_targets() {
+        let root = TempDir::new().unwrap();
+        let child = root.path().join("member");
+        std::fs::create_dir(&child).unwrap();
+        std::fs::write(
+            root.path().join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = 'stable'\ntargets = ['wasm32-wasip1']\n",
+        )
+        .unwrap();
+        for declaration in [
+            "targets = 'wasm32-wasip1'",
+            "targets = [1]",
+            "targets = ['']",
+            "targets = ['all']",
+            "targets = ['--force']",
+            "targets = ['wasm32-wasip1 ']",
+            "targets = ['wasm32-wasip1; touch injected']",
+            "targets = ['../wasm32-wasip1.json']",
+            "targets = [",
+        ] {
+            std::fs::write(
+                child.join("rust-toolchain.toml"),
+                format!("[toolchain]\nchannel = 'stable'\n{declaration}\n"),
+            )
+            .unwrap();
+            assert!(detect_declared_targets(&child).is_err(), "{declaration}");
+        }
     }
 
     #[test]
