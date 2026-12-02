@@ -120,13 +120,19 @@ fn shell_command_with_literal_script(invocation: &str, script: &str) -> String {
     let reader = escape(Cow::Borrowed(
         r#"__rch_script=$(cat <&4 && printf .) || exit 125; exec 4<&-; eval "unset __rch_script;${__rch_script%.}""#,
     ));
+    command_with_literal_script_descriptor(&format!("{invocation} {reader}"), script)
+}
+
+/// Supply the finite script to a reader that explicitly owns descriptor 4.
+/// The native disk supervisor negotiates this handoff before retaining it.
+fn command_with_literal_script_descriptor(invocation: &str, script: &str) -> String {
     let mut delimiter = format!("RCH_EXECUTION_{}", uuid::Uuid::new_v4().simple());
     while script.lines().any(|line| line == delimiter) {
         delimiter.push('_');
     }
     // The sentinel preserves trailing newlines. Unset before any child also
     // handles login profiles that enable automatic variable export.
-    format!("{{ {invocation} {reader} 4<<'{delimiter}'\n{script}\n{delimiter}\n}}")
+    format!("{{ {invocation} 4<<'{delimiter}'\n{script}\n{delimiter}\n}}")
 }
 
 fn artifact_header_probe_script(
@@ -6501,7 +6507,6 @@ mkdir -p {source}
         let target = escape(Cow::Owned(self.remote_cargo_target_dir()));
         let marker = escape(Cow::Owned(format!("{}_DISK_BUDGET:", self.deadline_marker)));
         let plan = escape(Cow::Owned(plan.to_string()));
-        let command = escape(Cow::Borrowed(command));
         let mode = if self.build_id.is_some() || self.source_activity_owns_execution {
             "tracked"
         } else {
@@ -6509,6 +6514,48 @@ mkdir -p {source}
         };
         let refusal =
             self.disk_prestart_refusal("deploy rch-wkr with native disk-supervise support", 120);
+        // The outer shell framing already avoids serializing its composition
+        // as argv, but the command passed through both native supervisor
+        // processes must also fit. Individual Cargo arguments can be legal
+        // while their combined `sh -lc` script exceeds MAX_ARG_STRLEN.
+        // Keep the established protocol for ordinary small commands.
+        let (script_probe, launch) = if command.len() > 64 * 1024 {
+            // This is the script-fd-v1 wire bound, including the framing LF.
+            if command.len() >= 8 * 1024 * 1024 || command.contains('\0') {
+                return self.disk_prestart_refusal(
+                    "disk-supervised command script is invalid or exceeds 8 MiB",
+                    120,
+                );
+            }
+            let unavailable = self.disk_prestart_refusal(
+                "deploy rch-wkr with disk-supervise script-fd-v1 support for this large command",
+                120,
+            );
+            let probe = format!(
+                r#"if ! rch_script_version=$("$RCH_WKR" disk-supervise probe-script) \
+    || [ "$rch_script_version" != 'rch-wkr disk-supervise script-fd-v1' ]; then
+    {unavailable}
+fi"#
+            );
+            let invocation = format!(
+                "\"$RCH_WKR\" disk-supervise {} {} {marker} {target} {plan} {mode}-script-v1",
+                budget.max_growth_bytes, budget.min_free_bytes,
+            );
+            (
+                probe,
+                command_with_literal_script_descriptor(&invocation, command),
+            )
+        } else {
+            (
+                String::new(),
+                format!(
+                    "\"$RCH_WKR\" disk-supervise {} {} {marker} {target} {plan} {mode} sh -lc {}",
+                    budget.max_growth_bytes,
+                    budget.min_free_bytes,
+                    escape(Cow::Borrowed(command)),
+                ),
+            )
+        };
         let cpu_probe = if self.cpu_slots.is_some() {
             let refusal = self.cpu_prestart_refusal(
                 "deploy rch-wkr with shared CPU admission support (disk-supervise cpu-v1)",
@@ -6530,9 +6577,8 @@ if ! rch_wkr_locate || ! rch_disk_version=$("$RCH_WKR" disk-supervise probe) \
     {refusal}
 fi
 {cpu_probe}
-"$RCH_WKR" disk-supervise {} {} {marker} {target} {plan} {mode} sh -lc {command}"#,
-            budget.max_growth_bytes,
-            budget.min_free_bytes,
+{script_probe}
+{launch}"#,
             timing = rch_common::timing::shell_prefix(),
             locate = rch_common::wkr_locate::WKR_LOCATE_SHELL,
         );
@@ -13147,8 +13193,9 @@ esac
         std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
         let opaque = "$(printf expanded) `printf expanded` $HOME 'quoted'\n".repeat(1536);
         let workload = format!(
-            "RCH_RABS_PREPARE_TIMEOUT_MS=0 PATH={}:$PATH cargo check --locked --config {}",
+            "RCH_RABS_PREPARE_TIMEOUT_MS=0 PATH={}:$PATH cargo check --locked --config {} --config {}",
             escape(bin.to_string_lossy()),
+            escape(Cow::Borrowed(&opaque)),
             escape(Cow::Borrowed(&opaque)),
         );
         let receipt = root.join("completion");
@@ -13162,6 +13209,11 @@ esac
         assert!(
             wrapped.contains("rch-rabs-worker"),
             "RABS must actually be enabled"
+        );
+        assert!(opaque.len() < 128 * 1024, "individual argv remains legal");
+        assert!(
+            wrapped.len() > 128 * 1024,
+            "the inner script also exceeds argv limits"
         );
         let payload = pipeline.wrap_with_disk_budget(&wrapped, &[], 15);
         assert!(
@@ -13206,7 +13258,7 @@ esac
         assert_eq!(result.exit_code, 37, "{result:?}");
         assert_eq!(
             result.stdout,
-            format!("check\0--locked\0--config\0{opaque}\0")
+            format!("check\0--locked\0--config\0{opaque}\0--config\0{opaque}\0")
         );
         assert_eq!(std::fs::read_to_string(invocations).unwrap(), "once\n");
         assert_eq!(std::fs::read_to_string(receipt).unwrap(), "rabs 37\n");
@@ -15125,6 +15177,72 @@ Number of files transferred: 42
             .find(|line| line.starts_with("\"$RCH_WKR\" disk-supervise "))
             .expect("native disk-supervise invocation");
         shell_words::split(invocation).expect("literal disk-supervise argv")
+    }
+
+    /// Capability negotiation is a real prelaunch decision: an older worker
+    /// receives probes only, so the caller can retry without duplicating work.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn large_disk_commands_refuse_old_worker_before_payload_launch() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap().keep();
+        let probes = root.join("probes");
+        let old_worker = root.join("old-worker");
+        std::fs::write(
+            &old_worker,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$2\" >> {}\ncase \"$1:$2\" in\ndisk-supervise:probe) printf 'rch-wkr disk-supervise v1\\n';;\ndisk-supervise:probe-script) printf 'unsupported capability\\n' >&2; exit 2;;\n*) exit 97;;\nesac\n",
+                escape(probes.to_string_lossy()),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&old_worker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let pipeline = disk_budget_test_pipeline(&root, None, 20);
+        assert!(
+            !pipeline
+                .wrap_with_disk_budget("printf small", &[], 20)
+                .contains("probe-script"),
+            "ordinary commands retain the established worker protocol"
+        );
+        let artifact = root.join("payload-started");
+        let workload = format!(
+            "# {}\nprintf started > {}",
+            "x".repeat(128 * 1024),
+            escape(artifact.to_string_lossy()),
+        );
+        let script = root.join("command.sh");
+        std::fs::write(
+            &script,
+            pipeline.with_disk_receipt_replay(pipeline.wrap_with_disk_budget(&workload, &[], 20)),
+        )
+        .unwrap();
+        let output = Command::new("sh")
+            .arg(script)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &root)
+            .env("RCH_WKR_BIN", &old_worker)
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(output.status.code(), Some(120), "{output:?}");
+        assert!(!artifact.exists());
+        assert_eq!(
+            std::fs::read_to_string(probes).unwrap(),
+            "probe\nprobe-script\n"
+        );
+        let result = CommandResult {
+            exit_code: 120,
+            stdout: String::from_utf8(output.stdout).unwrap(),
+            stderr: String::from_utf8(output.stderr).unwrap(),
+            duration_ms: 0,
+        };
+        let error = pipeline.ensure_remote_disk_budget(&result).unwrap_err();
+        let refusal = error
+            .downcast_ref::<RemoteBuildDiskBudgetExceeded>()
+            .unwrap();
+        assert!(!refusal.started, "{error:#}");
+        assert!(result.stderr.contains("script-fd-v1 support"));
     }
 
     #[test]

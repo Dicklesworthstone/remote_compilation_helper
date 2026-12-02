@@ -70,6 +70,31 @@ impl Fixture {
             .args(["tracked", "/bin/sh", "-c", body]);
         (receipt, OwnedGroup::spawn(command, None))
     }
+
+    fn descriptor_script(&self, body: &str, input: Option<&[u8]>) -> (PathBuf, OwnedGroup) {
+        let (receipt, plan, mut worker) = self.invocation(8 * MIB, 0);
+        worker.arg(plan.to_string()).arg("tracked-script-v1");
+        (receipt, self.descriptor_command(&worker, body, input))
+    }
+
+    fn descriptor_command(&self, worker: &Command, body: &str, input: Option<&[u8]>) -> OwnedGroup {
+        let script = self.root.join(format!("command-{}", self.next.get()));
+        fs::write(&script, body).unwrap();
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                "script=$1; shift; exec \"$@\" 4<\"$script\"",
+                "rch-disk-script-test",
+            ])
+            .arg(script)
+            .arg(worker.get_program())
+            .args(worker.get_args())
+            .env("RCH_TIMING_SCALE", "1")
+            .env("TOKIO_WORKER_THREADS", "0")
+            .current_dir(&self.target);
+        OwnedGroup::spawn(command, input)
+    }
 }
 
 /// The leader stays unreaped until every observation and cleanup signal ends.
@@ -196,6 +221,14 @@ fn native_probe_and_invalid_input_never_launch_a_payload() {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"rch-wkr disk-supervise v1\n");
     assert!(output.stderr.is_empty());
+    let output = Command::new(WORKER)
+        .args(["disk-supervise", "probe-script"])
+        .env("TOKIO_WORKER_THREADS", "0")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"rch-wkr disk-supervise script-fd-v1\n");
+    assert!(output.stderr.is_empty());
     for budget in [0, u64::MAX] {
         let fixture = Fixture::new();
         let (_, child) = fixture.shell(budget, 0, "printf started > payload-started");
@@ -214,6 +247,141 @@ fn native_probe_and_invalid_input_never_launch_a_payload() {
         assert!(!output.status.success(), "{scale}: {output:?}");
         assert!(!fixture.target.join("payload-started").exists());
     }
+}
+
+/// Individual exec arguments remain below MAX_ARG_STRLEN, while their shell
+/// program crosses it. The worker must carry the program outside argv all the
+/// way through its guardian and supervisor without consuming workload stdin.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn descriptor_script_preserves_large_literal_argv_stdin_and_exit_once() {
+    let fixture = Fixture::new();
+    let executable = fixture.root.join("payload");
+    fs::write(
+        &executable,
+        "#!/bin/sh\n[ ! -e /proc/self/fd/4 ] || exit 98\nIFS= read -r input || exit 99\nprintf '%s' \"$input\"\nprintf '%s\\0' \"$@\" > arguments\nprintf 'once\\n' >> invocations\nexit 37\n",
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    let opaque = "$(printf expanded) `printf expanded` $HOME 'quoted'\n".repeat(1536);
+    assert!(opaque.len() < 128 * 1024);
+    let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
+    let body = format!(
+        "exec {} {} {}\n\n",
+        quote(&executable.to_string_lossy()),
+        quote(&opaque),
+        quote(&opaque),
+    );
+    assert!(body.len() > 128 * 1024);
+    let error = Command::new("/bin/sh")
+        .args(["-lc", &body])
+        .spawn()
+        .unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(7), "{error}");
+    let input = b"stdin $HOME `literal` \\ untouched\n";
+    let (path, child) = fixture.descriptor_script(&body, Some(input));
+    let output = child.finish();
+    assert_eq!(output.status.code(), Some(37), "{output:?}");
+    assert_eq!(output.stdout, &input[..input.len() - 1]);
+    assert_eq!(
+        fs::read(fixture.target.join("arguments")).unwrap(),
+        format!("{opaque}\0{opaque}\0").as_bytes()
+    );
+    assert_eq!(
+        fs::read(fixture.target.join("invocations")).unwrap(),
+        b"once\n"
+    );
+    let usage = receipt(&path, USAGE);
+    assert_eq!(usage["complete"], true);
+    assert_eq!(usage["exit_code"], 37);
+}
+
+#[test]
+fn descriptor_script_rejects_absent_descriptor_and_oversized_input() {
+    let fixture = Fixture::new();
+    let (_, plan, mut worker) = fixture.invocation(8 * MIB, 0);
+    worker.arg(plan.to_string()).arg("tracked-script-v1");
+    let mut command = Command::new("/bin/sh");
+    command
+        .args(["-c", "exec 4<&-; exec \"$@\"", "rch-no-script-test"])
+        .arg(worker.get_program())
+        .args(worker.get_args());
+    let output = OwnedGroup::spawn(command, None).finish();
+    assert_eq!(output.status.code(), Some(120), "{output:?}");
+
+    let (_, plan, mut worker) = fixture.invocation(8 * MIB, 0);
+    worker.arg(plan.to_string()).args([
+        "tracked-script-v1",
+        "/bin/sh",
+        "-c",
+        "printf started > payload-started",
+    ]);
+    let output = fixture.descriptor_command(&worker, "exit 0", None).finish();
+    assert_eq!(output.status.code(), Some(120), "{output:?}");
+
+    for (byte, count) in [("x", 8 << 20), ("\0", 1), ("\0", 8 << 20)] {
+        let body = format!(
+            "# {}\nprintf started > payload-started\n",
+            byte.repeat(count)
+        );
+        let (_, child) = fixture.descriptor_script(&body, None);
+        let output = child.finish();
+        assert_eq!(output.status.code(), Some(125), "{output:?}");
+        assert!(!fixture.target.join("payload-started").exists());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ordinary_mode_closes_unrelated_script_descriptor() {
+    let fixture = Fixture::new();
+    let (_, plan, mut worker) = fixture.invocation(8 * MIB, 0);
+    worker.arg(plan.to_string()).args([
+        "tracked",
+        "/bin/sh",
+        "-c",
+        "[ ! -e /proc/self/fd/4 ] || exit 98; printf isolated",
+    ]);
+    let output = fixture
+        .descriptor_command(&worker, "printf leaked", None)
+        .finish();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"isolated");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn descriptor_script_deadline_stops_a_stalled_producer_before_eval() {
+    let fixture = Fixture::new();
+    let (path, mut plan, mut worker) = fixture.invocation(8 * MIB, 0);
+    plan["timeout_seconds"] = 1.into();
+    worker.arg(plan.to_string()).arg("tracked-script-v1");
+    let pipe = fixture.root.join("script-pipe");
+    rustix::fs::mkfifoat(
+        rustix::fs::CWD,
+        &pipe,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+    )
+    .unwrap();
+    let mut command = Command::new("/bin/sh");
+    command
+        .args([
+            "-c",
+            "pipe=$1; shift; (printf 'printf started > payload-started\\n'; sleep 30) >\"$pipe\" & exec \"$@\" 4<\"$pipe\"",
+            "rch-stalled-script-test",
+        ])
+        .arg(pipe)
+        .arg(worker.get_program())
+        .args(worker.get_args())
+        .env("RCH_TIMING_SCALE", "1")
+        .env("TOKIO_WORKER_THREADS", "0")
+        .current_dir(&fixture.target);
+    let output = OwnedGroup::spawn(command, None).finish();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(!fixture.target.join("payload-started").exists());
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.lines().any(|line| line == "RCH_NATIVE_TEST"), "{text}");
+    assert_eq!(receipt(&path, USAGE)["complete"], false);
 }
 
 #[test]

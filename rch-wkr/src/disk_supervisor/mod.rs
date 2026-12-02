@@ -103,7 +103,7 @@ mod unix {
     use std::fs::{File, OpenOptions};
     use std::io::{self, Read as _, Write as _};
     use std::os::fd::{AsRawFd as _, OwnedFd};
-    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
     use std::os::unix::process::ExitStatusExt as _;
     use std::path::{Path, PathBuf};
     use std::process::{Command, ExitStatus, Stdio};
@@ -118,6 +118,13 @@ mod unix {
 
     const PROBE: &[u8] = b"rch-wkr disk-supervise v1\n";
     const CPU_PROBE: &[u8] = b"rch-wkr disk-supervise cpu-v1\n";
+    const SCRIPT_PROBE: &[u8] = b"rch-wkr disk-supervise script-fd-v1\n";
+    const MAX_SCRIPT_BYTES: u64 = 8 * 1024 * 1024;
+    // Validate raw bytes before shell substitution can discard NULs. Only the
+    // bounded reader's stdin is redirected; the workload retains its original
+    // stdin and argument state. A sentinel preserves trailing newlines; unset
+    // before eval also handles login profiles enabling automatic exports.
+    const SCRIPT_READER: &str = r#"__rch_script=$("$1" disk-supervise read-script <&4 4<&- && printf .) || exit 125; exec 4<&-; shift; eval "unset __rch_script;${__rch_script%.}""#;
     const INTERNAL: &str = "__supervise";
     const DISK_SUFFIX: &str = "_DISK_BUDGET:";
     const MAX_RECEIPT_BYTES: usize = 8192;
@@ -142,6 +149,7 @@ mod unix {
         cargo_required: bool,
         strict: bool,
         standalone: bool,
+        script_descriptor: bool,
         command: Vec<OsString>,
     }
 
@@ -226,7 +234,19 @@ mod unix {
                     "expected budget, floor, marker, target, plan, mode and command",
                 ));
             };
-            if command.is_empty() {
+            let (standalone, script_descriptor) = match text(mode)? {
+                "standalone" => (true, false),
+                "tracked" => (false, false),
+                "standalone-script-v1" => (true, true),
+                "tracked-script-v1" => (false, true),
+                _ => return Err(Failure::unavailable("invalid build supervisor mode")),
+            };
+            if script_descriptor && !command.is_empty() {
+                return Err(Failure::unavailable(
+                    "descriptor script mode does not accept an argv command",
+                ));
+            }
+            if !script_descriptor && command.is_empty() {
                 return Err(Failure::unavailable(
                     "a disk-supervised command is required",
                 ));
@@ -266,11 +286,6 @@ mod unix {
                         .ok_or_else(|| Failure::unavailable("invalid CPU slot request"))
                 })
                 .transpose()?;
-            let standalone = match text(mode)? {
-                "standalone" => true,
-                "tracked" => false,
-                _ => return Err(Failure::unavailable("invalid build supervisor mode")),
-            };
             Ok(Self {
                 budget: unsigned(budget, true)?,
                 floor: unsigned(floor, false)?,
@@ -287,7 +302,18 @@ mod unix {
                 cargo_required: flag(&plan, "cargo_cache_required")?,
                 strict: flag(&plan, "require_incremental_tracking")?,
                 standalone,
-                command: command.to_vec(),
+                script_descriptor,
+                command: if script_descriptor {
+                    vec![
+                        "sh".into(),
+                        "-lc".into(),
+                        SCRIPT_READER.into(),
+                        "sh".into(),
+                        crate::native_worker_executable()?.into_os_string(),
+                    ]
+                } else {
+                    command.to_vec()
+                },
             })
         }
 
@@ -305,6 +331,24 @@ mod unix {
         }
         if arguments.len() == 1 && arguments[0] == "probe-cpu" {
             io::stdout().lock().write_all(CPU_PROBE)?;
+            return Ok(0);
+        }
+        if arguments.len() == 1 && arguments[0] == "probe-script" {
+            io::stdout().lock().write_all(SCRIPT_PROBE)?;
+            return Ok(0);
+        }
+        if arguments.len() == 1 && arguments[0] == "read-script" {
+            let mut script = Vec::new();
+            io::stdin()
+                .lock()
+                .take(MAX_SCRIPT_BYTES + 1)
+                .read_to_end(&mut script)?;
+            if script.len() as u64 > MAX_SCRIPT_BYTES || script.contains(&0) {
+                return Err(Failure::unavailable(
+                    "disk command script contains NUL or exceeds 8 MiB",
+                ));
+            }
+            io::stdout().lock().write_all(&script)?;
             return Ok(0);
         }
         let timing = Timing::from_environment()?;
@@ -410,6 +454,9 @@ mod unix {
     }
 
     fn guardian(invocation: &Invocation, original: &[OsString], timing: Timing) -> Result<i32> {
+        if invocation.script_descriptor {
+            require_script_descriptor()?;
+        }
         if invocation.standalone {
             nix::unistd::setsid().map_err(|error| Failure::unavailable(error.to_string()))?;
         }
@@ -436,6 +483,9 @@ mod unix {
             .stderr(Stdio::inherit())
             .envs(rch_common::MANAGED_CARGO_ENV)
             .spawn()?;
+        if invocation.script_descriptor {
+            nix::unistd::close(4).map_err(|error| Failure::unavailable(error.to_string()))?;
+        }
         drop(inherited_progress);
         drop(inherited_owner);
         drop(progress_write);
@@ -576,6 +626,21 @@ mod unix {
         Ok(())
     }
 
+    fn require_script_descriptor() -> Result<()> {
+        let path = if cfg!(target_os = "linux") {
+            "/proc/self/fd/4"
+        } else {
+            "/dev/fd/4"
+        };
+        let metadata = std::fs::metadata(path)?;
+        if !metadata.is_file() && !metadata.file_type().is_fifo() {
+            return Err(Failure::unavailable(
+                "disk command script requires a regular file or pipe on descriptor 4",
+            ));
+        }
+        Ok(())
+    }
+
     fn take_pipe(descriptor: i32, writable: bool) -> Result<File> {
         let path = if cfg!(target_os = "linux") {
             format!("/proc/self/fd/{descriptor}")
@@ -678,7 +743,13 @@ mod unix {
                 "disk supervisor lost its group handoff",
             ));
         }
-        close_unrelated_inherited(&[progress, lifetime])?;
+        let invocation = Invocation::parse(original)?;
+        if invocation.script_descriptor {
+            require_script_descriptor()?;
+            close_unrelated_inherited(&[progress, lifetime, 4])?;
+        } else {
+            close_unrelated_inherited(&[progress, lifetime])?;
+        }
         let progress = take_pipe(progress, true)?;
         let mut lifetime = take_pipe(lifetime, false)?;
         let heartbeat = Heartbeat {
@@ -709,7 +780,6 @@ mod unix {
             .thread_unblock()
             .map_err(|error| Failure::unavailable(error.to_string()))?;
         let signals = SignalState::new()?;
-        let invocation = Invocation::parse(original)?;
         let status = supervise(&invocation, &heartbeat, timing, &signals);
         if signals.check().is_err()
             || heartbeat.deliver(b'C', timing.heartbeat).is_err()
@@ -1103,6 +1173,9 @@ mod unix {
                 .stderr(Stdio::inherit())
                 .envs(rch_common::MANAGED_CARGO_ENV)
                 .spawn()?;
+            if invocation.script_descriptor {
+                nix::unistd::close(4).map_err(|error| Failure::unavailable(error.to_string()))?;
+            }
             let sample = |scanner: Arc<scan::Scanner>| {
                 Pending::spawn(timing.free, "free-space telemetry deadline", move || {
                     scanner.sample()
