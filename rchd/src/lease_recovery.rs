@@ -35,10 +35,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::{Id, JoinSet};
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
@@ -472,6 +472,168 @@ fn read_lease(lease_dir: &Path, wrapper_id: &str) -> Result<DurableJobLease, Str
     Ok(lease)
 }
 
+type LeaseReadResult = Result<DurableJobLease, String>;
+
+struct PendingLeaseRead {
+    completed: watch::Receiver<bool>,
+}
+
+impl PendingLeaseRead {
+    async fn wait(&self) -> Result<(), String> {
+        let mut completed = self.completed.clone();
+        loop {
+            let finished = *completed.borrow_and_update();
+            if finished {
+                return Ok(());
+            }
+            completed
+                .changed()
+                .await
+                .map_err(|_| "recovery journal reader lost its completion owner".to_owned())?;
+        }
+    }
+}
+
+/// A filesystem call may outlive its async deadline. Bound the actual readers,
+/// not merely their waiting futures, and retain one owner per journal until
+/// its I/O exits. This registry stores completion notifications, never lease
+/// contents: a retry waits out an older read and makes a fresh observation.
+struct LeaseReadPool {
+    pending: StdMutex<HashMap<PathBuf, Arc<PendingLeaseRead>>>,
+    capacity: Arc<Semaphore>,
+}
+
+impl Default for LeaseReadPool {
+    fn default() -> Self {
+        Self {
+            pending: StdMutex::new(HashMap::new()),
+            capacity: Arc::new(Semaphore::new(MAX_RECOVERIES_PER_CYCLE)),
+        }
+    }
+}
+
+struct LeaseReadOwner {
+    pool: Arc<LeaseReadPool>,
+    path: PathBuf,
+    read: Arc<PendingLeaseRead>,
+    completed: watch::Sender<bool>,
+    _capacity: OwnedSemaphorePermit,
+}
+
+impl Drop for LeaseReadOwner {
+    fn drop(&mut self) {
+        {
+            let mut pending = self
+                .pool
+                .pending
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if pending
+                .get(&self.path)
+                .is_some_and(|read| Arc::ptr_eq(read, &self.read))
+            {
+                pending.remove(&self.path);
+            }
+        }
+        // Wake retries after removing this generation, without holding the
+        // registry lock. The permit also survives a panic in the reader.
+        self.completed.send_replace(true);
+    }
+}
+
+impl LeaseReadPool {
+    fn pending(&self, path: &Path) -> Option<Arc<PendingLeaseRead>> {
+        self.pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(path)
+            .cloned()
+    }
+
+    async fn read_with(
+        self: &Arc<Self>,
+        path: PathBuf,
+        observe: impl FnOnce() -> LeaseReadResult + Send + 'static,
+    ) -> LeaseReadResult {
+        loop {
+            if let Some(read) = self.pending(&path) {
+                read.wait().await?;
+                continue;
+            }
+            let capacity = self
+                .capacity
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| "recovery journal read capacity closed".to_owned())?;
+            let reservation = {
+                let mut pending = self
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if let Some(read) = pending.get(&path) {
+                    Err(read.clone())
+                } else {
+                    let (completed, receiver) = watch::channel(false);
+                    let read = Arc::new(PendingLeaseRead {
+                        completed: receiver,
+                    });
+                    pending.insert(path.clone(), read.clone());
+                    Ok((read, completed))
+                }
+            };
+            match reservation {
+                Err(read) => {
+                    // Another caller acquired this path while we waited for
+                    // capacity. Do not retain a second slot for the same I/O.
+                    drop(capacity);
+                    read.wait().await?;
+                }
+                Ok((read, completed)) => {
+                    let owner = LeaseReadOwner {
+                        pool: self.clone(),
+                        path: path.clone(),
+                        read,
+                        completed,
+                        _capacity: capacity,
+                    };
+                    return tokio::task::spawn_blocking(move || {
+                        let _owner = owner;
+                        observe()
+                    })
+                    .await
+                    .map_err(|error| format!("recovery journal reader failed: {error}"))?;
+                }
+            }
+        }
+    }
+}
+
+fn lease_read_pool() -> &'static Arc<LeaseReadPool> {
+    static READS: OnceLock<Arc<LeaseReadPool>> = OnceLock::new();
+    READS.get_or_init(|| Arc::new(LeaseReadPool::default()))
+}
+
+async fn read_lease_async(lease_dir: &Path, wrapper_id: &str) -> LeaseReadResult {
+    let directory = lease_dir.to_owned();
+    let wrapper = wrapper_id.to_owned();
+    lease_read_pool()
+        .read_with(directory.join(format!("{wrapper}.json")), move || {
+            read_lease(&directory, &wrapper)
+        })
+        .await
+}
+
+async fn read_lease_before(
+    lease_dir: &Path,
+    wrapper_id: &str,
+    deadline: Instant,
+) -> LeaseReadResult {
+    before_recovery_deadline(deadline, read_lease_async(lease_dir, wrapper_id))
+        .await
+        .ok_or_else(|| "automatic lease recovery exceeded its total deadline".to_owned())?
+}
+
 /// Readiness uses the inventory's observation, never filesystem I/O on the
 /// central recovery loop. These facts only select a task: real admission
 /// reloads and validates the journal before acquiring its network permit.
@@ -870,12 +1032,15 @@ pub(crate) fn start(
                     }
                 },
                 RecoveryEvent::ScanDue => {
-                    if !rch.exists() {
-                        continue;
-                    }
                     let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
                     let history = history.clone();
+                    let rch = rch.clone();
                     scan.start(move || {
+                        // Executable lookup can block on the same filesystem
+                        // as the journals. Keep it under the retained scan too.
+                        if !rch.exists() {
+                            return Vec::new();
+                        }
                         recoverable_candidates(
                             &default_job_lease_directory(),
                             now,
@@ -1047,7 +1212,7 @@ async fn recovery_admission(
     lease_dir: &Path,
     candidate: &RecoveryCandidate,
 ) -> Result<Option<RecoveryAdmission>, String> {
-    let before = read_lease(lease_dir, &candidate.wrapper_id)?;
+    let before = read_lease_async(lease_dir, &candidate.wrapper_id).await?;
     check_candidate(&before, &candidate.wrapper_id, Some(candidate))?;
     recovery_admission_from_readiness(
         admin_store,
@@ -1142,7 +1307,7 @@ async fn recover_in_with_policy(
     window: RecoveryWindow,
 ) -> Result<RecoveryOutcome, String> {
     window.remaining()?;
-    let before = read_lease(lease_dir, wrapper_id)?;
+    let before = read_lease_before(lease_dir, wrapper_id, window.deadline).await?;
     check_candidate(&before, wrapper_id, candidate)?;
     if matches!(policy, RecoveryClientPolicy::Local)
         && !local_terminal_settlement_candidate(&before)
@@ -1204,7 +1369,7 @@ async fn recover_in_with_policy(
         return Ok(RecoveryOutcome::Deferred);
     }
     if status.success() {
-        let after = read_lease(lease_dir, wrapper_id)?;
+        let after = read_lease_before(lease_dir, wrapper_id, window.deadline).await?;
         return confirm_recovery_before(&before, &after, window)
             .map(|()| RecoveryOutcome::Recovered);
     }
@@ -1523,6 +1688,368 @@ mod tests {
         assert!(matches!(event, RecoveryEvent::Scanned(Ok(candidates)) if candidates.is_empty()));
     }
 
+    #[tokio::test]
+    async fn cancelled_journal_reads_retain_bounded_owners_until_io_exits() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let directory = tempfile::tempdir().unwrap();
+        let reads = Arc::new(LeaseReadPool::default());
+        let started = Arc::new(AtomicUsize::new(0));
+        let mut paths = Vec::new();
+        let mut owners = Vec::new();
+        // Dropping these senders also releases every blocked reader on unwind.
+        let mut releases = Vec::new();
+        for index in 0..MAX_RECOVERIES_PER_CYCLE {
+            let endpoint = recovery_worker(&format!("blocked-reader-{index}"));
+            let (_, candidate) = owned_recovery_fixture(directory.path(), &endpoint);
+            let path = directory
+                .path()
+                .join(format!("{}.json", candidate.wrapper_id));
+            let root = directory.path().to_owned();
+            let wrapper = candidate.wrapper_id;
+            let count = started.clone();
+            let (entered, observing) = tokio::sync::oneshot::channel();
+            let (release, blocked) = std::sync::mpsc::channel();
+            releases.push(release);
+            let mut read = Box::pin(reads.read_with(path.clone(), move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                let result = read_lease(&root, &wrapper);
+                let _ = entered.send(());
+                let _ = blocked.recv();
+                result
+            }));
+            std::future::poll_fn(|cx| {
+                assert!(read.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            tokio::time::timeout(Duration::from_secs(5), observing)
+                .await
+                .expect("the real blocking reader must start")
+                .unwrap();
+            owners.push(reads.pending(&path).expect("I/O retains its path owner"));
+            paths.push(path);
+            drop(read);
+        }
+        assert_eq!(reads.capacity.available_permits(), 0);
+        assert_eq!(started.load(Ordering::SeqCst), MAX_RECOVERIES_PER_CYCLE);
+
+        for retry in 0..8 {
+            for path in [
+                paths[0].clone(),
+                directory.path().join(format!("other-reader-{retry}.json")),
+            ] {
+                let count = started.clone();
+                let mut read = Box::pin(reads.read_with(path, move || {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Err("a cancelled retry started another reader".into())
+                }));
+                std::future::poll_fn(|cx| {
+                    assert!(read.as_mut().poll(cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                drop(read);
+            }
+        }
+        assert_eq!(started.load(Ordering::SeqCst), MAX_RECOVERIES_PER_CYCLE);
+        assert_eq!(reads.pending.lock().unwrap().len(), MAX_RECOVERIES_PER_CYCLE);
+        assert_eq!(reads.capacity.available_permits(), 0);
+
+        drop(releases);
+        for owner in owners {
+            tokio::time::timeout(Duration::from_secs(5), owner.wait())
+                .await
+                .expect("released I/O must notify every retry")
+                .unwrap();
+        }
+        let all_capacity = tokio::time::timeout(
+            Duration::from_secs(5),
+            reads.capacity.acquire_many(MAX_RECOVERIES_PER_CYCLE as u32),
+        )
+        .await
+        .expect("only completed I/O can release all reader capacity")
+        .unwrap();
+        assert!(reads.pending.lock().unwrap().is_empty());
+        assert_eq!(started.load(Ordering::SeqCst), MAX_RECOVERIES_PER_CYCLE);
+        drop(all_capacity);
+        assert_eq!(
+            reads.capacity.available_permits(),
+            MAX_RECOVERIES_PER_CYCLE
+        );
+    }
+
+    #[tokio::test]
+    async fn journal_retry_reads_fresh_state_after_an_abandoned_observation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let directory = tempfile::tempdir().unwrap();
+        let endpoint = recovery_worker("fresh-reader-retry");
+        let (original, selected) = owned_recovery_fixture(directory.path(), &endpoint);
+        let path = directory
+            .path()
+            .join(format!("{}.json", selected.wrapper_id));
+        let reads = Arc::new(LeaseReadPool::default());
+        let root = directory.path().to_owned();
+        let wrapper = selected.wrapper_id.clone();
+        let (entered, observing) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let mut abandoned = Box::pin(reads.read_with(path.clone(), move || {
+            let old = read_lease(&root, &wrapper);
+            let _ = entered.send(());
+            let _ = blocked.recv();
+            old
+        }));
+        std::future::poll_fn(|cx| {
+            assert!(abandoned.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), observing)
+            .await
+            .expect("the old observation must be captured before rewriting")
+            .unwrap();
+        drop(abandoned);
+
+        let mut changed = original;
+        changed.heartbeat_unix_ms += 1;
+        changed.command_fingerprint.push_str("-new-observation");
+        std::fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
+        let fresh_reads = Arc::new(AtomicUsize::new(0));
+        let count = fresh_reads.clone();
+        let root = directory.path().to_owned();
+        let wrapper = selected.wrapper_id.clone();
+        let mut retry = Box::pin(reads.read_with(path.clone(), move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            read_lease(&root, &wrapper)
+        }));
+        std::future::poll_fn(|cx| {
+            assert!(retry.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert_eq!(fresh_reads.load(Ordering::SeqCst), 0);
+        drop(release);
+        let observed = tokio::time::timeout(Duration::from_secs(5), retry)
+            .await
+            .expect("a retry must resume after the abandoned reader exits")
+            .unwrap();
+        assert_eq!(observed, changed);
+        assert_eq!(fresh_reads.load(Ordering::SeqCst), 1);
+        assert!(reads.pending(&path).is_none());
+
+        #[cfg(panic = "unwind")]
+        {
+            let failed = reads
+                .read_with(path.clone(), || panic!("injected journal read panic"))
+                .await;
+            assert!(failed.unwrap_err().contains("recovery journal reader failed"));
+            assert!(reads.pending(&path).is_none());
+            assert_eq!(
+                reads.capacity.available_permits(),
+                MAX_RECOVERIES_PER_CYCLE
+            );
+        }
+        let root = directory.path().to_owned();
+        let wrapper = selected.wrapper_id;
+        assert_eq!(
+            reads
+                .read_with(path, move || read_lease(&root, &wrapper))
+                .await
+                .unwrap(),
+            changed,
+            "a failed reader cannot retain the path or supply stale evidence"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stalled_journal_io_keeps_healthy_recovery_and_completion_accounting_live() {
+        let directory = tempfile::tempdir().unwrap();
+        let slow_endpoint = recovery_worker("stalled-journal-worker");
+        let healthy_endpoint = recovery_worker("healthy-journal-worker");
+        let (slow_lease, slow) = retired_recovery_fixture(directory.path(), &slow_endpoint);
+        let (healthy_lease, healthy) =
+            retired_recovery_fixture(directory.path(), &healthy_endpoint);
+        let completed = completed_lease(&healthy_lease, 0, 0);
+        std::fs::write(
+            directory.path().join(format!("settled-{}", healthy.wrapper_id)),
+            serde_json::to_vec(&completed).unwrap(),
+        )
+        .unwrap();
+        let child = fake_rch(
+            directory.path(),
+            "printf started >\"$(dirname \"$0\")/started-$3\"\n\
+             cp \"$(dirname \"$0\")/settled-$3\" \"$(dirname \"$0\")/$3.json\"\n",
+        );
+        let socket = directory.path().join("unused.sock");
+        let store = Arc::new(Mutex::new(AdminDisableStore::with_path(
+            directory.path().join("admin"),
+        )));
+        let pool = WorkerPool::new();
+        for endpoint in [&slow_endpoint, &healthy_endpoint] {
+            pool.add_worker(endpoint.clone()).await;
+            pool.get(&endpoint.id)
+                .await
+                .unwrap()
+                .restore_slots(2)
+                .unwrap();
+        }
+
+        // Seed the production reader registry with actual I/O whose caller
+        // has left. The next real admission must wait for it, not duplicate it.
+        let reads = lease_read_pool().clone();
+        let path = directory.path().join(format!("{}.json", slow.wrapper_id));
+        let root = directory.path().to_owned();
+        let wrapper = slow.wrapper_id.clone();
+        let (entered, observing) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let mut abandoned = Box::pin(reads.read_with(path.clone(), move || {
+            let result = read_lease(&root, &wrapper);
+            let _ = entered.send(());
+            let _ = blocked.recv();
+            result
+        }));
+        std::future::poll_fn(|cx| {
+            assert!(abandoned.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), observing)
+            .await
+            .expect("the stalled journal reader must start")
+            .unwrap();
+        let retained = reads.pending(&path).unwrap();
+        drop(abandoned);
+
+        let mut queue = RecoveryQueue::default();
+        let mut scan = RecoveryScan::default();
+        let mut ticker = recovery_scan_interval();
+        ticker.tick().await;
+        queue.refresh(vec![slow.clone(), healthy.clone()]);
+        let eligible = eligible_recoveries(&queue.pending, &store, &pool).await;
+        assert_eq!(
+            eligible,
+            HashSet::from([slow.wrapper_id.clone(), healthy.wrapper_id.clone()])
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        queue.start_ready_if(
+            Instant::now(),
+            |candidate| eligible.contains(&candidate.wrapper_id),
+            |candidate| {
+                let child = child.clone();
+                let socket = socket.clone();
+                let root = directory.path().to_owned();
+                let store = store.clone();
+                let pool = pool.clone();
+                async move {
+                    recover_before(
+                        &child,
+                        &socket,
+                        &root,
+                        &candidate,
+                        &store,
+                        &pool,
+                        RecoveryWindow {
+                            scale: TimingScale::default(),
+                            deadline,
+                        },
+                    )
+                    .await
+                }
+            },
+        );
+        let event = tokio::time::timeout(
+            Duration::from_secs(5),
+            next_recovery_event(&mut queue, &mut scan, &mut ticker),
+        )
+        .await
+        .expect("an independent real recovery child must finish during stalled journal I/O");
+        let RecoveryEvent::Completed(finished, outcome) = event else {
+            panic!("the healthy client must complete before the next inventory tick");
+        };
+        assert_eq!(finished.wrapper_id, healthy.wrapper_id);
+        assert_eq!(outcome, Ok(RecoveryOutcome::Recovered));
+        assert_eq!(queue.running.len(), 1);
+        assert_eq!(
+            queue.running.values().next().unwrap().wrapper_id,
+            slow.wrapper_id
+        );
+        assert!(
+            directory
+                .path()
+                .join(format!("started-{}", healthy.wrapper_id))
+                .exists()
+        );
+        assert!(
+            !directory
+                .path()
+                .join(format!("started-{}", slow.wrapper_id))
+                .exists()
+        );
+        assert_eq!(
+            read_lease(directory.path(), &healthy.wrapper_id).unwrap(),
+            completed
+        );
+
+        // Advance only after native child I/O has finished. Timing out the
+        // admission releases its queue lane but not the underlying read.
+        tokio::time::pause();
+        tokio::time::advance(deadline.saturating_duration_since(Instant::now())).await;
+        tokio::time::resume();
+        let (finished, outcome) =
+            tokio::time::timeout(Duration::from_secs(5), queue.next_completed())
+                .await
+                .expect("the original admission deadline must remain effective")
+                .unwrap();
+        assert_eq!(finished.wrapper_id, slow.wrapper_id);
+        assert_eq!(outcome, Ok(RecoveryOutcome::Deferred));
+        assert!(queue.running.is_empty());
+        assert!(!queue.backoff.failures.contains_key(&slow.wrapper_id));
+        assert!(reads.pending(&path).is_some());
+        assert_eq!(
+            read_lease(directory.path(), &slow.wrapper_id).unwrap(),
+            slow_lease
+        );
+        assert_eq!(
+            pool.get(&slow_endpoint.id).await.unwrap().used_slots(),
+            2,
+            "a timed-out journal read cannot release worker ownership"
+        );
+
+        // The same bounded read used before launch and after a child's exit
+        // also enforces its deadline without relying on an outer admission.
+        let confirmation_deadline = Instant::now() + Duration::from_secs(2);
+        let mut confirmation = Box::pin(read_lease_before(
+            directory.path(),
+            &slow.wrapper_id,
+            confirmation_deadline,
+        ));
+        std::future::poll_fn(|cx| {
+            assert!(confirmation.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        tokio::time::pause();
+        tokio::time::advance(confirmation_deadline.saturating_duration_since(Instant::now())).await;
+        tokio::time::resume();
+        assert!(confirmation.await.unwrap_err().contains("total deadline"));
+        assert!(reads.pending(&path).is_some());
+
+        drop(release);
+        tokio::time::timeout(Duration::from_secs(5), retained.wait())
+            .await
+            .expect("stalled read ownership must drain after release")
+            .unwrap();
+        assert_eq!(
+            read_lease_async(directory.path(), &slow.wrapper_id)
+                .await
+                .unwrap(),
+            slow_lease
+        );
+        assert!(reads.pending(&path).is_none());
+    }
+
     /// A fake `rch` for recovery: a hard link to one shim written once per
     /// process, whose behavior is the data file `body` beside the link.
     /// Writing a fresh executable and exec'ing it at once fails with ETXTBSY
@@ -1785,12 +2312,17 @@ mod tests {
         .await
         .expect("cancelled readiness must not retain the pool read guard");
 
+        assert!(!queue.backoff.ready(&slow.wrapper_id, Instant::now()));
         // Scanning grants no transport lane. The real admission owns it only
         // while run_until is polled, and dropping that operation returns it.
+        // Other test runtimes can hold the process-wide reader limit: use real
+        // time for native I/O, and paused time for the readiness/gate assertions.
+        tokio::time::resume();
         let mut admission = recovery_admission(&store, &pool, directory.path(), &healthy)
             .await
             .unwrap()
             .unwrap();
+        tokio::time::pause();
         let (entered, observed) = tokio::sync::oneshot::channel();
         let mut running = Box::pin(admission.run_until(
             async {
@@ -1810,10 +2342,13 @@ mod tests {
             HashSet::from([retired.wrapper_id.clone()]),
             "an in-flight healthy worker must retain its singleflight lane"
         );
+        tokio::time::resume();
         let mut local = recovery_admission(&store, &pool, directory.path(), &retired)
             .await
             .unwrap()
             .unwrap();
+        tokio::time::pause();
+        let retry_was_due = queue.backoff.ready(&slow.wrapper_id, Instant::now());
         assert!(matches!(local, RecoveryAdmission::Local));
         assert_eq!(
             local
@@ -1841,7 +2376,11 @@ mod tests {
             ])
         );
         assert_eq!(queue.backoff.failures[&slow.wrapper_id], original_backoff);
-        assert!(!queue.backoff.ready(&slow.wrapper_id, Instant::now()));
+        assert_eq!(
+            queue.backoff.ready(&slow.wrapper_id, Instant::now()),
+            retry_was_due,
+            "readiness must not advance the existing retry delay"
+        );
         for lease in [slow_lease, healthy_lease, retired_lease] {
             assert_eq!(
                 read_lease(directory.path(), &lease.identity.local_wrapper_id).unwrap(),
@@ -1979,7 +2518,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn lease_readiness_invalid_journal_keeps_existing_error_backoff() {
         let directory = tempfile::tempdir().unwrap();
         let endpoint = recovery_worker("invalid-readiness-journal");
@@ -2164,7 +2703,7 @@ mod tests {
                 scale: TimingScale::default(),
                 deadline: Instant::now() + Duration::from_secs(2),
             };
-            let blocked = store.lock().await;
+            let mut blocked = Some(store.lock().await);
             let mut recovery = Box::pin(recover_before(
                 &child,
                 &socket,
@@ -2174,9 +2713,28 @@ mod tests {
                 &pool,
                 window,
             ));
+            let reader_deadline = std::time::Instant::now() + Duration::from_secs(5);
             std::future::poll_fn(|cx| {
+                assert!(
+                    std::time::Instant::now() < reader_deadline,
+                    "journal reading must reach the administrative gate"
+                );
                 assert!(Future::poll(recovery.as_mut(), cx).is_pending());
-                std::task::Poll::Ready(())
+                drop(blocked.take());
+                match store.try_lock() {
+                    Ok(guard) => {
+                        // Native I/O has not queued at this mutex yet. Keep
+                        // the gate held and the paused clock stationary.
+                        blocked = Some(guard);
+                        cx.waker().wake_by_ref();
+                        std::task::Poll::Pending
+                    }
+                    Err(_) => {
+                        // Tokio's FIFO mutex has granted the queued recovery
+                        // its slot. Do not poll it again until after expiry.
+                        std::task::Poll::Ready(())
+                    }
+                }
             })
             .await;
             tokio::time::advance(Duration::from_secs(2) + lateness).await;

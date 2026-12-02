@@ -839,7 +839,9 @@ async fn wait_for_drain(
         let remaining = deadline.saturating_duration_since(Instant::now());
         asupersync::time::sleep(runtime_transport_now(), ACCEPT_POLL.min(remaining)).await;
     }
-    Ok(())
+    // Completion and the original deadline may both become ready between
+    // polls. A drained receipt must not renew a terminal response's wire budget.
+    checkpoint(stopped, deadline)
 }
 
 async fn acknowledge_cancellation<S: AsyncRead + AsyncWrite + Unpin>(
@@ -2848,6 +2850,67 @@ mod tests {
         assert!(messages(&output).is_empty());
         drop(release);
         reaper.finish().unwrap();
+    }
+
+    #[test]
+    fn completed_cleanup_cannot_renew_an_expired_terminal_response_budget() {
+        let network = session_runtime(1).unwrap();
+        let registry = Registry::new(cleanup_authority(), 1, Duration::from_secs(60)).unwrap();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let now = Instant::now();
+        let reservation = registry
+            .reserve(
+                [1; 32],
+                Arc::clone(&stopped),
+                now + Duration::from_secs(30),
+                now,
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let attachment = reservation.activate((), deadline, Instant::now()).unwrap();
+        let mut wait = pin!(finish_attachment(
+            attachment,
+            &stopped,
+            Err(io::Error::other("terminal test failure")),
+        ));
+        let mut delayed = false;
+        let error = block_on_top_level(
+            &network,
+            std::future::poll_fn(|context| {
+                let result = wait.as_mut().poll(context);
+                if result.is_pending() && !delayed {
+                    delayed = true;
+                    // Finish real registry cleanup after retirement, then
+                    // deliberately delay the next poll past the original
+                    // deadline. Both the receipt and timer will be ready.
+                    registry.reap(Instant::now());
+                    std::thread::sleep(
+                        deadline.saturating_duration_since(Instant::now())
+                            + Duration::from_millis(1),
+                    );
+                    context.waker().wake_by_ref();
+                }
+                result
+            }),
+        )
+        .unwrap_err();
+        assert!(delayed);
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(stopped.load(Ordering::Acquire));
+
+        let peer = AdmissionPeer::new(Vec::new());
+        let output = Arc::clone(&peer.output);
+        let mut wire = Wire::new(peer);
+        let error = ready(wire.send(
+            &Message::Failure {
+                message: "original deadline already expired".into(),
+            },
+            &stopped,
+            Instant::now() + Duration::from_secs(3),
+        ))
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(messages(&output).is_empty());
     }
 
     #[test]
