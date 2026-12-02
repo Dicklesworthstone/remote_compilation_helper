@@ -77,6 +77,54 @@ pub(super) fn locked_revision(source: &str) -> io::Result<&str> {
     Ok(revision)
 }
 
+/// An SSH login name is part of Cargo's source identity, not an authentication
+/// secret. It may select an already approved object database without importing
+/// SSH configuration, keys or network access. Keep userinfo deliberately narrow:
+/// passwords, escapes and alternate authority spellings cannot enter capture.
+fn ssh_username_authority(authority: &str) -> bool {
+    let Some((username, address)) = authority.split_once('@') else {
+        return false;
+    };
+    if username.is_empty()
+        || username.len() > 128
+        || !username
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+    {
+        return false;
+    }
+    let (valid_host, port) = if let Some(address) = address.strip_prefix('[') {
+        let Some((host, suffix)) = address.split_once(']') else {
+            return false;
+        };
+        let port = if suffix.is_empty() {
+            None
+        } else if let Some(port) = suffix.strip_prefix(':') {
+            Some(port)
+        } else {
+            return false;
+        };
+        (host.parse::<std::net::Ipv6Addr>().is_ok(), port)
+    } else {
+        let (host, port) = address
+            .split_once(':')
+            .map_or((address, None), |(host, port)| (host, Some(port)));
+        (
+            !host.is_empty()
+                && host
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b".-".contains(&byte)),
+            port,
+        )
+    };
+    valid_host
+        && port.is_none_or(|port| {
+            !port.is_empty()
+                && port.bytes().all(|byte| byte.is_ascii_digit())
+                && port.parse::<u16>().is_ok_and(|port| port != 0)
+        })
+}
+
 fn validate_url(url: &str) -> io::Result<()> {
     require(
         url.len() <= 4096
@@ -85,12 +133,13 @@ fn validate_url(url: &str) -> io::Result<()> {
                 .any(|scheme| url.starts_with(scheme))
             && !url.contains(['?', '#', '\\'])
             && !url.chars().any(char::is_control)
-            && !url.split_once("://").is_some_and(|(_, tail)| {
-                tail.split('/')
-                    .next()
-                    .is_some_and(|host| host.contains('@'))
+            && url.split_once("://").is_some_and(|(scheme, tail)| {
+                let authority = tail.split('/').next().unwrap_or_default();
+                !authority.contains('%')
+                    && (!authority.contains('@')
+                        || (scheme == "ssh" && ssh_username_authority(authority)))
             }),
-        "cached Git source requires an ordinary URL without credentials",
+        "cached Git source requires an ordinary URL without passwords or HTTP userinfo",
     )
 }
 
@@ -1757,6 +1806,76 @@ mod tests {
     }
 
     #[test]
+    fn cached_ssh_git_identity_retains_login_host_port_and_locked_commit() {
+        let revision = "0123456789abcdef0123456789abcdef01234567";
+        let mut identities = BTreeSet::new();
+        for url in [
+            "ssh://git@example.invalid/private/repo.git",
+            "ssh://builder@example.invalid/private/repo.git",
+            "ssh://git@example.invalid:2222/private/repo.git",
+            "ssh://git@[2001:db8::1]:2222/private/repo.git",
+        ] {
+            validate_url(url).unwrap();
+            let source = format!("git+{url}?branch=main#{revision}");
+            let manifest: toml::Value =
+                toml::from_str(&format!("dep={{git='{url}',branch='main'}}")).unwrap();
+            validate_dependency(manifest["dep"].as_table().unwrap()).unwrap();
+            let lock: toml::Value = toml::from_str(&format!(
+                "version=4\n[[package]]\nname='dep'\nversion='1.0.0'\nsource='{source}'\n"
+            ))
+            .unwrap();
+            let packages = locked_packages(&lock).unwrap();
+            let (_, _, identity, pinned) = packages.iter().next().unwrap();
+            assert_eq!(pinned, revision);
+            assert_eq!(locked_revision(&source).unwrap(), revision);
+            assert_eq!(identity, &GitSource::parse(&source).unwrap());
+            assert_eq!(
+                identity,
+                &GitSource::from_fields(manifest["dep"].as_table().unwrap()).unwrap()
+            );
+            assert!(identities.insert(identity.clone()), "{url}");
+        }
+        assert_eq!(identities.len(), 4, "SSH authority remains source identity");
+    }
+
+    #[test]
+    fn cached_ssh_git_urls_refuse_passwords_encoded_authorities_and_ambiguous_hosts() {
+        for url in [
+            "ssh://git:secret@example.invalid/private/repo.git",
+            "ssh://git%3Asecret@example.invalid/private/repo.git",
+            "ssh://git%40other@example.invalid/private/repo.git",
+            "ssh://git@other@example.invalid/private/repo.git",
+            "ssh://git@example%2Einvalid/private/repo.git",
+            "ssh://git%40example.invalid/private/repo.git",
+            "ssh://@example.invalid/private/repo.git",
+            "ssh://git@/private/repo.git",
+            "ssh://git@example.invalid:/private/repo.git",
+            "ssh://git@example.invalid:0/private/repo.git",
+            "ssh://git@example.invalid:65536/private/repo.git",
+            "ssh://git@example.invalid:+22/private/repo.git",
+            "ssh://git@[::1]suffix/private/repo.git",
+            "ssh://git@[::1%25interface]/private/repo.git",
+            "ssh://git@2001:db8::1/private/repo.git",
+            "ssh://git name@example.invalid/private/repo.git",
+            "ssh://git@example.invalid/private/repo.git\n",
+            "https://git@example.invalid/private/repo.git",
+            "http://git:secret@example.invalid/private/repo.git",
+            "git://git@example.invalid/private/repo.git",
+            "file://git@example.invalid/private/repo.git",
+        ] {
+            let error = validate_url(url).unwrap_err();
+            assert!(!error.to_string().contains("secret"), "{url}");
+        }
+        assert!(
+            validate_url(&format!(
+                "ssh://{}@example.invalid/private/repo.git",
+                "g".repeat(129)
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
     fn lock_encoding_preserves_literal_metadata_refs_and_distinct_package_identities() {
         let revision = "0123456789abcdef0123456789abcdef01234567";
         let url = "https://example.invalid/repo.git";
@@ -1842,7 +1961,9 @@ mod tests {
             "../child",
             "./child",
             "https://example.invalid/child.git",
+            "ssh://git@example.invalid:2222/private/child.git",
             "file:///approved/child",
+            "file:///approved path/child",
         ] {
             let mut bytes = prefix.to_vec();
             bytes.extend_from_slice(format!("submodule.nested module.url\n{url}\0").as_bytes());
@@ -1879,6 +2000,8 @@ mod tests {
         }
         for url in [
             "https://user:secret@example.invalid/child",
+            "ssh://git:secret@example.invalid/child",
+            "ssh://git%3Asecret@example.invalid/child",
             "!program",
             "/unscoped/path",
             "../child\\other",

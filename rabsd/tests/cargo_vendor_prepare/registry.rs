@@ -590,7 +590,11 @@ fn cached_git_and_registry_sources_rebuild_offline_without_original_history_or_c
 }
 
 fn cached_git_fixture(selector: &str) -> (Fixture, String) {
-    let (mut fixture, revision) = Fixture::git_with_reference(true, selector);
+    let (mut fixture, revision) = if selector == "ssh-branch" {
+        Fixture::git_with_reference_and_ssh(true, "branch", true)
+    } else {
+        Fixture::git_with_reference(true, selector)
+    };
     // Retire the alternate vendor route entirely. The production preparer must
     // reconstruct this graph exclusively from the approved Git object store.
     fs::rename(
@@ -1098,8 +1102,17 @@ fn cached_git_submodule_pin_changes_replace_the_captured_child_object_identity()
 
 #[test]
 fn cached_git_reference_selectors_build_locked_commits_after_origin_and_refs_move() {
+    assert_cached_git_reference_selectors(&["default", "branch", "tag", "short-rev"]);
+}
+
+#[test]
+fn cached_ssh_git_sources_build_locked_commits_without_keys_configuration_or_network() {
+    assert_cached_git_reference_selectors(&["ssh-branch"]);
+}
+
+fn assert_cached_git_reference_selectors(selectors: &[&str]) {
     use rabs_sandbox::cargo_home::ISOLATED_GIT_CARGO_HOME_SOURCE_VERSION;
-    for selector in ["default", "branch", "tag", "short-rev"] {
+    for &selector in selectors {
         let (fixture, revision) = cached_git_fixture(selector);
         let home = fixture.owner.path().join("retired-seed-cargo-home");
         let database = fs::read_dir(home.join("git/db"))
@@ -1124,6 +1137,16 @@ fn cached_git_reference_selectors_build_locked_commits_after_origin_and_refs_mov
         assert_ne!(advanced, revision, "{selector} must have a moving-ref trap");
         let original_lock = fs::read(fixture.anchor.join("Cargo.lock")).unwrap();
         let original_manifest = fs::read(fixture.anchor.join("app/Cargo.toml")).unwrap();
+        if selector == "ssh-branch" {
+            let identity = "ssh://git@fixture.invalid:2222/private/source.git";
+            assert!(String::from_utf8_lossy(&original_manifest).contains(identity));
+            assert!(
+                String::from_utf8_lossy(&original_lock)
+                    .contains(&format!("git+{identity}?branch=main#{revision}"))
+            );
+            write(&home, ".ssh/id_ed25519", PRIVATE_MARKER);
+            write(&home, ".ssh/config", PRIVATE_MARKER);
+        }
         // These original files are never part of the approved object closure.
         write(&home, "config.toml", PRIVATE_MARKER);
         write(&database, "config", PRIVATE_MARKER);
@@ -1137,6 +1160,13 @@ fn cached_git_reference_selectors_build_locked_commits_after_origin_and_refs_mov
         let manifest = rabsd::coord::source_delivery::request_manifest(&request)
             .unwrap()
             .unwrap();
+        if selector == "ssh-branch" {
+            assert!(manifest.files().iter().all(|file| {
+                !file.path.contains(".ssh/")
+                    && !file.path.contains("git/checkouts/")
+                    && !file.path.contains("credentials")
+            }));
+        }
         let projection = CargoHomeProjection::for_version(
             ISOLATED_GIT_CARGO_HOME_SOURCE_VERSION,
             "rabs-cargo-home",

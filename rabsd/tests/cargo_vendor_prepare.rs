@@ -384,6 +384,13 @@ impl Fixture {
         Self::git_with_reference(parented, "full-rev")
     }
     fn git_with_reference(parented: bool, selector: &str) -> (Self, String) {
+        Self::git_with_reference_and_ssh(parented, selector, false)
+    }
+    fn git_with_reference_and_ssh(
+        parented: bool,
+        selector: &str,
+        ssh_identity: bool,
+    ) -> (Self, String) {
         let owner = private_tempdir();
         let anchor = owner.path().join("approved source");
         fs::create_dir(&anchor).unwrap();
@@ -489,7 +496,12 @@ impl Fixture {
             .trim()
             .to_owned();
         assert_eq!(revision.len(), 40);
-        let url = format!("file://{}", repository.display());
+        let local_url = format!("file://{}", repository.display());
+        let url = if ssh_identity {
+            "ssh://git@fixture.invalid:2222/private/source.git".to_owned()
+        } else {
+            local_url.clone()
+        };
         let reference = match selector {
             "full-rev" => Some(("rev", revision.clone())),
             "short-rev" => Some(("rev", revision[..7].to_owned())),
@@ -552,6 +564,14 @@ impl Fixture {
                 .env("CARGO_NET_GIT_FETCH_WITH_CLI", "true")
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_CONFIG_GLOBAL", owner.path().join("absent-git-config"));
+            if ssh_identity {
+                // Only seed Cargo's original cache through this local rewrite.
+                // The production preparer and projected build inherit neither
+                // this mapping nor an SSH agent, key, config or network route.
+                cmd.env("GIT_CONFIG_COUNT", "1")
+                    .env("GIT_CONFIG_KEY_0", format!("url.{local_url}.insteadOf"))
+                    .env("GIT_CONFIG_VALUE_0", &url);
+            }
             let (status, stdout, stderr) =
                 Process::spawn(owner.path(), name, &mut cmd).wait(Duration::from_secs(30));
             assert!(
@@ -625,7 +645,7 @@ impl Fixture {
                     database.to_str().unwrap(),
                     "fetch",
                     "--force",
-                    &url,
+                    &local_url,
                     "+refs/heads/*:refs/remotes/origin/*",
                     "+refs/tags/*:refs/tags/*",
                 ],
