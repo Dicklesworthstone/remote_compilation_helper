@@ -867,7 +867,8 @@ fn accepted_install_reply(line: &str, install_deadline: Instant) -> Live {
                 .get("writer_returned")
                 .and_then(reply_json::Value::as_bool)
                 == Some(true)
-                && metadata::exposure_flag(&answer) == Some(false) =>
+                && metadata::exposure_flag(&answer) == Some(false)
+                && metadata::output_exposure_flag(&answer) == Some(false) =>
         {
             Live::PassThrough
         }
@@ -1360,6 +1361,7 @@ fn exec_compiler(
 /// Cache-population failure preserves compiler status; incomplete IO delivery
 /// refuses an otherwise successful result. Nonzero compiler exits/signals win.
 fn run_attempt(
+    kind: InvocationKind,
     real_rustc: &OsStr,
     argv0: &OsStr,
     args: &[OsString],
@@ -1446,7 +1448,7 @@ fn run_attempt(
         // A report is not publication consent. Hold Cargo's output lifetime
         // until capture is acknowledged, using one bounded deadline. No ACK
         // means no publication, including a receipt arriving after timeout.
-        let _ = capture::finish(&mut session, attempt, &frame, || {
+        let _ = capture::finish(kind, &mut session, attempt, &frame, || {
             owner.can_acknowledge_capture()
         });
     }
@@ -1586,6 +1588,7 @@ fn run_wrapper_inner(
             } => {
                 panic_fence.forbid_retry();
                 run_attempt(
+                    kind,
                     selected.as_os_str(),
                     real_rustc,
                     args,
@@ -1997,6 +2000,12 @@ mod tests {
         assert!(matches!(
             accepted_install_reply(
                 r#"{"kind":"rustc-decision","decision":"serve-failed","writer_returned":true}"#,
+            ),
+            Live::PassThrough
+        ));
+        assert!(matches!(
+            accepted_install_reply(
+                r#"{"kind":"rustc-decision","decision":"serve-failed","writer_returned":true,"metadata_exposed":false,"output_exposed":false}"#
             ),
             Live::PassThrough
         ));

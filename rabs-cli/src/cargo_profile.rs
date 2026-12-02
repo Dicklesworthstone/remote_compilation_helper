@@ -896,6 +896,7 @@ fn validate_profile(
                 "state_root",
                 "operation_root",
                 "wrapper",
+                "native_archive",
                 "cargo_home_source",
                 "service_socket",
                 "target_cache",
@@ -954,6 +955,36 @@ fn validate_profile(
         )?;
         logical(settings, options, true)?
     };
+    if options.mode == Mode::Local
+        && let Some(member) = profile
+            .get("native_archive")
+            .filter(|value| !value.is_null())
+    {
+        let member = member
+            .as_str()
+            .ok_or_else(|| invalid("native_archive must be a toolchain member"))?;
+        require(
+            relative_member(member)
+                && matches!(
+                    Path::new(member).file_name().and_then(|name| name.to_str()),
+                    Some("ar" | "llvm-ar")
+                ),
+            "native_archive must name a relative captured ar or llvm-ar executable",
+        )?;
+        require(
+            profile
+                .get("env")
+                .and_then(Value::as_object)
+                .is_none_or(|env| {
+                    !env.keys().any(|name| {
+                        name == "AR"
+                            || name.starts_with("AR_")
+                            || matches!(name.as_str(), "HOST_AR" | "TARGET_AR")
+                    })
+                }),
+            "native_archive cannot be combined with an env archiver override",
+        )?;
+    }
     let source = plain_absolute(string(profile, "source_root")?)?;
     open_directory(&source)?;
     let toolchain = profile

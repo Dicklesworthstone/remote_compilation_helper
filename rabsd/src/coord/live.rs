@@ -345,6 +345,9 @@ pub enum ExpectedOutputs {
     /// committed manifest's complete logical-output set must equal it
     /// exactly.
     Exactly(std::collections::BTreeSet<String>),
+    /// Exact fresh outputs. Every final rename atomically refuses an existing
+    /// destination, including one created after private staging began.
+    NewExactly(std::collections::BTreeSet<String>),
     /// Exact outputs plus byte-preserving canonical-directory to subscriber-
     /// directory mappings used ONLY for private dep-info derivation. Neither
     /// the mappings nor derived .d bytes change the action/CAS identity.
@@ -477,6 +480,7 @@ fn resolve_destination(root: &Path, virtual_path: &[u8]) -> Option<PathBuf> {
 // an action key has one semantic class, independent of attempts and restarts.
 const LIVE_CLASS_RECEIPT: &str = "rabs-live-action-class-v1";
 const LIVE_DEPENDENCY_CLASS: &str = "rustc-dependency-compile";
+const LIVE_NATIVE_ARCHIVE_CLASS: &str = "native-archive-closed-v2";
 // V2 qualifies the selected, independently isolated compiler action even when
 // other units in its Cargo operation can execute project code. Earlier graph-
 // restricted class receipts do not enroll these revised descriptor profiles.
@@ -631,6 +635,8 @@ fn record_descriptor_class(
         // A historical or malformed workspace profile cannot become an
         // ordinary dependency merely by changing its action-family field.
         LIVE_PRIVATE_CLASS
+    } else if rabs_key::native_archive::is_native_archive_descriptor(descriptor) {
+        LIVE_NATIVE_ARCHIVE_CLASS
     } else if descriptor.action_class
         == rabs_protocol::descriptor::ActionClass::RustcDependencyCompile
     {
@@ -660,6 +666,9 @@ fn recorded_action_risk(
         [row] => match row.as_slice() {
             [SqlValue::Text(class)] if class == LIVE_DEPENDENCY_CLASS => {
                 Ok(ActionClassRisk::LowRiskRegistry)
+            }
+            [SqlValue::Text(class)] if class == LIVE_NATIVE_ARCHIVE_CLASS => {
+                Ok(ActionClassRisk::ClosedNativeArchive)
             }
             [SqlValue::Text(class)] if class == LIVE_WORKSPACE_RLIB_CLASS => {
                 Ok(ActionClassRisk::ClosedWorkspaceRlib)
@@ -1115,7 +1124,10 @@ impl ActionSubmission {
             let canonical_root = visible == rabs_sandbox::layout::WORKSPACE
                 || visible
                     .strip_prefix(&format!("{}/", rabs_sandbox::layout::REPOS))
-                    .is_some_and(source_component);
+                    .is_some_and(source_component)
+                || (descriptor.action_class
+                    == rabs_protocol::descriptor::ActionClass::NativeArchive
+                    && matches!(visible.as_str(), "/__rabs/cargo-home" | "/__rabs/out/cargo"));
             if !canonical_root
                 || !source_component(root)
                 || !roots.insert(root)

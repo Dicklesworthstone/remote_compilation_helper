@@ -40,12 +40,17 @@
 //! turning the lane on never loses the existing shadow evidence.
 
 use crate::coord::live_dependency::canonical::CanonicalPaths;
+use crate::coord::live_dependency::native_archive::{
+    NativeAttempt, NativeCapturedAttempt, NativeDecision, NativePendingServe, NativePreparer,
+    PreparationResult,
+};
 use crate::coord::live_dependency::remote::{
     PendingRemote, PendingSharedRemote, RemoteDependencies, SharedRemoteExecutions,
 };
 use crate::coord::live_dependency::{
-    CompletionReport, InstallResult, LiveDecision, LiveDependencyLane, LiveDependencyRequest,
-    LocalAttempt, MAX_TRANSCRIPT_BYTES, PendingServe,
+    CapturedLocalAttempt, CompletionOutcome, CompletionReport, InstallResult, KnownOutput,
+    LiveDecision, LiveDependencyLane, LiveDependencyRequest, LocalAttempt, MAX_TRANSCRIPT_BYTES,
+    PendingServe,
 };
 use crate::edge::live_facts::{FactsMiss, GENERATED_ROOT, LiveFacts};
 use rabs_cas::metadata_store::digest_key;
@@ -88,6 +93,7 @@ pub struct LiveEdge {
     remote: Option<Arc<RemoteDependencies>>,
     shared_executions: Option<Arc<SharedRemoteExecutions>>,
     canonical: Option<Arc<CanonicalPaths>>,
+    native_preparer: NativePreparer,
     #[cfg(test)]
     pub(super) publication_pause: Option<PublicationPause>,
 }
@@ -125,6 +131,7 @@ impl LiveEdge {
             remote: None,
             shared_executions: None,
             canonical: None,
+            native_preparer: NativePreparer::default(),
             #[cfg(test)]
             publication_pause: None,
         }
@@ -140,6 +147,7 @@ impl LiveEdge {
             remote: None,
             shared_executions: None,
             canonical: Some(paths),
+            native_preparer: NativePreparer::default(),
             #[cfg(test)]
             publication_pause: None,
         }
@@ -212,12 +220,12 @@ pub(super) enum Decided {
     /// Write this reply, then wait for the subscriber's completion frame.
     Execute {
         reply: String,
-        attempt: Box<LocalAttempt>,
+        attempt: Box<CompletionAttempt>,
     },
     /// Write this reply, then install only if the subscriber accepts.
     Hit {
         reply: String,
-        pending: Box<PendingServe>,
+        pending: Box<PendingResult>,
         metadata: bool,
     },
     /// Offer private worker execution, then obtain fresh install consent.
@@ -233,6 +241,107 @@ pub(super) enum Decided {
     },
     /// Not eligible: answer through the shadow plane.
     Shadow(crate::edge::shadow::ConsultObservation),
+}
+
+/// Both admitted classes retain the same transport custody and publication
+/// lifecycle. A new native frame cannot introduce another completion protocol.
+pub(super) enum CompletionAttempt {
+    Rustc(LocalAttempt),
+    Native(NativeAttempt),
+}
+
+impl CompletionAttempt {
+    pub(super) fn action_key(&self) -> &rabs_protocol::result_identity::TypedDigest {
+        match self {
+            Self::Rustc(attempt) => attempt.action_key(),
+            Self::Native(attempt) => attempt.action_key(),
+        }
+    }
+    pub(super) fn attempt_hex(&self) -> String {
+        match self {
+            Self::Rustc(attempt) => attempt.attempt_hex(),
+            Self::Native(attempt) => attempt.attempt_hex(),
+        }
+    }
+    fn capture(self, report: &CompletionReport) -> Result<CapturedAttempt, String> {
+        match self {
+            Self::Rustc(attempt) => attempt.capture(report).map(CapturedAttempt::Rustc),
+            Self::Native(attempt) => attempt.capture(report).map(CapturedAttempt::Native),
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn complete(
+        self,
+        report: &CompletionReport,
+    ) -> (CompletionOutcome, Vec<KnownOutput>) {
+        match self.capture(report) {
+            Ok(captured) => captured.publish(),
+            Err(reason) => (CompletionOutcome::NotPublished(reason), Vec::new()),
+        }
+    }
+}
+
+enum CapturedAttempt {
+    Rustc(CapturedLocalAttempt),
+    Native(NativeCapturedAttempt),
+}
+
+impl CapturedAttempt {
+    fn attempt_hex(&self) -> String {
+        match self {
+            Self::Rustc(attempt) => attempt.attempt_hex(),
+            Self::Native(attempt) => attempt.attempt_hex(),
+        }
+    }
+    fn manifest_key(&self) -> &str {
+        match self {
+            Self::Rustc(attempt) => attempt.manifest_key(),
+            Self::Native(attempt) => attempt.manifest_key(),
+        }
+    }
+    fn publish(self) -> (CompletionOutcome, Vec<KnownOutput>) {
+        match self {
+            Self::Rustc(attempt) => attempt.publish(),
+            Self::Native(attempt) => attempt.publish(),
+        }
+    }
+}
+
+pub(super) enum PendingResult {
+    Rustc(PendingServe),
+    Native(NativePendingServe),
+}
+
+impl PendingResult {
+    pub(super) fn action_key(&self) -> &rabs_protocol::result_identity::TypedDigest {
+        match self {
+            Self::Rustc(pending) => pending.action_key(),
+            Self::Native(pending) => pending.action_key(),
+        }
+    }
+    pub(super) fn manifest_key(&self) -> &str {
+        match self {
+            Self::Rustc(pending) => pending.manifest_key(),
+            Self::Native(pending) => pending.manifest_key(),
+        }
+    }
+    fn install(self) -> InstallResult {
+        match self {
+            Self::Rustc(pending) => pending.install(),
+            Self::Native(pending) => pending.install(),
+        }
+    }
+    fn install_with_metadata(
+        self,
+        callback: impl FnMut(&[u8]) -> Result<(), String>,
+    ) -> InstallResult {
+        match self {
+            Self::Rustc(pending) => pending.install_with_metadata(callback),
+            Self::Native(_) => {
+                InstallResult::Declined("native archives have no metadata prefix".into())
+            }
+        }
+    }
 }
 
 fn pass_through(reason: &str) -> String {
@@ -252,6 +361,7 @@ enum PendingFacts {
     Package,
     Dependencies,
     RemoteToolchain,
+    NativeArchive,
 }
 
 impl PendingFacts {
@@ -261,6 +371,7 @@ impl PendingFacts {
             Self::Package => "package-facts-pending",
             Self::Dependencies => "dependency-facts-pending",
             Self::RemoteToolchain => "remote-toolchain-pending",
+            Self::NativeArchive => "native-archive-facts-pending",
         }
     }
 }
@@ -376,6 +487,9 @@ pub(super) fn shadow_observation(value: &Value) -> Option<crate::edge::shadow::C
 
 /// Decide one request (blocking: observation, hashing, coordinator SQL).
 pub(super) fn decide(live: &LiveEdge, request: &Value) -> Decided {
+    if request.get("kind").and_then(Value::as_str) == Some("native-request") {
+        return decide_native(live, request);
+    }
     let Some(parsed) = parse_request(request) else {
         return Decided::Reply(pass_through("malformed-request"));
     };
@@ -958,6 +1072,78 @@ pub(super) fn decide(live: &LiveEdge, request: &Value) -> Decided {
     )
 }
 
+fn decide_native(live: &LiveEdge, request: &Value) -> Decided {
+    use rabs_key::native_archive::{NativeArchiveRequest, plan_native_archive};
+
+    let refuse = |reason: &str| Decided::Reply(pass_through(reason));
+    // The first native protocol explicitly acknowledges archive exposure.
+    // Legacy wrappers would treat a settled cqD install failure as permission
+    // to append the same members again, so they cannot enter this lane.
+    if request.get("native_protocol").and_then(Value::as_u64) != Some(1) {
+        return refuse("native-protocol-required");
+    }
+    if request.get("tool").and_then(Value::as_str) != Some("ar") {
+        return refuse("unsupported native tool");
+    }
+    let Some(paths) = &live.canonical else {
+        return refuse("native archive needs a prepared Cargo operation");
+    };
+    if paths.native_archive_tool().is_none() {
+        return refuse("native archiver was not selected by the operation");
+    }
+    let Some(parsed) = parse_request(request) else {
+        return refuse("malformed native request");
+    };
+    let plan = match plan_native_archive(NativeArchiveRequest {
+        argv: &parsed.argv,
+        cwd: &parsed.cwd,
+        env: &parsed.env,
+    }) {
+        Ok(plan) => plan,
+        Err(reason) => return refuse(&reason.to_string()),
+    };
+    let may_wait = request.get("wait_for_inflight").and_then(Value::as_bool) == Some(true);
+    let prepared = match live.native_preparer.prepare(plan, Arc::clone(paths)) {
+        PreparationResult::Ready(prepared) => prepared,
+        PreparationResult::Pending if may_wait => {
+            return preparing("native-ar", PendingFacts::NativeArchive);
+        }
+        PreparationResult::Pending => return refuse("native archive facts pending"),
+        PreparationResult::Refused(reason) => return refuse(&reason),
+    };
+    let key = digest_key(&prepared.key.action_key);
+    // Unlike ordinary local compiler capture, native publication validates
+    // the entire result against daemon-owned closed execution. Project code
+    // cannot turn its own completion report into trusted archive evidence.
+    match live.lane.decide_native_archive(prepared) {
+        NativeDecision::Hit(pending) => Decided::Hit {
+            reply: json!({"kind":"rustc-decision", "decision":"hit", "action_key":key,
+                "capture_protocol":1, "compiler_skip_authorized":false})
+            .to_string(),
+            pending: Box::new(PendingResult::Native(pending)),
+            metadata: false,
+        },
+        NativeDecision::Execute(attempt) => {
+            let reply = json!({"kind":"rustc-decision", "decision":"execute", "action_key":key,
+                "attempt":attempt.attempt_hex(), "env":attempt.execution_env(), "capture_protocol":1,
+                "compiler_skip_authorized":false}).to_string();
+            Decided::Execute {
+                reply,
+                attempt: Box::new(CompletionAttempt::Native(attempt)),
+            }
+        }
+        NativeDecision::InFlight if may_wait => Decided::Reply(
+            json!({
+                "kind":"rustc-decision", "decision":"wait", "action_key":key, "reason":"in-flight",
+                "compiler_skip_authorized":false, "materialization_started":false,
+            })
+            .to_string(),
+        ),
+        NativeDecision::InFlight => refuse("native archive is already in flight"),
+        NativeDecision::PassThrough(reason) => refuse(&reason),
+    }
+}
+
 fn decision_reply(
     decision: LiveDecision,
     key_text: &str,
@@ -980,7 +1166,7 @@ fn decision_reply(
             }
             Decided::Hit {
                 reply: reply.to_string(),
-                pending: Box::new(pending),
+                pending: Box::new(PendingResult::Rustc(pending)),
                 metadata,
             }
         }
@@ -1026,7 +1212,7 @@ fn decision_reply(
             .to_string();
             Decided::Execute {
                 reply,
-                attempt: Box::new(attempt),
+                attempt: Box::new(CompletionAttempt::Rustc(attempt)),
             }
         }
         LiveDecision::InFlight if wait_for_inflight => {
@@ -1064,14 +1250,14 @@ fn decision_reply(
 /// the compiler; every other answer is given after the synchronous install
 /// returned, so no writer remains behind it. Metadata exposure additionally
 /// prohibits fallback even when the writer has returned.
-pub(super) fn install(live: &LiveEdge, pending: Box<PendingServe>) -> String {
+pub(super) fn install(live: &LiveEdge, pending: Box<PendingResult>) -> String {
     let key_text = digest_key(pending.action_key());
     installed_reply(live, &key_text, pending.install())
 }
 
 pub(super) fn install_with_metadata(
     live: &LiveEdge,
-    pending: Box<PendingServe>,
+    pending: Box<PendingResult>,
     callback: impl FnMut(&[u8]) -> Result<(), String>,
 ) -> String {
     let key_text = digest_key(pending.action_key());
@@ -1111,6 +1297,16 @@ fn installed_reply(live: &LiveEdge, key_text: &str, result: InstallResult) -> St
                 "action_key":key_text, "reason":reason,
                 "compiler_skip_authorized":false, "writer_returned":true,
                 "metadata_exposed":true,
+            })
+            .to_string()
+        }
+        InstallResult::OutputExposedFault(reason) => {
+            log("serve-failed", &[("key", key_text), ("reason", &reason)]);
+            json!({
+                "kind":"rustc-decision", "decision":"serve-failed",
+                "action_key":key_text, "reason":reason,
+                "compiler_skip_authorized":false, "writer_returned":true,
+                "output_exposed":true,
             })
             .to_string()
         }
@@ -1211,7 +1407,7 @@ async fn acknowledge_capture(
 pub(super) async fn complete_on_lane(
     lane: &super::Limit,
     live: Arc<LiveEdge>,
-    attempt: Box<LocalAttempt>,
+    attempt: Box<CompletionAttempt>,
     frame: Vec<u8>,
     stream: &mut super::EdgeStream,
 ) -> String {
@@ -1292,6 +1488,58 @@ pub(super) async fn complete_on_lane(
 #[cfg(test)]
 mod completion_capture_tests {
     use super::*;
+
+    #[test]
+    fn native_archive_requires_output_exposure_aware_protocol_before_admission() {
+        let live = LiveEdge::new(LiveDependencyLane::new(Arc::new(
+            crate::coord::live::CoordLive::new(),
+        )));
+        let request = json!({"kind":"native-request", "tool":"ar", "argv":["/__rabs/toolchain/bin/ar"],
+            "cwd":"/__rabs/workspace", "env":[]});
+        for protocol in [
+            None,
+            Some(json!(0)),
+            Some(json!(2)),
+            Some(json!("1")),
+            Some(json!(1.0)),
+            Some(json!(true)),
+        ] {
+            let mut frame = request.clone();
+            if let Some(protocol) = protocol {
+                frame["native_protocol"] = protocol;
+            }
+            let Decided::Reply(reply) = decide(&live, &frame) else {
+                panic!("legacy native peer acquired work");
+            };
+            let reply: Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(reply["reason"], "native-protocol-required");
+            assert_eq!(reply["compiler_skip_authorized"], false);
+        }
+        let mut modern = request;
+        modern["native_protocol"] = json!(1);
+        let Decided::Reply(reply) = decide(&live, &modern) else {
+            panic!("ordinary edge acquired native work");
+        };
+        assert!(reply.contains("prepared Cargo operation"));
+    }
+
+    #[test]
+    fn native_archive_installed_failure_never_advertises_safe_fallback() {
+        let live = LiveEdge::new(LiveDependencyLane::new(Arc::new(
+            crate::coord::live::CoordLive::new(),
+        )));
+        let reply: Value = serde_json::from_str(&installed_reply(
+            &live,
+            "native-action",
+            InstallResult::OutputExposedFault("archive already installed".into()),
+        ))
+        .unwrap();
+        assert_eq!(reply["decision"], "serve-failed");
+        assert_eq!(reply["writer_returned"], true);
+        assert_eq!(reply["output_exposed"], true);
+        assert_eq!(reply["compiler_skip_authorized"], false);
+        assert!(reply.get("metadata_exposed").is_none());
+    }
 
     #[test]
     fn completion_requires_version_exact_identity_and_bounded_valid_hex() {

@@ -1952,10 +1952,69 @@ is isolated, so these commands cannot rely on external services. These runtime
 constraints apply to doctests too, and
 failures retain Cargo's status rather than retrying outside the namespace.
 The build sees neither the persistent CAS nor the ordinary daemon endpoint.
-Its scoped endpoint accepts rustc requests only and refuses status, generic
+Its scoped endpoint accepts rustc requests and explicitly enabled native archive
+requests, and refuses status, generic
 serving, prepared-job and administrative messages. Logical compiler paths are
 translated to backing files only through the coordinator's retained mount
 capability; a wrapper-supplied path or environment flag cannot construct one.
+
+### Cache deterministic native archives
+
+A local canonical profile can opt into the native archive lane by selecting an
+ordinary `ar` or `llvm-ar` executable already present in its captured toolchain:
+
+```json
+"native_archive": "lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-ar"
+```
+
+`"native_archive": "bin/ar"` and `"native_archive": "bin/llvm-ar"` also work
+when those ordinary executable members exist in the selected SDK. This setting
+is accepted by the local `rabs-cargo`/`cargo rabs` frontend and direct or shared
+local canonical driver. It does not install an archiver or select an ambient
+host program. The driver retains a second entrypoint for the exact captured
+wrapper, sets `AR` to `/__rabs/home/control/rabs-ar`, and separately binds the
+real tool to its immutable SDK. Conflicting `AR`, target-specific `AR_*`,
+`HOST_AR` and `TARGET_AR` profile environment overrides are refused. Ordinary
+`ARFLAGS` and C/C++ compiler settings retain their values.
+
+This first native class accepts explicit `rcsD`, `crsD` or `cqD` creation, optionally
+with a leading `-`, into an initially absent archive below `/__rabs/out/cargo`.
+Inputs must be explicit ordinary non-LTO ELF object files in the retained
+workspace, Cargo-home or target namespaces. The key includes their exact bytes
+and argument order, the complete presented environment, working directory,
+selected SDK, observed runtime and destination absence. Object capture is
+bounded to 64 MiB in total and the archive to 256 MiB.
+
+The fresh `cqD` form covers the deterministic first archive batch used by
+`cc-rs`. Subsequent batches that append to an existing archive and the separate
+`sD` indexing command execute normally. Thus a hit can reuse that first archive
+without changing the build script's later indexing or append behavior.
+
+On a miss, the wrapper executes the original command with its original argument
+bytes and stream behavior. Before publishing, the coordinator independently
+executes the captured archiver in a closed namespace containing the exact
+object inputs and retained runtime, with fresh private outputs. It compares
+the complete archive, including its symbol table, and stderr with the original
+result; both executions must succeed without stdout. This independent proof
+is required even when a build script can send requests to the operation's
+socket. Publication still requires the wrapper's matching output-custody
+acknowledgment. Eligible hits use the existing verified output installer and
+then authorize the wrapper to skip the archive command. Native archives earn
+their own verification samples and class-wide quarantine; Rust compiler
+evidence cannot qualify this class.
+
+Native protocol 1 requires matching wrapper support for terminal output
+exposure. If verification fails after a cached archive was installed, the
+wrapper exits with failure instead of appending the original command's objects
+to that archive. A wrapper without this protocol is declined before admission.
+If another archive appears before installation, atomic no-replace installation
+preserves it and leaves the original archiver available to run.
+
+Unsupported forms run the original archiver. These include existing-archive
+updates, standalone indexing, thin archives, response files,
+plugins and MRI scripts. Build scripts and C/C++ compilation still execute;
+this lane does not establish header closure or replay a parent build-script
+result. Omit `native_archive` to preserve the existing archiver selection.
 
 ### Select native source preparation
 

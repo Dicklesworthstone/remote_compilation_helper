@@ -7,11 +7,14 @@
 //! The original caller is checked between bounded I/O slices as well as before
 //! the ACK: cancellation cannot strand a wrapper behind a stalled capture peer.
 
-use super::{ConsultStream, MAX_REPLY_BYTES, json_string, reply_json};
+use super::{ConsultStream, InvocationKind, MAX_REPLY_BYTES, json_string, reply_json};
 use std::io::{self, BufRead, BufReader, Write};
 use std::time::{Duration, Instant};
 
 const DEFAULT_WAIT_MS: u64 = 10_000;
+// Native publication independently executes the captured archiver under a
+// 15-second process bound. Keep output custody through that proof and hashing.
+const NATIVE_WAIT_MS: u64 = 30_000;
 const MAX_WAIT_MS: u64 = 60_000;
 const MAX_CAPTURE_ID_BYTES: usize = 160;
 const OWNER_POLL: Duration = Duration::from_millis(100);
@@ -23,11 +26,15 @@ pub(super) fn supported(reply: &reply_json::Value) -> bool {
     )
 }
 
-fn wait_budget(value: Option<&str>) -> Duration {
+fn wait_budget(kind: InvocationKind, value: Option<&str>) -> Duration {
+    let default = match kind {
+        InvocationKind::Rustc => DEFAULT_WAIT_MS,
+        InvocationKind::NativeArchive => NATIVE_WAIT_MS,
+    };
     Duration::from_millis(
         value
             .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(DEFAULT_WAIT_MS)
+            .unwrap_or(default)
             .min(MAX_WAIT_MS),
     )
 }
@@ -154,6 +161,7 @@ fn read_owned_receipt(
 /// `owned` rechecks the original caller throughout I/O and before consent.
 /// No error here can run a compiler or change the compiler's observed status.
 pub(super) fn finish(
+    kind: InvocationKind,
     session: &mut BufReader<ConsultStream>,
     attempt: &str,
     report: &str,
@@ -164,7 +172,7 @@ pub(super) fn finish(
         session,
         attempt,
         report,
-        wait_budget(setting.as_deref()),
+        wait_budget(kind, setting.as_deref()),
         owned,
     )
 }
@@ -255,14 +263,42 @@ mod tests {
 
     #[test]
     fn capture_wait_is_bounded_and_can_disable_cache_population() {
-        assert_eq!(wait_budget(None), Duration::from_secs(10));
-        assert_eq!(wait_budget(Some("0")), Duration::ZERO);
-        assert_eq!(wait_budget(Some("25")), Duration::from_millis(25));
         assert_eq!(
-            wait_budget(Some("18446744073709551615")),
+            wait_budget(InvocationKind::Rustc, None),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            wait_budget(InvocationKind::Rustc, Some("0")),
+            Duration::ZERO
+        );
+        assert_eq!(
+            wait_budget(InvocationKind::Rustc, Some("25")),
+            Duration::from_millis(25)
+        );
+        assert_eq!(
+            wait_budget(InvocationKind::Rustc, Some("18446744073709551615")),
             Duration::from_secs(60)
         );
-        assert_eq!(wait_budget(Some("invalid")), Duration::from_secs(10));
+        assert_eq!(
+            wait_budget(InvocationKind::Rustc, Some("invalid")),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            wait_budget(InvocationKind::NativeArchive, None),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            wait_budget(InvocationKind::NativeArchive, Some("invalid")),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            wait_budget(InvocationKind::NativeArchive, Some("0")),
+            Duration::ZERO
+        );
+        assert_eq!(
+            wait_budget(InvocationKind::NativeArchive, Some("90000")),
+            Duration::from_secs(60)
+        );
     }
 
     #[test]

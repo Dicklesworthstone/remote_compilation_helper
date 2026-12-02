@@ -77,6 +77,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub mod canonical;
+pub(crate) mod native_archive;
 pub mod remote;
 pub(crate) use remote::QualifiedImmutableDependencyLeaf;
 
@@ -518,6 +519,9 @@ pub enum InstallResult {
     /// Metadata was installed for early notification. Cargo may have started
     /// consumers, so even a settled writer must never authorize local fallback.
     ExposedFault(String),
+    /// A native archive was installed. Retrying a quick-append invocation
+    /// would append its members again, so settled output exposure is terminal.
+    OutputExposedFault(String),
 }
 
 fn install_fault(reason: String, metadata_exposed: bool) -> InstallResult {
@@ -1061,13 +1065,8 @@ fn put_small_metadata(
         // The store lock spans both pack publication and all member locations.
         // Capture pins protect members; their current backing dependency is
         // part of every GC snapshot before this lock can be released.
-        store_small_blobs_packed(
-            cas.layout(),
-            &mut *store,
-            &pending,
-            DurabilityPolicy::FULL,
-        )
-        .map_err(|error| format!("pack small metadata: {error:?}"))?;
+        store_small_blobs_packed(cas.layout(), &mut *store, &pending, DurabilityPolicy::FULL)
+            .map_err(|error| format!("pack small metadata: {error:?}"))?;
     } else if let Some((id, bytes)) = pending.pop() {
         put_if_absent(
             cas.layout(),

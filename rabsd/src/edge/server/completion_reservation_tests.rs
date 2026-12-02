@@ -2,16 +2,16 @@
 //! state and Unix sockets. Only toolchain probes and compiled artifact bytes
 //! are fixtures; these are not executions of Cargo or rustc.
 
-use super::super::rustc_request::{Decided, LiveEdge, PublicationPause, complete_on_lane, decide};
+use super::super::rustc_request::{
+    CompletionAttempt, Decided, LiveEdge, PublicationPause, complete_on_lane, decide,
+};
 use super::super::{
     CanonicalActivity, EdgeLimits, EdgeServices, EdgeStream, FRAME_READ_BUFFER_BYTES,
     LIVE_DECISION_WORKERS, MATERIALIZATION_WORKERS, accept_loop, endpoint, handle_connection,
 };
 use super::{Limit, OwnedWork};
 use crate::coord::live::CoordLive;
-use crate::coord::live_dependency::{
-    CompletionOutcome, CompletionReport, LiveDependencyLane, LocalAttempt,
-};
+use crate::coord::live_dependency::{CompletionOutcome, CompletionReport, LiveDependencyLane};
 use crate::janitor::store::{LiveCas, mount_and_reconcile};
 use asupersync::net::unix::UnixListener;
 use asupersync::runtime::RuntimeBuilder;
@@ -102,7 +102,7 @@ impl Fixture {
         }
     }
 
-    fn begin(&self) -> (Box<LocalAttempt>, String) {
+    fn begin(&self) -> (Box<CompletionAttempt>, String) {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             match decide(&self.live, &self.request) {
@@ -136,7 +136,7 @@ impl Fixture {
         .unwrap();
     }
 
-    fn report(attempt: &LocalAttempt) -> Vec<u8> {
+    fn report(attempt: &CompletionAttempt) -> Vec<u8> {
         json!({
             "kind":"rustc-complete", "capture_protocol":1, "attempt":attempt.attempt_hex(),
             "exit_code":0, "signal":null, "stdout_hex":"", "stderr_hex":"",

@@ -1512,6 +1512,55 @@ fn remote_execution_retains_explicit_input_and_local_presentation() {
 }
 
 #[test]
+fn native_archive_selection_reaches_the_local_driver_without_rewriting_environment() {
+    let fixture = Fixture::new();
+    let original = fs::read(&fixture.local).unwrap();
+    rewrite_json(&fixture.local, |profile| {
+        profile["native_archive"] = json!("lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-ar");
+        profile["env"]["ARFLAGS"] = json!("D");
+    });
+    let selected = fs::read(&fixture.local).unwrap();
+    assert_ne!(original, selected);
+    let report = fixture.handed_off(fixture.command(false).arg("build").output().unwrap());
+    assert_eq!(
+        report["profile"]["native_archive"],
+        "lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-ar"
+    );
+    assert_eq!(report["profile"]["env"]["ARFLAGS"], "D");
+    assert!(report["profile"]["env"].get("AR").is_none());
+    assert!(report["profile"]["env"].get("RABS_REAL_AR").is_none());
+    assert_eq!(fs::read(&fixture.local).unwrap(), selected);
+}
+
+#[test]
+fn native_archive_invalid_selection_and_overrides_are_refused_before_handoff() {
+    for member in [
+        json!(true),
+        json!("/usr/bin/ar"),
+        json!("bin/../bin/ar"),
+        json!("bin/clang"),
+    ] {
+        let fixture = Fixture::new();
+        rewrite_json(&fixture.local, |profile| profile["native_archive"] = member);
+        assert!(
+            fixture
+                .refused(fixture.command(false).arg("build").output().unwrap())
+                .contains("native_archive")
+        );
+    }
+    for name in ["AR", "AR_aarch64_unknown_linux_gnu", "HOST_AR", "TARGET_AR"] {
+        let fixture = Fixture::new();
+        rewrite_json(&fixture.local, |profile| {
+            profile["native_archive"] = json!("bin/llvm-ar");
+            profile["env"][name] = json!("private-archive-override");
+        });
+        let reason = fixture.refused(fixture.command(false).arg("build").output().unwrap());
+        assert!(reason.contains("archiver override"));
+        assert!(!reason.contains("private-archive-override"));
+    }
+}
+
+#[test]
 fn service_and_remote_execution_refuse_implicit_or_inherited_stdin_before_handoff() {
     for remote in [false, true] {
         for (command, explicit) in [

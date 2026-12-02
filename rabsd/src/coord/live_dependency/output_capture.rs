@@ -219,6 +219,21 @@ impl StagedCapture {
             digest: self.staged.digest.clone(),
         }
     }
+
+    /// Native archive actions must validate the privately retained bytes too.
+    /// An `.a` filename or successful archiver exit is not a closure proof.
+    pub(super) fn require_closed_archive(&self) -> Result<(), String> {
+        self.staged.verify().map_err(|error| error.to_string())?;
+        let file = open_observed(
+            &self.staged.stage,
+            self.staged.stage_sig,
+            self.staged.stage_sig.size(),
+        )
+        .map_err(|error| error.to_string())?;
+        rabs_sandbox::native_archive::validate_rlib_native_closure_file(&file)
+            .map_err(|error| error.to_string())?;
+        self.staged.verify().map_err(|error| error.to_string())
+    }
 }
 
 /// Copy, hash and validate one compiler output without touching the CAS,

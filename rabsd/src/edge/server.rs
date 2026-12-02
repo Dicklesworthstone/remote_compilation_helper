@@ -716,12 +716,14 @@ async fn handle_connection(
         let reply = match serde_json::from_slice::<serde_json::Value>(&frame) {
             Ok(value)
                 if canonical_only
-                    && value.get("kind").and_then(|kind| kind.as_str())
-                        != Some("rustc-request") =>
+                    && !matches!(
+                        value.get("kind").and_then(|kind| kind.as_str()),
+                        Some("rustc-request" | "native-request")
+                    ) =>
             {
                 refusal(
                     "canonical-build-socket",
-                    "this operation grants only canonical rustc requests",
+                    "this operation grants only canonical compiler and selected native requests",
                 )
             }
             Ok(value) if value.get("kind").and_then(|k| k.as_str()) == Some("status") => {
@@ -809,7 +811,12 @@ async fn handle_connection(
             Ok(value) if value.get("kind").and_then(|k| k.as_str()) == Some("serve") => {
                 serve_on_lane(&limits.materialization, coord.clone(), value).await
             }
-            Ok(value) if value.get("kind").and_then(|k| k.as_str()) == Some("rustc-request") => {
+            Ok(value)
+                if matches!(
+                    value.get("kind").and_then(|k| k.as_str()),
+                    Some("rustc-request" | "native-request")
+                ) =>
+            {
                 let may_wait = value
                     .get("wait_for_inflight")
                     .and_then(serde_json::Value::as_bool)
@@ -818,6 +825,8 @@ async fn handle_connection(
                     Some(live) => {
                         backpressure::decide(&limits.live, std::sync::Arc::clone(live), value).await
                     }
+                    None if value.get("kind").and_then(|kind| kind.as_str()) == Some("native-request") =>
+                        Ok(rustc_request::Decided::Reply("{\"kind\":\"rustc-decision\",\"decision\":\"pass-through\",\"reason\":\"native lane unavailable\",\"compiler_skip_authorized\":false}".into())),
                     None => Ok(rustc_request::shadow_observation(&value).map_or_else(
                         || {
                             rustc_request::Decided::Reply(

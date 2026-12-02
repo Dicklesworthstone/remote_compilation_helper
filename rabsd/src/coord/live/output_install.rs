@@ -33,6 +33,7 @@ pub(super) struct PreparedOutputs {
     dep_info: BTreeMap<PathBuf, DerivedDepInfo>,
     freshness: SystemTime,
     action_key: String,
+    require_absent: bool,
 }
 
 fn preparation(path: &Path, reason: impl ToString) -> ServeError {
@@ -45,6 +46,7 @@ fn preparation(path: &Path, reason: impl ToString) -> ServeError {
 fn expected_paths(expected: &ExpectedOutputs) -> Option<&BTreeSet<String>> {
     match expected {
         ExpectedOutputs::Exactly(paths)
+        | ExpectedOutputs::NewExactly(paths)
         | ExpectedOutputs::WithDepInfo { paths, .. }
         | ExpectedOutputs::CanonicalCargo { paths, .. } => Some(paths),
         ExpectedOutputs::WhateverWasCommitted => None,
@@ -513,6 +515,7 @@ pub(super) fn prepare(
         dep_info,
         freshness,
         action_key: digest_key(&manifest.action_key),
+        require_absent: matches!(expected, ExpectedOutputs::NewExactly(_)),
     }))
 }
 
@@ -634,7 +637,12 @@ fn install_prepared_observed(
     prepared: PreparedActionOutputs,
     notice: &mut impl FnMut(&serde_json::Value),
 ) -> Result<Vec<PathBuf>, ServeError> {
-    let receipt = prepared.install(store).map_err(ServeError::Materialize)?;
+    let receipt = if plan.require_absent {
+        prepared.install_new(store)
+    } else {
+        prepared.install(store)
+    }
+    .map_err(ServeError::Materialize)?;
     for output in &receipt.installed {
         let destination = &output.destination;
         let Some(derived) = plan.dep_info.get(destination) else {

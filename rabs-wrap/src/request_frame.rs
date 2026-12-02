@@ -73,7 +73,7 @@ where
     let mut frame = String::from(match (kind, live) {
         (InvocationKind::Rustc, true) => "{\"kind\":\"rustc-request\",\"argv\":[",
         (InvocationKind::NativeArchive, true) => {
-            "{\"kind\":\"native-request\",\"tool\":\"ar\",\"argv\":["
+            "{\"kind\":\"native-request\",\"native_protocol\":1,\"tool\":\"ar\",\"argv\":["
         }
         (_, false) => "{\"kind\":\"consult\",\"argv\":[",
     });
@@ -232,6 +232,8 @@ mod tests {
             frame.get("tool").and_then(reply_json::Value::as_str),
             Some("ar")
         );
+        assert!(matches!(frame.get("native_protocol"),
+            Some(reply_json::Value::Number(version)) if version == "1"));
         assert_eq!(
             frame
                 .get("wait_for_inflight")

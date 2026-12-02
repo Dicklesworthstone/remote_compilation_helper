@@ -312,6 +312,13 @@ fn installed_reply(live: Arc<LiveEdge>, key: &str, result: InstallResult) -> Str
             "metadata_exposed":true,
         })
         .to_string(),
+        InstallResult::OutputExposedFault(reason) => json!({
+            "kind":"rustc-decision", "decision":"remote-failed", "remote_protocol":1,
+            "action_key":key, "reason":reason, "execution_finished":true,
+            "writer_returned":true, "compiler_skip_authorized":false,
+            "output_exposed":true,
+        })
+        .to_string(),
     }
 }
 

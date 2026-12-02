@@ -89,6 +89,7 @@ const RUSTC: &str = "/__rabs/toolchain/bin/rustc";
 const RUSTDOC: &str = "/__rabs/toolchain/bin/rustdoc";
 const TARGET: &str = "/__rabs/out/cargo";
 const WRAPPER: &str = "/__rabs/home/control/rabs-wrap";
+const ARCHIVE_WRAPPER: &str = "/__rabs/home/control/rabs-ar";
 const SOCKET: &str = "/__rabs/home/control/rustc.sock";
 const MAX_GRAPH_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -162,6 +163,10 @@ struct Profile {
     state_root: PathBuf,
     operation_root: PathBuf,
     wrapper: PathBuf,
+    /// Opt into native archive caching with an ordinary executable member of
+    /// the captured toolchain, for example bin/llvm-ar. Omission preserves the
+    /// project's existing archiver selection.
+    native_archive: Option<String>,
     /// A persistent coordinator can own several independent canonical builds.
     /// This socket stays outside the compiler namespace.
     service_socket: Option<PathBuf>,
@@ -1250,6 +1255,7 @@ impl Profile {
     /// Cargo planning and execution. CommandContext owns identifier, value and
     /// aggregate bounds, including the additional driver-owned entries.
     fn command_environment(&self) -> io::Result<Vec<(String, String)>> {
+        self.native_archive_program()?;
         require(
             !self.env.keys().any(|name| {
                 matches!(
@@ -1294,6 +1300,29 @@ impl Profile {
         )
         .map_err(|error| invalid(error.to_string()))?;
         Ok(context.environment().to_vec())
+    }
+
+    fn native_archive_program(&self) -> io::Result<Option<String>> {
+        let Some(member) = &self.native_archive else {
+            return Ok(None);
+        };
+        require(
+            relative_member(member)
+                && matches!(
+                    Path::new(member).file_name().and_then(|name| name.to_str()),
+                    Some("ar" | "llvm-ar")
+                ),
+            "native_archive must name an ordinary relative ar or llvm-ar member of the captured toolchain",
+        )?;
+        require(
+            !self.env.keys().any(|name| {
+                name == "AR"
+                    || name.starts_with("AR_")
+                    || matches!(name.as_str(), "HOST_AR" | "TARGET_AR")
+            }),
+            "native_archive cannot be combined with an env archiver override",
+        )?;
+        Ok(Some(format!("/__rabs/toolchain/{member}")))
     }
 
     fn source_specification(&self) -> io::Result<Value> {
@@ -1948,6 +1977,14 @@ fn run_operation_owned(
         (TARGET.into(), target_root.clone()),
         ("/__rabs/home".into(), home_root.clone()),
     ])?;
+    let native_archive = profile.native_archive_program()?;
+    let paths = if let Some(program) = &native_archive {
+        paths
+            .with_native_archive_tool(program)
+            .map_err(io::Error::other)?
+    } else {
+        paths
+    };
     if profile.command == CompilationCommand::Clippy {
         for program in [CARGO_CLIPPY, CLIPPY_DRIVER] {
             let physical = paths
@@ -2057,6 +2094,11 @@ fn run_operation_owned(
     let control = home_root.join("control");
     create_private(&control)?;
     capture_wrapper(&profile.wrapper, &control.join("rabs-wrap"))?;
+    if native_archive.is_some() {
+        // Read the authenticated copy, not the mutable operator pathname a
+        // second time. Both entrypoints therefore retain identical bytes.
+        capture_wrapper(&control.join("rabs-wrap"), &control.join("rabs-ar"))?;
+    }
     // Planning ran without an endpoint. Bind the retained wrapper and complete
     // execution environment before selecting private state for this command.
     spec.env.extend([
@@ -2067,6 +2109,12 @@ fn run_operation_owned(
             "/__rabs/cargo-home/.rabs-breaker".into(),
         ),
     ]);
+    if let Some(program) = &native_archive {
+        spec.env.extend([
+            ("AR".into(), ARCHIVE_WRAPPER.into()),
+            ("RABS_REAL_AR".into(), program.clone()),
+        ]);
+    }
     let mut private_target_state = if profile.target_cache.is_some() {
         "cold"
     } else {
@@ -2150,6 +2198,13 @@ fn run_operation_owned(
     let paths = paths
         .with_workspace_units(graph.workspace_units(), profile.selection.as_ref())
         .map_err(io::Error::other)?;
+    let paths = if let Some(program) = &native_archive {
+        paths
+            .with_native_archive_tool(program)
+            .map_err(io::Error::other)?
+    } else {
+        paths
+    };
     let paths = if graph.requires_closed_dependency_execution() {
         paths
             .require_closed_dependency_execution()
@@ -3321,6 +3376,65 @@ mod tests {
             "state_root":"/state", "operation_root":"/operations", "wrapper":"/bin/rabs-wrap"
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn native_archive_profile_selects_only_an_explicit_captured_archive_program() {
+        let mut profile = application_environment_profile();
+        assert_eq!(profile.native_archive_program().unwrap(), None);
+        for member in [
+            "bin/ar",
+            "bin/llvm-ar",
+            "lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-ar",
+        ] {
+            profile.native_archive = Some(member.into());
+            assert_eq!(
+                profile.native_archive_program().unwrap(),
+                Some(format!("/__rabs/toolchain/{member}"))
+            );
+            assert!(profile.validate_logical().is_ok());
+        }
+        for member in [
+            "",
+            "ar/../ar",
+            "/usr/bin/ar",
+            "bin//ar",
+            "bin/./ar",
+            "bin/clang",
+            "bin/ar\0",
+        ] {
+            profile.native_archive = Some(member.into());
+            let failure = profile.validate_logical().unwrap_err().to_string();
+            assert!(
+                failure.contains("native_archive must name"),
+                "{member:?}: {failure}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_archive_profile_refuses_conflicting_archiver_selection_without_values() {
+        let mut profile = application_environment_profile();
+        profile.native_archive = Some("bin/llvm-ar".into());
+        for name in [
+            "AR",
+            "HOST_AR",
+            "TARGET_AR",
+            "AR_x86_64_unknown_linux_gnu",
+            "AR_x86_64-unknown-linux-gnu",
+        ] {
+            profile.env.insert(name.into(), "must-never-appear".into());
+            let failure = profile.validate_logical().unwrap_err().to_string();
+            assert!(failure.contains("archiver override"), "{name}: {failure}");
+            assert!(!failure.contains("must-never-appear"));
+            profile.env.remove(name);
+        }
+        profile.env.insert("ARFLAGS".into(), "D".into());
+        profile.env.insert("CC".into(), "/usr/bin/cc".into());
+        assert!(profile.validate_logical().is_ok());
+        profile.native_archive = None;
+        profile.env.insert("AR".into(), "/usr/bin/ar".into());
+        assert!(profile.validate_logical().is_ok());
     }
 
     #[test]

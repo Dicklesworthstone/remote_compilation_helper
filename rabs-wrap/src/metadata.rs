@@ -116,6 +116,17 @@ pub(super) fn exposure_flag(reply: &Value) -> Option<bool> {
     }
 }
 
+/// A native archive cannot be retried after output installation: an append
+/// invocation would consume the just-installed archive as a new input. Keep
+/// this separate from metadata-prefix exposure and reject ambiguous receipts.
+pub(super) fn output_exposure_flag(reply: &Value) -> Option<bool> {
+    if contains(reply, "output_exposed") {
+        reply.get("output_exposed").and_then(Value::as_bool)
+    } else {
+        Some(false)
+    }
+}
+
 fn check_live(deadline: Instant, owned: &impl Fn() -> bool) -> io::Result<()> {
     if !owned() {
         return Err(io::Error::other("original compiler caller disappeared"));
@@ -564,6 +575,10 @@ mod tests {
             r#""metadata_exposed":true"#,
             r#""metadata_exposed":"false""#,
             r#""metadata_exposed":false,"metadata_exposed":false"#,
+            r#""output_exposed":true"#,
+            r#""output_exposed":"false""#,
+            r#""output_exposed":false,"output_exposed":false"#,
+            r#""metadata_exposed":false,"output_exposed":true"#,
         ] {
             let line = format!(
                 "{{\"kind\":\"rustc-decision\",\"decision\":\"serve-failed\",\"writer_returned\":true,{fields}}}"

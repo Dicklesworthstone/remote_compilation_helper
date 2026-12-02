@@ -11,10 +11,11 @@ use handshake::Exchange;
 pub(super) use handshake::{Identity, accepts_capture};
 
 use super::liveness::{OwnedWork, Permit, WorkError};
+use super::rustc_request::PendingResult;
 use super::rustc_request::{self, LiveEdge};
 use super::{EdgeStream, FRAME_IO_BUDGET, read_frame, write_frame};
+use crate::coord::live_dependency::MAX_TRANSCRIPT_BYTES;
 use crate::coord::live_dependency::remote::PendingRemoteInstall;
-use crate::coord::live_dependency::{MAX_TRANSCRIPT_BYTES, PendingServe};
 use serde_json::json;
 use std::future::{Future, poll_fn};
 use std::sync::Arc;
@@ -89,7 +90,7 @@ enum Event {
 pub(super) async fn install(
     permit: Permit,
     live: Arc<LiveEdge>,
-    pending: Box<PendingServe>,
+    pending: Box<PendingResult>,
     metadata: Option<Identity>,
     stream: &mut EdgeStream,
 ) -> Option<String> {

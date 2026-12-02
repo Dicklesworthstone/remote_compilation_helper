@@ -58,6 +58,7 @@ pub struct CanonicalPaths {
     _owner: Arc<tempfile::TempDir>,
     shared_toolchain: Option<Arc<RetainedToolchain>>,
     mounts: Vec<Mount>,
+    native_archive_tool: Option<String>,
     closed_dependency_execution_required: bool,
     workspace_units: Vec<CompilationUnit>,
     workspace_tests_selected: bool,
@@ -340,6 +341,7 @@ impl CanonicalPaths {
             received_toolchain,
             captured_toolchain: None,
             mounts,
+            native_archive_tool: None,
             closed_dependency_execution_required: false,
             workspace_units: Vec::new(),
             workspace_tests_selected: false,
@@ -392,6 +394,43 @@ impl CanonicalPaths {
 
     pub(crate) fn captured_toolchain(&self) -> Option<&Arc<PreparedToolchain>> {
         self.captured_toolchain.as_ref()
+    }
+
+    /// Select one archive program from the retained SDK before exposing this
+    /// capability to project code. Wrapper argv and environment cannot opt an
+    /// operation into native publication or choose a different host program.
+    pub(crate) fn with_native_archive_tool(
+        mut self: Arc<Self>,
+        program: &str,
+    ) -> Result<Arc<Self>, String> {
+        let path = Path::new(program);
+        if !ordinary_absolute(path)
+            || !path.starts_with("/__rabs/toolchain")
+            || !matches!(
+                path.file_name().and_then(|name| name.to_str()),
+                Some("ar" | "llvm-ar")
+            )
+        {
+            return Err(
+                "native archive program must be ar or llvm-ar in the captured toolchain".into(),
+            );
+        }
+        let metadata =
+            std::fs::symlink_metadata(self.physical(path)?).map_err(|error| error.to_string())?;
+        if !metadata.is_file() || metadata.mode() & 0o111 == 0 {
+            return Err("native archive program must be an ordinary captured executable".into());
+        }
+        let paths = Arc::get_mut(&mut self)
+            .ok_or("native archive program must be bound before sharing its capability")?;
+        if paths.native_archive_tool.is_some() {
+            return Err("native archive program is already bound".into());
+        }
+        paths.native_archive_tool = Some(program.to_owned());
+        Ok(self)
+    }
+
+    pub(crate) fn native_archive_tool(&self) -> Option<&str> {
+        self.native_archive_tool.as_deref()
     }
 
     /// Recheck the exact compiler image and, for a reused remote SDK, its
@@ -979,6 +1018,77 @@ mod tests {
             .collect();
         let paths = CanonicalPaths::new(Arc::clone(&owner), mappings).unwrap();
         (owner, paths)
+    }
+
+    #[test]
+    fn native_archive_capability_requires_an_unshared_captured_executable() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let (owner, paths) = fixture();
+        let bin = owner.path().join("2/bin");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::write(bin.join("ar"), b"captured archive executable").unwrap();
+        std::fs::set_permissions(bin.join("ar"), std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert_eq!(paths.native_archive_tool(), None);
+        for program in [
+            "/usr/bin/ar",
+            "/__rabs/toolchain/bin/../bin/ar",
+            "/__rabs/toolchain/bin/cc",
+            "/__rabs/toolchain/bin/missing/ar",
+        ] {
+            assert!(
+                Arc::clone(&paths)
+                    .with_native_archive_tool(program)
+                    .is_err()
+            );
+        }
+        symlink("ar", bin.join("llvm-ar")).unwrap();
+        assert!(
+            Arc::clone(&paths)
+                .with_native_archive_tool("/__rabs/toolchain/bin/llvm-ar")
+                .is_err()
+        );
+        assert!(
+            Arc::clone(&paths)
+                .with_native_archive_tool("/__rabs/toolchain/bin/ar")
+                .is_err()
+        );
+        let paths = paths
+            .with_native_archive_tool("/__rabs/toolchain/bin/ar")
+            .unwrap();
+        assert_eq!(
+            paths.native_archive_tool(),
+            Some("/__rabs/toolchain/bin/ar")
+        );
+        assert!(
+            paths
+                .with_native_archive_tool("/__rabs/toolchain/bin/ar")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn native_archive_capability_rejects_nonexecutable_or_directory_members() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (owner, paths) = fixture();
+        std::fs::write(owner.path().join("2/ar"), b"not executable").unwrap();
+        std::fs::set_permissions(
+            owner.path().join("2/ar"),
+            std::fs::Permissions::from_mode(0o400),
+        )
+        .unwrap();
+        assert!(
+            Arc::clone(&paths)
+                .with_native_archive_tool("/__rabs/toolchain/ar")
+                .is_err()
+        );
+        std::fs::create_dir(owner.path().join("2/llvm-ar")).unwrap();
+        assert!(
+            paths
+                .with_native_archive_tool("/__rabs/toolchain/llvm-ar")
+                .is_err()
+        );
     }
 
     #[test]
