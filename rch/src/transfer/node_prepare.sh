@@ -17,6 +17,15 @@ if [ "$#" -lt 2 ]; then
 fi
 rch_prepare_runtime=$1
 shift
+rch_prepare_script_fd=0
+if [ "${1-}" = --script-fd-v1 ]; then
+    rch_prepare_script_fd=1
+    shift
+    if [ "$#" -eq 0 ] || ! ( : <&4 ) 2>/dev/null; then
+        printf 'rch: missing prepared workload script; the command was not run\n' >&2
+        exit 121
+    fi
+fi
 rch_prepare_proved=0
 rch_prepare_project=.
 rch_prepare_workspace=0
@@ -31,7 +40,11 @@ rch_prepare_boundary=
 rch_prepare_capture() {
     rch_prepare_output=$(
         {
-            "$@" </dev/null
+            if [ "$rch_prepare_script_fd" = 1 ]; then
+                "$@" </dev/null 4<&-
+            else
+                "$@" </dev/null
+            fi
             rch_prepare_status=$?
             printf 'RCH_PREPARE_STATUS:%s' "$rch_prepare_status"
         } | head -c 256 | od -An -v -tx1
@@ -180,6 +193,9 @@ if [ "$rch_prepare_proved" = 1 ] || [ -e package.json ] || [ -L package.json ] |
         done
         # Binary-only lookup refuses missing project dependencies and ignores
         # package scripts. Yarn supplies PnP and preserves this invocation cwd.
+        if [ "$rch_prepare_script_fd" = 1 ]; then
+            exec 4<&-
+        fi
         exec yarn run --binaries-only tsc "$@"
     fi
     rch_prepare_add_bin() {

@@ -323,6 +323,172 @@ fn rust_generated_workspace_wrapper_preserves_member_context_and_hoisted_tools()
     }
 }
 
+/// Exercise the complete command composition, including prefixes and the
+/// standalone deadline path, with explicit preparation/compiler endpoints.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn large_prepared_commands_preserve_environment_stdio_and_once_only_execution() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let _guard = rch_common::test_guard!();
+    for (kind, program, argument, runtime) in [
+        (CompilationKind::Tsc, "tsc", "--noEmit", "node"),
+        (CompilationKind::BunTest, "bun", "test", "bun"),
+    ] {
+        for (color, timeout, proved, preparation_status) in [
+            (ColorMode::Auto, false, false, "0"),
+            (ColorMode::Always, true, false, "0"),
+            (ColorMode::Never, true, true, "0"),
+            (ColorMode::Always, true, true, "2"),
+        ] {
+            let fixture = tempfile::tempdir().unwrap().keep();
+            let project = fixture.join("project with ' quotes");
+            let tools = fixture.join("worker-tools");
+            let local = project.join("node_modules/.bin");
+            for path in [&tools, &local] {
+                std::fs::create_dir_all(path).unwrap();
+            }
+            std::fs::write(project.join("package.json"), "{}").unwrap();
+            let write_tool = |path: &Path, source: &str| {
+                std::fs::write(path, source).unwrap();
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            };
+            write_tool(
+                &tools.join("rch-wkr"),
+                "#!/bin/sh\nset -eu\n\
+                 [ ! -e /proc/self/fd/4 ] || exit 91\n\
+                 [ \"$NODE_ENV\" = \"$EXPECTED_ENV\" ] || exit 92\n\
+                 [ \"${CARGO_TERM_COLOR-}\" = \"$EXPECTED_COLOR\" ] || exit 93\n\
+                 if IFS= read -r ignored; then exit 94; fi\n\
+                 case \" $* \" in *\" --runtime $EXPECTED_RUNTIME \"*) ;; *) exit 95;; esac\n\
+                 printf 'prepared\\n' >> events\n\
+                 printf 'preparation diagnostic\\n' >&2\n\
+                 case \"$1\" in\n\
+                   prepare) printf 'RCH_PREPARED_NODE_MODULES:0\\n';;\n\
+                   prepare-proof) printf 'RCH_PREPARED_DEPENDENCIES_VERIFIED\\n';;\n\
+                   *) exit 96;;\n\
+                 esac\n\
+                 exit \"$PREPARATION_STATUS\"\n",
+            );
+            write_tool(&tools.join(program), "#!/bin/sh\nexit 97\n");
+            write_tool(
+                &local.join(program),
+                "#!/bin/sh\nset -eu\n\
+                 [ ! -e /proc/self/fd/4 ] || exit 98\n\
+                 [ \"$NODE_ENV\" = \"$EXPECTED_ENV\" ] || exit 99\n\
+                 [ \"${CARGO_TERM_COLOR-}\" = \"$EXPECTED_COLOR\" ] || exit 100\n\
+                 cat > received-stdin\n\
+                 printf '%s\\0' \"$@\" > received-argv\n\
+                 printf 'compiled\\n' >> events\n\
+                 printf 'compiler output\\n'\n\
+                 printf 'compiler diagnostic\\n' >&2\n\
+                 exit 23\n",
+            );
+            let value = "literal $value; 'environment'";
+            let mut pipeline = pipeline(kind, false, WorkerPlatform::Posix)
+                .with_remote_path_override(project.to_str().unwrap())
+                .with_color_mode(color)
+                .with_env_allowlist(vec!["NODE_ENV".to_owned()])
+                .with_env_overrides(HashMap::from([("NODE_ENV".to_owned(), value.to_owned())]))
+                .with_compilation_config(rch_common::CompilationConfig {
+                    external_timeout_enabled: timeout,
+                    bun_timeout_sec: 10,
+                    test_timeout_sec: 10,
+                    remote_build_jobs: RemoteBuildJobs::Off,
+                    ..Default::default()
+                });
+            if proved {
+                pipeline.prepared_dependencies =
+                    Some(prepared_dependencies::PreparedDependencyExecution {
+                        request_digest: "a".repeat(64),
+                        attestation_digest: "b".repeat(64),
+                        workspace_root: None,
+                    });
+            }
+            let opaque = "$(printf expanded) `printf expanded` $HOME 'quoted'\n".repeat(1536);
+            assert!(opaque.len() < 128 * 1024);
+            let quoted = escape(Cow::Borrowed(opaque.as_str()));
+            let workload = format!("{program} {argument} {quoted} {quoted}\n\n");
+            assert!(workload.len() > 128 * 1024);
+            let old_boundary = std::process::Command::new("/bin/sh")
+                .args(["-c", &workload])
+                .spawn()
+                .unwrap_err();
+            assert_eq!(old_boundary.raw_os_error(), Some(7), "{old_boundary}");
+
+            let script = fixture.join("command.sh");
+            std::fs::write(&script, pipeline.build_remote_command(&workload, None)).unwrap();
+            let input = b"binary\0workload\xff\nliteral $HOME `input`\n";
+            let stdin = fixture.join("stdin");
+            std::fs::write(&stdin, input).unwrap();
+            let output = std::process::Command::new("/bin/sh")
+                .arg(&script)
+                .current_dir(&project)
+                .env_clear()
+                .env("PATH", format!("{}:/usr/bin:/bin", tools.display()))
+                .env("HOME", &fixture)
+                .env("RCH_TIMING_SCALE", "1")
+                .env("EXPECTED_ENV", value)
+                .env("EXPECTED_RUNTIME", runtime)
+                .env(
+                    "EXPECTED_COLOR",
+                    match color {
+                        ColorMode::Always => "always",
+                        ColorMode::Never => "never",
+                        ColorMode::Auto => "",
+                    },
+                )
+                .env("PREPARATION_STATUS", preparation_status)
+                .stdin(std::fs::File::open(stdin).unwrap())
+                .output()
+                .unwrap();
+            let events = std::fs::read_to_string(project.join("events")).unwrap();
+            if preparation_status == "0" {
+                assert_eq!(output.status.code(), Some(23), "{output:?}");
+                assert_eq!(events, "prepared\ncompiled\n");
+                assert_eq!(
+                    std::fs::read(project.join("received-stdin")).unwrap(),
+                    input
+                );
+                assert_eq!(
+                    std::fs::read(project.join("received-argv")).unwrap(),
+                    format!("{argument}\0{opaque}\0{opaque}\0").as_bytes()
+                );
+                assert_eq!(output.stdout, b"compiler output\n");
+                assert_eq!(
+                    output.stderr,
+                    b"preparation diagnostic\ncompiler diagnostic\n"
+                );
+            } else {
+                assert_eq!(output.status.code(), Some(121), "{output:?}");
+                assert_eq!(events, "prepared\n");
+                assert!(!project.join("received-stdin").exists());
+                assert!(!project.join("received-argv").exists());
+                assert!(output.stdout.is_empty());
+                assert!(
+                    String::from_utf8_lossy(&output.stderr).contains("the command was not run")
+                );
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn large_prepared_command_rejects_nul_before_preparation() {
+    let pipeline = pipeline(CompilationKind::BunTest, false, WorkerPlatform::Posix);
+    let workload = format!("# {}\0\nprintf must-not-run", "x".repeat(128 * 1024));
+    let command = pipeline.wrap_with_dependency_preparation(workload);
+    assert!(!command.contains('\0'));
+    let output = std::process::Command::new("sh")
+        .args(["-c", &command])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(121), "{output:?}");
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("contains NUL"));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn large_standalone_deadline_stops_nested_workload_before_late_side_effect() {

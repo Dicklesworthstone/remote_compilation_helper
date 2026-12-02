@@ -6904,6 +6904,9 @@ exit \"$__rch_disk_status\"; }}"
         let remote_path = self.remote_path();
         let escaped_remote_path = escape(Cow::from(&remote_path));
         let toolchain_command = wrap_command_with_toolchain(command, toolchain);
+        let preparation_uses_script_descriptor = prepare_dependencies
+            && self.dependency_runtime().is_some()
+            && toolchain_command.len() > 64 * 1024;
         let toolchain_command = if prepare_dependencies {
             self.wrap_with_dependency_preparation(toolchain_command)
         } else {
@@ -6917,14 +6920,23 @@ exit \"$__rch_disk_status\"; }}"
         if !env_plan.env_prefix.rejected.is_empty() {
             warn!("Skipping env vars: {:?}", env_plan.env_prefix.rejected);
         }
-        let env_command = if env_plan.env_prefix.prefix.is_empty() {
-            toolchain_command
+        let colored_command = if preparation_uses_script_descriptor {
+            // Descriptor framing is a shell group, not an executable for env
+            // or a prefix assignment. Apply both policies to its small reader
+            // invocation so preparation and the workload inherit them together.
+            let invocation = wrap_command_with_color(
+                &format!("{}sh -c", env_plan.env_prefix.prefix),
+                self.color_mode,
+            );
+            shell_command_with_literal_script(&invocation, &toolchain_command)
         } else {
-            format!("{}{}", env_plan.env_prefix.prefix, toolchain_command)
+            let env_command = if env_plan.env_prefix.prefix.is_empty() {
+                toolchain_command
+            } else {
+                format!("{}{}", env_plan.env_prefix.prefix, toolchain_command)
+            };
+            wrap_command_with_color(&env_command, self.color_mode)
         };
-
-        // Apply color mode environment variables
-        let colored_command = wrap_command_with_color(&env_command, self.color_mode);
 
         // Apply external process timeout wrapper for commands known to hang.
         // Bun tests have known issues where they can hang at 100% CPU indefinitely:
@@ -7151,7 +7163,6 @@ mkdir -p {} && rm -f {} && {launch}",
             })
             .unwrap_or_default();
         let script = escape(Cow::Borrowed(include_str!("transfer/node_prepare.sh")));
-        let command = escape(Cow::from(command.as_str()));
         let proof = self
             .prepared_dependencies
             .as_ref()
@@ -7181,7 +7192,25 @@ mkdir -p {} && rm -f {} && {launch}",
                     .unwrap_or_else(|| self.remote_path());
                 format!(" --preparation-boundary {}", escape(Cow::Owned(boundary)))
             });
-        format!("sh -c {script} rch-prepare {runtime}{proof}{pnp_tsc} sh -c {command}")
+        if command.len() > 64 * 1024 {
+            // Preparation is another exec boundary inside the disk supervisor.
+            // Keep the final shell program out of argv here too; only the
+            // workload reader owns descriptor 4, never an installer or PnP tool.
+            if command.contains('\0') {
+                return "printf 'rch: prepared workload contains NUL; the command was not run\\n' >&2; exit 121".to_owned();
+            }
+            shell_command_with_literal_script(
+                &format!(
+                    "sh -c {script} rch-prepare {runtime} --script-fd-v1{proof}{pnp_tsc} sh -c"
+                ),
+                &command,
+            )
+        } else {
+            format!(
+                "sh -c {script} rch-prepare {runtime}{proof}{pnp_tsc} sh -c {}",
+                escape(Cow::Borrowed(command.as_str()))
+            )
+        }
     }
 
     /// Wrap a command with an external timeout to prevent zombie/stuck processes.
