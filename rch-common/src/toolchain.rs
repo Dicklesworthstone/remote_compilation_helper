@@ -142,8 +142,10 @@ fn command_toolchain(command: &str) -> Option<CommandToolchain> {
         return None;
     }
     let mut selector = None;
-    if matches!(program.rsplit('/').next(), Some("cargo" | "rustc"))
-        && next_shell_token_span(command, executable_end).is_some()
+    if matches!(
+        program.rsplit('/').next(),
+        Some("cargo" | "rustc" | "cargo-zigbuild")
+    ) && next_shell_token_span(command, executable_end).is_some()
     {
         let (start, end) = next_command_prefix_token(command, executable_end)?;
         let argument = literal_shell_word(command.get(start..end)?)?;
@@ -921,6 +923,42 @@ mod tests {
                 "cargo build"
             );
         }
+    }
+
+    #[test]
+    fn standalone_zigbuild_toolchain_selectors_preserve_literal_precedence() {
+        for command in [
+            "cargo-zigbuild +nightly build",
+            "RUSTUP_TOOLCHAIN=stable cargo-zigbuild +nightly build",
+            "env -u RUSTUP_TOOLCHAIN cargo-zigbuild +nightly build",
+        ] {
+            assert_eq!(
+                rustup_toolchain_from_command(command),
+                Ok(Some("nightly".into())),
+                "{command}"
+            );
+        }
+        for command in [
+            "cargo-zigbuild +$CHANNEL build",
+            "cargo-zigbuild +\"$CHANNEL\" build",
+            "RUSTUP_TOOLCHAIN=stable cargo-zigbuild +$CHANNEL build",
+            "cargo-zigbuild +--help build",
+        ] {
+            assert_eq!(
+                rustup_toolchain_from_command(command),
+                Err(UnresolvedCommandToolchain),
+                "{command}"
+            );
+        }
+        let project = ToolchainInfo::new("stable", None, "");
+        assert_eq!(
+            wrap_command_with_toolchain_policy(
+                "cargo-zigbuild +nightly build --target wasm32-wasip1",
+                Some(&project),
+                false,
+            ),
+            "rustup run nightly cargo-zigbuild build --target wasm32-wasip1"
+        );
     }
 
     #[test]

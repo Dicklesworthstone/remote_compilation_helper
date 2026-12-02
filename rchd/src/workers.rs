@@ -2010,7 +2010,7 @@ impl WorkerState {
         // toolchain guard similarly fences a newly failed preflight without
         // cloning the inventory or doing remote work under these locks.
         let capabilities = self.capabilities.read().await;
-        let toolchain_preflight = if requirements.preflight_toolchain().is_some() {
+        let toolchain_preflight = if requirements.preflight_cache_key().is_some() {
             Some(self.toolchain_preflight.read().await)
         } else {
             None
@@ -2040,9 +2040,9 @@ impl WorkerState {
             return None;
         }
         let total_slots = self.slots_for(config.total_slots, &pressure);
-        let preflight_provenance = match requirements.preflight_toolchain() {
-            Some(toolchain_name) => {
-                let evidence = toolchain_preflight.as_ref()?.verdicts.get(toolchain_name)?;
+        let preflight_provenance = match requirements.preflight_cache_key() {
+            Some(cache_key) => {
+                let evidence = toolchain_preflight.as_ref()?.verdicts.get(cache_key)?;
                 if !evidence.verdict.usable || !evidence.verdict.is_fresh(TOOLCHAIN_PREFLIGHT_TTL) {
                     return None;
                 }
@@ -5599,6 +5599,92 @@ mod tests {
             );
             assert_eq!(worker.used_slots(), 4);
         }
+    }
+
+    #[tokio::test]
+    async fn endpoint_bound_reservation_requires_exact_target_set_and_owner() {
+        let _guard = rch_common::test_guard!();
+        let worker = WorkerState::new(recovered_worker_config("target-proof", 8));
+        worker
+            .set_capabilities(WorkerCapabilities::mock_with_rust())
+            .await;
+        let selected = worker.endpoint_snapshot().await;
+        let mut request = execution_request(RequiredRuntime::Rust);
+        request.toolchain = Some(rch_common::ToolchainInfo::new("stable", None, ""));
+        request.command = Some("cargo +nightly build --target wasm32-wasip1".into());
+        let requirements = ExecutionRequirements::new(&request);
+        let key = requirements.preflight_cache_key().unwrap();
+        for (command, toolchain) in [
+            ("cargo build", "nightly"),
+            ("cargo +stable build --target wasm32-wasip1", "stable"),
+            (
+                "cargo +nightly build --target thumbv7em-none-eabi",
+                "nightly",
+            ),
+        ] {
+            let mut other_request = request.clone();
+            other_request.command = Some(command.into());
+            other_request.toolchain = Some(rch_common::ToolchainInfo::new(toolchain, None, ""));
+            let other = ExecutionRequirements::new(&other_request);
+            let other_key = other.preflight_cache_key().unwrap();
+            assert_ne!(key, other_key);
+            worker
+                .record_toolchain_preflight(other_key.to_owned(), true, None)
+                .await;
+            assert!(
+                worker
+                    .reserve_slots_for_endpoint(1, &selected, &requirements)
+                    .await
+                    .is_none(),
+                "{command}"
+            );
+            assert_eq!(worker.used_slots(), 0);
+        }
+
+        worker
+            .record_toolchain_preflight(key.to_owned(), true, None)
+            .await;
+        assert!(
+            worker
+                .reserve_slots_for_endpoint(1, &selected, &requirements)
+                .await
+                .is_some()
+        );
+        assert_eq!(worker.used_slots(), 1);
+        worker
+            .record_toolchain_preflight(
+                key.to_owned(),
+                false,
+                Some("missing_rustup_target:nightly:wasm32-wasip1".into()),
+            )
+            .await;
+        assert!(
+            worker
+                .reserve_slots_for_endpoint(1, &selected, &requirements)
+                .await
+                .is_none()
+        );
+        assert_eq!(worker.used_slots(), 1, "existing owner is retained");
+
+        worker
+            .set_capabilities(WorkerCapabilities::mock_with_rust())
+            .await;
+        assert!(
+            worker
+                .reserve_slots_for_endpoint(1, &selected, &requirements)
+                .await
+                .is_none()
+        );
+        worker
+            .record_toolchain_preflight(key.to_owned(), true, None)
+            .await;
+        assert!(
+            worker
+                .reserve_slots_for_endpoint(1, &selected, &requirements)
+                .await
+                .is_some()
+        );
+        assert_eq!(worker.used_slots(), 2);
     }
 
     #[tokio::test]

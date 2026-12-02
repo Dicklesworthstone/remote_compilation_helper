@@ -458,29 +458,53 @@ fn opaque_argument_is_value(prefix: &str, program: &str) -> bool {
     })
 }
 
-fn compiler_target_options(words: &[AdmissionArgument]) -> Vec<String> {
+#[derive(Default)]
+struct CompilerTargetOptions {
+    targets: Vec<String>,
+    /// Only an unambiguous scan without a target/config override can inherit
+    /// Cargo's explicit command-prefix CARGO_BUILD_TARGET setting.
+    allows_environment_target: bool,
+}
+
+fn compiler_target_options(words: &[AdmissionArgument]) -> CompilerTargetOptions {
     let Some(program) = words[0].literal().and_then(|word| word.rsplit('/').next()) else {
-        return Vec::new();
+        return CompilerTargetOptions::default();
     };
     let native = matches!(program, "clang" | "clang++");
     let mut targets = Vec::new();
+    let mut allows_environment_target = true;
     let mut args = words[1..].iter();
     while let Some(word) = args.next() {
         let argument = match word {
             AdmissionArgument::Literal(value) => value.as_str(),
             AdmissionArgument::Opaque(prefix) if opaque_argument_is_value(prefix, program) => {
+                if prefix.starts_with("--target=") || prefix.starts_with("--config=") {
+                    allows_environment_target = false;
+                }
                 continue;
             }
-            AdmissionArgument::Opaque(_) | AdmissionArgument::Unbounded => return Vec::new(),
+            AdmissionArgument::Opaque(_) | AdmissionArgument::Unbounded => {
+                return CompilerTargetOptions::default();
+            }
         };
         if argument == "--" {
             break;
+        }
+        if argument == "--target"
+            || argument.starts_with("--target=")
+            || argument == "--config"
+            || argument.starts_with("--config=")
+        {
+            // Presence, not a usable literal value, establishes precedence.
+            // Custom JSON, missing/invalid targets and opaque attached values
+            // must not resurrect the overridden environment setting.
+            allows_environment_target = false;
         }
         let target = if argument == "--target" || native && argument == "-target" {
             match args.next() {
                 Some(AdmissionArgument::Literal(value)) => Some(value.as_str()),
                 Some(AdmissionArgument::Opaque(_) | AdmissionArgument::Unbounded) => {
-                    return Vec::new();
+                    return CompilerTargetOptions::default();
                 }
                 None => None,
             }
@@ -501,10 +525,48 @@ fn compiler_target_options(words: &[AdmissionArgument]) -> Vec<String> {
         } else if option_takes_value(argument, program)
             && matches!(args.next(), Some(AdmissionArgument::Unbounded))
         {
-            return Vec::new();
+            return CompilerTargetOptions::default();
         }
     }
-    targets
+    CompilerTargetOptions {
+        targets,
+        allows_environment_target,
+    }
+}
+
+/// Cargo's build-std compiles the selected target's libraries from rust-src;
+/// it does not need a prebuilt rustup target. Inspect real Cargo options only,
+/// preserving option operands and the test/program argument boundary.
+fn cargo_builds_std(words: &[AdmissionArgument]) -> bool {
+    if !words
+        .first()
+        .and_then(AdmissionArgument::literal)
+        .and_then(|program| program.rsplit('/').next())
+        .is_some_and(|program| matches!(program, "cargo" | "cargo-xwin" | "cargo-zigbuild"))
+    {
+        return false;
+    }
+    let mut args = words[1..].iter();
+    while let Some(word) = args.next() {
+        let Some(argument) = word.literal() else {
+            return false;
+        };
+        if argument == "--" {
+            break;
+        }
+        if let Some(('Z', offset)) = crate::cargo_args::short_value_option(argument) {
+            let value = match offset {
+                Some(offset) => argument.get(offset..),
+                None => args.next().and_then(AdmissionArgument::literal),
+            };
+            if value.is_some_and(|value| value == "build-std" || value.starts_with("build-std=")) {
+                return true;
+            }
+        } else if crate::cargo_args::takes_separate_value(argument) {
+            args.next();
+        }
+    }
+    false
 }
 
 /// Derive language capabilities and separate host-target evidence from the
@@ -546,15 +608,57 @@ fn derive_capabilities(command: &str, kind: Option<CompilationKind>) -> DerivedC
                 Some(CompilationKind::Clang | CompilationKind::Clangpp)
             ) && matches!(program, "clang" | "clang++")
     });
-    let targets = words
+    let target_options = words
         .as_deref()
         .map(compiler_target_options)
         .unwrap_or_default();
+    let mut targets = target_options.targets;
+    let cargo = req.needs_cargo && kind != Some(CompilationKind::Rustc);
+    if cargo
+        && target_options.allows_environment_target
+        && let Some((program, target)) =
+            crate::toolchain::explicit_command_env(command, "CARGO_BUILD_TARGET")
+        && matches!(
+            program.rsplit('/').next(),
+            Some("cargo" | "cargo-xwin" | "cargo-zigbuild")
+        )
+        && target_value_is_literal(&target)
+    {
+        targets.push(target);
+    }
+    if cargo {
+        // Cargo substitutes this alias with the selected compiler's own host;
+        // it is never a rustup standard-library target named "host-tuple".
+        targets.retain(|target| target != "host-tuple");
+    }
     if req.needs_cargo {
-        req.needs_targets = targets.clone();
+        if !words.as_deref().is_some_and(cargo_builds_std) {
+            for target in &targets {
+                if kind == Some(CompilationKind::CargoZigbuild) {
+                    // These are cargo-zigbuild selectors, not Rust target
+                    // names. Keep the original target for host constraints
+                    // and execution; inventory needs the underlying stds.
+                    if target == "universal2-apple-darwin" {
+                        req.needs_targets
+                            .extend(["aarch64-apple-darwin".into(), "x86_64-apple-darwin".into()]);
+                        continue;
+                    }
+                    if let Some((base, version)) = target.split_once('.')
+                        && base.contains("-linux-gnu")
+                        && version.split('.').all(|part| {
+                            !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+                        })
+                    {
+                        req.needs_targets.push(base.to_owned());
+                        continue;
+                    }
+                }
+                req.needs_targets.push(target.clone());
+            }
+        }
         let selector = words.as_ref().and_then(|words| {
             let program = words[0].literal()?.rsplit('/').next()?;
-            matches!(program, "cargo" | "rustc")
+            matches!(program, "cargo" | "rustc" | "cargo-zigbuild")
                 .then(|| words.get(1)?.literal()?.strip_prefix('+'))
                 .flatten()
         });
@@ -1155,6 +1259,167 @@ mod tests {
     }
 
     #[test]
+    fn cargo_environment_targets_use_literal_prefixes_and_preserve_host_constraints() {
+        for command in [
+            "CARGO_BUILD_TARGET=wasm32-wasip1 cargo build",
+            "env 'CARGO_BUILD_TARGET=wasm32-wasip1' cargo +nightly check",
+            "env CARGO_BUILD_TARGET=thumbv7em-none-eabi CARGO_BUILD_TARGET=wasm32-wasip1 cargo build",
+            "CARGO_BUILD_TARGET=wasm32-wasip1 cargo test -- --target thumbv7em-none-eabi",
+            "CARGO_BUILD_TARGET=wasm32-wasip1 cargo build --features=--target",
+            "CARGO_BUILD_TARGET=wasm32-wasip1 cargo build --features \"base,$FEATURES\"",
+        ] {
+            assert_eq!(
+                preflight(command, true).required.needs_targets,
+                ["wasm32-wasip1"],
+                "{command}"
+            );
+        }
+        let command = "CARGO_BUILD_TARGET=aarch64-apple-darwin cargo +nightly build -Zbuild-std";
+        let result = preflight(command, true);
+        assert!(result.required.needs_targets.is_empty());
+        assert_eq!(result.required.needs_os.as_deref(), Some("darwin"));
+        assert_eq!(required_os_for_command(command).as_deref(), Some("darwin"));
+    }
+
+    #[test]
+    fn cargo_environment_targets_never_replace_explicit_or_opaque_cli_choices() {
+        let command = "CARGO_BUILD_TARGET=wasm32-wasip1 cargo build --target thumbv7em-none-eabi";
+        assert_eq!(
+            preflight(command, true).required.needs_targets,
+            ["thumbv7em-none-eabi"]
+        );
+        for suffix in [
+            "--target ./custom.json",
+            "--target=./custom.json",
+            "--target $TARGET",
+            "--target \"$TARGET\"",
+            "--target=\"$TARGET\"",
+            "--target",
+            "--target=",
+            "--target --invalid",
+            "$FLAGS",
+            "--config 'build.target=\"thumbv7em-none-eabi\"'",
+            "--config=net.offline=true",
+            "--config=\"$CONFIG\"",
+        ] {
+            let command = format!("CARGO_BUILD_TARGET=wasm32-wasip1 cargo build {suffix}");
+            assert!(
+                preflight(&command, true).required.needs_targets.is_empty(),
+                "{command}"
+            );
+        }
+        for command in [
+            "CARGO_BUILD_TARGET=$TARGET cargo build",
+            "CARGO_BUILD_TARGET=./custom.json cargo build",
+            "CARGO_BUILD_TARGET=wasm32-wasip1 env -u CARGO_BUILD_TARGET cargo build",
+            "cargo test -- CARGO_BUILD_TARGET=wasm32-wasip1",
+            "CARGO_BUILD_TARGET=wasm32-wasip1 rustc source.rs",
+            "CARGO_BUILD_TARGET=wasm32-wasip1 cmake --build out",
+            "CARGO_BUILD_TARGET=wasm32-wasip1 clang -c source.c",
+        ] {
+            assert!(
+                preflight(command, true).required.needs_targets.is_empty(),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn cargo_host_tuple_alias_never_becomes_an_installed_rustup_target() {
+        for command in [
+            "cargo build --target host-tuple",
+            "CARGO_BUILD_TARGET=host-tuple cargo build",
+            "CARGO_BUILD_TARGET=wasm32-wasip1 cargo build --target host-tuple",
+        ] {
+            let result = preflight(command, true);
+            assert!(result.required.needs_targets.is_empty(), "{command}");
+            assert_eq!(result.required.needs_os, None, "{command}");
+        }
+        assert_eq!(
+            preflight(
+                "cargo build --target host-tuple --target wasm32-wasip1",
+                true
+            )
+            .required
+            .needs_targets,
+            ["wasm32-wasip1"]
+        );
+        // This spelling belongs to Cargo; other compiler semantics stay intact.
+        for command in [
+            "rustc --target host-tuple source.rs",
+            "clang --target=host-tuple source.c",
+        ] {
+            let words = admission_arguments(command).unwrap();
+            assert_eq!(compiler_target_options(&words).targets, ["host-tuple"]);
+        }
+    }
+
+    #[test]
+    fn build_std_requires_host_constraints_without_preinstalled_rustup_targets() {
+        for option in [
+            "-Zbuild-std",
+            "-Z build-std",
+            "-Zbuild-std=core,alloc",
+            "-qZ=build-std",
+        ] {
+            let command = format!("cargo +nightly build {option} --target aarch64-apple-darwin");
+            let result = preflight(&command, true);
+            assert!(result.is_compilation, "{command}");
+            assert!(result.required.needs_targets.is_empty(), "{command}");
+            assert_eq!(
+                result.required.needs_os.as_deref(),
+                Some("darwin"),
+                "{command}"
+            );
+        }
+        for command in [
+            "cargo +nightly build -Zbuild-std-features=panic_immediate_abort --target aarch64-apple-darwin",
+            "cargo build --config '-Zbuild-std' --target aarch64-apple-darwin",
+            "cargo test --target aarch64-apple-darwin -- -Zbuild-std",
+            "rustc -Zbuild-std --target aarch64-apple-darwin source.rs",
+        ] {
+            assert_eq!(
+                preflight(command, true).required.needs_targets,
+                ["aarch64-apple-darwin"],
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn zigbuild_target_selectors_require_the_underlying_rust_standard_libraries() {
+        for command in [
+            "cargo zigbuild --target aarch64-unknown-linux-gnu.2.17",
+            "cargo-zigbuild zigbuild --target aarch64-unknown-linux-gnu.2.17",
+            "cargo-zigbuild +nightly build --target aarch64-unknown-linux-gnu.2.17",
+        ] {
+            assert_eq!(
+                preflight(command, true).required.needs_targets,
+                ["aarch64-unknown-linux-gnu"],
+                "{command}"
+            );
+        }
+        let standalone = preflight(
+            "RUSTUP_TOOLCHAIN=stable cargo-zigbuild +nightly build --target universal2-apple-darwin",
+            true,
+        );
+        assert_eq!(standalone.required.needs_toolchains, ["nightly"]);
+        assert_eq!(
+            standalone.required.needs_targets,
+            ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+        );
+        for command in [
+            "cargo build --target aarch64-unknown-linux-gnu.2.17",
+            "cargo zigbuild --target aarch64-apple-darwin.12.0",
+        ] {
+            assert!(
+                preflight(command, true).required.needs_targets[0].contains('.'),
+                "only cargo-zigbuild GNU/glibc versions are inventory aliases: {command}"
+            );
+        }
+    }
+
+    #[test]
     fn darwin_zigbuild_keeps_linker_and_target_requirements_without_native_host_gate() {
         for command in [
             "cargo zigbuild --target aarch64-apple-darwin",
@@ -1614,7 +1879,10 @@ mod tests {
                 Some(&AdmissionArgument::Unbounded),
                 "{command}"
             );
-            assert!(compiler_target_options(&arguments).is_empty(), "{command}");
+            assert!(
+                compiler_target_options(&arguments).targets.is_empty(),
+                "{command}"
+            );
         }
         assert!(admission_arguments("cargo build --target 'unterminated").is_none());
         for command in [

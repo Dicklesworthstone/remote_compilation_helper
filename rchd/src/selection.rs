@@ -9,7 +9,9 @@
 
 #![allow(dead_code)] // Scaffold code - methods will be used in future beads
 
-use crate::admission::{AdmissionGate, ExecutionRequirements, TOOLCHAIN_PREFLIGHT_TTL};
+use crate::admission::{
+    AdmissionGate, ExecutionRequirements, RustTargetRequirement, TOOLCHAIN_PREFLIGHT_TTL,
+};
 #[cfg(test)]
 use crate::admission::{
     required_component_toolchain, required_rustup_component, required_tool_capability_mismatch,
@@ -1956,11 +1958,13 @@ impl WorkerSelector {
 
             let component_mismatch = requirements.component_mismatch(&capabilities);
             let tool_mismatch = requirements.tool_mismatch(&capabilities);
-            let cached_toolchain_failure = if let Some(toolchain_name) =
-                requirements.preflight_toolchain()
+            let cached_toolchain_failure = if let Some(reason) =
+                requirements.preflight_requirement_error()
             {
+                Some(reason.to_owned())
+            } else if let Some(cache_key) = requirements.preflight_cache_key() {
                 worker
-                    .toolchain_preflight_status(toolchain_name)
+                    .toolchain_preflight_status(cache_key)
                     .await
                     .filter(|status| {
                         status
@@ -3460,10 +3464,20 @@ impl WorkerSelector {
         worker: &WorkerState,
         requirements: &ExecutionRequirements<'_>,
     ) -> Option<String> {
+        if let Some(reason) = requirements.preflight_requirement_error() {
+            return Some(reason.to_owned());
+        }
         let toolchain_name = requirements.preflight_toolchain()?;
+        let cache_key = requirements.preflight_cache_key()?;
 
-        coalesced_toolchain_preflight_with(worker, toolchain_name, |endpoint, deadline| {
-            probe_worker_toolchain(endpoint, toolchain_name, self.ssh_pool.as_ref(), deadline)
+        coalesced_toolchain_preflight_with(worker, cache_key, |endpoint, deadline| {
+            probe_worker_toolchain(
+                endpoint,
+                toolchain_name,
+                requirements.preflight_targets(),
+                self.ssh_pool.as_ref(),
+                deadline,
+            )
         })
         .await
     }
@@ -4751,6 +4765,7 @@ where
 async fn probe_worker_toolchain(
     worker_config: rch_common::WorkerConfig,
     toolchain_name: &str,
+    targets: &[RustTargetRequirement],
     ssh_pool: Option<&Arc<rch_common::SshPool>>,
     deadline: tokio::time::Instant,
 ) -> Result<(), String> {
@@ -4765,7 +4780,7 @@ async fn probe_worker_toolchain(
         ..Default::default()
     };
 
-    let command = worker_toolchain_probe_command(toolchain_name);
+    let command = worker_toolchain_and_targets_probe_command(toolchain_name, targets);
 
     // Pooled path: run over the warm shared ControlMaster (no per-probe master
     // spawn/leak). The pool distinguishes connect failures internally, so map a
@@ -4825,11 +4840,66 @@ fn worker_toolchain_probe_command(toolchain_name: &str) -> String {
     let escaped_toolchain = shell_escape::escape(std::borrow::Cow::from(toolchain_name));
     let managed_environment = rch_common::exec_policy::managed_cargo_shell_exports();
     format!(
-        "{managed_environment}export RUSTUP_TOOLCHAIN={escaped_toolchain}; \
+        "{managed_environment}export RUSTUP_AUTO_INSTALL=0 RUSTUP_TOOLCHAIN={escaped_toolchain}; \
 rustup run {escaped_toolchain} rustc --version >/dev/null && \
 cargo --version >/dev/null && \
 rustup run {escaped_toolchain} cargo --version >/dev/null"
     )
+}
+
+/// A target-specific proof is one read-only transaction across all command
+/// owners. A successful compiler-only probe cannot stand in for this check.
+/// Linked custom toolchains lack rustup component manifests; if inventory is
+/// unavailable, require the selected compiler's actual target core library.
+fn worker_toolchain_and_targets_probe_command(
+    toolchain_name: &str,
+    requirements: &[RustTargetRequirement],
+) -> String {
+    if requirements.is_empty() {
+        return worker_toolchain_probe_command(toolchain_name);
+    }
+    let mut command = String::new();
+    for requirement in requirements {
+        command.push_str(&format!(
+            "({}) || exit $?;\n",
+            worker_toolchain_probe_command(&requirement.toolchain)
+        ));
+        if requirement.targets.is_empty() {
+            continue;
+        }
+        let toolchain = shell_escape::escape(std::borrow::Cow::from(&requirement.toolchain));
+        command.push_str(&format!(
+            "if rch_installed_targets=$(RUSTUP_AUTO_INSTALL=0 rustup target list --installed --toolchain {toolchain}); then\n\
+  rch_target_inventory=1;\n\
+else\n\
+  rch_target_inventory=0;\n\
+fi\n"
+        ));
+        for target in &requirement.targets {
+            let reason = format!("missing_rustup_target:{}:{}", requirement.toolchain, target);
+            let reason = shell_escape::escape(std::borrow::Cow::from(reason));
+            let target = shell_escape::escape(std::borrow::Cow::from(target));
+            command.push_str(&format!(
+                "rch_required_target={target};\n\
+if [ \"$rch_target_inventory\" = 1 ]; then\n\
+case \"\n$rch_installed_targets\n\" in\n\
+  *\"\n$rch_required_target\n\"*) ;;\n\
+  *) printf '%s\\n' {reason} >&2; exit 3 ;;\n\
+esac\n\
+else\n\
+  rch_target_libdir=$(RUSTUP_AUTO_INSTALL=0 rustup run {toolchain} rustc --print target-libdir --target {target}) || exit $?;\n\
+  rch_target_present=0;\n\
+  if [ -n \"$rch_target_libdir\" ]; then\n\
+    for rch_core in \"$rch_target_libdir\"/libcore-*.rlib; do\n\
+      if [ -f \"$rch_core\" ]; then rch_target_present=1; break; fi;\n\
+    done;\n\
+  fi;\n\
+  [ \"$rch_target_present\" = 1 ] || {{ printf '%s\\n' {reason} >&2; exit 3; }};\n\
+fi\n"
+            ));
+        }
+    }
+    command
 }
 
 fn short_preflight_error(stderr: &str) -> String {
@@ -4996,6 +5066,211 @@ mod tests {
                 .collect();
             assert_eq!(invocations, expected);
         }
+    }
+
+    #[cfg(unix)]
+    fn run_target_probe_fixture(
+        requirements: &[RustTargetRequirement],
+        inventories: &[(&str, &str)],
+        failing_inventory: &str,
+        core_libraries: &[(&str, &str)],
+    ) -> (std::process::Output, Vec<String>) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("path bin");
+        let inventory = root.path().join("inventories");
+        let libraries = root.path().join("target libraries");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&inventory).unwrap();
+        for (toolchain, targets) in inventories {
+            std::fs::write(inventory.join(toolchain), targets).unwrap();
+        }
+        for (toolchain, target) in core_libraries {
+            let directory = libraries.join(toolchain).join(target);
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join("libcore-fixture.rlib"), b"fixture").unwrap();
+        }
+        let log = root.path().join("invocations");
+        let rustup = r#"#!/bin/sh
+[ "$RUSTUP_AUTO_INSTALL" = 0 ] || exit 91
+case "$1" in
+  run)
+    owner=$2
+    shift 2
+    printf '%s\0' run "$owner" "$@" >> "$RCH_TEST_PROBE_LOG"
+    case "$1:$2" in
+      rustc:--version|cargo:--version)
+        [ "$#" = 2 ] && [ "$RUSTUP_TOOLCHAIN" = "$owner" ] &&
+        [ "$RCH_CARGO_WRAPPER_BYPASS" = 1 ] && [ "$RCH_CARGO_WRAPPER_ORIGIN" = rch ] || exit 92
+        ;;
+      rustc:--print)
+        [ "$#" = 5 ] && [ "$3" = target-libdir ] && [ "$4" = --target ] || exit 93
+        printf '%s/%s/%s\n' "$RCH_TEST_CORE" "$owner" "$5"
+        ;;
+      *) exit 94 ;;
+    esac
+    ;;
+  target)
+    [ "$#" = 5 ] && [ "$2" = list ] && [ "$3" = --installed ] && [ "$4" = --toolchain ] || exit 95
+    printf '%s\0' target "$5" >> "$RCH_TEST_PROBE_LOG"
+    if [ -f "$RCH_TEST_INVENTORY/$5" ]; then
+      while IFS= read -r target; do printf '%s\n' "$target"; done < "$RCH_TEST_INVENTORY/$5"
+    fi
+    [ "$5" != "$RCH_TEST_FAIL_INVENTORY" ] || exit 71
+    ;;
+  *) exit 96 ;;
+esac
+"#;
+        let cargo = r#"#!/bin/sh
+[ "$RUSTUP_AUTO_INSTALL" = 0 ] && [ "$RCH_CARGO_WRAPPER_BYPASS" = 1 ] &&
+[ "$RCH_CARGO_WRAPPER_ORIGIN" = rch ] && [ "$#" = 1 ] && [ "$1" = --version ] || exit 97
+printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
+"#;
+        for (name, script) in [("rustup", rustup), ("cargo", cargo)] {
+            let path = bin.join(name);
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let output = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                &worker_toolchain_and_targets_probe_command("unused-project-pin", requirements),
+            ])
+            .env_clear()
+            .env("HOME", root.path())
+            .env("PATH", &bin)
+            .env("RUSTUP_AUTO_INSTALL", "1")
+            .env("RUSTUP_TOOLCHAIN", "unrelated-default")
+            .env("RCH_TEST_PROBE_LOG", &log)
+            .env("RCH_TEST_INVENTORY", &inventory)
+            .env("RCH_TEST_CORE", &libraries)
+            .env("RCH_TEST_FAIL_INVENTORY", failing_inventory)
+            .output()
+            .unwrap();
+        let invocations = std::fs::read_to_string(log)
+            .unwrap()
+            .split_terminator('\0')
+            .map(str::to_owned)
+            .collect();
+        (output, invocations)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_target_probe_checks_each_exact_owner_and_target() {
+        let requirements = [
+            RustTargetRequirement {
+                toolchain: "stable".into(),
+                targets: vec!["wasm32-wasip1".into()],
+            },
+            RustTargetRequirement {
+                toolchain: "nightly".into(),
+                targets: vec!["thumbv7em-none-eabi".into()],
+            },
+            RustTargetRequirement {
+                toolchain: "targetless-owner".into(),
+                targets: Vec::new(),
+            },
+        ];
+        let (output, calls) = run_target_probe_fixture(
+            &requirements,
+            &[
+                ("stable", "wasm32-wasip1\n"),
+                ("nightly", "thumbv7em-none-eabi\n"),
+            ],
+            "",
+            &[],
+        );
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty() && output.stderr.is_empty());
+        for owner in ["stable", "nightly", "targetless-owner"] {
+            assert!(calls.windows(2).any(|call| call == ["run", owner]));
+            assert!(calls.windows(2).any(|call| call == ["path-cargo", owner]));
+        }
+        assert!(
+            !calls
+                .windows(2)
+                .any(|call| call == ["target", "targetless-owner"])
+        );
+        let (output, _) = run_target_probe_fixture(
+            &requirements,
+            &[
+                ("stable", "thumbv7em-none-eabi\n"),
+                ("nightly", "wasm32-wasip1\n"),
+            ],
+            "",
+            &[],
+        );
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("missing_rustup_target:stable:wasm32-wasip1")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_target_probe_requires_complete_successful_inventory() {
+        let requirements = [RustTargetRequirement {
+            toolchain: "nightly".into(),
+            targets: vec!["wasm32-wasip1".into(), "thumbv7em-none-eabi".into()],
+        }];
+        for inventory in [
+            "wasm32-wasip1-extra\nthumbv7em-none-eabi\n",
+            "wasm32-wasip1\n",
+            "",
+        ] {
+            let (output, _) =
+                run_target_probe_fixture(&requirements, &[("nightly", inventory)], "", &[]);
+            assert_eq!(output.status.code(), Some(3), "{inventory:?}: {output:?}");
+        }
+        let (output, _) = run_target_probe_fixture(
+            &requirements,
+            &[("nightly", "wasm32-wasip1\nthumbv7em-none-eabi\n")],
+            "nightly",
+            &[],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "failed inventory stdout must not authorize: {output:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_target_probe_supports_linked_toolchains_with_physical_std_libraries() {
+        let owner = "custom'$(false)";
+        let requirements = [RustTargetRequirement {
+            toolchain: owner.into(),
+            targets: vec!["wasm32-wasip1".into()],
+        }];
+        let (output, _) =
+            run_target_probe_fixture(&requirements, &[], owner, &[(owner, "wasm32-wasip1")]);
+        assert!(output.status.success(), "{output:?}");
+        let (output, _) = run_target_probe_fixture(
+            &requirements,
+            &[],
+            owner,
+            &[("unrelated-default", "wasm32-wasip1")],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "another toolchain's library cannot authorize: {output:?}"
+        );
+        let (output, _) = run_target_probe_fixture(
+            &requirements,
+            &[(owner, "")],
+            "",
+            &[(owner, "wasm32-wasip1")],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "successful inventory explicitly lacking the target stays authoritative: {output:?}"
+        );
     }
 
     fn assert_golden_json(
@@ -10682,6 +10957,7 @@ mod tests {
             probe_worker_toolchain(
                 endpoint.config,
                 "nightly",
+                &[],
                 None,
                 tokio::time::Instant::now(),
             )
