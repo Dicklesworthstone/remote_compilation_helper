@@ -3176,6 +3176,37 @@ impl WorkerSelector {
             )));
         }
 
+        let can_degrade_capacity = !has_preferred
+            && filtered_by_slots == 0
+            && filtered_by_disk_contention == 0
+            && !capacity_degraded.is_empty();
+
+        // A peer's busy slots or active project must not hide a free worker
+        // whose disk observation was invalidated by a completed build. Probe
+        // stale capacity ONCE before deciding the fleet must queue or refuse,
+        // but use already-admissible candidates without an extra round trip.
+        // Refreshes remain generation-fenced and every admission gate runs
+        // again; unknown/insufficient capacity never triggers a probe here.
+        if allow_capability_refresh
+            && !stale_disk_excluded.is_empty()
+            && eligible.is_empty()
+            && preferred.is_empty()
+            && eligible_without_health.is_empty()
+            && preferred_without_health.is_empty()
+            && !can_degrade_capacity
+            && self
+                .refresh_capabilities_for_admission(None, &stale_disk_excluded)
+                .await
+        {
+            return Box::pin(self.get_eligible_workers_with_refresh(
+                pool,
+                request,
+                excluded_worker_ids,
+                false,
+            ))
+            .await;
+        }
+
         // Explicit requests are already enforced as an allow-set above. Keep
         // the separate vectors so requested workers retain the existing
         // below-health-threshold fallback behavior.
@@ -3248,14 +3279,11 @@ impl WorkerSelector {
         // candidates. A concurrent build on one worker must not prevent using
         // another safe, free worker (bd-d2jav). Check this before job-mode
         // queueing as well, since useful capacity is already available.
-        if !has_preferred
-            && filtered_by_slots == 0
-            && filtered_by_disk_contention == 0
+        if can_degrade_capacity
             && eligible.is_empty()
             && preferred.is_empty()
             && eligible_without_health.is_empty()
             && preferred_without_health.is_empty()
-            && !capacity_degraded.is_empty()
         {
             debug!(
                 "No available candidate can satisfy estimated_cores={}; degrading to {} worker(s) \
@@ -3330,25 +3358,6 @@ impl WorkerSelector {
             && preferred_without_health.is_empty()
             && eligible_without_health.is_empty()
         {
-            // Completion invalidates the previous capacity sample even if its
-            // age is small. Obtain real, generation-fenced observations ONCE,
-            // then rerun every admission gate. Unknown/insufficient capacity
-            // never triggers this refresh, and an unsuccessful probe or a
-            // still-stale result retains the original hard refusal.
-            if allow_capability_refresh
-                && !stale_disk_excluded.is_empty()
-                && self
-                    .refresh_capabilities_for_admission(None, &stale_disk_excluded)
-                    .await
-            {
-                return Box::pin(self.get_eligible_workers_with_refresh(
-                    pool,
-                    request,
-                    excluded_worker_ids,
-                    false,
-                ))
-                .await;
-            }
             return Err(SelectionReason::NoAdmissibleWorkers(format!(
                 "disk_headroom={filtered_by_disk_headroom}"
             )));
@@ -9261,6 +9270,113 @@ mod tests {
                 .as_deref(),
             Some("free-small")
         );
+    }
+
+    /// A peer's source fence or occupied slots must not hide usable capacity
+    /// on another worker whose last build invalidated its disk sample. The
+    /// capability transport is mocked; selection, durable budget release and
+    /// generation-fenced capability publication are the production paths.
+    #[tokio::test]
+    async fn stale_disk_capacity_refresh_precedes_mixed_fleet_contention() {
+        struct MockProbeGuard;
+        impl Drop for MockProbeGuard {
+            fn drop(&mut self) {
+                rch_common::mock::clear_thread_mock_override();
+            }
+        }
+        rch_common::mock::set_thread_mock_override(Some(true));
+        let _mock = MockProbeGuard;
+
+        for peer_busy in [false, true] {
+            for pinned in [false, true] {
+                for job_mode in [false, true] {
+                    let (pool, mut selector, mut request) = active_project_capacity_fixture().await;
+                    request.estimated_cores = 1;
+                    request.job_mode = job_mode;
+                    if pinned {
+                        request.preferred_workers =
+                            vec![WorkerId::new("active-project"), WorkerId::new("free-small")];
+                    }
+                    let history = Arc::new(crate::history::BuildHistory::new(10));
+                    selector.set_build_history(Arc::clone(&history));
+                    selector.set_ssh_pool(Some(Arc::new(rch_common::SshPool::new(
+                        rch_common::SshOptions::default(),
+                    ))));
+                    let peer = pool.get(&WorkerId::new("active-project")).await.unwrap();
+                    let free = pool.get(&WorkerId::new("free-small")).await.unwrap();
+                    let excluded = if peer_busy {
+                        assert!(peer.reserve_slots(3).await);
+                        HashSet::new()
+                    } else {
+                        HashSet::from(["active-project".to_string()])
+                    };
+                    let active = history
+                        .try_start_active_build_with_waiter(
+                            "finished-project".into(),
+                            "free-small".into(),
+                            "cargo check".into(),
+                            0,
+                            Some("finished-disk-owner".into()),
+                            1,
+                            rch_common::BuildLocation::Remote,
+                            None,
+                            DiskHeadroomAdmission {
+                                requested_gib: 4,
+                                floor_gib: 10,
+                                capacity: free.disk_capacity_observation().await,
+                                warm_policy: None,
+                            },
+                            Some(free.endpoint_snapshot().await),
+                        )
+                        .unwrap()
+                        .unwrap();
+                    history
+                        .complete_durable(
+                            active.id,
+                            "free-small",
+                            Some("finished-disk-owner"),
+                            crate::history::BuildCompletion {
+                                exit_code: 0,
+                                duration_ms: None,
+                                bytes_transferred: None,
+                                disk_peak_output_bytes: None,
+                                disk_peak_growth_bytes: None,
+                                disk_observation: None,
+                                timing: None,
+                                cancellation: None,
+                            },
+                        )
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(
+                        selector
+                            .disk_headroom_failure(&free, "free-small", &request)
+                            .await,
+                        Some(DiskHeadroomRejection::Stale),
+                        "completion must invalidate the old free-space sample"
+                    );
+
+                    let result = selector
+                        .select_with_exclusions(&pool, &request, &excluded)
+                        .await;
+                    let selected = result.worker.unwrap_or_else(|| {
+                        panic!(
+                            "peer_busy={peer_busy}, pinned={pinned}, job_mode={job_mode}: {:?}",
+                            result.reason
+                        )
+                    });
+                    assert_eq!(selected.config.read().await.id.as_str(), "free-small");
+                    assert_eq!(
+                        free.capabilities().await.build_disk_free_gb,
+                        Some(1024.0),
+                        "selection must obtain the mock probe's new sample, not waive freshness"
+                    );
+                    assert_eq!(peer.used_slots(), if peer_busy { 3 } else { 0 });
+                    assert_eq!(free.used_slots(), 0, "selection does not reserve slots");
+                    assert_eq!(history.reserved_disk_headroom_gib("free-small"), 0);
+                }
+            }
+        }
     }
 
     #[tokio::test]
