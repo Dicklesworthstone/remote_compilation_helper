@@ -39,7 +39,46 @@ struct Entry<T> {
     peer: [u8; 32],
     token: ResumableToken,
     stopped: Arc<AtomicBool>,
+    drained: Arc<AtomicBool>,
     state: Mutex<State<T>>,
+}
+
+/// Only the owner that has dropped the complete payload can satisfy this
+/// receipt. A cancellation flag or retired token does not prove that Cargo
+/// and its operation admission have drained.
+pub(super) struct CancellationReceipt(Arc<AtomicBool>);
+
+impl CancellationReceipt {
+    pub(super) fn is_drained(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+/// Input preparation owns files and an admission before activation creates
+/// the final payload. Declare this guard BEFORE those resources so a failed
+/// reservation is confirmed only after they drop. Successful activation
+/// transfers confirmation to the payload's owner.
+pub(super) struct InputDrainGuard<T> {
+    registry: Arc<Registry<T>>,
+    entry: Arc<Entry<T>>,
+    armed: bool,
+}
+
+impl<T> InputDrainGuard<T> {
+    pub(super) fn activated(mut self) {
+        self.armed = false;
+    }
+}
+
+impl<T> Drop for InputDrainGuard<T> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.registry.remove_retired(&self.entry);
+            if !thread::panicking() {
+                self.entry.drained.store(true, Ordering::Release);
+            }
+        }
+    }
 }
 
 struct State<T> {
@@ -65,9 +104,24 @@ pub(super) struct Registry<T> {
     entries: Mutex<BTreeMap<u128, Arc<Entry<T>>>>,
 }
 
-/// One service-owned thread drains expired detached operations. Payload drops
-/// can join Cargo and its descendants; they must not run on the listener that
-/// accepts cancellation and reconnect traffic. The registry and the payload's
+/// Retain registry capacity while a payload destructor runs, then remove only
+/// this exact entry even during unwind. This guard NEVER confirms completion:
+/// only a normal return from the complete destructor can do that.
+struct Retirement<'a, T> {
+    registry: &'a Registry<T>,
+    entry: &'a Arc<Entry<T>>,
+}
+
+impl<T> Drop for Retirement<'_, T> {
+    fn drop(&mut self) {
+        self.registry.remove_retired(self.entry);
+    }
+}
+
+/// One service-owned thread drains expired or cancelled detached operations.
+/// Payload drops can join Cargo and its descendants; they must not run on the
+/// listener or a task handling cancellation/reconnect traffic. The registry
+/// and the payload's
 /// admission permit keep ownership bounded while this thread is draining.
 pub(super) struct Reaper<T> {
     registry: Arc<Registry<T>>,
@@ -191,6 +245,7 @@ pub(super) struct Reservation<T> {
     registry: Arc<Registry<T>>,
     entry: Arc<Entry<T>>,
     live: bool,
+    confirms_input_drain: bool,
 }
 
 pub(super) struct Attachment<T> {
@@ -251,6 +306,7 @@ impl<T> Registry<T> {
                     secret,
                 },
                 stopped: Arc::new(AtomicBool::new(false)),
+                drained: Arc::new(AtomicBool::new(false)),
                 state: Mutex::new(State {
                     receiving: true,
                     retired: false,
@@ -272,6 +328,7 @@ impl<T> Registry<T> {
                 registry: Arc::clone(self),
                 entry,
                 live: true,
+                confirms_input_drain: true,
             });
         }
         Err(io::Error::other(
@@ -304,12 +361,12 @@ impl<T> Registry<T> {
         let mut state = lock(&entry.state);
         if state.retired || entry.stopped.load(Ordering::Acquire) {
             drop(state);
-            self.retire(&entry);
+            Self::request_retirement(&entry, None);
             return Err(refused());
         }
         if state.expired(now) {
             drop(state);
-            self.retire_if_expired(&entry, Some(now));
+            Self::request_retirement(&entry, Some(now));
             return Err(refused());
         }
         if state.receiving || state.attached.is_some() {
@@ -329,15 +386,16 @@ impl<T> Registry<T> {
         }))
     }
 
-    /// Cancellation does not need to wait for the old attachment to notice
-    /// EOF. The same authenticated peer can retire its exact existing owner;
-    /// this route has no input declaration, admission, or execution callback.
+    /// Signal the exact existing owner without joining it on the network
+    /// reactor. The reaper drains detached payloads; attached payloads retain
+    /// their original owner. Await the receipt before acknowledging completion.
+    /// This route cannot admit input or start an execution.
     pub(super) fn cancel(
         &self,
         authority: &CoordinatorAuthority,
         peer: [u8; 32],
         token: &ResumableToken,
-    ) -> io::Result<()> {
+    ) -> io::Result<CancellationReceipt> {
         if authority != &self.authority
             || token.issued_by_incarnation != self.authority.incarnation_id.0
         {
@@ -350,8 +408,20 @@ impl<T> Registry<T> {
         if entry.peer != peer || entry.token != *token {
             return Err(refused());
         }
-        self.retire(&entry);
-        Ok(())
+        Self::request_retirement(&entry, None);
+        Ok(CancellationReceipt(Arc::clone(&entry.drained)))
+    }
+
+    fn request_retirement(entry: &Arc<Entry<T>>, now: Option<Instant>) {
+        let mut state = lock(&entry.state);
+        if now.is_some_and(|now| !state.retired && !state.expired(now)) {
+            return;
+        }
+        state.retired = true;
+        entry.stopped.store(true, Ordering::Release);
+        if let Some(connection) = &state.attached {
+            connection.store(true, Ordering::Release);
+        }
     }
 
     fn retire(&self, entry: &Arc<Entry<T>>) {
@@ -371,12 +441,16 @@ impl<T> Registry<T> {
         let payload = {
             let mut state = lock(&entry.state);
             // The deadline and detachment phase may have changed after a
-            // reaper's snapshot. Test and retire under the same entry lock.
-            if now.is_some_and(|now| !state.expired(now)) {
+            // reaper's snapshot. An explicitly retired entry must drain even
+            // before its original grace or execution deadline.
+            if now.is_some_and(|now| !state.retired && !state.expired(now)) {
                 return;
             }
             state.retired = true;
             entry.stopped.store(true, Ordering::Release);
+            // Ordinary owner failure keeps this connection usable for its
+            // terminal response. Remove the attachment even when not signalling
+            // it so a later reaper pass cannot interrupt that response.
             if let Some(connection) = state.attached.take()
                 && interrupt_connection
             {
@@ -384,18 +458,27 @@ impl<T> Registry<T> {
             }
             state.payload.take()
         };
-        {
-            let mut entries = lock(&self.entries);
-            if entries
-                .get(&entry.token.request.0)
-                .is_some_and(|current| Arc::ptr_eq(current, entry))
-            {
-                entries.remove(&entry.token.request.0);
-            }
+        // An attached or receiving owner still holds its payload outside this
+        // registry. It keeps its entry/capacity and alone can confirm its drain.
+        if let Some(payload) = payload {
+            let retirement = Retirement {
+                registry: self,
+                entry,
+            };
+            drop(payload);
+            drop(retirement);
+            entry.drained.store(true, Ordering::Release);
         }
-        // The payload may cancel and join execution threads, or release an
-        // admission permit. It must never do so under either registry lock.
-        drop(payload);
+    }
+
+    fn remove_retired(&self, entry: &Arc<Entry<T>>) {
+        let mut entries = lock(&self.entries);
+        if entries
+            .get(&entry.token.request.0)
+            .is_some_and(|current| Arc::ptr_eq(current, entry))
+        {
+            entries.remove(&entry.token.request.0);
+        }
     }
 
     pub(super) fn reap(&self, now: Instant) {
@@ -422,8 +505,8 @@ impl<T> Registry<T> {
     fn signal_entry(entry: &Arc<Entry<T>>, now: Option<Instant>) {
         let state = lock(&entry.state);
         // A reconnect may have cleared a detached grace deadline since the
-        // registry snapshot. Decide and signal under the same entry lock.
-        if now.is_some_and(|now| !state.expired(now)) {
+        // registry snapshot. Explicit retirement still requires cancellation.
+        if now.is_some_and(|now| !state.retired && !state.expired(now)) {
             return;
         }
         entry.stopped.store(true, Ordering::Release);
@@ -459,6 +542,20 @@ impl<T> Reservation<T> {
         Arc::clone(&self.entry.stopped)
     }
 
+    pub(super) fn input_drain_guard(&mut self) -> io::Result<InputDrainGuard<T>> {
+        if !self.confirms_input_drain {
+            return Err(io::Error::other(
+                "input drain confirmation already transferred",
+            ));
+        }
+        self.confirms_input_drain = false;
+        Ok(InputDrainGuard {
+            registry: Arc::clone(&self.registry),
+            entry: Arc::clone(&self.entry),
+            armed: true,
+        })
+    }
+
     pub(super) fn activate(
         mut self,
         value: T,
@@ -477,6 +574,10 @@ impl<T> Reservation<T> {
                 .as_ref()
                 .is_none_or(|connection| connection.load(Ordering::Acquire))
         {
+            // Activation can lose a cancellation race after Cargo starts.
+            // Its incoming owner must drain before this reservation confirms.
+            drop(state);
+            drop(value);
             return Err(refused());
         }
         state.receiving = false;
@@ -501,6 +602,12 @@ impl<T> Drop for Reservation<T> {
             // This connection is already leaving its operation handler. Keep
             // its wire usable for the original terminal Failure response.
             self.registry.retire_entry(&self.entry, None, false);
+            if self.confirms_input_drain {
+                self.registry.remove_retired(&self.entry);
+                if !thread::panicking() {
+                    self.entry.drained.store(true, Ordering::Release);
+                }
+            }
         }
     }
 }
@@ -564,8 +671,19 @@ impl<T> Drop for Attachment<T> {
         if self.live {
             self.registry.retire_entry(&self.entry, None, false);
         }
-        // Owned payload drops after retirement has signaled cancellation and
-        // released the locks. Its writer owner performs the actual join.
+        // The writer joins before its input owner and admission permit drop.
+        // A detached attachment has no value; only its reaper may confirm it.
+        if let Some(value) = self.value.take() {
+            let retirement = Retirement {
+                registry: &self.registry,
+                entry: &self.entry,
+            };
+            drop(value);
+            drop(retirement);
+            if !thread::panicking() {
+                self.entry.drained.store(true, Ordering::Release);
+            }
+        }
     }
 }
 
@@ -912,12 +1030,18 @@ mod tests {
             };
             assert!(registry.cancel(&changed, [1; 32], &token).is_err());
             assert!(!stopped.load(Ordering::Acquire));
-            registry.cancel(&authority(), [1; 32], &token).unwrap();
+            let receipt = registry.cancel(&authority(), [1; 32], &token).unwrap();
             assert!(stopped.load(Ordering::Acquire));
-            if !detached {
+            assert!(!receipt.is_drained());
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+            if detached {
+                // Explicit retirement drains before the original grace expires.
+                registry.reap(now);
+            } else {
                 assert!(session.load(Ordering::Acquire));
             }
             drop(attached);
+            assert!(receipt.is_drained());
             assert_eq!(drops.load(Ordering::SeqCst), 1);
             assert!(
                 registry
@@ -932,6 +1056,7 @@ mod tests {
         struct Reenter {
             registry: std::sync::Weak<Registry<Reenter>>,
             dropped: Arc<AtomicBool>,
+            drained: Arc<AtomicBool>,
         }
         impl Drop for Reenter {
             fn drop(&mut self) {
@@ -939,7 +1064,13 @@ mod tests {
                     // These must be available even while expiry/shutdown is
                     // draining the detached payload, before any writer joins.
                     assert!(registry.entries.try_lock().is_ok());
+                    assert_eq!(lock(&registry.entries).len(), 1);
+                    assert!(!self.drained.load(Ordering::Acquire));
                     registry.reap(Instant::now());
+                    // The outer cleanup still owns this payload. A nested
+                    // reap sees no payload and cannot release or confirm it.
+                    assert_eq!(lock(&registry.entries).len(), 1);
+                    assert!(!self.drained.load(Ordering::Acquire));
                 }
                 self.dropped.store(true, Ordering::Release);
             }
@@ -950,11 +1081,14 @@ mod tests {
         let reservation = registry
             .reserve([1; 32], connection(), now + Duration::from_secs(5), now)
             .unwrap();
+        let token = reservation.token().clone();
+        let drained = Arc::clone(&reservation.entry.drained);
         reservation
             .activate(
                 Reenter {
                     registry: Arc::downgrade(&registry),
                     dropped: Arc::clone(&dropped),
+                    drained,
                 },
                 now + Duration::from_secs(5),
                 now,
@@ -962,14 +1096,19 @@ mod tests {
             .unwrap()
             .detach(now)
             .unwrap();
+        let receipt = registry.cancel(&authority(), [1; 32], &token).unwrap();
+        assert!(!receipt.is_drained());
         registry.shutdown();
         assert!(dropped.load(Ordering::Acquire));
+        assert!(receipt.is_drained());
+        assert!(lock(&registry.entries).is_empty());
     }
 
     struct BlockingPayload {
         entered: Sender<thread::ThreadId>,
         release: mpsc::Receiver<()>,
         drops: Arc<AtomicUsize>,
+        _admission: Option<crate::coord::canonical_local::service::AdmittedOperation>,
     }
 
     impl Drop for BlockingPayload {
@@ -1011,12 +1150,277 @@ mod tests {
                     entered: entered.clone(),
                     release: receiver,
                     drops: Arc::clone(drops),
+                    _admission: None,
                 },
                 now + Duration::from_secs(120),
                 now,
             )
             .unwrap();
         (stopped, release, attached)
+    }
+
+    #[test]
+    fn slow_owner_failure_preserves_its_wire_during_concurrent_reaping() {
+        let now = Instant::now();
+        let registry = Registry::new(authority(), 1, Duration::from_secs(60)).unwrap();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (entered, observed) = mpsc::channel();
+        let (stopped, release, attached) =
+            blocking_attachment(&registry, &drops, &entered, now);
+        let session = lock(&attached.entry.state).attached.clone().unwrap();
+
+        thread::scope(|scope| {
+            let handler = scope.spawn(move || drop(attached));
+            let release = ReleaseDrops(vec![release]);
+            observed.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(stopped.load(Ordering::Acquire));
+            assert!(!session.load(Ordering::Acquire));
+            // Retired owners remain visible until their actual cleanup finishes.
+            // Neither listener signalling nor reaping may steal the old wire.
+            registry.signal_expired(now);
+            registry.reap(now);
+            assert!(!session.load(Ordering::Acquire));
+            assert_eq!(lock(&registry.entries).len(), 1);
+            drop(release);
+            handler.join().unwrap();
+        });
+        assert!(!session.load(Ordering::Acquire));
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(lock(&registry.entries).is_empty());
+    }
+
+    #[test]
+    fn detached_cancellation_and_resume_never_steal_the_reapers_blocking_drain() {
+        use crate::coord::canonical_local::service::OperationAdmissions;
+
+        let now = Instant::now();
+        let registry = Registry::new(authority(), 2, Duration::from_secs(60)).unwrap();
+        let admissions = OperationAdmissions::new(2, 1);
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (entered, observed) = mpsc::channel();
+        let (first_stop, first_release, mut first) =
+            blocking_attachment(&registry, &drops, &entered, now);
+        let (second_stop, second_release, mut second) =
+            blocking_attachment(&registry, &drops, &entered, now);
+        first._admission = admissions.enqueue().unwrap().try_start().unwrap();
+        second._admission = admissions.enqueue().unwrap().try_start().unwrap();
+        assert!(first._admission.is_some() && second._admission.is_some());
+        let first_token = first.entry.token.clone();
+        let second_token = second.entry.token.clone();
+        first.detach(now).unwrap();
+        second.detach(now).unwrap();
+        let mut waiting = admissions.enqueue().unwrap();
+        assert!(waiting.try_start().unwrap().is_none());
+
+        let mut reaper = Reaper::start(Arc::clone(&registry)).unwrap();
+        let release = ReleaseDrops(vec![first_release, second_release]);
+        let first_receipt = registry
+            .cancel(&authority(), [1; 32], &first_token)
+            .unwrap();
+        let cleanup_thread = observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_ne!(cleanup_thread, thread::current().id());
+        assert!(first_stop.load(Ordering::Acquire));
+        assert!(!first_receipt.is_drained());
+
+        // The cleanup thread is still blocked. A second authenticated control
+        // request must return and signal its owner without inheriting that join.
+        let second_receipt = registry
+            .cancel(&authority(), [1; 32], &second_token)
+            .unwrap();
+        assert!(second_stop.load(Ordering::Acquire));
+        assert!(!second_receipt.is_drained());
+        assert!(
+            registry
+                .claim(&authority(), [1; 32], &second_token, connection(), now)
+                .is_err()
+        );
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert!(waiting.try_start().unwrap().is_none());
+        assert!(
+            registry
+                .reserve([1; 32], connection(), now + Duration::from_secs(30), now)
+                .is_err(),
+            "retiring payloads retain registry capacity"
+        );
+        reaper.check().unwrap();
+
+        drop(release);
+        reaper.finish().unwrap();
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+        assert!(first_receipt.is_drained() && second_receipt.is_drained());
+        assert!(waiting.try_start().unwrap().is_some());
+        assert!(lock(&registry.entries).is_empty());
+    }
+
+    #[test]
+    fn expired_resume_defers_payload_cleanup_to_the_owned_reaper() {
+        let now = Instant::now();
+        let expired = now - Duration::from_secs(2);
+        let registry = Registry::new(authority(), 1, Duration::from_secs(1)).unwrap();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (entered, observed) = mpsc::channel();
+        let (stopped, release, attached) =
+            blocking_attachment(&registry, &drops, &entered, expired);
+        let token = attached.entry.token.clone();
+        attached.detach(expired).unwrap();
+        let release = ReleaseDrops(vec![release]);
+        assert!(
+            registry
+                .claim(&authority(), [1; 32], &token, connection(), now)
+                .is_err()
+        );
+        assert!(stopped.load(Ordering::Acquire));
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert!(observed.try_recv().is_err());
+
+        let mut reaper = Reaper::start(Arc::clone(&registry)).unwrap();
+        // Keep release ahead of the reaper join during assertion unwind too.
+        let release_before_join = release;
+        let cleanup_thread = observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_ne!(cleanup_thread, thread::current().id());
+        drop(release_before_join);
+        reaper.finish().unwrap();
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn input_cancellation_confirms_only_after_cleanup_and_admission_release() {
+        use crate::coord::canonical_local::service::OperationAdmissions;
+
+        let now = Instant::now();
+        let registry = Registry::<Payload>::new(authority(), 1, Duration::from_secs(60)).unwrap();
+        let admissions = OperationAdmissions::new(1, 1);
+        let admission = admissions.enqueue().unwrap().try_start().unwrap().unwrap();
+        let mut waiting = admissions.enqueue().unwrap();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (entered, observed) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let (issued, tokens) = mpsc::channel();
+        let (finish, finished) = mpsc::channel();
+        thread::scope(|scope| {
+            let registry_ref = &registry;
+            let drops = Arc::clone(&drops);
+            let handler = scope.spawn(move || {
+                // Match the production declaration order: cleanup and the
+                // admission must finish before the transferred guard drops.
+                let input_drain;
+                let _input = BlockingPayload {
+                    entered,
+                    release: released,
+                    drops,
+                    _admission: Some(admission),
+                };
+                let mut reservation = registry_ref
+                    .reserve(
+                        [1; 32],
+                        connection(),
+                        now + Duration::from_secs(30),
+                        now,
+                    )
+                    .unwrap();
+                input_drain = reservation.input_drain_guard().unwrap();
+                assert!(reservation.input_drain_guard().is_err());
+                issued.send(reservation.token().clone()).unwrap();
+                finished.recv_timeout(Duration::from_secs(5)).unwrap();
+                drop(reservation);
+                // The guard stays in this lexical scope; its drop follows input.
+                let _ = &input_drain;
+            });
+            let release = ReleaseDrops(vec![release]);
+            let token = tokens.recv_timeout(Duration::from_secs(5)).unwrap();
+            let receipt = registry.cancel(&authority(), [1; 32], &token).unwrap();
+            assert!(!receipt.is_drained());
+            finish.send(()).unwrap();
+            observed.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(!receipt.is_drained());
+            assert!(waiting.try_start().unwrap().is_none());
+            assert!(
+                registry
+                    .reserve([1; 32], connection(), now + Duration::from_secs(30), now)
+                    .is_err(),
+                "input cleanup retains registry capacity"
+            );
+            drop(release);
+            handler.join().unwrap();
+            assert!(receipt.is_drained());
+        });
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(waiting.try_start().unwrap().is_some());
+    }
+
+    #[test]
+    fn cancelled_activation_drains_the_incoming_payload_before_confirming() {
+        let now = Instant::now();
+        let registry = Registry::new(authority(), 1, Duration::from_secs(60)).unwrap();
+        let reservation = registry
+            .reserve([1; 32], connection(), now + Duration::from_secs(30), now)
+            .unwrap();
+        let receipt = registry
+            .cancel(&authority(), [1; 32], reservation.token())
+            .unwrap();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (entered, observed) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+
+        thread::scope(|scope| {
+            let drops = Arc::clone(&drops);
+            let handler = scope.spawn(move || {
+                let result = reservation.activate(
+                    BlockingPayload {
+                        entered,
+                        release: released,
+                        drops,
+                        _admission: None,
+                    },
+                    now + Duration::from_secs(30),
+                    now,
+                );
+                assert!(result.is_err());
+            });
+            let release = ReleaseDrops(vec![release]);
+            observed.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(!receipt.is_drained());
+            assert!(
+                registry
+                    .reserve([1; 32], connection(), now + Duration::from_secs(30), now)
+                    .is_err()
+            );
+            drop(release);
+            handler.join().unwrap();
+        });
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(receipt.is_drained());
+        assert!(lock(&registry.entries).is_empty());
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn a_panicking_payload_never_confirms_cancellation() {
+        struct Panics;
+        impl Drop for Panics {
+            fn drop(&mut self) {
+                panic!("injected payload drain failure");
+            }
+        }
+
+        let now = Instant::now();
+        let registry = Registry::new(authority(), 1, Duration::from_secs(60)).unwrap();
+        let reservation = registry
+            .reserve([1; 32], connection(), now + Duration::from_secs(30), now)
+            .unwrap();
+        let token = reservation.token().clone();
+        reservation
+            .activate(Panics, now + Duration::from_secs(60), now)
+            .unwrap()
+            .detach(now)
+            .unwrap();
+        let receipt = registry.cancel(&authority(), [1; 32], &token).unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            registry.reap(now);
+        }));
+        assert!(result.is_err());
+        assert!(!receipt.is_drained());
+        assert!(lock(&registry.entries).is_empty());
     }
 
     #[test]

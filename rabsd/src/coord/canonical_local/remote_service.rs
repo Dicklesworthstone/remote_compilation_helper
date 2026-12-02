@@ -827,6 +827,23 @@ struct RemoteBuild {
     _admission: AdmittedOperation,
 }
 
+/// A cancel request never inherits a detached writer's blocking destructor.
+/// Its original deadline bounds this cooperative wait; cleanup remains owned
+/// by the active session or the reaper if the requesting connection leaves.
+async fn acknowledge_cancellation<S: AsyncRead + AsyncWrite + Unpin>(
+    wire: &mut Wire<S>,
+    receipt: &operations::CancellationReceipt,
+    stopped: &AtomicBool,
+    deadline: Instant,
+) -> io::Result<()> {
+    while !receipt.is_drained() {
+        checkpoint(stopped, deadline)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        asupersync::time::sleep(runtime_transport_now(), ACCEPT_POLL.min(remaining)).await;
+    }
+    wire.send(&Message::Cancelled {}, stopped, deadline).await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_session<S: AsyncRead + AsyncWrite + Unpin>(
     wire: &mut Wire<S>,
@@ -856,10 +873,8 @@ async fn handle_session<S: AsyncRead + AsyncWrite + Unpin>(
             .coord
             .authority()
             .ok_or_else(|| invalid("remote canonical coordinator has no active authority"))?;
-        operations.cancel(&authority, edge_pin, &token.native()?)?;
-        return wire
-            .send(&Message::Cancelled {}, stopped, declaration_deadline)
-            .await;
+        let receipt = operations.cancel(&authority, edge_pin, &token.native()?)?;
+        return acknowledge_cancellation(wire, &receipt, stopped, declaration_deadline).await;
     }
     if let Message::Resume {
         version,
@@ -943,6 +958,10 @@ async fn handle_session<S: AsyncRead + AsyncWrite + Unpin>(
     let queue_deadline = Instant::now()
         .checked_add(Duration::from_secs(config.queue_timeout_seconds))
         .ok_or_else(|| invalid("remote operation admission deadline overflow"))?;
+    // This guard is initialized when the resume token is issued. Its earlier
+    // declaration makes input failure release every later resource and the
+    // admission permit BEFORE confirming an authenticated cancellation.
+    let input_drain;
     // Keep this permit through input custody, execution, final delivery and
     // every error/drop path. It is separate from the existing Cargo root token.
     let admission = acquire_operation(wire, admissions, edge_pin, stopped, queue_deadline, || {
@@ -983,12 +1002,13 @@ async fn handle_session<S: AsyncRead + AsyncWrite + Unpin>(
     let input_deadline = Instant::now() + TOOLCHAIN_INPUT_BUDGET;
     // Issue the resume credential before the client can attempt InputsDone.
     // Only this reservation's original input owner can activate execution.
-    let reservation = operations.reserve(
+    let mut reservation = operations.reserve(
         edge_pin,
         Arc::clone(stopped),
         input_deadline,
         Instant::now(),
     )?;
+    input_drain = reservation.input_drain_guard()?;
     let cancelled = || {
         stopped.load(Ordering::Acquire) || !runtime.healthy() || Instant::now() >= input_deadline
     };
@@ -1059,6 +1079,7 @@ async fn handle_session<S: AsyncRead + AsyncWrite + Unpin>(
         execution_deadline,
         Instant::now(),
     )?;
+    input_drain.activated();
     serve_attachment(wire, &runtime, operation, stopped, (0, 0)).await
 }
 
@@ -2532,6 +2553,118 @@ mod tests {
             }
         }
         panic!("scripted remote admission did not settle");
+    }
+
+    #[test]
+    fn cancellation_ack_waits_for_the_owner_to_finish_draining() {
+        let authority = rabs_protocol::authority::CoordinatorAuthority {
+            cluster_id: rabs_protocol::authority::ClusterId("cancel-ack-test".into()),
+            credential_generation: 1,
+            term: 1,
+            incarnation_id: rabs_protocol::authority::CoordinatorIncarnationId(1),
+        };
+        let now = Instant::now();
+        let registry = Registry::new(authority.clone(), 1, Duration::from_secs(60)).unwrap();
+        let reservation = registry
+            .reserve(
+                [1; 32],
+                Arc::new(AtomicBool::new(false)),
+                now + Duration::from_secs(30),
+                now,
+            )
+            .unwrap();
+        let token = reservation.token().clone();
+        let mut owner = Some(
+            reservation
+                .activate((), now + Duration::from_secs(30), now)
+                .unwrap(),
+        );
+        let receipt = registry.cancel(&authority, [1; 32], &token).unwrap();
+        let peer = AdmissionPeer::new(Vec::new());
+        let output = Arc::clone(&peer.output);
+        let mut wire = Wire::new(peer);
+        let stopped = AtomicBool::new(false);
+        let network = session_runtime(1).unwrap();
+        let mut saw_pending = false;
+        let mut wait = pin!(acknowledge_cancellation(
+            &mut wire,
+            &receipt,
+            &stopped,
+            Instant::now() + Duration::from_secs(3),
+        ));
+        block_on_top_level(
+            &network,
+            std::future::poll_fn(|context| {
+                let result = wait.as_mut().poll(context);
+                if result.is_pending() && !saw_pending {
+                    assert!(!receipt.is_drained());
+                    assert!(messages(&output).is_empty());
+                    saw_pending = true;
+                    drop(owner.take());
+                }
+                result
+            }),
+        )
+        .unwrap();
+        assert!(saw_pending, "live custody must defer the cancellation ACK");
+        assert!(receipt.is_drained());
+        assert_eq!(messages(&output), vec![json!({"kind": "cancelled"})]);
+    }
+
+    #[test]
+    fn cancellation_ack_preserves_stop_and_deadline_while_cleanup_is_pending() {
+        let authority = rabs_protocol::authority::CoordinatorAuthority {
+            cluster_id: rabs_protocol::authority::ClusterId("cancel-deadline-test".into()),
+            credential_generation: 1,
+            term: 1,
+            incarnation_id: rabs_protocol::authority::CoordinatorIncarnationId(1),
+        };
+        let now = Instant::now();
+        let registry = Registry::new(authority.clone(), 1, Duration::from_secs(60)).unwrap();
+        let reservation = registry
+            .reserve(
+                [1; 32],
+                Arc::new(AtomicBool::new(false)),
+                now + Duration::from_secs(30),
+                now,
+            )
+            .unwrap();
+        let token = reservation.token().clone();
+        let owner = reservation
+            .activate((), now + Duration::from_secs(30), now)
+            .unwrap();
+        let receipt = registry.cancel(&authority, [1; 32], &token).unwrap();
+        let peer = AdmissionPeer::new(Vec::new());
+        let output = Arc::clone(&peer.output);
+        let mut wire = Wire::new(peer);
+        let stopped = AtomicBool::new(false);
+        let network = session_runtime(1).unwrap();
+        let error = block_on_top_level(
+            &network,
+            acknowledge_cancellation(
+                &mut wire,
+                &receipt,
+                &stopped,
+                Instant::now() + Duration::from_millis(20),
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(!receipt.is_drained());
+        assert!(messages(&output).is_empty());
+
+        stopped.store(true, Ordering::Release);
+        let error = ready(acknowledge_cancellation(
+            &mut wire,
+            &receipt,
+            &stopped,
+            Instant::now() + Duration::from_secs(3),
+        ))
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(messages(&output).is_empty());
+        drop(owner);
+        assert!(receipt.is_drained());
     }
 
     fn service_profile() -> (tempfile::TempDir, ServiceProfile) {
