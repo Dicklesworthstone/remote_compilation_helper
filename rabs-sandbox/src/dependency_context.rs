@@ -22,6 +22,8 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+pub mod native_archive;
+
 /// Both peers must explicitly select this capability before dependency execution.
 pub const DEPENDENCY_CONTEXT_VERSION: &str = "dependency-exec-v8";
 /// Separately negotiated canonical Cargo dependency execution. This is not a

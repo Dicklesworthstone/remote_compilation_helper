@@ -6,7 +6,7 @@
 //! whether a request is eligible for sampled cache serving or must
 //! execute PRIVATELY as fresh shadow evidence:
 //!
-//! - only LOW-RISK registry classes are ever sampled;
+//! - only independently qualified, explicitly bounded classes are sampled;
 //! - a published action must have an eligible serving disposition and
 //!   no durable quarantine or named blocking references;
 //! - evidence counts independent, attributable attempts of THIS action,
@@ -60,6 +60,10 @@ pub const SERVING_SAMPLE_QUARANTINE_REASON: &str = "k008-served-divergence";
 pub enum ActionClassRisk {
     /// Registry/git dependency actions (first served class, M4).
     LowRiskRegistry,
+    /// Deterministic native archives reproduced by an independently supervised
+    /// closed execution against exact captured objects, SDK and runtime. Rust
+    /// compiler samples and optional dependency SPRT promotion do not qualify it.
+    ClosedNativeArchive,
     /// Complete-workspace pure Rust leaf-library archives, qualified by the
     /// retained Cargo graph and closed remote execution profile. This does not
     /// inherit the dependency class's optional SPRT promotion evidence.

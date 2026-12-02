@@ -19,6 +19,7 @@ use crate::metadata_store::{RabsMetadataStore, SqlValue, StoreError};
 // ActionDescriptor. Keep this versioned vocabulary identical to its writer.
 const CLASS_RECEIPT: &str = "rabs-live-action-class-v1";
 const DEPENDENCY_CLASS: &str = "rustc-dependency-compile";
+const NATIVE_ARCHIVE_CLASS: &str = "native-archive-closed-v2";
 const WORKSPACE_RLIB_CLASS: &str = "rustc-workspace-closed-rlib-v2";
 const WORKSPACE_METADATA_CLASS: &str = "rustc-workspace-closed-metadata-v2";
 const WORKSPACE_GENERATED_RLIB_CLASS: &str = "rustc-workspace-generated-rlib-v1";
@@ -119,6 +120,7 @@ pub(super) fn refusal(
         [] => return Ok(None),
         [row] => match row.as_slice() {
             [SqlValue::Text(class)] if class == DEPENDENCY_CLASS => DEPENDENCY_CLASS,
+            [SqlValue::Text(class)] if class == NATIVE_ARCHIVE_CLASS => NATIVE_ARCHIVE_CLASS,
             [SqlValue::Text(class)] if class == WORKSPACE_RLIB_CLASS => WORKSPACE_RLIB_CLASS,
             [SqlValue::Text(class)] if class == WORKSPACE_METADATA_CLASS => {
                 WORKSPACE_METADATA_CLASS
@@ -703,6 +705,7 @@ mod tests {
     #[test]
     fn expanded_workspace_classes_keep_independent_samples_and_holds() {
         for (class, risk) in [
+            (NATIVE_ARCHIVE_CLASS, ActionClassRisk::ClosedNativeArchive),
             (
                 WORKSPACE_GENERATED_RLIB_CLASS,
                 ActionClassRisk::GeneratedWorkspaceRlib,
@@ -809,6 +812,7 @@ mod tests {
             let culprit = published(&mut store, 2, 11);
             bind(&mut store, &culprit, class);
             let unrelated: Vec<_> = [
+                NATIVE_ARCHIVE_CLASS,
                 WORKSPACE_RLIB_CLASS,
                 WORKSPACE_METADATA_CLASS,
                 WORKSPACE_GENERATED_RLIB_CLASS,
@@ -876,6 +880,55 @@ mod tests {
                 assert_eq!(refusal(&mut store, &key).unwrap(), None);
             }
         }
+    }
+
+    #[test]
+    fn native_archive_requires_its_own_evidence_and_quarantines_its_own_class() {
+        let mut store = SqlMetadataStore::open(RusqliteEngine::open_in_memory().unwrap()).unwrap();
+        let native = published(&mut store, 1, 10);
+        bind(&mut store, &native, NATIVE_ARCHIVE_CLASS);
+        let native_peer = published(&mut store, 2, 11);
+        bind(&mut store, &native_peer, NATIVE_ARCHIVE_CLASS);
+        let rustc = healthy(&mut store, 3, 12);
+        let policy = SamplingPolicy::sample_all(2, 10_000);
+        assert!(matches!(
+            super::super::decide(
+                &mut store,
+                &action(1),
+                ActionClassRisk::ClosedNativeArchive,
+                &policy,
+                false
+            )
+            .unwrap(),
+            SampleGateDecision::ExecutePrivately(
+                PrivateExecutionReason::InsufficientVerificationSamples {
+                    observed: 0,
+                    required: 2
+                }
+            )
+        ));
+        samples(&mut store, 1, 10, 2, 0);
+        assert_eq!(
+            super::super::decide(
+                &mut store,
+                &action(1),
+                ActionClassRisk::ClosedNativeArchive,
+                &policy,
+                false
+            )
+            .unwrap(),
+            SampleGateDecision::ServeFromCache
+        );
+        incident(&mut store, &native_peer, "semantic");
+        assert_eq!(
+            refusal(&mut store, &native).unwrap(),
+            Some(PrivateExecutionReason::ClassSafetyHold {
+                class: NATIVE_ARCHIVE_CLASS.into(),
+                culprit_action_key: native_peer,
+                reason: "divergence-incident"
+            })
+        );
+        assert_eq!(refusal(&mut store, &rustc).unwrap(), None);
     }
 
     #[test]

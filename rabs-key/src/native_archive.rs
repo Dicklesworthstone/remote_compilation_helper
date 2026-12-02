@@ -1,7 +1,7 @@
 //! Exact keys for deterministic native archives made inside canonical Cargo.
 //!
 //! This is a deliberately closed invocation class: one fresh regular archive,
-//! explicit deterministic replacement plus symbol indexing, and named ordinary
+//! explicit deterministic creation, and named ordinary
 //! object inputs. Parsing performs no I/O. The coordinator must bind the selected
 //! program to its captured SDK, retain and validate each input, prove destination
 //! absence, and validate the resulting ordinary archive before publication.
@@ -20,25 +20,33 @@ use rabs_protocol::raw_bytes::RawBytes;
 use rabs_protocol::result_identity::TypedDigest;
 
 use crate::action_key::{
-    action_input_manifest_digest, compute_action_key, negative_dependency_set_digest,
+    DOMAIN_ACTION_INPUT_MANIFEST, DOMAIN_NEGATIVE_DEPENDENCY_SET, action_input_manifest_digest,
+    compute_action_key, negative_dependency_set_digest,
 };
 use crate::canonical::CanonicalEncoder;
 use crate::epochs::{CURRENT_KEY_EPOCH, CURRENT_PROJECTION_EPOCH};
 use crate::hit_verification::{descriptor_canonical_bytes, descriptor_digest};
-use crate::output_declarations::{OutputClass, OutputDeclaration, OutputDeclarationSet};
-use crate::path_policy::{BuildPathSemanticPolicy, policy_component_digest};
+use crate::output_declarations::{
+    DOMAIN_OUTPUT_DECLARATIONS, OutputClass, OutputDeclaration, OutputDeclarationSet,
+};
+use crate::path_policy::{BuildPathSemanticPolicy, DOMAIN_PATH_POLICY, policy_component_digest};
 use crate::typed_digest::compute;
 
 const TOOLCHAIN: &str = "/__rabs/toolchain";
 const TARGET: &str = "/__rabs/out/cargo";
 const DATA_ROOTS: [&str; 3] = ["/__rabs/workspace", "/__rabs/cargo-home", TARGET];
 
+/// Complete captured SDK identity supplied by the coordinator, not a version string.
+pub const DOMAIN_NATIVE_ARCHIVE_TOOLCHAIN: &str = "rabs.native-archive.captured-toolchain.v1";
+
 /// The separately versioned native archive execution and admission policy.
-pub const NATIVE_ARCHIVE_PROFILE: &str = "canonical-native-archive-v1: captured SDK ar/llvm-ar; \
+pub const NATIVE_ARCHIVE_PROFILE: &str = "canonical-native-archive-v2: captured SDK ar/llvm-ar; \
     exact ordered argv and complete presented environment; C/POSIX locale and observed ordered \
-    canonical loader search roots; explicit deterministic rcsD/crsD; initially absent ordinary archive; \
+    canonical loader search roots; explicit deterministic rcsD/crsD or fresh cqD; initially absent ordinary archive; \
     retained ordinary object inputs only; no plugins, response files, thin archives or \
-    deferred native reads; validate input identity and output closure before publication";
+    deferred native reads; validate input identity and output closure; independently supervise \
+    a second execution in a closed input view with retained runtime and fresh private output; \
+    compare complete archive bytes and diagnostics before publication";
 
 /// A native wrapper request. The executable is argv[0].
 #[derive(Debug, Clone, Copy)]
@@ -239,10 +247,10 @@ pub fn plan_native_archive(
     }
     if !matches!(
         request.argv[1].as_str(),
-        "rcsD" | "crsD" | "-rcsD" | "-crsD"
+        "rcsD" | "crsD" | "-rcsD" | "-crsD" | "cqD" | "-cqD"
     ) {
         return Err(NativeArchiveRefusal::Invocation(
-            "only explicit deterministic rcsD or crsD creation is admitted",
+            "only explicit deterministic rcsD, crsD or fresh cqD creation is admitted",
         ));
     }
     if !data_path(request.cwd) {
@@ -435,6 +443,56 @@ pub fn native_archive_key(
     })
 }
 
+/// Recognize only the current independently reproduced native archive class.
+///
+/// This is a serving-policy discriminator, not proof of execution or permission
+/// to publish. The live coordinator must separately obtain its trusted closed
+/// execution and ordinary publication evidence. Historical native descriptors
+/// with local wrapper capture, foreign domains or relaxed policies do not match.
+#[must_use]
+pub fn is_native_archive_descriptor(descriptor: &ActionDescriptor) -> bool {
+    let domains = [
+        "rabs.native-archive.invocation.v1",
+        "rabs.native-archive.cwd.v1",
+        DOMAIN_ACTION_INPUT_MANIFEST,
+        DOMAIN_NEGATIVE_DEPENDENCY_SET,
+        "rabs.native-archive.dependencies.v1",
+        DOMAIN_NATIVE_ARCHIVE_TOOLCHAIN,
+        "rabs.native-archive.output-platform.v1",
+        "rabs.native-archive.environment.v1",
+        "rabs.native-archive.isolation.v1",
+        DOMAIN_PATH_POLICY,
+        "rabs.native-archive.execution.v1",
+        DOMAIN_OUTPUT_DECLARATIONS,
+    ];
+    let components = descriptor.key_input_components();
+    descriptor.action_class == ActionClass::NativeArchive
+        && descriptor.key_epoch == CURRENT_KEY_EPOCH
+        && descriptor.projection_epoch == CURRENT_PROJECTION_EPOCH
+        && components.len() == domains.len()
+        && components
+            .iter()
+            .zip(domains)
+            .all(|((_, digest), expected)| digest.domain == expected)
+        && descriptor.sandbox_semantic_policy
+            == compute(
+                "rabs.native-archive.isolation.v1",
+                NATIVE_ARCHIVE_PROFILE.as_bytes(),
+            )
+        && descriptor.dependency_inputs
+            == compute(
+                "rabs.native-archive.dependencies.v1",
+                b"all explicit ordinary object bytes belong to the positive input manifest",
+            )
+        && descriptor.output_platform
+            == compute(
+                "rabs.native-archive.output-platform.v1",
+                b"ordinary non-thin archive format from exact captured archiver and object bytes",
+            )
+        && descriptor.build_path_semantic_policy
+            == policy_component_digest(BuildPathSemanticPolicy::CanonicalPortablePath)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -602,6 +660,33 @@ mod tests {
     }
 
     #[test]
+    fn fresh_cc_rs_quick_append_keeps_exact_order_and_separate_indexing_passes_through() {
+        for operation in ["cqD", "-cqD"] {
+            let mut args = argv();
+            args[1] = operation.into();
+            let planned = plan(&args, &[]);
+            assert_eq!(planned.argv, args);
+            assert_eq!(
+                planned.inputs,
+                [format!("{CWD}/first.o"), format!("{CWD}/second.o")]
+            );
+            key(&planned, &manifest(&planned));
+        }
+        for operation in ["cq", "cqU", "cqDT", "sD"] {
+            let mut args = argv();
+            args[1] = operation.into();
+            assert!(
+                plan_native_archive(NativeArchiveRequest {
+                    argv: &args,
+                    cwd: CWD,
+                    env: &[],
+                })
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn environment_is_exact_and_requires_captured_loader_and_locale() {
         let args = argv();
         for (name, value) in [
@@ -749,6 +834,34 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn serving_class_requires_exact_independent_execution_policy_and_domains() {
+        let planned = plan(&argv(), &[]);
+        let keyed = native_archive_key(
+            &planned,
+            &manifest(&planned),
+            &compute(DOMAIN_NATIVE_ARCHIVE_TOOLCHAIN, b"captured SDK"),
+            &compute("rabs.native-archive.test-runtime.v1", b"runtime"),
+        )
+        .unwrap();
+        assert!(is_native_archive_descriptor(&keyed.descriptor));
+        let changes: [fn(&mut ActionDescriptor); 8] = [
+            |descriptor| descriptor.action_class = ActionClass::Link,
+            |descriptor| descriptor.key_epoch += 1,
+            |descriptor| descriptor.projection_epoch += 1,
+            |descriptor| descriptor.sandbox_semantic_policy.bytes[0] ^= 1,
+            |descriptor| descriptor.dependency_inputs.bytes[0] ^= 1,
+            |descriptor| descriptor.output_platform.bytes[0] ^= 1,
+            |descriptor| descriptor.toolchain.domain = "unverified-sdk-path",
+            |descriptor| descriptor.normalized_invocation.domain = "foreign-invocation",
+        ];
+        for change in changes {
+            let mut descriptor = keyed.descriptor.clone();
+            change(&mut descriptor);
+            assert!(!is_native_archive_descriptor(&descriptor));
+        }
     }
 
     #[test]

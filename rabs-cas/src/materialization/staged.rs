@@ -188,6 +188,47 @@ impl PrivateStage {
         }
         Ok(())
     }
+
+    fn install_new(&self, destination: &Path) -> std::io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use rustix::fs::{Mode, OFlags, RenameFlags, open, renameat_with};
+            let parent = destination.parent().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "destination has no parent",
+                )
+            })?;
+            let name = destination.file_name().ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "destination has no name")
+            })?;
+            let directory = open(
+                parent,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?;
+            // Anchor the source to its retained stage descriptor and let the
+            // kernel enforce absence at the actual installation frontier.
+            // An existence check followed by ordinary rename would clobber a
+            // destination created while the result was being staged.
+            renameat_with(
+                &self.directory_file,
+                "object",
+                &directory,
+                name,
+                RenameFlags::NOREPLACE,
+            )?;
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = destination;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "atomic absent-output installation is unsupported on this platform",
+            ))
+        }
+    }
 }
 
 impl Drop for PrivateStage {
@@ -513,8 +554,28 @@ impl PreparedActionOutputs {
     /// No payload reads or hashing occur here. A rename failure reports the exact
     /// installed prefix; it NEVER grants fallback execution authority.
     pub fn install(
+        self,
+        store: &mut dyn RabsMetadataStore,
+    ) -> Result<ActionMaterializationReceipt, ActionMaterializeFailure> {
+        self.install_inner(store, false)
+    }
+
+    /// Install only into absent destinations, atomically refusing any file,
+    /// directory or symlink that appeared after selection or private staging.
+    /// This preserves a fresh-output action's negative input fact. As with
+    /// `install`, a failure reports the exact installed prefix and grants no
+    /// fallback permission; the caller must retain its destination ownership.
+    pub fn install_new(
+        self,
+        store: &mut dyn RabsMetadataStore,
+    ) -> Result<ActionMaterializationReceipt, ActionMaterializeFailure> {
+        self.install_inner(store, true)
+    }
+
+    fn install_inner(
         mut self,
         store: &mut dyn RabsMetadataStore,
+        require_absent: bool,
     ) -> Result<ActionMaterializationReceipt, ActionMaterializeFailure> {
         self.settle_corruption(store)
             .map_err(|error| ActionMaterializeFailure {
@@ -544,8 +605,15 @@ impl PreparedActionOutputs {
             }
             let began = Instant::now();
             if let Err(error) = prepared.stage.verify().and_then(|()| {
-                std::fs::rename(&prepared.stage.path, &prepared.output.destination)
-                    .map_err(io_err("rename-into-place"))
+                if require_absent {
+                    prepared
+                        .stage
+                        .install_new(&prepared.output.destination)
+                        .map_err(io_err("rename-new-into-place"))
+                } else {
+                    std::fs::rename(&prepared.stage.path, &prepared.output.destination)
+                        .map_err(io_err("rename-into-place"))
+                }
             }) {
                 return Err(ActionMaterializeFailure { installed, error });
             }

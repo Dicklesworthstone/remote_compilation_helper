@@ -95,6 +95,75 @@ impl Fixture {
 }
 
 #[test]
+fn native_archive_install_new_preserves_destinations_created_after_staging() {
+    use std::os::unix::fs::symlink;
+
+    for kind in ["file", "symlink", "directory"] {
+        let mut fixture = Fixture::new();
+        let output = fixture.add("libnative.a", OutputRole::Materializable, b"cached archive");
+        let prepared = fixture.select().stage(&|_, _| Ok(())).unwrap();
+        assert!(!output.destination.exists());
+        let sentinel = fixture.root.path().join("sentinel");
+        std::fs::write(&sentinel, b"keep sentinel").unwrap();
+        match kind {
+            "file" => std::fs::write(&output.destination, b"racing archive input").unwrap(),
+            "symlink" => symlink(&sentinel, &output.destination).unwrap(),
+            "directory" => std::fs::create_dir(&output.destination).unwrap(),
+            _ => unreachable!(),
+        }
+        let before = std::fs::symlink_metadata(&output.destination).unwrap();
+        let failure = prepared.install_new(&mut fixture.store).unwrap_err();
+        assert!(failure.installed.is_empty(), "{kind}");
+        let after = std::fs::symlink_metadata(&output.destination).unwrap();
+        assert_eq!(
+            (before.dev(), before.ino(), before.mode()),
+            (after.dev(), after.ino(), after.mode()),
+            "{kind}"
+        );
+        if kind == "file" {
+            assert_eq!(
+                std::fs::read(&output.destination).unwrap(),
+                b"racing archive input"
+            );
+        }
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"keep sentinel");
+        assert_eq!(fixture.stages(), 0);
+    }
+}
+
+#[test]
+fn native_archive_install_new_delivers_verified_private_bytes_to_an_absent_path() {
+    let mut fixture = Fixture::new();
+    let output = fixture.add(
+        "libnative.a",
+        OutputRole::Materializable,
+        b"verified archive",
+    );
+    let prepared = fixture.select().stage(&|_, _| Ok(())).unwrap();
+    let receipt = prepared.install_new(&mut fixture.store).unwrap();
+    assert_eq!(receipt.installed.len(), 1);
+    assert_eq!(
+        std::fs::read(&output.destination).unwrap(),
+        b"verified archive"
+    );
+    assert_eq!(
+        std::fs::metadata(&output.destination)
+            .unwrap()
+            .modified()
+            .unwrap(),
+        fixture.freshness
+    );
+    let source = fixture.store.object_locations(&output.object).unwrap()[0]
+        .0
+        .clone();
+    assert_ne!(
+        std::fs::metadata(source).unwrap().ino(),
+        std::fs::metadata(&output.destination).unwrap().ino()
+    );
+    assert_eq!(fixture.stages(), 0);
+}
+
+#[test]
 fn selection_and_staging_do_not_install_and_final_outputs_are_private_and_ordered() {
     let mut fixture = Fixture::new();
     let tail = fixture.add(
