@@ -54,6 +54,46 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InvocationKind {
+    Rustc,
+    NativeArchive,
+}
+
+struct Invocation {
+    kind: InvocationKind,
+    program: OsString,
+    args: Vec<OsString>,
+}
+
+/// The canonical driver installs this same authenticated executable as
+/// `rabs-ar` and supplies its captured archive program separately. An explicit
+/// mode also permits launcher use without changing the original tool's argv.
+fn invocation(
+    mut argv: impl Iterator<Item = OsString>,
+    real_archive: impl FnOnce() -> Option<OsString>,
+) -> Option<Invocation> {
+    let executable = argv.next()?;
+    let (kind, program) = if Path::new(&executable).file_name() == Some(OsStr::new("rabs-ar")) {
+        (InvocationKind::NativeArchive, real_archive()?)
+    } else {
+        let first = argv.next()?;
+        if first == "--native-ar" {
+            (InvocationKind::NativeArchive, argv.next()?)
+        } else {
+            (InvocationKind::Rustc, first)
+        }
+    };
+    if program.is_empty() || program == executable {
+        return None;
+    }
+    Some(Invocation {
+        kind,
+        program,
+        args: argv.collect(),
+    })
+}
+
 /// Minimal JSON string encoder (quotes + escapes; no serde by design).
 fn json_string(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
@@ -352,7 +392,10 @@ fn socket_path() -> String {
 }
 
 /// Probes never consult: they are sub-millisecond cargo internals.
-fn is_probe(args: &[OsString]) -> bool {
+fn is_probe(kind: InvocationKind, args: &[OsString]) -> bool {
+    if kind == InvocationKind::NativeArchive {
+        return matches!(args, [option] if matches!(option.to_str(), Some("--version" | "-V" | "--help" | "-h")));
+    }
     args.iter().any(|a| a == "-vV" || a == "-V")
         || args
             .windows(2)
@@ -363,8 +406,8 @@ fn is_probe(args: &[OsString]) -> bool {
 /// The shadow JSON protocol cannot represent arbitrary Unix argv bytes.
 /// Do not panic or substitute replacement characters: skip observation
 /// for such commands and exec the original OsStrings unchanged.
-fn shadow_argv(real_rustc: &OsStr, args: &[OsString]) -> Option<Vec<String>> {
-    if is_probe(args) {
+fn shadow_argv(kind: InvocationKind, real_rustc: &OsStr, args: &[OsString]) -> Option<Vec<String>> {
+    if is_probe(kind, args) {
         return None;
     }
     std::iter::once(real_rustc)
@@ -981,6 +1024,7 @@ fn trace_bypass(reason: &str, args: &[String]) {
 }
 
 fn observe_with_breaker(
+    kind: InvocationKind,
     socket: &str,
     path: &str,
     args: &[String],
@@ -1029,7 +1073,7 @@ fn observe_with_breaker(
     // It supplies no evidence of daemon health and consumes no probe window.
     let request = std::env::current_dir()
         .ok()
-        .and_then(|cwd| request_frame::prepare(args, cwd.to_str()?, std::env::vars_os));
+        .and_then(|cwd| request_frame::prepare(kind, args, cwd.to_str()?, std::env::vars_os));
     let Some(request) = request else {
         trace_bypass("request-unrepresentable", args);
         return Live::PassThrough;
@@ -1419,13 +1463,14 @@ fn main() {
         return;
     }
     supervision::run_if_guard();
-    let mut argv = std::env::args_os().skip(1);
-    let Some(real_rustc) = argv.next() else {
-        eprintln!("rabs-wrap: usage: rabs-wrap <real-rustc> <args…>");
+    let Some(invocation) = invocation(std::env::args_os(), || std::env::var_os("RABS_REAL_AR"))
+    else {
+        eprintln!(
+            "rabs-wrap: usage: rabs-wrap <real-rustc> <args…> or rabs-wrap --native-ar <real-ar> <args…>; rabs-ar requires RABS_REAL_AR"
+        );
         std::process::exit(2);
     };
-    let args: Vec<OsString> = argv.collect();
-    run_wrapper(&real_rustc, &args);
+    run_wrapper(invocation.kind, &invocation.program, &invocation.args);
 }
 
 /// Keep optional wrapper failures out of Cargo's diagnostic stream. The real
@@ -1433,8 +1478,8 @@ fn main() {
 /// a panic before any authority/exposure runs that exact original chain. An
 /// accepted operation, lost original caller, or uncertain ownership check
 /// instead exits silently, including when a relay still holds stderr's lock.
-fn run_wrapper(real_rustc: &OsStr, args: &[OsString]) -> ! {
-    if is_probe(args) {
+fn run_wrapper(kind: InvocationKind, real_rustc: &OsStr, args: &[OsString]) -> ! {
+    if is_probe(kind, args) {
         exec_compiler(real_rustc, real_rustc, args, None);
     }
     let panic_fence = PanicFence::default();
@@ -1452,7 +1497,7 @@ fn run_wrapper(real_rustc: &OsStr, args: &[OsString]) -> ! {
         // require the original compiler. A cache hit or remote offer would
         // otherwise bypass that compiler before run_attempt checks ownership.
         match owner {
-            Some(owner) => run_wrapper_inner(real_rustc, args, owner, &panic_fence),
+            Some(owner) => run_wrapper_inner(kind, real_rustc, args, owner, &panic_fence),
             None => exec_compiler(real_rustc, real_rustc, args, None),
         }
     }));
@@ -1473,6 +1518,7 @@ fn run_wrapper(real_rustc: &OsStr, args: &[OsString]) -> ! {
 }
 
 fn run_wrapper_inner(
+    kind: InvocationKind,
     real_rustc: &OsStr,
     args: &[OsString],
     owner: supervision::Owner,
@@ -1482,7 +1528,7 @@ fn run_wrapper_inner(
     panic_fixture("before-consult");
 
     // Probes and unrepresentable argv: no state, no socket, no consult.
-    let observation = shadow_argv(real_rustc, args).and_then(|mut argv| {
+    let observation = shadow_argv(kind, real_rustc, args).and_then(|mut argv| {
         let selected = compiler_for_observation(
             real_rustc,
             std::env::var_os("PATH").as_deref(),
@@ -1499,6 +1545,7 @@ fn run_wrapper_inner(
         // that selected file. Sending only the rustc arguments would leave
         // the daemon statting `--crate-name` and mislabeling receipts.
         let decision = observe_with_breaker(
+            kind,
             &socket_path(),
             &breaker_path(),
             &consult_argv,
@@ -2217,29 +2264,107 @@ mod tests {
     }
 
     #[test]
+    fn native_archive_invocation_preserves_the_original_program_and_arguments() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let raw = OsString::from_vec(b"object-\xff.o".to_vec());
+        let original = vec!["rcsD".into(), "libfixture.a".into(), raw];
+        let implicit = invocation(
+            std::iter::once("/control/rabs-ar".into()).chain(original.clone()),
+            || Some("/toolchain/bin/llvm-ar".into()),
+        )
+        .unwrap();
+        assert_eq!(implicit.kind, InvocationKind::NativeArchive);
+        assert_eq!(implicit.program, OsStr::new("/toolchain/bin/llvm-ar"));
+        assert_eq!(implicit.args, original);
+        let explicit = invocation(
+            ["rabs-wrap", "--native-ar", "/toolchain/bin/llvm-ar"]
+                .into_iter()
+                .map(OsString::from)
+                .chain(original.clone()),
+            || panic!("explicit mode does not read the archive environment"),
+        )
+        .unwrap();
+        assert_eq!(explicit.kind, InvocationKind::NativeArchive);
+        assert_eq!(explicit.program, implicit.program);
+        assert_eq!(explicit.args, original);
+        assert!(shadow_argv(implicit.kind, &implicit.program, &implicit.args).is_none());
+    }
+
+    #[test]
+    fn native_archive_invocation_requires_an_unambiguous_real_program() {
+        assert!(invocation(["rabs-ar".into()].into_iter(), || None).is_none());
+        assert!(invocation(["rabs-ar".into()].into_iter(), || Some("".into())).is_none());
+        assert!(invocation(["rabs-ar".into()].into_iter(), || Some("rabs-ar".into())).is_none());
+        assert!(
+            invocation(
+                ["rabs-wrap", "--native-ar"].into_iter().map(OsString::from),
+                || None
+            )
+            .is_none()
+        );
+        let rustc = invocation(
+            ["rabs-wrap", "rustc", "--crate-name", "test"]
+                .into_iter()
+                .map(OsString::from),
+            || panic!("rustc does not read archive configuration"),
+        )
+        .unwrap();
+        assert_eq!(rustc.kind, InvocationKind::Rustc);
+        assert_eq!(rustc.program, OsStr::new("rustc"));
+        assert_eq!(rustc.args, ["--crate-name", "test"].map(OsString::from));
+    }
+
+    #[test]
+    fn native_archive_probes_stay_local_and_rustc_flags_do_not_hide_archive_work() {
+        for flag in ["--version", "-V", "--help", "-h"] {
+            assert!(is_probe(InvocationKind::NativeArchive, &[flag.into()]));
+            assert!(
+                shadow_argv(
+                    InvocationKind::NativeArchive,
+                    OsStr::new("ar"),
+                    &[flag.into()]
+                )
+                .is_none()
+            );
+        }
+        let args = ["rcsD", "libtest.a", "--print=file-names"].map(OsString::from);
+        assert!(!is_probe(InvocationKind::NativeArchive, &args));
+        assert_eq!(
+            shadow_argv(InvocationKind::NativeArchive, OsStr::new("ar"), &args),
+            Some(
+                ["ar", "rcsD", "libtest.a", "--print=file-names"]
+                    .map(str::to_owned)
+                    .to_vec()
+            )
+        );
+    }
+
+    #[test]
     fn probes_are_classified_and_never_consult() {
         let vv = vec!["-vV".into()];
-        assert!(is_probe(&vv));
+        assert!(is_probe(InvocationKind::Rustc, &vv));
         let cap_v = vec!["-V".into()];
-        assert!(is_probe(&cap_v));
+        assert!(is_probe(InvocationKind::Rustc, &cap_v));
         let target_info = vec![
             "--crate-name".into(),
             "___".into(),
             "--print=file-names".into(),
         ];
-        assert!(is_probe(&target_info));
+        assert!(is_probe(InvocationKind::Rustc, &target_info));
         let real = vec![
             "--crate-name".into(),
             "serde".into(),
             "--edition=2021".into(),
         ];
-        assert!(!is_probe(&real));
+        assert!(!is_probe(InvocationKind::Rustc, &real));
     }
 
     #[test]
     fn shadow_argv_preserves_utf8_and_includes_the_real_compiler() {
         assert_eq!(
             shadow_argv(
+                InvocationKind::Rustc,
                 OsStr::new("/toolchain/rustc"),
                 &["--crate-name".into(), "café".into(), "".into()]
             ),
@@ -2250,7 +2375,7 @@ mod tests {
                 String::new()
             ])
         );
-        assert!(shadow_argv(OsStr::new("rustc"), &["-vV".into()]).is_none());
+        assert!(shadow_argv(InvocationKind::Rustc, OsStr::new("rustc"), &["-vV".into()]).is_none());
     }
 
     #[test]
@@ -2329,8 +2454,15 @@ mod tests {
         use std::os::unix::ffi::OsStringExt;
 
         let raw = OsString::from_vec(b"source-\xff.rs".to_vec());
-        assert!(shadow_argv(OsStr::new("rustc"), std::slice::from_ref(&raw)).is_none());
-        assert!(shadow_argv(&raw, &["source.rs".into()]).is_none());
+        assert!(
+            shadow_argv(
+                InvocationKind::Rustc,
+                OsStr::new("rustc"),
+                std::slice::from_ref(&raw)
+            )
+            .is_none()
+        );
+        assert!(shadow_argv(InvocationKind::Rustc, &raw, &["source.rs".into()]).is_none());
         assert_eq!(raw.into_vec(), b"source-\xff.rs".to_vec());
     }
 
@@ -2413,6 +2545,7 @@ mod tests {
         let wrapper_path = path_text.clone();
         let wrapper = std::thread::spawn(move || {
             observe_with_breaker(
+                InvocationKind::Rustc,
                 &socket_text,
                 &wrapper_path,
                 &["/tc/bin/rustc".to_owned()],
@@ -2447,6 +2580,7 @@ mod tests {
         store_state(path, &state).unwrap();
 
         observe_with_breaker(
+            InvocationKind::Rustc,
             socket.to_str().unwrap(),
             path,
             &[],
@@ -2474,6 +2608,7 @@ mod tests {
         for state in [BreakerState::fresh(), overdue] {
             store_state(path, &state).unwrap();
             let outcome = observe_with_breaker(
+                InvocationKind::Rustc,
                 "/nonexistent/rabsd.sock",
                 path,
                 &["x".repeat(MAX_REQUEST_BYTES)],
@@ -2511,6 +2646,7 @@ mod tests {
         }
 
         observe_with_breaker(
+            InvocationKind::Rustc,
             socket.to_str().unwrap(),
             path,
             &[],
@@ -2536,6 +2672,7 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
 
         observe_with_breaker(
+            InvocationKind::Rustc,
             socket.to_str().unwrap(),
             path.to_str().unwrap(),
             &[],
@@ -2620,7 +2757,7 @@ mod tests {
             "/nonexistent/rabsd.sock",
             25,
             50,
-            &request_frame::prepare(&[], "/", std::iter::empty).unwrap(),
+            &request_frame::prepare(InvocationKind::Rustc, &[], "/", std::iter::empty).unwrap(),
             &|| true,
             &PanicFence::default(),
         );
@@ -2656,7 +2793,11 @@ mod tests {
         };
         PANIC_FIXTURE_SITE.set(Some(site));
         let compiler = std::env::var_os("RABS_PANIC_COMPILER").unwrap();
-        run_wrapper(&compiler, &panic_compiler_arguments());
+        run_wrapper(
+            InvocationKind::Rustc,
+            &compiler,
+            &panic_compiler_arguments(),
+        );
     }
 
     fn panic_compiler_arguments() -> Vec<OsString> {

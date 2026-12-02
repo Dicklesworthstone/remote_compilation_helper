@@ -1,6 +1,6 @@
 //! Prepare a complete bounded request before connecting to the edge. Oversized
 //! or non-Unicode environment values may still permit a names-only observation.
-use super::{MAX_REQUEST_BYTES, json_string};
+use super::{InvocationKind, MAX_REQUEST_BYTES, json_string};
 use std::ffi::OsString;
 
 pub(super) struct RequestFrame {
@@ -9,6 +9,7 @@ pub(super) struct RequestFrame {
 }
 
 pub(super) fn prepare<I>(
+    kind: InvocationKind,
     args: &[String],
     cwd: &str,
     environment: impl Fn() -> I,
@@ -17,7 +18,12 @@ where
     I: Iterator<Item = (OsString, OsString)>,
 {
     for live in [true, false] {
-        if let Some(text) = encode(args, cwd, &environment, live) {
+        // Native actions need complete inputs and environment. A names-only
+        // rustc observation cannot represent an archive request.
+        if !live && kind == InvocationKind::NativeArchive {
+            break;
+        }
+        if let Some(text) = encode(kind, args, cwd, &environment, live) {
             return Some(RequestFrame { text, live });
         }
     }
@@ -54,14 +60,22 @@ fn quoted(frame: &mut String, value: &str) -> Option<()> {
     }
 }
 
-fn encode<I>(args: &[String], cwd: &str, environment: &impl Fn() -> I, live: bool) -> Option<String>
+fn encode<I>(
+    kind: InvocationKind,
+    args: &[String],
+    cwd: &str,
+    environment: &impl Fn() -> I,
+    live: bool,
+) -> Option<String>
 where
     I: Iterator<Item = (OsString, OsString)>,
 {
-    let mut frame = String::from(if live {
-        "{\"kind\":\"rustc-request\",\"argv\":["
-    } else {
-        "{\"kind\":\"consult\",\"argv\":["
+    let mut frame = String::from(match (kind, live) {
+        (InvocationKind::Rustc, true) => "{\"kind\":\"rustc-request\",\"argv\":[",
+        (InvocationKind::NativeArchive, true) => {
+            "{\"kind\":\"native-request\",\"tool\":\"ar\",\"argv\":["
+        }
+        (_, false) => "{\"kind\":\"consult\",\"argv\":[",
     });
     for (index, arg) in args.iter().enumerate() {
         if index != 0 {
@@ -104,10 +118,12 @@ where
             quoted(&mut frame, name)?;
         }
     }
-    let end = if live {
-        "],\"wait_for_inflight\":true,\"remote_protocol\":1,\"metadata_protocol\":1}"
-    } else {
-        "]}"
+    let end = match (kind, live) {
+        (InvocationKind::Rustc, true) => {
+            "],\"wait_for_inflight\":true,\"remote_protocol\":1,\"metadata_protocol\":1}"
+        }
+        (InvocationKind::NativeArchive, true) => "],\"wait_for_inflight\":true}",
+        (_, false) => "]}",
     };
     push(&mut frame, end)?;
     Some(frame)
@@ -122,7 +138,7 @@ mod tests {
     fn full_frame_includes_exact_values_and_shadow_omits_them() {
         let args = ["rustc".to_owned(), "--cfg=π\n\"\\".to_owned()];
         let env = || [("CARGO_FOO".into(), "secret\nvalue".into())].into_iter();
-        let live = prepare(&args, "/work", env).unwrap();
+        let live = prepare(InvocationKind::Rustc, &args, "/work", env).unwrap();
         assert!(live.live);
         let reply = reply_json::parse(&live.text).unwrap();
         let argv = reply.get("argv").unwrap().as_array().unwrap();
@@ -132,7 +148,7 @@ mod tests {
         assert_eq!(pair[1].as_str(), Some("secret\nvalue"));
 
         let huge = || [("CARGO_FOO".into(), "x".repeat(MAX_REQUEST_BYTES).into())].into_iter();
-        let shadow = prepare(&args, "/work", huge).unwrap();
+        let shadow = prepare(InvocationKind::Rustc, &args, "/work", huge).unwrap();
         assert!(!shadow.live);
         let reply = reply_json::parse(&shadow.text).unwrap();
         assert!(reply.get("env").is_none());
@@ -151,7 +167,7 @@ mod tests {
             ]
             .into_iter()
         };
-        let shadow = prepare(&[], "/", env).unwrap();
+        let shadow = prepare(InvocationKind::Rustc, &[], "/", env).unwrap();
         assert!(!shadow.live);
         let reply = reply_json::parse(&shadow.text).unwrap();
         let names = reply.get("env_names").unwrap().as_array().unwrap();
@@ -163,22 +179,103 @@ mod tests {
     fn exact_limit_uses_wire_bytes_for_both_request_kinds() {
         let empty = || std::iter::empty::<(OsString, OsString)>();
         let huge = || [("RUSTC_TEST".into(), "x".repeat(MAX_REQUEST_BYTES).into())].into_iter();
-        let live_overhead = prepare(&[String::new()], "/", empty).unwrap().text.len();
+        let live_overhead = prepare(InvocationKind::Rustc, &[String::new()], "/", empty)
+            .unwrap()
+            .text
+            .len();
         let args = ["a".repeat(MAX_REQUEST_BYTES - live_overhead)];
-        let live = prepare(&args, "/", empty).unwrap();
+        let live = prepare(InvocationKind::Rustc, &args, "/", empty).unwrap();
         assert!(live.live);
         assert_eq!(live.text.len(), MAX_REQUEST_BYTES);
 
-        let shadow_overhead = prepare(&[String::new()], "/", huge).unwrap().text.len();
+        let shadow_overhead = prepare(InvocationKind::Rustc, &[String::new()], "/", huge)
+            .unwrap()
+            .text
+            .len();
         let mut args = ["a".repeat(MAX_REQUEST_BYTES - shadow_overhead - 6)];
         args[0].push('\0'); // Encoded as six ASCII bytes.
-        let shadow = prepare(&args, "/", huge).unwrap();
+        let shadow = prepare(InvocationKind::Rustc, &args, "/", huge).unwrap();
         assert!(!shadow.live);
         assert_eq!(shadow.text.len(), MAX_REQUEST_BYTES);
         args[0].push('x');
-        assert!(prepare(&args, "/", huge).is_none());
+        assert!(prepare(InvocationKind::Rustc, &args, "/", huge).is_none());
         let name = "CARGO".repeat(MAX_REQUEST_BYTES / 5 + 1);
         let huge_names = || [(name.clone().into(), "".into())].into_iter();
-        assert!(prepare(&[], "/", huge_names).is_none());
+        assert!(prepare(InvocationKind::Rustc, &[], "/", huge_names).is_none());
+    }
+
+    #[test]
+    fn native_archive_frame_preserves_arguments_and_complete_environment() {
+        let args = [
+            "/__rabs/toolchain/bin/llvm-ar",
+            "rcsD",
+            "lib example.a",
+            "one.o",
+            "two.o",
+        ]
+        .map(str::to_owned);
+        let env = || [("OUT_DIR".into(), "/__rabs/out/cargo/build/out".into())].into_iter();
+        let request = prepare(
+            InvocationKind::NativeArchive,
+            &args,
+            "/__rabs/workspace",
+            env,
+        )
+        .unwrap();
+        assert!(request.live);
+        let frame = reply_json::parse(&request.text).unwrap();
+        assert_eq!(
+            frame.get("kind").and_then(reply_json::Value::as_str),
+            Some("native-request")
+        );
+        assert_eq!(
+            frame.get("tool").and_then(reply_json::Value::as_str),
+            Some("ar")
+        );
+        assert_eq!(
+            frame
+                .get("wait_for_inflight")
+                .and_then(reply_json::Value::as_bool),
+            Some(true)
+        );
+        let encoded = frame.get("argv").unwrap().as_array().unwrap();
+        assert_eq!(
+            encoded
+                .iter()
+                .map(|arg| arg.as_str().unwrap())
+                .collect::<Vec<_>>(),
+            args
+        );
+        let pair = frame.get("env").unwrap().as_array().unwrap()[0]
+            .as_array()
+            .unwrap();
+        assert_eq!(pair[1].as_str(), Some("/__rabs/out/cargo/build/out"));
+        assert!(frame.get("remote_protocol").is_none());
+        assert!(frame.get("metadata_protocol").is_none());
+    }
+
+    #[test]
+    fn unrepresentable_native_environment_stays_local_without_shadow_downgrade() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let huge = || [("CARGO_INPUT".into(), "x".repeat(MAX_REQUEST_BYTES).into())].into_iter();
+        assert!(prepare(InvocationKind::NativeArchive, &[], "/", huge).is_none());
+        let raw = || [("CARGO_INPUT".into(), OsString::from_vec(vec![0xff]))].into_iter();
+        assert!(prepare(InvocationKind::NativeArchive, &[], "/", raw).is_none());
+        let empty = || std::iter::empty::<(OsString, OsString)>();
+        let overhead = prepare(InvocationKind::NativeArchive, &[String::new()], "/", empty)
+            .unwrap()
+            .text
+            .len();
+        let mut args = ["a".repeat(MAX_REQUEST_BYTES - overhead)];
+        assert_eq!(
+            prepare(InvocationKind::NativeArchive, &args, "/", empty)
+                .unwrap()
+                .text
+                .len(),
+            MAX_REQUEST_BYTES
+        );
+        args[0].push('x');
+        assert!(prepare(InvocationKind::NativeArchive, &args, "/", empty).is_none());
     }
 }
