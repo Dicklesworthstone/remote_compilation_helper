@@ -472,7 +472,44 @@ fn read_lease(lease_dir: &Path, wrapper_id: &str) -> Result<DurableJobLease, Str
     Ok(lease)
 }
 
-/// Small scheduling record; the full journal is reloaded before client launch.
+/// Readiness uses the inventory's observation, never filesystem I/O on the
+/// central recovery loop. These facts only select a task: real admission
+/// reloads and validates the journal before acquiring its network permit.
+#[derive(Clone, Debug)]
+enum RecoveryReadiness {
+    Local,
+    Network(Option<WorkerConfig>),
+    Invalid(String),
+}
+
+impl RecoveryReadiness {
+    fn observed(lease: &DurableJobLease, terminal_exit: Option<i32>) -> Self {
+        if terminal_exit.is_some() || local_terminal_settlement_candidate(lease) {
+            return Self::Local;
+        }
+        let Some(recipe) = &lease.recovery else {
+            return Self::Network(None);
+        };
+        let endpoint: WorkerConfig = match serde_json::from_value(recipe["worker"].clone()) {
+            Ok(endpoint) => endpoint,
+            Err(error) => {
+                return Self::Invalid(format!(
+                    "recovery has no valid admitted worker endpoint: {error}"
+                ));
+            }
+        };
+        if Some(endpoint.id.as_str()) != lease.worker_id.as_deref() {
+            return Self::Invalid(
+                "recovery worker endpoint contradicts its admitted worker ID".into(),
+            );
+        }
+        Self::Network(Some(endpoint))
+    }
+}
+
+/// Scheduling record with observed readiness. A stale hint cannot authorize
+/// remote work or settle a newer obligation: the journal is reloaded again
+/// during real admission and immediately before the client starts.
 #[derive(Clone, Debug)]
 struct RecoveryCandidate {
     wrapper_id: String,
@@ -482,6 +519,7 @@ struct RecoveryCandidate {
     /// Exact terminal history observed during selection, never mutation
     /// authority. A fresh local daemon query must still confirm completion.
     terminal_exit: Option<i32>,
+    readiness: RecoveryReadiness,
 }
 
 /// Only dead source owners, pending daemon handoffs, or acknowledged
@@ -527,12 +565,14 @@ fn recoverable_candidates(
                 .then_some((lease, terminal_exit))
         })
         .filter_map(|(lease, terminal_exit)| {
+            let readiness = RecoveryReadiness::observed(&lease, terminal_exit);
             Some(RecoveryCandidate {
                 wrapper_id: lease.identity.local_wrapper_id,
                 build_id: lease.identity.remote_build_id.filter(|id| *id > 0)?,
                 worker_id: lease.worker_id.filter(|id| !id.is_empty())?,
                 heartbeat_unix_ms: lease.heartbeat_unix_ms,
                 terminal_exit,
+                readiness,
             })
         })
         .collect();
@@ -850,13 +890,7 @@ pub(crate) fn start(
             // Dormant workers consume neither the per-scan budget nor a lane.
             // Keep them queued, with existing backoff and durable ownership,
             // so enabling/recovery resumes them on the next normal scan.
-            let eligible = eligible_recoveries(
-                &queue.pending,
-                &admin_store,
-                &pool,
-                &default_job_lease_directory(),
-            )
-            .await;
+            let eligible = eligible_recoveries(&queue.pending, &admin_store, &pool).await;
             queue.start_ready_if(
                 Instant::now(),
                 |candidate| eligible.contains(&candidate.wrapper_id),
@@ -876,7 +910,6 @@ async fn eligible_recoveries(
     candidates: &VecDeque<RecoveryCandidate>,
     admin_store: &Mutex<AdminDisableStore>,
     pool: &WorkerPool,
-    lease_dir: &Path,
 ) -> HashSet<String> {
     let mut eligible = HashSet::new();
     let Some(deadline) = Instant::now().checked_add(rch_common::timing::scale_duration(
@@ -892,8 +925,12 @@ async fn eligible_recoveries(
             // contended after a long prefix. This yields within the original
             // shared deadline instead of granting each candidate a new budget.
             tokio::task::yield_now().await;
-            let mut admission =
-                std::pin::pin!(recovery_admission(admin_store, pool, lease_dir, candidate));
+            let mut admission = std::pin::pin!(recovery_admission_from_readiness(
+                admin_store,
+                pool,
+                &candidate.worker_id,
+                &candidate.readiness,
+            ));
             std::future::poll_fn(|cx| std::task::Poll::Ready(admission.as_mut().poll(cx))).await
         })
         .await
@@ -1012,23 +1049,34 @@ async fn recovery_admission(
 ) -> Result<Option<RecoveryAdmission>, String> {
     let before = read_lease(lease_dir, &candidate.wrapper_id)?;
     check_candidate(&before, &candidate.wrapper_id, Some(candidate))?;
-    if candidate.terminal_exit.is_some() || local_terminal_settlement_candidate(&before) {
-        return Ok(Some(RecoveryAdmission::Local));
-    }
-    let Some(admin) = admin_store
-        .lock()
-        .await
-        .automatic_network_permit(&candidate.worker_id)
-    else {
+    recovery_admission_from_readiness(
+        admin_store,
+        pool,
+        &candidate.worker_id,
+        &RecoveryReadiness::observed(&before, candidate.terminal_exit),
+    )
+    .await
+}
+
+async fn recovery_admission_from_readiness(
+    admin_store: &Mutex<AdminDisableStore>,
+    pool: &WorkerPool,
+    worker_id: &str,
+    readiness: &RecoveryReadiness,
+) -> Result<Option<RecoveryAdmission>, String> {
+    let endpoint = match readiness {
+        RecoveryReadiness::Local => return Ok(Some(RecoveryAdmission::Local)),
+        RecoveryReadiness::Network(endpoint) => Ok(endpoint),
+        RecoveryReadiness::Invalid(error) => Err(error.clone()),
+    };
+    let Some(admin) = admin_store.lock().await.automatic_network_permit(worker_id) else {
         return Ok(None);
     };
-    let network = if let Some(recipe) = &before.recovery {
-        let endpoint: WorkerConfig = serde_json::from_value(recipe["worker"].clone())
-            .map_err(|error| format!("recovery has no valid admitted worker endpoint: {error}"))?;
-        if endpoint.id.as_str() != candidate.worker_id {
-            return Err("recovery worker endpoint contradicts its admitted worker ID".into());
-        }
-        let Some(network) = pool.owned_recovery_admission(&endpoint).await else {
+    // Administrative disable still wins over malformed remote evidence.
+    // Readiness errors follow the existing failure/backoff path only when
+    // this worker is allowed to attempt automatic recovery.
+    let network = if let Some(endpoint) = endpoint? {
+        let Some(network) = pool.owned_recovery_admission(endpoint).await else {
             return Ok(None);
         };
         Some(Box::new(network))
@@ -1535,6 +1583,7 @@ mod tests {
             worker_id: worker.to_owned(),
             heartbeat_unix_ms: 0,
             terminal_exit: None,
+            readiness: RecoveryReadiness::Network(None),
         }
     }
 
@@ -1557,7 +1606,8 @@ mod tests {
             serde_json::to_vec(&owned).unwrap(),
         )
         .unwrap();
-        let candidate = candidate(&owned.identity.local_wrapper_id, endpoint.id.as_str());
+        let mut candidate = candidate(&owned.identity.local_wrapper_id, endpoint.id.as_str());
+        candidate.readiness = RecoveryReadiness::observed(&owned, None);
         (owned, candidate)
     }
 
@@ -1585,7 +1635,7 @@ mod tests {
         directory: &Path,
         endpoint: &WorkerConfig,
     ) -> (DurableJobLease, RecoveryCandidate) {
-        let (mut owned, candidate) = owned_recovery_fixture(directory, endpoint);
+        let (mut owned, mut candidate) = owned_recovery_fixture(directory, endpoint);
         owned.recovery = Some(serde_json::json!({
             "version": 2,
             "wrapper_id": owned.identity.local_wrapper_id,
@@ -1604,6 +1654,7 @@ mod tests {
             serde_json::to_vec(&owned).unwrap(),
         )
         .unwrap();
+        candidate.readiness = RecoveryReadiness::observed(&owned, None);
         (owned, candidate)
     }
 
@@ -1642,12 +1693,7 @@ mod tests {
         pool.add_worker(endpoint.clone()).await;
         let pending = VecDeque::from([candidate.clone()]);
         let blocked = store.lock().await;
-        let mut scan = Box::pin(eligible_recoveries(
-            &pending,
-            &store,
-            &pool,
-            directory.path(),
-        ));
+        let mut scan = Box::pin(eligible_recoveries(&pending, &store, &pool));
         std::future::poll_fn(|cx| {
             assert!(Future::poll(scan.as_mut(), cx).is_pending());
             std::task::Poll::Ready(())
@@ -1666,7 +1712,7 @@ mod tests {
             owned
         );
         assert!(
-            eligible_recoveries(&pending, &store, &pool, directory.path())
+            eligible_recoveries(&pending, &store, &pool)
                 .await
                 .contains(&candidate.wrapper_id),
             "a fresh scan can admit the same still-owned candidate"
@@ -1706,7 +1752,7 @@ mod tests {
         for _ in 0..3 {
             let started = Instant::now();
             assert_eq!(
-                eligible_recoveries(&queue.pending, &store, &pool, directory.path()).await,
+                eligible_recoveries(&queue.pending, &store, &pool).await,
                 ready_peers,
                 "a queued oldest worker must not hide independent recovery work"
             );
@@ -1722,12 +1768,7 @@ mod tests {
 
         // Cancellation between observations drops the pending lock request;
         // the pool must remain writable even while this worker stays blocked.
-        let mut scan = Box::pin(eligible_recoveries(
-            &queue.pending,
-            &store,
-            &pool,
-            directory.path(),
-        ));
+        let mut scan = Box::pin(eligible_recoveries(&queue.pending, &store, &pool));
         for _ in 0..2 {
             std::future::poll_fn(|cx| {
                 assert!(Future::poll(scan.as_mut(), cx).is_pending());
@@ -1765,7 +1806,7 @@ mod tests {
         .await;
         observed.await.unwrap();
         assert_eq!(
-            eligible_recoveries(&queue.pending, &store, &pool, directory.path()).await,
+            eligible_recoveries(&queue.pending, &store, &pool).await,
             HashSet::from([retired.wrapper_id.clone()]),
             "an in-flight healthy worker must retain its singleflight lane"
         );
@@ -1787,12 +1828,12 @@ mod tests {
         );
         drop(running);
         assert_eq!(
-            eligible_recoveries(&queue.pending, &store, &pool, directory.path()).await,
+            eligible_recoveries(&queue.pending, &store, &pool).await,
             ready_peers
         );
         drop(held_config);
         assert_eq!(
-            eligible_recoveries(&queue.pending, &store, &pool, directory.path()).await,
+            eligible_recoveries(&queue.pending, &store, &pool).await,
             HashSet::from([
                 slow.wrapper_id.clone(),
                 healthy.wrapper_id.clone(),
@@ -1835,7 +1876,7 @@ mod tests {
         let blocked = store.lock().await;
         let started = Instant::now();
         assert_eq!(
-            eligible_recoveries(&pending, &store, &pool, directory.path()).await,
+            eligible_recoveries(&pending, &store, &pool).await,
             HashSet::from([local.wrapper_id.clone()])
         );
         assert_eq!(Instant::now(), started);
@@ -1851,7 +1892,7 @@ mod tests {
         assert_eq!(pool.get(&endpoint.id).await.unwrap().used_slots(), 3);
         drop(blocked);
         assert_eq!(
-            eligible_recoveries(&pending, &store, &pool, directory.path()).await,
+            eligible_recoveries(&pending, &store, &pool).await,
             HashSet::from([network.wrapper_id, local.wrapper_id])
         );
     }
@@ -1866,12 +1907,7 @@ mod tests {
             let pending = VecDeque::from([first.clone(), second.clone()]);
             let store = Mutex::new(AdminDisableStore::with_path(directory.path().join("admin")));
             let pool = WorkerPool::new();
-            let mut scan = Box::pin(eligible_recoveries(
-                &pending,
-                &store,
-                &pool,
-                directory.path(),
-            ));
+            let mut scan = Box::pin(eligible_recoveries(&pending, &store, &pool));
             // Finish the first observation and stop at the second candidate's
             // cooperative yield. It must not receive a fresh full allowance.
             for _ in 0..2 {
@@ -1893,7 +1929,7 @@ mod tests {
                 );
             }
             assert_eq!(
-                eligible_recoveries(&pending, &store, &pool, directory.path()).await,
+                eligible_recoveries(&pending, &store, &pool).await,
                 HashSet::from([first.wrapper_id, second.wrapper_id])
             );
         }
@@ -1930,7 +1966,7 @@ mod tests {
         for _ in 0..2 {
             let started = Instant::now();
             assert_eq!(
-                eligible_recoveries(&pending, &store, &pool, directory.path()).await,
+                eligible_recoveries(&pending, &store, &pool).await,
                 HashSet::from([healthy.wrapper_id.clone()])
             );
             assert_eq!(Instant::now(), started);
@@ -1966,7 +2002,7 @@ mod tests {
             .unwrap();
         let mut queue = RecoveryQueue::default();
         queue.refresh(vec![candidate.clone()]);
-        let eligible = eligible_recoveries(&queue.pending, &store, &pool, directory.path()).await;
+        let eligible = eligible_recoveries(&queue.pending, &store, &pool).await;
         assert_eq!(eligible, HashSet::from([candidate.wrapper_id.clone()]));
         queue.start_ready_if(
             Instant::now(),
@@ -1999,6 +2035,114 @@ mod tests {
         assert!(!queue.backoff.ready(&candidate.wrapper_id, Instant::now()));
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         assert_eq!(pool.get(&endpoint.id).await.unwrap().used_slots(), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn inventory_readiness_cannot_authorize_a_changed_recovery_journal() {
+        let directory = tempfile::tempdir().unwrap();
+        let endpoint = recovery_worker("changed-inventory-readiness");
+        let (owned, _) = retired_recovery_fixture(directory.path(), &endpoint);
+        let mut observed =
+            recoverable_candidates(directory.path(), 2, |_| OwnerPresence::Absent, None);
+        assert_eq!(observed.len(), 1);
+        let selected = observed.pop().unwrap();
+        assert!(matches!(selected.readiness, RecoveryReadiness::Local));
+
+        let store = Arc::new(Mutex::new(AdminDisableStore::with_path(
+            directory.path().join("admin"),
+        )));
+        store
+            .lock()
+            .await
+            .upsert(operator_disable(endpoint.id.as_str()))
+            .unwrap();
+        let pool = WorkerPool::new().with_admin_disable_store(store.clone());
+        pool.add_worker(endpoint.clone()).await;
+        let worker = pool.get(&endpoint.id).await.unwrap();
+        worker.restore_slots(2).unwrap();
+
+        // Inventory saw a local handoff. New source ownership now requires a
+        // worker, whose administrator has disabled automatic network activity.
+        let mut changed = owned;
+        changed.recovery.as_mut().unwrap()["sources_released"] = serde_json::json!(false);
+        let journal = directory
+            .path()
+            .join(format!("{}.json", selected.wrapper_id));
+        let bytes = serde_json::to_vec(&changed).unwrap();
+        std::fs::write(&journal, &bytes).unwrap();
+        let pending = VecDeque::from([selected.clone()]);
+        let blocked = store.lock().await;
+        let eligible = tokio::time::timeout(
+            Duration::from_secs(5),
+            eligible_recoveries(&pending, &store, &pool),
+        )
+        .await
+        .expect("inventory readiness must not reload the changed journal");
+        assert_eq!(eligible, HashSet::from([selected.wrapper_id.clone()]));
+        drop(blocked);
+
+        // The hint selected only a task. Fresh admission must see the new
+        // obligation and refuse its network work before any client is started.
+        let child = fake_rch(
+            directory.path(),
+            "printf 'started\\n' >\"$(dirname \"$0\")/started\"\n",
+        );
+        assert_eq!(
+            recover_before(
+                &child,
+                &directory.path().join("unused.sock"),
+                directory.path(),
+                &selected,
+                &store,
+                &pool,
+                test_recovery_window(),
+            )
+            .await,
+            Ok(RecoveryOutcome::Deferred)
+        );
+        assert!(!directory.path().join("started").exists());
+        assert_eq!(std::fs::read(&journal).unwrap(), bytes);
+        assert_eq!(worker.used_slots(), 2);
+    }
+
+    #[tokio::test]
+    async fn disabled_inventory_does_not_turn_a_missing_journal_into_an_attempt() {
+        let directory = tempfile::tempdir().unwrap();
+        let endpoint = recovery_worker("disabled-inventory-readiness");
+        let (owned, selected) = owned_recovery_fixture(directory.path(), &endpoint);
+        let store = Mutex::new(AdminDisableStore::with_path(directory.path().join("admin")));
+        store
+            .lock()
+            .await
+            .upsert(operator_disable(endpoint.id.as_str()))
+            .unwrap();
+        let pool = WorkerPool::new();
+        pool.add_worker(endpoint.clone()).await;
+        let journal = directory
+            .path()
+            .join(format!("{}.json", selected.wrapper_id));
+        let retained = directory.path().join("retained-journal");
+        std::fs::rename(&journal, &retained).unwrap();
+        let pending = VecDeque::from([selected.clone()]);
+
+        // Re-reading here would turn NotFound into a ready error, consume an
+        // attempt and add failure backoff despite the administrative disable.
+        assert!(
+            eligible_recoveries(&pending, &store, &pool)
+                .await
+                .is_empty()
+        );
+        assert!(
+            recovery_admission(&store, &pool, directory.path(), &selected)
+                .await
+                .is_err(),
+            "actual admission must still reload its exact journal"
+        );
+        assert_eq!(
+            serde_json::from_slice::<DurableJobLease>(&std::fs::read(retained).unwrap()).unwrap(),
+            owned
+        );
     }
 
     #[cfg(unix)]
@@ -3160,8 +3304,7 @@ mod tests {
         let original_backoff = queue.backoff.failures[&candidate.wrapper_id];
         for _ in 0..12 {
             queue.refresh(same_worker_leases.clone());
-            let eligible =
-                eligible_recoveries(&queue.pending, &store, &pool, directory.path()).await;
+            let eligible = eligible_recoveries(&queue.pending, &store, &pool).await;
             assert!(eligible.is_empty());
             queue.start_ready_if(
                 Instant::now(),
@@ -3184,7 +3327,7 @@ mod tests {
             owned_recovery_fixture(directory.path(), &recovery_worker("healthy-peer"));
         same_worker_leases.push(healthy_peer.clone());
         queue.refresh(same_worker_leases);
-        let eligible = eligible_recoveries(&queue.pending, &store, &pool, directory.path()).await;
+        let eligible = eligible_recoveries(&queue.pending, &store, &pool).await;
         assert_eq!(eligible, HashSet::from([healthy_peer.wrapper_id.clone()]));
         queue.start_ready_if(
             Instant::now(),
@@ -3292,8 +3435,7 @@ mod tests {
             // 900-second endpoint outage into independent recovery attempts.
             for scan in 0..3 {
                 queue.refresh(pending.clone());
-                let eligible =
-                    eligible_recoveries(&queue.pending, &store, &pool, directory.path()).await;
+                let eligible = eligible_recoveries(&queue.pending, &store, &pool).await;
                 assert!(
                     eligible.is_empty(),
                     "{change}, scan={scan}: historical leases bypassed the endpoint cooldown: {eligible:?}"
@@ -3323,8 +3465,7 @@ mod tests {
             let (_, independent) = owned_recovery_fixture(directory.path(), &peer);
             pending.extend([local.clone(), independent.clone()]);
             queue.refresh(pending);
-            let eligible =
-                eligible_recoveries(&queue.pending, &store, &pool, directory.path()).await;
+            let eligible = eligible_recoveries(&queue.pending, &store, &pool).await;
             assert_eq!(
                 eligible,
                 HashSet::from([local.wrapper_id, independent.wrapper_id]),
@@ -3452,12 +3593,13 @@ mod tests {
                 context.events.clone(),
             ));
 
-            let (mut owned, candidate) = retired_recovery_fixture(&directory, &endpoint);
+            let (mut owned, mut candidate) = retired_recovery_fixture(&directory, &endpoint);
             let recipe = owned.recovery.as_mut().unwrap();
             recipe["retired"] = serde_json::json!(false);
             recipe["sources_released"] = serde_json::json!(false);
             let journal = directory.join(format!("{}.json", candidate.wrapper_id));
             std::fs::write(&journal, serde_json::to_vec(&owned).unwrap()).unwrap();
+            candidate.readiness = RecoveryReadiness::observed(&owned, None);
             let mut settled = completed_lease(&owned, 0, 0);
             let recipe = settled.recovery.as_mut().unwrap();
             recipe["retired"] = serde_json::json!(true);
@@ -3477,7 +3619,7 @@ mod tests {
             let before = std::fs::read_to_string(root.join("dials")).unwrap_or_default();
             for _ in 0..3 {
                 assert_eq!(
-                    eligible_recoveries(&pending, &store, &pool, &directory).await,
+                    eligible_recoveries(&pending, &store, &pool).await,
                     HashSet::from([candidate.wrapper_id.clone()]),
                     "readiness scans must not consume a historical probe"
                 );
@@ -3520,7 +3662,7 @@ mod tests {
             let active_dials = std::fs::read_to_string(root.join("dials")).unwrap();
             assert!(active_dials.len() > before.len());
             assert!(
-                eligible_recoveries(&pending, &store, &pool, &directory)
+                eligible_recoveries(&pending, &store, &pool)
                     .await
                     .is_empty(),
                 "a held cancellation must also exclude lease recovery"
