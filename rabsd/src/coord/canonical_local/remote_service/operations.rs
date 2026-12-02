@@ -13,7 +13,6 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -102,6 +101,7 @@ pub(super) struct Registry<T> {
     grace: Duration,
     stopped: AtomicBool,
     entries: Mutex<BTreeMap<u128, Arc<Entry<T>>>>,
+    reaper_thread: Mutex<Option<thread::Thread>>,
 }
 
 /// Retain registry capacity while a payload destructor runs, then remove only
@@ -118,40 +118,51 @@ impl<T> Drop for Retirement<'_, T> {
     }
 }
 
-/// One service-owned thread drains expired or cancelled detached operations.
+/// One service-owned thread drains retired and expired detached operations.
 /// Payload drops can join Cargo and its descendants; they must not run on the
 /// listener or a task handling cancellation/reconnect traffic. The registry
-/// and the payload's
-/// admission permit keep ownership bounded while this thread is draining.
+/// and the payload's admission permit keep ownership bounded during cleanup.
 pub(super) struct Reaper<T> {
     registry: Arc<Registry<T>>,
-    wake: Option<Sender<()>>,
+    finish_requested: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl<T: Send + 'static> Reaper<T> {
     pub(super) fn start(registry: Arc<Registry<T>>) -> io::Result<Self> {
-        let (wake, receiver) = mpsc::channel();
+        let mut registered = lock(&registry.reaper_thread);
+        if registered.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "remote operation registry already has a cleanup owner",
+            ));
+        }
+        let finish_requested = Arc::new(AtomicBool::new(false));
+        let finishing = Arc::clone(&finish_requested);
         let owner = Arc::clone(&registry);
         let thread = thread::Builder::new()
             .name("rabs-remote-operation-reaper".into())
             .spawn(move || {
-                loop {
-                    match receiver.recv_timeout(REAP_POLL) {
-                        Err(RecvTimeoutError::Timeout)
-                            if !owner.stopped.load(Ordering::Acquire) =>
-                        {
-                            owner.reap(Instant::now());
-                        }
-                        Ok(())
-                        | Err(RecvTimeoutError::Disconnected | RecvTimeoutError::Timeout) => break,
+                while !finishing.load(Ordering::Acquire) {
+                    // Shutdown stops admissions/writers first. Sessions can
+                    // still transfer retired payloads until finish() follows
+                    // their joins, so keep this cleanup owner alive.
+                    if owner.stopped.load(Ordering::Acquire) {
+                        owner.shutdown();
+                    } else {
+                        owner.reap(Instant::now());
                     }
+                    // Unpark keeps one coalesced permit, including a handoff
+                    // between the scan and this park. There is no work queue.
+                    thread::park_timeout(REAP_POLL);
                 }
                 owner.shutdown();
             })?;
+        *registered = Some(thread.thread().clone());
+        drop(registered);
         Ok(Self {
             registry,
-            wake: Some(wake),
+            finish_requested,
             thread: Some(thread),
         })
     }
@@ -171,13 +182,19 @@ impl<T> Reaper<T> {
     /// with session cancellation before either owner can block in its Drop.
     pub(super) fn signal_shutdown(&self) {
         self.registry.signal_shutdown();
+        self.registry.wake_reaper();
     }
 
     pub(super) fn finish(&mut self) -> io::Result<()> {
         self.signal_shutdown();
-        // Closing the channel wakes an idle reaper immediately. A reaper in a
-        // payload destructor is still joined, never detached on shutdown.
-        self.wake.take();
+        self.finish_requested.store(true, Ordering::Release);
+        // Sessions have joined before the service calls finish. Keep the
+        // registration through the final drain so no second cleanup owner can
+        // start while this one is joining a slow destructor.
+        let owned_thread = self.thread.as_ref().map(|thread| thread.thread().clone());
+        if let Some(thread) = &owned_thread {
+            thread.unpark();
+        }
         let result = self.thread.take().map_or(Ok(()), |thread| {
             thread
                 .join()
@@ -186,6 +203,15 @@ impl<T> Reaper<T> {
         // A panic may have left other detached owners in the registry. The
         // listener is already shutting down; retain their ordinary drain path.
         self.registry.shutdown();
+        if let Some(thread) = owned_thread {
+            let mut registered = lock(&self.registry.reaper_thread);
+            if registered
+                .as_ref()
+                .is_some_and(|current| current.id() == thread.id())
+            {
+                registered.take();
+            }
+        }
         result
     }
 }
@@ -275,6 +301,7 @@ impl<T> Registry<T> {
             grace,
             stopped: AtomicBool::new(false),
             entries: Mutex::new(BTreeMap::new()),
+            reaper_thread: Mutex::new(None),
         }))
     }
 
@@ -362,11 +389,13 @@ impl<T> Registry<T> {
         if state.retired || entry.stopped.load(Ordering::Acquire) {
             drop(state);
             Self::request_retirement(&entry, None);
+            self.wake_reaper();
             return Err(refused());
         }
         if state.expired(now) {
             drop(state);
             Self::request_retirement(&entry, Some(now));
+            self.wake_reaper();
             return Err(refused());
         }
         if state.receiving || state.attached.is_some() {
@@ -409,7 +438,15 @@ impl<T> Registry<T> {
             return Err(refused());
         }
         Self::request_retirement(&entry, None);
+        self.wake_reaper();
         Ok(CancellationReceipt(Arc::clone(&entry.drained)))
+    }
+
+    fn wake_reaper(&self) {
+        let registered = lock(&self.reaper_thread).clone();
+        if let Some(thread) = registered {
+            thread.unpark();
+        }
     }
 
     fn request_retirement(entry: &Arc<Entry<T>>, now: Option<Instant>) {
@@ -627,9 +664,28 @@ impl<T> Attachment<T> {
         state.deadline = state.deadline.min(self.deadline);
     }
 
-    /// Only a known transport failure may relinquish live custody. All other
-    /// exits, including unwinding and protocol/local publication errors, abort.
-    pub(super) fn detach(mut self, now: Instant) -> io::Result<()> {
+    /// Hand the complete terminal payload to the service-owned reaper without
+    /// blocking the session executor. The token becomes permanently unavailable
+    /// and registry/admission capacity stays owned until the receipt is drained.
+    /// The service must join all sessions before finishing the reaper.
+    pub(super) fn retire(mut self) -> CancellationReceipt {
+        let value = self.value.take().expect("terminal attachment owns its payload");
+        let mut state = lock(&self.entry.state);
+        assert!(state.payload.is_none(), "attached custody is exclusive");
+        state.retired = true;
+        self.entry.stopped.store(true, Ordering::Release);
+        // Preserve this session's wire for its terminal response after cleanup.
+        state.attached = None;
+        state.payload = Some(value);
+        self.live = false;
+        drop(state);
+        self.registry.wake_reaper();
+        CancellationReceipt(Arc::clone(&self.entry.drained))
+    }
+
+    /// A failed handoff leaves this attachment owned by the caller, which can
+    /// retire it through the reaper when cancellation wins the detach race.
+    pub(super) fn try_detach(&mut self, now: Instant) -> io::Result<()> {
         let mut state = lock(&self.entry.state);
         if self.registry.stopped.load(Ordering::Acquire)
             || self.entry.stopped.load(Ordering::Acquire)
@@ -645,6 +701,11 @@ impl<T> Attachment<T> {
         state.detached_until = Some((now + self.registry.grace).min(state.deadline));
         self.live = false;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn detach(mut self, now: Instant) -> io::Result<()> {
+        self.try_detach(now)
     }
 }
 
@@ -692,6 +753,7 @@ mod tests {
     use super::*;
     use rabs_protocol::authority::{ClusterId, CoordinatorIncarnationId};
     use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc::{self, Sender};
 
     fn authority() -> CoordinatorAuthority {
         CoordinatorAuthority {
@@ -1157,6 +1219,100 @@ mod tests {
             )
             .unwrap();
         (stopped, release, attached)
+    }
+
+    #[test]
+    fn retirement_unparks_registered_cleanup_without_waiting_for_a_poll_tick() {
+        let (registry, drops, now) = fixture();
+        let (_, attached) = activate(&registry, &drops, now);
+        let (registered, registration) = mpsc::channel();
+        let (finished, completion) = mpsc::channel();
+
+        thread::scope(|scope| {
+            let owner = Arc::clone(&registry);
+            let completed_drops = Arc::clone(&drops);
+            let cleanup = scope.spawn(move || {
+                *lock(&owner.reaper_thread) = Some(thread::current());
+                registered.send(()).unwrap();
+                // A handoff before a park retains its permit. Spurious wakeups
+                // must not finish this owner before any payload was transferred.
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while completed_drops.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+                    thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
+                    owner.reap(Instant::now());
+                }
+                lock(&owner.reaper_thread).take();
+                finished.send(()).unwrap();
+            });
+            registration.recv_timeout(Duration::from_secs(5)).unwrap();
+            let receipt = attached.retire();
+            completion.recv_timeout(Duration::from_secs(1)).unwrap();
+            cleanup.join().unwrap();
+            assert!(receipt.is_drained());
+        });
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn retired_attachment_cleanup_remains_owned_after_shutdown_is_signalled() {
+        let now = Instant::now();
+        let registry = Registry::new(authority(), 1, Duration::from_secs(60)).unwrap();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (entered, observed) = mpsc::channel();
+        let (stopped, release, attached) =
+            blocking_attachment(&registry, &drops, &entered, now);
+        let token = attached.entry.token.clone();
+        let mut reaper = Reaper::start(Arc::clone(&registry)).unwrap();
+        let release = ReleaseDrops(vec![release]);
+
+        reaper.signal_shutdown();
+        // The old reaper exited at its next poll, before a session could
+        // transfer its terminal payload. Shutdown signalling must not do that.
+        thread::sleep(REAP_POLL * 2);
+        reaper.check().unwrap();
+        assert!(stopped.load(Ordering::Acquire));
+        let receipt = attached.retire();
+        let cleanup_thread = observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_ne!(cleanup_thread, thread::current().id());
+        assert!(!receipt.is_drained());
+        assert_eq!(lock(&registry.entries).len(), 1);
+        assert!(
+            registry
+                .claim(&authority(), [1; 32], &token, connection(), now)
+                .is_err()
+        );
+        drop(release);
+        reaper.finish().unwrap();
+        assert!(receipt.is_drained());
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(lock(&registry.entries).is_empty());
+    }
+
+    #[test]
+    fn cancellation_winning_detach_keeps_the_payload_for_reaper_retirement() {
+        let now = Instant::now();
+        let registry = Registry::new(authority(), 1, Duration::from_secs(60)).unwrap();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (entered, observed) = mpsc::channel();
+        let (_, release, mut attached) =
+            blocking_attachment(&registry, &drops, &entered, now);
+        let token = attached.entry.token.clone();
+        let mut reaper = Reaper::start(Arc::clone(&registry)).unwrap();
+        let release = ReleaseDrops(vec![release]);
+        let cancelled = registry.cancel(&authority(), [1; 32], &token).unwrap();
+
+        assert!(attached.try_detach(now).is_err());
+        assert!(attached.value.is_some());
+        assert!(!cancelled.is_drained());
+        assert!(observed.try_recv().is_err());
+        let retired = attached.retire();
+        let cleanup_thread = observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_ne!(cleanup_thread, thread::current().id());
+        assert!(!retired.is_drained());
+        drop(release);
+        reaper.finish().unwrap();
+        assert!(cancelled.is_drained() && retired.is_drained());
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 
     #[test]

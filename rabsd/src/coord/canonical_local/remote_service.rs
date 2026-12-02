@@ -827,11 +827,9 @@ struct RemoteBuild {
     _admission: AdmittedOperation,
 }
 
-/// A cancel request never inherits a detached writer's blocking destructor.
-/// Its original deadline bounds this cooperative wait; cleanup remains owned
-/// by the active session or the reaper if the requesting connection leaves.
-async fn acknowledge_cancellation<S: AsyncRead + AsyncWrite + Unpin>(
-    wire: &mut Wire<S>,
+/// Its original deadline bounds this cooperative wait. The service retains
+/// cleanup custody when the requesting connection stops awaiting the receipt.
+async fn wait_for_drain(
     receipt: &operations::CancellationReceipt,
     stopped: &AtomicBool,
     deadline: Instant,
@@ -841,6 +839,16 @@ async fn acknowledge_cancellation<S: AsyncRead + AsyncWrite + Unpin>(
         let remaining = deadline.saturating_duration_since(Instant::now());
         asupersync::time::sleep(runtime_transport_now(), ACCEPT_POLL.min(remaining)).await;
     }
+    Ok(())
+}
+
+async fn acknowledge_cancellation<S: AsyncRead + AsyncWrite + Unpin>(
+    wire: &mut Wire<S>,
+    receipt: &operations::CancellationReceipt,
+    stopped: &AtomicBool,
+    deadline: Instant,
+) -> io::Result<()> {
+    wait_for_drain(receipt, stopped, deadline).await?;
     wire.send(&Message::Cancelled {}, stopped, deadline).await
 }
 
@@ -1084,7 +1092,9 @@ async fn handle_session<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 /// One transport may expose one complete diagnostic record at a time. Only
-/// transport failures explicitly detach; every other exit cancels and joins.
+/// transport failures detach; every other controlled exit retires through the
+/// service-owned reaper. Terminal errors await cleanup without blocking a
+/// network worker; successful delivery closes its session after the handoff.
 async fn serve_attachment<S: AsyncRead + AsyncWrite + Unpin>(
     wire: &mut Wire<S>,
     runtime: &SharedRuntime,
@@ -1100,8 +1110,32 @@ async fn serve_attachment<S: AsyncRead + AsyncWrite + Unpin>(
         && !operation_stop.load(Ordering::Acquire)
         && runtime.healthy()
         && Instant::now() < operation.deadline()
+        && operation.try_detach(Instant::now()).is_ok()
     {
-        operation.detach(Instant::now())?;
+        return result;
+    }
+    // Cancellation can win after the resume checks. A refused detach keeps
+    // ownership here so this race still uses the reaper instead of blocking Drop.
+    finish_attachment(operation, stopped, result).await
+}
+
+async fn finish_attachment<T>(
+    operation: Attachment<T>,
+    stopped: &AtomicBool,
+    result: io::Result<()>,
+) -> io::Result<()> {
+    let deadline = operation.deadline();
+    let receipt = operation.retire();
+    if result.is_ok() {
+        // Delivery already completed before cleanup began. The service now owns
+        // that cleanup, including admission, so the session can close promptly.
+        return result;
+    }
+    if let Err(error) = wait_for_drain(&receipt, stopped, deadline).await {
+        // The outer handler may otherwise send a terminal Failure using a fresh
+        // wire budget. Do not imply quiescent failure while cleanup is pending.
+        stopped.store(true, Ordering::Release);
+        return Err(error);
     }
     result
 }
@@ -2278,6 +2312,7 @@ mod tests {
             |_| Ok(None),
         )
         .unwrap();
+        let network = session_runtime(1).unwrap();
         let authority = runtime.coord.authority().unwrap();
         for (terminal, expected) in [
             (Some(Message::Cancel {}), io::ErrorKind::Interrupted),
@@ -2291,6 +2326,7 @@ mod tests {
         ] {
             let transport_failure = terminal.is_none();
             let operations = Registry::new(authority.clone(), 1, Duration::from_secs(60)).unwrap();
+            let mut reaper = Reaper::start(Arc::clone(&operations)).unwrap();
             let admissions = OperationAdmissions::new(1, 1);
             let admission = admissions.enqueue().unwrap().try_start().unwrap().unwrap();
             let mut waiting = admissions.enqueue().unwrap();
@@ -2359,13 +2395,10 @@ mod tests {
                 output: Arc::clone(&output),
                 attempts: Arc::clone(&attempts),
             });
-            let error = ready(serve_attachment(
-                &mut wire,
-                &runtime,
-                operation,
-                &stopped,
-                (0, 0),
-            ))
+            let error = block_on_top_level(
+                &network,
+                serve_attachment(&mut wire, &runtime, operation, &stopped, (0, 0)),
+            )
             .unwrap_err();
             assert_eq!(error.kind(), expected);
             assert_eq!(wire.can_resume_after(&error), transport_failure);
@@ -2419,13 +2452,16 @@ mod tests {
                 );
                 let resumed_output = Arc::clone(&peer.output);
                 let mut resumed_wire = Wire::new(peer);
-                let error = ready(serve_attachment(
-                    &mut resumed_wire,
-                    &runtime,
-                    resumed,
-                    &resumed_stop,
-                    (diagnostic.len() as u64, 0),
-                ))
+                let error = block_on_top_level(
+                    &network,
+                    serve_attachment(
+                        &mut resumed_wire,
+                        &runtime,
+                        resumed,
+                        &resumed_stop,
+                        (diagnostic.len() as u64, 0),
+                    ),
+                )
                 .unwrap_err();
                 assert_eq!(error.kind(), io::ErrorKind::Interrupted);
                 assert!(!resumed_wire.can_resume_after(&error));
@@ -2457,6 +2493,7 @@ mod tests {
                     .expect("joined owner released admission"),
             );
             assert!(admissions.enqueue().unwrap().try_start().unwrap().is_some());
+            reaper.finish().unwrap();
         }
         runtime.shutdown().unwrap();
     }
@@ -2553,6 +2590,264 @@ mod tests {
             }
         }
         panic!("scripted remote admission did not settle");
+    }
+
+    struct CleanupPayload {
+        entered: std::sync::mpsc::Sender<std::thread::ThreadId>,
+        release: std::sync::mpsc::Receiver<()>,
+        _admission: AdmittedOperation,
+    }
+
+    impl Drop for CleanupPayload {
+        fn drop(&mut self) {
+            self.entered.send(std::thread::current().id()).unwrap();
+            self.release
+                .recv_timeout(Duration::from_secs(10))
+                .expect("test cleanup must be released");
+        }
+    }
+
+    struct ReleaseCleanup(Vec<std::sync::mpsc::Sender<()>>);
+
+    impl Drop for ReleaseCleanup {
+        fn drop(&mut self) {
+            for release in &self.0 {
+                let _ = release.send(());
+            }
+        }
+    }
+
+    fn cleanup_authority() -> rabs_protocol::authority::CoordinatorAuthority {
+        rabs_protocol::authority::CoordinatorAuthority {
+            cluster_id: rabs_protocol::authority::ClusterId("session-cleanup-test".into()),
+            credential_generation: 1,
+            term: 1,
+            incarnation_id: rabs_protocol::authority::CoordinatorIncarnationId(1),
+        }
+    }
+
+    #[test]
+    fn successful_delivery_transfers_cleanup_without_releasing_admission_early() {
+        let now = Instant::now();
+        let authority = cleanup_authority();
+        let registry = Registry::new(authority.clone(), 1, Duration::from_secs(60)).unwrap();
+        let admissions = OperationAdmissions::new(1, 1);
+        let admission = admissions.enqueue().unwrap().try_start().unwrap().unwrap();
+        let mut waiting = admissions.enqueue().unwrap();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let reservation = registry
+            .reserve(
+                [1; 32],
+                Arc::clone(&stopped),
+                now + Duration::from_secs(30),
+                now,
+            )
+            .unwrap();
+        let token = reservation.token().clone();
+        let (entered, observed) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let attachment = reservation
+            .activate(
+                CleanupPayload {
+                    entered,
+                    release: released,
+                    _admission: admission,
+                },
+                now + Duration::from_secs(30),
+                now,
+            )
+            .unwrap();
+        let mut reaper = Reaper::start(Arc::clone(&registry)).unwrap();
+        let release = ReleaseCleanup(vec![release]);
+
+        // This is the exact post-delivery path. It must settle on its first
+        // poll even when the transferred payload's destructor cannot finish.
+        ready(finish_attachment(attachment, &stopped, Ok(()))).unwrap();
+        let cleanup_thread = observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_ne!(cleanup_thread, std::thread::current().id());
+        assert!(!stopped.load(Ordering::Acquire));
+        let receipt = registry.cancel(&authority, [1; 32], &token).unwrap();
+        assert!(!receipt.is_drained());
+        assert!(waiting.try_start().unwrap().is_none());
+        assert!(
+            registry
+                .reserve(
+                    [1; 32],
+                    Arc::new(AtomicBool::new(false)),
+                    now + Duration::from_secs(30),
+                    now,
+                )
+                .is_err()
+        );
+        drop(release);
+        reaper.finish().unwrap();
+        assert!(receipt.is_drained());
+        assert!(waiting.try_start().unwrap().is_some());
+    }
+
+    #[test]
+    fn terminal_cleanup_waits_leave_every_network_worker_available() {
+        let network = session_runtime(NETWORK_WORKERS + 1).unwrap();
+        let now = Instant::now();
+        let registry =
+            Registry::new(cleanup_authority(), NETWORK_WORKERS, Duration::from_secs(60)).unwrap();
+        let admissions = OperationAdmissions::new(NETWORK_WORKERS, 1);
+        let (entered, observed) = std::sync::mpsc::channel();
+        let (pending, pending_receipts) = std::sync::mpsc::channel();
+        let mut tasks = Vec::new();
+        let mut reaper = Reaper::start(Arc::clone(&registry)).unwrap();
+        let mut release = ReleaseCleanup(Vec::new());
+
+        for _ in 0..NETWORK_WORKERS {
+            let stopped = Arc::new(AtomicBool::new(false));
+            let reservation = registry
+                .reserve(
+                    [1; 32],
+                    Arc::clone(&stopped),
+                    now + Duration::from_secs(30),
+                    now,
+                )
+                .unwrap();
+            let (allow_cleanup, cleanup_allowed) = std::sync::mpsc::channel();
+            release.0.push(allow_cleanup);
+            let attachment = reservation
+                .activate(
+                    CleanupPayload {
+                        entered: entered.clone(),
+                        release: cleanup_allowed,
+                        _admission: admissions
+                            .enqueue()
+                            .unwrap()
+                            .try_start()
+                            .unwrap()
+                            .unwrap(),
+                    },
+                    now + Duration::from_secs(30),
+                    now,
+                )
+                .unwrap();
+            let pending = pending.clone();
+            tasks.push(
+                network
+                    .handle()
+                    .try_spawn_checked(async move {
+                        let mut wait = pin!(finish_attachment(
+                            attachment,
+                            &stopped,
+                            Err(io::Error::other("terminal test failure")),
+                        ));
+                        let mut announced = false;
+                        std::future::poll_fn(|context| {
+                            let result = wait.as_mut().poll(context);
+                            if result.is_pending() && !announced {
+                                announced = true;
+                                pending.send(()).unwrap();
+                            }
+                            result
+                        })
+                        .await
+                    })
+                    .unwrap(),
+            );
+        }
+        observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        for _ in 0..NETWORK_WORKERS {
+            pending_receipts
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+        }
+        let mut waiting = admissions.enqueue().unwrap();
+        assert!(waiting.try_start().unwrap().is_none());
+
+        // All four operation tasks still hold pending cleanup receipts. A
+        // fifth control task must run on the same bounded network executor.
+        let (progressed, progress) = std::sync::mpsc::channel();
+        let control = network
+            .handle()
+            .try_spawn_checked(async move {
+                progressed.send(()).unwrap();
+            })
+            .unwrap();
+        progress.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        drop(release);
+        block_on_top_level(&network, control).unwrap();
+        for task in tasks {
+            let result = block_on_top_level(&network, task).unwrap();
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Other);
+        }
+        reaper.finish().unwrap();
+        assert!(waiting.try_start().unwrap().is_some());
+    }
+
+    #[test]
+    fn unfinished_terminal_cleanup_stops_the_wire_before_any_failure_response() {
+        let network = session_runtime(1).unwrap();
+        let now = Instant::now();
+        let registry = Registry::new(cleanup_authority(), 1, Duration::from_secs(60)).unwrap();
+        let admissions = OperationAdmissions::new(1, 1);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let reservation = registry
+            .reserve(
+                [1; 32],
+                Arc::clone(&stopped),
+                now + Duration::from_secs(30),
+                now,
+            )
+            .unwrap();
+        let (entered, observed) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let attachment = reservation
+            .activate(
+                CleanupPayload {
+                    entered,
+                    release: released,
+                    _admission: admissions
+                        .enqueue()
+                        .unwrap()
+                        .try_start()
+                        .unwrap()
+                        .unwrap(),
+                },
+                now + Duration::from_millis(20),
+                now,
+            )
+            .unwrap();
+        let mut reaper = Reaper::start(Arc::clone(&registry)).unwrap();
+        let release = ReleaseCleanup(vec![release]);
+        let error = block_on_top_level(
+            &network,
+            finish_attachment(
+                attachment,
+                &stopped,
+                Err(io::Error::other("terminal test failure")),
+            ),
+        )
+        .unwrap_err();
+        // The deadline may be observed here or by the reaper's expiry scan,
+        // which signals the same connection before the wait polls again.
+        assert!(matches!(
+            error.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+        ));
+        assert!(stopped.load(Ordering::Acquire));
+        observed.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let peer = AdmissionPeer::new(Vec::new());
+        let output = Arc::clone(&peer.output);
+        let mut wire = Wire::new(peer);
+        let error = ready(wire.send(
+            &Message::Failure {
+                message: "cleanup remains owned".into(),
+            },
+            &stopped,
+            Instant::now() + Duration::from_secs(3),
+        ))
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(messages(&output).is_empty());
+        drop(release);
+        reaper.finish().unwrap();
     }
 
     #[test]
