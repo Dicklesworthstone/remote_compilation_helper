@@ -24,7 +24,9 @@ pub(super) struct Limit {
 
 struct CapacityWaiter {
     identity: Arc<()>,
-    waker: Waker,
+    // Cloning the queue's notification handle must not invoke an executor's
+    // RawWaker vtable while the queue mutex is held.
+    waker: Arc<Waker>,
 }
 
 impl Limit {
@@ -94,38 +96,52 @@ impl Future for WaitingPermit {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         assert!(!this.completed, "capacity future polled after completion");
+        // A waker's clone/drop callbacks are executor code. Clone before
+        // locking and retire replaced handles after unlocking, just as we do
+        // for wake callbacks. Cancellation may otherwise reenter this queue.
+        let incoming = cx.waker().clone();
         let shared = Arc::clone(&this.limit.waiters);
         let mut waiters = shared.lock().unwrap_or_else(|error| error.into_inner());
         let is_next = waiters
             .front()
             .is_none_or(|waiter| Arc::ptr_eq(&waiter.identity, &this.identity));
         if is_next && let Some(permit) = this.limit.acquire_unqueued() {
-            if this.registered {
-                waiters.pop_front();
+            let retired = if this.registered {
                 this.registered = false;
-            }
+                waiters.pop_front()
+            } else {
+                None
+            };
             this.completed = true;
             let next = (this.limit.active.load(Ordering::Acquire) < this.limit.maximum)
-                .then(|| waiters.front().map(|waiter| waiter.waker.clone()))
+                .then(|| waiters.front().map(|waiter| Arc::clone(&waiter.waker)))
                 .flatten();
             drop(waiters);
+            drop(retired);
             if let Some(waker) = next {
-                waker.wake();
+                waker.wake_by_ref();
             }
             return Poll::Ready(permit);
         }
-        if let Some(waiter) = waiters
+        let retired = if let Some(waiter) = waiters
             .iter_mut()
             .find(|waiter| Arc::ptr_eq(&waiter.identity, &this.identity))
         {
-            waiter.waker.clone_from(cx.waker());
+            if waiter.waker.will_wake(&incoming) {
+                None
+            } else {
+                Some(std::mem::replace(&mut waiter.waker, Arc::new(incoming)))
+            }
         } else {
             waiters.push_back(CapacityWaiter {
                 identity: Arc::clone(&this.identity),
-                waker: cx.waker().clone(),
+                waker: Arc::new(incoming),
             });
             this.registered = true;
-        }
+            None
+        };
+        drop(waiters);
+        drop(retired);
         Poll::Pending
     }
 }
@@ -140,18 +156,17 @@ impl Drop for WaitingPermit {
             .waiters
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if let Some(index) = waiters
+        let retired = waiters
             .iter()
             .position(|waiter| Arc::ptr_eq(&waiter.identity, &self.identity))
-        {
-            waiters.remove(index);
-        }
+            .and_then(|index| waiters.remove(index));
         let next = (self.limit.active.load(Ordering::Acquire) < self.limit.maximum)
-            .then(|| waiters.front().map(|waiter| waiter.waker.clone()))
+            .then(|| waiters.front().map(|waiter| Arc::clone(&waiter.waker)))
             .flatten();
         drop(waiters);
+        drop(retired);
         if let Some(waker) = next {
-            waker.wake();
+            waker.wake_by_ref();
         }
     }
 }
@@ -198,9 +213,9 @@ impl Drop for Permit {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .front()
-            .map(|waiter| waiter.waker.clone());
+            .map(|waiter| Arc::clone(&waiter.waker));
         if let Some(waker) = next {
-            waker.wake();
+            waker.wake_by_ref();
         }
     }
 }
@@ -279,19 +294,33 @@ impl<T> OwnedWork<T> {
         if self.consumed {
             return Poll::Ready(Err(WorkError::Consumed));
         }
-        let result = {
+        let incoming = cx.waker().clone();
+        let (result, retired) = {
             let mut state = self
                 .shared
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            if let Some(result) = state.result.take() {
-                result
+            let result = state.result.take();
+            let retired = if result.is_some() {
+                state.waker.take()
+            } else if state
+                .waker
+                .as_ref()
+                .is_some_and(|waker| waker.will_wake(&incoming))
+            {
+                None
             } else {
                 // Registration and completion use the same lock: there is no
                 // check-then-register window in which a wake can be lost.
-                state.waker = Some(cx.waker().clone());
-                return Poll::Pending;
-            }
+                state.waker.replace(incoming)
+            };
+            (result, retired)
+        };
+        // Dropping the prior task's last wake handle can run cancellation
+        // cleanup. It must be able to reacquire this completion mutex.
+        drop(retired);
+        let Some(result) = result else {
+            return Poll::Pending;
         };
         self.consumed = true;
         if let Some(thread) = self.thread.take()
@@ -449,6 +478,112 @@ mod tests {
             "cancellation cannot release another owner"
         );
         drop(occupied);
+        assert!(limit.acquire().is_some());
+    }
+
+    struct DropWake {
+        on_drop: Box<dyn Fn() + Send + Sync>,
+    }
+
+    impl Wake for DropWake {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    impl Drop for DropWake {
+        fn drop(&mut self) {
+            (self.on_drop)();
+        }
+    }
+
+    #[test]
+    fn retired_capacity_wakers_can_reenter_the_queue() {
+        for retirement in ["cancel", "replace", "admit"] {
+            let limit = Limit::new(1);
+            let mut occupied = Some(limit.acquire().unwrap());
+            let checked = Arc::new(AtomicUsize::new(0));
+            let unlocked = Arc::new(AtomicBool::new(false));
+            let queue = Arc::downgrade(&limit.waiters);
+            let drop_checked = Arc::clone(&checked);
+            let drop_unlocked = Arc::clone(&unlocked);
+            let waker = Waker::from(Arc::new(DropWake {
+                on_drop: Box::new(move || {
+                    // Observe actual executor destruction without hanging the
+                    // regression process on the old self-deadlocking mutex.
+                    let available = queue
+                        .upgrade()
+                        .is_some_and(|queue| queue.try_lock().is_ok());
+                    drop_unlocked.store(available, Ordering::Release);
+                    drop_checked.fetch_add(1, Ordering::AcqRel);
+                }),
+            }));
+            let mut waiter = Box::pin(limit.wait());
+            assert!(
+                waiter
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            drop(waker); // The queued registration now owns the last handle.
+            let replacement = Waker::from(Arc::new(ThreadWake(std::thread::current())));
+            let mut cx = Context::from_waker(&replacement);
+            match retirement {
+                "cancel" => drop(waiter),
+                "replace" => {
+                    assert!(waiter.as_mut().poll(&mut cx).is_pending());
+                    drop(waiter);
+                }
+                "admit" => {
+                    drop(occupied.take());
+                    let Poll::Ready(permit) = waiter.as_mut().poll(&mut cx) else {
+                        panic!("available installation capacity was not admitted");
+                    };
+                    drop(permit);
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(checked.load(Ordering::Acquire), 1, "{retirement}");
+            assert!(
+                unlocked.load(Ordering::Acquire),
+                "executor destruction ran under the queue mutex: {retirement}"
+            );
+            drop(occupied);
+            assert_eq!(limit.active.load(Ordering::Acquire), 0);
+            assert!(limit.waiters.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn replaced_completion_waker_can_reenter_its_state() {
+        let limit = Limit::new(1);
+        let (release, blocked) = mpsc::channel();
+        let mut task = limit.spawn(move || blocked.recv().unwrap()).unwrap();
+        let checked = Arc::new(AtomicUsize::new(0));
+        let unlocked = Arc::new(AtomicBool::new(false));
+        let completion = Arc::downgrade(&task.shared);
+        let drop_checked = Arc::clone(&checked);
+        let drop_unlocked = Arc::clone(&unlocked);
+        let waker = Waker::from(Arc::new(DropWake {
+            on_drop: Box::new(move || {
+                let available = completion
+                    .upgrade()
+                    .is_some_and(|completion| completion.try_lock().is_ok());
+                drop_unlocked.store(available, Ordering::Release);
+                drop_checked.fetch_add(1, Ordering::AcqRel);
+            }),
+        }));
+        assert!(task.poll(&mut Context::from_waker(&waker)).is_pending());
+        drop(waker); // Only Completion retains the original executor handle.
+        let replacement = Waker::from(Arc::new(ThreadWake(std::thread::current())));
+        assert!(task.poll(&mut Context::from_waker(&replacement)).is_pending());
+        // Always release the real worker before asserting, including on the
+        // regression path, so its owned join cannot hide a failed assertion.
+        release.send(23).unwrap();
+        assert_eq!(wait(&mut task).unwrap(), 23);
+        assert_eq!(checked.load(Ordering::Acquire), 1);
+        assert!(
+            unlocked.load(Ordering::Acquire),
+            "executor destruction ran under the completion mutex"
+        );
         assert!(limit.acquire().is_some());
     }
 
