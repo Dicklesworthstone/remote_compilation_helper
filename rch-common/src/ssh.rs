@@ -41,6 +41,11 @@ const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
 /// Maximum size for command output (stdout/stderr) to prevent OOM (10MB).
 const MAX_OUTPUT_SIZE: u64 = 10 * 1024 * 1024;
 
+/// Leave room for SSH's shell quoting below both per-argument and total argv
+/// limits. Recovery and cache-maintenance programs can exceed those limits;
+/// their source must travel over stdin, not just move into a remote `sh -c`.
+const MAX_INLINE_SHELL_COMMAND: usize = 16 * 1024;
+
 const HEALTH_CHECK_COMMAND: &str = "echo ok";
 
 /// Bound on the pool's reuse liveness probe (`echo ok` over an existing
@@ -1706,11 +1711,14 @@ impl SshClient {
         );
 
         ensure_ssh_deadline(caller_deadline)?;
-        let mut child = session
-            .session
-            .command("sh")
-            .arg("-c")
-            .arg(command)
+        let prepared = remote_shell_command(&self.config, command);
+        let mut remote = session.session.command("sh");
+        if prepared.stdin_script.is_some() {
+            remote.arg("-s").stdin(Stdio::piped());
+        } else {
+            remote.arg("-c").arg(command).stdin(Stdio::null());
+        }
+        let mut child = remote
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -1719,9 +1727,19 @@ impl SshClient {
         ensure_ssh_deadline(caller_deadline)?;
 
         let execution_future = async {
-            // Read stdout and stderr concurrently to avoid deadlock if one pipe fills.
+            // Upload and drain both output streams concurrently: a large
+            // program must not fill a pipe before diagnostics can be read.
+            let stdin_handle = child.stdin().take();
             let stdout_handle = child.stdout().take();
             let stderr_handle = child.stderr().take();
+
+            let stdin_fut = async {
+                if let Some(input) = prepared.stdin_script {
+                    let stdin = stdin_handle.context("Missing SSH script pipe")?;
+                    write_ssh_command_stdin(stdin, &input).await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            };
 
             let stdout_fut = async {
                 Ok::<_, anyhow::Error>(match stdout_handle {
@@ -1736,7 +1754,7 @@ impl SshClient {
                 })
             };
 
-            let (stdout, stderr) = tokio::try_join!(stdout_fut, stderr_fut)?;
+            let ((), stdout, stderr) = tokio::try_join!(stdin_fut, stdout_fut, stderr_fut)?;
 
             let status = child
                 .wait()
@@ -1822,17 +1840,21 @@ impl SshClient {
             crate::util::mask_sensitive_command(command)
         );
 
-        let mut child = session
-            .session
-            .command("sh")
-            .arg("-c")
-            .arg(command)
+        let prepared = remote_shell_command(&self.config, command);
+        let mut remote = session.session.command("sh");
+        if prepared.stdin_script.is_some() {
+            remote.arg("-s").stdin(Stdio::piped());
+        } else {
+            remote.arg("-c").arg(command).stdin(Stdio::null());
+        }
+        let mut child = remote
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .await
             .with_context(|| format!("Failed to spawn command on {}", self.config.id))?;
 
+        let stdin = child.stdin().take();
         let stdout = child.stdout().take().context("Missing SSH stdout pipe")?;
         let stderr = child.stderr().take().context("Missing SSH stderr pipe")?;
         let mut stdout = BoundedLines::new(stdout, MAX_OUTPUT_SIZE as usize);
@@ -1840,7 +1862,14 @@ impl SshClient {
         let mut stdout_acc = OutputPreview::new(MAX_OUTPUT_SIZE as usize);
         let mut stderr_acc = OutputPreview::new(MAX_OUTPUT_SIZE as usize);
 
-        let streaming_future = async {
+        let upload = async {
+            if let Some(input) = prepared.stdin_script {
+                let stdin = stdin.context("Missing SSH script pipe")?;
+                write_ssh_command_stdin(stdin, &input).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let drain = async {
             let mut stdout_open = true;
             let mut stderr_open = true;
             // Reader state belongs to this operation. Cancelling one select
@@ -1869,8 +1898,14 @@ impl SshClient {
                 }
             }
 
-            let status = child.wait().await?;
-            Ok::<_, anyhow::Error>(status)
+            Ok::<_, anyhow::Error>(())
+        };
+        let streaming_future = async {
+            tokio::try_join!(upload, drain)?;
+            child
+                .wait()
+                .await
+                .context("Failed to wait for command completion")
         };
 
         match tokio::time::timeout(self.options.command_timeout, streaming_future).await {
@@ -2259,20 +2294,26 @@ pub struct RemoteShellCommand {
     pub stdin_script: Option<String>,
 }
 
-/// Prepare a POSIX script without exposing its contents to Windows cmd.exe.
-/// Windows uses a fixed `sh -s` reader, which replaces itself with a command
-/// shell whose stdin is empty. An exact `sh -s` keeps its existing EOF behavior.
-/// POSIX workers receive the original command argument and null stdin.
+/// Prepare a shell command without exposing source to Windows cmd.exe or
+/// exceeding either endpoint's argv limit. Large programs use the shell's
+/// `eval` builtin, so no second exec places the program back into an argument.
+/// Its complete quoted operand is parsed before execution, and the workload
+/// still receives null stdin rather than consuming the rest of its own source.
+/// Small POSIX commands retain their original argv. An exact Windows `sh -s`
+/// keeps its existing EOF behavior for callers that supply their own input.
 #[must_use]
 pub fn remote_shell_command(config: &WorkerConfig, command: &str) -> RemoteShellCommand {
-    if prefers_system_ssh(config) {
+    let large = command.len() > MAX_INLINE_SHELL_COMMAND;
+    if prefers_system_ssh(config) || large {
         RemoteShellCommand {
             command: "sh -s".into(),
             stdin_script: (command != "sh -s").then(|| {
-                format!(
-                    "exec sh -c {} </dev/null\n",
-                    shell_escape::escape(command.into())
-                )
+                let quoted = shell_escape::escape(command.into());
+                if large {
+                    format!("eval {quoted} </dev/null\n")
+                } else {
+                    format!("exec sh -c {quoted} </dev/null\n")
+                }
             }),
         }
     } else {
@@ -2362,8 +2403,8 @@ pub(crate) fn system_ssh_argv(
 ///
 /// # Errors
 /// Returns write or shutdown errors other than an expected broken pipe.
-pub async fn write_ssh_command_stdin(
-    mut stdin: tokio::process::ChildStdin,
+pub async fn write_ssh_command_stdin<W: tokio::io::AsyncWrite + Unpin>(
+    mut stdin: W,
     input: &str,
 ) -> std::io::Result<()> {
     use tokio::io::AsyncWriteExt;
@@ -5049,6 +5090,133 @@ exit 37
             assert_eq!(argv.last().unwrap(), "sh -s");
             assert_eq!(prepared.stdin_script.is_none(), command == "sh -s");
         }
+    }
+
+    #[test]
+    fn large_shell_commands_leave_neither_endpoint_with_a_large_argument() {
+        let linux = worker_config("linux", "1.2.3.4", "root", "~/.ssh/id_rsa");
+        let inline = "#".repeat(MAX_INLINE_SHELL_COMMAND);
+        assert!(remote_shell_command(&linux, &inline).stdin_script.is_none());
+        for config in [linux, windows_worker("windows")] {
+            for len in [MAX_INLINE_SHELL_COMMAND + 1, 512 * 1024] {
+                // Quote expansion is intentionally substantial. Sending an
+                // escaped `exec sh -c` over stdin would still fail remotely.
+                let script = format!("#{}\nprintf 'complete\\n'", "'".repeat(len));
+                let prepared = remote_shell_command(&config, &script);
+                let argv = system_ssh_argv(&config, &prepared, Duration::ZERO, true);
+                assert_eq!(argv.last().unwrap(), "sh -s");
+                assert!(argv.iter().all(|arg| arg.len() < MAX_INLINE_SHELL_COMMAND));
+                let input = prepared.stdin_script.unwrap();
+                assert!(input.starts_with("eval "));
+                assert!(input.ends_with(" </dev/null\n"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn large_shell_programs_preserve_bytes_eof_and_exit_status() {
+        use std::process::Stdio;
+
+        let linux = worker_config("linux", "1.2.3.4", "root", "~/.ssh/id_rsa");
+        let padding = format!("#{}\n", "'\"$\\ ".repeat(64 * 1024));
+        // Real shell executions, not a transport mock. The small invocation is
+        // the original `sh -c` contract; adding a comment must not change it.
+        for script in [
+            "",
+            "cat\nprintf 'AFTER\\n'\nread value || printf 'EMPTY\\n'",
+            "printf '%s\\n' \"apostrophe's\" 'double\"quote' '%PATH% !VAR! ^ & | < >' '$() `x` \\'",
+            "cat <<'END'\nheredoc ' \" % ! $() \\\nEND\nprintf 'done\\n'",
+            "printf '%s\\n' 'first\nsecond' # trailing comment",
+            "trap 'printf trap >&2' EXIT; printf 'before\\n'; exit 37",
+            "set -eu; printf 'diagnostic\\n' >&2; false; printf unreachable",
+            "printf '%s' trailing\\",
+            "# comment ending with a backslash \\",
+            "i=0; while [ \"$i\" -lt 2000 ]; do printf 'stdout %s\\n' \"$i\"; printf 'stderr %s\\n' \"$i\" >&2; i=$((i+1)); done",
+        ] {
+            let expected = tokio::process::Command::new("sh")
+                .args(["-c", script])
+                .stdin(Stdio::null())
+                .output()
+                .await
+                .unwrap();
+            let command = format!("{padding}{script}");
+            let prepared = remote_shell_command(&linux, &command);
+            assert_eq!(prepared.command, "sh -s");
+            let input = prepared.stdin_script.unwrap();
+            let mut child = tokio::process::Command::new("sh")
+                .arg("-s")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let stdin = child.stdin.take().unwrap();
+            let (written, observed) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(
+                    write_ssh_command_stdin(stdin, &input),
+                    child.wait_with_output()
+                )
+            })
+            .await
+            .unwrap();
+            written.unwrap();
+            let observed = observed.unwrap();
+            assert_eq!(observed.status.code(), expected.status.code(), "{script:?}");
+            assert_eq!(observed.stdout, expected.stdout, "{script:?}");
+            assert_eq!(observed.stderr, expected.stderr, "{script:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_large_shell_program_does_not_execute_or_consume_its_source() {
+        use std::process::Stdio;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let linux = worker_config("linux", "1.2.3.4", "root", "~/.ssh/id_rsa");
+        let script = format!(
+            "printf 'START\\n'; cat; read value || printf 'EMPTY\\n'; #{}\nprintf 'END\\n'",
+            "x".repeat(256 * 1024)
+        );
+        let payload = remote_shell_command(&linux, &script).stdin_script.unwrap();
+        let mut child = tokio::process::Command::new("sh")
+            .arg("-s")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let split = payload.find("#xxx").unwrap();
+        stdin.write_all(&payload.as_bytes()[..split]).await.unwrap();
+        let mut byte = [0];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), stdout.read(&mut byte))
+                .await
+                .is_err(),
+            "a partial program must not start its workload"
+        );
+        let remaining = async {
+            stdin.write_all(&payload.as_bytes()[split..]).await.unwrap();
+            stdin.shutdown().await.unwrap();
+            drop(stdin);
+        };
+        let read = async {
+            let mut bytes = Vec::new();
+            stdout.read_to_end(&mut bytes).await.unwrap();
+            bytes
+        };
+        let ((), bytes, output) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(remaining, read, child.wait_with_output())
+        })
+        .await
+        .unwrap();
+        let output = output.unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        assert_eq!(bytes, b"START\nEMPTY\nEND\n");
+        assert!(output.stderr.is_empty());
     }
 
     #[tokio::test]
