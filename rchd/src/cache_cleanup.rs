@@ -16,6 +16,18 @@ use tokio::sync::RwLock;
 use tokio::time::interval;
 use tracing::{debug, info, warn};
 
+/// Observe pressure promptly without opening a new SSH connection on every
+/// capability poll. Unproductive or failed sweeps wait at least five minutes
+/// before another early attempt; the configured scheduled sweep is independent.
+const PRESSURE_POLL_INTERVAL: Duration = Duration::from_secs(60);
+const PRESSURE_RETRY_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CleanupPass {
+    Scheduled,
+    Pressure,
+}
+
 /// Result of a cleanup operation on a single worker.
 #[derive(Debug, Clone)]
 pub struct CleanupResult {
@@ -237,6 +249,7 @@ fn build_cleanup_command(
         min_free_gb,
         placement_low_disk_permille(),
         &rch_common::stale_target_reap::source_claim_gc_guard_fragment(),
+        None,
     )
 }
 
@@ -286,9 +299,19 @@ fn build_cleanup_command_with_source_guard(
     min_free_gb: u64,
     low_disk_permille: u64,
     source_guard: &str,
+    pressure_trigger_gib: Option<u64>,
 ) -> String {
     let max_age_minutes = max_cache_age_hours.saturating_mul(60);
+    // The early trigger changes when we inspect old caches, never which
+    // caches may be removed. Keep that distinction at command construction
+    // so no caller can accidentally enable emergency eviction on this path.
+    let (min_free_gb, low_disk_permille) = if pressure_trigger_gib.is_some() {
+        (0, 0)
+    } else {
+        (min_free_gb, low_disk_permille)
+    };
     let threshold_kb = cleanup_threshold_kb(min_free_gb);
+    let pressure_trigger_kb = cleanup_threshold_kb(pressure_trigger_gib.unwrap_or(0));
     let active_grace_minutes = 5_u64;
     // Worker-side orphan watchdog: a job whose process record is older than
     // this and whose recorded leader is still alive escaped the in-session
@@ -307,6 +330,7 @@ fn build_cleanup_command_with_source_guard(
          base={base}; \
          max_age_minutes={max_age_minutes}; \
          threshold_kb={threshold_kb}; \
+         pressure_trigger_kb={pressure_trigger_kb}; \
          low_disk_permille={low_disk_permille}; \
          active_grace_minutes={active_grace_minutes}; \
          orphan_after_minutes={orphan_after_minutes}; \
@@ -315,6 +339,9 @@ fn build_cleanup_command_with_source_guard(
          {disk_measurement}\n\
          rch_cleanup_measure_disk || {{ printf 'RCH_CLEANUP_DISK_UNKNOWN initial\\n' >&2; exit 1; }}; \
          before_kb=$available_kb; \
+         if [ \"$pressure_trigger_kb\" -gt 0 ] && [ \"$before_kb\" -gt \"$pressure_trigger_kb\" ]; then \
+           printf 'RCH_CLEANUP_METRICS removed=0 freed_kb=0 before_kb=%s after_kb=%s low_disk=0 remove_errors=0 orphans_killed=0\\n' \"$before_kb\" \"$before_kb\"; exit 0; \
+         fi; \
          ratio_kb=$((total_kb / 1000 * low_disk_permille)); \
          if [ \"$ratio_kb\" -gt \"$threshold_kb\" ]; then threshold_kb=$ratio_kb; fi; \
          removed=0; freed_kb=0; low_disk=0; remove_errors=0; orphans_killed=0; \
@@ -444,6 +471,7 @@ fn build_cleanup_command_with_source_guard(
         run_root = escaped_run_root,
         max_age_minutes = max_age_minutes,
         threshold_kb = threshold_kb,
+        pressure_trigger_kb = pressure_trigger_kb,
         low_disk_permille = low_disk_permille,
         active_grace_minutes = active_grace_minutes,
         orphan_after_minutes = orphan_after_minutes,
@@ -502,6 +530,9 @@ pub struct CacheCleanupScheduler {
     config: CacheCleanupConfig,
     /// Last cleanup time per worker.
     last_cleanup: Arc<RwLock<HashMap<WorkerId, Instant>>>,
+    /// Includes failed early attempts, so an unavailable worker or empty
+    /// candidate set cannot turn pressure polling into an SSH storm.
+    last_attempt: Arc<RwLock<HashMap<WorkerId, Instant>>>,
     /// First observed idle instant per worker (used for idle-threshold gating).
     idle_since: Arc<RwLock<HashMap<WorkerId, Instant>>>,
     /// SSH options for cleanup commands (throwaway fallback path).
@@ -524,6 +555,7 @@ impl CacheCleanupScheduler {
             pool,
             config,
             last_cleanup: Arc::new(RwLock::new(HashMap::new())),
+            last_attempt: Arc::new(RwLock::new(HashMap::new())),
             idle_since: Arc::new(RwLock::new(HashMap::new())),
             ssh_options,
             ssh_pool: None,
@@ -574,13 +606,25 @@ impl CacheCleanupScheduler {
                 scheduler.config.min_free_gb
             );
 
-            let mut ticker = interval(Duration::from_secs(scheduler.config.interval_secs));
+            let scheduled_interval = Duration::from_secs(scheduler.config.interval_secs.max(1));
+            let mut ticker = interval(scheduled_interval.min(PRESSURE_POLL_INTERVAL));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut last_scheduled = None;
             loop {
                 ticker.tick().await;
-                let stats = scheduler.run_cleanup_cycle().await;
+                let now = Instant::now();
+                let pass = if last_scheduled
+                    .is_none_or(|last| now.saturating_duration_since(last) >= scheduled_interval)
+                {
+                    last_scheduled = Some(now);
+                    CleanupPass::Scheduled
+                } else {
+                    CleanupPass::Pressure
+                };
+                let stats = scheduler.run_cleanup_cycle(pass).await;
                 if stats.workers_cleaned > 0 || stats.errors > 0 {
                     info!(
-                        "Cache cleanup cycle: checked={}, cleaned={}, skipped={}, errors={}, freed={}MB",
+                        "Cache cleanup cycle ({pass:?}): checked={}, cleaned={}, skipped={}, errors={}, freed={}MB",
                         stats.workers_checked,
                         stats.workers_cleaned,
                         stats.workers_skipped,
@@ -595,7 +639,7 @@ impl CacheCleanupScheduler {
     }
 
     /// Run a single cleanup cycle across all workers.
-    async fn run_cleanup_cycle(&self) -> CleanupStats {
+    async fn run_cleanup_cycle(&self, pass: CleanupPass) -> CleanupStats {
         let mut stats = CleanupStats::default();
         let workers = self.pool.all_workers().await;
 
@@ -610,8 +654,18 @@ impl CacheCleanupScheduler {
                 continue;
             }
 
+            let pressure_trigger = if pass == CleanupPass::Pressure {
+                let Some(trigger) = self.pressure_cleanup_trigger(&worker_state).await else {
+                    stats.workers_skipped += 1;
+                    continue;
+                };
+                Some(trigger)
+            } else {
+                None
+            };
+
             // Perform cleanup
-            match self.cleanup_worker(&worker_state).await {
+            match self.cleanup_worker(&worker_state, pressure_trigger).await {
                 Ok(result) => {
                     if result.success {
                         stats.workers_cleaned += 1;
@@ -633,6 +687,32 @@ impl CacheCleanupScheduler {
         }
 
         stats
+    }
+
+    /// Early cleanup follows the scheduler's live warning floor, but grants
+    /// only the existing age-based prune. It never raises the emergency floor
+    /// that permits younger idle caches to be evicted by a scheduled sweep.
+    async fn pressure_cleanup_trigger(&self, worker_state: &WorkerState) -> Option<u64> {
+        let worker_id = worker_state.config.read().await.id.clone();
+        if self
+            .last_attempt
+            .read()
+            .await
+            .get(&worker_id)
+            .is_some_and(|last| last.elapsed() < PRESSURE_RETRY_INTERVAL)
+        {
+            return None;
+        }
+        // Use the same expiring, endpoint-bound observation as disk admission.
+        // CPU telemetry or pressure reevaluation cannot refresh this evidence.
+        let capacity = worker_state.disk_capacity_observation().await?;
+        let free_gib = capacity.current_free_gib(worker_id.as_str())?;
+        let policy = crate::disk_pressure::DiskPressurePolicyConfig::configured();
+        let trigger = self
+            .config
+            .min_free_gb
+            .max(policy.warning_free_gb.ceil() as u64);
+        (free_gib <= trigger).then_some(trigger)
     }
 
     /// Check if a worker is eligible for cleanup.
@@ -698,7 +778,11 @@ impl CacheCleanupScheduler {
     }
 
     /// Perform cleanup on a single worker.
-    async fn cleanup_worker(&self, worker_state: &WorkerState) -> anyhow::Result<CleanupResult> {
+    async fn cleanup_worker(
+        &self,
+        worker_state: &WorkerState,
+        pressure_trigger_gib: Option<u64>,
+    ) -> anyhow::Result<CleanupResult> {
         let mut admission = worker_state
             .background_probe()
             .await
@@ -708,8 +792,11 @@ impl CacheCleanupScheduler {
         let remote_base = staging_gc_base(&config, &self.config.remote_base)?;
 
         info!(
-            "Starting cache cleanup on worker {} (max_age={}h, min_free={}GB)",
-            config.id, self.config.max_cache_age_hours, self.config.min_free_gb
+            "Starting cache cleanup on worker {} (max_age={}h, min_free={}GB, early_pressure_trigger={:?})",
+            config.id,
+            self.config.max_cache_age_hours,
+            self.config.min_free_gb,
+            pressure_trigger_gib
         );
 
         // Build cleanup command:
@@ -717,12 +804,26 @@ impl CacheCleanupScheduler {
         // - when below disk threshold, escalate and prune oldest caches until threshold is met
         let escaped_base = rch_common::ssh_utils::shell_escape_path_with_home(&remote_base)
             .ok_or_else(|| anyhow::anyhow!("Invalid remote_base: contains control characters"))?;
-        let cleanup_script = build_cleanup_command(
-            escaped_base.as_ref(),
-            REMOTE_RUN_ROOT,
-            self.config.max_cache_age_hours,
-            self.config.min_free_gb,
-        );
+        let cleanup_script = if let Some(trigger) = pressure_trigger_gib {
+            // An early warning can reclaim old caches, never enlarge the set
+            // of young caches authorized by the existing emergency policy.
+            build_cleanup_command_with_source_guard(
+                escaped_base.as_ref(),
+                REMOTE_RUN_ROOT,
+                self.config.max_cache_age_hours,
+                self.config.min_free_gb,
+                placement_low_disk_permille(),
+                &rch_common::stale_target_reap::source_claim_gc_guard_fragment(),
+                Some(trigger),
+            )
+        } else {
+            build_cleanup_command(
+                escaped_base.as_ref(),
+                REMOTE_RUN_ROOT,
+                self.config.max_cache_age_hours,
+                self.config.min_free_gb,
+            )
+        };
         let cleanup_script = rch_common::stale_target_reap::with_gc_recovery_reserve(
             rch_common::stale_target_reap::SOURCE_CLAIM_REGISTRY,
             &cleanup_script,
@@ -730,6 +831,11 @@ impl CacheCleanupScheduler {
         // The worker's login shell may be zsh, which neither word-splits nor
         // tolerates unmatched globs the way the POSIX script expects.
         let cleanup_cmd = format!("sh -c {}", shell_escape::escape(cleanup_script.into()));
+
+        self.last_attempt
+            .write()
+            .await
+            .insert(config.id.clone(), Instant::now());
 
         // Execute cleanup via SSH (pooled warm master when available).
         let result = admission
@@ -811,7 +917,7 @@ impl CacheCleanupScheduler {
             .await
             .ok_or_else(|| anyhow::anyhow!("Worker {} not found", worker_id))?;
 
-        self.cleanup_worker(&worker_state).await
+        self.cleanup_worker(&worker_state, None).await
     }
 
     /// Get cleanup status for all workers.
@@ -1201,7 +1307,7 @@ mod tests {
             },
         );
         assert!(!scheduler.is_worker_eligible(&worker).await);
-        let stats = scheduler.run_cleanup_cycle().await;
+        let stats = scheduler.run_cleanup_cycle(CleanupPass::Scheduled).await;
         assert_eq!(stats.workers_checked, 1);
         assert_eq!(stats.workers_skipped, 1);
         assert_eq!(stats.workers_cleaned, 0);
@@ -1271,6 +1377,127 @@ mod tests {
 
         let eligible_after_threshold = scheduler.is_worker_eligible(&worker_state).await;
         assert!(eligible_after_threshold);
+    }
+
+    #[tokio::test]
+    async fn pressure_cleanup_follows_the_warning_floor_on_the_build_disk() {
+        use rch_common::WorkerCapabilities;
+
+        let pool = WorkerPool::new();
+        let scheduler = CacheCleanupScheduler::new(pool, CacheCleanupConfig::default());
+        let worker = WorkerState::new(create_test_worker_config("pressure-floor"));
+        for (free, expected) in [(20.0, Some(25)), (25.0, Some(25)), (26.0, None)] {
+            worker
+                .set_capabilities(WorkerCapabilities {
+                    // An unrelated full /tmp must not select a healthy build disk.
+                    disk_free_gb: Some(1.0),
+                    disk_total_gb: Some(2.0),
+                    build_disk_free_gb: Some(free),
+                    build_disk_total_gb: Some(200.0),
+                    ..Default::default()
+                })
+                .await;
+            assert_eq!(scheduler.pressure_cleanup_trigger(&worker).await, expected);
+        }
+
+        let scheduler = CacheCleanupScheduler::new(
+            WorkerPool::new(),
+            CacheCleanupConfig {
+                min_free_gb: 40,
+                ..Default::default()
+            },
+        );
+        assert_eq!(scheduler.pressure_cleanup_trigger(&worker).await, Some(40));
+    }
+
+    #[tokio::test]
+    async fn pressure_cleanup_needs_current_capacity_and_does_not_trust_cpu_refresh() {
+        use rch_common::WorkerCapabilities;
+
+        let worker = WorkerState::new(create_test_worker_config("pressure-evidence"));
+        let scheduler =
+            CacheCleanupScheduler::new(WorkerPool::new(), CacheCleanupConfig::default());
+        for free in [None, Some(f64::NAN), Some(-1.0), Some(f64::INFINITY)] {
+            worker
+                .set_capabilities(WorkerCapabilities {
+                    build_disk_free_gb: free,
+                    build_disk_total_gb: Some(200.0),
+                    ..Default::default()
+                })
+                .await;
+            assert_eq!(scheduler.pressure_cleanup_trigger(&worker).await, None);
+        }
+
+        worker
+            .set_capabilities(WorkerCapabilities {
+                build_disk_free_gb: Some(20.0),
+                build_disk_total_gb: Some(200.0),
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(scheduler.pressure_cleanup_trigger(&worker).await, Some(25));
+        let mut config = create_test_worker_config("pressure-evidence");
+        config.host = "replacement.example.com".into();
+        worker.update_config(config).await;
+        worker
+            .set_pressure_assessment(crate::disk_pressure::PressureAssessment {
+                build_disk_free_gb: Some(20.0),
+                telemetry_fresh: true,
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(scheduler.pressure_cleanup_trigger(&worker).await, None);
+    }
+
+    #[tokio::test]
+    async fn pressure_cleanup_preserves_idle_gates_and_backs_off_after_any_attempt() {
+        use rch_common::WorkerCapabilities;
+
+        let pool = WorkerPool::new();
+        let worker_id = WorkerId::new("pressure-retry");
+        pool.add_worker(create_test_worker_config(worker_id.as_str()))
+            .await;
+        let worker = pool.get(&worker_id).await.unwrap();
+        assert!(worker.reserve_slots(1).await);
+        worker
+            .set_capabilities(WorkerCapabilities {
+                build_disk_free_gb: Some(20.0),
+                build_disk_total_gb: Some(200.0),
+                ..Default::default()
+            })
+            .await;
+        let scheduler = CacheCleanupScheduler::new(pool, CacheCleanupConfig::default());
+        let busy = scheduler.run_cleanup_cycle(CleanupPass::Pressure).await;
+        assert_eq!(busy.workers_skipped, 1);
+        assert_eq!(busy.errors, 0);
+        assert!(scheduler.last_attempt.read().await.is_empty());
+
+        worker.release_slots(1).await;
+        let newly_idle = scheduler.run_cleanup_cycle(CleanupPass::Pressure).await;
+        assert_eq!(newly_idle.workers_skipped, 1);
+        assert_eq!(newly_idle.errors, 0);
+        scheduler
+            .idle_since
+            .write()
+            .await
+            .insert(worker_id.clone(), Instant::now() - Duration::from_secs(120));
+        assert!(scheduler.is_worker_eligible(&worker).await);
+        assert_eq!(scheduler.pressure_cleanup_trigger(&worker).await, Some(25));
+
+        scheduler
+            .last_attempt
+            .write()
+            .await
+            .insert(worker_id.clone(), Instant::now());
+        assert_eq!(scheduler.pressure_cleanup_trigger(&worker).await, None);
+        let deferred = scheduler.run_cleanup_cycle(CleanupPass::Pressure).await;
+        assert_eq!(deferred.workers_skipped, 1);
+        assert_eq!(deferred.errors, 0);
+        scheduler.last_attempt.write().await.insert(
+            worker_id,
+            Instant::now() - PRESSURE_RETRY_INTERVAL - Duration::from_secs(1),
+        );
+        assert_eq!(scheduler.pressure_cleanup_trigger(&worker).await, Some(25));
     }
 
     #[tokio::test]
@@ -1484,7 +1711,7 @@ mod tests {
         let config = CacheCleanupConfig::default();
         let scheduler = CacheCleanupScheduler::new(pool, config);
 
-        let stats = scheduler.run_cleanup_cycle().await;
+        let stats = scheduler.run_cleanup_cycle(CleanupPass::Scheduled).await;
 
         assert_eq!(stats.workers_checked, 0);
         assert_eq!(stats.workers_cleaned, 0);
@@ -1510,7 +1737,7 @@ mod tests {
         let cleanup_config = CacheCleanupConfig::default();
         let scheduler = CacheCleanupScheduler::new(pool, cleanup_config);
 
-        let stats = scheduler.run_cleanup_cycle().await;
+        let stats = scheduler.run_cleanup_cycle(CleanupPass::Scheduled).await;
 
         assert_eq!(stats.workers_checked, 2);
         assert_eq!(stats.workers_cleaned, 0);
@@ -2252,6 +2479,7 @@ flock -n "$__gc_source_registry/metadata.lock" true;
             0,
             0,
             "",
+            None,
         );
         let command = format!(
             "{cleanup}\n{}\nrch_timing_budget 300\n\
@@ -2298,6 +2526,7 @@ flock -n "$__gc_source_registry/metadata.lock" true;
             0,
             2000,
             "",
+            None,
         );
         let command = format!(
             r#"mktemp() {{
@@ -2339,6 +2568,7 @@ flock -n "$__gc_source_registry/metadata.lock" true;
             0,
             0,
             "",
+            None,
         );
         let output = std::process::Command::new("sh")
             .args(["-c", &format!("mktemp() {{ return 28; }}\n{cleanup}")])
@@ -2544,7 +2774,7 @@ flock -n "$__gc_source_registry/metadata.lock" true;
         prepend_path: &[std::path::PathBuf],
     ) -> (String, String, Option<i32>) {
         // A zero ratio keeps low-disk mode independent of the test host's disk.
-        run_sweep_with(base, runs, prepend_path, 0, 0, 0)
+        run_sweep_with(base, runs, prepend_path, 0, 0, 0, None)
     }
 
     fn run_sweep_with(
@@ -2554,6 +2784,7 @@ flock -n "$__gc_source_registry/metadata.lock" true;
         max_cache_age_hours: u64,
         min_free_gb: u64,
         low_disk_permille: u64,
+        pressure_trigger_gib: Option<u64>,
     ) -> (String, String, Option<i32>) {
         use std::env::{join_paths, split_paths};
         let escaped = format!("'{}'", base.display());
@@ -2577,6 +2808,7 @@ flock -n "$__gc_source_registry/metadata.lock" true;
             min_free_gb,
             low_disk_permille,
             &source_guard,
+            pressure_trigger_gib,
         );
         let mut full_path: Vec<std::path::PathBuf> = prepend_path.to_vec();
         full_path.extend(split_paths(&std::env::var_os("PATH").unwrap_or_default()));
@@ -2588,6 +2820,81 @@ flock -n "$__gc_source_registry/metadata.lock" true;
             String::from_utf8_lossy(&output.stderr).into_owned(),
             output.status.code(),
         )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn early_pressure_cleanup_reclaims_only_old_idle_caches_and_rechecks_disk() {
+        let _guard = test_guard!();
+        for free_gib in [26_u64, 25, 20, 5] {
+            let base = tempfile::tempdir().unwrap();
+            let runs = tempfile::tempdir().unwrap();
+            let bin = tempfile::tempdir().unwrap();
+            let old = base.path().join("repo/.rch-target-pool-old");
+            let young = base.path().join("repo/.rch-target-pool-young");
+            let live = base.path().join("repo/.rch-target-pool-live");
+            let recent = base.path().join("repo/.rch-target-pool-recent");
+            let old_time = std::time::SystemTime::now() - Duration::from_secs(73 * 60 * 60);
+            for cache in [&old, &young, &live, &recent] {
+                std::fs::create_dir_all(cache).unwrap();
+                let artifact = cache.join("artifact");
+                std::fs::write(&artifact, b"cached artifact").unwrap();
+                if cache == &young {
+                    // Inactive longer than the grace period, but younger than
+                    // max_cache_age: early pressure may not authorize it.
+                    age_dir(&artifact);
+                    age_dir(cache);
+                } else {
+                    if cache != &recent {
+                        std::fs::File::open(&artifact)
+                            .unwrap()
+                            .set_modified(old_time)
+                            .unwrap();
+                    }
+                    std::fs::File::open(cache)
+                        .unwrap()
+                        .set_modified(old_time)
+                        .unwrap();
+                }
+            }
+            let mut holder = std::process::Command::new("sleep")
+                .arg("600")
+                .current_dir(&live)
+                .spawn()
+                .unwrap();
+            write_shim(
+                bin.path(),
+                "df",
+                &format!(
+                    "#!/bin/sh\nprintf '%s\\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on' 'fs {} 1 {} 1% /'\n",
+                    200 * 1024 * 1024,
+                    free_gib * 1024 * 1024,
+                ),
+            );
+            let (stdout, stderr, code) = run_sweep_with(
+                base.path(),
+                runs.path(),
+                &[bin.path().to_owned()],
+                72,
+                10,
+                70,
+                Some(25),
+            );
+            holder.kill().unwrap();
+            holder.wait().unwrap();
+            assert_eq!(code, Some(0), "free={free_gib}: {stdout}{stderr}");
+            assert_eq!(old.exists(), free_gib > 25, "{stdout}{stderr}");
+            let metrics = parse_cleanup_metrics(&stdout).unwrap();
+            assert_eq!(metrics.removed_dirs, u64::from(free_gib <= 25));
+            assert!(!metrics.low_disk_mode, "early cleanup must remain age-only");
+            for preserved in [&young, &live, &recent] {
+                assert_eq!(
+                    std::fs::read(preserved.join("artifact")).unwrap(),
+                    b"cached artifact",
+                    "free={free_gib}, {preserved:?}: {stdout}{stderr}"
+                );
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -2637,6 +2944,7 @@ printf '%s\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on' "fs 20
                 72,
                 1,
                 70,
+                None,
             );
             assert_eq!(code, Some(1), "{case}: {stdout}{stderr}");
             assert!(
@@ -2665,7 +2973,7 @@ printf '%s\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on' "fs 20
         std::fs::create_dir_all(pool.join("deps")).expect("pool tree");
         // Past the 5-minute activity grace, far younger than 72 h.
         age_dir(&pool);
-        let (stdout, stderr, code) = run_sweep_with(base.path(), runs.path(), &[], 72, 0, 0);
+        let (stdout, stderr, code) = run_sweep_with(base.path(), runs.path(), &[], 72, 0, 0, None);
         assert_eq!(code, Some(0), "{stdout}{stderr}");
         assert!(
             stdout.contains("removed=0") && stdout.contains("low_disk=0"),
@@ -2673,7 +2981,8 @@ printf '%s\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on' "fs 20
         );
         assert!(pool.exists());
         // No filesystem has 100% free, so this ratio always demands eviction.
-        let (stdout, stderr, code) = run_sweep_with(base.path(), runs.path(), &[], 72, 0, 1000);
+        let (stdout, stderr, code) =
+            run_sweep_with(base.path(), runs.path(), &[], 72, 0, 1000, None);
         assert_eq!(code, Some(0), "{stdout}{stderr}");
         assert!(
             stdout.contains("removed=1") && stdout.contains("low_disk=1"),
@@ -2708,7 +3017,7 @@ printf '%s\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on' "fs 20
             age_dir(&cache);
 
             let (stdout, stderr, code) =
-                run_sweep_with(base.path(), runs.path(), &[], 0, 0, low_disk_permille);
+                run_sweep_with(base.path(), runs.path(), &[], 0, 0, low_disk_permille, None);
             assert_eq!(code, Some(0), "{stdout}{stderr}");
             assert!(stdout.contains("removed=1"), "{stdout}{stderr}");
             assert!(

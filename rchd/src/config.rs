@@ -316,7 +316,9 @@ pub struct CacheCleanupConfig {
     #[serde(default = "default_cleanup_enabled")]
     pub enabled: bool,
 
-    /// Cleanup check interval in seconds.
+    /// Scheduled cleanup interval in seconds. Earlier age-only sweeps check
+    /// fresh build-disk pressure at most once per minute, with a five-minute
+    /// per-worker retry delay, while retaining the normal idle requirement.
     #[serde(default = "default_cleanup_interval")]
     pub interval_secs: u64,
 
@@ -325,7 +327,9 @@ pub struct CacheCleanupConfig {
     pub max_cache_age_hours: u64,
 
     /// Minimum free disk space in GB to maintain.
-    /// Cleanup is triggered more aggressively when below this threshold.
+    /// Scheduled cleanup is more aggressive below this threshold. Early
+    /// age-only cleanup starts at the larger of this value and the live
+    /// scheduler warning floor; it never widens young-cache eviction.
     #[serde(default = "default_min_free_gb")]
     pub min_free_gb: u64,
 
