@@ -386,6 +386,7 @@ impl WorkerHealth {
 }
 
 /// Health monitor that periodically checks all workers.
+#[derive(Clone)]
 pub struct HealthMonitor {
     /// Worker pool to monitor.
     pool: WorkerPool,
@@ -445,377 +446,477 @@ impl HealthMonitor {
 
     /// Start the health monitoring background task.
     pub fn start(&self) -> tokio::task::JoinHandle<()> {
-        let pool = self.pool.clone();
-        let mut endpoint_changes = pool.subscribe_endpoint_changes();
-        let config = self.config.clone();
-        let health_states = self.health_states.clone();
-        let running = self.running.clone();
-        let shutdown = self.shutdown.clone();
-        let status_panel = self.status_panel.clone();
-        let alert_manager = self.alert_manager.clone();
-        let ssh_pool = self.ssh_pool.clone();
+        let monitor = self.clone();
+        let mut endpoint_changes = self.pool.subscribe_endpoint_changes();
 
         tokio::spawn(async move {
-            *running.write().await = true;
+            *monitor.running.write().await = true;
             // Reserve capacity for already-reachable peers. A fleet-wide VPN
             // outage cannot fill every permit and starve healthy heartbeats.
             let healthy_probe_limit = Arc::new(Semaphore::new(4));
             let recovery_probe_limit = Arc::new(Semaphore::new(12));
-            let mut probes = tokio::task::JoinSet::new();
-            let mut next_panel = tokio::time::Instant::now();
+            let reports = Arc::new(Notify::new());
+            let status_changed = Arc::new(AtomicBool::new(false));
+            let mut worker_jobs = tokio::task::JoinSet::new();
+            let mut worker_tasks: std::collections::HashMap<
+                usize,
+                (Arc<WorkerState>, tokio::task::AbortHandle),
+            > = std::collections::HashMap::new();
+            let mut reporting = tokio::task::JoinSet::new();
+            // Some inventory removal paths do not publish an endpoint change.
+            // Reconcile those memberships without consulting worker-local
+            // locks or restarting any task that still owns the same Arc.
+            let reconcile_interval = monitor
+                .config
+                .check_interval
+                .clamp(Duration::from_millis(1), Duration::from_secs(30));
+
+            if monitor.status_panel.is_some() || monitor.alert_manager.is_some() {
+                let reporter = monitor.clone();
+                let reports = reports.clone();
+                let status_changed = status_changed.clone();
+                reporting.spawn(async move {
+                    reporter.report_health(reports, status_changed).await;
+                });
+            }
 
             info!(
                 "Health monitor started (interval: {:?})",
-                config.check_interval
+                monitor.config.check_interval
             );
 
-            'monitor: loop {
-                if !*running.read().await {
-                    info!("Health monitor stopping");
-                    probes.shutdown().await;
-                    break;
-                }
-
-                // Check ALL workers (not just healthy) so unreachable workers can recover
-                let workers = pool.all_workers().await;
-                debug!("Checking health of {} workers", workers.len());
-
-                // Track unreachable count for all-workers-offline alert
-                let total_workers = workers.len();
-
-                // Each endpoint progresses independently. A stalled SSH auth
-                // must not delay publication of healthy peers or a reload.
-                for worker in workers {
-                    let Some(mut permit) = worker
-                        .health_probe_permit(config.check_interval, &config.circuit)
-                        .await
-                    else {
-                        continue;
-                    };
-                    let probe_config = config.clone();
-                    let probe_pool = ssh_pool.clone();
-                    let mock_enabled = is_mock_transport(&worker);
-                    let limit = if permit.isolated {
-                        recovery_probe_limit.clone()
-                    } else {
-                        healthy_probe_limit.clone()
-                    };
-                    probes.spawn(async move {
-                        let _fleet_permit =
-                            permit.network.run(limit.acquire_owned()).await?.ok()?;
-                        let endpoint = permit.endpoint.clone();
-                        let result = permit
-                            .network
-                            .run(check_worker_health_for_endpoint(
-                                &endpoint.config,
-                                mock_enabled,
-                                &probe_config,
-                                if permit.isolated {
-                                    None
-                                } else {
-                                    probe_pool.as_ref()
-                                },
-                            ))
-                            .await?;
-                        Some((worker, endpoint, result, permit))
-                    });
-                }
-
-                // Pending blackholes do not stall the next heartbeat of
-                // a healthy peer. Keep their bounded tasks in the JoinSet
-                // while the scheduler services the next due deadline.
-                let mut delay = config
-                    .circuit
-                    .recovery_probe_interval()
-                    .max(config.check_interval)
-                    // Huge configured intervals still mean no probes. Bound
-                    // the scheduler's sleep so Instant arithmetic inside the
-                    // timer cannot overflow on those values.
-                    .min(Duration::from_secs(86_400));
-                for worker in pool.all_workers().await {
-                    if let Some(due_in) = worker.next_health_probe_in().await {
-                        delay = delay.min(due_in);
+            loop {
+                // Fleet membership is the only shared state the supervisor
+                // awaits. Worker locks, probes, publication, and output belong
+                // to independently cancellable tasks.
+                let workers = tokio::select! {
+                    biased;
+                    () = monitor.shutdown.notified() => break,
+                    workers = monitor.pool.all_workers() => workers,
+                };
+                let current: std::collections::HashMap<_, _> = workers
+                    .into_iter()
+                    .map(|worker| (Arc::as_ptr(&worker) as usize, worker))
+                    .collect();
+                let mut fleet_changed = false;
+                worker_tasks.retain(|identity, (_, task)| {
+                    let keep = current.contains_key(identity) && !task.is_finished();
+                    if !keep {
+                        task.abort();
+                        fleet_changed = true;
                     }
-                }
-                let completed = tokio::select! {
-                    completed = probes.join_next(), if !probes.is_empty() => completed,
-                    () = tokio::time::sleep(delay.max(Duration::from_millis(1))) => continue 'monitor,
-                    _ = endpoint_changes.changed() => {
-                        // Each changed worker revokes its own network epoch
-                        // and resets its own deadline. Preserve unrelated
-                        // probes and recovery clocks: enabling one endpoint
-                        // must not restart every healthy peer's connection.
-                        continue 'monitor;
-                    }
-                    () = shutdown.notified() => {
-                        probes.shutdown().await;
-                        break 'monitor;
-                    }
-                };
-                let Some(completed) = completed else { continue };
-                let (worker, endpoint, result, permit) = match completed {
-                    Ok(Some(result)) => result,
-                    Ok(None) => continue,
-                    Err(error) => {
-                        warn!("Worker health task failed: {}", error);
-                        continue;
-                    }
-                };
-                let worker_id = endpoint.config.id.as_str().to_string();
-                let Some(endpoint_guard) = worker.lock_current_endpoint(&endpoint).await else {
-                    debug!(
-                        "Discarding health result for replaced endpoint {}",
-                        worker_id
-                    );
-                    continue;
-                };
-                let Some(publication_guard) =
-                    worker.lock_network_publication(&permit.network).await
-                else {
-                    continue;
-                };
-                let previous_effective_status = worker.status().await;
-                if !worker
-                    .record_registry_storage_pressure(
-                        &endpoint,
-                        &permit.network,
-                        result.registry_storage_pressure,
-                    )
-                    .await
-                {
-                    continue;
-                }
-                let Some((was_down, transport_down)) = worker
-                    .record_health_transport_result(
-                        &permit,
-                        result.healthy || result.command_failure,
-                        config.check_interval,
-                        &config.circuit,
-                    )
-                    .await
-                else {
-                    continue;
-                };
-
-                // Record health check latency metric
-                if result.healthy {
-                    metrics::observe_worker_latency(&worker_id, result.response_time_ms as f64);
-                    // Update last seen timestamp
-                    let now = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_secs_f64())
-                        .unwrap_or(0.0);
-                    metrics::set_worker_last_seen(&worker_id, now);
-                }
-
-                // Drive the AUTHORITATIVE circuit on WorkerState — the one the
-                // scheduler reads — through the shared engine. This is what
-                // makes a failing worker actually short-circuit out of
-                // selection and a recovered worker rejoin. The old code drove
-                // only the ephemeral WorkerHealth.circuit below, which
-                // selection never consulted.
-                //
-                // A probe that connected but whose command never completed
-                // is command-class evidence (issue #48). Successful real
-                // probes now execute storage operations too, so they can
-                // supply command-class recovery rather than just liveness.
-                let (previous_circuit_state, mut new_circuit_state) =
-                    record_probe_circuit_outcome(&worker, &result, &config).await;
-
-                if permit.isolated && result.healthy {
-                    // This probe ran the real storage/command check on a
-                    // fresh connection. Pure transport outages need no
-                    // second five-minute wait or capability quarantine.
-                    worker.close_circuit().await;
-                    new_circuit_state = CircuitState::Closed;
-                }
-
-                if result.healthy {
-                    worker.set_last_latency_ms(Some(result.response_time_ms));
-                } else {
-                    worker.set_last_latency_ms(None);
-                }
-
-                // Derive the health-facing status from the authoritative
-                // circuit outcome via the shared mapping, then apply it to the
-                // worker lifecycle (respecting admin intent / quarantine).
-                let new_status = if transport_down {
-                    WorkerStatus::Unreachable
-                } else {
-                    registry_health::status_after_probe(
-                        previous_effective_status,
-                        new_circuit_state,
-                        &result,
-                        &config,
-                    )
-                };
-                let effective_status = worker.apply_health_status(new_status).await;
-                let circuit_stats = worker.circuit_stats().await;
-                // All authoritative updates above are fenced against
-                // retargeting. Diagnostics and slot access below may take
-                // their own config locks, so release this guard first.
-                drop(endpoint_guard);
-                drop(publication_guard);
-
-                // Mirror the same outcome into the diagnostic WorkerHealth so
-                // get_health()/all_health_states()/the status panel keep
-                // reporting a circuit consistent with the authoritative one.
-                //
-                // Mirror by COPYING the authoritative stats rather than by
-                // replaying the outcome: the authoritative circuit is also
-                // advanced by command-class evidence from the telemetry
-                // poller, which this loop never sees, so a replay would
-                // drift.
-                let mut states = health_states.write().await;
-                let health = states.entry(worker_id.clone()).or_default();
-                health.mirror(
-                    circuit_stats,
-                    result.healthy,
-                    result.response_time_ms,
-                    &config,
-                    &worker_id,
-                );
-                health.set_last_result(result.clone());
-                // Keep health separate from admin intent, but include the
-                // storage exclusion rather than the circuit-only projection.
-                health.current_status = new_status;
-
-                // Notify alert manager of status changes and circuit state changes
-                if let Some(ref alert_mgr) = alert_manager {
-                    // Status change notification
-                    if previous_effective_status != effective_status {
-                        alert_mgr.handle_worker_status_change(
-                            &worker_id,
-                            previous_effective_status,
-                            effective_status,
-                            health.last_error(),
-                        );
-                    }
-
-                    // Circuit breaker opened notification
-                    if previous_circuit_state != CircuitState::Open
-                        && new_circuit_state == CircuitState::Open
+                    keep
+                });
+                for (identity, worker) in current {
+                    if let std::collections::hash_map::Entry::Vacant(entry) =
+                        worker_tasks.entry(identity)
                     {
-                        alert_mgr.handle_circuit_open(&worker_id);
-                    }
-
-                    // Circuit breaker closing notification (bd-3ogaz):
-                    // mark the open-alert as cleared so UIs can grey it
-                    // out and auto-evict it after the retention window.
-                    // Without this, a transient circuit-open warning
-                    // persists on `rch status` long after recovery.
-                    if previous_circuit_state == CircuitState::Open
-                        && new_circuit_state != CircuitState::Open
-                    {
-                        alert_mgr.handle_circuit_closed(&worker_id);
-                    }
-                }
-                let consecutive_failures = health.circuit_stats().consecutive_failures();
-                drop(states);
-
-                // Record worker status metric
-                let status_value = match effective_status {
-                    WorkerStatus::Healthy => 1.0,
-                    WorkerStatus::Degraded => 2.0,
-                    WorkerStatus::Draining => 2.0,
-                    WorkerStatus::Drained => 0.0,
-                    WorkerStatus::Unreachable => 0.0,
-                    WorkerStatus::Disabled => 0.0,
-                };
-                metrics::set_worker_status(&worker_id, "current", status_value);
-
-                // Record circuit breaker state
-                let circuit_value = match new_circuit_state {
-                    CircuitState::Closed => 0,
-                    CircuitState::HalfOpen => 1,
-                    CircuitState::Open => 2,
-                };
-                metrics::set_circuit_state(&worker_id, circuit_value);
-
-                // Record slot metrics
-                metrics::set_worker_slots_total(&worker_id, worker.effective_total_slots().await);
-                metrics::set_worker_slots_available(&worker_id, worker.available_slots().await);
-                if result.healthy {
-                    debug!(
-                        "Worker {} healthy ({}ms)",
-                        worker_id, result.response_time_ms
-                    );
-
-                    // Capability work runs separately from liveness checks.
-                    // probe_worker_capabilities skips overlapping requests,
-                    // including refreshes from operators or selection.
-                    let worker_clone = worker.clone();
-                    // Deliberately NOT `config.check_timeout`. That budget governs
-                    // liveness detection and must stay tight, but this probe already
-                    // runs separately (see the spawn below), so a slow probe does
-                    // not delay liveness. `rch-wkr capabilities` shells out to toolchain
-                    // binaries behind a fresh SSH handshake; on loaded build hosts it
-                    // was measured at 6-16s, so a 10s liveness budget silently dropped
-                    // capability data on exactly the busiest workers. Stale
-                    // `disk_free_gb` makes `is_low_disk()` return `None`, and the
-                    // low-disk admission gate then FAILS OPEN — the dispatcher keeps
-                    // scheduling onto a worker that is about to run out of disk.
-                    let timeout = scale_duration(CAPABILITY_PROBE_TIMEOUT);
-                    let probe_pool = ssh_pool.clone();
-                    // An admin-disabled worker receives no work, so its
-                    // capability facts have no consumer; the first cycle
-                    // after re-enable refreshes them. Probing anyway ran
-                    // `rch-wkr capabilities` on trj every few seconds for
-                    // a disabled entry, and each probe outlived this
-                    // timeout and aborted on the closed pipe (2026-10-15).
-                    if !worker.is_disabled().await {
-                        tokio::spawn(async move {
-                            let _ = probe_worker_capabilities(
-                                &worker_clone,
-                                timeout,
-                                probe_pool.as_ref(),
-                            )
-                            .await;
+                        // Keep the Arc alongside its task so a removed worker's
+                        // address cannot be reused before reconciliation.
+                        let task_worker = worker.clone();
+                        let task_monitor = monitor.clone();
+                        let healthy_limit = healthy_probe_limit.clone();
+                        let recovery_limit = recovery_probe_limit.clone();
+                        let reports = reports.clone();
+                        let status_changed = status_changed.clone();
+                        let changes = monitor.pool.subscribe_endpoint_changes();
+                        let task = worker_jobs.spawn(async move {
+                            task_monitor
+                                .monitor_worker(
+                                    task_worker,
+                                    healthy_limit,
+                                    recovery_limit,
+                                    reports,
+                                    status_changed,
+                                    changes,
+                                )
+                                .await;
                         });
+                        entry.insert((worker, task));
+                        fleet_changed = true;
                     }
-                } else if !was_down || previous_effective_status != effective_status {
-                    warn!(
-                        "Worker {} check failed: {:?} (failures: {})",
-                        worker_id, result.error, consecutive_failures
-                    );
-                } else {
-                    debug!(worker = %worker_id, error = ?result.error,
-                            "Worker remains offline; next attempt follows recovery cadence");
+                }
+                if fleet_changed {
+                    status_changed.store(true, Ordering::Release);
+                    reports.notify_one();
                 }
 
-                // Check for all-workers-offline condition
-                if let Some(ref alert_mgr) = alert_manager {
-                    // Skipped down workers are still down; counting only the
-                    // probes due this tick would repeatedly clear the alert.
-                    let mut unreachable_count = 0;
-                    for worker in pool.all_workers().await {
-                        if worker.status().await == WorkerStatus::Unreachable {
-                            unreachable_count += 1;
+                tokio::select! {
+                    biased;
+                    () = monitor.shutdown.notified() => break,
+                    // Drain finished tasks before a busy reload stream can
+                    // retain their completed records in the JoinSet.
+                    completed = worker_jobs.join_next(), if !worker_jobs.is_empty() => {
+                        if let Some(Err(error)) = completed
+                            && !error.is_cancelled()
+                        {
+                            warn!("Worker health task failed: {}", error);
                         }
                     }
-                    alert_mgr.handle_all_workers_offline(total_workers, unreachable_count);
-                }
-
-                if let Some(panel) = &status_panel
-                    && (previous_effective_status != effective_status
-                        || tokio::time::Instant::now() >= next_panel)
-                {
-                    let snapshot = WorkerStatusPanel::collect_snapshot(&pool).await;
-                    let mut panel = panel.lock().await;
-                    panel.emit_update(&snapshot, 0);
-                    next_panel = tokio::time::Instant::now() + config.check_interval;
+                    completed = reporting.join_next(), if !reporting.is_empty() => {
+                        if let Some(Err(error)) = completed {
+                            warn!("Worker health reporting task failed: {}", error);
+                        }
+                    }
+                    _ = endpoint_changes.changed() => {}
+                    () = tokio::time::sleep(reconcile_interval) => {}
                 }
             }
+
+            info!("Health monitor stopping");
+            // Abort both groups before joining either. A held worker, panel,
+            // or diagnostic lock must not keep shutdown waiting for its owner.
+            worker_jobs.abort_all();
+            reporting.abort_all();
+            worker_jobs.shutdown().await;
+            reporting.shutdown().await;
+            *monitor.running.write().await = false;
         })
+    }
+
+    async fn monitor_worker(
+        &self,
+        worker: Arc<WorkerState>,
+        healthy_probe_limit: Arc<Semaphore>,
+        recovery_probe_limit: Arc<Semaphore>,
+        reports: Arc<Notify>,
+        status_changed: Arc<AtomicBool>,
+        mut endpoint_changes: tokio::sync::watch::Receiver<u64>,
+    ) {
+        loop {
+            if let Some(changed) = self
+                .check_and_publish_worker(
+                    worker.clone(),
+                    &healthy_probe_limit,
+                    &recovery_probe_limit,
+                )
+                .await
+            {
+                if changed {
+                    status_changed.store(true, Ordering::Release);
+                }
+                reports.notify_one();
+            }
+
+            // Each worker owns its admission and publication waits, as well as
+            // its next deadline. Retargeting wakes these loops without
+            // cancelling unrelated in-flight probes or resetting their clocks.
+            let idle = self
+                .config
+                .circuit
+                .recovery_probe_interval()
+                .max(self.config.check_interval)
+                .min(Duration::from_secs(86_400));
+            let delay = worker
+                .next_health_probe_in()
+                .await
+                .map_or(idle, |due_in| idle.min(due_in))
+                .max(Duration::from_millis(1));
+            tokio::select! {
+                _ = endpoint_changes.changed() => {}
+                () = tokio::time::sleep(delay) => {}
+            }
+        }
+    }
+
+    /// Probe and publish under the worker's existing endpoint, network, and
+    /// singleflight fences. Shared SSH capacity is released before any local
+    /// publication lock is awaited.
+    async fn check_and_publish_worker(
+        &self,
+        worker: Arc<WorkerState>,
+        healthy_probe_limit: &Arc<Semaphore>,
+        recovery_probe_limit: &Arc<Semaphore>,
+    ) -> Option<bool> {
+        let config = &self.config;
+        let mut permit = worker
+            .health_probe_permit(config.check_interval, &config.circuit)
+            .await?;
+        let limit = if permit.isolated {
+            recovery_probe_limit.clone()
+        } else {
+            healthy_probe_limit.clone()
+        };
+        let endpoint = permit.endpoint.clone();
+        let result = {
+            let _fleet_permit = permit.network.run(limit.acquire_owned()).await?.ok()?;
+            permit
+                .network
+                .run(check_worker_health_for_endpoint(
+                    &endpoint.config,
+                    is_mock_transport(&worker),
+                    config,
+                    if permit.isolated {
+                        None
+                    } else {
+                        self.ssh_pool.as_ref()
+                    },
+                ))
+                .await?
+        };
+
+        let worker_id = endpoint.config.id.as_str().to_string();
+        let Some(endpoint_guard) = worker.lock_current_endpoint(&endpoint).await else {
+            debug!(
+                "Discarding health result for replaced endpoint {}",
+                worker_id
+            );
+            return None;
+        };
+        let publication_guard = worker.lock_network_publication(&permit.network).await?;
+        let previous_effective_status = worker.status().await;
+        if !worker
+            .record_registry_storage_pressure(
+                &endpoint,
+                &permit.network,
+                result.registry_storage_pressure,
+            )
+            .await
+        {
+            return None;
+        }
+        let (was_down, transport_down) = worker
+            .record_health_transport_result(
+                &permit,
+                result.healthy || result.command_failure,
+                config.check_interval,
+                &config.circuit,
+            )
+            .await?;
+
+        // Record health check latency metric
+        if result.healthy {
+            metrics::observe_worker_latency(&worker_id, result.response_time_ms as f64);
+            // Update last seen timestamp
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0);
+            metrics::set_worker_last_seen(&worker_id, now);
+        }
+
+        // Drive the AUTHORITATIVE circuit on WorkerState — the one the
+        // scheduler reads — through the shared engine. This is what
+        // makes a failing worker actually short-circuit out of
+        // selection and a recovered worker rejoin. The old code drove
+        // only the ephemeral WorkerHealth.circuit below, which
+        // selection never consulted.
+        //
+        // A probe that connected but whose command never completed
+        // is command-class evidence (issue #48). Successful real
+        // probes now execute storage operations too, so they can
+        // supply command-class recovery rather than just liveness.
+        let (previous_circuit_state, mut new_circuit_state) =
+            record_probe_circuit_outcome(&worker, &result, config).await;
+
+        if permit.isolated && result.healthy {
+            // This probe ran the real storage/command check on a
+            // fresh connection. Pure transport outages need no
+            // second five-minute wait or capability quarantine.
+            worker.close_circuit().await;
+            new_circuit_state = CircuitState::Closed;
+        }
+
+        if result.healthy {
+            worker.set_last_latency_ms(Some(result.response_time_ms));
+        } else {
+            worker.set_last_latency_ms(None);
+        }
+
+        // Derive the health-facing status from the authoritative
+        // circuit outcome via the shared mapping, then apply it to the
+        // worker lifecycle (respecting admin intent / quarantine).
+        let new_status = if transport_down {
+            WorkerStatus::Unreachable
+        } else {
+            registry_health::status_after_probe(
+                previous_effective_status,
+                new_circuit_state,
+                &result,
+                config,
+            )
+        };
+        let effective_status = worker.apply_health_status(new_status).await;
+        let circuit_stats = worker.circuit_stats().await;
+        // All authoritative updates above are fenced against
+        // retargeting. Diagnostics and slot access below may take
+        // their own config locks, so release this guard first.
+        drop(endpoint_guard);
+        drop(publication_guard);
+
+        // Mirror the same outcome into the diagnostic WorkerHealth so
+        // get_health()/all_health_states()/the status panel keep
+        // reporting a circuit consistent with the authoritative one.
+        //
+        // Mirror by COPYING the authoritative stats rather than by
+        // replaying the outcome: the authoritative circuit is also
+        // advanced by command-class evidence from the telemetry
+        // poller, which this loop never sees, so a replay would
+        // drift.
+        let mut states = self.health_states.write().await;
+        let health = states.entry(worker_id.clone()).or_default();
+        health.mirror(
+            circuit_stats,
+            result.healthy,
+            result.response_time_ms,
+            config,
+            &worker_id,
+        );
+        health.set_last_result(result.clone());
+        // Keep health separate from admin intent, but include the
+        // storage exclusion rather than the circuit-only projection.
+        health.current_status = new_status;
+
+        // Notify alert manager of status changes and circuit state changes
+        if let Some(ref alert_mgr) = self.alert_manager {
+            // Status change notification
+            if previous_effective_status != effective_status {
+                alert_mgr.handle_worker_status_change(
+                    &worker_id,
+                    previous_effective_status,
+                    effective_status,
+                    health.last_error(),
+                );
+            }
+
+            // Circuit breaker opened notification
+            if previous_circuit_state != CircuitState::Open
+                && new_circuit_state == CircuitState::Open
+            {
+                alert_mgr.handle_circuit_open(&worker_id);
+            }
+
+            // Circuit breaker closing notification (bd-3ogaz):
+            // mark the open-alert as cleared so UIs can grey it
+            // out and auto-evict it after the retention window.
+            // Without this, a transient circuit-open warning
+            // persists on `rch status` long after recovery.
+            if previous_circuit_state == CircuitState::Open
+                && new_circuit_state != CircuitState::Open
+            {
+                alert_mgr.handle_circuit_closed(&worker_id);
+            }
+        }
+        let consecutive_failures = health.circuit_stats().consecutive_failures();
+        drop(states);
+
+        // Record worker status metric
+        let status_value = match effective_status {
+            WorkerStatus::Healthy => 1.0,
+            WorkerStatus::Degraded => 2.0,
+            WorkerStatus::Draining => 2.0,
+            WorkerStatus::Drained => 0.0,
+            WorkerStatus::Unreachable => 0.0,
+            WorkerStatus::Disabled => 0.0,
+        };
+        metrics::set_worker_status(&worker_id, "current", status_value);
+
+        // Record circuit breaker state
+        let circuit_value = match new_circuit_state {
+            CircuitState::Closed => 0,
+            CircuitState::HalfOpen => 1,
+            CircuitState::Open => 2,
+        };
+        metrics::set_circuit_state(&worker_id, circuit_value);
+
+        // Record slot metrics
+        metrics::set_worker_slots_total(&worker_id, worker.effective_total_slots().await);
+        metrics::set_worker_slots_available(&worker_id, worker.available_slots().await);
+        if result.healthy {
+            debug!(
+                "Worker {} healthy ({}ms)",
+                worker_id, result.response_time_ms
+            );
+
+            // Capability work runs separately from liveness checks.
+            // probe_worker_capabilities skips overlapping requests,
+            // including refreshes from operators or selection.
+            let worker_clone = worker.clone();
+            // Deliberately NOT `config.check_timeout`. That budget governs
+            // liveness detection and must stay tight, but this probe already
+            // runs separately (see the spawn below), so a slow probe does
+            // not delay liveness. `rch-wkr capabilities` shells out to toolchain
+            // binaries behind a fresh SSH handshake; on loaded build hosts it
+            // was measured at 6-16s, so a 10s liveness budget silently dropped
+            // capability data on exactly the busiest workers. Stale
+            // `disk_free_gb` makes `is_low_disk()` return `None`, and the
+            // low-disk admission gate then FAILS OPEN — the dispatcher keeps
+            // scheduling onto a worker that is about to run out of disk.
+            let timeout = scale_duration(CAPABILITY_PROBE_TIMEOUT);
+            let probe_pool = self.ssh_pool.clone();
+            // An admin-disabled worker receives no work, so its
+            // capability facts have no consumer; the first cycle
+            // after re-enable refreshes them. Probing anyway ran
+            // `rch-wkr capabilities` on trj every few seconds for
+            // a disabled entry, and each probe outlived this
+            // timeout and aborted on the closed pipe (2026-10-15).
+            if !worker.is_disabled().await {
+                tokio::spawn(async move {
+                    let _ = probe_worker_capabilities(
+                        &worker_clone,
+                        timeout,
+                        probe_pool.as_ref(),
+                    )
+                    .await;
+                });
+            }
+        } else if !was_down || previous_effective_status != effective_status {
+            warn!(
+                "Worker {} check failed: {:?} (failures: {})",
+                worker_id, result.error, consecutive_failures
+            );
+        } else {
+            debug!(worker = %worker_id, error = ?result.error,
+                    "Worker remains offline; next attempt follows recovery cadence");
+        }
+
+        Some(previous_effective_status != effective_status)
+    }
+
+    /// Coalesce fleet alerts and panel output in one owned task. Snapshotting
+    /// another worker or waiting for the output mutex cannot delay heartbeats.
+    async fn report_health(&self, reports: Arc<Notify>, status_changed: Arc<AtomicBool>) {
+        let mut next_panel = tokio::time::Instant::now();
+        loop {
+            reports.notified().await;
+
+            if let Some(ref alert_mgr) = self.alert_manager {
+                // Skipped down workers are still down; counting only due
+                // probes would repeatedly clear the all-workers-offline alert.
+                let workers = self.pool.all_workers().await;
+                let total_workers = workers.len();
+                let mut unreachable_count = 0;
+                for worker in workers {
+                    if worker.status().await == WorkerStatus::Unreachable {
+                        unreachable_count += 1;
+                    }
+                }
+                alert_mgr.handle_all_workers_offline(total_workers, unreachable_count);
+            }
+
+            let changed = status_changed.swap(false, Ordering::AcqRel);
+            if let Some(panel) = &self.status_panel
+                && (changed || tokio::time::Instant::now() >= next_panel)
+            {
+                let snapshot = WorkerStatusPanel::collect_snapshot(&self.pool).await;
+                let mut panel = panel.lock().await;
+                panel.emit_update(&snapshot, 0);
+                next_panel = tokio::time::Instant::now()
+                    + self
+                        .config
+                        .check_interval
+                        .clamp(Duration::from_millis(1), Duration::from_secs(86_400));
+            }
+        }
     }
 
     /// Stop the health monitor.
     #[allow(dead_code)] // Will be used for graceful shutdown
     pub async fn stop(&self) {
         *self.running.write().await = false;
-        // There is one monitor consumer. Keep a permit if it is publishing a
-        // completed probe instead of waiting in select!, so shutdown cannot
-        // disappear before it reaches the remaining probes or next interval.
+        // The supervisor is the only shutdown consumer. Retain a notification
+        // while it reconciles membership so it always aborts and joins its
+        // worker and reporting tasks, including tasks awaiting local locks.
         self.shutdown.notify_one();
     }
 
@@ -1928,6 +2029,213 @@ mod tests {
             monitor.stop().await;
             handle.await.unwrap();
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_local_locks_do_not_block_peer_heartbeats_or_shutdown() {
+        let _lock = test_lock().lock().await;
+        let _overrides = MockOverrideGuard;
+        set_mock_enabled_override(Some(true));
+        set_mock_ssh_config_override(Some(MockConfig::success().with_stdout("health_check")));
+
+        for block_publication in [false, true] {
+            let pool = WorkerPool::new().with_connection_monitoring();
+            let blocked_id = WorkerId::new(format!("local-lock-blocked-{block_publication}"));
+            let healthy_id = WorkerId::new(format!("local-lock-healthy-{block_publication}"));
+            for id in [&blocked_id, &healthy_id] {
+                pool.add_worker(WorkerConfig {
+                    id: id.clone(),
+                    total_slots: 4,
+                    ..Default::default()
+                })
+                .await;
+            }
+            let blocked = pool.get(&blocked_id).await.unwrap();
+            let healthy = pool.get(&healthy_id).await.unwrap();
+            let network = blocked.network_revision_guard();
+            let configuration = if block_publication {
+                None
+            } else {
+                Some(blocked.config.write().await)
+            };
+            let publication = if block_publication {
+                blocked.lock_network_publication(&network).await
+            } else {
+                None
+            };
+            if block_publication {
+                assert!(publication.is_some(), "the publication lock must be held");
+            }
+            // The configuration case also stalls the reporter's real fleet
+            // snapshot, independently of the blocked worker's admission.
+            let panel = Arc::new(Mutex::new(WorkerStatusPanel::new()));
+            let monitor =
+                HealthMonitor::new(pool, HealthConfig::default()).with_status_panel(panel);
+            let mut handle = monitor.start();
+            let first = tokio::time::timeout(Duration::from_secs(1), async {
+                while monitor.get_health(healthy_id.as_str()).await != Some(WorkerStatus::Healthy) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await;
+            let before = mock::global_ssh_invocations_snapshot()
+                .iter()
+                .filter(|call| {
+                    call.worker_id == healthy_id
+                        && call.command.as_deref() == Some("echo health_check")
+                })
+                .count();
+            tokio::time::advance(Duration::from_secs(30)).await;
+            let next = tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    let attempts = mock::global_ssh_invocations_snapshot()
+                        .iter()
+                        .filter(|call| {
+                            call.worker_id == healthy_id
+                                && call.command.as_deref() == Some("echo health_check")
+                        })
+                        .count();
+                    if attempts > before {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await;
+            monitor.stop().await;
+            let stopped = tokio::time::timeout(Duration::from_secs(1), &mut handle).await;
+            if stopped.is_err() {
+                handle.abort();
+                let _ = handle.await;
+            }
+            drop(publication);
+            drop(configuration);
+            assert!(
+                first.is_ok(),
+                "peer health blocked by publication={block_publication}"
+            );
+            assert!(
+                next.is_ok(),
+                "peer heartbeat blocked by publication={block_publication}"
+            );
+            assert!(
+                stopped.is_ok(),
+                "shutdown blocked by publication={block_publication}"
+            );
+            stopped.unwrap().unwrap();
+            assert!(healthy.reserve_slots(1).await);
+            healthy.release_slots(1).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_status_panel_does_not_block_heartbeats_or_shutdown() {
+        let _lock = test_lock().lock().await;
+        let _overrides = MockOverrideGuard;
+        set_mock_enabled_override(Some(true));
+        set_mock_ssh_config_override(Some(MockConfig::success().with_stdout("health_check")));
+        let pool = WorkerPool::new().with_connection_monitoring();
+        let id = WorkerId::new("health-with-stalled-panel");
+        pool.add_worker(WorkerConfig {
+            id: id.clone(),
+            ..Default::default()
+        })
+        .await;
+        let panel = Arc::new(Mutex::new(WorkerStatusPanel::new()));
+        let panel_guard = panel.lock().await;
+        let monitor =
+            HealthMonitor::new(pool, HealthConfig::default()).with_status_panel(panel.clone());
+        let mut handle = monitor.start();
+        let first = tokio::time::timeout(Duration::from_secs(1), async {
+            while monitor.get_health(id.as_str()).await != Some(WorkerStatus::Healthy) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        tokio::time::advance(Duration::from_secs(30)).await;
+        let next = tokio::time::timeout(Duration::from_secs(1), async {
+            while mock::global_ssh_invocations_snapshot()
+                .iter()
+                .filter(|call| {
+                    call.worker_id == id
+                        && call.command.as_deref() == Some("echo health_check")
+                })
+                .count()
+                < 2
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        monitor.stop().await;
+        let stopped = tokio::time::timeout(Duration::from_secs(1), &mut handle).await;
+        if stopped.is_err() {
+            handle.abort();
+            let _ = handle.await;
+        }
+        drop(panel_guard);
+        assert!(first.is_ok());
+        assert!(
+            next.is_ok(),
+            "panel output cannot delay the next health check"
+        );
+        assert!(stopped.is_ok(), "panel output cannot delay shutdown");
+        stopped.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn removed_worker_tasks_are_reaped_while_a_peer_configuration_is_locked() {
+        let _lock = test_lock().lock().await;
+        let _overrides = MockOverrideGuard;
+        set_mock_enabled_override(Some(true));
+        set_mock_ssh_config_override(Some(MockConfig::success().with_stdout("health_check")));
+        let pool = WorkerPool::new().with_connection_monitoring();
+        let removed_id = WorkerId::new("removed-health-task");
+        let blocked_id = WorkerId::new("removed-health-task-blocked-peer");
+        for id in [&removed_id, &blocked_id] {
+            pool.add_worker(WorkerConfig {
+                id: id.clone(),
+                ..Default::default()
+            })
+            .await;
+        }
+        let removed_worker = pool.get(&removed_id).await.unwrap();
+        let removed_reference = Arc::downgrade(&removed_worker);
+        let blocked = pool.get(&blocked_id).await.unwrap();
+        let configuration = blocked.config.write().await;
+        let monitor = HealthMonitor::new(pool.clone(), HealthConfig::default());
+        let mut handle = monitor.start();
+        let first = tokio::time::timeout(Duration::from_secs(1), async {
+            while monitor.get_health(removed_id.as_str()).await != Some(WorkerStatus::Healthy) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+
+        // Removal itself does not notify the endpoint watch. The supervisor's
+        // bounded membership timer must abort the old task and release its Arc
+        // without waiting on the remaining worker's configuration.
+        let removed = pool.remove_worker(&removed_id).await;
+        drop(removed_worker);
+        tokio::time::advance(Duration::from_secs(30)).await;
+        let reaped = tokio::time::timeout(Duration::from_secs(1), async {
+            while removed_reference.upgrade().is_some() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        monitor.stop().await;
+        let stopped = tokio::time::timeout(Duration::from_secs(1), &mut handle).await;
+        if stopped.is_err() {
+            handle.abort();
+            let _ = handle.await;
+        }
+        drop(configuration);
+        assert!(first.is_ok(), "a locked peer cannot delay the initial probe");
+        assert!(removed);
+        assert!(reaped.is_ok(), "removed worker task must release its Arc");
+        assert!(stopped.is_ok(), "a locked peer cannot delay shutdown");
+        stopped.unwrap().unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -3565,7 +3873,7 @@ mod tests {
             },
         );
         let publication_guard = monitor.health_states.write().await;
-        let handle = monitor.start();
+        let mut handle = monitor.start();
         tokio::time::timeout(Duration::from_secs(1), async {
             while worker.last_latency_ms().is_none() {
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -3574,13 +3882,17 @@ mod tests {
         .await
         .expect("the completed probe must reach publication");
 
-        // The monitor cannot be listening to shutdown while this write guard
-        // prevents publication. Its next select must still observe stop().
+        // Keep diagnostics locked until shutdown has completed. Waiting for
+        // publication must not keep the owned worker task alive after stop().
         monitor.stop().await;
+        let stopped = tokio::time::timeout(Duration::from_secs(1), &mut handle).await;
+        if stopped.is_err() {
+            handle.abort();
+            let _ = handle.await;
+        }
         drop(publication_guard);
-        tokio::time::timeout(Duration::from_secs(1), handle)
-            .await
-            .expect("shutdown during publication must not wait for the next interval")
+        stopped
+            .expect("shutdown must cancel a task blocked on diagnostic publication")
             .unwrap();
     }
 
