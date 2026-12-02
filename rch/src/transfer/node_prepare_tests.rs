@@ -323,6 +323,47 @@ fn rust_generated_workspace_wrapper_preserves_member_context_and_hoisted_tools()
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn large_standalone_deadline_stops_nested_workload_before_late_side_effect() {
+    let fixture = tempfile::tempdir().unwrap().keep();
+    let pipeline = pipeline(CompilationKind::BunTest, false, WorkerPlatform::Posix)
+        .with_compilation_config(rch_common::CompilationConfig {
+            external_timeout_enabled: true,
+            bun_timeout_sec: 1,
+            ..Default::default()
+        });
+    // The child is bounded even on a broken foreground-only timeout. Its
+    // inherited stdout keeps capture open until it exits, so a surviving child
+    // cannot race the assertion by writing the side effect after this test.
+    let workload = format!(
+        "# {}\nsh -c 'printf started > started; sleep 3; printf escaped > escaped' & wait",
+        "x".repeat(128 * 1024)
+    );
+    let script = fixture.join("deadline.sh");
+    std::fs::write(&script, pipeline.wrap_with_external_timeout(&workload)).unwrap();
+    let output = std::process::Command::new("/bin/sh")
+        .arg(&script)
+        .current_dir(&fixture)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("RCH_TIMING_SCALE", "1")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(137), "{output:?}");
+    assert_eq!(std::fs::read(fixture.join("started")).unwrap(), b"started");
+    assert!(!fixture.join("escaped").exists(), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .filter(|line| *line == pipeline.deadline_marker)
+            .count(),
+        1,
+        "{output:?}"
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn source_refresh_preserves_only_worker_owned_dependency_state() {

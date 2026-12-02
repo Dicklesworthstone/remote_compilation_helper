@@ -7256,9 +7256,29 @@ mkdir -p {} && rm -f {} && {launch}",
         // The final reader preserves the producer status (POSIX pipelines use
         // the last command's status), and consumes through EOF before returning.
         let status_marker = format!("{}_STATUS=", self.deadline_marker);
+        let launch = if command.len() > 64 * 1024 {
+            // Apply the diagnostic redirections to the complete group before
+            // its private script descriptor replaces fd 4. Only the final
+            // reader closes that descriptor; timeout's child restores stderr
+            // without discarding the unread program or touching workload stdin.
+            // The readers can spawn further shells, so this untracked path
+            // lets timeout own their process group instead of killing only its
+            // direct child. Tracked workloads use their existing group owner.
+            shell_command_with_literal_script(
+                &format!(
+                    "LC_ALL=C timeout --verbose --signal=KILL --preserve-status {timeout_secs} \
+sh -c 'exec \"$@\" 2>&3 3>&-' rch-timeout sh -c"
+                ),
+                command,
+            )
+        } else {
+            format!(
+                "LC_ALL=C timeout --verbose --signal=KILL --foreground --preserve-status {timeout_secs} \
+sh -c 'exec \"$@\" 2>&3 3>&- 4>&-' rch-timeout env {command}"
+            )
+        };
         format!(
-            "{{ {{ LC_ALL=C timeout --verbose --signal=KILL --foreground --preserve-status {timeout_secs} \
-sh -c 'exec \"$@\" 2>&3 3>&- 4>&-' rch-timeout env {command} 2>&1 1>&4; \
+            "{{ {{ {launch} 2>&1 1>&4; \
 printf '{status_marker}%s\\n' \"$?\"; }} | \
 {{ __s=125; __seen=0; __bad=0; __deadline=0; \
 while IFS= read -r __line || [ -n \"$__line\" ]; do \
