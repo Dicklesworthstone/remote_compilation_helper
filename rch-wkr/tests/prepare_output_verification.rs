@@ -47,6 +47,120 @@ fn worker_command(root: &Path) -> Command {
     command
 }
 
+fn run_with_ignored_child_signal(command: Command, blocked: bool) -> Output {
+    std::thread::spawn(move || {
+        // A thread-local mask and an exec-only shell isolate both inherited
+        // states from the shared test runner. The shell resets the disposition
+        // after the outer capture establishes its own ordinary child custody.
+        if blocked {
+            let mut signals = nix::sys::signal::SigSet::empty();
+            signals.add(nix::sys::signal::Signal::SIGCHLD);
+            signals.thread_block().unwrap();
+        }
+        let mut ignored = tokio::process::Command::new("/bin/sh");
+        ignored
+            .env_clear()
+            .envs(
+                command
+                    .get_envs()
+                    .filter_map(|(name, value)| value.map(|value| (name, value))),
+            )
+            .args(["-c", "trap '' CHLD; exec \"$@\"", "rch-ignored-installer"])
+            .arg(command.get_program())
+            .args(command.get_args());
+        if let Some(directory) = command.get_current_dir() {
+            ignored.current_dir(directory);
+        }
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                rch_common::ssh::capture_control_output(
+                    &mut ignored,
+                    None,
+                    64 * 1024,
+                    64 * 1024,
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+                )
+                .await
+                .expect(
+                    "the actual ignored-SIGCHLD worker must finish within its caller's deadline",
+                )
+            })
+    })
+    .join()
+    .unwrap()
+}
+
+#[test]
+fn installer_supervisor_retains_status_with_inherited_ignored_child_signals() {
+    for blocked in [false, true] {
+        for outcome in ["success", "failure", "signal"] {
+            let fixture = tempfile::tempdir().unwrap();
+            let mut command = worker_command(fixture.path());
+            command.args([
+                "prepare-installer",
+                "--",
+                "/bin/sh",
+                "-c",
+                "printf 'installer stdout\\n'; printf 'installer stderr\\n' >&2; case $1 in success) exit 0;; failure) exit 37;; signal) kill -TERM \"$$\";; *) exit 99;; esac",
+                "rch-installer-status",
+                outcome,
+            ]);
+            // Invoke the pre-runtime helper directly: the fixed public
+            // prepare path must not mask a missing handler in this boundary.
+            let output = run_with_ignored_child_signal(command, blocked);
+            assert!(output.status.success(), "blocked={blocked}: {output:?}");
+            let (exit_code, signal) = match outcome {
+                "success" => (Some(0), None),
+                "failure" => (Some(37), None),
+                "signal" => (None, Some(15)),
+                _ => unreachable!(),
+            };
+            let receipt: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(
+                receipt,
+                serde_json::json!({"version": 1, "exit_code": exit_code, "signal": signal}),
+                "blocked={blocked}: preserve the supervised command's actual status"
+            );
+            assert_eq!(output.stderr, b"installer stdout\ninstaller stderr\n");
+        }
+    }
+}
+
+#[test]
+fn direct_prepare_settles_and_reuses_install_with_inherited_ignored_child_signals() {
+    for blocked in [false, true] {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let project = stdin_fixture(root);
+        for expected in ["Installed", "Skipped"] {
+            let mut command = worker_command(root);
+            command
+                .env("RCH_TEST_INSTALL_STDIN", root.join("installer-stdin"))
+                .args(["prepare", "--project"])
+                .arg(&project)
+                .args(["--runtime", "node"]);
+            // Direct prepare starts without the execute/disk supervisor's
+            // signal setup. Its own parent must retain the helper's status.
+            let output = run_with_ignored_child_signal(command, blocked);
+            assert!(output.status.success(), "blocked={blocked}: {output:?}");
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["action"], expected, "blocked={blocked}: {report}");
+            assert_eq!(
+                fs::read(root.join("installer-count")).unwrap(),
+                b"install\n"
+            );
+            assert_eq!(fs::read(root.join("installer-stdin")).unwrap(), b"");
+            assert_eq!(
+                fs::read(project.join("node_modules/dependency.js")).unwrap(),
+                b"prepared\n"
+            );
+        }
+    }
+}
+
 fn command(root: &Path, project: &Path, mode: &str) -> Command {
     let mut command = worker_command(root);
     command

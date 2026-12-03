@@ -177,6 +177,12 @@ impl GuardedChild {
             // Killing this process would prevent it from stopping/reaping
             // its separately owned master group. EOF is the stop protocol.
             .kill_on_drop(false);
+        // The guardian is a std child with its own blocking waiter. Catch
+        // SIGCHLD before spawn so an inherited SIG_IGN/SA_NOCLDWAIT cannot
+        // discard its exit status before that waiter observes completion.
+        // Keep the caller's signal mask unchanged: wait() needs no delivery.
+        let child_notification =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())?;
         directory.guarded.store(true, Ordering::Release);
         let mut child = match helper.as_std_mut().spawn() {
             Ok(child) => child,
@@ -191,13 +197,13 @@ impl GuardedChild {
         // A runtime shutdown must not strand an exited guardian zombie while
         // the caller remains alive. This one blocking waiter owns the child
         // independently of Tokio, and never owns the lifetime writer.
-        let owned = Arc::new(std::sync::Mutex::new(Some(child)));
+        let owned = Arc::new(std::sync::Mutex::new(Some((child, child_notification))));
         let waiter = owned.clone();
         if let Err(error) = std::thread::Builder::new()
             .name("rch-ssh-guardian-reap".into())
             .stack_size(128 * 1024)
             .spawn(move || {
-                let mut child = waiter
+                let (mut child, _child_notification) = waiter
                     .lock()
                     .unwrap_or_else(|poison| poison.into_inner())
                     .take()
@@ -211,7 +217,7 @@ impl GuardedChild {
             drop(output);
             // No waiter was started. Revoke the helper before synchronously
             // reaping the exact child; never abandon a successful spawn.
-            if let Some(mut child) = owned
+            if let Some((mut child, _child_notification)) = owned
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
                 .take()
@@ -922,6 +928,138 @@ exec "$1/rch-ssh-guard" -c 'printf "resumed\n" > "$1/resumed"' rch-image-resumed
         );
         assert_reaped(pids);
         assert!(!control_path.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn run_ignored_sigchld_fixture(mode: &str) {
+        // Exec preserves SIG_IGN only in this disposable test process. The
+        // shared test runner's child disposition and mask are never changed.
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                "trap '' CHLD; exec \"$@\"",
+                "rch-guardian-ignored-child-signal",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "ssh::master_guardian::tests::guardian_ignored_sigchld_child",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("RCH_TEST_GUARDIAN_IGNORED_SIGCHLD_MODE", mode)
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(20), command.output())
+            .await
+            .expect("isolated guardian fixture must finish")
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "ignored-SIGCHLD guardian {mode} failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("guardian-ignored-sigchld-verified"),
+            "the exact helper must run, not an empty filtered test suite"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn guarded_wait_preserves_status_with_ignored_sigchld() {
+        for mode in ["exit", "cancel"] {
+            run_ignored_sigchld_fixture(mode).await;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn guarded_runtime_shutdown_reaps_with_ignored_sigchld() {
+        run_ignored_sigchld_fixture("shutdown").await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "invoked in an isolated process by the ignored-SIGCHLD guardian tests"]
+    fn guardian_ignored_sigchld_child() {
+        fn signal_mask(field: &str) -> u64 {
+            let status = std::fs::read_to_string("/proc/thread-self/status").unwrap();
+            let mask = status
+                .lines()
+                .find_map(|line| line.strip_prefix(field))
+                .unwrap();
+            u64::from_str_radix(mask.trim(), 16).unwrap()
+        }
+
+        let mode = std::env::var("RCH_TEST_GUARDIAN_IGNORED_SIGCHLD_MODE").unwrap();
+        assert!(matches!(mode.as_str(), "exit" | "cancel" | "shutdown"));
+        let original_mask = signal_mask("SigBlk:");
+        let root = tempfile::tempdir().unwrap();
+        let (directory, command) = fixture(root.path());
+        let control_path = directory.path().to_owned();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        assert_ne!(
+            signal_mask("SigIgn:") & (1_u64 << (rustix::process::Signal::CHILD.as_raw() - 1)),
+            0,
+            "the actual spawning thread must inherit explicit SIGCHLD ignore"
+        );
+        let (mut child, pids) = runtime.block_on(async {
+            let child = GuardedChild::spawn(&command, &directory).unwrap();
+            let pids = started(root.path()).await;
+            (child, pids)
+        });
+        let mut unrelated = Unrelated(
+            std::process::Command::new("/bin/sleep")
+                .arg("60")
+                .spawn()
+                .unwrap(),
+        );
+        let status = if mode == "shutdown" {
+            let reaped = child.reaped.clone();
+            drop(runtime);
+            drop(child);
+            // The independent blocking waiter must publish its actual wait
+            // result even after the signal receiver's runtime has gone away.
+            let until = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(status) = reaped.borrow().clone() {
+                    break status;
+                }
+                assert!(Instant::now() < until, "guardian waiter must finish");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        } else {
+            if mode == "exit" {
+                std::fs::write(root.path().join("exit"), b"exit").unwrap();
+            } else {
+                child.owner.take();
+            }
+            runtime.block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), child.wait())
+                    .await
+                    .expect("guardian result and reap must complete")
+                    .map_err(|error| error.to_string())
+            })
+        };
+        assert_reaped(pids);
+        assert!(!control_path.exists());
+        assert!(unrelated.0.try_wait().unwrap().is_none());
+        assert_eq!(signal_mask("SigBlk:"), original_mask);
+        let status = status.expect("the guardian exit status must remain waitable");
+        match mode.as_str() {
+            "exit" => assert_eq!(status.code(), Some(37)),
+            "cancel" => assert_eq!(status.signal(), Some(9)),
+            "shutdown" => assert!(status.success()),
+            _ => unreachable!(),
+        }
+        println!("guardian-ignored-sigchld-verified {mode}");
     }
 
     #[tokio::test]

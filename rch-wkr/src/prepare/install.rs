@@ -76,6 +76,14 @@ pub(crate) fn run_installer_supervisor(command: &[std::ffi::OsString]) -> Result
     use std::process::Stdio;
 
     ensure!(!command.is_empty(), "missing installer command");
+    // This helper runs before Tokio. Clear inherited SIG_IGN/SA_NOCLDWAIT
+    // before creating any child so only the subreaper's explicit waits can
+    // retire the installer and its adopted lifecycle descendants.
+    let _child_notification = signal_hook::flag::register(
+        signal_hook::consts::SIGCHLD,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    )
+    .context("retain dependency installer child exit status")?;
     let installer_output = std::io::stderr()
         .as_fd()
         .try_clone_to_owned()
@@ -832,6 +840,12 @@ async fn prepare_node_like(
             .env_remove("pnpm_config_optimistic_repeat_install")
             .env("PNPM_CONFIG_OPTIMISTIC_REPEAT_INSTALL", "false");
     }
+    // A direct `prepare` call can inherit auto-reaping independently of its
+    // supervisor. Retain its status before spawn; the supervisor's own handler
+    // cannot repair its parent's disposition after exec.
+    #[cfg(unix)]
+    let _child_exits = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())
+        .context("retain dependency installer supervisor exit status")?;
     let mut child = installer
         .current_dir(project_root)
         // Preparation is non-interactive. Its manager and lifecycle children
