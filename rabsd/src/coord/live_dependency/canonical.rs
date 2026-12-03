@@ -59,6 +59,8 @@ pub struct CanonicalPaths {
     shared_toolchain: Option<Arc<RetainedToolchain>>,
     mounts: Vec<Mount>,
     native_archive_tool: Option<String>,
+    native_c_tool: Option<String>,
+    native_cxx_tool: Option<String>,
     closed_dependency_execution_required: bool,
     workspace_units: Vec<CompilationUnit>,
     workspace_tests_selected: bool,
@@ -342,6 +344,8 @@ impl CanonicalPaths {
             captured_toolchain: None,
             mounts,
             native_archive_tool: None,
+            native_c_tool: None,
+            native_cxx_tool: None,
             closed_dependency_execution_required: false,
             workspace_units: Vec::new(),
             workspace_tests_selected: false,
@@ -431,6 +435,59 @@ impl CanonicalPaths {
 
     pub(crate) fn native_archive_tool(&self) -> Option<&str> {
         self.native_archive_tool.as_deref()
+    }
+
+    /// Bind an operator-selected C or C++ compiler before a project can make
+    /// wrapper requests. Compiler identity never comes from a build script.
+    pub(crate) fn with_native_compile_tool(
+        mut self: Arc<Self>,
+        language: rabs_key::native_compile::NativeCompileLanguage,
+        program: &str,
+    ) -> Result<Arc<Self>, String> {
+        use rabs_key::native_compile::NativeCompileLanguage;
+
+        let path = Path::new(program);
+        let allowed = match language {
+            NativeCompileLanguage::C => ["cc", "gcc", "clang"],
+            NativeCompileLanguage::Cxx => ["c++", "g++", "clang++"],
+        };
+        if !ordinary_absolute(path)
+            || !path.starts_with("/__rabs/toolchain")
+            || !path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| allowed.contains(&name))
+        {
+            return Err(
+                "native compiler must be an ordinary selected compiler in the captured SDK".into(),
+            );
+        }
+        let metadata =
+            std::fs::symlink_metadata(self.physical(path)?).map_err(|error| error.to_string())?;
+        if !metadata.is_file() || metadata.mode() & 0o111 == 0 {
+            return Err("native compiler must be an ordinary captured executable".into());
+        }
+        let paths = Arc::get_mut(&mut self)
+            .ok_or("native compiler must be bound before sharing its capability")?;
+        let slot = match language {
+            NativeCompileLanguage::C => &mut paths.native_c_tool,
+            NativeCompileLanguage::Cxx => &mut paths.native_cxx_tool,
+        };
+        if slot.is_some() {
+            return Err("native compiler is already bound".into());
+        }
+        *slot = Some(program.to_owned());
+        Ok(self)
+    }
+
+    pub(crate) fn native_compile_tool(
+        &self,
+        language: rabs_key::native_compile::NativeCompileLanguage,
+    ) -> Option<&str> {
+        match language {
+            rabs_key::native_compile::NativeCompileLanguage::C => self.native_c_tool.as_deref(),
+            rabs_key::native_compile::NativeCompileLanguage::Cxx => self.native_cxx_tool.as_deref(),
+        }
     }
 
     /// Recheck the exact compiler image and, for a reused remote SDK, its

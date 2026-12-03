@@ -30,7 +30,8 @@ pub const MAX_COMMAND_ENV_BYTES: usize = 128 * 1024;
 pub const MAX_COMMAND_ENV_VALUE_BYTES: usize = 64 * 1024;
 
 // These names belong to the mount plan or the worker's jobserver. Refuse them
-// instead of accepting an environment that execution would silently replace.
+// except for the exact narrowing choices below; never accept a value that
+// execution would silently replace.
 const WORKER_OWNED_ENV: &[&str] = &[
     "PATH",
     "HOME",
@@ -46,6 +47,21 @@ const WORKER_OWNED_ENV: &[&str] = &[
     "MFLAGS",
     "NUM_JOBS",
 ];
+
+/// Exact operator choices that can narrow canonical native compiler inputs.
+///
+/// This is not an arbitrary override of worker environment. These values name
+/// only the captured SDK executables and the built-in, locale-data-free C/POSIX
+/// locales. A frontend selecting a native compiler opts into their use; the
+/// complete values remain in request identity and are applied before planning.
+#[must_use]
+pub fn is_native_compiler_environment_override(name: &str, value: &str) -> bool {
+    match name {
+        "PATH" => value == "/__rabs/toolchain/bin",
+        "LANG" | "LC_ALL" => matches!(value, "C" | "POSIX"),
+        _ => false,
+    }
+}
 
 /// Validated, explicit execution context for a canonical worker command.
 ///
@@ -74,7 +90,7 @@ pub enum CommandContextError {
     DuplicateEnvironmentName(String),
     /// Count, individual value, NUL exclusion, or total byte limit failed.
     EnvironmentLimit,
-    /// An existing namespace entry would be overwritten by this context.
+    /// An existing namespace entry has an unauthorized or ambiguous replacement.
     EnvironmentConflict(String),
 }
 
@@ -152,7 +168,9 @@ impl CommandContext {
             {
                 return Err(CommandContextError::InvalidEnvironmentName(name));
             }
-            if WORKER_OWNED_ENV.contains(&name.as_str()) {
+            if WORKER_OWNED_ENV.contains(&name.as_str())
+                && !is_native_compiler_environment_override(&name, &value)
+            {
                 return Err(CommandContextError::WorkerOwnedEnvironment(name));
             }
             if value.len() > MAX_COMMAND_ENV_VALUE_BYTES || value.contains('\0') {
@@ -195,6 +213,7 @@ impl CommandContext {
     /// Apply after mount-plan construction and before worker jobserver setup.
     /// The existing launcher clears the host environment and sets these values
     /// INSIDE the namespace, not in the host bubblewrap process environment.
+    /// Explicit SDK-only PATH and C/POSIX locale choices replace their defaults.
     ///
     /// # Errors
     /// An unexpected base-environment collision refuses before changing `spec`.
@@ -203,13 +222,26 @@ impl CommandContext {
         &self,
         spec: &mut crate::canonical_namespace::CanonicalNamespaceSpec,
     ) -> Result<(), CommandContextError> {
-        for (name, _) in &self.env {
-            if spec.env.iter().any(|(existing, _)| existing == name) {
+        for (name, value) in &self.env {
+            let matches = spec
+                .env
+                .iter()
+                .filter(|(existing, _)| existing == name)
+                .count();
+            if matches > 1
+                || (matches == 1 && !is_native_compiler_environment_override(name, value))
+            {
                 return Err(CommandContextError::EnvironmentConflict(name.clone()));
             }
         }
         let mut env = spec.env.clone();
-        env.extend(self.env.iter().cloned());
+        for (name, value) in &self.env {
+            if let Some((_, existing)) = env.iter_mut().find(|(existing, _)| existing == name) {
+                *existing = value.clone();
+            } else {
+                env.push((name.clone(), value.clone()));
+            }
+        }
         env.sort_by(|a, b| a.0.cmp(&b.0));
         spec.env = env;
         spec.cwd = self.cwd.clone();
@@ -475,6 +507,85 @@ mod tests {
                 Err(CommandContextError::WorkerOwnedEnvironment(name))
             );
         }
+    }
+
+    #[test]
+    fn explicit_native_environment_reaches_the_actual_namespace_without_default_drift() {
+        let requested = vec![
+            ("PATH".into(), "/__rabs/toolchain/bin".into()),
+            ("LC_ALL".into(), "C".into()),
+            ("LANG".into(), "POSIX".into()),
+            ("SOURCE_DATE_EPOCH".into(), "1700000000".into()),
+        ];
+        let context = CommandContext::new(crate::layout::WORKSPACE, requested.clone()).unwrap();
+        let mut spec = namespace();
+        let original = spec.clone();
+        context.apply_to(&mut spec).unwrap();
+        for (name, value) in &requested {
+            assert_eq!(
+                spec.env
+                    .iter()
+                    .filter(|(existing, _)| existing == name)
+                    .collect::<Vec<_>>(),
+                vec![&(name.clone(), value.clone())]
+            );
+            assert!(
+                context
+                    .environment()
+                    .contains(&(name.clone(), value.clone()))
+            );
+        }
+        for (name, value) in &original.env {
+            if !matches!(name.as_str(), "PATH" | "LANG" | "LC_ALL") {
+                assert!(spec.env.contains(&(name.clone(), value.clone())));
+            }
+        }
+        let mut unchanged = original.clone();
+        CommandContext::default().apply_to(&mut unchanged).unwrap();
+        let mut sorted_original = original.clone();
+        sorted_original
+            .env
+            .sort_by(|left, right| left.0.cmp(&right.0));
+        assert_eq!(unchanged, sorted_original);
+
+        let mut ambiguous = original;
+        ambiguous.env.push(("PATH".into(), "/another/path".into()));
+        let before = ambiguous.clone();
+        assert_eq!(
+            context.apply_to(&mut ambiguous),
+            Err(CommandContextError::EnvironmentConflict("PATH".into()))
+        );
+        assert_eq!(ambiguous, before);
+    }
+
+    #[test]
+    fn native_environment_choices_do_not_open_arbitrary_worker_overrides() {
+        for (name, value) in [
+            ("PATH", "/__rabs/toolchain/bin:/usr/bin"),
+            ("PATH", "/__rabs/toolchain/bin/"),
+            ("PATH", ""),
+            ("LANG", "C.UTF-8"),
+            ("LC_ALL", "en_US.UTF-8"),
+            ("LC_ALL", ""),
+            ("HOME", "/__rabs/home"),
+        ] {
+            assert_eq!(
+                CommandContext::new(crate::layout::WORKSPACE, vec![(name.into(), value.into())]),
+                Err(CommandContextError::WorkerOwnedEnvironment(name.into()))
+            );
+        }
+        assert_eq!(
+            CommandContext::new(
+                crate::layout::WORKSPACE,
+                vec![
+                    ("LC_ALL".into(), "C".into()),
+                    ("LC_ALL".into(), "POSIX".into())
+                ]
+            ),
+            Err(CommandContextError::DuplicateEnvironmentName(
+                "LC_ALL".into()
+            ))
+        );
     }
 
     #[test]

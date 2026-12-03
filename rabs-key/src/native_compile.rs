@@ -45,7 +45,8 @@ pub const DOMAIN_NATIVE_COMPILE_METADATA: &str = "rabs.native-compile.input-meta
 /// Versioned admission and independently verified execution policy.
 pub const NATIVE_COMPILE_PROFILE: &str = "canonical-native-compile-v1: captured SDK C/C++ compiler; \
     one source and one initially absent ordinary ELF object; exact ordered argv and complete \
-    presented environment; C/POSIX locale and explicit SOURCE_DATE_EPOCH; no implicit system \
+    presented environment; SDK-only tool search and observed closed canonical loader roots; \
+    C/POSIX locale and explicit SOURCE_DATE_EPOCH; no implicit system \
     include directories; complete retained ordinary source/cwd/include trees, directory \
     membership and absent roots; preserve copied input mtimes but refuse __TIMESTAMP__, \
     include-presence builtins, macro includes, token pasting, escaped identifiers, non-once \
@@ -217,6 +218,7 @@ fn environment(env: &[(String, String)]) -> Result<Vec<(String, String)>, Native
             || name.starts_with("CLANG_")
             || name.starts_with("CCC_")
             || name.starts_with("CC_PRINT_")
+            || name.starts_with("CC_LOG_")
             || matches!(
                 name.as_str(),
                 "GLIBC_TUNABLES"
@@ -237,7 +239,7 @@ fn environment(env: &[(String, String)]) -> Result<Vec<(String, String)>, Native
         {
             return Err(NativeCompileRefusal::Environment(name.clone()));
         }
-        if matches!(name.as_str(), "PATH" | "LD_LIBRARY_PATH")
+        if name == "PATH"
             && value.split(':').any(|path| {
                 !canonical_absolute(path) || (path != TOOLCHAIN && !within(path, TOOLCHAIN))
             })
@@ -245,6 +247,19 @@ fn environment(env: &[(String, String)]) -> Result<Vec<(String, String)>, Native
             return Err(NativeCompileRefusal::Environment(format!(
                 "{name} must contain only captured SDK directories"
             )));
+        }
+        // Cargo adds target directories to the build script's loader search
+        // path. Planning preserves that exact list; the live preparer must
+        // observe and retain an absence witness for every non-SDK entry and
+        // revalidate it through execution, publication and installation.
+        // An empty list disables this search; empty components do not.
+        if name == "LD_LIBRARY_PATH"
+            && !value.is_empty()
+            && value.split(':').any(|path| !input_path(path))
+        {
+            return Err(NativeCompileRefusal::Environment(
+                "LD_LIBRARY_PATH must contain only captured canonical roots".into(),
+            ));
         }
         if name == "SOURCE_DATE_EPOCH" {
             epoch = !value.is_empty()
@@ -673,8 +688,9 @@ fn validate_inputs(
 /// `metadata` binds retained input path/type/mode facts and the bounded source
 /// policy. The profile refuses timestamp-observing and indirect-read syntax;
 /// incidental capture mtimes must not fragment otherwise identical actions.
-/// Source syntax validation, retained-generation checks, output absence and
-/// independent execution remain the live coordinator's responsibilities.
+/// Source syntax validation, retained-generation checks, output absence,
+/// non-SDK loader absence witnesses and independent execution remain the live
+/// coordinator's responsibilities. A parsed loader path is not a witness.
 pub fn native_compile_key(
     plan: &NativeCompilePlan,
     inputs: &ActionInputManifest,
@@ -1254,6 +1270,8 @@ mod tests {
             "LLVM_PROFILE_FILE",
             "CLANG_CONFIG_FILE",
             "CCC_OVERRIDE_OPTIONS",
+            "CC_LOG_DIAGNOSTICS",
+            "CC_LOG_DIAGNOSTICS_FILE",
             "LD_PRELOAD",
             "GLIBC_TUNABLES",
             "SOURCE_DATE_EPOCH",
@@ -1286,6 +1304,54 @@ mod tests {
                     env: &presented,
                 })
                 .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn cargo_loader_paths_are_preserved_and_keyed_without_authorizing_unobserved_roots() {
+        let base = keyed(&planned(), &inputs(), &negatives()).unwrap();
+        let mut keys = BTreeSet::new();
+        for value in [
+            "",
+            "/__rabs/toolchain/lib",
+            "/__rabs/out/cargo/debug:/__rabs/toolchain/lib/rustlib/x86_64-unknown-linux-gnu/lib",
+            "/__rabs/toolchain/lib/rustlib/x86_64-unknown-linux-gnu/lib:/__rabs/out/cargo/debug",
+        ] {
+            let mut presented = env();
+            presented.push(("LD_LIBRARY_PATH".into(), value.into()));
+            let plan = plan_native_compile(NativeCompileRequest {
+                argv: &args(),
+                cwd: CWD,
+                env: &presented,
+            })
+            .unwrap();
+            assert!(plan.env.contains(&("LD_LIBRARY_PATH".into(), value.into())));
+            let key = keyed(&plan, &inputs(), &negatives()).unwrap();
+            assert_ne!(key.action_key, base.action_key);
+            assert!(keys.insert(key.action_key.bytes));
+        }
+        for value in [
+            ":",
+            ":/__rabs/toolchain/lib",
+            "/__rabs/toolchain/lib:",
+            "/__rabs/out/cargo/debug::/__rabs/toolchain/lib",
+            "relative/lib",
+            "/usr/lib",
+            "/__rabs/toolchain-shadow/lib",
+            "/__rabs/out/cargo-shadow/debug",
+            "/__rabs/out/cargo/debug/../lib",
+        ] {
+            let mut presented = env();
+            presented.push(("LD_LIBRARY_PATH".into(), value.into()));
+            assert!(
+                plan_native_compile(NativeCompileRequest {
+                    argv: &args(),
+                    cwd: CWD,
+                    env: &presented,
+                })
+                .is_err(),
+                "admitted unclosed loader root {value:?}"
             );
         }
     }

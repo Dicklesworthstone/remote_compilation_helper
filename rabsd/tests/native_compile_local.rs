@@ -11,13 +11,18 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 static SERIAL: AtomicU32 = AtomicU32::new(0);
 
 fn fixture(name: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!(
-        "rabs-native-{name}-{}-{}",
+        "rabs-native-{name}-{}-{}-{}",
         std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
         SERIAL.fetch_add(1, Ordering::Relaxed),
     ));
     fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
@@ -78,13 +83,20 @@ fn compile_args(source: &OsStr, cxx: bool) -> Vec<OsString> {
 
 fn compare_output(stock: &Output, actual: &Output) {
     assert_eq!(
-        stock.status, actual.status,
+        stock.status,
+        actual.status,
         "wrapper changed compiler termination; stock stderr:\n{}\nwrapper stderr:\n{}",
         String::from_utf8_lossy(&stock.stderr),
         String::from_utf8_lossy(&actual.stderr)
     );
-    assert_eq!(stock.stdout, actual.stdout, "wrapper changed compiler stdout");
-    assert_eq!(stock.stderr, actual.stderr, "wrapper changed compiler stderr");
+    assert_eq!(
+        stock.stdout, actual.stdout,
+        "wrapper changed compiler stdout"
+    );
+    assert_eq!(
+        stock.stderr, actual.stderr,
+        "wrapper changed compiler stderr"
+    );
 }
 
 fn run_pair(root: &Path, cxx: bool, args: &[OsString], label: &str) -> (Output, Vec<u8>) {
@@ -120,7 +132,11 @@ fn run_pair(root: &Path, cxx: bool, args: &[OsString], label: &str) -> (Output, 
 fn absent_daemon_native_wrappers_preserve_objects_stdout_warnings_and_failure() {
     for cxx in [false, true] {
         let root = fixture(if cxx { "cxx" } else { "cc" });
-        let source = OsStr::new(if cxx { "translation unit.cpp" } else { "translation unit.c" });
+        let source = OsStr::new(if cxx {
+            "translation unit.cpp"
+        } else {
+            "translation unit.c"
+        });
         fs::write(
             root.join(source),
             b"#include \"value.h\"\n#warning RABS_NATIVE_WARNING\nint native_answer(void) { return VALUE + OFFSET; }\n",
@@ -151,7 +167,11 @@ fn absent_daemon_native_wrappers_preserve_objects_stdout_warnings_and_failure() 
         assert!(String::from_utf8_lossy(&preprocessed.stdout).contains("17 + 3"));
         assert!(object.is_empty());
 
-        fs::write(root.join(source), b"#include \"value.h\"\nint native_answer(void) { return ; broken syntax }\n").unwrap();
+        fs::write(
+            root.join(source),
+            b"#include \"value.h\"\nint native_answer(void) { return ; broken syntax }\n",
+        )
+        .unwrap();
         let (failure, object) = run_pair(&root, cxx, &compile_args(source, cxx), "failure");
         assert!(!failure.status.success());
         assert!(!failure.stderr.is_empty());
@@ -181,6 +201,9 @@ fn absent_daemon_native_wrappers_preserve_non_utf8_arguments_and_presence_macros
         let (present, after) = run_pair(&root, cxx, &args, "present-header");
         assert!(present.status.success());
         assert!(after.starts_with(b"\x7fELF"));
-        assert_ne!(before, after, "the real compiler must observe the newly present header");
+        assert_ne!(
+            before, after,
+            "the real compiler must observe the newly present header"
+        );
     }
 }

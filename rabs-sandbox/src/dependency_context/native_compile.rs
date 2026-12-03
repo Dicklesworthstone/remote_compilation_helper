@@ -11,7 +11,7 @@ use super::{
     push_dependency_temporary_mounts,
 };
 use crate::canonical_namespace::{
-    Bind, IsolationError, NamespaceBoundary, NamespaceLaunch, push_binds,
+    Bind, CanonicalNamespaceSpec, IsolationError, NamespaceBoundary, NamespaceLaunch, push_binds,
 };
 use crate::layout;
 use crate::runtime_cohort::RetainedRuntime;
@@ -41,6 +41,69 @@ fn invalid(reason: impl Into<String>) -> IsolationError {
     IsolationError::InvalidSpec {
         reason: reason.into(),
     }
+}
+
+/// Validate explicit operator overrides for a selected native compiler profile.
+///
+/// Only the captured SDK search path and the built-in C/POSIX locales can
+/// replace their canonical defaults. Other application bindings retain their
+/// existing meaning. Missing keys request no change and do not opt into cache
+/// eligibility. Callers must apply this contract before both planning and
+/// execution; an intercepted compiler environment is never rewritten.
+pub fn validate_native_compiler_profile_environment(
+    requested: &[(String, String)],
+) -> Result<(), IsolationError> {
+    let mut seen = BTreeSet::new();
+    for (name, value) in requested {
+        if !matches!(name.as_str(), "PATH" | "LANG" | "LC_ALL") {
+            continue;
+        }
+        let accepted = crate::process_context::is_native_compiler_environment_override(name, value);
+        if !accepted || !seen.insert(name) {
+            return Err(invalid(format!(
+                "selected native compiler profile requires explicit {name} to use the captured SDK path or C/POSIX locale"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Honor the selected native profile's explicitly requested safe environment.
+///
+/// The canonical mount defaults remain unchanged for omitted keys. This is an
+/// operator profile boundary, not an argv or environment filter in a wrapper.
+pub fn apply_native_compiler_profile_environment(
+    spec: &mut CanonicalNamespaceSpec,
+    requested: &[(String, String)],
+) -> Result<(), IsolationError> {
+    validate_native_compiler_profile_environment(requested)?;
+    for (name, _) in requested
+        .iter()
+        .filter(|(name, _)| matches!(name.as_str(), "PATH" | "LANG" | "LC_ALL"))
+    {
+        if spec
+            .env
+            .iter()
+            .filter(|(existing, _)| existing == name)
+            .count()
+            > 1
+        {
+            return Err(invalid(
+                "native profile cannot replace ambiguous canonical environment bindings",
+            ));
+        }
+    }
+    for (name, value) in requested
+        .iter()
+        .filter(|(name, _)| matches!(name.as_str(), "PATH" | "LANG" | "LC_ALL"))
+    {
+        if let Some((_, existing)) = spec.env.iter_mut().find(|(existing, _)| existing == name) {
+            *existing = value.clone();
+        } else {
+            spec.env.push((name.clone(), value.clone()));
+        }
+    }
+    Ok(())
 }
 
 fn input_path(path: &str) -> bool {
@@ -168,6 +231,20 @@ fn validate(
             return Err(invalid(
                 "native compiler environment contains invalid bindings",
             ));
+        }
+        if name == "LD_LIBRARY_PATH" && !value.is_empty() {
+            for path in value.split(':') {
+                if !input_path(path) {
+                    return Err(invalid(
+                        "compiler loader path leaves its observed canonical roots",
+                    ));
+                }
+                if !Path::new(path).starts_with(layout::TOOLCHAIN) {
+                    // The live preparer retains and rechecks an exact absence
+                    // witness. Never mount a mutable Cargo loader directory.
+                    directories.insert(PathBuf::from(path));
+                }
+            }
         }
     }
     private_backing(toolchain, true)?;
@@ -325,6 +402,42 @@ mod tests {
         };
         let inputs = vec![Bind::new(&source, invocation.source)];
         assert!(validate(&invocation, &inputs, &sdk, &output, &home).is_ok());
+        let env = vec![(
+            "LD_LIBRARY_PATH".into(),
+            "/__rabs/out/cargo/debug:/__rabs/toolchain/lib:/__rabs/workspace/no-libraries".into(),
+        )];
+        let with_loader = NativeCompileInvocation {
+            env: &env,
+            ..invocation
+        };
+        let (_, scaffolds) = validate(&with_loader, &inputs, &sdk, &output, &home).unwrap();
+        assert!(scaffolds.contains(Path::new("/__rabs/out/cargo/debug")));
+        assert!(scaffolds.contains(Path::new("/__rabs/workspace/no-libraries")));
+        assert!(
+            !scaffolds.contains(Path::new("/__rabs/toolchain/lib")),
+            "captured SDK paths remain in its retained mount"
+        );
+        for loader in [
+            "/__rabs/out/cargo/debug:",
+            "/usr/lib",
+            "/__rabs/workspace/../host",
+        ] {
+            let env = vec![("LD_LIBRARY_PATH".into(), loader.into())];
+            assert!(
+                validate(
+                    &NativeCompileInvocation {
+                        env: &env,
+                        ..invocation
+                    },
+                    &inputs,
+                    &sdk,
+                    &output,
+                    &home
+                )
+                .is_err(),
+                "{loader}"
+            );
+        }
         assert!(validate(&invocation, &[], &sdk, &output, &home).is_err());
         let incomplete = NativeCompileInvocation {
             directories: &[],
@@ -333,5 +446,53 @@ mod tests {
         assert!(validate(&incomplete, &inputs, &sdk, &output, &home).is_err());
         std::fs::write(output.join("answer.o"), b"previous object").unwrap();
         assert!(validate(&invocation, &inputs, &sdk, &output, &home).is_err());
+    }
+
+    #[test]
+    fn selected_native_profile_environment_changes_only_explicit_safe_values() {
+        let original =
+            crate::canonical_mounts::CanonicalMountPlan::new("/sdk", "/source", "/cargo", "/home")
+                .to_spec()
+                .unwrap();
+        let mut omitted = original.clone();
+        apply_native_compiler_profile_environment(&mut omitted, &[]).unwrap();
+        assert_eq!(omitted, original);
+        let requested = vec![
+            ("PATH".into(), "/__rabs/toolchain/bin".into()),
+            ("LC_ALL".into(), "C".into()),
+            ("LANG".into(), "POSIX".into()),
+        ];
+        let mut actual = original.clone();
+        apply_native_compiler_profile_environment(&mut actual, &requested).unwrap();
+        let mut worker = original.clone();
+        crate::process_context::CommandContext::new(layout::WORKSPACE, requested.clone())
+            .unwrap()
+            .apply_to(&mut worker)
+            .unwrap();
+        actual.env.sort_by(|left, right| left.0.cmp(&right.0));
+        assert_eq!(
+            actual, worker,
+            "local planning and worker command contexts must agree"
+        );
+        for (name, value) in requested {
+            assert!(actual.env.contains(&(name, value)));
+        }
+        for value in ["C.UTF-8", "", "POSIX "] {
+            let mut unchanged = original.clone();
+            assert!(
+                apply_native_compiler_profile_environment(
+                    &mut unchanged,
+                    &[
+                        ("PATH".into(), "/__rabs/toolchain/bin".into()),
+                        ("LC_ALL".into(), value.into())
+                    ]
+                )
+                .is_err()
+            );
+            assert_eq!(
+                unchanged, original,
+                "validation must precede every mutation"
+            );
+        }
     }
 }

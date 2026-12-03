@@ -1074,6 +1074,9 @@ pub(super) fn decide(live: &LiveEdge, request: &Value) -> Decided {
 
 fn decide_native(live: &LiveEdge, request: &Value) -> Decided {
     use rabs_key::native_archive::{NativeArchiveRequest, plan_native_archive};
+    use rabs_key::native_compile::{
+        NativeCompileLanguage, NativeCompileRequest, plan_native_compile,
+    };
 
     let refuse = |reason: &str| Decided::Reply(pass_through(reason));
     // The first native protocol explicitly acknowledges archive exposure.
@@ -1082,48 +1085,79 @@ fn decide_native(live: &LiveEdge, request: &Value) -> Decided {
     if request.get("native_protocol").and_then(Value::as_u64) != Some(1) {
         return refuse("native-protocol-required");
     }
-    if request.get("tool").and_then(Value::as_str) != Some("ar") {
-        return refuse("unsupported native tool");
-    }
-    let Some(paths) = &live.canonical else {
-        return refuse("native archive needs a prepared Cargo operation");
+    let tool = request.get("tool").and_then(Value::as_str);
+    let unit = match tool {
+        Some("ar") => "native-ar",
+        Some("cc") => "native-c",
+        Some("cxx") => "native-cxx",
+        _ => return refuse("unsupported native tool"),
     };
-    if paths.native_archive_tool().is_none() {
-        return refuse("native archiver was not selected by the operation");
-    }
+    let Some(paths) = &live.canonical else {
+        return refuse("native action needs a prepared Cargo operation");
+    };
     let Some(parsed) = parse_request(request) else {
         return refuse("malformed native request");
     };
-    let plan = match plan_native_archive(NativeArchiveRequest {
-        argv: &parsed.argv,
-        cwd: &parsed.cwd,
-        env: &parsed.env,
-    }) {
-        Ok(plan) => plan,
-        Err(reason) => return refuse(&reason.to_string()),
-    };
     let may_wait = request.get("wait_for_inflight").and_then(Value::as_bool) == Some(true);
-    let prepared = match live.native_preparer.prepare(plan, Arc::clone(paths)) {
+    let preparation = if tool == Some("ar") {
+        if paths.native_archive_tool().is_none() {
+            return refuse("native archiver was not selected by the operation");
+        }
+        let plan = match plan_native_archive(NativeArchiveRequest {
+            argv: &parsed.argv,
+            cwd: &parsed.cwd,
+            env: &parsed.env,
+        }) {
+            Ok(plan) => plan,
+            Err(reason) => return refuse(&reason.to_string()),
+        };
+        live.native_preparer.prepare(plan, Arc::clone(paths))
+    } else {
+        let language = if tool == Some("cc") {
+            NativeCompileLanguage::C
+        } else {
+            NativeCompileLanguage::Cxx
+        };
+        if paths.native_compile_tool(language).is_none() {
+            return refuse("native compiler was not selected by the operation");
+        }
+        let plan = match plan_native_compile(NativeCompileRequest {
+            argv: &parsed.argv,
+            cwd: &parsed.cwd,
+            env: &parsed.env,
+        }) {
+            Ok(plan) if plan.language == language => plan,
+            Ok(_) => return refuse("native wrapper language differs from the selected compiler"),
+            Err(reason) => return refuse(&reason.to_string()),
+        };
+        live.native_preparer
+            .prepare_compile(plan, Arc::clone(paths))
+    };
+    let prepared = match preparation {
         PreparationResult::Ready(prepared) => prepared,
         PreparationResult::Pending if may_wait => {
-            return preparing("native-ar", PendingFacts::NativeArchive);
+            return preparing(unit, PendingFacts::NativeArchive);
         }
-        PreparationResult::Pending => return refuse("native archive facts pending"),
+        PreparationResult::Pending => return refuse("native action facts pending"),
         PreparationResult::Refused(reason) => return refuse(&reason),
     };
     let key = digest_key(&prepared.key.action_key);
     // Unlike ordinary local compiler capture, native publication validates
     // the entire result against daemon-owned closed execution. Project code
-    // cannot turn its own completion report into trusted archive evidence.
+    // cannot turn its own completion report into trusted native evidence.
     match live.lane.decide_native_archive(prepared) {
-        NativeDecision::Hit(pending) => Decided::Hit {
-            reply: json!({"kind":"rustc-decision", "decision":"hit", "action_key":key,
-                "capture_protocol":1, "compiler_skip_authorized":false})
-            .to_string(),
-            pending: Box::new(PendingResult::Native(pending)),
-            metadata: false,
-        },
+        NativeDecision::Hit(pending) => {
+            log("hit", &[("crate", unit), ("key", &key)]);
+            Decided::Hit {
+                reply: json!({"kind":"rustc-decision", "decision":"hit", "action_key":key,
+                    "capture_protocol":1, "compiler_skip_authorized":false})
+                .to_string(),
+                pending: Box::new(PendingResult::Native(pending)),
+                metadata: false,
+            }
+        }
         NativeDecision::Execute(attempt) => {
+            log("execute", &[("crate", unit), ("key", &key)]);
             let reply = json!({"kind":"rustc-decision", "decision":"execute", "action_key":key,
                 "attempt":attempt.attempt_hex(), "env":attempt.execution_env(), "capture_protocol":1,
                 "compiler_skip_authorized":false}).to_string();
@@ -1139,8 +1173,14 @@ fn decide_native(live: &LiveEdge, request: &Value) -> Decided {
             })
             .to_string(),
         ),
-        NativeDecision::InFlight => refuse("native archive is already in flight"),
-        NativeDecision::PassThrough(reason) => refuse(&reason),
+        NativeDecision::InFlight => refuse("native action is already in flight"),
+        NativeDecision::PassThrough(reason) => {
+            log(
+                "pass-through",
+                &[("crate", unit), ("key", &key), ("reason", &reason)],
+            );
+            refuse(&reason)
+        }
     }
 }
 

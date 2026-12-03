@@ -234,6 +234,26 @@ impl StagedCapture {
             .map_err(|error| error.to_string())?;
         self.staged.verify().map_err(|error| error.to_string())
     }
+
+    /// C/C++ publication admits complete ordinary ELF relocatables only.
+    /// Inspect the retained staging copy, never a new read of project output.
+    pub(super) fn require_ordinary_object(&self) -> Result<(), String> {
+        use std::io::Read;
+        self.staged.verify().map_err(|error| error.to_string())?;
+        let file = open_observed(&self.staged.stage, self.staged.stage_sig, self.maximum)
+            .map_err(|error| error.to_string())?;
+        let mut bytes = Vec::new();
+        file.take(self.maximum.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|error| error.to_string())?;
+        if bytes.len() as u64 > self.maximum {
+            return Err("native compile output exceeds its capture bound".into());
+        }
+        if !super::native_archive::ordinary_object(&bytes) {
+            return Err("native compile output is not an ordinary non-LTO ELF object".into());
+        }
+        self.staged.verify().map_err(|error| error.to_string())
+    }
 }
 
 /// Copy, hash and validate one compiler output without touching the CAS,

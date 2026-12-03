@@ -1953,7 +1953,7 @@ constraints apply to doctests too, and
 failures retain Cargo's status rather than retrying outside the namespace.
 The build sees neither the persistent CAS nor the ordinary daemon endpoint.
 Its scoped endpoint accepts rustc requests and explicitly enabled native archive
-requests, and refuses status, generic
+and C/C++ compiler requests, and refuses status, generic
 serving, prepared-job and administrative messages. Logical compiler paths are
 translated to backing files only through the coordinator's retained mount
 capability; a wrapper-supplied path or environment flag cannot construct one.
@@ -2026,6 +2026,77 @@ updates, standalone indexing, thin archives, response files,
 plugins and MRI scripts. Build scripts and C/C++ compilation still execute;
 this lane does not establish header closure or replay a parent build-script
 result. Omit `native_archive` to preserve the existing archiver selection.
+
+### Cache bounded native C/C++ objects
+
+Canonical profiles can select captured C and C++ compilers independently:
+
+```json
+"native_c": "bin/clang",
+"native_cxx": "bin/clang++",
+"env": {
+  "PATH": "/__rabs/toolchain/bin",
+  "LC_ALL": "C",
+  "LANG": "C",
+  "SOURCE_DATE_EPOCH": "1700000000",
+  "CRATE_CC_NO_DEFAULTS": "1",
+  "CFLAGS": "--no-default-config -fintegrated-as -nostdinc -O2 -fPIC -g0",
+  "CXXFLAGS": "--no-default-config -fintegrated-as -nostdinc -nostdinc++ -O2 -fPIC -g0 -std=c++17"
+}
+```
+
+Put these fields at the top level of a local profile or inside `settings` for
+a remote profile. The compilers must already be ordinary executable files in
+the captured SDK, alongside the selected Rust toolchain; these settings do not
+install a compiler. The driver retains `rabs-cc` and `rabs-cxx` entrypoints for
+its captured wrapper and sets the selected language's `CC` or `CXX` binding.
+It rejects competing compiler environment selections, including target-specific
+`CC_*`/`CXX_*`, `HOST_CC`/`HOST_CXX` and `TARGET_CC`/`TARGET_CXX`.
+
+The explicit `PATH` and locale settings above apply to both Cargo planning and
+execution. A selected native compiler permits only the SDK `bin` path and
+`C`/`POSIX` locale overrides; omitted settings retain the ordinary canonical
+defaults. Set `SOURCE_DATE_EPOCH` to the project's intended reproducible build
+timestamp. The compiler command and its environment are preserved when the
+wrapper intercepts them. Cargo-added loader paths are accepted only with fresh
+observations that the non-SDK directories contain no possible dynamic-loader
+inputs, and those observations are rechecked before serving or publication.
+
+`CRATE_CC_NO_DEFAULTS=1` is the explicit `cc-rs` option for supplying the desired
+compiler flags yourself. It avoids automatic target and debug flags outside
+this initial profile. Build scripts that construct compiler commands directly
+must supply the admitted arguments themselves; `CFLAGS` is not automatically
+added to every arbitrary process. Add any required include roots explicitly
+with `-I`, `-isystem` or `-iquote` under the captured workspace, Cargo home,
+target or SDK. Implicit host and standard-library include searches are disabled.
+
+The first served compiler profile supports captured `clang` and `clang++`, one
+C or C++ translation unit, an explicit `-c`, and one initially absent `.o` below
+`/__rabs/out/cargo`. The original command must include `--no-default-config`
+and `-fintegrated-as`; C++ additionally requires `-nostdinc++`. Supported source
+uses literal relative includes, ordinary preprocessor conditionals, macros
+without token construction, and literal `#pragma once`. Complete source,
+working-directory and include trees are captured, including directory members,
+empty directories and missing search roots. A successful depfile alone never
+establishes header closure. Inventories are bounded to 4096 entries and 64 MiB;
+the object is bounded to 256 MiB.
+
+Before publishing a cold result, the coordinator independently executes the
+exact captured compiler with retained source, SDK and runtime bytes in the
+closed compiler namespace. It compares the complete ordinary non-LTO ELF
+object and stderr, requires successful completion with empty stdout, and waits
+for the wrapper's matching output-custody acknowledgment. Qualified hits use
+the existing verified installer and authorize skipping only that compiler
+invocation. Native compiler actions have their own qualification and quarantine
+class, separate from Rust compilation and archive construction.
+
+Unsupported invocations execute the original compiler. These include GCC/G++
+serving, debug information, modules, PCH, LTO, response files, compiler plugins,
+implicit driver configuration, diagnostics files, auxiliary outputs, inline
+assembly, target-specific attributes, dynamic includes and timestamp-observing
+source. Header or macro changes and newly appearing earlier include candidates
+change the key or prevent admission. Build scripts still execute, and this
+object lane does not cache final linking or replay a whole build script.
 
 ### Select native source preparation
 
@@ -3734,6 +3805,11 @@ coordinator verifies that member and supplies its own retained wrapper. Keep
 `AR`, target-specific `AR_*`, `HOST_AR` and `TARGET_AR` out of `settings.env` when
 this option is selected; `ARFLAGS` remains an ordinary literal environment input.
 
+`settings.native_c` and `settings.native_cxx` select the independent
+[native object lanes](#cache-bounded-native-cc-objects). Their compiler members,
+literal flags and explicit bounded environment settings travel with the remote
+operation; the coordinator resolves them only inside its retained SDK.
+
 For a vendored source graph, omit `cargo_home_source` and add
 `"vendor": "vendor"` inside `settings`; `source_selection` may also select
 `"cargo-unit-graph-v1"`. For an entirely local graph,
@@ -3741,7 +3817,8 @@ omit both dependency-source choices. The
 [selected source-preparation rules](#select-native-source-preparation) apply
 when `source_selection` is enabled. The entire approved source anchor remains
 the capture boundary. Client application environment is supplied only through
-`settings.env`; worker, loader and canonical execution controls remain reserved.
+`settings.env`; worker and loader controls remain reserved, apart from the
+explicit bounded native compiler `PATH` and locale settings described above.
 
 #### Submit through Cargo with a reusable remote profile
 

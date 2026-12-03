@@ -2969,6 +2969,74 @@ mod tests {
     }
 
     #[test]
+    fn hello_preserves_native_compiler_intent_inside_bounded_settings() {
+        let message = Message::Hello {
+            version: WIRE_VERSION.into(),
+            build_identity: "native-compiler-build".into(),
+            require_release: true,
+            settings: Box::new(
+                serde_json::from_value(json!({
+                    "command":"build", "native_c":"bin/clang", "native_cxx":"bin/clang++",
+                    "env":{"CFLAGS":"-O2", "CXXFLAGS":"-std=c++17",
+                        "PATH":"/__rabs/toolchain/bin", "LC_ALL":"C", "LANG":"POSIX"},
+                }))
+                .unwrap(),
+            ),
+            source_manifest: SourceDeclaration::from_native(&source_manifest()),
+            toolchain_identity: Toolchain::from_native(&ToolchainIdentity {
+                sha256: [7; 32],
+                files: 3,
+                bytes: 1024,
+            }),
+            cargo_home: None,
+        };
+        let bytes = serde_json::to_vec(&message).unwrap();
+        assert!(bytes.len() < MAX_JSON_RECORD);
+        let decoded = serde_json::from_slice::<Message>(&bytes).unwrap();
+        assert_eq!(serde_json::to_vec(&decoded).unwrap(), bytes);
+        let Message::Hello { settings, .. } = decoded else {
+            panic!("native compiler selection changed the wire phase");
+        };
+        settings.validate().unwrap();
+        assert_eq!(settings.native_c.as_deref(), Some("bin/clang"));
+        assert_eq!(settings.native_cxx.as_deref(), Some("bin/clang++"));
+        assert_eq!(settings.env.get("CFLAGS").map(String::as_str), Some("-O2"));
+        assert_eq!(
+            settings.env.get("PATH").map(String::as_str),
+            Some("/__rabs/toolchain/bin")
+        );
+        assert_eq!(settings.env.get("LC_ALL").map(String::as_str), Some("C"));
+        assert_eq!(settings.env.get("LANG").map(String::as_str), Some("POSIX"));
+        assert_eq!(
+            settings.env.get("CXXFLAGS").map(String::as_str),
+            Some("-std=c++17")
+        );
+        for field in [
+            "wrapper",
+            "toolchain_root",
+            "native_c_program",
+            "native_cxx_program",
+        ] {
+            let mut forged: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            forged["settings"][field] = json!("/server/unretained-program");
+            assert!(
+                serde_json::from_value::<Message>(forged).is_err(),
+                "{field}"
+            );
+        }
+        for field in ["native_c", "native_cxx"] {
+            let mut forged: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            forged["settings"][field] = json!("/usr/bin/clang");
+            let Message::Hello { settings, .. } =
+                serde_json::from_value::<Message>(forged).unwrap()
+            else {
+                panic!("native compiler selection changed the wire phase");
+            };
+            assert!(settings.validate().is_err(), "{field}");
+        }
+    }
+
+    #[test]
     fn wire_refuses_duplicate_unknown_and_host_control_fields() {
         for bytes in [
             br#"{"kind":"poll","extra":1}"#.as_slice(),

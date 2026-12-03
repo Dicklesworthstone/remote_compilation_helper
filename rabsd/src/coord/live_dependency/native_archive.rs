@@ -4,9 +4,9 @@
 //! existing coordinator owns dispatch, leases, result publication, sampling,
 //! quarantine and installation. The wrapper keeps the original invocation and
 //! follows the same capture/acknowledgment protocol as a Rust compiler.
-//! General native compilation and build-script result replay are not admitted
-//! by this lane. In particular, no header closure or parent publication is
-//! inferred from a successful archive operation.
+//! Bounded C/C++ compilation shares this lifecycle, with a separately keyed
+//! complete source inventory and compiler namespace. Build-script result replay
+//! and parent publication are never inferred from either native action.
 
 use super::*;
 use rabs_key::native_archive::{
@@ -21,6 +21,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::sync::atomic::AtomicBool;
 use std::thread::JoinHandle;
+
+mod compile;
 
 const MAX_INPUT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
@@ -54,7 +56,7 @@ fn absent(path: &Path) -> Result<(), String> {
 
 /// Only ordinary ELF relocatables are admitted. LTO objects may make GNU ar
 /// discover an external plugin even without an explicit plugin argument.
-fn ordinary_object(bytes: &[u8]) -> bool {
+pub(super) fn ordinary_object(bytes: &[u8]) -> bool {
     bytes.len() >= 20
         && &bytes[..4] == b"\x7fELF"
         && matches!(bytes[4], 1 | 2)
@@ -96,6 +98,7 @@ pub(crate) struct PreparedArchive {
     input_backings: Vec<rabs_sandbox::canonical_namespace::Bind>,
     cleanup_failed: Arc<AtomicBool>,
     verifier_unsettled: AtomicBool,
+    compile: Option<compile::CompileInventory>,
 }
 
 impl std::fmt::Debug for PreparedArchive {
@@ -109,6 +112,15 @@ impl std::fmt::Debug for PreparedArchive {
 }
 
 impl PreparedArchive {
+    fn evidence_kind(&self, part: &str) -> String {
+        let family = if self.compile.is_some() {
+            "native-compile"
+        } else {
+            "native-archive"
+        };
+        format!("rabs-{family}-{part}-v1")
+    }
+
     fn image(
         paths: &canonical::CanonicalPaths,
     ) -> Result<&rabs_sandbox::toolchain_dataset::PreparedToolchain, String> {
@@ -322,6 +334,7 @@ impl PreparedArchive {
             input_backings,
             cleanup_failed,
             verifier_unsettled: AtomicBool::new(false),
+            compile: None,
         };
         observed.verify(true)?;
         checkpoint(stopped)?;
@@ -334,7 +347,11 @@ impl PreparedArchive {
                 "native verifier cleanup is unconfirmed for this operation",
             ));
         }
-        if self.paths.native_archive_tool() != Some(self.plan.tool.as_str())
+        let selected = match &self.compile {
+            Some(compile) => self.paths.native_compile_tool(compile.plan.language),
+            None => self.paths.native_archive_tool(),
+        };
+        if selected != Some(self.plan.tool.as_str())
             || self.paths.physical(Path::new(&self.plan.tool))? != self.physical_tool
             || self.paths.physical(Path::new(&self.plan.output))? != self.physical_output
             || self.paths.physical(Path::new(&self.plan.output_dir))? != self.physical_directory
@@ -356,6 +373,9 @@ impl PreparedArchive {
             if !metadata.is_file() || FileSig::of(&metadata) != input.signature {
                 return Err(error("native input changed after capture"));
             }
+        }
+        if let Some(compile) = &self.compile {
+            compile.verify(&self.paths, require_absent)?;
         }
         self.empty_loader.verify_absence(|| false).map_err(error)?;
         if require_absent {
@@ -442,23 +462,44 @@ impl PreparedArchive {
             .map_err(error)?;
         self.verify_runtime()?;
         self.verify_private_inputs()?;
-        let invocation = NativeArchiveInvocation {
-            argv: &self.plan.argv,
-            cwd: &self.plan.cwd,
-            env: &self.plan.env,
-            output: &self.plan.output,
-            inputs: &self.plan.inputs,
-        };
         let support = DependencyIsolationSupport::probe(DependencyExecutionMode::Rlib);
-        let launch = build_native_archive_argv(
-            &invocation,
-            &self.input_backings,
-            &self.toolchain_root,
-            &output,
-            &home,
-            &self.retained_runtime,
-            &support,
-        )
+        let launch = if let Some(compile) = &self.compile {
+            use rabs_sandbox::dependency_context::native_compile::{
+                NativeCompileInvocation, build_native_compile_argv,
+            };
+            build_native_compile_argv(
+                &NativeCompileInvocation {
+                    argv: &self.plan.argv,
+                    cwd: &self.plan.cwd,
+                    env: &self.plan.env,
+                    source: &compile.plan.source,
+                    output: &self.plan.output,
+                    directories: &compile.directory_paths(),
+                },
+                &self.input_backings,
+                &self.toolchain_root,
+                &output,
+                &home,
+                &self.retained_runtime,
+                &support,
+            )
+        } else {
+            build_native_archive_argv(
+                &NativeArchiveInvocation {
+                    argv: &self.plan.argv,
+                    cwd: &self.plan.cwd,
+                    env: &self.plan.env,
+                    output: &self.plan.output,
+                    inputs: &self.plan.inputs,
+                },
+                &self.input_backings,
+                &self.toolchain_root,
+                &output,
+                &home,
+                &self.retained_runtime,
+                &support,
+            )
+        }
         .map_err(error)?;
         let mut command = command_for(&launch);
         command
@@ -578,18 +619,41 @@ impl NativePreparer {
         plan: NativeArchivePlan,
         paths: Arc<canonical::CanonicalPaths>,
     ) -> PreparationResult {
+        let request = format!("archive:{:?}:{:?}:{:?}", plan.argv, plan.cwd, plan.env);
+        self.prepare_with(request, paths, move |paths, stopped, cleanup_failed| {
+            PreparedArchive::prepare(plan, paths, stopped, cleanup_failed)
+        })
+    }
+
+    pub(crate) fn prepare_compile(
+        &self,
+        plan: rabs_key::native_compile::NativeCompilePlan,
+        paths: Arc<canonical::CanonicalPaths>,
+    ) -> PreparationResult {
+        let request = format!("compile:{:?}:{:?}:{:?}", plan.argv, plan.cwd, plan.env);
+        self.prepare_with(request, paths, move |paths, stopped, cleanup_failed| {
+            PreparedArchive::prepare_compile(plan, paths, stopped, cleanup_failed)
+        })
+    }
+
+    fn prepare_with(
+        &self,
+        request: String,
+        paths: Arc<canonical::CanonicalPaths>,
+        prepare: impl FnOnce(
+            Arc<canonical::CanonicalPaths>,
+            &AtomicBool,
+            Arc<AtomicBool>,
+        ) -> Result<PreparedArchive, String>
+        + Send
+        + 'static,
+    ) -> PreparationResult {
         if self.cleanup_failed.load(Ordering::Acquire) {
             return PreparationResult::Refused(error(
                 "native verifier cleanup is unconfirmed for this operation",
             ));
         }
-        let request = format!(
-            "{:p}:{:?}:{:?}:{:?}",
-            Arc::as_ptr(&paths),
-            plan.argv,
-            plan.cwd,
-            plan.env
-        );
+        let request = format!("{:p}:{request}", Arc::as_ptr(&paths));
         let Ok(mut entries) = self.entries.lock() else {
             return PreparationResult::Refused(error("preparer poisoned"));
         };
@@ -643,10 +707,9 @@ impl NativePreparer {
         let cancellation = Arc::clone(&stopped);
         let cleanup_failed = Arc::clone(&self.cleanup_failed);
         let thread = match std::thread::Builder::new()
-            .name("rabs-native-archive-facts".into())
-            .spawn(move || {
-                PreparedArchive::prepare(plan, paths, &cancellation, cleanup_failed).map(Arc::new)
-            }) {
+            .name("rabs-native-facts".into())
+            .spawn(move || prepare(paths, &cancellation, cleanup_failed).map(Arc::new))
+        {
             Ok(thread) => thread,
             Err(cause) => return PreparationResult::Refused(error(cause)),
         };
@@ -776,7 +839,11 @@ impl LiveDependencyLane {
             queue_priority: 200,
             deadline_unix_micros: None,
             presentation: compute(
-                "rabs.native-archive.presentation.v1",
+                if request.compile.is_some() {
+                    "rabs.native-compile.presentation.v1"
+                } else {
+                    "rabs.native-archive.presentation.v1"
+                },
                 request.plan.output.as_bytes(),
             ),
             requirements: SubscriptionRequirements::unrestricted(),
@@ -881,7 +948,11 @@ impl NativeAttempt {
             .ok_or_else(|| error("no CAS mounted"))?;
         let capture =
             output_capture::stage_output(cas, &self.request.physical_output, MAX_ARCHIVE_BYTES)?;
-        capture.require_closed_archive()?;
+        if self.request.compile.is_some() {
+            capture.require_ordinary_object()?;
+        } else {
+            capture.require_closed_archive()?;
+        }
         let known = capture.known();
         // Full independent bytes close both a racing prior archive and a
         // forged wrapper/index. No client completion is execution authority.
@@ -902,11 +973,21 @@ impl NativeAttempt {
         staged.push(StagedCaptureObject::BundleRoot(outputs.clone()));
         let transcript = stage_metadata(&mut staged, report.stderr.clone(), ObjectClass::Source)?;
         let json_bytes = |value: serde_json::Value| serde_json::to_vec(&value).map_err(error);
+        let mut process_evidence = serde_json::json!({
+            "kind":self.request.evidence_kind("closed-process"), "exit_code":0,
+            "independently_verified":true, "stdout_bytes":0,
+            "stderr":digest_key(&transcript.0),
+        });
+        process_evidence[if self.request.compile.is_some() {
+            "object"
+        } else {
+            "archive"
+        }] = serde_json::json!(digest_key(&known.digest));
         let evidence_parts = [
             stage_bytes(
                 &mut staged,
                 json_bytes(serde_json::json!({
-                    "kind":"rabs-native-archive-snapshot-v1",
+                    "kind":self.request.evidence_kind("snapshot"),
                     "input_manifest":digest_key(&self.request.key.descriptor.action_inputs),
                     "snapshot_sha256":self.request.snapshot.closure_digest().iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
                     "mappings":self.request.mappings,
@@ -915,7 +996,7 @@ impl NativeAttempt {
             stage_bytes(
                 &mut staged,
                 json_bytes(serde_json::json!({
-                    "kind":"rabs-native-archive-inputs-v1",
+                    "kind":self.request.evidence_kind("inputs"),
                     "tool":self.request.plan.tool,
                     "inputs":self.request.inputs.inputs.iter().map(|input| serde_json::json!({
                         "path":input.virtual_path.escaped(), "object":digest_key(&input.object.0),
@@ -923,18 +1004,11 @@ impl NativeAttempt {
                     "runtime":digest_key(&self.request.runtime),
                 }))?,
             )?,
+            stage_bytes(&mut staged, json_bytes(process_evidence)?)?,
             stage_bytes(
                 &mut staged,
                 json_bytes(serde_json::json!({
-                    "kind":"rabs-native-archive-closed-process-v1", "exit_code":0,
-                    "independently_verified":true, "stdout_bytes":0,
-                    "stderr":digest_key(&transcript.0), "archive":digest_key(&known.digest),
-                }))?,
-            )?,
-            stage_bytes(
-                &mut staged,
-                json_bytes(serde_json::json!({
-                    "kind":"rabs-native-archive-provenance-v1",
+                    "kind":self.request.evidence_kind("provenance"),
                     "attempt":self.attempt_hex(),
                     "generation":format!("{:032x}", authority.action_generation.generation_id.0),
                     "worker":authority.worker_peer_id.0, "finished_unix_micros":now_micros(),

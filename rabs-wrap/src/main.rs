@@ -1479,11 +1479,11 @@ fn main() {
             InvocationKind::NativeArchive => "RABS_REAL_AR",
             InvocationKind::NativeC => "RABS_REAL_CC",
             InvocationKind::NativeCxx => "RABS_REAL_CXX",
-            InvocationKind::Rustc => unreachable!(),
+            InvocationKind::Rustc => unreachable!("rustc supplies its program in argv"),
         })
     }) else {
         eprintln!(
-            "rabs-wrap: usage: rabs-wrap <real-rustc> <args…> or rabs-wrap --native-ar/--native-cc/--native-cxx <real-tool> <args…>; native aliases require RABS_REAL_AR/CC/CXX"
+            "rabs-wrap: usage: rabs-wrap <real-rustc> <args…> or rabs-wrap --native-ar|--native-cc|--native-cxx <real-tool> <args…>; native entrypoints require their RABS_REAL_AR/CC/CXX program"
         );
         std::process::exit(2);
     };

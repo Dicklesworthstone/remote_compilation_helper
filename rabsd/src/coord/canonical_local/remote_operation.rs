@@ -63,6 +63,12 @@ pub(super) struct RemoteOperationSettings {
     /// The server retains the wrapper and binds this member before execution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) native_archive: Option<String>,
+    /// Ordinary relative C/C++ compiler members of the same captured SDK.
+    /// Wrapper paths and executable custody remain owned by the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) native_c: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) native_cxx: Option<String>,
 }
 
 impl RemoteOperationSettings {
@@ -109,6 +115,8 @@ impl RemoteOperationSettings {
             operation_root: PathBuf::new(),
             wrapper: PathBuf::new(),
             native_archive: self.native_archive.clone(),
+            native_c: self.native_c.clone(),
+            native_cxx: self.native_cxx.clone(),
             service_socket: None,
             command: self.command,
             stdin: self.stdin,
@@ -493,6 +501,8 @@ mod tests {
         assert!(encoded.get("stdin").is_none());
         assert!(encoded.get("stdin_file").is_none());
         assert!(encoded.get("native_archive").is_none());
+        assert!(encoded.get("native_c").is_none());
+        assert!(encoded.get("native_cxx").is_none());
         assert!(encoded.get("source_root").is_none());
         settings(encoded).validate().unwrap();
         let request = selected
@@ -616,6 +626,132 @@ mod tests {
                     .get("native_archive")
                     .is_none()
             );
+        }
+    }
+
+    #[test]
+    fn remote_native_compiler_selection_reaches_the_server_owned_profile() {
+        use rabs_key::native_compile::NativeCompileLanguage;
+
+        for (native_c, native_cxx) in [
+            ("bin/cc", "bin/c++"),
+            ("bin/gcc", "bin/g++"),
+            ("sdk/bin/clang", "sdk/bin/clang++"),
+        ] {
+            let selected = settings(json!({
+                "command":"build", "native_c":native_c, "native_cxx":native_cxx,
+                "native_archive":"bin/llvm-ar",
+                "env":{"CFLAGS":"-O2", "CXXFLAGS":"-std=c++17", "ARFLAGS":"D",
+                    "PATH":"/__rabs/toolchain/bin", "LC_ALL":"C", "LANG":"POSIX"},
+            }));
+            selected.validate().unwrap();
+            let encoded = serde_json::to_value(&selected).unwrap();
+            assert_eq!(encoded["native_c"], native_c);
+            assert_eq!(encoded["native_cxx"], native_cxx);
+            let restored = settings(encoded.clone());
+            restored.validate().unwrap();
+            assert_eq!(serde_json::to_value(&restored).unwrap(), encoded);
+            let profile = restored.profile();
+            assert_eq!(profile.native_c.as_deref(), Some(native_c));
+            assert_eq!(profile.native_cxx.as_deref(), Some(native_cxx));
+            assert_eq!(
+                profile.native_compile_programs().unwrap(),
+                vec![
+                    (
+                        NativeCompileLanguage::C,
+                        format!("/__rabs/toolchain/{native_c}")
+                    ),
+                    (
+                        NativeCompileLanguage::Cxx,
+                        format!("/__rabs/toolchain/{native_cxx}")
+                    ),
+                ]
+            );
+            assert_eq!(
+                profile.native_archive_program().unwrap().as_deref(),
+                Some("/__rabs/toolchain/bin/llvm-ar")
+            );
+            assert!(profile.wrapper.as_os_str().is_empty());
+            assert!(profile.toolchain_root.as_os_str().is_empty());
+            let request = restored
+                .source_specification(Path::new("/client/captured-sdk"), None)
+                .unwrap();
+            assert_eq!(request["toolchain_source"], "/client/captured-sdk");
+            assert_eq!(request["command_context"]["env"]["CFLAGS"], "-O2");
+            assert_eq!(request["command_context"]["env"]["CXXFLAGS"], "-std=c++17");
+            assert_eq!(
+                request["command_context"]["env"]["PATH"],
+                "/__rabs/toolchain/bin"
+            );
+            assert_eq!(request["command_context"]["env"]["LC_ALL"], "C");
+            assert_eq!(request["command_context"]["env"]["LANG"], "POSIX");
+            for field in ["native_c", "native_cxx"] {
+                assert!(request.get(field).is_none());
+            }
+            for variable in ["CC", "CXX", "RABS_REAL_CC", "RABS_REAL_CXX"] {
+                assert!(request["command_context"]["env"].get(variable).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn remote_native_compiler_selection_refuses_host_paths_and_competing_overrides() {
+        for (field, member, wrong_language, overrides) in [
+            (
+                "native_c",
+                "bin/clang",
+                "bin/clang++",
+                ["CC", "CC_x86_64_unknown_linux_gnu", "HOST_CC", "TARGET_CC"],
+            ),
+            (
+                "native_cxx",
+                "bin/clang++",
+                "bin/clang",
+                [
+                    "CXX",
+                    "CXX_x86_64_unknown_linux_gnu",
+                    "HOST_CXX",
+                    "TARGET_CXX",
+                ],
+            ),
+        ] {
+            for invalid_member in [
+                "".to_owned(),
+                format!("/{member}"),
+                format!("../{member}"),
+                format!("bin/../{member}"),
+                format!("{member}\n"),
+                format!("{member}\0"),
+                wrong_language.to_owned(),
+                "bin/ccache".to_owned(),
+            ] {
+                let mut value = json!({});
+                value[field] = json!(invalid_member);
+                assert!(settings(value).validate().is_err());
+            }
+            for invalid_type in [json!(true), json!(7), json!([member])] {
+                let mut value = json!({});
+                value[field] = invalid_type;
+                assert!(serde_json::from_value::<RemoteOperationSettings>(value).is_err());
+            }
+            for variable in overrides {
+                let mut value = json!({"env":{}});
+                value[field] = json!(member);
+                value["env"][variable] = json!("private-compiler-override");
+                let mut selected = settings(value);
+                let error = selected.validate().unwrap_err().to_string();
+                assert!(error.contains("compiler override"));
+                assert!(!error.contains("private-compiler-override"));
+                if field == "native_c" {
+                    selected.native_c = None;
+                } else {
+                    selected.native_cxx = None;
+                }
+                selected.validate().unwrap();
+                let encoded = serde_json::to_value(&selected).unwrap();
+                assert!(encoded.get(field).is_none());
+                assert_eq!(encoded["env"][variable], "private-compiler-override");
+            }
         }
     }
 

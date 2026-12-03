@@ -167,6 +167,11 @@ struct Profile {
     /// the captured toolchain, for example bin/llvm-ar. Omission preserves the
     /// project's existing archiver selection.
     native_archive: Option<String>,
+    /// Opt-in C/C++ object caching uses exact captured SDK members and the
+    /// native wrapper protocol. Unsupported source/flags run the selected
+    /// compiler unchanged; these fields do not enable general link caching.
+    native_c: Option<String>,
+    native_cxx: Option<String>,
     /// A persistent coordinator can own several independent canonical builds.
     /// This socket stays outside the compiler namespace.
     service_socket: Option<PathBuf>,
@@ -1256,6 +1261,16 @@ impl Profile {
     /// aggregate bounds, including the additional driver-owned entries.
     fn command_environment(&self) -> io::Result<Vec<(String, String)>> {
         self.native_archive_program()?;
+        self.native_compile_programs()?;
+        require(
+            self.native_c.is_some()
+                || self.native_cxx.is_some()
+                || !self
+                    .env
+                    .keys()
+                    .any(|name| matches!(name.as_str(), "PATH" | "LANG" | "LC_ALL")),
+            "canonical env cannot replace worker-owned PATH or locale without a selected native compiler",
+        )?;
         require(
             !self.env.keys().any(|name| {
                 matches!(
@@ -1323,6 +1338,54 @@ impl Profile {
             "native_archive cannot be combined with an env archiver override",
         )?;
         Ok(Some(format!("/__rabs/toolchain/{member}")))
+    }
+
+    fn native_compile_programs(
+        &self,
+    ) -> io::Result<Vec<(rabs_key::native_compile::NativeCompileLanguage, String)>> {
+        use rabs_key::native_compile::NativeCompileLanguage;
+
+        let mut programs = Vec::new();
+        for (member, language, variable, names) in [
+            (
+                &self.native_c,
+                NativeCompileLanguage::C,
+                "CC",
+                ["cc", "gcc", "clang"],
+            ),
+            (
+                &self.native_cxx,
+                NativeCompileLanguage::Cxx,
+                "CXX",
+                ["c++", "g++", "clang++"],
+            ),
+        ] {
+            let Some(member) = member else { continue };
+            require(
+                relative_member(member)
+                    && Path::new(member)
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| names.contains(&name)),
+                "native_c/native_cxx must name an ordinary relative compiler member of the captured SDK",
+            )?;
+            require(
+                !self.env.keys().any(|name| {
+                    name == variable
+                        || name.starts_with(&format!("{variable}_"))
+                        || name == &format!("HOST_{variable}")
+                        || name == &format!("TARGET_{variable}")
+                }),
+                "native compiler selection cannot be combined with an env compiler override",
+            )?;
+            programs.push((language, format!("/__rabs/toolchain/{member}")));
+        }
+        if !programs.is_empty() {
+            rabs_sandbox::dependency_context::native_compile::validate_native_compiler_profile_environment(
+                &self.env.iter().map(|(name, value)| (name.clone(), value.clone())).collect::<Vec<_>>()
+            ).map_err(|error| invalid(error.to_string()))?;
+        }
+        Ok(programs)
     }
 
     fn source_specification(&self) -> io::Result<Value> {
@@ -1964,6 +2027,12 @@ fn run_operation_owned(
     });
     plan.extra_env.extend(profile.command_environment()?);
     let mut spec = plan.to_spec().map_err(|error| invalid(error.to_string()))?;
+    if profile.native_c.is_some() || profile.native_cxx.is_some() {
+        rabs_sandbox::dependency_context::native_compile::apply_native_compiler_profile_environment(
+            &mut spec,
+            &profile.env.iter().map(|(name, value)| (name.clone(), value.clone())).collect::<Vec<_>>(),
+        ).map_err(|error| invalid(error.to_string()))?;
+    }
     spec.cwd = profile.cwd();
     // Source and HOME are immutable inside the build. In particular, mounting
     // the control directory below a writable HOME would let a later parent
@@ -1978,6 +2047,7 @@ fn run_operation_owned(
         ("/__rabs/home".into(), home_root.clone()),
     ])?;
     let native_archive = profile.native_archive_program()?;
+    let native_compilers = profile.native_compile_programs()?;
     let paths = if let Some(program) = &native_archive {
         paths
             .with_native_archive_tool(program)
@@ -1985,6 +2055,12 @@ fn run_operation_owned(
     } else {
         paths
     };
+    let mut paths = paths;
+    for (language, program) in &native_compilers {
+        paths = paths
+            .with_native_compile_tool(*language, program)
+            .map_err(io::Error::other)?;
+    }
     if profile.command == CompilationCommand::Clippy {
         for program in [CARGO_CLIPPY, CLIPPY_DRIVER] {
             let physical = paths
@@ -2099,6 +2175,13 @@ fn run_operation_owned(
         // second time. Both entrypoints therefore retain identical bytes.
         capture_wrapper(&control.join("rabs-wrap"), &control.join("rabs-ar"))?;
     }
+    for (language, _) in &native_compilers {
+        let name = match language {
+            rabs_key::native_compile::NativeCompileLanguage::C => "rabs-cc",
+            rabs_key::native_compile::NativeCompileLanguage::Cxx => "rabs-cxx",
+        };
+        capture_wrapper(&control.join("rabs-wrap"), &control.join(name))?;
+    }
     // Planning ran without an endpoint. Bind the retained wrapper and complete
     // execution environment before selecting private state for this command.
     spec.env.extend([
@@ -2113,6 +2196,20 @@ fn run_operation_owned(
         spec.env.extend([
             ("AR".into(), ARCHIVE_WRAPPER.into()),
             ("RABS_REAL_AR".into(), program.clone()),
+        ]);
+    }
+    for (language, program) in &native_compilers {
+        let (variable, real, wrapper) = match language {
+            rabs_key::native_compile::NativeCompileLanguage::C => {
+                ("CC", "RABS_REAL_CC", "/__rabs/home/control/rabs-cc")
+            }
+            rabs_key::native_compile::NativeCompileLanguage::Cxx => {
+                ("CXX", "RABS_REAL_CXX", "/__rabs/home/control/rabs-cxx")
+            }
+        };
+        spec.env.extend([
+            (variable.into(), wrapper.into()),
+            (real.into(), program.clone()),
         ]);
     }
     let mut private_target_state = if profile.target_cache.is_some() {
@@ -2205,6 +2302,12 @@ fn run_operation_owned(
     } else {
         paths
     };
+    let mut paths = paths;
+    for (language, program) in &native_compilers {
+        paths = paths
+            .with_native_compile_tool(*language, program)
+            .map_err(io::Error::other)?;
+    }
     let paths = if graph.requires_closed_dependency_execution() {
         paths
             .require_closed_dependency_execution()
@@ -3783,6 +3886,102 @@ mod tests {
             assert_eq!(actual["HOME"], "/__rabs/home");
             assert!(!actual.contains_key("RABS_SOCKET_PATH"));
         }
+    }
+
+    #[test]
+    fn native_compiler_environment_is_identical_in_source_request_planning_and_execution() {
+        use rabs_key::native_compile::{NativeCompileRequest, plan_native_compile};
+        use rabs_sandbox::dependency_context::native_compile::apply_native_compiler_profile_environment;
+
+        let mut profile = application_environment_profile();
+        profile.native_c = Some("bin/clang".into());
+        profile.env = BTreeMap::from([
+            ("PATH".into(), "/__rabs/toolchain/bin".into()),
+            ("LC_ALL".into(), "C".into()),
+            ("LANG".into(), "POSIX".into()),
+            ("SOURCE_DATE_EPOCH".into(), "1700000000".into()),
+        ]);
+        let specification = profile.source_specification().unwrap();
+        let command = profile.command_environment().unwrap();
+        assert_eq!(
+            specification["command_context"]["env"],
+            json!(command.iter().cloned().collect::<BTreeMap<_, _>>())
+        );
+
+        // Source preparation carries this same context into graph and worker
+        // requests. Exercise the real request decoder without filesystem or
+        // transport admission; native compiler selection is a profile choice.
+        let request = json!({
+            "kind":"canonical-exec", "request_id":1, "program":CARGO,
+            "args":profile.compilation_args().unwrap(),
+            "toolchain_backing":"/private/toolchain", "workspace_backing":"/private/source",
+            "command_context":specification["command_context"].clone()
+        });
+        super::super::worker_delivery::validate_request(&request).unwrap();
+        let mut local_plan = CanonicalMountPlan::new(
+            "/private/toolchain",
+            "/private/source",
+            "/private/cargo",
+            "/private/home",
+        );
+        local_plan.extra_env = command.clone();
+        let mut local = local_plan.to_spec().unwrap();
+        apply_native_compiler_profile_environment(
+            &mut local,
+            &profile
+                .env
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let mut worker = CanonicalMountPlan::new(
+            "/private/toolchain",
+            "/private/source",
+            "/private/cargo",
+            "/private/home",
+        )
+        .to_spec()
+        .unwrap();
+        CommandContext::new("/__rabs/workspace", command)
+            .unwrap()
+            .apply_to(&mut worker)
+            .unwrap();
+        local.env.sort_by(|left, right| left.0.cmp(&right.0));
+        assert_eq!(local.env, worker.env);
+
+        let argv = [
+            "/__rabs/toolchain/bin/clang",
+            "--no-default-config",
+            "-fintegrated-as",
+            "-nostdinc",
+            "-c",
+            "answer.c",
+            "-o",
+            "/__rabs/out/cargo/answer.o",
+        ]
+        .map(str::to_owned);
+        let compile = plan_native_compile(NativeCompileRequest {
+            argv: &argv,
+            cwd: "/__rabs/workspace",
+            env: &local.env,
+        })
+        .unwrap();
+        assert_eq!(compile.env, local.env);
+        for (name, value) in &profile.env {
+            assert!(compile.env.contains(&(name.clone(), value.clone())));
+        }
+
+        // Neither a nonnative profile nor an unsupported override is silently
+        // filtered into the canonical defaults.
+        profile.native_c = None;
+        assert!(profile.source_specification().is_err());
+        profile.native_c = Some("bin/clang".into());
+        profile.env.insert("PATH".into(), "/usr/bin".into());
+        assert!(profile.source_specification().is_err());
+        let mut invalid_request = request;
+        invalid_request["command_context"]["env"]["LC_ALL"] = json!("C.UTF-8");
+        assert!(super::super::worker_delivery::validate_request(&invalid_request).is_err());
     }
 
     #[test]

@@ -38,6 +38,8 @@ const LOGICAL_FIELDS: &[&str] = &[
     "timeout_seconds",
     "env",
     "native_archive",
+    "native_c",
+    "native_cxx",
 ];
 
 fn invalid(reason: &'static str) -> io::Error {
@@ -375,7 +377,6 @@ fn logical(
     ) {
         environment.push(("CARGO".into(), "/__rabs/toolchain/bin/cargo".into()));
     }
-    command_environment(profile.get("env"), environment, "/__rabs/workspace")?;
     if let Some(member) = profile
         .get("native_archive")
         .filter(|value| !value.is_null())
@@ -405,6 +406,66 @@ fn logical(
             "native_archive cannot be combined with an env archiver override",
         )?;
     }
+    for (field, variable, names) in [
+        ("native_c", "CC", ["cc", "gcc", "clang"]),
+        ("native_cxx", "CXX", ["c++", "g++", "clang++"]),
+    ] {
+        let Some(member) = profile.get(field).filter(|value| !value.is_null()) else {
+            continue;
+        };
+        require(
+            member.as_str().is_some_and(|member| {
+                relative_member(member)
+                    && Path::new(member)
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| names.contains(&name))
+            }),
+            "native_c/native_cxx must name a relative captured compiler executable",
+        )?;
+        let prefix = format!("{variable}_");
+        let host = format!("HOST_{variable}");
+        let target = format!("TARGET_{variable}");
+        require(
+            profile
+                .get("env")
+                .and_then(Value::as_object)
+                .is_none_or(|env| {
+                    !env.keys().any(|name| {
+                        name == variable
+                            || name.starts_with(&prefix)
+                            || name == &host
+                            || name == &target
+                    })
+                }),
+            "native compiler selection cannot be combined with an env compiler override",
+        )?;
+    }
+    let native_compiler_selected = ["native_c", "native_cxx"]
+        .iter()
+        .any(|field| profile.get(*field).is_some_and(|value| !value.is_null()));
+    if let Some(env) = profile.get("env").and_then(Value::as_object) {
+        require(
+            native_compiler_selected
+                || ["PATH", "LC_ALL", "LANG"]
+                    .iter()
+                    .all(|name| !env.contains_key(*name)),
+            "PATH and locale overrides require native compiler selection",
+        )?;
+        require(
+            env.get("PATH")
+                .is_none_or(|value| value.as_str() == Some("/__rabs/toolchain/bin")),
+            "native compiler PATH override must be /__rabs/toolchain/bin",
+        )?;
+        for name in ["LC_ALL", "LANG"] {
+            require(
+                env.get(name)
+                    .is_none_or(|value| matches!(value.as_str(), Some("C" | "POSIX"))),
+                "native compiler locale overrides must be C or POSIX",
+            )?;
+        }
+    }
+    command_environment(profile.get("env"), environment, "/__rabs/workspace")?;
     Ok(command)
 }
 

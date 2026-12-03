@@ -481,6 +481,7 @@ fn resolve_destination(root: &Path, virtual_path: &[u8]) -> Option<PathBuf> {
 const LIVE_CLASS_RECEIPT: &str = "rabs-live-action-class-v1";
 const LIVE_DEPENDENCY_CLASS: &str = "rustc-dependency-compile";
 const LIVE_NATIVE_ARCHIVE_CLASS: &str = "native-archive-closed-v2";
+const LIVE_NATIVE_COMPILE_CLASS: &str = "native-compile-closed-v1";
 // V2 qualifies the selected, independently isolated compiler action even when
 // other units in its Cargo operation can execute project code. Earlier graph-
 // restricted class receipts do not enroll these revised descriptor profiles.
@@ -637,6 +638,8 @@ fn record_descriptor_class(
         LIVE_PRIVATE_CLASS
     } else if rabs_key::native_archive::is_native_archive_descriptor(descriptor) {
         LIVE_NATIVE_ARCHIVE_CLASS
+    } else if rabs_key::native_compile::is_native_compile_descriptor(descriptor) {
+        LIVE_NATIVE_COMPILE_CLASS
     } else if descriptor.action_class
         == rabs_protocol::descriptor::ActionClass::RustcDependencyCompile
     {
@@ -669,6 +672,9 @@ fn recorded_action_risk(
             }
             [SqlValue::Text(class)] if class == LIVE_NATIVE_ARCHIVE_CLASS => {
                 Ok(ActionClassRisk::ClosedNativeArchive)
+            }
+            [SqlValue::Text(class)] if class == LIVE_NATIVE_COMPILE_CLASS => {
+                Ok(ActionClassRisk::ClosedNativeCompile)
             }
             [SqlValue::Text(class)] if class == LIVE_WORKSPACE_RLIB_CLASS => {
                 Ok(ActionClassRisk::ClosedWorkspaceRlib)
@@ -1125,9 +1131,18 @@ impl ActionSubmission {
                 || visible
                     .strip_prefix(&format!("{}/", rabs_sandbox::layout::REPOS))
                     .is_some_and(source_component)
-                || (descriptor.action_class
-                    == rabs_protocol::descriptor::ActionClass::NativeArchive
-                    && matches!(visible.as_str(), "/__rabs/cargo-home" | "/__rabs/out/cargo"));
+                || (matches!(
+                    descriptor.action_class,
+                    rabs_protocol::descriptor::ActionClass::NativeArchive
+                        | rabs_protocol::descriptor::ActionClass::NativeCompileC
+                        | rabs_protocol::descriptor::ActionClass::NativeCompileCxx
+                ) && matches!(visible.as_str(), "/__rabs/cargo-home" | "/__rabs/out/cargo"));
+            let canonical_root = canonical_root
+                || (matches!(
+                    descriptor.action_class,
+                    rabs_protocol::descriptor::ActionClass::NativeCompileC
+                        | rabs_protocol::descriptor::ActionClass::NativeCompileCxx
+                ) && visible == "/__rabs/toolchain");
             if !canonical_root
                 || !source_component(root)
                 || !roots.insert(root)

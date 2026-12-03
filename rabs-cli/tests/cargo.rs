@@ -1602,6 +1602,287 @@ fn native_archive_invalid_selection_and_overrides_are_refused_before_handoff() {
 }
 
 #[test]
+fn native_compiler_selection_reaches_local_and_remote_drivers_with_literal_flags() {
+    for remote in [false, true] {
+        for (native_c, native_cxx) in [
+            (Some("bin/cc"), None),
+            (None, Some("bin/c++")),
+            (Some("bin/gcc"), Some("bin/g++")),
+            (Some("sdk/bin/clang"), Some("sdk/bin/clang++")),
+        ] {
+            let fixture = Fixture::new();
+            let path = if remote {
+                &fixture.remote
+            } else {
+                &fixture.local
+            };
+            rewrite_json(path, |profile| {
+                let settings = if remote {
+                    &mut profile["settings"]
+                } else {
+                    profile
+                };
+                settings["native_c"] = json!(native_c);
+                settings["native_cxx"] = json!(native_cxx);
+                settings["native_archive"] = json!("bin/llvm-ar");
+                settings["env"]["CFLAGS"] = json!("-O2 -DNATIVE_INPUT=7");
+                settings["env"]["CXXFLAGS"] = json!("-O1 -std=c++17");
+                settings["env"]["ARFLAGS"] = json!("D");
+            });
+            let original = fs::read(path).unwrap();
+            let report = fixture.handed_off(fixture.command(remote).arg("build").output().unwrap());
+            let settings = if remote {
+                &report["profile"]["settings"]
+            } else {
+                &report["profile"]
+            };
+            assert_eq!(settings["native_c"], json!(native_c));
+            assert_eq!(settings["native_cxx"], json!(native_cxx));
+            assert_eq!(settings["native_archive"], "bin/llvm-ar");
+            assert_eq!(settings["env"]["CFLAGS"], "-O2 -DNATIVE_INPUT=7");
+            assert_eq!(settings["env"]["CXXFLAGS"], "-O1 -std=c++17");
+            assert_eq!(settings["env"]["ARFLAGS"], "D");
+            for name in ["CC", "CXX", "AR", "RABS_REAL_CC", "RABS_REAL_CXX"] {
+                assert!(settings["env"].get(name).is_none(), "{name}");
+            }
+            assert_eq!(fs::read(path).unwrap(), original);
+        }
+    }
+}
+
+#[test]
+fn native_compiler_invalid_members_and_overrides_are_refused_before_handoff() {
+    for remote in [false, true] {
+        for (field, selected, wrong_language, overrides) in [
+            (
+                "native_c",
+                "bin/clang",
+                "bin/clang++",
+                ["CC", "CC_aarch64_unknown_linux_gnu", "HOST_CC", "TARGET_CC"],
+            ),
+            (
+                "native_cxx",
+                "bin/clang++",
+                "bin/clang",
+                [
+                    "CXX",
+                    "CXX_aarch64_unknown_linux_gnu",
+                    "HOST_CXX",
+                    "TARGET_CXX",
+                ],
+            ),
+        ] {
+            for member in [
+                json!(true),
+                json!(""),
+                json!(format!("/{selected}")),
+                json!(format!("../{selected}")),
+                json!(format!("bin/../{selected}")),
+                json!(format!("{selected}\n")),
+                json!(wrong_language),
+                json!("bin/ccache"),
+            ] {
+                let fixture = Fixture::new();
+                let path = if remote {
+                    &fixture.remote
+                } else {
+                    &fixture.local
+                };
+                rewrite_json(path, |profile| {
+                    let settings = if remote {
+                        &mut profile["settings"]
+                    } else {
+                        profile
+                    };
+                    settings[field] = member;
+                });
+                assert!(
+                    fixture
+                        .refused(fixture.command(remote).arg("build").output().unwrap())
+                        .contains("native_c")
+                );
+            }
+            for name in overrides {
+                let fixture = Fixture::new();
+                let path = if remote {
+                    &fixture.remote
+                } else {
+                    &fixture.local
+                };
+                rewrite_json(path, |profile| {
+                    let settings = if remote {
+                        &mut profile["settings"]
+                    } else {
+                        profile
+                    };
+                    settings[field] = json!(selected);
+                    settings["env"][name] = json!("private-compiler-override");
+                });
+                let reason =
+                    fixture.refused(fixture.command(remote).arg("build").output().unwrap());
+                assert!(reason.contains("compiler override"));
+                assert!(!reason.contains("private-compiler-override"));
+            }
+        }
+    }
+}
+
+#[test]
+fn native_compiler_selection_preserves_unselected_language_overrides() {
+    for remote in [false, true] {
+        for (field, selected, other, variable) in [
+            ("native_c", "bin/gcc", "native_cxx", "CXX"),
+            ("native_cxx", "bin/g++", "native_c", "CC"),
+        ] {
+            let fixture = Fixture::new();
+            let path = if remote {
+                &fixture.remote
+            } else {
+                &fixture.local
+            };
+            rewrite_json(path, |profile| {
+                let settings = if remote {
+                    &mut profile["settings"]
+                } else {
+                    profile
+                };
+                settings[field] = json!(selected);
+                settings[other] = Value::Null;
+                settings["env"][variable] = json!("project-compiler");
+            });
+            let report = fixture.handed_off(fixture.command(remote).arg("build").output().unwrap());
+            let settings = if remote {
+                &report["profile"]["settings"]
+            } else {
+                &report["profile"]
+            };
+            assert_eq!(settings[field], selected);
+            assert_eq!(settings["env"][variable], "project-compiler");
+            assert!(settings[other].is_null());
+        }
+    }
+}
+
+#[test]
+fn native_compiler_explicit_path_and_locale_reach_both_drivers_unchanged() {
+    for remote in [false, true] {
+        for (field, selected) in [("native_c", "bin/clang"), ("native_cxx", "bin/clang++")] {
+            for locale in ["C", "POSIX"] {
+                let fixture = Fixture::new();
+                let path = if remote {
+                    &fixture.remote
+                } else {
+                    &fixture.local
+                };
+                rewrite_json(path, |profile| {
+                    let settings = if remote {
+                        &mut profile["settings"]
+                    } else {
+                        profile
+                    };
+                    settings[field] = json!(selected);
+                    settings["env"]["PATH"] = json!("/__rabs/toolchain/bin");
+                    settings["env"]["LC_ALL"] = json!(locale);
+                    settings["env"]["LANG"] = json!(locale);
+                });
+                let original = fs::read(path).unwrap();
+                let report =
+                    fixture.handed_off(fixture.command(remote).arg("build").output().unwrap());
+                let settings = if remote {
+                    &report["profile"]["settings"]
+                } else {
+                    &report["profile"]
+                };
+                assert_eq!(settings[field], selected);
+                assert_eq!(settings["env"]["PATH"], "/__rabs/toolchain/bin");
+                assert_eq!(settings["env"]["LC_ALL"], locale);
+                assert_eq!(settings["env"]["LANG"], locale);
+                assert_eq!(fs::read(path).unwrap(), original);
+            }
+        }
+    }
+}
+
+#[test]
+fn native_compiler_environment_refuses_unbounded_or_unselected_overrides() {
+    for remote in [false, true] {
+        for (field, selected) in [("native_c", "bin/clang"), ("native_cxx", "bin/clang++")] {
+            for (name, value) in [
+                ("PATH", ""),
+                ("PATH", "/usr/bin:/__rabs/toolchain/bin"),
+                ("PATH", "/__rabs/toolchain/bin:/usr/bin"),
+                ("PATH", "/__rabs/toolchain/bin:"),
+                ("PATH", "/__rabs/toolchain/bin/"),
+                ("LC_ALL", "C.UTF-8"),
+                ("LC_ALL", ""),
+                ("LANG", "en_US.UTF-8"),
+                ("LANG", ""),
+            ] {
+                let fixture = Fixture::new();
+                let path = if remote {
+                    &fixture.remote
+                } else {
+                    &fixture.local
+                };
+                rewrite_json(path, |profile| {
+                    let settings = if remote {
+                        &mut profile["settings"]
+                    } else {
+                        profile
+                    };
+                    settings[field] = json!(selected);
+                    settings["env"][name] = json!(value);
+                });
+                let reason =
+                    fixture.refused(fixture.command(remote).arg("build").output().unwrap());
+                assert!(reason.contains("native compiler"), "{reason}");
+                rewrite_json(path, |profile| {
+                    let settings = if remote {
+                        &mut profile["settings"]
+                    } else {
+                        profile
+                    };
+                    settings[field] = Value::Null;
+                });
+                let reason =
+                    fixture.refused(fixture.command(remote).arg("build").output().unwrap());
+                assert!(
+                    reason.contains("require native compiler selection"),
+                    "{reason}"
+                );
+            }
+        }
+        for (name, value) in [
+            ("PATH", "/__rabs/toolchain/bin"),
+            ("LC_ALL", "C"),
+            ("LANG", "POSIX"),
+        ] {
+            let fixture = Fixture::new();
+            let path = if remote {
+                &fixture.remote
+            } else {
+                &fixture.local
+            };
+            rewrite_json(path, |profile| {
+                let settings = if remote {
+                    &mut profile["settings"]
+                } else {
+                    profile
+                };
+                settings["native_c"] = Value::Null;
+                settings["native_cxx"] = Value::Null;
+                settings["env"][name] = json!(value);
+            });
+            let reason = fixture.refused(fixture.command(remote).arg("build").output().unwrap());
+            assert!(
+                reason.contains("require native compiler selection"),
+                "{reason}"
+            );
+        }
+    }
+}
+
+#[test]
 fn service_and_remote_execution_refuse_implicit_or_inherited_stdin_before_handoff() {
     for remote in [false, true] {
         for (command, explicit) in [
