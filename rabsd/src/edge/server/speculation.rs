@@ -1947,9 +1947,9 @@ fn parse_hex_bytes(hex: &str, field: &str) -> Result<Vec<u8>, String> {
         return Err(format!("{field} must be non-empty even-length hex"));
     }
     let mut out = Vec::with_capacity(hex.len() / 2);
-    for pair in hex.as_bytes().chunks_exact(2) {
-        let hi = hex_nibble(pair[0]).ok_or_else(|| format!("{field} contains invalid hex"))?;
-        let lo = hex_nibble(pair[1]).ok_or_else(|| format!("{field} contains invalid hex"))?;
+    for &[hi_byte, lo_byte] in hex.as_bytes().as_chunks::<2>().0 {
+        let hi = hex_nibble(hi_byte).ok_or_else(|| format!("{field} contains invalid hex"))?;
+        let lo = hex_nibble(lo_byte).ok_or_else(|| format!("{field} contains invalid hex"))?;
         out.push((hi << 4) | lo);
     }
     Ok(out)
@@ -2225,7 +2225,14 @@ mod tests {
     fn live_uds_m14_speculation_edit_promotion_supersession_pressure_prewarm_and_roi_gate() {
         let temp = crate::test_util::private_tempdir();
         let state_dir = temp.path().join("state");
-        std::fs::create_dir_all(&state_dir).unwrap();
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&state_dir)
+                .unwrap();
+        }
         let workspace = temp.path().join("workspace");
         std::fs::create_dir_all(workspace.join("src")).unwrap();
         std::fs::write(workspace.join("src/lib.rs"), b"pub fn v1() -> u32 { 1 }\n").unwrap();
@@ -2809,7 +2816,7 @@ mod tests {
             evidence_set_digest: evidence_digest.clone(),
             role: CiLaneRole::Producer,
             verification: VerificationLevel::CoordinatorDigestRecompute,
-            evaluated_causal_sequence: high_water + 1,
+            evaluated_causal_sequence: high_water + 10,
             authenticator: CiClaimAuthenticator {
                 algorithm: CiSignatureAlgorithm::Ed25519V1,
                 bytes: Vec::new(),
@@ -2845,7 +2852,7 @@ mod tests {
                     "evidence_set_digest_hex": hex_bytes(&evidence_digest.bytes),
                     "role": "producer",
                     "verification": "coordinator-digest-recompute",
-                    "evaluated_causal_sequence": high_water + 1,
+                    "evaluated_causal_sequence": high_water + 10,
                     "signature_algorithm": "ed25519-v1",
                     "signature_hex": hex_bytes(sig),
                 },
@@ -2853,6 +2860,18 @@ mod tests {
         };
 
         let edge = Arc::new(Mutex::new(SpeculationEdge::default()));
+        // Before CI promotion, CiPolicyApproved lane access requires additional verification.
+        assert_eq!(
+            coord
+                .edge_subscriber()
+                .evaluate_trust_tier_access(&action_key, TrustEvidenceTier::CiPolicyApproved)
+                .unwrap(),
+            crate::coord::live::TrustAccessDecision::NeedsAdditionalVerification {
+                observed_tier: TrustEvidenceTier::UnverifiedCandidate,
+                required_tier: TrustEvidenceTier::CiPolicyApproved,
+            }
+        );
+
         // Tampered signature MUST fail closed!
         let bad_reply: Value = serde_json::from_str(&handle_request(
             &edge,
@@ -2877,6 +2896,16 @@ mod tests {
         assert_eq!(ok_reply["kind"], "ci-prewarm-promote-result", "{ok_reply}");
         assert_eq!(ok_reply["assigned_tier"], "ci-policy-approved");
         assert_eq!(ok_reply["lane_id"], "dsr-canonical-main");
+        assert_eq!(
+            coord
+                .edge_subscriber()
+                .evaluate_trust_tier_access(&action_key, TrustEvidenceTier::CiPolicyApproved)
+                .unwrap(),
+            crate::coord::live::TrustAccessDecision::Permitted {
+                observed_tier: TrustEvidenceTier::CiPolicyApproved,
+                required_tier: TrustEvidenceTier::CiPolicyApproved,
+            }
+        );
 
         let mut store = cas.store().lock().unwrap();
         let ci_rows = store
