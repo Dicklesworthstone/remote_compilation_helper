@@ -150,7 +150,7 @@ impl PeerQueue {
             lane,
         };
         self.next_id += 1;
-        self.reserved_bytes += bytes;
+        self.reserved_bytes = self.reserved_bytes.saturating_add(bytes);
         self.reservations.push(reservation);
         Ok(reservation)
     }
@@ -162,11 +162,11 @@ impl PeerQueue {
             .iter()
             .position(|r| r.id == reservation.id)
         {
-            self.reservations.remove(pos);
-            self.reserved_bytes -= reservation.bytes;
+            let removed = self.reservations.remove(pos);
+            self.reserved_bytes = self.reserved_bytes.saturating_sub(removed.bytes);
             self.queued.push(Queued {
-                lane: reservation.lane,
-                bytes: reservation.bytes,
+                lane: removed.lane,
+                bytes: removed.bytes,
                 payload,
                 order: self.next_order,
             });
@@ -179,18 +179,14 @@ impl PeerQueue {
         let _ = self.abort_checked(reservation);
     }
 
-    pub(crate) fn abort_checked(&mut self, reservation: Reservation) -> bool {
-        if let Some(pos) = self
+    pub(crate) fn abort_checked(&mut self, reservation: Reservation) -> Option<Reservation> {
+        let pos = self
             .reservations
             .iter()
-            .position(|r| r.id == reservation.id)
-        {
-            self.reservations.remove(pos);
-            self.reserved_bytes = self.reserved_bytes.saturating_sub(reservation.bytes);
-            true
-        } else {
-            false
-        }
+            .position(|r| r.id == reservation.id)?;
+        let removed = self.reservations.remove(pos);
+        self.reserved_bytes = self.reserved_bytes.saturating_sub(removed.bytes);
+        Some(removed)
     }
 
     /// Dequeue the next message along with its priority lane: highest lane
@@ -295,5 +291,35 @@ mod tests {
             ],
             "control first, FIFO within each lane"
         );
+    }
+
+    #[test]
+    fn commit_and_abort_use_authoritative_reservation_record() {
+        let mut queue = PeerQueue::new(limits());
+        let bulk = queue.reserve(400, Lane::Bulk).unwrap();
+        let mutated_commit = Reservation {
+            id: bulk.id,
+            bytes: 1,
+            lane: Lane::Control,
+        };
+        queue.commit(mutated_commit, vec![0xAA; 400]);
+        // Authoritative 400-byte Bulk accounting is preserved despite mutated copy.
+        assert_eq!(queue.in_use_bytes(), 400);
+        assert_eq!(queue.lane_count(Lane::Bulk), 1);
+        assert_eq!(queue.lane_count(Lane::Control), 0);
+        assert_eq!(
+            queue.dequeue_with_lane(),
+            Some((Lane::Bulk, vec![0xAA; 400]))
+        );
+
+        let other = queue.reserve(300, Lane::Interactive).unwrap();
+        let mutated_abort = Reservation {
+            id: other.id,
+            bytes: 999,
+            lane: Lane::Bulk,
+        };
+        let removed = queue.abort_checked(mutated_abort).expect("id matched");
+        assert_eq!(removed, other);
+        assert_eq!(queue.in_use_bytes(), 0);
     }
 }

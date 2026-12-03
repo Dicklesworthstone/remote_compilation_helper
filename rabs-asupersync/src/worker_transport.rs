@@ -214,6 +214,23 @@ fn default_outbound_queue() -> ReservedPeerQueue {
     )
 }
 
+fn encode_atp_frame(kind: FrameType, payload: Vec<u8>) -> io::Result<Vec<u8>> {
+    let frame = Frame::new(ProtocolVersion::CURRENT, kind, payload)
+        .map_err(|error| invalid(error.to_string()))?;
+    let mut encoded = BytesMut::new();
+    AtpFrameCodec::with_max_frame_size(MAX_WIRE_FRAME as u64)
+        .encode(frame, &mut encoded)
+        .map_err(|error| invalid(error.to_string()))?;
+    Ok(encoded.to_vec())
+}
+
+fn encode_control_wire_record(record: &[u8]) -> io::Result<Vec<u8>> {
+    if record.len() > MAX_JSON_RECORD || record.contains(&b'\n') {
+        return Err(invalid("worker JSON record too large or contains newline"));
+    }
+    encode_atp_frame(FrameType::Control, record.to_vec())
+}
+
 fn encode_wire_record(record: &[u8]) -> io::Result<(Lane, Vec<u8>)> {
     if record.len() > MAX_JSON_RECORD || record.contains(&b'\n') {
         return Err(invalid("worker JSON record too large or contains newline"));
@@ -222,13 +239,8 @@ fn encode_wire_record(record: &[u8]) -> io::Result<(Lane, Vec<u8>)> {
         Some(payload) => (Lane::Bulk, FrameType::ObjectData, payload),
         None => (Lane::Control, FrameType::Control, record.to_vec()),
     };
-    let frame = Frame::new(ProtocolVersion::CURRENT, kind, payload)
-        .map_err(|error| invalid(error.to_string()))?;
-    let mut encoded = BytesMut::new();
-    AtpFrameCodec::with_max_frame_size(MAX_WIRE_FRAME as u64)
-        .encode(frame, &mut encoded)
-        .map_err(|error| invalid(error.to_string()))?;
-    Ok((lane, encoded.to_vec()))
+    let encoded = encode_atp_frame(kind, payload)?;
+    Ok((lane, encoded))
 }
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const FRAME_IO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -319,9 +331,11 @@ impl FrameDeadline {
 ///
 /// `new` does not authenticate its input. Production callers use `accept_peer`
 /// or `connect_worker`, which complete TLS before constructing this adapter.
-/// At most one outbound record is buffered. Reads drive pending output to avoid
-/// request/reply deadlock, but remain available while the peer stops receiving
-/// that output so cancellation and lease controls can still be admitted.
+/// Outbound frames flow through a bounded per-peer priority queue with an
+/// untouchable control reserve so bulk transfers cannot starve cancellation or
+/// lease renewals. Reads drive pending output to avoid request/reply deadlock,
+/// while remaining available when the peer stops receiving so inbound control
+/// traffic can still be admitted.
 pub struct JsonAtpStream<S> {
     io: S,
     decoder: AtpFrameCodec,
@@ -429,7 +443,8 @@ impl<S> JsonAtpStream<S> {
 
     /// Enqueue a high-priority control record (cancel, lease renewal, heartbeat,
     /// authority, reconciliation) into the untouchable control reserve so it
-    /// preempts all queued bulk `ObjectData` frames.
+    /// preempts all queued bulk `ObjectData` frames. Control records are always
+    /// framed as `FrameType::Control`.
     ///
     /// # Errors
     /// Returns [`OutboundEnqueueError::Invalid`] if the connection is poisoned
@@ -441,7 +456,7 @@ impl<S> JsonAtpStream<S> {
                 "worker ATP connection is unusable",
             )));
         }
-        let (_, wire) = encode_wire_record(record).map_err(OutboundEnqueueError::Invalid)?;
+        let wire = encode_control_wire_record(record).map_err(OutboundEnqueueError::Invalid)?;
         let reservation = self
             .outbound
             .reserve_control(wire.len() as u64)
@@ -557,23 +572,34 @@ impl<S: AsyncWrite + Unpin> JsonAtpStream<S> {
         self.flush_output(cx)
     }
 
+    fn finish_current_output(&mut self) {
+        self.output.clear();
+        self.output_offset = 0;
+        if let Some(bulk_bytes) = self.in_flight_bulk_bytes.take() {
+            self.outbound.bulk_drained(bulk_bytes);
+        }
+    }
+
+    fn load_next_outbound_frame(&mut self) -> bool {
+        if let Some((lane, next_frame)) = self.outbound.dequeue_with_lane() {
+            if lane == Lane::Bulk {
+                self.in_flight_bulk_bytes = Some(next_frame.len() as u64);
+            }
+            self.output = next_frame;
+            self.begin_write();
+            true
+        } else {
+            false
+        }
+    }
+
     fn drain_output(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         // Even an always-ready writer yields so shutdown/control can be polled.
         for _ in 0..32 {
             self.check_live(cx)?;
             if self.output_offset == self.output.len() {
-                self.output.clear();
-                self.output_offset = 0;
-                if let Some(bulk_bytes) = self.in_flight_bulk_bytes.take() {
-                    self.outbound.bulk_drained(bulk_bytes);
-                }
-                if let Some((lane, next_frame)) = self.outbound.dequeue_with_lane() {
-                    if lane == Lane::Bulk {
-                        self.in_flight_bulk_bytes = Some(next_frame.len() as u64);
-                    }
-                    self.output = next_frame;
-                    self.begin_write();
-                } else {
+                self.finish_current_output();
+                if !self.load_next_outbound_frame() {
                     return Poll::Ready(Ok(()));
                 }
             }
@@ -590,6 +616,12 @@ impl<S: AsyncWrite + Unpin> JsonAtpStream<S> {
                 Err(error) => return Poll::Ready(Err(self.poison(error))),
             };
             self.output_offset += n;
+            if self.output_offset == self.output.len() {
+                self.finish_current_output();
+                if self.outbound.is_empty() {
+                    return Poll::Ready(Ok(()));
+                }
+            }
         }
         cx.waker().wake_by_ref();
         Poll::Pending
@@ -611,7 +643,7 @@ impl<S: AsyncWrite + Unpin> JsonAtpStream<S> {
             Poll::Ready(Ok(())) => {
                 // Flushing an unfinished JSON prefix is not completion of its
                 // record and must not grant that prefix a fresh write budget.
-                if self.line.is_empty() {
+                if self.line.is_empty() && self.output.is_empty() && self.outbound.is_empty() {
                     self.write_deadline = None;
                 }
                 Poll::Ready(Ok(()))
@@ -828,6 +860,106 @@ pub fn certificate_identity(certificate: &Certificate) -> Result<TransportIdenti
         peer_id: fingerprint,
         fingerprint,
     })
+}
+
+/// Cryptographically verify a signed S011 CI canonical writer claim using the
+/// pinned `*ring*` provider (`CiSignatureAlgorithm::Ed25519V1` expects a raw
+/// 32-byte Ed25519 public key; `CiSignatureAlgorithm::EcdsaP256Sha256V1`
+/// expects an uncompressed 65-byte SEC1 P-256 public key and ASN.1 DER
+/// signature).
+#[must_use]
+pub fn verify_ci_signature(
+    algorithm: rabs_protocol::serving::CiSignatureAlgorithm,
+    public_key: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> bool {
+    use rabs_protocol::serving::CiSignatureAlgorithm;
+    let (scheme, expected_key_alg) = match algorithm {
+        CiSignatureAlgorithm::Ed25519V1 => (
+            rustls::SignatureScheme::ED25519,
+            rustls::pki_types::alg_id::ED25519,
+        ),
+        CiSignatureAlgorithm::EcdsaP256Sha256V1 => (
+            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
+            rustls::pki_types::alg_id::ECDSA_P256,
+        ),
+    };
+    let provider = rustls::crypto::ring::default_provider();
+    let Some((_, verifiers)) = provider
+        .signature_verification_algorithms
+        .mapping
+        .iter()
+        .find(|(mapped, _)| *mapped == scheme)
+    else {
+        return false;
+    };
+    let Some(verifier) = verifiers
+        .iter()
+        .find(|verifier| verifier.public_key_alg_id() == expected_key_alg)
+    else {
+        return false;
+    };
+    verifier
+        .verify_signature(public_key, message, signature)
+        .is_ok()
+}
+
+/// Sign an S011 CI canonical writer claim using a PKCS#8 private key DER blob,
+/// returning `(raw_public_key_bytes, signature_bytes)` compatible with
+/// [`verify_ci_signature`].
+///
+/// # Errors
+/// Returns an error if the PKCS#8 key cannot be loaded, does not match
+/// `algorithm`, or fails to produce a signature.
+pub fn sign_ci_claim(
+    pkcs8_der: &[u8],
+    algorithm: rabs_protocol::serving::CiSignatureAlgorithm,
+    message: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    use rabs_protocol::serving::CiSignatureAlgorithm;
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    const ED25519_SPKI_PREFIX: &[u8] = &[
+        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+    ];
+    const ECDSA_P256_SPKI_PREFIX: &[u8] = &[
+        0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08,
+        0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+    ];
+
+    let key = rustls::crypto::ring::sign::any_supported_type(&PrivateKeyDer::Pkcs8(
+        PrivatePkcs8KeyDer::from(pkcs8_der.to_vec()),
+    ))
+    .map_err(|error| format!("unsupported CI signing PKCS#8 key: {error}"))?;
+    let (scheme, expected_prefix, expected_key_len) = match algorithm {
+        CiSignatureAlgorithm::Ed25519V1 => (
+            rustls::SignatureScheme::ED25519,
+            ED25519_SPKI_PREFIX,
+            32_usize,
+        ),
+        CiSignatureAlgorithm::EcdsaP256Sha256V1 => (
+            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
+            ECDSA_P256_SPKI_PREFIX,
+            65_usize,
+        ),
+    };
+    let signer = key
+        .choose_scheme(&[scheme])
+        .ok_or_else(|| format!("signing key does not support {algorithm:?}"))?;
+    let spki = key
+        .public_key()
+        .ok_or_else(|| "signing key did not expose SubjectPublicKeyInfo".to_owned())?;
+    let raw_key = spki
+        .as_ref()
+        .strip_prefix(expected_prefix)
+        .filter(|bytes| bytes.len() == expected_key_len)
+        .ok_or_else(|| format!("unexpected public-key SPKI encoding for {algorithm:?}"))?
+        .to_vec();
+    let signature = signer
+        .sign(message)
+        .map_err(|error| format!("CI claim signing failed: {error}"))?;
+    Ok((raw_key, signature))
 }
 
 impl TlsFiles {
@@ -2297,6 +2429,56 @@ mod tests {
     }
 
     #[test]
+    fn enqueue_control_record_always_emits_control_frame_and_drain_releases_on_32nd_iteration() {
+        let mut stream = JsonAtpStream::new(Wire {
+            quantum: usize::MAX,
+            ..Wire::default()
+        });
+        let bulk_shaped = bulk_chunk_record(7, 32);
+        stream
+            .enqueue_control_record(&bulk_shaped)
+            .expect("explicit control enqueue succeeds");
+        assert_eq!(stream.outbound_bulk_in_use(), 0);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            stream.poll_flush_prioritized(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        let mut codec = AtpFrameCodec::with_max_frame_size(MAX_WIRE_FRAME as u64);
+        let mut wire_bytes = BytesMut::from(stream.io.output.as_slice());
+        let frame = codec.decode(&mut wire_bytes).unwrap().unwrap();
+        assert_eq!(
+            frame.frame_type(),
+            FrameType::Control,
+            "enqueue_control_record must never downgrade to ObjectData"
+        );
+        assert_eq!(frame.payload, bulk_shaped);
+
+        // Exactly 32 bulk frames written in one 32-iteration poll_flush_prioritized:
+        // bulk_in_use must drop to 0 immediately on that exact poll.
+        let mut batch = JsonAtpStream::new(Wire {
+            quantum: usize::MAX,
+            ..Wire::default()
+        });
+        for seq in 0..32_u64 {
+            batch
+                .enqueue_bulk_record(&bulk_chunk_record(seq, 32))
+                .expect("bulk frame admitted");
+        }
+        assert!(batch.outbound_bulk_in_use() > 0);
+        assert!(matches!(
+            batch.poll_flush_prioritized(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(batch.pending_outbound_frames(), 0);
+        assert_eq!(
+            batch.outbound_bulk_in_use(),
+            0,
+            "32nd-iteration completion must immediately release in-flight bulk accounting"
+        );
+    }
+
+    #[test]
     fn zero_rtt_policy_blocks_state_changing_operations_before_full_handshake() {
         let mut early = JsonAtpStream::new_early_data(Wire::default());
         assert!(!early.is_handshake_complete());
@@ -2449,5 +2631,51 @@ mod tests {
             });
             server_handle.join().unwrap();
         });
+    }
+
+    #[test]
+    fn ci_signature_sign_and_verify_enforces_exact_key_algorithm_and_payload() {
+        use rabs_protocol::serving::CiSignatureAlgorithm;
+
+        // RFC 8032 §7.1 Test Vector 1 (Ed25519 seed = 0x9d61b19d..., PKCS#8 v1 wrapped).
+        let ed25519_pkcs8: [u8; 48] = [
+            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+            0x04, 0x20, 0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4,
+            0x92, 0xec, 0x2c, 0xc4, 0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b,
+            0xac, 0x03, 0x1c, 0xae, 0x7f, 0x60,
+        ];
+        let payload = b"rabs.ci-canonical-claim.v1:commit-abc";
+        let (public_key, signature) =
+            sign_ci_claim(&ed25519_pkcs8, CiSignatureAlgorithm::Ed25519V1, payload)
+                .expect("Ed25519 signing succeeds");
+        assert_eq!(public_key.len(), 32);
+        assert_eq!(signature.len(), 64);
+        assert!(verify_ci_signature(
+            CiSignatureAlgorithm::Ed25519V1,
+            &public_key,
+            payload,
+            &signature,
+        ));
+        // Tampered payload, wrong algorithm, and wrong key must fail closed.
+        assert!(!verify_ci_signature(
+            CiSignatureAlgorithm::Ed25519V1,
+            &public_key,
+            b"tampered",
+            &signature,
+        ));
+        assert!(!verify_ci_signature(
+            CiSignatureAlgorithm::EcdsaP256Sha256V1,
+            &public_key,
+            payload,
+            &signature,
+        ));
+        let mut wrong_key = public_key;
+        wrong_key[0] ^= 0xFF;
+        assert!(!verify_ci_signature(
+            CiSignatureAlgorithm::Ed25519V1,
+            &wrong_key,
+            payload,
+            &signature,
+        ));
     }
 }

@@ -125,8 +125,10 @@ impl ReservedPeerQueue {
 
     /// Abort an uncommitted reservation, returning any bulk byte budget claimed.
     pub fn abort(&mut self, reservation: Reservation) {
-        if self.queue.abort_checked(reservation) && reservation.lane == Lane::Bulk {
-            self.bulk_in_use = self.bulk_in_use.saturating_sub(reservation.bytes);
+        if let Some(removed) = self.queue.abort_checked(reservation)
+            && removed.lane == Lane::Bulk
+        {
+            self.bulk_in_use = self.bulk_in_use.saturating_sub(removed.bytes);
         }
     }
 
@@ -297,6 +299,34 @@ mod tests {
         q.abort(r); // idempotent double abort must not underflow
         assert_eq!(q.bulk_in_use(), 0);
         assert!(q.reserve_bulk(800).is_ok());
+
+        // A mutated reservation copy (e.g., forged lane or inflated byte count)
+        // must never corrupt bulk_in_use when aborting a control reservation.
+        let mut q2 = queue();
+        let b = q2.reserve_bulk(500).unwrap();
+        let c = q2.reserve_control(50).unwrap();
+        let forged = Reservation {
+            id: c.id,
+            bytes: 500,
+            lane: Lane::Bulk,
+        };
+        q2.abort(forged);
+        assert_eq!(
+            q2.bulk_in_use(),
+            500,
+            "aborting a control reservation via forged bulk copy must not deduct bulk_in_use"
+        );
+        let forged_bulk = Reservation {
+            id: b.id,
+            bytes: 1,
+            lane: Lane::Control,
+        };
+        q2.abort(forged_bulk);
+        assert_eq!(
+            q2.bulk_in_use(),
+            0,
+            "aborting a bulk reservation refunds its authoritative reserved bytes"
+        );
     }
 
     #[test]
