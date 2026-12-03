@@ -42,12 +42,14 @@ pub const DOMAIN_NATIVE_COMPILE_TOOLCHAIN: &str = "rabs.native-compile.captured-
 /// signed nanosecond file mtimes, conservatively covering captured SDK variants.
 pub const DOMAIN_NATIVE_COMPILE_METADATA: &str = "rabs.native-compile.input-metadata.v2";
 /// Versioned admission and independently verified execution policy.
-pub const NATIVE_COMPILE_PROFILE: &str = "canonical-native-compile-v4: captured SDK C/C++ compiler; \
+pub const NATIVE_COMPILE_PROFILE: &str = "canonical-native-compile-v5: captured SDK C/C++ compiler; \
     one source and one initially absent ordinary ELF object; fixed Linux ELF target selection; \
     exact ordered argv and complete \
     presented environment; SDK-only tool search and observed closed canonical loader roots; \
     C/POSIX locale and explicit SOURCE_DATE_EPOCH; canonical PWD for debug records; no implicit system \
-    include directories; complete retained ordinary source/cwd/include trees, directory \
+    include directories; explicit -include/-imacros operands resolve to retained ordinary \
+    cwd or canonical files without fallback searches; complete retained ordinary \
+    source/cwd/include/forced-header trees, directory \
     membership and absent roots; preserve copied input mtimes but refuse __TIMESTAMP__, \
     include-presence builtins, macro includes, token pasting, escaped identifiers, non-once \
     pragmas, target-specific attributes and inline assembly; analyze standard phase-2 line \
@@ -108,6 +110,11 @@ pub struct NativeCompilePlan {
     pub debug_info: bool,
     /// Absolute canonical source path.
     pub source: String,
+    /// Exact resolved `-include`/`-imacros` files in original argv order,
+    /// including duplicates. The original argv retains each option's kind;
+    /// only the compiler determines its processing order. Every file must be
+    /// present at this path, without falling back to another include root.
+    pub forced_headers: Vec<String>,
     /// Absolute destination, which must be absent.
     pub output: String,
     /// Canonical destination directory.
@@ -492,6 +499,7 @@ pub fn plan_native_compile(
     let mut selected_target = false;
     let mut debug_info = false;
     let mut source = None;
+    let mut forced_headers = Vec::new();
     let mut output = None;
     let mut roots = BTreeSet::from([request.cwd.to_owned()]);
     let mut args = request.argv[1..].iter();
@@ -544,6 +552,29 @@ pub fn plan_native_compile(
                 ))?;
                 roots.insert(resolve(request.cwd, operand)?);
             }
+            "-include" | "-imacros" => {
+                let operand = args.next().ok_or(NativeCompileRefusal::Invocation(
+                    "missing forced header operand",
+                ))?;
+                // Clang represents these options as quoted preprocessor
+                // directives. Do not let operand syntax select a different
+                // header from the exact file that the live scanner validates.
+                if operand.contains(['"', '\\']) {
+                    return Err(NativeCompileRefusal::Path(operand.clone()));
+                }
+                let header = resolve(request.cwd, operand)?;
+                if header == request.cwd
+                    || header == TOOLCHAIN
+                    || DATA_ROOTS.contains(&header.as_str())
+                {
+                    return Err(NativeCompileRefusal::Path(header));
+                }
+                let (parent, _) = header
+                    .rsplit_once('/')
+                    .ok_or_else(|| NativeCompileRefusal::Path(header.clone()))?;
+                roots.insert(parent.to_owned());
+                forced_headers.push(header);
+            }
             "-D" | "-U" => {
                 if args.next().is_none_or(|value| !macro_argument(value)) {
                     return Err(NativeCompileRefusal::Invocation("invalid macro argument"));
@@ -590,7 +621,11 @@ pub fn plan_native_compile(
     let output = output.ok_or(NativeCompileRefusal::Invocation(
         "explicit output is required",
     ))?;
-    if !within(&output, TARGET) || !output.ends_with(".o") || output == source {
+    if !within(&output, TARGET)
+        || !output.ends_with(".o")
+        || output == source
+        || forced_headers.contains(&output)
+    {
         return Err(NativeCompileRefusal::Path(output));
     }
     let (output_dir, output_name) = output
@@ -624,6 +659,7 @@ pub fn plan_native_compile(
         language,
         debug_info,
         source,
+        forced_headers,
         output_dir: output_dir.to_owned(),
         output_name: output_name.to_owned(),
         output,
@@ -682,6 +718,17 @@ fn validate_inputs(
     if !files.contains(plan.source.as_str()) {
         return Err(facts(
             "the exact source is missing from the retained input tree",
+        ));
+    }
+    if plan
+        .forced_headers
+        .iter()
+        .any(|header| !files.contains(header.as_str()))
+    {
+        // A bare -include config.h may otherwise resolve through -I when
+        // absent from cwd. That search is outside this exact-file contract.
+        return Err(facts(
+            "an exact forced header is missing from the retained ordinary files",
         ));
     }
     let mut directories = BTreeMap::new();
@@ -887,6 +934,9 @@ pub fn native_compile_key(
     invocation
         .str(NATIVE_COMPILE_PROFILE)
         .seq(&plan.argv, |encoder, value| {
+            encoder.str(value);
+        })
+        .seq(&plan.forced_headers, |encoder, value| {
             encoder.str(value);
         })
         .seq(&plan.include_roots, |encoder, value| {
@@ -1128,6 +1178,208 @@ mod tests {
             &compute("rabs.native-compile.test-runtime.v1", b"runtime"),
             &metadata(inputs),
         )
+    }
+
+    fn with_forced_headers(options: &[&str]) -> NativeCompilePlan {
+        let mut command = args();
+        command.extend(options.iter().map(|value| (*value).to_owned()));
+        plan_native_compile(NativeCompileRequest {
+            argv: &command,
+            cwd: CWD,
+            env: &env(),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn forced_headers_retain_exact_argv_order_duplicates_and_capture_parents() {
+        let options = [
+            "-include",
+            "include/header.h",
+            "-imacros",
+            "/__rabs/toolchain/include/config.h",
+            "-include",
+            "./include/header.h",
+            "-imacros",
+            "/__rabs/out/cargo/generated/config.h",
+            "-include",
+            "include config/forced header.h",
+        ];
+        let plan = with_forced_headers(&options);
+        let mut command = args();
+        command.extend(options.map(str::to_owned));
+        assert_eq!(plan.argv, command);
+        assert_eq!(
+            plan.forced_headers,
+            [
+                format!("{CWD}/include/header.h"),
+                "/__rabs/toolchain/include/config.h".into(),
+                format!("{CWD}/include/header.h"),
+                format!("{GENERATED}/config.h"),
+                format!("{CWD}/include config/forced header.h"),
+            ]
+        );
+        assert!(plan.include_roots.contains(&CWD.to_owned()));
+        assert!(plan.include_roots.contains(&format!("{CWD}/include")));
+        assert!(plan.include_roots.contains(&GENERATED.to_owned()));
+        assert!(
+            plan.include_roots
+                .contains(&format!("{CWD}/include config"))
+        );
+        assert!(
+            plan.include_roots
+                .contains(&"/__rabs/toolchain/include".to_owned())
+        );
+    }
+
+    #[test]
+    fn forced_header_operands_refuse_ambient_paths_roots_and_output_aliases() {
+        for flag in ["-include", "-imacros"] {
+            for operand in [
+                "",
+                ".",
+                "./",
+                CWD,
+                "/__rabs/workspace",
+                "/__rabs/cargo-home",
+                "/__rabs/out/cargo",
+                "/__rabs/toolchain",
+                "/usr/include/config.h",
+                "/__rabs/workspace-other/config.h",
+                "../config.h",
+                "include/../config.h",
+                "/__rabs/workspace/include/../config.h",
+                "include//config.h",
+                "include/",
+                "include/config\n.h",
+                "include/quote\".h",
+                "include/config.h\" /*",
+                "include\\config.h",
+                "@arguments.rsp",
+                "$SYSROOT/config.h",
+                "=config.h",
+                "-",
+                OUTPUT,
+            ] {
+                let mut command = args();
+                command.extend([flag.to_owned(), operand.to_owned()]);
+                assert!(
+                    plan_native_compile(NativeCompileRequest {
+                        argv: &command,
+                        cwd: CWD,
+                        env: &env(),
+                    })
+                    .is_err(),
+                    "admitted {flag} {operand:?}"
+                );
+            }
+            let mut command = args();
+            command.extend([flag.into(), "./object.o".into()]);
+            assert!(
+                plan_native_compile(NativeCompileRequest {
+                    argv: &command,
+                    cwd: "/__rabs/out/cargo/native",
+                    env: &env(),
+                })
+                .is_err(),
+                "relative forced input aliases the fresh object"
+            );
+        }
+        for unsupported in ["-includeconfig.h", "-imacrosconfig.h", "-include-pch"] {
+            let mut command = args();
+            command.extend([unsupported.into(), "include/header.h".into()]);
+            assert!(
+                plan_native_compile(NativeCompileRequest {
+                    argv: &command,
+                    cwd: CWD,
+                    env: &env(),
+                })
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn forced_headers_require_exact_ordinary_files_not_search_fallbacks_or_directories() {
+        for flag in ["-include", "-imacros"] {
+            let present = with_forced_headers(&[flag, "include/header.h"]);
+            keyed(&present, &inputs(), &negatives()).unwrap();
+
+            // The declared -I include root contains header.h, but the exact
+            // cwd-relative forced operand does not. Do not silently search.
+            let search_fallback = with_forced_headers(&[flag, "header.h"]);
+            assert!(keyed(&search_fallback, &inputs(), &negatives()).is_err());
+            let directory_operand = with_forced_headers(&[flag, "include"]);
+            assert!(keyed(&directory_operand, &inputs(), &negatives()).is_err());
+            let absent_generated =
+                with_forced_headers(&[flag, "/__rabs/out/cargo/generated/config.h"]);
+            assert!(keyed(&absent_generated, &inputs(), &negatives()).is_err());
+
+            // This is otherwise a complete, valid empty directory inventory;
+            // the missing forced file itself must prevent a semantic key.
+            let mut missing = inputs();
+            missing.inputs.pop();
+            missing.directory_enumerations[1].entries.clear();
+            assert!(keyed(&present, &missing, &negatives()).is_err());
+            for kind in [InputFileType::Symlink, InputFileType::Directory] {
+                let mut non_file = inputs();
+                non_file.inputs[1].file_type = kind;
+                assert!(keyed(&present, &non_file, &negatives()).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn forced_header_options_contents_and_raw_spelling_are_keyed_without_reordering() {
+        let mut retained = inputs();
+        retained.inputs.push(file(
+            &format!("{CWD}/macros.h"),
+            b"#define CONFIGURED_VALUE 17\n",
+        ));
+        retained.directory_enumerations[0]
+            .entries
+            .insert(1, RawBytes::from("macros.h"));
+        let plan = with_forced_headers(&["-include", "include/header.h", "-imacros", "macros.h"]);
+        let base = keyed(&plan, &retained, &negatives()).unwrap();
+        for options in [
+            vec!["-imacros", "macros.h", "-include", "include/header.h"],
+            vec!["-imacros", "include/header.h", "-imacros", "macros.h"],
+            vec!["-include", "./include/header.h", "-imacros", "macros.h"],
+            vec![
+                "-include",
+                "include/header.h",
+                "-imacros",
+                "macros.h",
+                "-include",
+                "include/header.h",
+            ],
+        ] {
+            let changed = with_forced_headers(&options);
+            assert_ne!(
+                base.action_key,
+                keyed(&changed, &retained, &negatives()).unwrap().action_key,
+                "original option kinds, order, repetition and spellings are semantic inputs"
+            );
+        }
+        let mut changed = retained.clone();
+        changed.inputs[2] = file(&format!("{CWD}/macros.h"), b"#define CONFIGURED_VALUE 31\n");
+        assert_ne!(
+            base.action_key,
+            keyed(&plan, &changed, &negatives()).unwrap().action_key
+        );
+        for headers in [
+            Vec::new(),
+            vec![plan.forced_headers[0].clone()],
+            vec![plan.source.clone(), plan.forced_headers[1].clone()],
+            plan.forced_headers.iter().rev().cloned().collect(),
+        ] {
+            let mut forged = plan.clone();
+            forged.forced_headers = headers;
+            assert!(
+                keyed(&forged, &retained, &negatives()).is_err(),
+                "a field edit cannot change which source trees the original argv validates"
+            );
+        }
     }
 
     #[test]

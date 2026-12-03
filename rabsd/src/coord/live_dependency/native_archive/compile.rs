@@ -174,7 +174,17 @@ fn validate_sources(
             reject_indirect_tokens(arg[2..].as_bytes(), true).map_err(error)?;
         }
     }
-    let mut todo = vec![plan.source.clone()];
+    // Forced includes and macro-only headers are real translation inputs even
+    // when the primary source has no #include. Require the exact cwd-resolved
+    // or canonical file; a same-named file found only through -I must not stand
+    // in for that witnessed path in this bounded profile.
+    for header in &plan.forced_headers {
+        if !files.contains_key(header) {
+            return Err(error("forced header is not in captured inventory"));
+        }
+    }
+    let mut todo = plan.forced_headers.clone();
+    todo.push(plan.source.clone());
     let mut visited = BTreeSet::new();
     while let Some(path) = todo.pop() {
         if !visited.insert(path.clone()) {
@@ -650,15 +660,30 @@ mod tests {
                 env: &original.env,
             })
             .unwrap();
-            Arc::new(
-                PreparedArchive::prepare_compile(
-                    plan,
-                    Arc::clone(&self.paths),
-                    &AtomicBool::new(false),
-                    Arc::new(AtomicBool::new(false)),
-                )
-                .unwrap(),
+            self.prepare(plan).unwrap()
+        }
+
+        fn prepare(&self, plan: NativeCompilePlan) -> Result<Arc<PreparedArchive>, String> {
+            PreparedArchive::prepare_compile(
+                plan,
+                Arc::clone(&self.paths),
+                &AtomicBool::new(false),
+                Arc::new(AtomicBool::new(false)),
             )
+            .map(Arc::new)
+        }
+
+        fn with_forced_headers(&self, headers: &[(&str, &str)]) -> NativeCompilePlan {
+            let mut plan = self.plan();
+            for (flag, header) in headers {
+                plan.argv.extend([(*flag).to_owned(), (*header).to_owned()]);
+            }
+            plan_native_compile(NativeCompileRequest {
+                argv: &plan.argv,
+                cwd: &plan.cwd,
+                env: &plan.env,
+            })
+            .unwrap()
         }
     }
 
@@ -901,6 +926,87 @@ mod tests {
                 )
                 .is_err(),
                 "spliced transitive input must retain source admission"
+            );
+        }
+    }
+
+    #[test]
+    fn native_compile_forced_headers_capture_generated_and_transitive_inputs() {
+        let fixture = InventoryFixture::new();
+        let generated = "/__rabs/out/cargo/generated";
+        std::fs::create_dir(fixture.path(generated)).unwrap();
+        let config = "/__rabs/out/cargo/generated/config.h";
+        let detail = "/__rabs/out/cargo/generated/detail.h";
+        let macros = "/__rabs/workspace/macros.h";
+        fixture.write(SOURCE, b"int answer(void) { return CONFIG + FACTOR; }\n");
+        fixture.write(config, b"#include \"detail.h\"\n#define CONFIG DETAIL\n");
+        fixture.write(detail, b"#define DETAIL 40\n");
+        fixture.write(macros, b"#define FACTOR 2\n");
+        let plan = fixture.with_forced_headers(&[("-include", config), ("-imacros", "macros.h")]);
+        let first = fixture.prepare(plan.clone()).unwrap();
+        assert_eq!(
+            first.plan.argv, plan.argv,
+            "preserve compiler flag ordering"
+        );
+        for path in [config, detail, macros] {
+            assert!(
+                first
+                    .inputs
+                    .inputs
+                    .iter()
+                    .any(|input| input.virtual_path.as_bytes() == path.as_bytes()),
+                "forced translation input was not captured: {path}"
+            );
+        }
+        assert!(
+            first
+                .compile
+                .as_ref()
+                .unwrap()
+                .directory_paths()
+                .iter()
+                .any(|path| path == generated)
+        );
+
+        fixture.write(detail, b"#define DETAIL 15\n");
+        assert!(first.verify(true).is_err());
+        let changed_header = fixture.prepare(plan.clone()).unwrap();
+        assert_ne!(first.key.action_key, changed_header.key.action_key);
+        fixture.write(macros, b"#define FACTOR 5\n");
+        assert!(changed_header.verify(true).is_err());
+        assert_ne!(
+            changed_header.key.action_key,
+            fixture.prepare(plan.clone()).unwrap().key.action_key
+        );
+
+        // Only a forced header reaches this file. Its own indirect inputs
+        // must be refused just as they are for source-written includes.
+        fixture.write(detail, b"#pragma GCC dependency \"outside-capture\"\n");
+        assert!(fixture.prepare(plan).is_err());
+    }
+
+    #[test]
+    fn native_compile_forced_headers_require_exact_files_and_check_macro_only_inputs() {
+        for flag in ["-include", "-imacros"] {
+            let fixture = InventoryFixture::new();
+            fixture.write("/__rabs/workspace/include/config.h", b"#define CONFIG 42\n");
+            let plan = fixture.with_forced_headers(&[(flag, "config.h")]);
+            let reason = fixture.prepare(plan.clone()).unwrap_err();
+            assert!(
+                reason.contains("forced header is not in captured inventory"),
+                "{reason}"
+            );
+
+            fixture.write("/__rabs/workspace/config.h", b"#define CONFIG 17\n");
+            let admitted = fixture.prepare(plan.clone()).unwrap();
+            fixture.write(
+                "/__rabs/workspace/config.h",
+                b"#define CONFIG __TIMESTAMP__\n",
+            );
+            assert!(admitted.verify(true).is_err());
+            assert!(
+                fixture.prepare(plan).is_err(),
+                "macro-only forced inputs require the same source policy"
             );
         }
     }

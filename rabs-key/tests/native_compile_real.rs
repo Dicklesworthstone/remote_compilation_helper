@@ -16,8 +16,8 @@ use std::time::{Duration, UNIX_EPOCH};
 use rabs_key::native_compile::source::literal_includes;
 use rabs_key::native_compile::{
     DOMAIN_NATIVE_COMPILE_TOOLCHAIN, NativeCompileInputMetadata, NativeCompileKey,
-    NativeCompileLanguage, NativeCompilePlan, NativeCompileRequest, native_compile_key,
-    plan_native_compile,
+    NativeCompileLanguage, NativeCompilePlan, NativeCompileRefusal, NativeCompileRequest,
+    native_compile_key, plan_native_compile,
 };
 use rabs_key::typed_digest::compute;
 use rabs_protocol::input_evidence::{
@@ -28,6 +28,7 @@ use rabs_protocol::raw_bytes::RawBytes;
 use rabs_protocol::result_identity::{ObjectId, TypedDigest};
 
 const CWD: &str = "/__rabs/workspace/native";
+const OUTPUT_DIR: &str = "/__rabs/out/cargo/native";
 const OUTPUT: &str = "/__rabs/out/cargo/native/object.o";
 
 struct Fixture {
@@ -136,25 +137,61 @@ impl Fixture {
         .unwrap()
     }
 
-    fn key(&self, plan: &NativeCompilePlan) -> NativeCompileKey {
+    fn plan_with_headers(&self, arguments: &[&str]) -> NativeCompilePlan {
+        let mut plan = self.plan(2, "1700000000");
+        plan.argv
+            .splice(1..1, arguments.iter().map(|value| (*value).to_owned()));
+        plan_native_compile(NativeCompileRequest {
+            argv: &plan.argv,
+            cwd: &plan.cwd,
+            env: &plan.env,
+        })
+        .unwrap()
+    }
+
+    fn physical(&self, visible: &str) -> PathBuf {
+        for (prefix, backing) in [
+            (CWD, self.source.clone()),
+            (OUTPUT_DIR, self.owner.path().join("output")),
+        ] {
+            if let Ok(relative) = Path::new(visible).strip_prefix(prefix) {
+                return backing.join(relative);
+            }
+        }
+        panic!("fixture cannot translate unowned path {visible}");
+    }
+
+    fn key(&self, plan: &NativeCompilePlan) -> Result<NativeCompileKey, NativeCompileRefusal> {
         let mut inputs = ActionInputManifest {
             schema_version: INPUT_EVIDENCE_SCHEMA_VERSION,
             ..ActionInputManifest::default()
         };
         let mut metadata = Vec::new();
-        inventory(&self.source, CWD, &mut inputs, &mut metadata);
         let mut negatives = NegativeDependencySet {
             schema_version: INPUT_EVIDENCE_SCHEMA_VERSION,
             entries: vec![NegativeDependency::MissingPath {
                 virtual_path: RawBytes::from(OUTPUT),
             }],
         };
+        let mut captured = Vec::<PathBuf>::new();
         for root in &plan.include_roots {
-            let relative = root.strip_prefix(CWD).unwrap().trim_start_matches('/');
-            if !self.source.join(relative).exists() {
-                negatives.entries.push(NegativeDependency::MissingPath {
-                    virtual_path: RawBytes::from(root.as_str()),
-                });
+            let physical = self.physical(root);
+            match fs::symlink_metadata(&physical) {
+                Ok(_) => {
+                    if !captured
+                        .iter()
+                        .any(|parent| Path::new(root).starts_with(parent))
+                    {
+                        inventory(&physical, root, &mut inputs, &mut metadata);
+                        captured.push(PathBuf::from(root));
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    negatives.entries.push(NegativeDependency::MissingPath {
+                        virtual_path: RawBytes::from(root.as_str()),
+                    });
+                }
+                Err(error) => panic!("inspect fixture input {root}: {error}"),
             }
         }
         native_compile_key(
@@ -168,7 +205,6 @@ impl Fixture {
             ),
             &metadata,
         )
-        .unwrap()
     }
 
     fn plan_with_flags(&self, flags: &[&str]) -> NativeCompilePlan {
@@ -188,15 +224,7 @@ impl Fixture {
         self.compile_plan(&plan)
     }
 
-    fn compile_plan(&mut self, plan: &NativeCompilePlan) -> Compilation {
-        let key = self.key(plan);
-        let destination = self.owner.path().join("output/object.o");
-        assert!(
-            !destination.exists(),
-            "each compile starts with absent output"
-        );
-        let mut expected_paths = fixture_paths(self.owner.path());
-        expected_paths.insert(destination.clone());
+    fn compiler_command(&self, plan: &NativeCompilePlan) -> Command {
         let mut command = Command::new(&self.compiler);
         command
             .current_dir(&self.source)
@@ -205,13 +233,25 @@ impl Fixture {
             .env("PATH", "/usr/bin:/bin")
             .stdin(Stdio::null());
         for argument in &plan.argv[1..] {
-            if argument == OUTPUT {
-                command.arg(&destination);
+            if Path::new(argument).starts_with(CWD) || Path::new(argument).starts_with(OUTPUT_DIR) {
+                command.arg(self.physical(argument));
             } else {
                 command.arg(argument);
             }
         }
-        let output = checked(&mut command);
+        command
+    }
+
+    fn compile_plan(&mut self, plan: &NativeCompilePlan) -> Compilation {
+        let key = self.key(plan).unwrap();
+        let destination = self.physical(OUTPUT);
+        assert!(
+            !destination.exists(),
+            "each compile starts with absent output"
+        );
+        let mut expected_paths = fixture_paths(self.owner.path());
+        expected_paths.insert(destination.clone());
+        let output = checked(&mut self.compiler_command(plan));
         assert_eq!(
             fixture_paths(self.owner.path()),
             expected_paths,
@@ -692,6 +732,190 @@ fn real_c_and_cxx_header_macro_and_new_precedence_inputs_change_keys_and_objects
         assert_ne!(preferred.key.action_key, empty_root.key.action_key);
         assert_ne!(preferred.object, empty_root.object);
         fixture.assert_answer(&preferred, 45);
+    }
+}
+
+#[test]
+fn real_c_and_cxx_forced_macro_and_include_order_remain_exact_inputs() {
+    for (compiler, language) in compilers() {
+        let mut fixture = Fixture::new(&compiler, language);
+        fixture.write(
+            "macros.h",
+            "#define MACRO_VALUE 10\n#include \"macro_leaf.h\"\nstruct DiscardedDeclaration { int unused; };\n",
+        );
+        fixture.write("macro_leaf.h", "#define MACRO_LEAF 3\n");
+        fixture.write("include_leaf.h", "#define INCLUDE_LEAF 5\n");
+        let config = |selected| {
+            format!(
+                "#if MACRO_VALUE != 10\n#error macro inputs must run before included declarations\n#endif\n#include \"include_leaf.h\"\n#undef SELECTED\n#define SELECTED {selected}\n"
+            )
+        };
+        fixture.write("config.h", &config(7));
+        fixture.write("override.h", "#undef SELECTED\n#define SELECTED 13\n");
+        let linkage = match language {
+            NativeCompileLanguage::C => "",
+            NativeCompileLanguage::Cxx => "extern \"C\" ",
+        };
+        fixture.write(
+            fixture.filename(),
+            &format!(
+                "struct DiscardedDeclaration {{ int ordinary; }};\n{linkage}int native_answer(void) {{ return MACRO_VALUE + MACRO_LEAF + INCLUDE_LEAF + SELECTED + OFFSET; }}\n"
+            ),
+        );
+
+        // -imacros executes before all -include operands even when it follows
+        // them in argv. Its declaration output must be discarded, or the real
+        // compiler rejects the repeated struct in the primary source.
+        let original = fixture.plan_with_headers(&[
+            "-include",
+            "config.h",
+            "-include",
+            "override.h",
+            "-imacros",
+            "macros.h",
+        ]);
+        assert_eq!(
+            original.forced_headers,
+            vec![
+                format!("{CWD}/config.h"),
+                format!("{CWD}/override.h"),
+                format!("{CWD}/macros.h"),
+            ]
+        );
+        let first = fixture.compile_plan(&original);
+        fixture.assert_answer(&first, 33);
+
+        let macros_first = fixture.plan_with_headers(&[
+            "-imacros",
+            "macros.h",
+            "-include",
+            "config.h",
+            "-include",
+            "override.h",
+        ]);
+        let equivalent = fixture.compile_plan(&macros_first);
+        assert_ne!(first.key.action_key, equivalent.key.action_key);
+        assert_eq!(first.object, equivalent.object);
+        assert_eq!(first.output.stdout, equivalent.output.stdout);
+        assert_eq!(first.output.stderr, equivalent.output.stderr);
+        fixture.assert_answer(&equivalent, 33);
+
+        // -include order itself is significant and must never be rebuilt
+        // from the sorted set of captured parent directories.
+        let reversed = fixture.plan_with_headers(&[
+            "-imacros",
+            "macros.h",
+            "-include",
+            "override.h",
+            "-include",
+            "config.h",
+        ]);
+        let reordered = fixture.compile_plan(&reversed);
+        assert_ne!(equivalent.key.action_key, reordered.key.action_key);
+        assert_ne!(equivalent.object, reordered.object);
+        fixture.assert_answer(&reordered, 27);
+
+        fixture.write("macro_leaf.h", "#define MACRO_LEAF 4\n");
+        let macro_edit = fixture.compile_plan(&reversed);
+        assert_ne!(reordered.key.action_key, macro_edit.key.action_key);
+        assert_ne!(reordered.object, macro_edit.object);
+        fixture.assert_answer(&macro_edit, 28);
+
+        fixture.write("include_leaf.h", "#define INCLUDE_LEAF 9\n");
+        let nested_edit = fixture.compile_plan(&reversed);
+        assert_ne!(macro_edit.key.action_key, nested_edit.key.action_key);
+        assert_ne!(macro_edit.object, nested_edit.object);
+        fixture.assert_answer(&nested_edit, 32);
+
+        fixture.write("config.h", &config(11));
+        let config_edit = fixture.compile_plan(&reversed);
+        assert_ne!(nested_edit.key.action_key, config_edit.key.action_key);
+        assert_ne!(nested_edit.object, config_edit.object);
+        fixture.assert_answer(&config_edit, 36);
+    }
+}
+
+#[test]
+fn real_c_and_cxx_forced_generated_header_trees_participate_in_keys() {
+    const GENERATED: &str = "/__rabs/out/cargo/native/generated/config.h";
+    for (compiler, language) in compilers() {
+        let mut fixture = Fixture::new(&compiler, language);
+        let header = fixture.physical(GENERATED);
+        let nested = header.parent().unwrap().join("nested.h");
+        fs::create_dir_all(header.parent().unwrap()).unwrap();
+        fs::write(&header, b"#include \"nested.h\"\n").unwrap();
+        fs::write(&nested, b"#define GENERATED_VALUE 13\n").unwrap();
+        let linkage = match language {
+            NativeCompileLanguage::C => "",
+            NativeCompileLanguage::Cxx => "extern \"C\" ",
+        };
+        fixture.write(
+            fixture.filename(),
+            &format!("{linkage}int native_answer(void) {{ return GENERATED_VALUE + OFFSET; }}\n"),
+        );
+        let plan = fixture.plan_with_headers(&["-include", GENERATED]);
+        assert_eq!(plan.forced_headers, vec![GENERATED.to_owned()]);
+        assert!(
+            plan.include_roots
+                .contains(&format!("{OUTPUT_DIR}/generated"))
+        );
+        let first = fixture.compile_plan(&plan);
+        fixture.assert_answer(&first, 15);
+
+        fs::write(&nested, b"#define GENERATED_VALUE 29\n").unwrap();
+        let nested_edit = fixture.compile_plan(&plan);
+        assert_ne!(first.key.action_key, nested_edit.key.action_key);
+        assert_ne!(first.object, nested_edit.object);
+        fixture.assert_answer(&nested_edit, 31);
+
+        fs::write(
+            &header,
+            b"#include \"nested.h\"\n#undef GENERATED_VALUE\n#define GENERATED_VALUE 41\n",
+        )
+        .unwrap();
+        let generated_edit = fixture.compile_plan(&plan);
+        assert_ne!(nested_edit.key.action_key, generated_edit.key.action_key);
+        assert_ne!(nested_edit.object, generated_edit.object);
+        fixture.assert_answer(&generated_edit, 43);
+    }
+}
+
+#[test]
+fn real_forced_header_search_falls_back_when_the_exact_cwd_operand_is_absent() {
+    for (compiler, language) in compilers() {
+        let mut fixture = Fixture::new(&compiler, language);
+        fixture.write("late/search-only.h", "#define SEARCHED_VALUE 41\n");
+        let linkage = match language {
+            NativeCompileLanguage::C => "",
+            NativeCompileLanguage::Cxx => "extern \"C\" ",
+        };
+        fixture.write(
+            fixture.filename(),
+            &format!("{linkage}int native_answer(void) {{ return SEARCHED_VALUE + OFFSET; }}\n"),
+        );
+        let plan = fixture.plan_with_headers(&["-include", "search-only.h"]);
+        assert_eq!(plan.forced_headers, vec![format!("{CWD}/search-only.h")]);
+        assert!(!fixture.source.join("search-only.h").exists());
+        assert!(
+            fixture.key(&plan).is_err(),
+            "a same-basename -I candidate is not the declared forced-header fact"
+        );
+
+        // The untouched real compiler legitimately searches -I after the
+        // missing cwd operand. That invocation belongs on the stock path.
+        checked(&mut fixture.compiler_command(&plan));
+        let stock = fs::read(fixture.physical(OUTPUT)).unwrap();
+        assert!(stock.starts_with(b"\x7fELF"));
+        fs::rename(
+            fixture.physical(OUTPUT),
+            fixture.owner.path().join("stock-search.o"),
+        )
+        .unwrap();
+
+        fixture.write("search-only.h", "#define SEARCHED_VALUE 17\n");
+        let now_present = fixture.compile_plan(&plan);
+        assert_ne!(stock, now_present.object);
+        fixture.assert_answer(&now_present, 19);
     }
 }
 

@@ -2107,6 +2107,18 @@ no-debug compilations also retain timestamp-neutral reuse under the bounded
 source policy. Timestamp binding protects captured compiler variants and does
 not imply that every supported compiler writes timestamps into its objects.
 
+Forced configuration headers are supported with separate `-include FILE` and
+`-imacros FILE` arguments. Each operand must name an existing ordinary file at
+an absolute canonical path or an unambiguous path relative to the compiler's
+working directory. This includes generated headers under `/__rabs/out/cargo`.
+The complete parent tree and every transitively included header undergo the
+same capture and source checks as the primary translation unit. The original
+arguments remain in order; the compiler applies its own macro-only versus
+ordinary forced-include semantics. If the resolved file is absent, admission
+refuses even when an include search could find another file with the same name,
+and the original compiler invocation remains available. Debug actions also bind
+the captured modification times of these forced and transitive headers.
+
 Before publishing a cold result, the coordinator independently executes the
 exact captured compiler with retained source, SDK and runtime bytes in the
 closed compiler namespace. It compares the complete ordinary non-LTO ELF
