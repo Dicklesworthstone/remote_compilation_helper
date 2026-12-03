@@ -23,14 +23,8 @@ pub fn reject_indirect_tokens(
     bytes: &[u8],
     attribute_tokens: bool,
 ) -> Result<(), NativeCompileRefusal> {
-    if bytes.contains(&b'\\') {
-        return Err(error("operand needs unsupported escaped tokens"));
-    }
-    reject_tokens(bytes, attribute_tokens)
-}
-
-fn reject_tokens(bytes: &[u8], attribute_tokens: bool) -> Result<(), NativeCompileRefusal> {
     if !bytes.is_ascii()
+        || bytes.contains(&b'\\')
         || bytes.contains(&0)
         || bytes
             .windows(2)
@@ -57,8 +51,13 @@ fn reject_tokens(bytes: &[u8], attribute_tokens: bool) -> Result<(), NativeCompi
     Ok(())
 }
 
-fn splice_lines(bytes: &[u8]) -> Result<Vec<u8>, NativeCompileRefusal> {
+/// Analyze translation-phase line splicing without changing retained inputs.
+/// Splicing precedes both comment recognition and identifier recognition: a
+/// forbidden builtin or directive split across physical lines is still one
+/// token, and a continued line comment still hides the following physical line.
+fn logical_source(bytes: &[u8]) -> Result<Vec<u8>, NativeCompileRefusal> {
     if !bytes.is_ascii()
+        || bytes.windows(2).any(|pair| pair == b"??")
         || bytes.iter().enumerate().any(|(index, byte)| {
             (*byte < 32 && !matches!(*byte, b'\t' | b'\n' | b'\r'))
                 || (*byte == b'\r' && bytes.get(index + 1) != Some(&b'\n'))
@@ -66,155 +65,229 @@ fn splice_lines(bytes: &[u8]) -> Result<Vec<u8>, NativeCompileRefusal> {
         })
     {
         return Err(error(
-            "source contains unsupported preprocessing control characters",
+            "source contains unsupported encoding, trigraphs or preprocessing control characters",
         ));
     }
-    // C phase 2 precedes both token recognition and comment removal. In
-    // particular, a continued // comment consumes the next physical line.
-    let mut joined = Vec::with_capacity(bytes.len());
+    let mut logical = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
-        if bytes[index] == b'\\' {
-            if bytes.get(index + 1) == Some(&b'\n') {
-                index += 2;
-                continue;
-            }
-            if bytes[index + 1..].starts_with(b"\r\n") {
-                index += 3;
-                continue;
-            }
-            let mut following = index + 1;
-            while bytes
-                .get(following)
-                .is_some_and(|byte| matches!(*byte, b' ' | b'\t'))
+        if bytes[index..].starts_with(b"\\\n") {
+            index += 2;
+        } else if bytes[index..].starts_with(b"\\\r\n") {
+            index += 3;
+        } else {
+            logical.push(bytes[index]);
+            index += 1;
+        }
+    }
+    // Clang accepts horizontal whitespace before an escaped newline as an
+    // extension. Do not approximate that extension or re-splice across an
+    // already consumed physical-line boundary: refuse either ambiguity before
+    // comments or literals can hide it from the token checks.
+    for (index, byte) in logical.iter().enumerate() {
+        if *byte == b'\\' {
+            let mut next = index + 1;
+            while logical
+                .get(next)
+                .is_some_and(|byte| matches!(byte, b' ' | b'\t'))
             {
-                following += 1;
+                next += 1;
             }
-            if following != index + 1
-                && bytes
-                    .get(following)
-                    .is_some_and(|byte| matches!(*byte, b'\n' | b'\r'))
+            if logical
+                .get(next)
+                .is_some_and(|byte| matches!(byte, b'\n' | b'\r'))
             {
-                // Clang also splices whitespace-separated continuations as
-                // an extension, even in comments. Never interpret those as
-                // an ordinary backslash followed by a new directive.
-                return Err(error("whitespace-separated source continuation"));
+                return Err(error("ambiguous escaped source newline"));
             }
         }
-        joined.push(bytes[index]);
-        index += 1;
     }
-    Ok(joined)
+    Ok(logical)
 }
 
-fn literal_escape_end(bytes: &[u8], index: usize) -> Result<usize, NativeCompileRefusal> {
-    let Some(&escaped) = bytes.get(index + 1) else {
-        return Err(error("unterminated source escape"));
-    };
+/// Return the first byte after an ordinary string/character escape. Universal
+/// escapes are admitted only here, inside a literal; they cannot construct an
+/// identifier, directive, attribute or assembler keyword.
+fn literal_escape_end(bytes: &[u8], start: usize) -> Result<usize, NativeCompileRefusal> {
+    let escaped = *bytes
+        .get(start + 1)
+        .ok_or_else(|| error("unfinished literal escape"))?;
     match escaped {
         b'\'' | b'"' | b'?' | b'\\' | b'a' | b'b' | b'f' | b'n' | b'r' | b't' | b'v' => {
-            Ok(index + 2)
+            Ok(start + 2)
         }
         b'0'..=b'7' => {
-            let mut end = index + 2;
-            while end < index + 4
+            let mut end = start + 2;
+            while end < start + 4
                 && bytes
                     .get(end)
-                    .is_some_and(|byte| matches!(*byte, b'0'..=b'7'))
+                    .is_some_and(|byte| matches!(byte, b'0'..=b'7'))
             {
                 end += 1;
             }
             Ok(end)
         }
         b'x' => {
-            let mut end = index + 2;
+            let mut end = start + 2;
             while bytes.get(end).is_some_and(u8::is_ascii_hexdigit) {
                 end += 1;
             }
-            if end == index + 2 {
-                return Err(error("source hex escape has no digits"));
+            if end == start + 2 {
+                Err(error("hexadecimal literal escape has no digits"))
+            } else {
+                Ok(end)
             }
-            Ok(end)
         }
-        // Universal character names remain outside the supported syntax,
-        // including inside literals. No escape can create an identifier.
-        _ => Err(error("unsupported source literal escape")),
+        b'u' | b'U' => {
+            let end = start + 2 + if escaped == b'u' { 4 } else { 8 };
+            if bytes
+                .get(start + 2..end)
+                .is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit))
+            {
+                Ok(end)
+            } else {
+                Err(error("universal literal escape has incomplete digits"))
+            }
+        }
+        _ => Err(error("unsupported literal escape")),
     }
 }
 
-/// Validate one source/header and return every literal relative include name.
-///
-/// Includes in inactive preprocessor branches are deliberately returned too.
-/// This is a conservative syntax profile, not a replacement preprocessor. The
-/// caller must scan every potentially selected retained header recursively and
-/// key complete directory trees, including search misses and empty roots.
-///
-/// # Errors
-/// Ordinary string/character escapes and exact LF/CRLF line continuations are
-/// admitted. Refuses dynamic or escaping includes, unsupported directives,
-/// ambiguous token construction, and unobserved reads or time inputs.
-pub fn literal_includes(bytes: &[u8]) -> Result<Vec<String>, NativeCompileRefusal> {
-    let mut clean = splice_lines(bytes)?;
-    reject_tokens(&clean, true)?;
-    // Build the logical-line view used by preprocessing directives. A block
-    // comment is whitespace even when it spans physical lines; its embedded
-    // newline must not hide a continued directive. Quotes are tracked so an
-    // apparent comment inside a string cannot conceal a real later directive.
+/// Keep literal operands for directive parsing while masking literals and
+/// comments in a second view for token admission. Escaped quotes cannot expose
+/// a comment marker or hide a later real directive. Original source bytes are
+/// still what the caller captures, keys and passes to the compiler.
+fn lexical_views(mut clean: Vec<u8>) -> Result<(Vec<u8>, Vec<u8>), NativeCompileRefusal> {
+    let mut tokens = clean.clone();
     let mut index = 0;
-    let mut quote = None;
     while index < clean.len() {
-        if let Some(delimiter) = quote {
-            if clean[index] == b'\\' {
-                index = literal_escape_end(&clean, index)?;
-                continue;
-            }
-            if clean[index] == delimiter {
-                quote = None;
-            }
-            if clean[index] == b'\n' || clean[index] == b'\r' {
-                return Err(error("multiline literals are outside the compiler profile"));
-            }
-            index += 1;
-        } else if matches!(clean[index], b'\'' | b'"') {
-            quote = Some(clean[index]);
-            index += 1;
-        } else if clean[index..].starts_with(b"//") {
+        if clean[index..].starts_with(b"//") {
             while index < clean.len() && clean[index] != b'\n' {
-                if clean[index] == b'\\' {
-                    return Err(error("source escape is outside an ordinary literal"));
+                if clean[index] != b'\r' {
+                    clean[index] = b' ';
+                    tokens[index] = b' ';
                 }
-                clean[index] = b' ';
                 index += 1;
             }
         } else if clean[index..].starts_with(b"/*") {
             clean[index..index + 2].fill(b' ');
+            tokens[index..index + 2].fill(b' ');
             index += 2;
             let mut ended = false;
             while index < clean.len() {
-                if clean[index] == b'\\' {
-                    return Err(error("source escape is outside an ordinary literal"));
-                }
                 if clean[index..].starts_with(b"*/") {
                     clean[index..index + 2].fill(b' ');
+                    tokens[index..index + 2].fill(b' ');
                     index += 2;
                     ended = true;
                     break;
                 }
+                // A whole block comment becomes whitespace, including its
+                // embedded physical newlines. Keeping those newlines here
+                // could hide a continued directive, or manufacture one after
+                // preceding code on the same logical line.
                 clean[index] = b' ';
+                tokens[index] = b' ';
                 index += 1;
             }
             if !ended {
                 return Err(error("unterminated source comment"));
             }
-        } else if clean[index] == b'\\' {
-            return Err(error("source escape is outside an ordinary literal"));
+        } else if clean[index..].starts_with(b"R\"") {
+            return Err(error(
+                "raw string literals are outside the compiler profile",
+            ));
+        } else if (clean[index].is_ascii_digit()
+            && (index == 0
+                || (!clean[index - 1].is_ascii_alphanumeric()
+                    && !matches!(clean[index - 1], b'_' | b'$'))))
+            || (clean[index] == b'.' && clean.get(index + 1).is_some_and(u8::is_ascii_digit))
+        {
+            // Preprocessing numbers can contain apostrophes even when they
+            // are not valid numeric literals. A macro can discard such a
+            // token before the compiler validates it, so two apparent quote
+            // marks must never hide real code between macro invocations.
+            index += 1;
+            while index < clean.len() {
+                if clean[index] == b'\'' {
+                    return Err(error("numeric separators are outside the compiler profile"));
+                }
+                if clean[index..].starts_with(b"R\"") {
+                    return Err(error(
+                        "raw string literals are outside the compiler profile",
+                    ));
+                }
+                if clean[index].is_ascii_alphanumeric()
+                    || matches!(clean[index], b'_' | b'$' | b'.')
+                    || (matches!(clean[index], b'+' | b'-')
+                        && matches!(clean[index - 1], b'e' | b'E' | b'p' | b'P'))
+                {
+                    index += 1;
+                } else {
+                    break;
+                }
+            }
+        } else if matches!(clean[index], b'\'' | b'"') {
+            let delimiter = clean[index];
+            if delimiter == b'\''
+                && index > 0
+                && (clean[index - 1].is_ascii_alphanumeric() || clean[index - 1] == b'_')
+            {
+                // A C++ numeric separator is not a character-literal opener.
+                // Mistaking two separators for a pair of quotes could hide
+                // real code between them from the forbidden-token view.
+                let prefix_start = clean[..index]
+                    .iter()
+                    .rposition(|byte| !byte.is_ascii_alphanumeric() && *byte != b'_')
+                    .map_or(0, |position| position + 1);
+                if !matches!(&clean[prefix_start..index], b"L" | b"u" | b"U" | b"u8") {
+                    return Err(error("numeric separators are outside the compiler profile"));
+                }
+            }
+            tokens[index] = b' ';
+            index += 1;
+            let mut ended = false;
+            while index < clean.len() {
+                if clean[index] == delimiter {
+                    tokens[index] = b' ';
+                    index += 1;
+                    ended = true;
+                    break;
+                }
+                if matches!(clean[index], b'\n' | b'\r') {
+                    return Err(error("unspliced multiline source literal"));
+                }
+                let end = if clean[index] == b'\\' {
+                    literal_escape_end(&clean, index)?
+                } else {
+                    index + 1
+                };
+                tokens[index..end].fill(b' ');
+                index = end;
+            }
+            if !ended {
+                return Err(error("unterminated source literal"));
+            }
         } else {
             index += 1;
         }
     }
-    if quote.is_some() {
-        return Err(error("unterminated source literal"));
-    }
+    Ok((clean, tokens))
+}
+
+/// Validate one source/header and return every literal relative include name.
+///
+/// Includes in inactive preprocessor branches are deliberately returned too.
+/// Ordinary literal escapes and LF/CRLF line-spliced macros are supported.
+/// This is a conservative syntax profile, not a replacement preprocessor. The
+/// caller must scan every potentially selected retained header recursively and
+/// key complete directory trees, including search misses and empty roots.
+///
+/// # Errors
+/// Refuses dynamic or escaping includes, unsupported directives, ambiguous
+/// token construction, and syntax capable of unobserved reads or time inputs.
+pub fn literal_includes(bytes: &[u8]) -> Result<Vec<String>, NativeCompileRefusal> {
+    let (clean, tokens) = lexical_views(logical_source(bytes)?)?;
+    reject_indirect_tokens(&tokens, true)?;
     let text = std::str::from_utf8(&clean).map_err(error)?;
     let mut includes = Vec::new();
     for line in text.lines() {
@@ -296,70 +369,124 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_literal_escapes_preserve_quotes_and_comment_boundaries() {
-        let source = r#"const char *text = "quote:\" slash:\\ newline:\n octal:\101 hex:\x42";
-const char apostrophe = '\'';
-const char backslash = '\\';
-const char controls[] = "\a\b\f\r\t\v\?\0\12\1234\x1234";
-const char *comment = "escaped quote: \" /* still a string */ // still a string";
-#include "visible.h"
+    fn ordinary_literal_escapes_and_spliced_macros_preserve_literal_include_closure() {
+        let source = br#"#inc\
+lude "nested/val\
+ue.h"
+#define ADD(a,b) \
+    ((a) + \
+     (b))
+const char *text = "line\n\"quote\"\\path\t\x41\101\u0042\U00000043";
+const char *controls = "\a\b\f\r\t\v\?\0\12\1234\x1234";
+const char *joined = "first\
+second";
+char quote = '\'';
+char slash = '\\';
+char hex = '\x41';
+char octal = '\101';
+int wide = L'\x41';
+int answer(void) { return ADD(hex, octal); }
 "#;
+        assert_eq!(literal_includes(source).unwrap(), vec!["nested/value.h"]);
+        let crlf = std::str::from_utf8(source).unwrap().replace('\n', "\r\n");
         assert_eq!(
-            literal_includes(source.as_bytes()).unwrap(),
-            vec!["visible.h"]
+            literal_includes(crlf.as_bytes()).unwrap(),
+            vec!["nested/value.h"]
         );
-        for source in [
-            r#"const char *value = "\u005f";"#,
-            r#"const char *value = "\U0000005f";"#,
-            r#"const char *value = "\N{LOW LINE}";"#,
-            r#"const char *value = "\e";"#,
-            r#"const char *value = "\x";"#,
-            r#"const char *value = "unterminated \";"#,
-            r#"int \u0061nswer;"#,
-            "int value = 1 \\ + 2;\n",
-            "/* \\u005f */ int value;\n",
-            "// \\u005f\nint value;\n",
-            "#include \"directory\\\\value.h\"\n",
-            "#include \"\\x76alue.h\"\n",
-        ] {
-            assert!(
-                literal_includes(source.as_bytes()).is_err(),
-                "admitted {source}"
-            );
-        }
+        assert!(
+            literal_includes(br#"const char *s = "__TIMESTAMP__ asm target __has_include";"#)
+                .is_ok()
+        );
+        assert!(
+            literal_includes(b"/* __TIMESTAMP__ asm target __has_include */ int value;\n").is_ok()
+        );
     }
 
     #[test]
-    fn exact_continuations_precede_directives_comments_and_token_checks() {
-        let source = "#inc\\\nlude \"nested/val\\\nue.h\"\n\
-            #define ADD(left, right) \\\n ((left) + \\\n (right))\n\
-            const char *joined = \"first\\\nsecond\";\n\
-            // continued comment \\\n#include \"hidden.h\"\n\
-            /\\\n/ another continued comment \\\n#include \"also-hidden.h\"\n\
-            /\\\n* comment *\\\n/ #include <visible.h>\n";
-        for source in [source.to_owned(), source.replace('\n', "\r\n")] {
-            assert_eq!(
-                literal_includes(source.as_bytes()).unwrap(),
-                vec!["nested/value.h", "visible.h"]
-            );
-        }
+    fn splicing_precedes_comments_and_escaped_quotes_cannot_hide_directives() {
+        assert_eq!(
+            literal_includes(b"// ordinary continued comment \\\n#include \"../not-a-read.h\"\n#include \"actual.h\"\n").unwrap(),
+            vec!["actual.h"]
+        );
+        assert_eq!(
+            literal_includes(b"/* comment *\\\n/ #include \"actual.h\"\n").unwrap(),
+            vec!["actual.h"]
+        );
+        assert_eq!(
+            literal_includes(
+                br#"/\
+/ continued comment \
+#include "hidden.h"
+/\
+* comment *\
+/ #include <actual.h>
+"#
+            )
+            .unwrap(),
+            vec!["actual.h"]
+        );
+        assert_eq!(
+            literal_includes(
+                br#"const char *s = "\"/* decoy */\"";
+#include "actual.h"
+"#
+            )
+            .unwrap(),
+            vec!["actual.h"]
+        );
         for source in [
-            "const char *value = __TIME\\\nSTAMP__;\n",
-            "#if __has_in\\\nclude(\"secret\")\n#endif\n",
-            "_Pra\\\ngma(\"GCC dependency secret\")\n",
-            "a\\\nsm(\".incbin secret\");\n",
-            "__attri\\\nbute__((target(\"arch=native\"))) int value;\n",
-            "#define JOIN(a, b) a #\\\n# b\n",
-            "%\\\n:include <secret>\n",
-            "auto value = R\\\n\"(raw)\";\n",
+            "const char *s = __TIMES\\\nTAMP__;\n",
+            "#if __has_\\\ninclude(\"outside.h\")\n#endif\n",
+            "_Pra\\\ngma(\"GCC dependency outside\")\n",
+            "__a\\\nsm__(\".incbin outside\");\n",
+            "__attri\\\nbute__((target(\"arch=native\"))) int f(void);\n",
+            "#inc\\\nlude \"../outside.h\"\n",
             "#inc\\\nlude HEADER\n",
             "#include \".\\\n./escape.h\"\n",
+            "#define JOIN(a,b) a #\\\n# b\n",
+            "#define X \\u005f\\u005fTIMESTAMP__\n",
             "int \\u00\\\n61nswer;\n",
+            "%\\\n:include <outside.h>\n",
+            "auto value = R\\\n\"(raw)\";\n",
+            "int x=1'0; const char *s=__TIMESTAMP__; int y=1'0;\n",
+            "int x=0xA'B; __asm__(\".incbin outside\"); int y=0xA'B;\n",
+            "#define IGNORE(...)\nIGNORE(1e+'0) const char *s=__TIMESTAMP__; IGNORE(1e+'0)\n",
+            "#define IGNORE(...)\nIGNORE(.1p-L'0) __asm__(\".incbin outside\"); IGNORE(.1p-L'0)\n",
         ] {
             assert!(
                 literal_includes(source.as_bytes()).is_err(),
                 "admitted {source}"
             );
+        }
+        assert!(
+            literal_includes(
+                br#"const char *s = "\"/*";
+#include "../outside.h"
+"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn unsupported_escape_shapes_and_escaped_include_names_are_refused() {
+        for source in [
+            br#"#include "nested\x2fvalue.h""#.as_slice(),
+            br#"#include "nested\\value.h""#,
+            br#"const char *s="\x";"#,
+            br#"const char *s="\u12";"#,
+            br#"const char *s="\U0012";"#,
+            br#"const char *s="\z";"#,
+            br#"const char *s="\e";"#,
+            br#"const char *s="\N{LOW LINE}";"#,
+            br#"const char *s="unterminated\";"#,
+            b"const char *s=\"unspliced\nline\";",
+            b"/* *\\ \n/ __asm__(\".incbin outside\"); /* */",
+            b"/* *\\\t\r\n/ __asm__(\".incbin outside\"); /* */",
+            b"/* *??/\n/ __asm__(\".incbin outside\"); /* */",
+            b"// ambiguous \\\\\n\nint value;\n",
+        ] {
+            assert!(literal_includes(source).is_err(), "admitted {source:?}");
         }
     }
 
@@ -385,6 +512,7 @@ const char *comment = "escaped quote: \" /* still a string */ // still a string"
         }
         for source in [
             "# /* first line\nsecond line */ include HEADER\n",
+            "# /* first line\nsecond line */ include \"../outside.h\"\n",
             "# /* first line\nsecond line */ pragma GCC dependency \"secret\"\n",
             "# /* first line\nsecond line */ embed \"secret\"\n",
             "# /* first line\nsecond line */ line 100 \"unobserved-name\"\n",

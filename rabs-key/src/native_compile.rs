@@ -43,17 +43,18 @@ pub const DOMAIN_NATIVE_COMPILE_TOOLCHAIN: &str = "rabs.native-compile.captured-
 /// refused by this profile; this digest is not authority for arbitrary sources.
 pub const DOMAIN_NATIVE_COMPILE_METADATA: &str = "rabs.native-compile.input-metadata.v1";
 /// Versioned admission and independently verified execution policy.
-pub const NATIVE_COMPILE_PROFILE: &str = "canonical-native-compile-v2: captured SDK C/C++ compiler; \
-    one source and one initially absent ordinary ELF object; exact ordered argv and complete \
+pub const NATIVE_COMPILE_PROFILE: &str = "canonical-native-compile-v3: captured SDK C/C++ compiler; \
+    one source and one initially absent ordinary ELF object; fixed Linux ELF target selection; \
+    exact ordered argv and complete \
     presented environment; SDK-only tool search and observed closed canonical loader roots; \
     C/POSIX locale and explicit SOURCE_DATE_EPOCH; no implicit system \
     include directories; complete retained ordinary source/cwd/include trees, directory \
     membership and absent roots; preserve copied input mtimes but refuse __TIMESTAMP__, \
     include-presence builtins, macro includes, token pasting, escaped identifiers, non-once \
-    pragmas, target-specific attributes and inline assembly; bounded literal-include source \
-    profile with ordinary escaped literals and preprocessing line splices analyzed before \
-    comments and directives, retaining exact original source bytes; no debug information, \
-    plugins, response files, PCH, modules, LTO, auxiliary \
+    pragmas, target-specific attributes and inline assembly; analyze standard phase-2 line \
+    splices and ordinary escaped literals without rewriting retained source bytes; bounded \
+    literal-include source profile; no debug information, plugins, response files, \
+    PCH, modules, LTO, auxiliary \
     outputs or unobserved search controls; independently supervise the exact command in a \
     closed input view with retained runtime and fresh private output; compare complete object \
     bytes and diagnostics before publication";
@@ -297,6 +298,19 @@ fn environment(env: &[(String, String)]) -> Result<Vec<(String, String)>, Native
     Ok(presented)
 }
 
+// These are the fixed Linux ELF targets emitted by cc-rs for the supported
+// x86_64/aarch64 GNU and musl configurations. Do not accept arbitrary triples
+// or host-derived aliases: they can select a different driver/output profile.
+fn supported_clang_target(target: &str) -> bool {
+    matches!(
+        target,
+        "x86_64-unknown-linux-gnu"
+            | "x86_64-unknown-linux-musl"
+            | "aarch64-unknown-linux-gnu"
+            | "aarch64-unknown-linux-musl"
+    )
+}
+
 fn simple_flag(flag: &str) -> bool {
     matches!(
         flag,
@@ -324,6 +338,8 @@ fn simple_flag(flag: &str) -> bool {
             | "-fcommon"
             | "-fno-omit-frame-pointer"
             | "-fomit-frame-pointer"
+            | "-mno-omit-leaf-frame-pointer"
+            | "-momit-leaf-frame-pointer"
             | "-fno-strict-aliasing"
             | "-fstrict-aliasing"
             | "-fno-exceptions"
@@ -439,6 +455,7 @@ pub fn plan_native_compile(
     let mut no_system = false;
     let mut no_cxx_system = false;
     let mut selected_language = None;
+    let mut selected_target = false;
     let mut source = None;
     let mut output = None;
     let mut roots = BTreeSet::from([request.cwd.to_owned()]);
@@ -451,6 +468,24 @@ pub fn plan_native_compile(
             // Live admission additionally requires this search-disable flag,
             // the integrated assembler, and a verified captured Clang image.
             "--no-default-config" if matches!(compiler, "clang" | "clang++") => {}
+            "-target" if matches!(compiler, "clang" | "clang++") && !selected_target => {
+                let operand = args
+                    .next()
+                    .ok_or(NativeCompileRefusal::Invocation("missing -target operand"))?;
+                if !supported_clang_target(operand) {
+                    return Err(NativeCompileRefusal::Invocation("unsupported Clang target"));
+                }
+                selected_target = true;
+            }
+            _ if arg.starts_with("--target=")
+                && matches!(compiler, "clang" | "clang++")
+                && !selected_target =>
+            {
+                if !supported_clang_target(&arg["--target=".len()..]) {
+                    return Err(NativeCompileRefusal::Invocation("unsupported Clang target"));
+                }
+                selected_target = true;
+            }
             "-o" if output.is_none() => {
                 let operand = args
                     .next()
@@ -1073,6 +1108,168 @@ mod tests {
             .is_err(),
             "Clang-specific configuration controls are not GCC flags"
         );
+    }
+
+    #[test]
+    fn clang_linux_elf_targets_preserve_spelling_order_and_distinct_keys() {
+        for compiler in ["clang", "clang++"] {
+            let mut original = args();
+            original[0] = format!("/__rabs/toolchain/bin/{compiler}");
+            if compiler == "clang++" {
+                original.push("-nostdinc++".into());
+            }
+            let baseline = plan_native_compile(NativeCompileRequest {
+                argv: &original,
+                cwd: CWD,
+                env: &env(),
+            })
+            .unwrap();
+            let mut keys = vec![
+                keyed(&baseline, &inputs(), &negatives())
+                    .unwrap()
+                    .action_key,
+            ];
+            for target in [
+                "x86_64-unknown-linux-gnu",
+                "x86_64-unknown-linux-musl",
+                "aarch64-unknown-linux-gnu",
+                "aarch64-unknown-linux-musl",
+            ] {
+                for selector in [
+                    vec![format!("--target={target}")],
+                    vec!["-target".into(), target.into()],
+                ] {
+                    for selector_first in [false, true] {
+                        let mut command = original.clone();
+                        if selector_first {
+                            command.splice(1..1, selector.clone());
+                        } else {
+                            command.extend(selector.clone());
+                        }
+                        let plan = plan_native_compile(NativeCompileRequest {
+                            argv: &command,
+                            cwd: CWD,
+                            env: &env(),
+                        })
+                        .unwrap();
+                        assert_eq!(plan.argv, command);
+                        assert_eq!(plan.language, baseline.language);
+                        assert_eq!(plan.include_roots, baseline.include_roots);
+                        let key = keyed(&plan, &inputs(), &negatives()).unwrap().action_key;
+                        assert!(
+                            !keys.contains(&key),
+                            "target, selector spelling or argv order aliased: {command:?}"
+                        );
+                        keys.push(key);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clang_targets_refuse_implicit_unsupported_and_repeated_selection() {
+        for tail in [
+            vec!["-target"],
+            vec!["-target", "-c"],
+            vec!["-target", "x86_64"],
+            vec!["-target", "native"],
+            vec!["--target="],
+            vec!["--target=native"],
+            vec!["--target=x86_64-pc-windows-gnu"],
+            vec!["--target=aarch64-apple-darwin"],
+            vec!["--target=wasm32-unknown-unknown"],
+            vec!["--target=aarch64-unknown-linux-pauthtest"],
+            vec!["--target=x86_64-unknown-linux-gnux32"],
+            vec!["--target=/__rabs/toolchain/target"],
+            vec!["--target=x86_64-unknown-linux-gnu,extra"],
+            vec!["-target=x86_64-unknown-linux-gnu"],
+            vec!["--target", "x86_64-unknown-linux-gnu"],
+            vec![
+                "--target=x86_64-unknown-linux-gnu",
+                "--target=x86_64-unknown-linux-gnu",
+            ],
+            vec![
+                "--target=x86_64-unknown-linux-gnu",
+                "-target",
+                "x86_64-unknown-linux-gnu",
+            ],
+            vec![
+                "-target",
+                "x86_64-unknown-linux-gnu",
+                "--target=aarch64-unknown-linux-gnu",
+            ],
+            vec!["--target=x86_64-unknown-linux-gnu", "-march=native"],
+            vec!["--target=x86_64-unknown-linux-gnu", "-mcpu=native"],
+            vec!["--target=x86_64-unknown-linux-gnu", "-mtune=native"],
+            vec![
+                "--target=x86_64-unknown-linux-gnu",
+                "--sysroot=/__rabs/toolchain",
+            ],
+            vec!["--target=x86_64-unknown-linux-gnu", "--config=target.cfg"],
+        ] {
+            let mut command = args();
+            command[0] = "/__rabs/toolchain/bin/clang".into();
+            command.extend(tail.iter().map(|value| (*value).to_owned()));
+            assert!(
+                plan_native_compile(NativeCompileRequest {
+                    argv: &command,
+                    cwd: CWD,
+                    env: &env(),
+                })
+                .is_err(),
+                "unexpectedly admitted {tail:?}"
+            );
+        }
+
+        for compiler in ["cc", "gcc", "c++", "g++"] {
+            for selector in [
+                vec!["--target=x86_64-unknown-linux-gnu"],
+                vec!["-target", "x86_64-unknown-linux-gnu"],
+            ] {
+                let mut command = args();
+                command[0] = format!("/__rabs/toolchain/bin/{compiler}");
+                command.push("-nostdinc++".into());
+                command.extend(selector.iter().map(|value| (*value).to_owned()));
+                assert!(
+                    plan_native_compile(NativeCompileRequest {
+                        argv: &command,
+                        cwd: CWD,
+                        env: &env(),
+                    })
+                    .is_err(),
+                    "Clang target controls admitted for {compiler}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cc_rs_leaf_frame_pointer_flags_are_exact_ordered_key_inputs() {
+        for compiler in ["gcc", "clang"] {
+            let mut keys = Vec::new();
+            for flags in [
+                vec![],
+                vec!["-mno-omit-leaf-frame-pointer"],
+                vec!["-momit-leaf-frame-pointer"],
+                vec!["-mno-omit-leaf-frame-pointer", "-momit-leaf-frame-pointer"],
+                vec!["-momit-leaf-frame-pointer", "-mno-omit-leaf-frame-pointer"],
+            ] {
+                let mut command = args();
+                command[0] = format!("/__rabs/toolchain/bin/{compiler}");
+                command.extend(flags.iter().map(|value| (*value).to_owned()));
+                let plan = plan_native_compile(NativeCompileRequest {
+                    argv: &command,
+                    cwd: CWD,
+                    env: &env(),
+                })
+                .unwrap();
+                assert_eq!(plan.argv, command);
+                let key = keyed(&plan, &inputs(), &negatives()).unwrap().action_key;
+                assert!(!keys.contains(&key), "leaf frame pointer flags aliased");
+                keys.push(key);
+            }
+        }
     }
 
     #[test]

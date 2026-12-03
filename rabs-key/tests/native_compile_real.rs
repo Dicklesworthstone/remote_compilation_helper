@@ -173,7 +173,11 @@ impl Fixture {
 
     fn compile(&mut self, offset: i32, epoch: &str) -> Compilation {
         let plan = self.plan(offset, epoch);
-        let key = self.key(&plan);
+        self.compile_plan(&plan)
+    }
+
+    fn compile_plan(&mut self, plan: &NativeCompilePlan) -> Compilation {
+        let key = self.key(plan);
         let destination = self.owner.path().join("output/object.o");
         assert!(
             !destination.exists(),
@@ -183,9 +187,8 @@ impl Fixture {
         command
             .current_dir(&self.source)
             .env_clear()
-            .env("LC_ALL", "C")
+            .envs(plan.env.iter().filter(|(name, _)| name != "PATH").cloned())
             .env("PATH", "/usr/bin:/bin")
-            .env("SOURCE_DATE_EPOCH", epoch)
             .stdin(Stdio::null());
         for argument in &plan.argv[1..] {
             if argument == OUTPUT {
@@ -379,84 +382,6 @@ fn real_c_and_cxx_header_macro_and_new_precedence_inputs_change_keys_and_objects
 }
 
 #[test]
-fn real_c_and_cxx_continued_headers_and_escaped_literals_keep_the_raw_input_closure() {
-    for (compiler, language) in compilers() {
-        let mut fixture = Fixture::new(&compiler, language);
-        let header = r#"#pragma once
-# /* This comment crosses a physical line
-without ending the directive. */ inc\
-lude "le\
-af.h"
-#define SUM(left, right) \
-    ((left) + \
-     (right))
-"#;
-        let linkage = match language {
-            NativeCompileLanguage::C => "",
-            NativeCompileLanguage::Cxx => "extern \"C\" ",
-        };
-        let source = format!(
-            r#"#inc\
-lude <val\
-ue.h>
-// This absent header remains inside the continued comment \
-#include "must-not-be-looked-up.h"
-{linkage}int native_answer(void) {{
-    const char escaped[] = "\"\\\n\101\x42\?";
-    return SUM(VALUE, OFFSET)
-        + (escaped[0] == '"' && escaped[1] == '\\' && escaped[2] == '\n'
-           && escaped[3] == 'A' && escaped[4] == 'B' && escaped[5] == '?'
-           && escaped[6] == '\0');
-}}
-"#
-        );
-        assert_eq!(
-            literal_includes(source.as_bytes()).unwrap(),
-            vec!["value.h"],
-            "the continued line comment must suppress its apparent include"
-        );
-        assert_eq!(literal_includes(header.as_bytes()).unwrap(), vec!["leaf.h"]);
-        fixture.write("late/value.h", header);
-        fixture.write("late/leaf.h", "#define VALUE 17\n");
-        fixture.write(fixture.filename(), &source);
-        let first = fixture.compile(2, "1700000000");
-        fixture.assert_answer(&first, 20);
-        let repeated = fixture.compile(2, "1700000000");
-        assert_eq!(first.key.action_key, repeated.key.action_key);
-        assert_eq!(first.object, repeated.object);
-        assert_eq!(first.output.stdout, repeated.output.stdout);
-        assert_eq!(first.output.stderr, repeated.output.stderr);
-
-        // The scanner's phase-2 view is for admission alone. Equivalent
-        // logical source still has different captured raw bytes and a new key.
-        let crlf = source.replace('\n', "\r\n");
-        assert_eq!(literal_includes(crlf.as_bytes()).unwrap(), vec!["value.h"]);
-        fixture.write(fixture.filename(), &crlf);
-        let new_endings = fixture.compile(2, "1700000000");
-        assert_ne!(first.key.action_key, new_endings.key.action_key);
-        assert_eq!(first.object, new_endings.object);
-        fixture.assert_answer(&new_endings, 20);
-
-        let octal = crlf.replace("\\x42", "\\102");
-        assert_ne!(octal, crlf);
-        assert_eq!(literal_includes(octal.as_bytes()).unwrap(), vec!["value.h"]);
-        fixture.write(fixture.filename(), &octal);
-        let new_spelling = fixture.compile(2, "1700000000");
-        assert_ne!(new_endings.key.action_key, new_spelling.key.action_key);
-        assert_eq!(new_endings.object, new_spelling.object);
-        fixture.assert_answer(&new_spelling, 20);
-
-        // The split directive and include spelling must still discover the
-        // transitive header that really controls the compiled function.
-        fixture.write("late/leaf.h", "#define VALUE 31\n");
-        let header_edit = fixture.compile(2, "1700000000");
-        assert_ne!(new_spelling.key.action_key, header_edit.key.action_key);
-        assert_ne!(new_spelling.object, header_edit.object);
-        fixture.assert_answer(&header_edit, 34);
-    }
-}
-
-#[test]
 fn real_c_and_cxx_date_macros_follow_source_date_epoch_not_source_mtime() {
     for (compiler, language) in compilers() {
         let mut fixture = Fixture::new(&compiler, language);
@@ -497,6 +422,327 @@ fn real_c_and_cxx_date_macros_follow_source_date_epoch_not_source_mtime() {
                 .windows(8)
                 .any(|bytes| bytes == b"22:13:21")
         );
+    }
+}
+
+#[test]
+fn real_c_and_cxx_spliced_directives_across_block_comments_capture_transitive_headers() {
+    for (compiler, language) in compilers() {
+        let mut fixture = Fixture::new(&compiler, language);
+        let header = r#"#pragma once
+# /* This comment crosses a physical line
+without ending the directive. */ inc\
+lude "le\
+af.h"
+"#;
+        let linkage = match language {
+            NativeCompileLanguage::C => "",
+            NativeCompileLanguage::Cxx => "extern \"C\" ",
+        };
+        let source = format!(
+            r#"#inc\
+lude <val\
+ue.h>
+{linkage}int native_answer(void) {{ return VALUE + OFFSET; }}
+"#
+        );
+        assert_eq!(
+            literal_includes(source.as_bytes()).unwrap(),
+            vec!["value.h"]
+        );
+        assert_eq!(literal_includes(header.as_bytes()).unwrap(), vec!["leaf.h"]);
+        fixture.write("late/value.h", header);
+        fixture.write("late/leaf.h", "#define VALUE 17\n");
+        fixture.write(fixture.filename(), &source);
+        let first = fixture.compile(2, "1700000000");
+        fixture.assert_answer(&first, 19);
+
+        // Admission uses logical preprocessing lines, while the action still
+        // binds the original header bytes passed to the actual compiler.
+        let plain_header = "#pragma once\n#include \"leaf.h\"\n";
+        assert_eq!(
+            literal_includes(plain_header.as_bytes()).unwrap(),
+            vec!["leaf.h"]
+        );
+        fixture.write("late/value.h", plain_header);
+        let new_spelling = fixture.compile(2, "1700000000");
+        assert_ne!(first.key.action_key, new_spelling.key.action_key);
+        assert_eq!(first.object, new_spelling.object);
+        fixture.assert_answer(&new_spelling, 19);
+
+        // Restore the split directive: it must still expose the transitive
+        // header whose bytes determine the real compiled result.
+        fixture.write("late/value.h", header);
+        fixture.write("late/leaf.h", "#define VALUE 31\n");
+        let changed_header = fixture.compile(2, "1700000000");
+        assert_ne!(first.key.action_key, changed_header.key.action_key);
+        assert_ne!(first.object, changed_header.object);
+        fixture.assert_answer(&changed_header, 33);
+    }
+}
+
+#[test]
+fn real_c_and_cxx_escaped_literals_and_multiline_macros_preserve_bytes_and_invalidation() {
+    for (compiler, language) in compilers() {
+        let mut fixture = Fixture::new(&compiler, language);
+        let header = |value| {
+            format!(
+                r#"#pragma once
+#define VALUE {value}
+#define ADD(left, right) \
+    ((left) + \
+     (right))
+"#
+            )
+        };
+        let original_header = header(17);
+        assert!(
+            literal_includes(original_header.as_bytes())
+                .unwrap()
+                .is_empty()
+        );
+        fixture.write("late/value.h", &original_header);
+        let linkage = match language {
+            NativeCompileLanguage::C => "",
+            NativeCompileLanguage::Cxx => "extern \"C\" ",
+        };
+        let source = format!(
+            r#"#include "value.h"
+// This is documentation: __TIMESTAMP__, __asm__, and __has_include.
+// This continued comment does not read the next physical line: \
+#include "../unread-header.h"
+static const char message[] = "line\n\t\"quoted\"\\";
+const char *native_note = "__TIMESTAMP__ __asm__ __has_include";
+{linkage}int native_answer(void) {{
+    return ADD(VALUE, OFFSET) + (message[4] == '\n') + (message[5] == '\t')
+        + (message[6] == '\"') + ('\\' == '\134') + ('\x41' == 'A');
+}}
+"#
+        );
+        assert_eq!(
+            literal_includes(source.as_bytes()).unwrap(),
+            vec!["value.h"]
+        );
+        fixture.write(fixture.filename(), &source);
+        let first = fixture.compile(2, "1700000000");
+        fixture.assert_answer(&first, 24);
+        let repeated = fixture.compile(2, "1700000000");
+        assert_eq!(first.key.action_key, repeated.key.action_key);
+        assert_eq!(first.object, repeated.object);
+        assert_eq!(first.output.stdout, repeated.output.stdout);
+        assert_eq!(first.output.stderr, repeated.output.stderr);
+
+        // The same actual compiler must interpret CRLF line splices identically.
+        // Source bytes remain exact key inputs even when their result agrees.
+        let crlf_header = original_header.replace('\n', "\r\n");
+        assert!(literal_includes(crlf_header.as_bytes()).unwrap().is_empty());
+        fixture.write("late/value.h", &crlf_header);
+        let crlf = fixture.compile(2, "1700000000");
+        assert_ne!(first.key.action_key, crlf.key.action_key);
+        assert_eq!(first.object, crlf.object);
+        fixture.assert_answer(&crlf, 24);
+
+        fixture.write("late/value.h", &header(31));
+        let changed_header = fixture.compile(2, "1700000000");
+        assert_ne!(first.key.action_key, changed_header.key.action_key);
+        assert_ne!(first.object, changed_header.object);
+        fixture.assert_answer(&changed_header, 38);
+
+        let changed_source = source.replace("\\x41", "\\x42");
+        assert_eq!(
+            literal_includes(changed_source.as_bytes()).unwrap(),
+            vec!["value.h"]
+        );
+        fixture.write(fixture.filename(), &changed_source);
+        let changed_literal = fixture.compile(2, "1700000000");
+        assert_ne!(
+            changed_header.key.action_key,
+            changed_literal.key.action_key
+        );
+        assert_ne!(changed_header.object, changed_literal.object);
+        fixture.assert_answer(&changed_literal, 37);
+    }
+}
+
+#[test]
+fn real_compilers_expose_splice_hidden_reads_that_source_admission_must_refuse() {
+    let cases = [
+        (
+            "presence",
+            "#if __has_incl\\\nude(\"../outside.h\")\n#define ANSWER 42\n#else\n#define ANSWER 7\n#endif\n",
+            "outside.h",
+            None,
+            b"#define OUTSIDE_VALUE 42\n".as_slice(),
+        ),
+        (
+            "assembly",
+            "__as\\\nm__(\".section .rodata\\n.incbin \\\"../outside.bin\\\"\\n.text\\n\");\n#define ANSWER 7\n",
+            "outside.bin",
+            Some(b"first external bytes".as_slice()),
+            b"other external bytes".as_slice(),
+        ),
+        (
+            "directive after escaped quote",
+            "static const char *decoy = \"\\\"/*\";\n#inc\\\nlude \"../outside.h\"\n#define ANSWER (OUTSIDE_VALUE + (decoy[0] == '\\\"'))\n",
+            "outside.h",
+            Some(b"#define OUTSIDE_VALUE 7\n".as_slice()),
+            b"#define OUTSIDE_VALUE 42\n".as_slice(),
+        ),
+    ];
+    for (compiler, language) in compilers() {
+        let linkage = match language {
+            NativeCompileLanguage::C => "",
+            NativeCompileLanguage::Cxx => "extern \"C\" ",
+        };
+        for (label, body, outside, before, after) in cases {
+            let mut fixture = Fixture::new(&compiler, language);
+            let source = format!("{body}\n{linkage}int native_answer(void) {{ return ANSWER; }}\n");
+            assert!(
+                literal_includes(source.as_bytes()).is_err(),
+                "admitted {label}"
+            );
+            fixture.write(fixture.filename(), &source);
+            let outside = fixture.owner.path().join(outside);
+            if let Some(bytes) = before {
+                fs::write(&outside, bytes).unwrap();
+            }
+            // These compilations deliberately omit source admission to expose
+            // why the pure key alone is not publication/serving authority.
+            let first = fixture.compile(0, "1700000000");
+            fs::write(outside, after).unwrap();
+            let changed = fixture.compile(0, "1700000000");
+            assert_eq!(first.key.action_key, changed.key.action_key, "{label}");
+            assert_ne!(first.object, changed.object, "{label}");
+        }
+
+        for source in [
+            "const char *stamp = __TIME\\\nSTAMP__;\n",
+            "#define JOIN(left, right) left #\\\n# right\nconst char *stamp = JOIN(__TIME, STAMP__);\n",
+        ] {
+            let mut fixture = Fixture::new(&compiler, language);
+            assert!(literal_includes(source.as_bytes()).is_err());
+            fixture.write(fixture.filename(), source);
+            // Actual compiler acceptance proves these are meaningful negative
+            // fixtures rather than merely malformed source strings.
+            let compiled = fixture.compile(0, "1700000000");
+            assert!(compiled.output.stdout.is_empty());
+        }
+    }
+}
+
+#[test]
+fn real_cxx_macro_discarded_preprocessing_numbers_cannot_hide_external_reads() {
+    for (compiler, language) in compilers()
+        .into_iter()
+        .filter(|(_, language)| *language == NativeCompileLanguage::Cxx)
+    {
+        let mut fixture = Fixture::new(&compiler, language);
+        // These apostrophes belong to preprocessing numbers, not character
+        // literals. The macro discards them before semantic number validation.
+        // Treating them as quotes would mask the real assembly between them.
+        let source = r#"#define IGNORE(...)
+IGNORE(1e+'0) __asm__(".section .rodata\n.incbin \"../outside.bin\"\n.text\n"); IGNORE(1e+'0)
+"#;
+        assert!(literal_includes(source.as_bytes()).is_err());
+        fixture.write(fixture.filename(), source);
+        let outside = fixture.owner.path().join("outside.bin");
+        fs::write(&outside, b"first external bytes").unwrap();
+        // Compile despite the refusal only to prove the rejected operation's
+        // observable read lies outside the deliberately incomplete key.
+        let first = fixture.compile(0, "1700000000");
+        fs::write(&outside, b"other external bytes").unwrap();
+        let changed = fixture.compile(0, "1700000000");
+        assert_eq!(first.key.action_key, changed.key.action_key);
+        assert_ne!(first.object, changed.object);
+
+        let timestamp = r#"#define IGNORE(...)
+IGNORE(1e+'0) const char *stamp = __TIMESTAMP__; IGNORE(1e+'0)
+"#;
+        assert!(literal_includes(timestamp.as_bytes()).is_err());
+        fixture.write(fixture.filename(), timestamp);
+        let compiled = fixture.compile(0, "1700000000");
+        assert!(compiled.output.stdout.is_empty());
+    }
+}
+
+#[test]
+#[ignore = "requires an actual Clang driver selected with RABS_NATIVE_TEST_CLANG; no namespace required"]
+fn real_clang_explicit_linux_targets_emit_the_keyed_architecture() {
+    let compiler = PathBuf::from(
+        std::env::var_os("RABS_NATIVE_TEST_CLANG").expect("select a real Clang compiler"),
+    );
+    assert!(compiler.is_absolute() && compiler.is_file());
+    let mut selected = vec![(compiler, NativeCompileLanguage::C)];
+    if let Some(compiler) = std::env::var_os("RABS_NATIVE_TEST_CLANGXX") {
+        selected.push((PathBuf::from(compiler), NativeCompileLanguage::Cxx));
+    }
+    for (compiler, language) in selected {
+        let mut fixture = Fixture::new(&compiler, language);
+        assert!(fixture.clang);
+        let linkage = match language {
+            NativeCompileLanguage::C => "",
+            NativeCompileLanguage::Cxx => "extern \"C\" ",
+        };
+        fixture.write(
+            fixture.filename(),
+            &format!(
+                "{linkage}int native_answer(void) {{ return OFFSET + sizeof(void *) + 32; }}\n"
+            ),
+        );
+        let base = fixture.plan(2, "1700000000");
+        let mut distinct_keys = Vec::new();
+        for (target, expected_machine) in [
+            ("x86_64-unknown-linux-gnu", 62_u16),
+            ("x86_64-unknown-linux-musl", 62),
+            ("aarch64-unknown-linux-gnu", 183),
+            ("aarch64-unknown-linux-musl", 183),
+        ] {
+            for frame_flag in ["-momit-leaf-frame-pointer", "-mno-omit-leaf-frame-pointer"] {
+                let mut equivalent_objects = Vec::new();
+                for target_args in [
+                    vec![format!("--target={target}")],
+                    vec!["-target".into(), target.into()],
+                ] {
+                    let mut argv = base.argv.clone();
+                    argv.extend(target_args);
+                    argv.push(frame_flag.into());
+                    let plan = plan_native_compile(NativeCompileRequest {
+                        argv: &argv,
+                        cwd: CWD,
+                        env: &base.env,
+                    })
+                    .unwrap();
+                    assert_eq!(plan.argv, argv, "target arguments must remain byte-exact");
+                    let first = fixture.compile_plan(&plan);
+                    assert_eq!(&first.object[..6], b"\x7fELF\x02\x01", "{target}");
+                    assert_eq!(&first.object[16..18], &[1, 0], "relocatable ELF: {target}");
+                    assert_eq!(
+                        u16::from_le_bytes([first.object[18], first.object[19]]),
+                        expected_machine,
+                        "the real compiler emitted the wrong machine for {target}"
+                    );
+                    assert!(
+                        !distinct_keys.contains(&first.key.action_key),
+                        "target, argument spelling, or frame-pointer flags aliased"
+                    );
+                    distinct_keys.push(first.key.action_key.clone());
+                    let repeated = fixture.compile_plan(&plan);
+                    assert_eq!(first.key.action_key, repeated.key.action_key);
+                    assert_eq!(first.object, repeated.object);
+                    assert_eq!(first.output.stdout, repeated.output.stdout);
+                    assert_eq!(first.output.stderr, repeated.output.stderr);
+                    let host_gnu = (cfg!(target_arch = "x86_64")
+                        && target == "x86_64-unknown-linux-gnu")
+                        || (cfg!(target_arch = "aarch64") && target == "aarch64-unknown-linux-gnu");
+                    if host_gnu {
+                        fixture.assert_answer(&first, 42);
+                    }
+                    equivalent_objects.push(first.object);
+                }
+                assert_eq!(equivalent_objects[0], equivalent_objects[1]);
+            }
+        }
+        assert_eq!(distinct_keys.len(), 16);
     }
 }
 
