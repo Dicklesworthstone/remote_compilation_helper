@@ -43,7 +43,7 @@ pub const DOMAIN_NATIVE_COMPILE_TOOLCHAIN: &str = "rabs.native-compile.captured-
 /// refused by this profile; this digest is not authority for arbitrary sources.
 pub const DOMAIN_NATIVE_COMPILE_METADATA: &str = "rabs.native-compile.input-metadata.v1";
 /// Versioned admission and independently verified execution policy.
-pub const NATIVE_COMPILE_PROFILE: &str = "canonical-native-compile-v1: captured SDK C/C++ compiler; \
+pub const NATIVE_COMPILE_PROFILE: &str = "canonical-native-compile-v2: captured SDK C/C++ compiler; \
     one source and one initially absent ordinary ELF object; exact ordered argv and complete \
     presented environment; SDK-only tool search and observed closed canonical loader roots; \
     C/POSIX locale and explicit SOURCE_DATE_EPOCH; no implicit system \
@@ -51,8 +51,9 @@ pub const NATIVE_COMPILE_PROFILE: &str = "canonical-native-compile-v1: captured 
     membership and absent roots; preserve copied input mtimes but refuse __TIMESTAMP__, \
     include-presence builtins, macro includes, token pasting, escaped identifiers, non-once \
     pragmas, target-specific attributes and inline assembly; bounded literal-include source \
-    profile; no debug information, plugins, response files, \
-    PCH, modules, LTO, auxiliary \
+    profile with ordinary escaped literals and preprocessing line splices analyzed before \
+    comments and directives, retaining exact original source bytes; no debug information, \
+    plugins, response files, PCH, modules, LTO, auxiliary \
     outputs or unobserved search controls; independently supervise the exact command in a \
     closed input view with retained runtime and fresh private output; compare complete object \
     bytes and diagnostics before publication";

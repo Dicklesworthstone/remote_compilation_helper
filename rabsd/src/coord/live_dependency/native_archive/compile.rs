@@ -426,7 +426,7 @@ impl PreparedArchive {
             .u64(image.identity().bytes);
         let toolchain = compute(DOMAIN_NATIVE_COMPILE_TOOLCHAIN, &identity.finish());
         let mut metadata = rabs_key::canonical::CanonicalEncoder::new();
-        metadata.bytes(b"literal-include-time-independent-source-v1");
+        metadata.bytes(b"literal-include-spliced-time-independent-source-v2");
         for (path, (directory, mode)) in modes {
             metadata
                 .bytes(path.as_bytes())
@@ -796,6 +796,63 @@ mod tests {
             "a newly winning header changed the listing"
         );
         assert_ne!(empty_root.key.action_key, fixture.prepared().key.action_key);
+    }
+
+    #[test]
+    fn native_compile_spliced_sources_retain_raw_bytes_and_reachable_header_facts() {
+        let fixture = InventoryFixture::new();
+        let source = b"#inc\\\nlude <val\\\nue.h>\n\
+            const char *message = \"answer\\n\\\"quoted\\\"\";\n\
+            int answer(void) { return VALUE; }\n";
+        fixture.write(SOURCE, source);
+        fixture.write(
+            "/__rabs/workspace/include/value.h",
+            b"# /* a block-comment newline is directive whitespace\n*/ include \\\n\"nested.h\"\n#define VALUE \\\n    NESTED\n",
+        );
+        let nested = "/__rabs/workspace/include/nested.h";
+        fixture.write(nested, b"#define NESTED 42\n");
+        let first = fixture.prepared();
+        assert!(first.inputs.inputs.iter().any(|input| {
+            input.virtual_path.as_bytes() == nested.as_bytes()
+                && input.object == ObjectId(object_id(b"#define NESTED 42\n").unwrap())
+        }));
+
+        // Removing a splice can change __LINE__ and diagnostics even when the
+        // resulting tokens are identical. Admission must not normalize keys.
+        fixture.write(
+            SOURCE,
+            b"#include <value.h>\n\
+                const char *message = \"answer\\n\\\"quoted\\\"\";\n\
+                int answer(void) { return VALUE; }\n",
+        );
+        assert!(first.verify(true).is_err());
+        let unspliced = fixture.prepared();
+        assert_ne!(first.key.action_key, unspliced.key.action_key);
+
+        fixture.write(nested, b"#define NESTED 17\n");
+        assert!(unspliced.verify(true).is_err());
+        assert_ne!(unspliced.key.action_key, fixture.prepared().key.action_key);
+
+        // The directive crosses a block-comment newline as well as a splice.
+        // A dangerous token in its transitive header still refuses before
+        // execution, including in an inactive preprocessor branch.
+        for content in [
+            b"#if 0\nconst char *stamp = __TI\\\nMESTAMP__;\n#endif\n".as_slice(),
+            b"#prag\\\nma GCC dependency \"secret\"\n",
+            b"__as\\\nm__(\".incbin secret\");\n",
+        ] {
+            fixture.write(nested, content);
+            assert!(
+                PreparedArchive::prepare_compile(
+                    fixture.plan(),
+                    Arc::clone(&fixture.paths),
+                    &AtomicBool::new(false),
+                    Arc::new(AtomicBool::new(false)),
+                )
+                .is_err(),
+                "spliced transitive input must retain source admission"
+            );
+        }
     }
 
     #[test]

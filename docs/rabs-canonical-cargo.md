@@ -2075,8 +2075,13 @@ C or C++ translation unit, an explicit `-c`, and one initially absent `.o` below
 `/__rabs/out/cargo`. The original command must include `--no-default-config`
 and `-fintegrated-as`; C++ additionally requires `-nostdinc++`. Supported source
 uses literal relative includes, ordinary preprocessor conditionals, macros
-without token construction, and literal `#pragma once`. Complete source,
-working-directory and include trees are captured, including directory members,
+without token construction, and literal `#pragma once`. Ordinary escaped string
+and character literals and backslash-newline continuations are supported.
+Admission joins LF and CRLF line continuations before checking comments,
+directives and forbidden tokens, so a continued macro or split include remains
+subject to the same input rules. The compiler still receives the original
+bytes, and the key retains those bytes, including line endings and continuations.
+Complete source, working-directory and include trees are captured, including directory members,
 empty directories and missing search roots. A successful depfile alone never
 establishes header closure. Inventories are bounded to 4096 entries and 64 MiB;
 the object is bounded to 256 MiB.

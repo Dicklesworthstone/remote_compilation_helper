@@ -13,6 +13,7 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, UNIX_EPOCH};
 
 use rabs_key::canonical::CanonicalEncoder;
+use rabs_key::native_compile::source::literal_includes;
 use rabs_key::native_compile::{
     DOMAIN_NATIVE_COMPILE_METADATA, DOMAIN_NATIVE_COMPILE_TOOLCHAIN, NativeCompileKey,
     NativeCompileLanguage, NativeCompilePlan, NativeCompileRequest, native_compile_key,
@@ -374,6 +375,84 @@ fn real_c_and_cxx_header_macro_and_new_precedence_inputs_change_keys_and_objects
         assert_ne!(preferred.key.action_key, empty_root.key.action_key);
         assert_ne!(preferred.object, empty_root.object);
         fixture.assert_answer(&preferred, 45);
+    }
+}
+
+#[test]
+fn real_c_and_cxx_continued_headers_and_escaped_literals_keep_the_raw_input_closure() {
+    for (compiler, language) in compilers() {
+        let mut fixture = Fixture::new(&compiler, language);
+        let header = r#"#pragma once
+# /* This comment crosses a physical line
+without ending the directive. */ inc\
+lude "le\
+af.h"
+#define SUM(left, right) \
+    ((left) + \
+     (right))
+"#;
+        let linkage = match language {
+            NativeCompileLanguage::C => "",
+            NativeCompileLanguage::Cxx => "extern \"C\" ",
+        };
+        let source = format!(
+            r#"#inc\
+lude <val\
+ue.h>
+// This absent header remains inside the continued comment \
+#include "must-not-be-looked-up.h"
+{linkage}int native_answer(void) {{
+    const char escaped[] = "\"\\\n\101\x42\?";
+    return SUM(VALUE, OFFSET)
+        + (escaped[0] == '"' && escaped[1] == '\\' && escaped[2] == '\n'
+           && escaped[3] == 'A' && escaped[4] == 'B' && escaped[5] == '?'
+           && escaped[6] == '\0');
+}}
+"#
+        );
+        assert_eq!(
+            literal_includes(source.as_bytes()).unwrap(),
+            vec!["value.h"],
+            "the continued line comment must suppress its apparent include"
+        );
+        assert_eq!(literal_includes(header.as_bytes()).unwrap(), vec!["leaf.h"]);
+        fixture.write("late/value.h", header);
+        fixture.write("late/leaf.h", "#define VALUE 17\n");
+        fixture.write(fixture.filename(), &source);
+        let first = fixture.compile(2, "1700000000");
+        fixture.assert_answer(&first, 20);
+        let repeated = fixture.compile(2, "1700000000");
+        assert_eq!(first.key.action_key, repeated.key.action_key);
+        assert_eq!(first.object, repeated.object);
+        assert_eq!(first.output.stdout, repeated.output.stdout);
+        assert_eq!(first.output.stderr, repeated.output.stderr);
+
+        // The scanner's phase-2 view is for admission alone. Equivalent
+        // logical source still has different captured raw bytes and a new key.
+        let crlf = source.replace('\n', "\r\n");
+        assert_eq!(literal_includes(crlf.as_bytes()).unwrap(), vec!["value.h"]);
+        fixture.write(fixture.filename(), &crlf);
+        let new_endings = fixture.compile(2, "1700000000");
+        assert_ne!(first.key.action_key, new_endings.key.action_key);
+        assert_eq!(first.object, new_endings.object);
+        fixture.assert_answer(&new_endings, 20);
+
+        let octal = crlf.replace("\\x42", "\\102");
+        assert_ne!(octal, crlf);
+        assert_eq!(literal_includes(octal.as_bytes()).unwrap(), vec!["value.h"]);
+        fixture.write(fixture.filename(), &octal);
+        let new_spelling = fixture.compile(2, "1700000000");
+        assert_ne!(new_endings.key.action_key, new_spelling.key.action_key);
+        assert_eq!(new_endings.object, new_spelling.object);
+        fixture.assert_answer(&new_spelling, 20);
+
+        // The split directive and include spelling must still discover the
+        // transitive header that really controls the compiled function.
+        fixture.write("late/leaf.h", "#define VALUE 31\n");
+        let header_edit = fixture.compile(2, "1700000000");
+        assert_ne!(new_spelling.key.action_key, header_edit.key.action_key);
+        assert_ne!(new_spelling.object, header_edit.object);
+        fixture.assert_answer(&header_edit, 34);
     }
 }
 

@@ -23,8 +23,14 @@ pub fn reject_indirect_tokens(
     bytes: &[u8],
     attribute_tokens: bool,
 ) -> Result<(), NativeCompileRefusal> {
+    if bytes.contains(&b'\\') {
+        return Err(error("operand needs unsupported escaped tokens"));
+    }
+    reject_tokens(bytes, attribute_tokens)
+}
+
+fn reject_tokens(bytes: &[u8], attribute_tokens: bool) -> Result<(), NativeCompileRefusal> {
     if !bytes.is_ascii()
-        || bytes.contains(&b'\\')
         || bytes.contains(&0)
         || bytes
             .windows(2)
@@ -51,6 +57,91 @@ pub fn reject_indirect_tokens(
     Ok(())
 }
 
+fn splice_lines(bytes: &[u8]) -> Result<Vec<u8>, NativeCompileRefusal> {
+    if !bytes.is_ascii()
+        || bytes.iter().enumerate().any(|(index, byte)| {
+            (*byte < 32 && !matches!(*byte, b'\t' | b'\n' | b'\r'))
+                || (*byte == b'\r' && bytes.get(index + 1) != Some(&b'\n'))
+                || *byte == 127
+        })
+    {
+        return Err(error(
+            "source contains unsupported preprocessing control characters",
+        ));
+    }
+    // C phase 2 precedes both token recognition and comment removal. In
+    // particular, a continued // comment consumes the next physical line.
+    let mut joined = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' {
+            if bytes.get(index + 1) == Some(&b'\n') {
+                index += 2;
+                continue;
+            }
+            if bytes[index + 1..].starts_with(b"\r\n") {
+                index += 3;
+                continue;
+            }
+            let mut following = index + 1;
+            while bytes
+                .get(following)
+                .is_some_and(|byte| matches!(*byte, b' ' | b'\t'))
+            {
+                following += 1;
+            }
+            if following != index + 1
+                && bytes
+                    .get(following)
+                    .is_some_and(|byte| matches!(*byte, b'\n' | b'\r'))
+            {
+                // Clang also splices whitespace-separated continuations as
+                // an extension, even in comments. Never interpret those as
+                // an ordinary backslash followed by a new directive.
+                return Err(error("whitespace-separated source continuation"));
+            }
+        }
+        joined.push(bytes[index]);
+        index += 1;
+    }
+    Ok(joined)
+}
+
+fn literal_escape_end(bytes: &[u8], index: usize) -> Result<usize, NativeCompileRefusal> {
+    let Some(&escaped) = bytes.get(index + 1) else {
+        return Err(error("unterminated source escape"));
+    };
+    match escaped {
+        b'\'' | b'"' | b'?' | b'\\' | b'a' | b'b' | b'f' | b'n' | b'r' | b't' | b'v' => {
+            Ok(index + 2)
+        }
+        b'0'..=b'7' => {
+            let mut end = index + 2;
+            while end < index + 4
+                && bytes
+                    .get(end)
+                    .is_some_and(|byte| matches!(*byte, b'0'..=b'7'))
+            {
+                end += 1;
+            }
+            Ok(end)
+        }
+        b'x' => {
+            let mut end = index + 2;
+            while bytes.get(end).is_some_and(u8::is_ascii_hexdigit) {
+                end += 1;
+            }
+            if end == index + 2 {
+                return Err(error("source hex escape has no digits"));
+            }
+            Ok(end)
+        }
+        // Universal character names remain outside the supported syntax,
+        // including inside literals. No escape can create an identifier.
+        _ => Err(error("unsupported source literal escape")),
+    }
+}
+
 /// Validate one source/header and return every literal relative include name.
 ///
 /// Includes in inactive preprocessor branches are deliberately returned too.
@@ -59,26 +150,24 @@ pub fn reject_indirect_tokens(
 /// key complete directory trees, including search misses and empty roots.
 ///
 /// # Errors
-/// Refuses dynamic or escaping includes, unsupported directives, ambiguous
-/// token construction, and syntax capable of unobserved reads or time inputs.
+/// Ordinary string/character escapes and exact LF/CRLF line continuations are
+/// admitted. Refuses dynamic or escaping includes, unsupported directives,
+/// ambiguous token construction, and unobserved reads or time inputs.
 pub fn literal_includes(bytes: &[u8]) -> Result<Vec<String>, NativeCompileRefusal> {
-    reject_indirect_tokens(bytes, true)?;
-    if bytes.iter().enumerate().any(|(index, byte)| {
-        (*byte < 32 && !matches!(*byte, b'\t' | b'\n' | b'\r'))
-            || (*byte == b'\r' && bytes.get(index + 1) != Some(&b'\n'))
-            || *byte == 127
-    }) {
-        return Err(error(
-            "source contains unsupported preprocessing control characters",
-        ));
-    }
-    // Preserve newlines while replacing comments. Quotes are tracked so an
+    let mut clean = splice_lines(bytes)?;
+    reject_tokens(&clean, true)?;
+    // Build the logical-line view used by preprocessing directives. A block
+    // comment is whitespace even when it spans physical lines; its embedded
+    // newline must not hide a continued directive. Quotes are tracked so an
     // apparent comment inside a string cannot conceal a real later directive.
-    let mut clean = bytes.to_vec();
     let mut index = 0;
     let mut quote = None;
     while index < clean.len() {
         if let Some(delimiter) = quote {
+            if clean[index] == b'\\' {
+                index = literal_escape_end(&clean, index)?;
+                continue;
+            }
             if clean[index] == delimiter {
                 quote = None;
             }
@@ -91,6 +180,9 @@ pub fn literal_includes(bytes: &[u8]) -> Result<Vec<String>, NativeCompileRefusa
             index += 1;
         } else if clean[index..].starts_with(b"//") {
             while index < clean.len() && clean[index] != b'\n' {
+                if clean[index] == b'\\' {
+                    return Err(error("source escape is outside an ordinary literal"));
+                }
                 clean[index] = b' ';
                 index += 1;
             }
@@ -99,20 +191,23 @@ pub fn literal_includes(bytes: &[u8]) -> Result<Vec<String>, NativeCompileRefusa
             index += 2;
             let mut ended = false;
             while index < clean.len() {
+                if clean[index] == b'\\' {
+                    return Err(error("source escape is outside an ordinary literal"));
+                }
                 if clean[index..].starts_with(b"*/") {
                     clean[index..index + 2].fill(b' ');
                     index += 2;
                     ended = true;
                     break;
                 }
-                if clean[index] != b'\n' {
-                    clean[index] = b' ';
-                }
+                clean[index] = b' ';
                 index += 1;
             }
             if !ended {
                 return Err(error("unterminated source comment"));
             }
+        } else if clean[index] == b'\\' {
+            return Err(error("source escape is outside an ordinary literal"));
         } else {
             index += 1;
         }
@@ -153,9 +248,9 @@ pub fn literal_includes(bytes: &[u8]) -> Result<Vec<String>, NativeCompileRefusa
                     || header
                         .split('/')
                         .any(|part| part.is_empty() || matches!(part, "." | ".."))
-                    || header
-                        .bytes()
-                        .any(|byte| byte <= 32 || matches!(byte, b'"' | b'<' | b'>' | b'\''))
+                    || header.bytes().any(|byte| {
+                        byte <= 32 || matches!(byte, b'"' | b'<' | b'>' | b'\'' | b'\\')
+                    })
                 {
                     return Err(error(
                         "include operand is not a bounded relative header name",
@@ -201,6 +296,127 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_literal_escapes_preserve_quotes_and_comment_boundaries() {
+        let source = r#"const char *text = "quote:\" slash:\\ newline:\n octal:\101 hex:\x42";
+const char apostrophe = '\'';
+const char backslash = '\\';
+const char controls[] = "\a\b\f\r\t\v\?\0\12\1234\x1234";
+const char *comment = "escaped quote: \" /* still a string */ // still a string";
+#include "visible.h"
+"#;
+        assert_eq!(
+            literal_includes(source.as_bytes()).unwrap(),
+            vec!["visible.h"]
+        );
+        for source in [
+            r#"const char *value = "\u005f";"#,
+            r#"const char *value = "\U0000005f";"#,
+            r#"const char *value = "\N{LOW LINE}";"#,
+            r#"const char *value = "\e";"#,
+            r#"const char *value = "\x";"#,
+            r#"const char *value = "unterminated \";"#,
+            r#"int \u0061nswer;"#,
+            "int value = 1 \\ + 2;\n",
+            "/* \\u005f */ int value;\n",
+            "// \\u005f\nint value;\n",
+            "#include \"directory\\\\value.h\"\n",
+            "#include \"\\x76alue.h\"\n",
+        ] {
+            assert!(
+                literal_includes(source.as_bytes()).is_err(),
+                "admitted {source}"
+            );
+        }
+    }
+
+    #[test]
+    fn exact_continuations_precede_directives_comments_and_token_checks() {
+        let source = "#inc\\\nlude \"nested/val\\\nue.h\"\n\
+            #define ADD(left, right) \\\n ((left) + \\\n (right))\n\
+            const char *joined = \"first\\\nsecond\";\n\
+            // continued comment \\\n#include \"hidden.h\"\n\
+            /\\\n/ another continued comment \\\n#include \"also-hidden.h\"\n\
+            /\\\n* comment *\\\n/ #include <visible.h>\n";
+        for source in [source.to_owned(), source.replace('\n', "\r\n")] {
+            assert_eq!(
+                literal_includes(source.as_bytes()).unwrap(),
+                vec!["nested/value.h", "visible.h"]
+            );
+        }
+        for source in [
+            "const char *value = __TIME\\\nSTAMP__;\n",
+            "#if __has_in\\\nclude(\"secret\")\n#endif\n",
+            "_Pra\\\ngma(\"GCC dependency secret\")\n",
+            "a\\\nsm(\".incbin secret\");\n",
+            "__attri\\\nbute__((target(\"arch=native\"))) int value;\n",
+            "#define JOIN(a, b) a #\\\n# b\n",
+            "%\\\n:include <secret>\n",
+            "auto value = R\\\n\"(raw)\";\n",
+            "#inc\\\nlude HEADER\n",
+            "#include \".\\\n./escape.h\"\n",
+            "int \\u00\\\n61nswer;\n",
+        ] {
+            assert!(
+                literal_includes(source.as_bytes()).is_err(),
+                "admitted {source}"
+            );
+        }
+    }
+
+    #[test]
+    fn multiline_block_comments_cannot_hide_directives_or_create_new_ones() {
+        for source in [
+            "# /* first line\nsecond line */ include \"value.h\"\n",
+            "#include /* first line\nsecond line */ \"value.h\"\n",
+            "/* first line\nsecond line */ #include \"value.h\"\n",
+            "# /* first line\r\nsecond line */ inc\\\r\nlude \"value.h\"\r\n",
+        ] {
+            assert_eq!(
+                literal_includes(source.as_bytes()).unwrap(),
+                vec!["value.h"],
+                "{source}"
+            );
+        }
+        for source in [
+            "int value; /* comment\n*/ #include \"not-a-directive.h\"\n",
+            "/* comment\n#include \"not-a-directive.h\"\n*/ int value;\n",
+        ] {
+            assert!(literal_includes(source.as_bytes()).unwrap().is_empty());
+        }
+        for source in [
+            "# /* first line\nsecond line */ include HEADER\n",
+            "# /* first line\nsecond line */ pragma GCC dependency \"secret\"\n",
+            "# /* first line\nsecond line */ embed \"secret\"\n",
+            "# /* first line\nsecond line */ line 100 \"unobserved-name\"\n",
+        ] {
+            assert!(
+                literal_includes(source.as_bytes()).is_err(),
+                "admitted {source}"
+            );
+        }
+    }
+
+    #[test]
+    fn extension_continuations_cannot_hide_new_directives() {
+        for whitespace in [" ", "\t", " \t "] {
+            for ending in ["\n", "\r\n"] {
+                for prefix in [
+                    "// comment ",
+                    "/* comment ",
+                    "#define VALUE ",
+                    "const char *value = \"",
+                ] {
+                    let source = format!("{prefix}\\{whitespace}{ending}#include \"hidden.h\"\n");
+                    assert!(
+                        literal_includes(source.as_bytes()).is_err(),
+                        "admitted {source}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn source_profile_closes_indirect_reads_and_time_observation() {
         for source in [
             "#include HEADER\n",
@@ -222,7 +438,6 @@ mod tests {
             "[[gnu::target(\"arch=native\")]] int native(void);",
             "#define L [\nL L gnu::target(\"arch=native\")]] int native(void);",
             "#define ID(x) x\nID([) ID([) __gnu__::__target__(\"arch=native\")]] int native(void);",
-            "#inc\\\nlude \"secret\"\n",
             "%:include <secret>\n",
             "??=include <secret>\n",
             "auto x=R\"(raw)\";",
