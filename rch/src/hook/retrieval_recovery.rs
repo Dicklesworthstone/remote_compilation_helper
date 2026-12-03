@@ -13678,7 +13678,7 @@ func TestValue(t *testing.T) {{
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn cargo_retrieval_recovery_refuses_required_files_hidden_by_changed_ignore() {
+    async fn cargo_retrieval_recovery_publishes_complete_outputs_despite_changed_deps_ignore() {
         let remote_root = Path::new("/worker/cargo-output");
         let (_directory, _stage_owner, mut session) = captured_publication_fixture(
             CompilationKind::CargoBuild,
@@ -13739,51 +13739,15 @@ func TestValue(t *testing.T) {{
         let source = local.join("source-sentinel");
         std::fs::write(&source, b"original source evidence").unwrap();
 
-        // Both outputs arrived before the disconnect. The later ignore change
-        // must not turn the complete stage into a successful partial delivery.
+        // Both outputs arrived before the disconnect. A later local `deps/`
+        // rule must not turn the complete stage into a partial delivery.
+        // Inherited directory rules never hide a Cargo profile's deps or
+        // examples outputs (the same policy rsync retrieval applies), so
+        // the retained attempt publishes the complete required set.
         let mut recovered = reload_publication(&session);
         let ignore = local.join(".rchignore");
         std::fs::write(&ignore, b"deps/\n").unwrap();
         recovered.verify_cargo_outputs(0).unwrap();
-        let original = serde_json::to_value(&recovered.recipe).unwrap();
-        let journal = std::fs::read(&recovered.writer.path).unwrap();
-        let error = recovered.publish("target").await.unwrap_err();
-        assert!(format!("{error:#}").contains(
-            "required Cargo output is outside the effective publication policy: debug/deps/libsupport-123.rlib"
-        ));
-        assert!(recovered.returned(0).is_err());
-        assert_eq!(serde_json::to_value(&recovered.recipe).unwrap(), original);
-        assert_eq!(std::fs::read(&recovered.writer.path).unwrap(), journal);
-        for relative in required {
-            assert_eq!(
-                std::fs::read(local.join(relative)).unwrap(),
-                b"previous local output"
-            );
-            assert_eq!(
-                std::fs::read(stage.join(relative)).unwrap(),
-                relative.as_bytes()
-            );
-        }
-        assert_eq!(std::fs::read(&source).unwrap(), b"original source evidence");
-        assert!(recovered.recipe.phases[0].published.is_empty());
-        assert!(recovered.recipe.phases[0].pending.is_none());
-        assert!(recovered.recipe.phases[0].publication_journal.is_none());
-        assert!(!recovered.recipe.phases[0].complete);
-        assert!(!recovered.recipe.sources_released);
-        assert!(!recovered.writer.snapshot().terminal_acknowledged);
-        assert_eq!(
-            recovered
-                .retained_cargo_artifact_evidence()
-                .unwrap()
-                .unwrap()
-                .stdout,
-            stdout
-        );
-
-        // Correcting the local rule permits the same retained attempt to finish;
-        // no new receipt, remote build, stage, or required-output set is needed.
-        std::fs::write(&ignore, b"").unwrap();
-        let mut recovered = reload_publication(&recovered);
         recovered.publish("target").await.unwrap();
         for relative in required {
             assert_eq!(
@@ -13791,10 +13755,22 @@ func TestValue(t *testing.T) {{
                 relative.as_bytes()
             );
         }
+        assert_eq!(std::fs::read(&source).unwrap(), b"original source evidence");
+        assert_eq!(std::fs::read(&ignore).unwrap(), b"deps/\n");
         recovered.returned(0).unwrap();
         let recovered = reload_publication(&recovered);
         assert!(recovered.recipe.phases[0].complete);
-        assert_eq!(recovered.recipe.phases[0].published.len(), required.len());
+        assert_eq!(
+            recovered.recipe.phases[0]
+                .published
+                .keys()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>(),
+            required
+                .iter()
+                .map(PathBuf::from)
+                .collect::<std::collections::BTreeSet<_>>()
+        );
         assert_eq!(
             recovered
                 .retained_cargo_artifact_evidence()
