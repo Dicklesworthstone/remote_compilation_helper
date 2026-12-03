@@ -13,6 +13,32 @@ use rustix::process::{Pid, Signal, WaitId, WaitIdOptions};
 
 const WORKER: &str = env!("CARGO_BIN_EXE_rch-wkr");
 
+#[cfg(target_os = "linux")]
+fn assert_ignored_child_signal_setup(blocked: bool) {
+    // Unlike shells, env changes only the requested disposition and preserves
+    // this fixture thread's mask. Prove both states after an actual exec.
+    let output = Command::new("/usr/bin/env")
+        .args(["--ignore-signal=CHLD", "/bin/cat", "/proc/self/status"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let status = String::from_utf8(output.stdout).unwrap();
+    let child_bit = 1_u64 << (Signal::CHILD.as_raw() - 1);
+    let mask = |field| {
+        let value = status
+            .lines()
+            .find_map(|line| line.strip_prefix(field))
+            .unwrap();
+        u64::from_str_radix(value.trim(), 16).unwrap() & child_bit
+    };
+    assert_eq!(
+        mask("SigIgn:"),
+        child_bit,
+        "inherit explicit SIGCHLD ignore"
+    );
+    assert_eq!(mask("SigBlk:"), if blocked { child_bit } else { 0 });
+}
+
 struct Fixture {
     directory: tempfile::TempDir,
     blocked: PathBuf,
@@ -43,6 +69,31 @@ impl Fixture {
         let mut command = Command::new(WORKER);
         self.configure(&mut command);
         command.arg("control-capture");
+        command
+    }
+
+    fn inherited_child_signal_command(&self, ignored: bool) -> Command {
+        let mut command = if cfg!(target_os = "linux") {
+            let mut command = Command::new("/usr/bin/env");
+            if ignored {
+                command.arg("--ignore-signal=CHLD");
+            }
+            command
+        } else {
+            let mut command = Command::new("/bin/sh");
+            command.args([
+                "-c",
+                if ignored {
+                    "trap '' CHLD; exec \"$@\""
+                } else {
+                    "exec \"$@\""
+                },
+                "inherited-child-signals",
+            ]);
+            command
+        };
+        self.configure(&mut command);
+        command.arg(WORKER);
         command
     }
 
@@ -283,14 +334,9 @@ fn capture_reaps_commands_with_inherited_ignored_child_signals() {
     for blocked in [false, true] {
         for status in [0, 17, 143] {
             let fixture = Fixture::new();
-            let mut command = Command::new("/bin/sh");
-            fixture.configure(&mut command);
+            let mut command = fixture.inherited_child_signal_command(true);
             command
                 .args([
-                    "-c",
-                    "trap '' CHLD; exec \"$@\"",
-                    "inherited-child-signals",
-                    WORKER,
                     "control-capture",
                     "64",
                     "/bin/sh",
@@ -307,6 +353,8 @@ fn capture_reaps_commands_with_inherited_ignored_child_signals() {
                     signals.add(nix::sys::signal::Signal::SIGCHLD);
                     signals.thread_block().unwrap();
                 }
+                #[cfg(target_os = "linux")]
+                assert_ignored_child_signal_setup(blocked);
                 OwnedGroup::spawn(command).finish()
             })
             .join()
@@ -333,17 +381,17 @@ fn inherited_ignored_child_signal_keeps_pipe_holders_owned_until_eof() {
     let fixture = Fixture::new();
     let ready = fixture.directory.path().join("ready");
     let release = fixture.directory.path().join("release");
-    let mut command = Command::new("/bin/sh");
-    fixture.configure(&mut command);
+    let mut command = fixture.inherited_child_signal_command(true);
     command
         .args([
-            "-c", "trap '' CHLD; exec \"$@\"", "inherited-child-signals",
-            WORKER, "control-capture", "64", "/bin/sh", "-c",
+            "control-capture", "64", "/bin/sh", "-c",
             "printf prefix; (printf ready > \"$1\"; while [ ! -f \"$2\" ]; do /bin/sleep 0.01; done; printf suffix) & exit 0",
             "held-output",
         ])
         .arg(&ready)
         .arg(&release);
+    #[cfg(target_os = "linux")]
+    assert_ignored_child_signal_setup(false);
     let child = OwnedGroup::spawn(command);
     child.ready(&ready);
     child.assert_waiting();
@@ -593,22 +641,9 @@ fn snapshot_reaps_producers_with_inherited_ignored_or_blocked_child_signals() {
             for status in [0, 17] {
                 let fixture = Fixture::new();
                 let (path, _) = fixture.snapshot(5000);
-                let mut command = Command::new("/bin/sh");
-                fixture.configure(&mut command);
+                let mut command = fixture.inherited_child_signal_command(ignored);
                 command
-                    .args([
-                        "-c",
-                        if ignored {
-                            "trap '' CHLD; exec \"$@\""
-                        } else {
-                            "exec \"$@\""
-                        },
-                        "inherited-child-signals",
-                        WORKER,
-                        "control-capture",
-                        "snapshot",
-                        "5000",
-                    ])
+                    .args(["control-capture", "snapshot", "5000"])
                     .arg(&path)
                     .args(["/bin/sh", "-c", "printf complete; exit \"$1\"", "producer"])
                     .arg(status.to_string());
@@ -619,6 +654,10 @@ fn snapshot_reaps_producers_with_inherited_ignored_or_blocked_child_signals() {
                         let mut signals = nix::sys::signal::SigSet::empty();
                         signals.add(nix::sys::signal::Signal::SIGCHLD);
                         signals.thread_block().unwrap();
+                    }
+                    #[cfg(target_os = "linux")]
+                    if ignored {
+                        assert_ignored_child_signal_setup(blocked);
                     }
                     command.output().unwrap()
                 })

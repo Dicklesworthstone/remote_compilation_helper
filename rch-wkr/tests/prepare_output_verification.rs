@@ -12,6 +12,31 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
+fn assert_ignored_child_signal_setup(blocked: bool) {
+    // Verify the exact launcher after exec. Bash preserves ignore but unblocks
+    // SIGCHLD; env preserves this fixture thread's blocked/unblocked mask.
+    let output = Command::new("/usr/bin/env")
+        .args(["--ignore-signal=CHLD", "/bin/cat", "/proc/self/status"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let status = String::from_utf8(output.stdout).unwrap();
+    let child_bit = 1_u64 << (rustix::process::Signal::CHILD.as_raw() - 1);
+    let mask = |field| {
+        let value = status
+            .lines()
+            .find_map(|line| line.strip_prefix(field))
+            .unwrap();
+        u64::from_str_radix(value.trim(), 16).unwrap() & child_bit
+    };
+    assert_eq!(
+        mask("SigIgn:"),
+        child_bit,
+        "inherit explicit SIGCHLD ignore"
+    );
+    assert_eq!(mask("SigBlk:"), if blocked { child_bit } else { 0 });
+}
+
 fn selected(path: &str, bytes: &[u8]) -> PreparedDependencyFile {
     let mut sha256 = String::with_capacity(64);
     for byte in Sha256::digest(bytes) {
@@ -49,15 +74,16 @@ fn worker_command(root: &Path) -> Command {
 
 fn run_with_ignored_child_signal(command: Command, blocked: bool) -> Output {
     std::thread::spawn(move || {
-        // A thread-local mask and an exec-only shell isolate both inherited
-        // states from the shared test runner. The shell resets the disposition
+        // A thread-local mask and exec-only env isolate both inherited
+        // states from the shared test runner. env resets the disposition
         // after the outer capture establishes its own ordinary child custody.
         if blocked {
             let mut signals = nix::sys::signal::SigSet::empty();
             signals.add(nix::sys::signal::Signal::SIGCHLD);
             signals.thread_block().unwrap();
         }
-        let mut ignored = tokio::process::Command::new("/bin/sh");
+        assert_ignored_child_signal_setup(blocked);
+        let mut ignored = tokio::process::Command::new("/usr/bin/env");
         ignored
             .env_clear()
             .envs(
@@ -65,7 +91,7 @@ fn run_with_ignored_child_signal(command: Command, blocked: bool) -> Output {
                     .get_envs()
                     .filter_map(|(name, value)| value.map(|value| (name, value))),
             )
-            .args(["-c", "trap '' CHLD; exec \"$@\"", "rch-ignored-installer"])
+            .arg("--ignore-signal=CHLD")
             .arg(command.get_program())
             .args(command.get_args());
         if let Some(directory) = command.get_current_dir() {

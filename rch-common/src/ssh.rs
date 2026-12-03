@@ -6710,9 +6710,10 @@ exit 37
 
     #[cfg(target_os = "linux")]
     async fn run_ignored_sigchld_fixture(mode: &str) {
-        // Only this disposable test process inherits SIG_IGN. Exec preserves
-        // ignored dispositions, and no shared test-runner handler is changed.
-        let mut command = tokio::process::Command::new("sh");
+        // Some /bin/sh implementations reset SIGCHLD during exec despite
+        // `trap '' CHLD`. Bash preserves it; the isolated child asserts the
+        // inherited disposition before exercising the actual spawn path.
+        let mut command = tokio::process::Command::new("/bin/bash");
         command
             .args([
                 "-c",

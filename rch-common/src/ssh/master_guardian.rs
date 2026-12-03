@@ -932,9 +932,10 @@ exec "$1/rch-ssh-guard" -c 'printf "resumed\n" > "$1/resumed"' rch-image-resumed
 
     #[cfg(target_os = "linux")]
     async fn run_ignored_sigchld_fixture(mode: &str) {
-        // Exec preserves SIG_IGN only in this disposable test process. The
-        // shared test runner's child disposition and mask are never changed.
-        let mut command = tokio::process::Command::new("/bin/sh");
+        // Some /bin/sh implementations reset SIGCHLD during exec despite
+        // `trap '' CHLD`. Bash preserves it; the isolated child asserts the
+        // inherited disposition before exercising the actual spawn path.
+        let mut command = tokio::process::Command::new("/bin/bash");
         command
             .args([
                 "-c",

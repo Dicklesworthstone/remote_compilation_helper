@@ -15,6 +15,32 @@ use rustix::process::{Pid, Signal};
 
 const WORKER: &str = env!("CARGO_BIN_EXE_rch-wkr");
 
+#[cfg(target_os = "linux")]
+fn assert_ignored_child_signal_setup(blocked: bool) {
+    // A shell can normalize either SIGCHLD ignore or its blocked mask. Check
+    // env's exact inherited state after exec, before the actual worker run.
+    let output = Command::new("/usr/bin/env")
+        .args(["--ignore-signal=CHLD", "/bin/cat", "/proc/self/status"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let status = String::from_utf8(output.stdout).unwrap();
+    let child_bit = 1_u64 << (Signal::CHILD.as_raw() - 1);
+    let mask = |field| {
+        let value = status
+            .lines()
+            .find_map(|line| line.strip_prefix(field))
+            .unwrap();
+        u64::from_str_radix(value.trim(), 16).unwrap() & child_bit
+    };
+    assert_eq!(
+        mask("SigIgn:"),
+        child_bit,
+        "inherit explicit SIGCHLD ignore"
+    );
+    assert_eq!(mask("SigBlk:"), if blocked { child_bit } else { 0 });
+}
+
 fn helper() -> Command {
     let mut command = Command::new(WORKER);
     command
@@ -278,14 +304,19 @@ fn observer_interruption_revokes_the_private_group_before_the_deadline() {
 fn timeout_reaps_completed_commands_with_inherited_ignored_child_signals() {
     for blocked in [false, true] {
         for status in [0, 37, 143] {
-            let mut command = Command::new("/bin/sh");
+            let mut command = if cfg!(target_os = "linux") {
+                let mut command = Command::new("/usr/bin/env");
+                command.arg("--ignore-signal=CHLD");
+                command
+            } else {
+                let mut command = Command::new("/bin/sh");
+                command.args(["-c", "trap '' CHLD; exec \"$@\"", "inherited-child-signals"]);
+                command
+            };
             command
                 .env("TOKIO_WORKER_THREADS", "0")
                 .env("RCH_LOG_FILE", "/dev/null/not-a-log")
                 .args([
-                    "-c",
-                    "trap '' CHLD; exec \"$@\"",
-                    "inherited-child-signals",
                     WORKER,
                     "scoped-launch",
                     "timeout",
@@ -305,6 +336,8 @@ fn timeout_reaps_completed_commands_with_inherited_ignored_child_signals() {
                     signals.add(nix::sys::signal::Signal::SIGCHLD);
                     signals.thread_block().unwrap();
                 }
+                #[cfg(target_os = "linux")]
+                assert_ignored_child_signal_setup(blocked);
                 let mut running = Running::new(command);
                 let actual = running.wait();
                 (
