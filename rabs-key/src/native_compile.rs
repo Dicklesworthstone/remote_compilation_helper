@@ -1,0 +1,1377 @@
+//! Keys for bounded C and C++ object compilation in canonical Cargo.
+//!
+//! This profile uses complete captured include-directory trees, including empty
+//! and absent roots, rather than treating a compiler depfile as a complete input
+//! closure. The live caller must retain those trees, preserve their metadata,
+//! validate source syntax against the supported profile, and prove
+//! the exact command again in an independently supervised closed namespace.
+//! Planning and key construction alone grant no execution or serving authority.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use rabs_protocol::descriptor::{ActionClass, ActionDescriptor};
+use rabs_protocol::input_evidence::{
+    ActionInputManifest, INPUT_EVIDENCE_SCHEMA_VERSION, InputFileType, NegativeDependency,
+    NegativeDependencySet,
+};
+use rabs_protocol::result_identity::{DigestAlgorithm, TypedDigest};
+
+use crate::action_key::{
+    DOMAIN_ACTION_INPUT_MANIFEST, DOMAIN_NEGATIVE_DEPENDENCY_SET, action_input_manifest_digest,
+    compute_action_key, negative_dependency_set_digest,
+};
+use crate::canonical::CanonicalEncoder;
+use crate::epochs::{CURRENT_KEY_EPOCH, CURRENT_PROJECTION_EPOCH};
+use crate::hit_verification::{descriptor_canonical_bytes, descriptor_digest};
+use crate::output_declarations::{
+    DOMAIN_OUTPUT_DECLARATIONS, OutputClass, OutputDeclaration, OutputDeclarationSet,
+};
+use crate::path_policy::{BuildPathSemanticPolicy, DOMAIN_PATH_POLICY, policy_component_digest};
+use crate::typed_digest::compute;
+
+const TOOLCHAIN: &str = "/__rabs/toolchain";
+const TARGET: &str = "/__rabs/out/cargo";
+const DATA_ROOTS: [&str; 3] = ["/__rabs/workspace", "/__rabs/cargo-home", TARGET];
+
+/// Digest of the complete retained SDK, not the compiler's name or version.
+pub const DOMAIN_NATIVE_COMPILE_TOOLCHAIN: &str = "rabs.native-compile.captured-toolchain.v1";
+/// Digest of retained input type/mode facts and the bounded source policy.
+/// Incidental mtimes are excluded only because timestamp-observing syntax is
+/// refused by this profile; this digest is not authority for arbitrary sources.
+pub const DOMAIN_NATIVE_COMPILE_METADATA: &str = "rabs.native-compile.input-metadata.v1";
+/// Versioned admission and independently verified execution policy.
+pub const NATIVE_COMPILE_PROFILE: &str = "canonical-native-compile-v1: captured SDK C/C++ compiler; \
+    one source and one initially absent ordinary ELF object; exact ordered argv and complete \
+    presented environment; C/POSIX locale and explicit SOURCE_DATE_EPOCH; no implicit system \
+    include directories; complete retained ordinary source/cwd/include trees, directory \
+    membership and absent roots; preserve copied input mtimes but refuse __TIMESTAMP__, \
+    include-presence builtins, macro includes, token pasting, escaped identifiers, pragmas \
+    and inline assembly; bounded literal-include source profile; no debug information, plugins, response files, \
+    PCH, modules, LTO, auxiliary \
+    outputs or unobserved search controls; independently supervise the exact command in a \
+    closed input view with retained runtime and fresh private output; compare complete object \
+    bytes and diagnostics before publication";
+
+/// Language selected by the exact invocation, not the wrapper's display name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeCompileLanguage {
+    /// C translation unit.
+    C,
+    /// C++ translation unit.
+    Cxx,
+}
+
+impl NativeCompileLanguage {
+    /// The existing shared action-cache class for this language.
+    #[must_use]
+    pub const fn action_class(self) -> ActionClass {
+        match self {
+            Self::C => ActionClass::NativeCompileC,
+            Self::Cxx => ActionClass::NativeCompileCxx,
+        }
+    }
+}
+
+/// Complete original invocation, canonical working directory and environment.
+#[derive(Debug, Clone, Copy)]
+pub struct NativeCompileRequest<'a> {
+    /// The captured real compiler is argv[0].
+    pub argv: &'a [String],
+    /// Actual canonical working directory.
+    pub cwd: &'a str,
+    /// Complete environment to present without silently deleting variables.
+    pub env: &'a [(String, String)],
+}
+
+/// A pure plan. The live coordinator supplies all filesystem and isolation proof.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeCompilePlan {
+    /// Captured real C or C++ compiler.
+    pub tool: String,
+    /// Byte-exact original UTF-8 invocation, in the original order.
+    pub argv: Vec<String>,
+    /// Actual canonical working directory.
+    pub cwd: String,
+    /// Complete environment, sorted by name only.
+    pub env: Vec<(String, String)>,
+    /// Selected language.
+    pub language: NativeCompileLanguage,
+    /// Absolute canonical source path.
+    pub source: String,
+    /// Absolute destination, which must be absent.
+    pub output: String,
+    /// Canonical destination directory.
+    pub output_dir: String,
+    /// Destination basename.
+    pub output_name: String,
+    /// Complete inventory roots, sorted and deduplicated. Include search order
+    /// remains in argv and must never be reconstructed from this set.
+    pub include_roots: Vec<String>,
+}
+
+/// A refusal leaves the original compiler invocation available for stock execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeCompileRefusal {
+    /// Unsupported command or flag.
+    Invocation(&'static str),
+    /// Path outside the admitted canonical layout or with ambiguous components.
+    Path(String),
+    /// Environment requires unclosed inputs or side effects.
+    Environment(String),
+    /// Retained facts do not satisfy the original invocation.
+    Facts(String),
+}
+
+impl fmt::Display for NativeCompileRefusal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invocation(reason) => write!(formatter, "unsupported native compile: {reason}"),
+            Self::Path(path) => write!(formatter, "unsupported native compile path: {path}"),
+            Self::Environment(name) => {
+                write!(formatter, "unsupported native compile environment: {name}")
+            }
+            Self::Facts(reason) => write!(formatter, "native compile facts differ: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for NativeCompileRefusal {}
+
+/// Shared action descriptor and its independently computed identities.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeCompileKey {
+    /// Complete semantic descriptor.
+    pub descriptor: ActionDescriptor,
+    /// Shared action-cache key.
+    pub action_key: TypedDigest,
+    /// Canonical descriptor identity.
+    pub descriptor_digest: TypedDigest,
+}
+
+fn within(path: &str, root: &str) -> bool {
+    path.strip_prefix(root)
+        .is_some_and(|suffix| suffix.starts_with('/'))
+}
+
+fn canonical_absolute(path: &str) -> bool {
+    path.starts_with('/')
+        && path.len() > 1
+        && path[1..].split('/').all(|part| {
+            !part.is_empty()
+                && part != "."
+                && part != ".."
+                && !part.bytes().any(|byte| byte < 32 || byte == 127)
+        })
+}
+
+fn data_path(path: &str) -> bool {
+    canonical_absolute(path)
+        && DATA_ROOTS
+            .iter()
+            .any(|root| path == *root || within(path, root))
+}
+
+fn input_path(path: &str) -> bool {
+    data_path(path) || (canonical_absolute(path) && (path == TOOLCHAIN || within(path, TOOLCHAIN)))
+}
+
+fn resolve(cwd: &str, operand: &str) -> Result<String, NativeCompileRefusal> {
+    if operand.is_empty() || operand.starts_with(['-', '@', '=', '$']) {
+        return Err(NativeCompileRefusal::Path(operand.into()));
+    }
+    let path = if operand.starts_with('/') {
+        operand.to_owned()
+    } else if matches!(operand, "." | "./") {
+        cwd.to_owned()
+    } else {
+        format!("{cwd}/{}", operand.strip_prefix("./").unwrap_or(operand))
+    };
+    if input_path(&path) {
+        Ok(path)
+    } else {
+        Err(NativeCompileRefusal::Path(operand.into()))
+    }
+}
+
+fn environment(env: &[(String, String)]) -> Result<Vec<(String, String)>, NativeCompileRefusal> {
+    let mut presented = env.to_vec();
+    presented.sort();
+    let mut epoch = false;
+    for (index, (name, value)) in presented.iter().enumerate() {
+        if name.is_empty()
+            || name.contains(['=', '\0'])
+            || value.contains('\0')
+            || (index > 0 && presented[index - 1].0 == *name)
+        {
+            return Err(NativeCompileRefusal::Environment(name.clone()));
+        }
+        if (name.starts_with("LD_") && name != "LD_LIBRARY_PATH")
+            || name.starts_with("DYLD_")
+            || name.starts_with("LLVM_")
+            || name.starts_with("GCOV_")
+            || (name.starts_with("GCC_") && name != "GCC_COLORS")
+            || name.starts_with("CLANG_")
+            || name.starts_with("CCC_")
+            || name.starts_with("CC_PRINT_")
+            || matches!(
+                name.as_str(),
+                "GLIBC_TUNABLES"
+                    | "GCONV_PATH"
+                    | "LOCPATH"
+                    | "NLSPATH"
+                    | "CPATH"
+                    | "C_INCLUDE_PATH"
+                    | "CPLUS_INCLUDE_PATH"
+                    | "OBJC_INCLUDE_PATH"
+                    | "COMPILER_PATH"
+                    | "LIBRARY_PATH"
+                    | "DEPENDENCIES_OUTPUT"
+                    | "SUNPRO_DEPENDENCIES"
+                    | "SDKROOT"
+                    | "MACOSX_DEPLOYMENT_TARGET"
+            )
+        {
+            return Err(NativeCompileRefusal::Environment(name.clone()));
+        }
+        if matches!(name.as_str(), "PATH" | "LD_LIBRARY_PATH")
+            && value.split(':').any(|path| {
+                !canonical_absolute(path) || (path != TOOLCHAIN && !within(path, TOOLCHAIN))
+            })
+        {
+            return Err(NativeCompileRefusal::Environment(format!(
+                "{name} must contain only captured SDK directories"
+            )));
+        }
+        if name == "SOURCE_DATE_EPOCH" {
+            epoch = !value.is_empty()
+                && value.bytes().all(|byte| byte.is_ascii_digit())
+                && value
+                    .parse::<u64>()
+                    .is_ok_and(|seconds| seconds <= 253_402_300_799);
+            if !epoch {
+                return Err(NativeCompileRefusal::Environment(name.clone()));
+            }
+        }
+    }
+    if !epoch {
+        return Err(NativeCompileRefusal::Environment(
+            "SOURCE_DATE_EPOCH is required".into(),
+        ));
+    }
+    let locale = presented
+        .iter()
+        .find(|(name, _)| name == "LC_ALL")
+        .map(|(_, value)| value.as_str())
+        .filter(|value| !value.is_empty());
+    if locale.is_some_and(|value| !matches!(value, "C" | "POSIX"))
+        || (locale.is_none()
+            && presented.iter().any(|(name, value)| {
+                (name == "LANG" || name.starts_with("LC_"))
+                    && !matches!(value.as_str(), "" | "C" | "POSIX")
+            }))
+    {
+        return Err(NativeCompileRefusal::Environment(
+            "effective locale must be C or POSIX".into(),
+        ));
+    }
+    Ok(presented)
+}
+
+fn simple_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "-O0"
+            | "-O1"
+            | "-O2"
+            | "-O3"
+            | "-Os"
+            | "-Oz"
+            | "-Og"
+            | "-g0"
+            | "-fPIC"
+            | "-fpic"
+            | "-fPIE"
+            | "-fpie"
+            | "-fno-PIC"
+            | "-fno-pic"
+            | "-fno-PIE"
+            | "-fno-pie"
+            | "-ffunction-sections"
+            | "-fdata-sections"
+            | "-fno-function-sections"
+            | "-fno-data-sections"
+            | "-fno-common"
+            | "-fcommon"
+            | "-fno-omit-frame-pointer"
+            | "-fomit-frame-pointer"
+            | "-fno-strict-aliasing"
+            | "-fstrict-aliasing"
+            | "-fno-exceptions"
+            | "-fexceptions"
+            | "-fno-rtti"
+            | "-frtti"
+            | "-fno-builtin"
+            | "-ffreestanding"
+            | "-fhosted"
+            | "-fno-stack-protector"
+            | "-fwrapv"
+            | "-fno-wrapv"
+            | "-fsigned-char"
+            | "-funsigned-char"
+            | "-fno-ident"
+            | "-fno-integrated-as"
+            | "-fintegrated-as"
+            | "-m32"
+            | "-m64"
+            | "-pthread"
+            | "-pedantic"
+            | "-pedantic-errors"
+            | "-Wall"
+            | "-Wextra"
+            | "-Werror"
+            | "-Wpedantic"
+            | "-w"
+            | "-Wno-unused-parameter"
+            | "-Wno-unused-variable"
+            | "-Wno-unused-function"
+            | "-Wno-deprecated-declarations"
+            | "-Werror=implicit-function-declaration"
+            | "-fdiagnostics-color=never"
+            | "-fdiagnostics-color=always"
+            | "-fno-diagnostics-show-caret"
+            | "-fdiagnostics-show-caret"
+            | "-fvisibility=hidden"
+            | "-fvisibility=default"
+            | "-fvisibility-inlines-hidden"
+            | "-std=c89"
+            | "-std=c90"
+            | "-std=c99"
+            | "-std=c11"
+            | "-std=c17"
+            | "-std=c18"
+            | "-std=gnu89"
+            | "-std=gnu90"
+            | "-std=gnu99"
+            | "-std=gnu11"
+            | "-std=gnu17"
+            | "-std=gnu18"
+            | "-std=c++98"
+            | "-std=c++03"
+            | "-std=c++11"
+            | "-std=c++14"
+            | "-std=c++17"
+            | "-std=c++20"
+            | "-std=gnu++98"
+            | "-std=gnu++03"
+            | "-std=gnu++11"
+            | "-std=gnu++14"
+            | "-std=gnu++17"
+            | "-std=gnu++20"
+    )
+}
+
+fn macro_argument(value: &str) -> bool {
+    !value.is_empty()
+        && !value.bytes().any(|byte| byte < 32 || byte == 127)
+        && !value.contains(['#', '\\'])
+        && !value.contains("??")
+        && !value.contains("%:")
+        && !value
+            .split(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+            .any(|token| {
+                matches!(
+                    token,
+                    "__TIMESTAMP__"
+                        | "__has_include"
+                        | "__has_include_next"
+                        | "__has_embed"
+                        | "_Pragma"
+                        | "__pragma"
+                        | "asm"
+                        | "__asm"
+                        | "__asm__"
+                )
+            })
+}
+
+/// Plan one bounded object compilation without rewriting its arguments.
+///
+/// Unknown flags, implicit SDK header searches and side-effecting compiler
+/// modes are refused. The caller must execute the untouched original command
+/// when admission fails, subject to its ordinary exposure frontier.
+pub fn plan_native_compile(
+    request: NativeCompileRequest<'_>,
+) -> Result<NativeCompilePlan, NativeCompileRefusal> {
+    let Some(tool) = request.argv.first() else {
+        return Err(NativeCompileRefusal::Invocation("missing compiler"));
+    };
+    let compiler = tool.rsplit('/').next().unwrap_or_default();
+    if !canonical_absolute(tool)
+        || !within(tool, TOOLCHAIN)
+        || !matches!(compiler, "cc" | "gcc" | "clang" | "c++" | "g++" | "clang++")
+    {
+        return Err(NativeCompileRefusal::Path(tool.clone()));
+    }
+    if !data_path(request.cwd) {
+        return Err(NativeCompileRefusal::Path(request.cwd.into()));
+    }
+    let mut compile = false;
+    let mut no_system = false;
+    let mut no_cxx_system = false;
+    let mut selected_language = None;
+    let mut source = None;
+    let mut output = None;
+    let mut roots = BTreeSet::from([request.cwd.to_owned()]);
+    let mut args = request.argv[1..].iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-c" if !compile => compile = true,
+            "-nostdinc" if !no_system => no_system = true,
+            "-nostdinc++" if !no_cxx_system => no_cxx_system = true,
+            "-o" if output.is_none() => {
+                let operand = args
+                    .next()
+                    .ok_or(NativeCompileRefusal::Invocation("missing -o operand"))?;
+                output = Some(resolve(request.cwd, operand)?);
+            }
+            "-x" if selected_language.is_none() && source.is_none() => {
+                selected_language = Some(match args.next().map(String::as_str) {
+                    Some("c") => NativeCompileLanguage::C,
+                    Some("c++") => NativeCompileLanguage::Cxx,
+                    _ => return Err(NativeCompileRefusal::Invocation("unsupported language")),
+                });
+            }
+            "-I" | "-isystem" | "-iquote" => {
+                let operand = args.next().ok_or(NativeCompileRefusal::Invocation(
+                    "missing include directory",
+                ))?;
+                roots.insert(resolve(request.cwd, operand)?);
+            }
+            "-D" | "-U" => {
+                if args.next().is_none_or(|value| !macro_argument(value)) {
+                    return Err(NativeCompileRefusal::Invocation("invalid macro argument"));
+                }
+            }
+            _ if arg.starts_with("-I") && arg.len() > 2 => {
+                roots.insert(resolve(request.cwd, &arg[2..])?);
+            }
+            _ if (arg.starts_with("-D") || arg.starts_with("-U")) && macro_argument(&arg[2..]) => {}
+            _ if simple_flag(arg) => {}
+            _ if !arg.starts_with(['-', '@']) && source.is_none() => {
+                source = Some(resolve(request.cwd, arg)?);
+            }
+            _ => {
+                return Err(NativeCompileRefusal::Invocation(
+                    "unknown or repeated argument",
+                ));
+            }
+        }
+    }
+    if !compile || !no_system {
+        return Err(NativeCompileRefusal::Invocation(
+            "explicit -c and -nostdinc are required",
+        ));
+    }
+    let source = source.ok_or(NativeCompileRefusal::Invocation("one source is required"))?;
+    if !data_path(&source) || DATA_ROOTS.contains(&source.as_str()) {
+        return Err(NativeCompileRefusal::Path(source));
+    }
+    let language = match source.rsplit('.').next() {
+        Some("c") if matches!(compiler, "c++" | "g++" | "clang++") => NativeCompileLanguage::Cxx,
+        Some("c") => NativeCompileLanguage::C,
+        Some("cc" | "cpp" | "cxx" | "C") => NativeCompileLanguage::Cxx,
+        _ => {
+            return Err(NativeCompileRefusal::Invocation(
+                "unsupported source suffix",
+            ));
+        }
+    };
+    let language = selected_language.unwrap_or(language);
+    if language == NativeCompileLanguage::Cxx && !no_cxx_system {
+        return Err(NativeCompileRefusal::Invocation("C++ requires -nostdinc++"));
+    }
+    let output = output.ok_or(NativeCompileRefusal::Invocation(
+        "explicit output is required",
+    ))?;
+    if !within(&output, TARGET) || !output.ends_with(".o") || output == source {
+        return Err(NativeCompileRefusal::Path(output));
+    }
+    let (output_dir, output_name) = output
+        .rsplit_once('/')
+        .ok_or_else(|| NativeCompileRefusal::Path(output.clone()))?;
+    roots.insert(
+        source
+            .rsplit_once('/')
+            .ok_or_else(|| NativeCompileRefusal::Path(source.clone()))?
+            .0
+            .to_owned(),
+    );
+    Ok(NativeCompilePlan {
+        tool: tool.clone(),
+        argv: request.argv.to_vec(),
+        cwd: request.cwd.to_owned(),
+        env: environment(request.env)?,
+        language,
+        source,
+        output_dir: output_dir.to_owned(),
+        output_name: output_name.to_owned(),
+        output,
+        include_roots: roots.into_iter().collect(),
+    })
+}
+
+fn facts(reason: &str) -> NativeCompileRefusal {
+    NativeCompileRefusal::Facts(reason.into())
+}
+
+fn captured_path<'a>(
+    plan: &NativeCompilePlan,
+    raw: &'a [u8],
+) -> Result<&'a str, NativeCompileRefusal> {
+    let path = std::str::from_utf8(raw).map_err(|_| facts("non-UTF-8 inventory path"))?;
+    if !input_path(path)
+        || !plan
+            .include_roots
+            .iter()
+            .any(|root| path == root || within(path, root))
+    {
+        return Err(facts(
+            "inventory path is outside the declared capture roots",
+        ));
+    }
+    Ok(path)
+}
+
+fn validate_inputs(
+    plan: &NativeCompilePlan,
+    manifest: &ActionInputManifest,
+    negatives: &NegativeDependencySet,
+) -> Result<(), NativeCompileRefusal> {
+    if manifest.schema_version != INPUT_EVIDENCE_SCHEMA_VERSION
+        || negatives.schema_version != INPUT_EVIDENCE_SCHEMA_VERSION
+        || !manifest.approved_generated_objects.is_empty()
+    {
+        return Err(facts(
+            "unsupported input evidence schema or implicit generated objects",
+        ));
+    }
+    let mut files = BTreeSet::new();
+    for input in &manifest.inputs {
+        let path = captured_path(plan, input.virtual_path.as_bytes())?;
+        if input.file_type != InputFileType::Regular
+            || !input.symlink_resolution.is_empty()
+            || path == plan.output
+            || !files.insert(path)
+        {
+            return Err(facts(
+                "ordinary input paths must be unique and exclude the fresh output",
+            ));
+        }
+    }
+    if !files.contains(plan.source.as_str()) {
+        return Err(facts(
+            "the exact source is missing from the retained input tree",
+        ));
+    }
+    let mut directories = BTreeMap::new();
+    for listing in &manifest.directory_enumerations {
+        let path = captured_path(plan, listing.virtual_path.as_bytes())?;
+        if files.contains(path) || directories.insert(path, listing).is_some() {
+            return Err(facts("duplicate or conflicting input directory"));
+        }
+    }
+    let mut absent = BTreeSet::new();
+    for entry in &negatives.entries {
+        let NegativeDependency::MissingPath { virtual_path } = entry else {
+            return Err(facts(
+                "only exact missing inventory roots and output are admitted",
+            ));
+        };
+        let path = std::str::from_utf8(virtual_path.as_bytes())
+            .map_err(|_| facts("non-UTF-8 absent path"))?;
+        if (path != plan.output && !plan.include_roots.iter().any(|root| root == path))
+            || files.contains(path)
+            || directories.contains_key(path)
+            || !absent.insert(path)
+        {
+            return Err(facts(
+                "absent path is duplicated, present, or outside the plan",
+            ));
+        }
+    }
+    if !absent.contains(plan.output.as_str()) || !directories.contains_key(plan.cwd.as_str()) {
+        return Err(facts(
+            "fresh output absence and complete working directory are required",
+        ));
+    }
+    for root in &plan.include_roots {
+        if !directories.contains_key(root.as_str()) && !absent.contains(root.as_str()) {
+            return Err(facts(
+                "each input root needs a complete listing or an absence fact",
+            ));
+        }
+    }
+    for path in files.iter().chain(directories.keys()).copied() {
+        if absent
+            .iter()
+            .any(|root| path == *root || within(path, root))
+        {
+            return Err(facts("a missing root contains a supplied input"));
+        }
+        if plan.include_roots.iter().any(|root| root == path)
+            && !directories.keys().any(|ancestor| within(path, ancestor))
+        {
+            continue;
+        }
+        let (parent, name) = path
+            .rsplit_once('/')
+            .ok_or_else(|| facts("missing parent"))?;
+        let Some(listing) = directories.get(parent) else {
+            return Err(facts("input tree omits an intermediate directory"));
+        };
+        if !listing
+            .entries
+            .iter()
+            .any(|entry| entry.as_bytes() == name.as_bytes())
+        {
+            return Err(facts("input is not present in its parent's exact listing"));
+        }
+    }
+    for (&path, listing) in &directories {
+        let mut entries = BTreeSet::new();
+        for entry in &listing.entries {
+            let name =
+                std::str::from_utf8(entry.as_bytes()).map_err(|_| facts("non-UTF-8 entry"))?;
+            if name.is_empty()
+                || matches!(name, "." | "..")
+                || name.contains('/')
+                || name.bytes().any(|byte| byte < 32 || byte == 127)
+                || !entries.insert(name)
+            {
+                return Err(facts("invalid or duplicate directory entry"));
+            }
+            let child = format!("{path}/{name}");
+            if !files.contains(child.as_str()) && !directories.contains_key(child.as_str()) {
+                return Err(facts(
+                    "a listed input has no retained file or directory fact",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Build the shared semantic key from complete, retained input evidence.
+///
+/// `metadata` binds retained input path/type/mode facts and the bounded source
+/// policy. The profile refuses timestamp-observing and indirect-read syntax;
+/// incidental capture mtimes must not fragment otherwise identical actions.
+/// Source syntax validation, retained-generation checks, output absence and
+/// independent execution remain the live coordinator's responsibilities.
+pub fn native_compile_key(
+    plan: &NativeCompilePlan,
+    inputs: &ActionInputManifest,
+    negatives: &NegativeDependencySet,
+    toolchain: &TypedDigest,
+    runtime: &TypedDigest,
+    metadata: &TypedDigest,
+) -> Result<NativeCompileKey, NativeCompileRefusal> {
+    let checked = plan_native_compile(NativeCompileRequest {
+        argv: &plan.argv,
+        cwd: &plan.cwd,
+        env: &plan.env,
+    })?;
+    if &checked != plan {
+        return Err(facts("plan fields differ from the untouched invocation"));
+    }
+    if toolchain.algorithm != DigestAlgorithm::Sha256V1
+        || toolchain.domain != DOMAIN_NATIVE_COMPILE_TOOLCHAIN
+        || runtime.algorithm != DigestAlgorithm::Sha256V1
+        || metadata.algorithm != DigestAlgorithm::Sha256V1
+        || metadata.domain != DOMAIN_NATIVE_COMPILE_METADATA
+    {
+        return Err(facts(
+            "captured SDK, runtime and metadata require their typed SHA-256 identities",
+        ));
+    }
+    validate_inputs(plan, inputs, negatives)?;
+    let mut invocation = CanonicalEncoder::new();
+    invocation
+        .str(NATIVE_COMPILE_PROFILE)
+        .seq(&plan.argv, |encoder, value| {
+            encoder.str(value);
+        })
+        .seq(&plan.include_roots, |encoder, value| {
+            encoder.str(value);
+        });
+    let mut environment = CanonicalEncoder::new();
+    environment.seq(&plan.env, |encoder, (name, value)| {
+        encoder.str(name).str(value);
+    });
+    let mut execution = CanonicalEncoder::new();
+    execution
+        .str(NATIVE_COMPILE_PROFILE)
+        .str(runtime.domain)
+        .bytes(&runtime.bytes)
+        .str(metadata.domain)
+        .bytes(&metadata.bytes);
+    let outputs = OutputDeclarationSet {
+        declarations: vec![OutputDeclaration {
+            virtual_path: plan.output.clone(),
+            class: OutputClass::File,
+            optional: false,
+        }],
+    };
+    let descriptor = ActionDescriptor {
+        key_epoch: CURRENT_KEY_EPOCH,
+        projection_epoch: CURRENT_PROJECTION_EPOCH,
+        action_class: plan.language.action_class(),
+        normalized_invocation: compute("rabs.native-compile.invocation.v1", &invocation.finish()),
+        virtual_working_directory: compute("rabs.native-compile.cwd.v1", plan.cwd.as_bytes()),
+        action_inputs: action_input_manifest_digest(inputs)
+            .map_err(|error| facts(&error.to_string()))?,
+        negative_dependencies: negative_dependency_set_digest(negatives)
+            .map_err(|error| facts(&error.to_string()))?,
+        dependency_inputs: compute(
+            "rabs.native-compile.dependencies.v1",
+            b"complete retained input directory trees",
+        ),
+        toolchain: toolchain.clone(),
+        output_platform: compute(
+            "rabs.native-compile.output-platform.v1",
+            b"ordinary non-LTO ELF relocatable from captured compiler",
+        ),
+        environment: compute("rabs.native-compile.environment.v1", &environment.finish()),
+        sandbox_semantic_policy: compute(
+            "rabs.native-compile.isolation.v1",
+            NATIVE_COMPILE_PROFILE.as_bytes(),
+        ),
+        build_path_semantic_policy: policy_component_digest(
+            BuildPathSemanticPolicy::CanonicalPortablePath,
+        ),
+        execution_semantics: compute("rabs.native-compile.execution.v1", &execution.finish()),
+        output_declarations: outputs
+            .declaration_digest()
+            .map_err(|error| facts(&format!("{error:?}")))?,
+    };
+    Ok(NativeCompileKey {
+        action_key: compute_action_key(&descriptor).final_key,
+        descriptor_digest: descriptor_digest(&descriptor_canonical_bytes(&descriptor)),
+        descriptor,
+    })
+}
+
+/// Recognize only this version's independently verified compiler profile.
+/// This discriminator is not evidence of execution, capture or publication.
+#[must_use]
+pub fn is_native_compile_descriptor(descriptor: &ActionDescriptor) -> bool {
+    let domains = [
+        "rabs.native-compile.invocation.v1",
+        "rabs.native-compile.cwd.v1",
+        DOMAIN_ACTION_INPUT_MANIFEST,
+        DOMAIN_NEGATIVE_DEPENDENCY_SET,
+        "rabs.native-compile.dependencies.v1",
+        DOMAIN_NATIVE_COMPILE_TOOLCHAIN,
+        "rabs.native-compile.output-platform.v1",
+        "rabs.native-compile.environment.v1",
+        "rabs.native-compile.isolation.v1",
+        DOMAIN_PATH_POLICY,
+        "rabs.native-compile.execution.v1",
+        DOMAIN_OUTPUT_DECLARATIONS,
+    ];
+    let components = descriptor.key_input_components();
+    matches!(
+        descriptor.action_class,
+        ActionClass::NativeCompileC | ActionClass::NativeCompileCxx
+    ) && descriptor.key_epoch == CURRENT_KEY_EPOCH
+        && descriptor.projection_epoch == CURRENT_PROJECTION_EPOCH
+        && components.len() == domains.len()
+        && components.iter().zip(domains).all(|((_, digest), domain)| {
+            digest.algorithm == DigestAlgorithm::Sha256V1 && digest.domain == domain
+        })
+        && descriptor.sandbox_semantic_policy
+            == compute(
+                "rabs.native-compile.isolation.v1",
+                NATIVE_COMPILE_PROFILE.as_bytes(),
+            )
+        && descriptor.dependency_inputs
+            == compute(
+                "rabs.native-compile.dependencies.v1",
+                b"complete retained input directory trees",
+            )
+        && descriptor.output_platform
+            == compute(
+                "rabs.native-compile.output-platform.v1",
+                b"ordinary non-LTO ELF relocatable from captured compiler",
+            )
+        && descriptor.build_path_semantic_policy
+            == policy_component_digest(BuildPathSemanticPolicy::CanonicalPortablePath)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rabs_protocol::input_evidence::{DirectoryEnumeration, PositiveInput};
+    use rabs_protocol::raw_bytes::RawBytes;
+    use rabs_protocol::result_identity::ObjectId;
+
+    const CWD: &str = "/__rabs/workspace/native";
+    const GENERATED: &str = "/__rabs/out/cargo/generated";
+    const OUTPUT: &str = "/__rabs/out/cargo/native/object.o";
+
+    fn args() -> Vec<String> {
+        [
+            "/__rabs/toolchain/bin/gcc",
+            "-nostdinc",
+            "-O2",
+            "-fPIC",
+            "-c",
+            "source.c",
+            "-I",
+            "include",
+            "-I",
+            GENERATED,
+            "-D",
+            "VALUE=7",
+            "-o",
+            OUTPUT,
+        ]
+        .map(String::from)
+        .to_vec()
+    }
+
+    fn env() -> Vec<(String, String)> {
+        vec![
+            ("SOURCE_DATE_EPOCH".into(), "1234567890".into()),
+            ("LC_ALL".into(), "C".into()),
+            ("PATH".into(), "/__rabs/toolchain/bin".into()),
+        ]
+    }
+
+    fn planned() -> NativeCompilePlan {
+        plan_native_compile(NativeCompileRequest {
+            argv: &args(),
+            cwd: CWD,
+            env: &env(),
+        })
+        .unwrap()
+    }
+
+    fn file(path: &str, contents: &[u8]) -> PositiveInput {
+        PositiveInput {
+            virtual_path: RawBytes::from(path),
+            object: ObjectId(compute("rabs.native-compile.test-object.v1", contents)),
+            file_type: InputFileType::Regular,
+            executable: false,
+            symlink_resolution: Vec::new(),
+        }
+    }
+
+    fn directory(path: &str, entries: &[&str]) -> DirectoryEnumeration {
+        DirectoryEnumeration {
+            virtual_path: RawBytes::from(path),
+            entries: entries.iter().map(|entry| RawBytes::from(*entry)).collect(),
+        }
+    }
+
+    fn inputs() -> ActionInputManifest {
+        ActionInputManifest {
+            schema_version: INPUT_EVIDENCE_SCHEMA_VERSION,
+            inputs: vec![
+                file(
+                    &format!("{CWD}/source.c"),
+                    b"#include <header.h>\nint answer(void) { return VALUE; }",
+                ),
+                file(&format!("{CWD}/include/header.h"), b"#define VALUE 9"),
+            ],
+            directory_enumerations: vec![
+                directory(CWD, &["include", "source.c"]),
+                directory(&format!("{CWD}/include"), &["header.h"]),
+            ],
+            approved_generated_objects: Vec::new(),
+        }
+    }
+
+    fn negatives() -> NegativeDependencySet {
+        NegativeDependencySet {
+            schema_version: INPUT_EVIDENCE_SCHEMA_VERSION,
+            entries: [GENERATED, OUTPUT]
+                .map(|path| NegativeDependency::MissingPath {
+                    virtual_path: RawBytes::from(path),
+                })
+                .to_vec(),
+        }
+    }
+
+    fn keyed(
+        plan: &NativeCompilePlan,
+        inputs: &ActionInputManifest,
+        negatives: &NegativeDependencySet,
+    ) -> Result<NativeCompileKey, NativeCompileRefusal> {
+        native_compile_key(
+            plan,
+            inputs,
+            negatives,
+            &compute(DOMAIN_NATIVE_COMPILE_TOOLCHAIN, b"sdk"),
+            &compute("rabs.native-compile.test-runtime.v1", b"runtime"),
+            &compute(
+                DOMAIN_NATIVE_COMPILE_METADATA,
+                b"retained path/type/mode facts",
+            ),
+        )
+    }
+
+    #[test]
+    fn plans_exact_c_and_cxx_commands_without_rewriting_the_invocation() {
+        let plan = planned();
+        assert_eq!(plan.argv, args());
+        assert_eq!(plan.language, NativeCompileLanguage::C);
+        assert_eq!(plan.source, format!("{CWD}/source.c"));
+        assert_eq!(plan.output, OUTPUT);
+        assert_eq!(plan.output_name, "object.o");
+        assert_eq!(plan.output_dir, "/__rabs/out/cargo/native");
+        assert_eq!(
+            plan.include_roots,
+            [GENERATED.into(), CWD.into(), format!("{CWD}/include")]
+        );
+        assert_eq!(plan.env.len(), env().len());
+        assert_eq!(plan.env[0], ("LC_ALL".into(), "C".into()));
+
+        for compiler in ["g++", "clang++", "c++"] {
+            let mut command = args();
+            command[0] = format!("/__rabs/toolchain/bin/{compiler}");
+            command.insert(2, "-nostdinc++".into());
+            let plan = plan_native_compile(NativeCompileRequest {
+                argv: &command,
+                cwd: CWD,
+                env: &env(),
+            })
+            .unwrap();
+            assert_eq!(plan.language, NativeCompileLanguage::Cxx);
+            assert_eq!(plan.argv, command);
+        }
+        let mut command = args();
+        command.splice(1..1, ["-x".into(), "c++".into(), "-nostdinc++".into()]);
+        let plan = plan_native_compile(NativeCompileRequest {
+            argv: &command,
+            cwd: CWD,
+            env: &env(),
+        })
+        .unwrap();
+        assert_eq!(plan.language.action_class(), ActionClass::NativeCompileCxx);
+    }
+
+    #[test]
+    fn accepts_ordered_explicit_include_roots_and_attached_macro_arguments() {
+        let command = [
+            "/__rabs/toolchain/bin/clang",
+            "-nostdinc",
+            "-c",
+            "./source.c",
+            "-I.",
+            "-Iinclude",
+            "-isystem",
+            "/__rabs/toolchain/include",
+            "-iquote",
+            "generated",
+            "-DVALUE=(1+2)",
+            "-UUNWANTED",
+            "-o",
+            OUTPUT,
+        ]
+        .map(String::from);
+        let plan = plan_native_compile(NativeCompileRequest {
+            argv: &command,
+            cwd: CWD,
+            env: &env(),
+        })
+        .unwrap();
+        assert_eq!(plan.argv, command);
+        assert!(plan.include_roots.contains(&CWD.to_owned()));
+        assert!(
+            plan.include_roots
+                .contains(&"/__rabs/toolchain/include".to_owned())
+        );
+        assert!(plan.include_roots.contains(&format!("{CWD}/generated")));
+    }
+
+    #[test]
+    fn refuses_open_ended_flags_side_effects_and_ambiguous_command_shapes() {
+        for flag in [
+            "-M",
+            "-MD",
+            "-MMD",
+            "-MFdeps.d",
+            "-MJcompile.json",
+            "-save-temps",
+            "-save-temps=obj",
+            "-fprofile-generate",
+            "--coverage",
+            "-fstack-usage",
+            "-ftime-trace",
+            "-fdump-tree-all",
+            "-flto",
+            "-fmodules",
+            "-fmodules-ts",
+            "-fplugin=plugin.so",
+            "-g",
+            "-g1",
+            "-g3",
+            "-gdwarf-5",
+            "-gline-tables-only",
+            "-DSTAMP=__TIMESTAMP__",
+            "-DSTAMP=__TIME##STAMP__",
+            "-DSTAMP=__TIME%:%:STAMP__",
+            "-DSTAMP=__TIME??=??=STAMP__",
+            "-DAS=asm",
+            "-DAS=__asm__",
+            "-DSIDE=_Pragma(\"once\")",
+            "-DHAS=__has_include",
+            "-DHIDDEN=\\u005f_TIMESTAM P__",
+            "-include",
+            "-imacros",
+            "--sysroot=/usr",
+            "-B/usr/bin",
+            "-Xclang",
+            "-Wp,-MD,deps.d",
+            "-Wa,-I,/tmp",
+            "@arguments.rsp",
+            "-march=native",
+            "-mtune=native",
+            "-oother.o",
+            "another.c",
+            "-c",
+            "-nostdinc",
+            "-E",
+            "-S",
+            "-shared",
+            "-",
+        ] {
+            let mut command = args();
+            command.push(flag.into());
+            assert!(
+                plan_native_compile(NativeCompileRequest {
+                    argv: &command,
+                    cwd: CWD,
+                    env: &env(),
+                })
+                .is_err(),
+                "unexpectedly admitted {flag}"
+            );
+        }
+        for tail in [
+            vec!["-D"],
+            vec!["-I"],
+            vec!["-x", "c++"],
+            vec!["-o", OUTPUT],
+        ] {
+            let mut command = args();
+            command.extend(tail.iter().map(|value| (*value).to_owned()));
+            assert!(
+                plan_native_compile(NativeCompileRequest {
+                    argv: &command,
+                    cwd: CWD,
+                    env: &env(),
+                })
+                .is_err(),
+                "unexpectedly admitted {tail:?}"
+            );
+        }
+        let mut command = args();
+        command.retain(|arg| arg != "-nostdinc");
+        assert!(
+            plan_native_compile(NativeCompileRequest {
+                argv: &command,
+                cwd: CWD,
+                env: &env(),
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn refuses_ambient_paths_and_compiler_special_include_spelling() {
+        for operand in [
+            "../include",
+            "/usr/include",
+            "/__rabs/workspace-other/include",
+            "=include",
+            "$SYSROOT/include",
+            "include//headers",
+            "include/./headers",
+        ] {
+            let mut command = args();
+            command[7] = operand.into();
+            assert!(
+                plan_native_compile(NativeCompileRequest {
+                    argv: &command,
+                    cwd: CWD,
+                    env: &env(),
+                })
+                .is_err(),
+                "unexpectedly admitted {operand}"
+            );
+        }
+        for tool in [
+            "gcc",
+            "/usr/bin/gcc",
+            "/__rabs/toolchain/bin/ccache",
+            "/__rabs/toolchain-shadow/bin/gcc",
+        ] {
+            let mut command = args();
+            command[0] = tool.into();
+            assert!(
+                plan_native_compile(NativeCompileRequest {
+                    argv: &command,
+                    cwd: CWD,
+                    env: &env(),
+                })
+                .is_err()
+            );
+        }
+        for destination in [
+            "/__rabs/workspace/native/object.o",
+            "/__rabs/out/cargo-shadow/object.o",
+            "/__rabs/out/cargo/object.s",
+            "/__rabs/out/cargo/../object.o",
+        ] {
+            let mut command = args();
+            *command.last_mut().unwrap() = destination.into();
+            assert!(
+                plan_native_compile(NativeCompileRequest {
+                    argv: &command,
+                    cwd: CWD,
+                    env: &env(),
+                })
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_unbound_clock_and_environment_search_or_output_controls() {
+        for epoch in [
+            "",
+            "-1",
+            "+1",
+            "1.0",
+            " 1",
+            "253402300800",
+            "18446744073709551616",
+        ] {
+            let mut presented = env();
+            presented[0].1 = epoch.into();
+            assert!(
+                plan_native_compile(NativeCompileRequest {
+                    argv: &args(),
+                    cwd: CWD,
+                    env: &presented,
+                })
+                .is_err(),
+                "unexpectedly admitted epoch {epoch:?}"
+            );
+        }
+        assert!(
+            plan_native_compile(NativeCompileRequest {
+                argv: &args(),
+                cwd: CWD,
+                env: &[],
+            })
+            .is_err()
+        );
+        for name in [
+            "CPATH",
+            "C_INCLUDE_PATH",
+            "CPLUS_INCLUDE_PATH",
+            "COMPILER_PATH",
+            "GCC_EXEC_PREFIX",
+            "GCC_COMPARE_DEBUG",
+            "DEPENDENCIES_OUTPUT",
+            "SUNPRO_DEPENDENCIES",
+            "LLVM_PROFILE_FILE",
+            "CLANG_CONFIG_FILE",
+            "LD_PRELOAD",
+            "GLIBC_TUNABLES",
+            "SOURCE_DATE_EPOCH",
+        ] {
+            let mut presented = env();
+            presented.push((name.into(), "value".into()));
+            assert!(
+                plan_native_compile(NativeCompileRequest {
+                    argv: &args(),
+                    cwd: CWD,
+                    env: &presented,
+                })
+                .is_err(),
+                "unexpectedly admitted {name}"
+            );
+        }
+        for path in [
+            "",
+            ":/__rabs/toolchain/bin",
+            "/usr/bin",
+            "/__rabs/toolchain/bin:",
+            "relative/bin",
+        ] {
+            let mut presented = env();
+            presented[2].1 = path.into();
+            assert!(
+                plan_native_compile(NativeCompileRequest {
+                    argv: &args(),
+                    cwd: CWD,
+                    env: &presented,
+                })
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn source_headers_macros_search_order_and_new_include_candidates_change_keys() {
+        let plan = planned();
+        let base = keyed(&plan, &inputs(), &negatives()).unwrap();
+        assert!(is_native_compile_descriptor(&base.descriptor));
+        for index in 0..2 {
+            let mut changed = inputs();
+            changed.inputs[index].object = ObjectId(compute(
+                "rabs.native-compile.test-object.v1",
+                b"new input bytes",
+            ));
+            assert_ne!(
+                base.action_key,
+                keyed(&plan, &changed, &negatives()).unwrap().action_key
+            );
+        }
+        let mut command = args();
+        command[11] = "VALUE=8".into();
+        let macro_change = plan_native_compile(NativeCompileRequest {
+            argv: &command,
+            cwd: CWD,
+            env: &env(),
+        })
+        .unwrap();
+        assert_ne!(
+            base.action_key,
+            keyed(&macro_change, &inputs(), &negatives())
+                .unwrap()
+                .action_key
+        );
+
+        let mut command = args();
+        command.swap(7, 9);
+        let order_change = plan_native_compile(NativeCompileRequest {
+            argv: &command,
+            cwd: CWD,
+            env: &env(),
+        })
+        .unwrap();
+        assert_eq!(order_change.include_roots, plan.include_roots);
+        assert_ne!(
+            base.action_key,
+            keyed(&order_change, &inputs(), &negatives())
+                .unwrap()
+                .action_key
+        );
+
+        let mut appeared = inputs();
+        appeared
+            .inputs
+            .push(file(&format!("{GENERATED}/header.h"), b"#define VALUE 11"));
+        appeared
+            .directory_enumerations
+            .push(directory(GENERATED, &["header.h"]));
+        let mut present = negatives();
+        present.entries.remove(0);
+        assert_ne!(
+            base.action_key,
+            keyed(&plan, &appeared, &present).unwrap().action_key
+        );
+    }
+
+    #[test]
+    fn validates_complete_inventory_instead_of_trusting_a_header_depfile() {
+        let plan = planned();
+        let mut corruptions = Vec::new();
+        let mut changed = inputs();
+        changed.inputs.pop();
+        corruptions.push(changed);
+        let mut changed = inputs();
+        changed.directory_enumerations.pop();
+        corruptions.push(changed);
+        let mut changed = inputs();
+        changed.directory_enumerations[0].entries.clear();
+        corruptions.push(changed);
+        let mut changed = inputs();
+        changed.directory_enumerations[1]
+            .entries
+            .push(RawBytes::from("not-captured.h"));
+        corruptions.push(changed);
+        let mut changed = inputs();
+        changed.inputs[0].file_type = InputFileType::Symlink;
+        corruptions.push(changed);
+        let mut changed = inputs();
+        changed.inputs.push(changed.inputs[0].clone());
+        corruptions.push(changed);
+        let mut changed = inputs();
+        changed.directory_enumerations[1]
+            .entries
+            .push(RawBytes::from("header.h"));
+        corruptions.push(changed);
+        let mut changed = inputs();
+        changed.inputs.push(file(OUTPUT, b"stale output"));
+        corruptions.push(changed);
+        for changed in corruptions {
+            assert!(keyed(&plan, &changed, &negatives()).is_err());
+        }
+        let mut no_absence = negatives();
+        no_absence.entries.pop();
+        assert!(keyed(&plan, &inputs(), &no_absence).is_err());
+        let mut forged = plan.clone();
+        forged.include_roots.push("/__rabs/unobserved".into());
+        assert!(keyed(&forged, &inputs(), &negatives()).is_err());
+    }
+
+    #[test]
+    fn retained_metadata_and_runtime_are_separately_bound_to_the_key() {
+        let plan = planned();
+        let key = |sdk: &TypedDigest, runtime: &TypedDigest, metadata: &TypedDigest| {
+            native_compile_key(&plan, &inputs(), &negatives(), sdk, runtime, metadata)
+        };
+        let sdk = compute(DOMAIN_NATIVE_COMPILE_TOOLCHAIN, b"sdk");
+        let runtime = compute("rabs.native-compile.test-runtime.v1", b"runtime");
+        let metadata = compute(DOMAIN_NATIVE_COMPILE_METADATA, b"regular mode 0644");
+        let base = key(&sdk, &runtime, &metadata).unwrap();
+        assert_ne!(
+            base.action_key,
+            key(
+                &sdk,
+                &runtime,
+                &compute(DOMAIN_NATIVE_COMPILE_METADATA, b"regular mode 0755")
+            )
+            .unwrap()
+            .action_key
+        );
+        assert_ne!(
+            base.action_key,
+            key(&sdk, &compute(runtime.domain, b"new runtime"), &metadata)
+                .unwrap()
+                .action_key
+        );
+        assert!(key(&compute("rabs.wrong-sdk.v1", b"sdk"), &runtime, &metadata).is_err());
+        assert!(
+            key(
+                &sdk,
+                &runtime,
+                &compute("rabs.wrong-metadata.v1", b"regular mode 0644")
+            )
+            .is_err()
+        );
+        let mut forged = base.descriptor;
+        forged.sandbox_semantic_policy = compute(
+            "rabs.native-compile.isolation.v1",
+            b"unverified local execution",
+        );
+        assert!(!is_native_compile_descriptor(&forged));
+    }
+}
