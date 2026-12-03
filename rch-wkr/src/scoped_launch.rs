@@ -253,6 +253,15 @@ mod unix {
                         signal as usize,
                     )?);
             }
+            // Ignored SIGCHLD (or SA_NOCLDWAIT) would discard the child's
+            // status and force every completed command to hit the watchdog.
+            // Keep child notification separate from interruption: normal child
+            // exit must not revoke the group. exec restores a default handler
+            // for the command; synchronous wait also works with a blocked mask.
+            watchdog.registrations.push(signal_hook::flag::register(
+                signal_hook::consts::SIGCHLD,
+                Arc::new(AtomicBool::new(false)),
+            )?);
             // Arm independently before spawn: waiting for a command's exec,
             // stopped direct children, and full inherited pipes stay bounded.
             watchdog.thread = Some(

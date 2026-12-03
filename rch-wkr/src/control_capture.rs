@@ -319,7 +319,7 @@ fn capture(arguments: &[OsString]) -> std::io::Result<i32> {
     use std::os::unix::process::ExitStatusExt as _;
     use std::process::{Command, Stdio};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     let invalid = || {
         io::Error::new(
@@ -357,6 +357,16 @@ fn capture(arguments: &[OsString]) -> std::io::Result<i32> {
     if let Some(status) = interruption() {
         return Ok(status);
     }
+
+    // An inherited SIG_IGN/SA_NOCLDWAIT would auto-reap the command before
+    // wait(), leaving even a successful observation unconfirmable. Catch this
+    // notification separately from cancellation before spawning. The caught
+    // disposition becomes default at exec; a blocked SIGCHLD mask may remain
+    // blocked because the synchronous wait observes the kernel child status.
+    let _child_notification = signal_hook::flag::register(
+        signal_hook::consts::SIGCHLD,
+        Arc::new(AtomicBool::new(false)),
+    )?;
 
     // One kernel pipe preserves the order of stdout/stderr writes. CLOEXEC
     // closes only our private descriptors; inherited witnesses such as fd 8

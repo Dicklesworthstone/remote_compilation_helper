@@ -279,6 +279,83 @@ impl Drop for OwnedGroup {
 }
 
 #[test]
+fn capture_reaps_commands_with_inherited_ignored_child_signals() {
+    for blocked in [false, true] {
+        for status in [0, 17, 143] {
+            let fixture = Fixture::new();
+            let mut command = Command::new("/bin/sh");
+            fixture.configure(&mut command);
+            command
+                .args([
+                    "-c",
+                    "trap '' CHLD; exec \"$@\"",
+                    "inherited-child-signals",
+                    WORKER,
+                    "control-capture",
+                    "64",
+                    "/bin/sh",
+                    "-c",
+                    "printf 'complete\\n\\n'; if [ \"$1\" = 143 ]; then kill -TERM $$; fi; exit \"$1\"",
+                    "observed-command",
+                ])
+                .arg(status.to_string());
+            // Only this fixture thread changes its mask. The worker inherits
+            // it; other test threads and the outer test harness do not.
+            let output = thread::spawn(move || {
+                if blocked {
+                    let mut signals = nix::sys::signal::SigSet::empty();
+                    signals.add(nix::sys::signal::Signal::SIGCHLD);
+                    signals.thread_block().unwrap();
+                }
+                OwnedGroup::spawn(command).finish()
+            })
+            .join()
+            .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(status),
+                "blocked={blocked}: {output:?}"
+            );
+            if status == 0 {
+                assert_eq!(output.stdout, b"complete\n\n");
+                assert!(output.stderr.is_empty(), "{output:?}");
+            } else {
+                assert!(output.stdout.is_empty(), "{output:?}");
+                assert_eq!(output.stderr, b"complete\n\n");
+            }
+            assert_eq!(std::fs::read(&fixture.blocked).unwrap(), b"preserve");
+        }
+    }
+}
+
+#[test]
+fn inherited_ignored_child_signal_keeps_pipe_holders_owned_until_eof() {
+    let fixture = Fixture::new();
+    let ready = fixture.directory.path().join("ready");
+    let release = fixture.directory.path().join("release");
+    let mut command = Command::new("/bin/sh");
+    fixture.configure(&mut command);
+    command
+        .args([
+            "-c", "trap '' CHLD; exec \"$@\"", "inherited-child-signals",
+            WORKER, "control-capture", "64", "/bin/sh", "-c",
+            "printf prefix; (printf ready > \"$1\"; while [ ! -f \"$2\" ]; do /bin/sleep 0.01; done; printf suffix) & exit 0",
+            "held-output",
+        ])
+        .arg(&ready)
+        .arg(&release);
+    let child = OwnedGroup::spawn(command);
+    child.ready(&ready);
+    child.assert_waiting();
+    std::fs::write(&release, b"release").unwrap();
+    let output = child.finish();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"prefixsuffix");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(std::fs::read(&fixture.blocked).unwrap(), b"preserve");
+}
+
+#[test]
 fn foreground_exit_does_not_finish_before_inherited_output_drains() {
     for invalid in [false, true] {
         let fixture = Fixture::new();

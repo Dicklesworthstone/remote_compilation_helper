@@ -275,6 +275,54 @@ fn observer_interruption_revokes_the_private_group_before_the_deadline() {
 }
 
 #[test]
+fn timeout_reaps_completed_commands_with_inherited_ignored_child_signals() {
+    for blocked in [false, true] {
+        for status in [0, 37, 143] {
+            let mut command = Command::new("/bin/sh");
+            command
+                .env("TOKIO_WORKER_THREADS", "0")
+                .env("RCH_LOG_FILE", "/dev/null/not-a-log")
+                .args([
+                    "-c",
+                    "trap '' CHLD; exec \"$@\"",
+                    "inherited-child-signals",
+                    WORKER,
+                    "scoped-launch",
+                    "timeout",
+                    "--closed-stdio",
+                    "0",
+                    "--signal=KILL",
+                    "2s",
+                    "/bin/sh",
+                    "-c",
+                    "printf 'out\\n'; printf 'err\\n' >&2; if [ \"$1\" = 143 ]; then kill -TERM $$; fi; exit \"$1\"",
+                    "observed-command",
+                ])
+                .arg(status.to_string());
+            let (actual, stdout, stderr) = thread::spawn(move || {
+                if blocked {
+                    let mut signals = nix::sys::signal::SigSet::empty();
+                    signals.add(nix::sys::signal::Signal::SIGCHLD);
+                    signals.thread_block().unwrap();
+                }
+                let mut running = Running::new(command);
+                let actual = running.wait();
+                (
+                    actual,
+                    std::fs::read(&running.stdout).unwrap(),
+                    std::fs::read(&running.stderr).unwrap(),
+                )
+            })
+            .join()
+            .unwrap();
+            assert_eq!(actual.code(), Some(status), "blocked={blocked}: {actual:?}");
+            assert_eq!(stdout, b"out\n");
+            assert_eq!(stderr, b"err\n");
+        }
+    }
+}
+
+#[test]
 fn completed_commands_preserve_output_status_and_no_coreutils_fallback() {
     let output = timeout("2s", "printf 'out\\n'; printf 'err\\n' >&2; exit 37")
         .output()
