@@ -140,6 +140,10 @@ fn running_connection_retries_after_saturation_without_starving_status() {
         live: Some(Arc::new(LiveEdge::new(LiveDependencyLane::new(
             Arc::clone(&coord),
         )))),
+        speculation: Arc::new(std::sync::Mutex::new(
+            crate::edge::server::speculation::SpeculationEdge::default(),
+        )),
+        ci_prewarm: None,
         canonical_only: false,
         canonical_activity: None,
     };

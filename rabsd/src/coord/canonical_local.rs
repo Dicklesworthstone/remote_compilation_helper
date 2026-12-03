@@ -2374,6 +2374,7 @@ fn run_operation_owned(
             || LiveDependencyLane::new(Arc::clone(&coord)),
             |runtime| runtime.lane.clone(),
         )),
+        ci_prewarm: None,
     };
     let edge = match &shared {
         Some(runtime) => canonical_edge_work_shared(
@@ -5583,6 +5584,7 @@ fn consume_current_input() {
                     coord: runtime.coord.edge_subscriber(),
                     prepared_operations: None,
                     live_dependency: Some(runtime.lane.clone()),
+                    ci_prewarm: None,
                 },
                 paths,
                 Arc::clone(&activity),
@@ -6251,6 +6253,7 @@ fn consume_current_input() {
                 coord: coord.edge_subscriber(),
                 prepared_operations: None,
                 live_dependency: Some(LiveDependencyLane::new(coord.clone())),
+                ci_prewarm: None,
             },
             Arc::clone(&paths),
             Arc::clone(&activity),

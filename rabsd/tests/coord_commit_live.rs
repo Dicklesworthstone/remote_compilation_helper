@@ -963,6 +963,7 @@ fn coordinator_commits_then_quarantines_divergence_under_running_daemon() {
                 coord: coord.edge_subscriber(),
                 prepared_operations: None,
                 live_dependency: None,
+                ci_prewarm: None,
             },
         )),
         coord_work: Some(coord_work),

@@ -1298,6 +1298,18 @@ impl LiveDependencyLane {
         }
     }
 
+    /// Borrow the owning coordinator for live pressure/policy updates.
+    #[must_use]
+    pub(crate) fn coord(&self) -> &CoordLive {
+        &self.coord
+    }
+
+    /// Weak coordinator handle for background standby worker pressure observers.
+    #[must_use]
+    pub(crate) fn coord_weak(&self) -> std::sync::Weak<CoordLive> {
+        Arc::downgrade(&self.coord)
+    }
+
     /// Admit (once per coordinator incarnation) the edge host's local
     /// executor as a worker session.
     fn local_worker(&self) -> Result<WorkerSessionOffer, String> {

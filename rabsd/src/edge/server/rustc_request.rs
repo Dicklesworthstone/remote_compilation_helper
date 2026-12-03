@@ -163,6 +163,10 @@ impl LiveEdge {
         executions: Option<Arc<SharedRemoteExecutions>>,
     ) -> Self {
         let mut live = Self::canonical(lane, paths);
+        if let Some(pool) = remote.as_ref() {
+            pool.attach_speculation_pressure_sink(live.lane.coord_weak());
+            let _ = pool.sync_speculation_pressure(live.lane.coord());
+        }
         live.remote = remote;
         live.shared_executions = executions;
         live
@@ -205,10 +209,37 @@ impl LiveEdge {
             .map_or(0, |remote| remote.worker_count())
     }
 
+    /// Worst fresh worker PSI stall permille from connected standby workers, if any.
+    pub(super) fn worker_stall_permille(&self) -> Option<u16> {
+        self.remote
+            .as_ref()
+            .and_then(|remote| remote.worst_fresh_stall_permille(std::time::Instant::now()))
+    }
+
+    /// Synchronize current standby worker PSI pressure into `CoordLive`'s
+    /// speculation brownout band.
+    pub(super) fn sync_worker_speculation_pressure(
+        &self,
+    ) -> Option<
+        Result<
+            Option<rabs_scheduler::speculation_brownout::PressureBand>,
+            crate::coord::live::SubmissionRefusal,
+        >,
+    > {
+        self.remote
+            .as_ref()
+            .map(|remote| remote.sync_speculation_pressure(self.lane.coord()))
+    }
+
     pub(super) fn configured(lane: LiveDependencyLane, state: &Path) -> Result<Self, String> {
         let mut live = Self::new(lane);
-        live.remote =
+        let remote =
             RemoteDependencies::from_environment(state).map_err(|error| error.to_string())?;
+        if let Some(pool) = remote.as_ref() {
+            pool.attach_speculation_pressure_sink(live.lane.coord_weak());
+            let _ = pool.sync_speculation_pressure(live.lane.coord());
+        }
+        live.remote = remote;
         Ok(live)
     }
 }
@@ -261,6 +292,13 @@ impl CompletionAttempt {
         match self {
             Self::Rustc(attempt) => attempt.attempt_hex(),
             Self::Native(attempt) => attempt.attempt_hex(),
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn execution_env(&self) -> &[(String, String)] {
+        match self {
+            Self::Rustc(attempt) => attempt.execution_env(),
+            Self::Native(attempt) => attempt.execution_env(),
         }
     }
     fn capture(self, report: &CompletionReport) -> Result<CapturedAttempt, String> {

@@ -434,6 +434,10 @@ fn run_connection(
         coord: fixture.coord.edge_subscriber(),
         prepared_operations: None,
         live: Some(Arc::clone(&fixture.live)),
+        speculation: Arc::new(std::sync::Mutex::new(
+            crate::edge::server::speculation::SpeculationEdge::default(),
+        )),
+        ci_prewarm: None,
         canonical_only: false,
         canonical_activity: None,
     };
@@ -685,6 +689,10 @@ fn canonical_drain_waits_for_acknowledged_publication_after_wrapper_exit() {
         coord: fixture.coord.edge_subscriber(),
         prepared_operations: None,
         live: Some(Arc::clone(&fixture.live)),
+        speculation: Arc::new(std::sync::Mutex::new(
+            crate::edge::server::speculation::SpeculationEdge::default(),
+        )),
+        ci_prewarm: None,
         canonical_only: false,
         canonical_activity: Some(Arc::clone(&activity)),
     };

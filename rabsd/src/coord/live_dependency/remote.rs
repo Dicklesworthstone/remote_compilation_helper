@@ -262,6 +262,7 @@ struct DependencyWorkerPool {
     probes: Mutex<()>,
     pending: Arc<Mutex<HashSet<TypedDigest>>>,
     availability: Arc<PoolAvailability>,
+    pressure_sink: Arc<Mutex<Option<Weak<crate::coord::live::CoordLive>>>>,
 }
 
 #[derive(Debug, Default)]
@@ -347,14 +348,65 @@ impl DependencyWorkerPool {
             probes: Mutex::new(()),
             pending: Arc::new(Mutex::new(HashSet::new())),
             availability: Arc::new(PoolAvailability::default()),
+            pressure_sink: Arc::new(Mutex::new(None)),
         }
+    }
+
+    fn attach_speculation_pressure_sink(&self, coord: Weak<crate::coord::live::CoordLive>) {
+        let mut sink = self
+            .pressure_sink
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *sink = Some(coord);
+    }
+
+    fn worst_fresh_stall_permille(&self, now: Instant) -> Option<u16> {
+        self.workers
+            .iter()
+            .filter_map(|worker| {
+                let PlacementReadiness::Ready(generation) = worker.placement_readiness(None) else {
+                    return None;
+                };
+                worker.placement_load(generation, now)?.stall_permille()
+            })
+            .max()
     }
 
     fn start(&self) -> io::Result<()> {
         let availability = Arc::downgrade(&self.availability);
+        let pressure_sink = Arc::downgrade(&self.pressure_sink);
+        let worker_refs: Vec<Weak<RemoteDependencyTransport>> =
+            self.workers.iter().map(Arc::downgrade).collect();
         let ready: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             if let Some(availability) = availability.upgrade() {
                 availability.notify();
+            }
+            if let Some(sink) = pressure_sink.upgrade()
+                && let Some(coord) = sink
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.as_ref().and_then(Weak::upgrade))
+            {
+                let now = Instant::now();
+                let worst_stall = worker_refs
+                    .iter()
+                    .filter_map(|weak| {
+                        let worker = weak.upgrade()?;
+                        let PlacementReadiness::Ready(generation) =
+                            worker.placement_readiness(None)
+                        else {
+                            return None;
+                        };
+                        worker.placement_load(generation, now)?.stall_permille()
+                    })
+                    .max();
+                if let Some(stall) = worst_stall {
+                    let _ = coord.apply_speculation_pressure_permille(
+                        stall,
+                        crate::coord::live::DEFAULT_SPECULATION_SOFT_PRESSURE_PERMILLE,
+                        crate::coord::live::DEFAULT_SPECULATION_HARD_PRESSURE_PERMILLE,
+                    );
+                }
             }
         });
         for worker in &self.workers {
@@ -503,38 +555,36 @@ impl DependencyWorkerPool {
                 if attempted.contains(worker.worker()) {
                     return None;
                 }
-                worker
-                    .placement_load(generation, now)
-                    .and_then(|pressure| {
-                        let load = pressure.cpu?;
-                        let reusable_bytes = sources.map_or(0, |demand| {
-                            worker.placement_source_bytes(generation, demand, now)
-                        });
-                        let toolchain_reuse = worker.placement_toolchain_file_reuse(generation);
-                        let eval = evaluate_worker_placement(
-                            worker.worker(),
-                            generation,
-                            load,
-                            reusable_bytes,
-                            toolchain_reuse,
-                            demand_objects,
-                            true,
-                            AdminIntent::Active,
-                            // Older workers provide no disk evidence. Preserve their
-                            // ordinary placement without fabricating an exclusion.
-                            pressure.free_disk_bytes.unwrap_or(u64::MAX),
-                            pressure.memory_psi_permille,
-                            pressure.io_psi_permille,
-                        );
-                        Some((
-                            position,
-                            (index, readiness),
-                            load,
-                            reusable_bytes,
-                            toolchain_reuse,
-                            eval,
-                        ))
-                    })
+                worker.placement_load(generation, now).and_then(|pressure| {
+                    let load = pressure.cpu?;
+                    let reusable_bytes = sources.map_or(0, |demand| {
+                        worker.placement_source_bytes(generation, demand, now)
+                    });
+                    let toolchain_reuse = worker.placement_toolchain_file_reuse(generation);
+                    let eval = evaluate_worker_placement(
+                        worker.worker(),
+                        generation,
+                        load,
+                        reusable_bytes,
+                        toolchain_reuse,
+                        demand_objects,
+                        true,
+                        AdminIntent::Active,
+                        // Older workers provide no disk evidence. Preserve their
+                        // ordinary placement without fabricating an exclusion.
+                        pressure.free_disk_bytes.unwrap_or(u64::MAX),
+                        pressure.memory_psi_permille,
+                        pressure.io_psi_permille,
+                    );
+                    Some((
+                        position,
+                        (index, readiness),
+                        load,
+                        reusable_bytes,
+                        toolchain_reuse,
+                        eval,
+                    ))
+                })
             })
             .collect();
         // Unknown/expired measurements keep their original round-robin
@@ -1559,6 +1609,43 @@ impl RemoteDependencies {
     #[must_use]
     pub fn configuration(&self) -> &Value {
         &self.configuration
+    }
+
+    /// Connect live worker standby PSI heartbeats to the coordinator's
+    /// speculation brownout controller (bead 16.1 / Q006).
+    pub(crate) fn attach_speculation_pressure_sink(
+        &self,
+        coord: Weak<crate::coord::live::CoordLive>,
+    ) {
+        self.workers.attach_speculation_pressure_sink(coord);
+    }
+
+    /// Worst fresh memory/I/O PSI stall permille observed across currently
+    /// ready standby workers. Returns `None` when no fresh probe exists.
+    #[must_use]
+    pub(crate) fn worst_fresh_stall_permille(&self, now: Instant) -> Option<u16> {
+        self.workers.worst_fresh_stall_permille(now)
+    }
+
+    /// Pull the current worst fresh standby worker PSI signal and apply it to
+    /// the coordinator's speculation brownout controller.
+    pub(crate) fn sync_speculation_pressure(
+        &self,
+        coord: &crate::coord::live::CoordLive,
+    ) -> Result<
+        Option<rabs_scheduler::speculation_brownout::PressureBand>,
+        crate::coord::live::SubmissionRefusal,
+    > {
+        match self.worst_fresh_stall_permille(Instant::now()) {
+            Some(stall) => coord
+                .apply_speculation_pressure_permille(
+                    stall,
+                    crate::coord::live::DEFAULT_SPECULATION_SOFT_PRESSURE_PERMILLE,
+                    crate::coord::live::DEFAULT_SPECULATION_HARD_PRESSURE_PERMILLE,
+                )
+                .map(Some),
+            None => Ok(None),
+        }
     }
 
     /// Measure the edge host and bind the separate remote isolation contract.
@@ -3453,20 +3540,14 @@ mod worker_pool_tests {
             let first = pool.workers[0].advertise_for_test(&stalled);
             let second = pool.workers[1].advertise_for_test(&unknown);
             let third = pool.workers[2].advertise_for_test(&unstalled);
-            let order = pool.ready_worker_order(
-                0,
-                &HashSet::new(),
-                Some(&request),
-                None,
-                Instant::now(),
-            );
+            let order =
+                pool.ready_worker_order(0, &HashSet::new(), Some(&request), None, Instant::now());
             assert_eq!(
                 order.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
                 [2, 1, 0],
                 "{field}"
             );
-            let (reserved, claim) =
-                pool.try_reserve_for(&key(1), Some(&request), None).unwrap();
+            let (reserved, claim) = pool.try_reserve_for(&key(1), Some(&request), None).unwrap();
             assert_eq!(reserved.worker(), "worker-3", "{field}");
             drop((reserved, claim, first, second, third));
             assert_eq!(std::fs::read_dir(state.path()).unwrap().count(), 0);
@@ -3491,8 +3572,7 @@ mod worker_pool_tests {
             };
             let first = pool.workers[0].advertise_at_for_test(&stalled, received);
             let second = pool.workers[1].advertise_for_test(&unstalled);
-            let (reserved, claim) =
-                pool.try_reserve_for(&key(1), Some(&request), None).unwrap();
+            let (reserved, claim) = pool.try_reserve_for(&key(1), Some(&request), None).unwrap();
             assert_eq!(
                 reserved.worker(),
                 if expired { "worker-1" } else { "worker-2" }
@@ -3516,8 +3596,7 @@ mod worker_pool_tests {
             idle["io_psi_permille"] = json!(0);
             let first = pool.workers[0].advertise_for_test(&unknown);
             let second = pool.workers[1].advertise_for_test(&idle);
-            let (reserved, claim) =
-                pool.try_reserve_for(&key(1), Some(&request), None).unwrap();
+            let (reserved, claim) = pool.try_reserve_for(&key(1), Some(&request), None).unwrap();
             assert_eq!(reserved.worker(), "worker-1");
             drop((reserved, claim, first, second));
         }
@@ -7480,5 +7559,56 @@ mod execution_resource_tests {
         );
         assert!(warm_idle.remote_wins_break_even());
         assert!(warm_idle.critical_path_score > small_fanout.critical_path_score);
+    }
+
+    #[test]
+    fn worker_standby_psi_drives_coord_speculation_pressure_brownout() {
+        use crate::coord::live_dependency::remote::worker_pool_tests::{pool, scheduling_hello};
+        use rabs_scheduler::speculation_brownout::PressureBand;
+
+        let dir = crate::test_util::private_tempdir();
+        let workers = pool(dir.path(), 2);
+        let coord = Arc::new(crate::coord::live::CoordLive::new());
+        coord.mark_up();
+
+        // Unknown PSI never fabricates zero or mutates coordinator pressure.
+        assert_eq!(workers.worst_fresh_stall_permille(Instant::now()), None);
+        assert_eq!(coord.speculation_pressure().unwrap(), PressureBand::Normal);
+
+        // Two standby workers advertise fresh PSI (200 and 700 permille) -> Soft brownout.
+        let mut mild = scheduling_hello();
+        mild["memory_psi_permille"] = json!(200);
+        let mut soft_stalled = scheduling_hello();
+        soft_stalled["io_psi_permille"] = json!(700);
+        let _adv0 = workers.workers[0].advertise_for_test(&mild);
+        let adv1 = workers.workers[1].advertise_for_test(&soft_stalled);
+        let stall = workers.worst_fresh_stall_permille(Instant::now()).unwrap();
+        assert_eq!(stall, 700);
+        let applied = coord
+            .apply_speculation_pressure_permille(
+                stall,
+                crate::coord::live::DEFAULT_SPECULATION_SOFT_PRESSURE_PERMILLE,
+                crate::coord::live::DEFAULT_SPECULATION_HARD_PRESSURE_PERMILLE,
+            )
+            .unwrap();
+        assert_eq!(applied, PressureBand::Soft);
+        assert_eq!(coord.speculation_pressure().unwrap(), PressureBand::Soft);
+
+        // Escalating worker PSI to 920 permille triggers Hard brownout.
+        drop(adv1);
+        let mut hard_stalled = scheduling_hello();
+        hard_stalled["memory_psi_permille"] = json!(920);
+        let _adv1_hard = workers.workers[1].advertise_for_test(&hard_stalled);
+        let stall = workers.worst_fresh_stall_permille(Instant::now()).unwrap();
+        assert_eq!(stall, 920);
+        let applied = coord
+            .apply_speculation_pressure_permille(
+                stall,
+                crate::coord::live::DEFAULT_SPECULATION_SOFT_PRESSURE_PERMILLE,
+                crate::coord::live::DEFAULT_SPECULATION_HARD_PRESSURE_PERMILLE,
+            )
+            .unwrap();
+        assert_eq!(applied, PressureBand::Hard);
+        assert_eq!(coord.speculation_pressure().unwrap(), PressureBand::Hard);
     }
 }

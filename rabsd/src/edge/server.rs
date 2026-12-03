@@ -26,6 +26,9 @@ mod metadata_delivery;
 mod remote_dependency;
 mod rustc_outputs;
 mod rustc_request;
+mod speculation;
+
+pub use speculation::CiPrewarmAuthority;
 
 use asupersync::cx::Cx;
 use asupersync::io::{AsyncWriteExt, BufReader};
@@ -112,6 +115,8 @@ struct EdgeServices {
     prepared_operations:
         Option<std::sync::Arc<crate::coord::prepared_operation::PreparedOperationStore>>,
     live: Option<std::sync::Arc<rustc_request::LiveEdge>>,
+    speculation: std::sync::Arc<std::sync::Mutex<speculation::SpeculationEdge>>,
+    ci_prewarm: Option<std::sync::Arc<CiPrewarmAuthority>>,
     /// A prepared canonical Cargo operation can consult only its rustc lane.
     /// It never receives the normal daemon's status, prepared-job, or generic
     /// cache-serving capabilities.
@@ -268,6 +273,9 @@ pub struct EdgeServerConfig {
     /// The live registry/Git dependency lane (opt-in). `None` keeps every
     /// `rustc-request` in shadow mode.
     pub live_dependency: Option<crate::coord::live_dependency::LiveDependencyLane>,
+    /// Coordinator-configured S011 CI canonical prewarm trust-promotion
+    /// authority (opt-in, fail-closed when `None`).
+    pub ci_prewarm: Option<std::sync::Arc<CiPrewarmAuthority>>,
 }
 
 /// One NDJSON event on stderr. Values are JSON-encoded, so a reason that
@@ -466,6 +474,10 @@ async fn serve(
                 .map(std::sync::Arc::new)
             })
             .transpose()?,
+        speculation: std::sync::Arc::new(std::sync::Mutex::new(
+            speculation::SpeculationEdge::default(),
+        )),
+        ci_prewarm: config.ci_prewarm.clone(),
         canonical_only,
         canonical_activity: canonical
             .as_ref()
@@ -635,6 +647,8 @@ async fn handle_connection(
         coord,
         prepared_operations,
         live,
+        speculation,
+        ci_prewarm,
         canonical_only,
         canonical_activity: _,
     } = services;
@@ -810,6 +824,20 @@ async fn handle_connection(
             }
             Ok(value) if value.get("kind").and_then(|k| k.as_str()) == Some("serve") => {
                 serve_on_lane(&limits.materialization, coord.clone(), value).await
+            }
+            Ok(value)
+                if speculation::is_speculation_kind(value.get("kind").and_then(|k| k.as_str())) =>
+            {
+                speculation::handle_on_lane(
+                    &limits.control,
+                    &limits.shadow,
+                    std::sync::Arc::clone(&speculation),
+                    coord.clone(),
+                    live.clone(),
+                    ci_prewarm.clone(),
+                    value,
+                )
+                .await
             }
             Ok(value)
                 if matches!(

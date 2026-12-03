@@ -428,6 +428,93 @@ fn doctor_handshake(socket_path: &str, deadline: Instant) -> std::io::Result<boo
     ))
 }
 
+fn read_bounded_cli_json(path: &std::path::Path) -> Result<serde_json::Value, String> {
+    use std::io::Read as _;
+    const LIMIT: u64 = 64 * 1024;
+    let file =
+        std::fs::File::open(path).map_err(|error| format!("open {}: {error}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|error| format!("stat {}: {error}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} must be a regular file", path.display()));
+    }
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("read {}: {error}", path.display()))?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(format!("{} exceeds 64 KiB frame limit", path.display()));
+    }
+    serde_json::from_slice(&bytes).map_err(|error| format!("parse {}: {error}", path.display()))
+}
+
+fn daemon_json_exchange(socket_path: &str, request: &serde_json::Value) -> Result<String, String> {
+    use std::io::{BufReader, Write};
+    const MAX_REPLY_BYTES: usize = 256 * 1024;
+
+    let payload =
+        serde_json::to_string(request).map_err(|error| format!("encode request: {error}"))?;
+    if payload.len() >= rabsd::edge::server::MAX_FRAME_BYTES {
+        return Err("request exceeds daemon frame size limit".to_owned());
+    }
+    let stream = std::os::unix::net::UnixStream::connect(socket_path)
+        .map_err(|error| format!("no daemon at {socket_path}: {error}"))?;
+    let timeout = Some(Duration::from_secs(10));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    let mut reader = BufReader::new(
+        stream
+            .try_clone()
+            .map_err(|error| format!("clone daemon socket: {error}"))?,
+    );
+    let mut writer = stream;
+
+    let hello = "{\"kind\":\"hello\",\"transport\":{\"minimum_compatible\":1,\"current\":1},\"application\":{\"minimum_compatible\":1,\"current\":1}}\n";
+    writer
+        .write_all(hello.as_bytes())
+        .map_err(|error| format!("write hello: {error}"))?;
+    let hello_line = read_bounded_line(&mut reader, 64 * 1024)?;
+    let hello_reply: serde_json::Value = serde_json::from_str(&hello_line)
+        .map_err(|error| format!("invalid hello reply: {error}"))?;
+    if hello_reply.get("kind").and_then(serde_json::Value::as_str) != Some("hello-ok") {
+        return Err(format!("daemon rejected hello: {hello_line}"));
+    }
+
+    writer
+        .write_all(payload.as_bytes())
+        .and_then(|()| writer.write_all(b"\n"))
+        .map_err(|error| format!("write request: {error}"))?;
+    read_bounded_line(&mut reader, MAX_REPLY_BYTES)
+}
+
+fn read_bounded_line(
+    reader: &mut std::io::BufReader<std::os::unix::net::UnixStream>,
+    limit: usize,
+) -> Result<String, String> {
+    use std::io::BufRead as _;
+    let mut frame = Vec::new();
+    loop {
+        let bytes = reader
+            .fill_buf()
+            .map_err(|error| format!("read daemon reply: {error}"))?;
+        if bytes.is_empty() {
+            return Err("incomplete daemon reply (unexpected EOF)".to_owned());
+        }
+        let newline = bytes.iter().position(|byte| *byte == b'\n');
+        let count = newline.unwrap_or(bytes.len());
+        if frame.len() + count >= limit {
+            return Err("daemon reply exceeds frame size bound".to_owned());
+        }
+        frame.extend_from_slice(&bytes[..count]);
+        reader.consume(count + usize::from(newline.is_some()));
+        if newline.is_some() {
+            return String::from_utf8(frame)
+                .map_err(|error| format!("daemon reply is not valid UTF-8: {error}"));
+        }
+    }
+}
+
 const WORKER_PREPARE_USAGE: &str = "usage: rabsd --worker-prepare <absolute-source-root> <spec.json> <new-absolute-bundle-directory>";
 
 /// A specification is local operator input, never a network frame or an
@@ -689,7 +776,12 @@ fn main() {
                  shutdown receipt (JSON) as its final stdout line.\n\
                  Config: [rabs] table ($RABS_CONFIG or ~/.config/rch/config.toml);\n\
                  prepared_concurrency = 4 controls 1..32 owned execution/recovery slots.\n\
-                 env: RABS_SOCKET_PATH, RABS_LOG_LEVEL, RABS_PREPARED_CONCURRENCY."
+                 env: RABS_SOCKET_PATH, RABS_LOG_LEVEL, RABS_PREPARED_CONCURRENCY, RABS_CI_PREWARM_POLICY.\n\
+                 SPECULATION / PREWARM:\n\
+                   --speculation-status                Query live pressure, ROI panel, and default-on posture\n\
+                   --speculation-gate [request.json]   Record latency/pressure sample and evaluate default-on gate\n\
+                   --git-prewarm <event.json>          Trigger post-checkout/post-merge/CI-push critical-path prewarm\n\
+                   --ci-prewarm-promote <claim.json>   Submit a signed S011 CI canonical prewarm trust-tier claim"
             );
             return;
         }
@@ -880,30 +972,127 @@ fn main() {
         }
         Some("--coord-status") => {
             // Live query over the real socket: connect, hello, status.
-            use std::io::{BufRead, BufReader, Write};
             let config = load_config().unwrap_or_default();
-            let stream = std::os::unix::net::UnixStream::connect(&config.socket_path);
-            let Ok(mut stream) = stream else {
-                eprintln!("rabsd: no daemon at {}", config.socket_path);
-                std::process::exit(1);
-            };
-            let hello = "{\"kind\":\"hello\",\
-                \"transport\":{\"minimum_compatible\":1,\"current\":1},\
-                \"application\":{\"minimum_compatible\":1,\"current\":1}}";
-            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
-            let mut line = String::new();
-            let ok = stream.write_all(hello.as_bytes()).is_ok()
-                && stream.write_all(b"\n").is_ok()
-                && reader.read_line(&mut line).is_ok()
-                && line.contains("hello-ok")
-                && stream.write_all(b"{\"kind\":\"status\"}\n").is_ok();
-            line.clear();
-            if !ok || reader.read_line(&mut line).is_err() {
-                eprintln!("rabsd: status query failed");
-                std::process::exit(1);
+            match daemon_json_exchange(&config.socket_path, &serde_json::json!({"kind": "status"}))
+            {
+                Ok(reply) => {
+                    println!("{reply}");
+                    return;
+                }
+                Err(error) => {
+                    eprintln!("rabsd: {error}");
+                    std::process::exit(1);
+                }
             }
-            print!("{line}");
-            return;
+        }
+        Some("--speculation-status") => {
+            if args.len() != 1 {
+                eprintln!("usage: rabsd --speculation-status");
+                std::process::exit(2);
+            }
+            let config = load_config().unwrap_or_default();
+            match daemon_json_exchange(
+                &config.socket_path,
+                &serde_json::json!({"kind": "speculation-status"}),
+            ) {
+                Ok(reply) => {
+                    println!("{reply}");
+                    return;
+                }
+                Err(error) => {
+                    eprintln!("rabsd: {error}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some("--speculation-gate") => {
+            if args.len() > 2 {
+                eprintln!("usage: rabsd --speculation-gate [request.json]");
+                std::process::exit(2);
+            }
+            let mut request = if let Some(path) = args.get(1) {
+                match read_bounded_cli_json(std::path::Path::new(path)) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        eprintln!("rabsd --speculation-gate: {error}");
+                        std::process::exit(2);
+                    }
+                }
+            } else {
+                serde_json::json!({})
+            };
+            let Some(map) = request.as_object_mut() else {
+                eprintln!("rabsd --speculation-gate: request JSON must be an object");
+                std::process::exit(2);
+            };
+            map.insert("kind".to_owned(), serde_json::json!("speculation-gate"));
+            let config = load_config().unwrap_or_default();
+            match daemon_json_exchange(&config.socket_path, &request) {
+                Ok(reply) => {
+                    println!("{reply}");
+                    let refused = serde_json::from_str::<serde_json::Value>(&reply)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("kind")
+                                .and_then(serde_json::Value::as_str)
+                                .map(|k| k == "refusal")
+                        })
+                        .unwrap_or(false);
+                    if refused {
+                        std::process::exit(1);
+                    }
+                    return;
+                }
+                Err(error) => {
+                    eprintln!("rabsd: {error}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some(trigger @ ("--git-prewarm" | "--ci-prewarm-promote")) => {
+            if args.len() != 2 {
+                eprintln!("usage: rabsd {trigger} <payload.json>");
+                std::process::exit(2);
+            }
+            let mut request = match read_bounded_cli_json(std::path::Path::new(&args[1])) {
+                Ok(value) => value,
+                Err(error) => {
+                    eprintln!("rabsd {trigger}: {error}");
+                    std::process::exit(2);
+                }
+            };
+            let Some(map) = request.as_object_mut() else {
+                eprintln!("rabsd {trigger}: payload JSON must be an object");
+                std::process::exit(2);
+            };
+            let kind = if trigger == "--git-prewarm" {
+                "git-prewarm"
+            } else {
+                "ci-prewarm-promote"
+            };
+            map.insert("kind".to_owned(), serde_json::json!(kind));
+            let config = load_config().unwrap_or_default();
+            match daemon_json_exchange(&config.socket_path, &request) {
+                Ok(reply) => {
+                    println!("{reply}");
+                    let refused = serde_json::from_str::<serde_json::Value>(&reply)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("kind")
+                                .and_then(serde_json::Value::as_str)
+                                .map(|k| k == "refusal")
+                        })
+                        .unwrap_or(false);
+                    if refused {
+                        std::process::exit(1);
+                    }
+                    return;
+                }
+                Err(error) => {
+                    eprintln!("rabsd: {error}");
+                    std::process::exit(1);
+                }
+            }
         }
         Some("--shadow-report") => {
             let state_dir = std::env::var("RABS_STATE_DIR")
@@ -1032,6 +1221,29 @@ fn main() {
     } else {
         None
     };
+    let ci_prewarm = match std::env::var("RABS_CI_PREWARM_POLICY") {
+        Ok(path) if !path.trim().is_empty() => {
+            match rabsd::edge::server::CiPrewarmAuthority::from_json_file(
+                std::sync::Arc::clone(&coord),
+                std::path::Path::new(path.trim()),
+            ) {
+                Ok(authority) => Some(std::sync::Arc::new(authority)),
+                Err(error) => {
+                    report_canonical_error(format_args!(
+                        "rabsd: invalid RABS_CI_PREWARM_POLICY: {error}"
+                    ));
+                    std::process::exit(1);
+                }
+            }
+        }
+        Ok(_) | Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            report_canonical_error(format_args!(
+                "rabsd: RABS_CI_PREWARM_POLICY must be valid UTF-8"
+            ));
+            std::process::exit(1);
+        }
+    };
     let obligation_tracker = std::sync::Arc::new(LiveObligationTracker::new());
     let coord_work =
         prepared_jobs::coord_work(std::sync::Arc::clone(&coord), prepared_operations.clone());
@@ -1050,6 +1262,7 @@ fn main() {
                         &coord,
                     ))
                 }),
+                ci_prewarm,
             },
         )),
         coord_work: Some(coord_work),

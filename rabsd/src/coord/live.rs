@@ -1681,7 +1681,134 @@ impl EdgeSubscriber {
     pub fn end_flight(&self, key: &str) {
         self.coord.end_flight(key);
     }
+
+    /// Submit a default-on speculative action gated on [`SpeculationDefaultOnPosture::DefaultOn`].
+    pub fn submit_default_on_speculation(
+        &self,
+        input: ActionSubmission,
+        request: JoinRequest,
+        now_unix_micros: i64,
+        clock_epoch: u64,
+    ) -> Result<SubmissionReceipt, SubmissionRefusal> {
+        self.coord
+            .submit_default_on_speculation(input, request, now_unix_micros, clock_epoch)
+    }
+
+    /// Classify raw pressure permille against soft/hard thresholds and apply the resulting band.
+    pub fn apply_speculation_pressure_permille(
+        &self,
+        pressure_permille: u16,
+        soft_threshold: u16,
+        hard_threshold: u16,
+    ) -> Result<PressureBand, SubmissionRefusal> {
+        self.coord.apply_speculation_pressure_permille(
+            pressure_permille,
+            soft_threshold,
+            hard_threshold,
+        )
+    }
+
+    /// Apply an explicit speculation brownout pressure band.
+    pub fn set_speculation_pressure(
+        &self,
+        pressure: PressureBand,
+    ) -> Result<(), SubmissionRefusal> {
+        self.coord.set_speculation_pressure(pressure)
+    }
+
+    /// Current speculation brownout pressure band.
+    pub fn speculation_pressure(&self) -> Result<PressureBand, SubmissionRefusal> {
+        self.coord.speculation_pressure()
+    }
+
+    /// Whether a work category is admitted under current pressure.
+    pub fn work_category_admitted(
+        &self,
+        category: WorkCategory,
+    ) -> Result<bool, SubmissionRefusal> {
+        self.coord.work_category_admitted(category)
+    }
+
+    /// Snapshot of speculation brownout provenance accounting.
+    pub fn speculation_provenance(&self) -> Result<SpeculationProvenance, SubmissionRefusal> {
+        self.coord.speculation_provenance()
+    }
+
+    /// Snapshot of recorded speculation run provenance records.
+    pub fn speculation_runs(&self) -> Result<Vec<SpeculationRunRecord>, SubmissionRefusal> {
+        self.coord.speculation_runs()
+    }
+
+    /// Build the [`SpeculationRoiPanel`] from live speculation provenance runs.
+    pub fn speculation_roi_panel(&self) -> Result<SpeculationRoiPanel, SubmissionRefusal> {
+        self.coord.speculation_roi_panel()
+    }
+
+    /// Current default-on speculation rollout posture.
+    pub fn speculation_default_on_posture(
+        &self,
+    ) -> Result<SpeculationDefaultOnPosture, SubmissionRefusal> {
+        self.coord.speculation_default_on_posture()
+    }
+
+    /// Record a foreground latency sample with or without speculation active.
+    pub fn record_foreground_latency_sample(
+        &self,
+        with_speculation: bool,
+        latency_ms: u64,
+    ) -> Result<(), SubmissionRefusal> {
+        self.coord
+            .record_foreground_latency_sample(with_speculation, latency_ms)
+    }
+
+    /// Record a pressure regression attributed to speculation and demote default-on posture.
+    pub fn record_speculation_pressure_regression(&self) -> Result<(), SubmissionRefusal> {
+        self.coord.record_speculation_pressure_regression()
+    }
+
+    /// Evaluate the default-on speculation rollout gate against live ROI and latency samples.
+    pub fn evaluate_speculation_default_on_gate(
+        &self,
+    ) -> Result<SpeculationDefaultOnDecisionRecord, SubmissionRefusal> {
+        self.coord.evaluate_speculation_default_on_gate()
+    }
+
+    /// Latest evaluated default-on speculation decision record, if any.
+    pub fn latest_speculation_default_on_decision(
+        &self,
+    ) -> Result<Option<SpeculationDefaultOnDecisionRecord>, SubmissionRefusal> {
+        self.coord.latest_speculation_default_on_decision()
+    }
+
+    /// Handle a git checkout / HEAD / worktree / lockfile / toolchain / CI push prewarm event.
+    pub fn handle_git_prewarm_event(
+        &self,
+        event: GitPrewarmEvent,
+    ) -> Result<GitPrewarmReceipt, SubmissionRefusal> {
+        self.coord.handle_git_prewarm_event(event)
+    }
+
+    /// Snapshot of recorded git/worktree prewarm receipts.
+    pub fn prewarm_receipts(&self) -> Result<Vec<GitPrewarmReceipt>, SubmissionRefusal> {
+        self.coord.prewarm_receipts()
+    }
+
+    /// Read-only evaluation of whether a committed action satisfies a trust tier.
+    pub fn evaluate_trust_tier_access(
+        &self,
+        action_key: &TypedDigest,
+        required_tier: TrustEvidenceTier,
+    ) -> Result<TrustAccessDecision, SubmissionRefusal> {
+        self.coord
+            .evaluate_trust_tier_access(action_key, required_tier)
+    }
 }
+
+/// Default soft brownout pressure threshold (permille) for live worker PSI signals.
+pub const DEFAULT_SPECULATION_SOFT_PRESSURE_PERMILLE: u16 = 600;
+
+/// Default hard brownout pressure threshold (permille) for live worker PSI signals.
+pub const DEFAULT_SPECULATION_HARD_PRESSURE_PERMILLE: u16 = 850;
 
 /// Durable `decision_receipts` kind written whenever the Q010 default-on
 /// speculation gate is evaluated (`rabsd::coord::live`).
