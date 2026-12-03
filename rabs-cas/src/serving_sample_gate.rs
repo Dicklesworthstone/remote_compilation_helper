@@ -64,6 +64,10 @@ pub enum ActionClassRisk {
     /// closed execution against exact captured objects, SDK and runtime. Rust
     /// compiler samples and optional dependency SPRT promotion do not qualify it.
     ClosedNativeArchive,
+    /// Bounded C/C++ object compilation with complete retained include trees
+    /// and an independently supervised closed compiler execution. Native
+    /// archive and Rust compiler evidence cannot qualify this separate class.
+    ClosedNativeCompile,
     /// Complete-workspace pure Rust leaf-library archives, qualified by the
     /// retained Cargo graph and closed remote execution profile. This does not
     /// inherit the dependency class's optional SPRT promotion evidence.

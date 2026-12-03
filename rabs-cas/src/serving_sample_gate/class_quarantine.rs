@@ -20,6 +20,7 @@ use crate::metadata_store::{RabsMetadataStore, SqlValue, StoreError};
 const CLASS_RECEIPT: &str = "rabs-live-action-class-v1";
 const DEPENDENCY_CLASS: &str = "rustc-dependency-compile";
 const NATIVE_ARCHIVE_CLASS: &str = "native-archive-closed-v2";
+const NATIVE_COMPILE_CLASS: &str = "native-compile-closed-v1";
 const WORKSPACE_RLIB_CLASS: &str = "rustc-workspace-closed-rlib-v2";
 const WORKSPACE_METADATA_CLASS: &str = "rustc-workspace-closed-metadata-v2";
 const WORKSPACE_GENERATED_RLIB_CLASS: &str = "rustc-workspace-generated-rlib-v1";
@@ -121,6 +122,7 @@ pub(super) fn refusal(
         [row] => match row.as_slice() {
             [SqlValue::Text(class)] if class == DEPENDENCY_CLASS => DEPENDENCY_CLASS,
             [SqlValue::Text(class)] if class == NATIVE_ARCHIVE_CLASS => NATIVE_ARCHIVE_CLASS,
+            [SqlValue::Text(class)] if class == NATIVE_COMPILE_CLASS => NATIVE_COMPILE_CLASS,
             [SqlValue::Text(class)] if class == WORKSPACE_RLIB_CLASS => WORKSPACE_RLIB_CLASS,
             [SqlValue::Text(class)] if class == WORKSPACE_METADATA_CLASS => {
                 WORKSPACE_METADATA_CLASS
@@ -706,6 +708,7 @@ mod tests {
     fn expanded_workspace_classes_keep_independent_samples_and_holds() {
         for (class, risk) in [
             (NATIVE_ARCHIVE_CLASS, ActionClassRisk::ClosedNativeArchive),
+            (NATIVE_COMPILE_CLASS, ActionClassRisk::ClosedNativeCompile),
             (
                 WORKSPACE_GENERATED_RLIB_CLASS,
                 ActionClassRisk::GeneratedWorkspaceRlib,
@@ -813,6 +816,7 @@ mod tests {
             bind(&mut store, &culprit, class);
             let unrelated: Vec<_> = [
                 NATIVE_ARCHIVE_CLASS,
+                NATIVE_COMPILE_CLASS,
                 WORKSPACE_RLIB_CLASS,
                 WORKSPACE_METADATA_CLASS,
                 WORKSPACE_GENERATED_RLIB_CLASS,
@@ -929,6 +933,100 @@ mod tests {
             })
         );
         assert_eq!(refusal(&mut store, &rustc).unwrap(), None);
+    }
+
+    #[test]
+    fn native_compile_earns_independent_samples_and_retains_its_class_hold_after_restart() {
+        let path = fresh_path("native-compile-class-reopen");
+        let policy = SamplingPolicy::sample_all(2, 10_000);
+        let compiler;
+        let culprit;
+        let archive;
+        let rustc;
+        {
+            let mut store = SqlMetadataStore::open(RusqliteEngine::open(&path).unwrap()).unwrap();
+            compiler = published(&mut store, 1, 10);
+            bind(&mut store, &compiler, NATIVE_COMPILE_CLASS);
+            culprit = published(&mut store, 2, 11);
+            bind(&mut store, &culprit, NATIVE_COMPILE_CLASS);
+            archive = published(&mut store, 3, 12);
+            bind(&mut store, &archive, NATIVE_ARCHIVE_CLASS);
+            samples(&mut store, 3, 12, 3, 0);
+            rustc = healthy(&mut store, 4, 13);
+
+            // Qualified archiver/Rust peers cannot lend their observations to
+            // the compiler. Each sample is a separately recorded attempt.
+            for observed in [0, 1] {
+                for use_sprt in [false, true] {
+                    assert_eq!(
+                        super::super::decide(
+                            &mut store,
+                            &action(1),
+                            ActionClassRisk::ClosedNativeCompile,
+                            &policy,
+                            use_sprt,
+                        )
+                        .unwrap(),
+                        SampleGateDecision::ExecutePrivately(
+                            PrivateExecutionReason::InsufficientVerificationSamples {
+                                observed,
+                                required: 2,
+                            }
+                        )
+                    );
+                }
+                samples(&mut store, 1, 10, 1, 0);
+            }
+            for use_sprt in [false, true] {
+                assert_eq!(
+                    super::super::decide(
+                        &mut store,
+                        &action(1),
+                        ActionClassRisk::ClosedNativeCompile,
+                        &policy,
+                        use_sprt,
+                    )
+                    .unwrap(),
+                    SampleGateDecision::ServeFromCache,
+                    "optional Rust SPRT neither enrolls nor disqualifies the native compiler class",
+                );
+            }
+            incident(&mut store, &culprit, "native-compile-divergence");
+        }
+
+        let mut reopened = SqlMetadataStore::open(RusqliteEngine::open(&path).unwrap()).unwrap();
+        let held = PrivateExecutionReason::ClassSafetyHold {
+            class: NATIVE_COMPILE_CLASS.into(),
+            culprit_action_key: culprit,
+            reason: "divergence-incident",
+        };
+        assert_eq!(
+            refusal(&mut reopened, &compiler).unwrap(),
+            Some(held.clone())
+        );
+        assert_eq!(
+            super::super::decide(
+                &mut reopened,
+                &action(1),
+                ActionClassRisk::ClosedNativeCompile,
+                &policy,
+                false,
+            )
+            .unwrap(),
+            SampleGateDecision::ExecutePrivately(held),
+        );
+        assert_eq!(refusal(&mut reopened, &archive).unwrap(), None);
+        assert_eq!(refusal(&mut reopened, &rustc).unwrap(), None);
+        for (tag, risk) in [
+            (3, ActionClassRisk::ClosedNativeArchive),
+            (4, ActionClassRisk::LowRiskRegistry),
+        ] {
+            assert_eq!(
+                super::super::decide(&mut reopened, &action(tag), risk, &policy, false).unwrap(),
+                SampleGateDecision::ServeFromCache,
+                "a compiler incident must not revoke unrelated native archive/Rust evidence",
+            );
+        }
     }
 
     #[test]
