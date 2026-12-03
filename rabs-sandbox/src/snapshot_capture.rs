@@ -76,8 +76,10 @@ pub enum MemberKind {
         size: u64,
         /// Inode (0 where the platform has none).
         inode: u64,
-        /// mtime in nanoseconds since epoch (0 where unavailable).
-        mtime_ns: u128,
+        /// Observed signed mtime in nanoseconds from the Unix epoch.
+        /// Negative timestamps remain distinct from the epoch when restored;
+        /// an unavailable regular-file timestamp refuses capture.
+        mtime_ns: i128,
         /// SHA-256 of the bytes actually read.
         content_sha256: [u8; 32],
         /// Permission bits (Unix 0o777; readonly/writable on other platforms).
@@ -643,7 +645,7 @@ impl SealedSourceSnapshot {
                     MemberKind::Directory => {
                         std::fs::create_dir(&output).map_err(|error| capture_io(&output, error))?;
                     }
-                    MemberKind::Regular { mode, .. } => {
+                    MemberKind::Regular { mode, mtime_ns, .. } => {
                         let mut file = std::fs::OpenOptions::new()
                             .write(true)
                             .create_new(true)
@@ -656,6 +658,27 @@ impl SealedSourceSnapshot {
                         }
                         check_stopped(&stopped)?;
                         set_file_mode(&file, *mode).map_err(|error| capture_io(&output, error))?;
+                        // Native preprocessors can observe a source/header's
+                        // modification time through __TIMESTAMP__. Restore
+                        // the captured descriptor metadata, not the checkout's
+                        // current timestamp or this copy's creation time.
+                        let modified = system_time_from_ns(*mtime_ns)
+                            .map_err(|error| capture_io(&output, error))?;
+                        file.set_modified(modified)
+                            .map_err(|error| capture_io(&output, error))?;
+                        if file
+                            .metadata()
+                            .and_then(|metadata| metadata.modified())
+                            .map_err(|error| capture_io(&output, error))?
+                            != modified
+                        {
+                            return Err(capture_io(
+                                &output,
+                                std::io::Error::other(
+                                    "destination cannot preserve the captured source modification time",
+                                ),
+                            ));
+                        }
                     }
                     MemberKind::Symlink { .. } => {}
                 }
@@ -1382,7 +1405,12 @@ fn read_retained_descriptor(
     let member = MemberKind::Regular {
         size: after.len(),
         inode: inode_of(&after),
-        mtime_ns: mtime_ns_of(&after),
+        mtime_ns: mtime_ns_of(&after).ok_or_else(|| {
+            capture_io(
+                path,
+                std::io::Error::other("source modification time is unavailable"),
+            )
+        })?,
         content_sha256: hasher.finalize().into(),
         mode: mode_of(&after),
     };
@@ -1654,7 +1682,11 @@ fn read_regular_via_descriptor(path: &std::path::Path, rel: &str) -> Result<Memb
     Ok(MemberKind::Regular {
         size: after.len(),
         inode: inode_of(&after),
-        mtime_ns: mtime_ns_of(&after),
+        mtime_ns: mtime_ns_of(&after).ok_or_else(|| {
+            io_err(std::io::Error::other(
+                "source modification time is unavailable",
+            ))
+        })?,
         content_sha256: hasher.finalize().into(),
         mode: mode_of(&after),
     })
@@ -1682,7 +1714,7 @@ fn mode_of(meta: &std::fs::Metadata) -> u32 {
 struct FileIdentity {
     inode: u64,
     device: u64,
-    mtime_ns: u128,
+    mtime_ns: Option<i128>,
     ctime_secs: i64,
     ctime_ns: i64,
 }
@@ -1715,16 +1747,140 @@ fn inode_of(_meta: &std::fs::Metadata) -> u64 {
     0
 }
 
-fn mtime_ns_of(meta: &std::fs::Metadata) -> u128 {
+fn mtime_ns_of(meta: &std::fs::Metadata) -> Option<i128> {
+    // Duration has at most u64 seconds, so this conversion cannot overflow
+    // i128 even when retaining nanoseconds and the before-epoch sign.
+    let nanos = |duration: std::time::Duration| {
+        i128::from(duration.as_secs()) * 1_000_000_000 + i128::from(duration.subsec_nanos())
+    };
     meta.modified()
         .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos())
+        .map(|time| match time.duration_since(std::time::UNIX_EPOCH) {
+            Ok(duration) => nanos(duration),
+            Err(before_epoch) => -nanos(before_epoch.duration()),
+        })
+}
+
+fn system_time_from_ns(nanoseconds: i128) -> std::io::Result<std::time::SystemTime> {
+    let magnitude = nanoseconds.unsigned_abs();
+    let seconds = u64::try_from(magnitude / 1_000_000_000)
+        .map_err(|_| std::io::Error::other("captured source modification time is out of range"))?;
+    let fraction = (magnitude % 1_000_000_000) as u32;
+    let duration = std::time::Duration::new(seconds, fraction);
+    let modified = if nanoseconds < 0 {
+        std::time::UNIX_EPOCH.checked_sub(duration)
+    } else {
+        std::time::UNIX_EPOCH.checked_add(duration)
+    };
+    modified.ok_or_else(|| {
+        std::io::Error::other("captured source modification time is not representable")
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn materialized_source_preserves_captured_timestamps_and_never_rereads_checkout() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let owner = tempfile::tempdir().unwrap().keep();
+        let root = owner.join("source");
+        std::fs::create_dir(&root).unwrap();
+        let modified = [
+            ("epoch.c", UNIX_EPOCH),
+            (
+                "fractional.h",
+                UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789),
+            ),
+        ];
+        for (name, timestamp) in modified {
+            let path = root.join(name);
+            std::fs::write(&path, format!("/* captured {name} */\n")).unwrap();
+            std::fs::File::open(path)
+                .unwrap()
+                .set_modified(timestamp)
+                .unwrap();
+        }
+        let expected = modified.map(|(name, _)| {
+            (
+                name,
+                std::fs::metadata(root.join(name))
+                    .unwrap()
+                    .modified()
+                    .unwrap(),
+            )
+        });
+        let image =
+            capture_sealed_source(&[("workspace".into(), root.clone())], false, 2, 4096).unwrap();
+        for (name, _) in expected {
+            std::fs::write(root.join(name), b"changed after capture\n").unwrap();
+        }
+        for destination in ["first-materialization", "second-materialization"] {
+            let materialized = image.materialize_into(&owner.join(destination)).unwrap();
+            let restored = materialized.backing("workspace").unwrap();
+            for (name, timestamp) in expected {
+                assert_eq!(
+                    std::fs::read(restored.join(name)).unwrap(),
+                    format!("/* captured {name} */\n").as_bytes()
+                );
+                assert_eq!(
+                    std::fs::metadata(restored.join(name))
+                        .unwrap()
+                        .modified()
+                        .unwrap(),
+                    timestamp,
+                    "each fresh backing must retain the original {name} timestamp"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn materialized_source_preserves_negative_mtime_and_readonly_executable_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let owner = tempfile::tempdir().unwrap().keep();
+        let root = owner.join("source");
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("before-epoch.c");
+        std::fs::write(&path, b"const char *stamp = __TIMESTAMP__;\n").unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        file.set_modified(UNIX_EPOCH - Duration::new(23, 456_789_123))
+            .unwrap();
+        file.set_permissions(std::fs::Permissions::from_mode(0o555))
+            .unwrap();
+        let expected = file.metadata().unwrap().modified().unwrap();
+        assert!(expected < UNIX_EPOCH);
+        let image = capture_sealed_source(&[("workspace".into(), root)], false, 2, 4096).unwrap();
+        let MemberKind::Regular { mtime_ns, .. } =
+            &image.manifest("workspace").unwrap().members["before-epoch.c"]
+        else {
+            panic!("source is a regular file");
+        };
+        assert!(
+            *mtime_ns < 0,
+            "pre-epoch metadata must not collapse to zero"
+        );
+        let materialized = image.materialize_into(&owner.join("restored")).unwrap();
+        let restored = materialized
+            .backing("workspace")
+            .unwrap()
+            .join("before-epoch.c");
+        let metadata = std::fs::metadata(restored).unwrap();
+        assert_eq!(metadata.modified().unwrap(), expected);
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o555);
+    }
+
+    #[test]
+    fn captured_timestamp_conversion_refuses_unrepresentable_values() {
+        assert!(system_time_from_ns(i128::MIN).is_err());
+        assert!(system_time_from_ns(i128::MAX).is_err());
+        assert_eq!(system_time_from_ns(0).unwrap(), std::time::UNIX_EPOCH);
+    }
 
     #[cfg(unix)]
     #[test]
@@ -2143,7 +2299,7 @@ mod tests {
                 MemberKind::Regular {
                     size: 100,
                     inode: *inode,
-                    mtime_ns: u128::from(*generation),
+                    mtime_ns: i128::from(*generation),
                     content_sha256: hash_of(*generation, path),
                     mode: 0o644,
                 },
