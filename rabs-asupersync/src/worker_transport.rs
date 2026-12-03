@@ -28,7 +28,11 @@ use asupersync::tls::{
     Certificate, CertificateChain, CertificatePin, PrivateKey, RootCertStore, TlsAcceptor,
     TlsConnector, TlsConnectorBuilder, TlsStream,
 };
+use rabs_protocol::control_reserve::ReservedPeerQueue;
 use rabs_protocol::identity_store::{IdentityStore, TransportIdentity, TrustScope, VerifyVerdict};
+use rabs_protocol::peer_queues::{Lane, PeerQueueLimits, RefusalReceipt};
+use rabs_protocol::zero_rtt_policy::{MessageClass, ZeroRttDecision, admit_zero_rtt};
+use std::fmt;
 use std::future::{Future, poll_fn};
 use std::io::{self, Read};
 use std::net::SocketAddr;
@@ -111,8 +115,121 @@ impl PeerProtocol {
 pub const MAX_WIRE_FRAME: usize = 1024 * 1024;
 /// Reserve more than the extension-free ATP header's maximum encoded length.
 pub const MAX_JSON_RECORD: usize = MAX_WIRE_FRAME - 64;
+/// Default total outbound priority-queue capacity per authenticated peer.
+pub const DEFAULT_OUTBOUND_MAX_BYTES: u64 = 4 * 1024 * 1024;
+/// Default maximum queued outbound frames per authenticated peer.
+pub const DEFAULT_OUTBOUND_MAX_MESSAGES: usize = 256;
+/// Untouchable outbound reserve dedicated exclusively to control frames
+/// (cancellation, lease renewal, heartbeat, authority, reconciliation).
+pub const DEFAULT_CONTROL_RESERVE_BYTES: u64 = 512 * 1024;
 const TLS_FILE_LIMIT: u64 = 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Typed error returned when enqueueing an outbound ATP record fails validation
+/// or hits bounded per-peer backpressure.
+#[derive(Debug)]
+pub enum OutboundEnqueueError {
+    /// Record exceeded wire bounds, contained an illegal newline, or targeted a
+    /// poisoned connection.
+    Invalid(io::Error),
+    /// Per-peer priority queue refused the frame without unbounded buffering.
+    Backpressure(RefusalReceipt),
+}
+
+impl fmt::Display for OutboundEnqueueError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(error) => write!(f, "outbound ATP record invalid: {error}"),
+            Self::Backpressure(receipt) => write!(
+                f,
+                "outbound ATP queue refused ({}, requested {} bytes, in use {} bytes)",
+                receipt.limit, receipt.requested_bytes, receipt.in_use_bytes
+            ),
+        }
+    }
+}
+
+impl std::error::Error for OutboundEnqueueError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Invalid(error) => Some(error),
+            Self::Backpressure(_) => None,
+        }
+    }
+}
+
+/// Typed refusal emitted when an operation requires a completed 1-RTT
+/// authenticated session rather than replayable 0-RTT early data (bead J022).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZeroRttRefusal {
+    /// Message class that was refused.
+    pub class: MessageClass,
+    /// Named operation that attempted early-data admission.
+    pub operation: String,
+}
+
+impl fmt::Display for ZeroRttRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "0-RTT refused for {:?} operation {:?}: full 1-RTT authenticated session required",
+            self.class, self.operation
+        )
+    }
+}
+
+impl std::error::Error for ZeroRttRefusal {}
+
+/// Enforce J022 0-RTT replay-safety policy on a transport session.
+///
+/// State-changing classes (`ActionSubmission`, `LeaseChange`, `Cancellation`,
+/// `Publication`) and unreviewed queries are unconditionally refused until the
+/// 1-RTT authenticated handshake has completed.
+///
+/// # Errors
+/// Returns [`ZeroRttRefusal`] if `handshake_complete` is `false` and the
+/// operation is not on the reviewed read-only 0-RTT allowlist.
+pub fn enforce_zero_rtt_policy(
+    handshake_complete: bool,
+    class: MessageClass,
+    operation: &str,
+) -> Result<(), ZeroRttRefusal> {
+    if handshake_complete || admit_zero_rtt(class, operation) == ZeroRttDecision::Admit {
+        Ok(())
+    } else {
+        Err(ZeroRttRefusal {
+            class,
+            operation: operation.to_owned(),
+        })
+    }
+}
+
+fn default_outbound_queue() -> ReservedPeerQueue {
+    ReservedPeerQueue::new(
+        PeerQueueLimits {
+            max_bytes: DEFAULT_OUTBOUND_MAX_BYTES,
+            max_messages: DEFAULT_OUTBOUND_MAX_MESSAGES,
+        },
+        DEFAULT_CONTROL_RESERVE_BYTES,
+    )
+}
+
+fn encode_wire_record(record: &[u8]) -> io::Result<(Lane, Vec<u8>)> {
+    if record.len() > MAX_JSON_RECORD || record.contains(&b'\n') {
+        return Err(invalid("worker JSON record too large or contains newline"));
+    }
+    let (lane, kind, payload) = match bulk::encode_record(record)? {
+        Some(payload) => (Lane::Bulk, FrameType::ObjectData, payload),
+        None => (Lane::Control, FrameType::Control, record.to_vec()),
+    };
+    let frame = Frame::new(ProtocolVersion::CURRENT, kind, payload)
+        .map_err(|error| invalid(error.to_string()))?;
+    let mut encoded = BytesMut::new();
+    AtpFrameCodec::with_max_frame_size(MAX_WIRE_FRAME as u64)
+        .encode(frame, &mut encoded)
+        .map_err(|error| invalid(error.to_string()))?;
+    Ok((lane, encoded.to_vec()))
+}
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const FRAME_IO_TIMEOUT: Duration = Duration::from_secs(10);
 // A quiet compiler is not a partial protocol frame. Allow the worker's maximum
@@ -215,6 +332,9 @@ pub struct JsonAtpStream<S> {
     line: Vec<u8>,
     output: Vec<u8>,
     output_offset: usize,
+    outbound: ReservedPeerQueue,
+    in_flight_bulk_bytes: Option<u64>,
+    handshake_complete: bool,
     failed: bool,
     clock: TransportClock,
     read_deadline: Option<FrameDeadline>,
@@ -226,6 +346,15 @@ impl<S> JsonAtpStream<S> {
     /// Wrap a stream using [`runtime_transport_now`]. Authentication is the enclosing transport's responsibility.
     pub fn new(io: S) -> Self {
         Self::with_clock(io, runtime_transport_now)
+    }
+
+    /// Wrap a stream representing an early-data (0-RTT) flight whose 1-RTT
+    /// handshake has not yet completed. State-changing operations are refused
+    /// by [`Self::check_operation_admission`] until [`Self::mark_handshake_complete`].
+    pub fn new_early_data(io: S) -> Self {
+        let mut stream = Self::with_clock(io, runtime_transport_now);
+        stream.handshake_complete = false;
+        stream
     }
 
     /// Wrap a stream with an explicitly injected [`TransportClock`] (bead J011).
@@ -240,6 +369,9 @@ impl<S> JsonAtpStream<S> {
             line: Vec::new(),
             output: Vec::new(),
             output_offset: 0,
+            outbound: default_outbound_queue(),
+            in_flight_bulk_bytes: None,
+            handshake_complete: true,
             failed: false,
             clock,
             read_deadline: None,
@@ -248,8 +380,128 @@ impl<S> JsonAtpStream<S> {
         }
     }
 
+    /// Configure explicit outbound priority-queue bounds and control reserve.
+    #[must_use]
+    pub fn with_queue_limits(
+        mut self,
+        limits: PeerQueueLimits,
+        control_reserve_bytes: u64,
+    ) -> Self {
+        self.outbound = ReservedPeerQueue::new(limits, control_reserve_bytes);
+        self
+    }
+
+    /// Record completion of the 1-RTT authenticated handshake.
+    pub fn mark_handshake_complete(&mut self) {
+        self.handshake_complete = true;
+    }
+
+    /// Whether the 1-RTT authenticated handshake has completed on this stream.
+    #[must_use]
+    pub const fn is_handshake_complete(&self) -> bool {
+        self.handshake_complete
+    }
+
+    /// Enforce J022 0-RTT policy for an operation on this stream.
+    ///
+    /// # Errors
+    /// Returns [`ZeroRttRefusal`] if this stream is still in early-data mode
+    /// and the operation is not allowlisted read-only.
+    pub fn check_operation_admission(
+        &self,
+        class: MessageClass,
+        operation: &str,
+    ) -> Result<(), ZeroRttRefusal> {
+        enforce_zero_rtt_policy(self.handshake_complete, class, operation)
+    }
+
+    /// Number of queued plus currently transmitting outbound ATP frames.
+    #[must_use]
+    pub fn pending_outbound_frames(&self) -> usize {
+        self.outbound.len() + usize::from(self.output_offset < self.output.len())
+    }
+
+    /// Outbound bulk bytes currently reserved, queued, or in flight on this stream.
+    #[must_use]
+    pub const fn outbound_bulk_in_use(&self) -> u64 {
+        self.outbound.bulk_in_use()
+    }
+
+    /// Enqueue a high-priority control record (cancel, lease renewal, heartbeat,
+    /// authority, reconciliation) into the untouchable control reserve so it
+    /// preempts all queued bulk `ObjectData` frames.
+    ///
+    /// # Errors
+    /// Returns [`OutboundEnqueueError::Invalid`] if the connection is poisoned
+    /// or the record is malformed, or [`OutboundEnqueueError::Backpressure`]
+    /// if the entire peer queue (including control reserve) is exhausted.
+    pub fn enqueue_control_record(&mut self, record: &[u8]) -> Result<(), OutboundEnqueueError> {
+        if self.failed {
+            return Err(OutboundEnqueueError::Invalid(invalid(
+                "worker ATP connection is unusable",
+            )));
+        }
+        let (_, wire) = encode_wire_record(record).map_err(OutboundEnqueueError::Invalid)?;
+        let reservation = self
+            .outbound
+            .reserve_control(wire.len() as u64)
+            .map_err(OutboundEnqueueError::Backpressure)?;
+        self.outbound.commit(reservation, wire);
+        Ok(())
+    }
+
+    /// Enqueue a bulk record (encoded as binary ATP `FrameType::ObjectData`
+    /// when recognized) strictly within the non-control bulk budget.
+    ///
+    /// # Errors
+    /// Returns [`OutboundEnqueueError::Invalid`] if the connection is poisoned
+    /// or the record is malformed, or [`OutboundEnqueueError::Backpressure`]
+    /// when bulk byte or message budgets saturate (leaving the control reserve
+    /// untouched).
+    pub fn enqueue_bulk_record(&mut self, record: &[u8]) -> Result<(), OutboundEnqueueError> {
+        if self.failed {
+            return Err(OutboundEnqueueError::Invalid(invalid(
+                "worker ATP connection is unusable",
+            )));
+        }
+        let (_, wire) = encode_wire_record(record).map_err(OutboundEnqueueError::Invalid)?;
+        let reservation = self
+            .outbound
+            .reserve_bulk(wire.len() as u64)
+            .map_err(OutboundEnqueueError::Backpressure)?;
+        self.outbound.commit(reservation, wire);
+        Ok(())
+    }
+
+    /// Auto-classify a record (`ObjectData` bulk chunks -> `Lane::Bulk`,
+    /// everything else -> `Lane::Control`) and enqueue it into the priority queue.
+    ///
+    /// # Errors
+    /// Returns [`OutboundEnqueueError`] on invalid records or backpressure.
+    pub fn enqueue_record(&mut self, record: &[u8]) -> Result<Lane, OutboundEnqueueError> {
+        if self.failed {
+            return Err(OutboundEnqueueError::Invalid(invalid(
+                "worker ATP connection is unusable",
+            )));
+        }
+        let (lane, wire) = encode_wire_record(record).map_err(OutboundEnqueueError::Invalid)?;
+        let reservation = match lane {
+            Lane::Bulk => self
+                .outbound
+                .reserve_bulk(wire.len() as u64)
+                .map_err(OutboundEnqueueError::Backpressure)?,
+            Lane::Control | Lane::Interactive => self
+                .outbound
+                .reserve_control(wire.len() as u64)
+                .map_err(OutboundEnqueueError::Backpressure)?,
+        };
+        self.outbound.commit(reservation, wire);
+        Ok(lane)
+    }
+
     fn poison(&mut self, error: io::Error) -> io::Error {
         self.failed = true;
+        self.in_flight_bulk_bytes = None;
         self.read_deadline = None;
         self.idle_deadline = None;
         self.write_deadline = None;
@@ -299,6 +551,12 @@ impl<S> JsonAtpStream<S> {
 }
 
 impl<S: AsyncWrite + Unpin> JsonAtpStream<S> {
+    /// Poll-drain every prioritized outbound frame (Control strictly ahead of
+    /// queued Bulk frames) and flush the underlying transport.
+    pub fn poll_flush_prioritized(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.flush_output(cx)
+    }
+
     fn drain_output(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         // Even an always-ready writer yields so shutdown/control can be polled.
         for _ in 0..32 {
@@ -306,7 +564,18 @@ impl<S: AsyncWrite + Unpin> JsonAtpStream<S> {
             if self.output_offset == self.output.len() {
                 self.output.clear();
                 self.output_offset = 0;
-                return Poll::Ready(Ok(()));
+                if let Some(bulk_bytes) = self.in_flight_bulk_bytes.take() {
+                    self.outbound.bulk_drained(bulk_bytes);
+                }
+                if let Some((lane, next_frame)) = self.outbound.dequeue_with_lane() {
+                    if lane == Lane::Bulk {
+                        self.in_flight_bulk_bytes = Some(next_frame.len() as u64);
+                    }
+                    self.output = next_frame;
+                    self.begin_write();
+                } else {
+                    return Poll::Ready(Ok(()));
+                }
             }
             let n = match ready!(
                 Pin::new(&mut self.io).poll_write(cx, &self.output[self.output_offset..],)
@@ -490,22 +759,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for JsonAtpStream<S> {
         this.line.extend_from_slice(&bytes[..payload_count]);
         if newline.is_some() {
             let record = std::mem::take(&mut this.line);
-            let (kind, payload) = match bulk::encode_record(&record) {
-                Ok(Some(payload)) => (FrameType::ObjectData, payload),
-                Ok(None) => (FrameType::Control, record),
+            let (_, encoded) = match encode_wire_record(&record) {
+                Ok(result) => result,
                 Err(error) => return Poll::Ready(Err(this.poison(error))),
             };
-            let frame = match Frame::new(ProtocolVersion::CURRENT, kind, payload) {
-                Ok(frame) => frame,
-                Err(error) => return Poll::Ready(Err(this.poison(invalid(error.to_string())))),
-            };
-            let mut encoded = BytesMut::new();
-            if let Err(error) = AtpFrameCodec::with_max_frame_size(MAX_WIRE_FRAME as u64)
-                .encode(frame, &mut encoded)
-            {
-                return Poll::Ready(Err(this.poison(invalid(error.to_string()))));
-            }
-            this.output = encoded.to_vec();
+            this.output = encoded;
         }
         Poll::Ready(Ok(count))
     }
@@ -1887,5 +2145,299 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn bulk_chunk_record(seq: u64, payload_bytes: usize) -> Vec<u8> {
+        let mut hex = String::with_capacity(payload_bytes * 2);
+        let fill = format!("{:02x}", (seq & 0xff) as u8);
+        for _ in 0..payload_bytes {
+            hex.push_str(&fill);
+        }
+        format!(r#"{{"kind":"source-chunk","data_hex":"{hex}","request_id":7,"offset":{seq}}}"#)
+            .into_bytes()
+    }
+
+    #[test]
+    fn prioritized_control_frame_preempts_saturated_bulk_object_data_over_wire() {
+        let sample = bulk_chunk_record(0, 512);
+        let (sample_lane, sample_wire) = encode_wire_record(&sample).unwrap();
+        assert_eq!(sample_lane, Lane::Bulk);
+        let frame_bytes = sample_wire.len() as u64;
+        // Budget admits exactly 4 bulk frames while reserving room for control.
+        let control_reserve = 512_u64;
+        let max_bytes = frame_bytes * 4 + control_reserve;
+        let mut stream = JsonAtpStream::new(Wire {
+            quantum: 16,
+            ..Wire::default()
+        })
+        .with_queue_limits(
+            PeerQueueLimits {
+                max_bytes,
+                max_messages: 32,
+            },
+            control_reserve,
+        );
+
+        for seq in 0..4_u64 {
+            assert_eq!(
+                stream.enqueue_record(&bulk_chunk_record(seq, 512)).unwrap(),
+                Lane::Bulk
+            );
+        }
+        // Fifth bulk chunk must fail closed without touching the control reserve.
+        match stream.enqueue_record(&bulk_chunk_record(4, 512)) {
+            Err(OutboundEnqueueError::Backpressure(receipt)) => {
+                assert_eq!(receipt.limit, "bulk_budget_excludes_control_reserve");
+            }
+            other => panic!("expected bulk backpressure refusal, got {other:?}"),
+        }
+
+        // Start transmitting chunk 0 partially (16-byte quantum, then blocked).
+        let mut cx = Context::from_waker(Waker::noop());
+        stream.io.blocked = false;
+        assert!(stream.poll_flush_prioritized(&mut cx).is_pending());
+        stream.io.blocked = true;
+        assert!(stream.output_offset > 0 && stream.output_offset < stream.output.len());
+
+        // Control frames still admit into the untouchable reserve during full bulk saturation.
+        let cancel = br#"{"kind":"cancel","request_id":7}"#;
+        let renew = br#"{"kind":"lease-renew","request_id":7}"#;
+        assert_eq!(stream.enqueue_record(cancel).unwrap(), Lane::Control);
+        stream.enqueue_control_record(renew).unwrap();
+
+        // Unblock and drain everything to the wire.
+        stream.io.blocked = false;
+        stream.io.quantum = 65_536;
+        for _ in 0..16 {
+            if matches!(stream.poll_flush_prioritized(&mut cx), Poll::Ready(Ok(()))) {
+                break;
+            }
+        }
+        assert_eq!(stream.pending_outbound_frames(), 0);
+        assert_eq!(stream.outbound_bulk_in_use(), 0);
+
+        // Decode raw ATP wire frames and verify bounded 1-frame head-of-line hop:
+        // only the already-started chunk 0 precedes cancel + lease-renew!
+        let mut codec = AtpFrameCodec::with_max_frame_size(MAX_WIRE_FRAME as u64);
+        let mut wire_bytes = BytesMut::from(stream.io.output.as_slice());
+        let mut decoded = Vec::new();
+        while let Some(frame) = codec.decode(&mut wire_bytes).unwrap() {
+            let kind = frame.frame_type();
+            let record = match kind {
+                FrameType::Control => frame.payload,
+                FrameType::ObjectData => bulk::decode_record(&frame.payload).unwrap(),
+                other => panic!("unexpected frame type {other:?}"),
+            };
+            decoded.push((kind, record));
+        }
+        assert!(wire_bytes.is_empty());
+        assert_eq!(decoded.len(), 6);
+        assert_eq!(
+            decoded[0],
+            (FrameType::ObjectData, bulk_chunk_record(0, 512))
+        );
+        assert_eq!(decoded[1], (FrameType::Control, cancel.to_vec()));
+        assert_eq!(decoded[2], (FrameType::Control, renew.to_vec()));
+        assert_eq!(
+            decoded[3],
+            (FrameType::ObjectData, bulk_chunk_record(1, 512))
+        );
+        assert_eq!(
+            decoded[4],
+            (FrameType::ObjectData, bulk_chunk_record(2, 512))
+        );
+        assert_eq!(
+            decoded[5],
+            (FrameType::ObjectData, bulk_chunk_record(3, 512))
+        );
+
+        // Drained bulk budget admits new bulk frames cleanly.
+        assert_eq!(
+            stream.enqueue_record(&bulk_chunk_record(9, 512)).unwrap(),
+            Lane::Bulk
+        );
+    }
+
+    #[test]
+    fn tiny_bulk_flood_never_starves_control_on_atp_stream() {
+        let mut stream = JsonAtpStream::new(Wire::default()).with_queue_limits(
+            PeerQueueLimits {
+                max_bytes: 1024 * 1024,
+                max_messages: 8,
+            },
+            64 * 1024,
+        );
+        // 8 messages with 25% (2) reserved for control => at most 6 bulk frames.
+        for seq in 0..6_u64 {
+            stream
+                .enqueue_bulk_record(&bulk_chunk_record(seq, 64))
+                .expect("within bulk message budget");
+        }
+        match stream.enqueue_bulk_record(&bulk_chunk_record(6, 64)) {
+            Err(OutboundEnqueueError::Backpressure(receipt)) => {
+                assert_eq!(receipt.limit, "bulk_messages_exclude_control_reserve");
+            }
+            other => panic!("expected bulk message-reserve refusal, got {other:?}"),
+        }
+        // Control still admits and preempts every queued bulk frame.
+        stream
+            .enqueue_control_record(br#"{"kind":"cancel","request_id":9}"#)
+            .expect("control message slot must stay available");
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..16 {
+            if matches!(stream.poll_flush_prioritized(&mut cx), Poll::Ready(Ok(()))) {
+                break;
+            }
+        }
+        let mut codec = AtpFrameCodec::with_max_frame_size(MAX_WIRE_FRAME as u64);
+        let mut wire_bytes = BytesMut::from(stream.io.output.as_slice());
+        let first = codec.decode(&mut wire_bytes).unwrap().unwrap();
+        assert_eq!(first.frame_type(), FrameType::Control);
+        assert_eq!(first.payload, br#"{"kind":"cancel","request_id":9}"#);
+    }
+
+    #[test]
+    fn zero_rtt_policy_blocks_state_changing_operations_before_full_handshake() {
+        let mut early = JsonAtpStream::new_early_data(Wire::default());
+        assert!(!early.is_handshake_complete());
+        for (class, op) in [
+            (
+                MessageClass::ActionSubmission,
+                "rabs.worker.execute_action.v1",
+            ),
+            (MessageClass::LeaseChange, "rabs.worker.renew_lease.v1"),
+            (MessageClass::Cancellation, "rabs.worker.cancel_attempt.v1"),
+            (MessageClass::Publication, "rabs.coord.publish_result.v1"),
+            (MessageClass::ReadOnlyQuery, "rabs.worker.unreviewed.v1"),
+        ] {
+            let err = early
+                .check_operation_admission(class, op)
+                .expect_err("early data must refuse state-changing or unreviewed operation");
+            assert_eq!(err.class, class);
+            assert_eq!(err.operation, op);
+        }
+        // Only reviewed read-only allowlist operations pass before 1-RTT completion.
+        early
+            .check_operation_admission(MessageClass::ReadOnlyQuery, "rabs.worker.probe.v1")
+            .unwrap();
+        early
+            .check_operation_admission(MessageClass::ReadOnlyQuery, "rabs.worker.query_attempt.v1")
+            .unwrap();
+
+        // After 1-RTT completion, every authenticated operation is admitted.
+        early.mark_handshake_complete();
+        assert!(early.is_handshake_complete());
+        early
+            .check_operation_admission(
+                MessageClass::ActionSubmission,
+                "rabs.worker.execute_action.v1",
+            )
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_mtls_loopback_control_preempts_bulk_saturation() {
+        use asupersync::io::{AsyncReadExt, AsyncWriteExt};
+        use asupersync::runtime::RuntimeBuilder;
+
+        let root = tempfile::tempdir().unwrap();
+        test_ca(root.path(), "ca");
+        let server_files =
+            test_identity(root.path(), "ca", "server", "serverAuth,clientAuth", "10");
+        let client_files =
+            test_identity(root.path(), "ca", "client", "serverAuth,clientAuth", "11");
+        let bulk_count = 16_u64;
+        let chunk_bytes = 16 * 1024;
+        let cancel = br#"{"kind":"cancel","request_id":42}"#.to_vec();
+        let renew = br#"{"kind":"lease-renew","request_id":42}"#.to_vec();
+
+        std::thread::scope(|scope| {
+            let (addr_tx, addr_rx) = std::sync::mpsc::sync_channel(1);
+            let server_cancel = cancel.clone();
+            let server_renew = renew.clone();
+            let server_handle = scope.spawn(move || {
+                let runtime = RuntimeBuilder::current_thread().build().unwrap();
+                crate::daemon_runtime::block_on_top_level(&runtime, async {
+                    asupersync::time::timeout(
+                        runtime_transport_now(),
+                        Duration::from_secs(15),
+                        async {
+                            let acceptor = server_files.acceptor().unwrap();
+                            let listener = asupersync::net::TcpListener::bind("127.0.0.1:0")
+                                .await
+                                .unwrap();
+                            addr_tx
+                                .send(listener.local_addr().unwrap().to_string())
+                                .unwrap();
+                            let (socket, _) = listener.accept().await.unwrap();
+                            let mut peer = accept_peer(&acceptor, socket).await.unwrap();
+                            assert!(peer.stream.is_handshake_complete());
+
+                            let mut received = Vec::new();
+                            let mut buf = Vec::new();
+                            let mut scratch = [0_u8; 4096];
+                            while received.len() < (bulk_count as usize) + 2 {
+                                let n = peer.stream.read(&mut scratch).await.unwrap();
+                                assert!(n > 0, "unexpected EOF after {} records", received.len());
+                                buf.extend_from_slice(&scratch[..n]);
+                                while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                                    let line: Vec<u8> = buf.drain(..=pos).collect();
+                                    received.push(line[..line.len() - 1].to_vec());
+                                }
+                            }
+                            // Both control frames MUST arrive FIRST, ahead of all 16 bulk chunks!
+                            assert_eq!(received[0], server_cancel);
+                            assert_eq!(received[1], server_renew);
+                            for seq in 0..bulk_count {
+                                assert_eq!(
+                                    received[(seq as usize) + 2],
+                                    bulk_chunk_record(seq, chunk_bytes)
+                                );
+                            }
+                        },
+                    )
+                    .await
+                    .expect("mTLS saturation server exceeded deadline");
+                });
+            });
+
+            let address = addr_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let runtime = RuntimeBuilder::current_thread().build().unwrap();
+            crate::daemon_runtime::block_on_top_level(&runtime, async {
+                asupersync::time::timeout(
+                    runtime_transport_now(),
+                    Duration::from_secs(15),
+                    async {
+                        let mut peer = connect_peer(&address, "localhost", &client_files)
+                            .await
+                            .unwrap();
+                        assert!(peer.stream.is_handshake_complete());
+                        peer.stream
+                            .check_operation_admission(
+                                MessageClass::ActionSubmission,
+                                "rabs.worker.execute_action.v1",
+                            )
+                            .unwrap();
+                        for seq in 0..bulk_count {
+                            assert_eq!(
+                                peer.stream
+                                    .enqueue_record(&bulk_chunk_record(seq, chunk_bytes))
+                                    .unwrap(),
+                                Lane::Bulk
+                            );
+                        }
+                        assert_eq!(peer.stream.enqueue_record(&cancel).unwrap(), Lane::Control);
+                        assert_eq!(peer.stream.enqueue_record(&renew).unwrap(), Lane::Control);
+                        peer.stream.flush().await.unwrap();
+                        assert_eq!(peer.stream.pending_outbound_frames(), 0);
+                        assert_eq!(peer.stream.outbound_bulk_in_use(), 0);
+                    },
+                )
+                .await
+                .expect("mTLS saturation client exceeded deadline");
+            });
+            server_handle.join().unwrap();
+        });
     }
 }
