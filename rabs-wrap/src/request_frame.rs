@@ -20,7 +20,7 @@ where
     for live in [true, false] {
         // Native actions need complete inputs and environment. A names-only
         // rustc observation cannot represent an archive request.
-        if !live && kind == InvocationKind::NativeArchive {
+        if !live && kind != InvocationKind::Rustc {
             break;
         }
         if let Some(text) = encode(kind, args, cwd, &environment, live) {
@@ -75,6 +75,12 @@ where
         (InvocationKind::NativeArchive, true) => {
             "{\"kind\":\"native-request\",\"native_protocol\":1,\"tool\":\"ar\",\"argv\":["
         }
+        (InvocationKind::NativeC, true) => {
+            "{\"kind\":\"native-request\",\"native_protocol\":1,\"tool\":\"cc\",\"argv\":["
+        }
+        (InvocationKind::NativeCxx, true) => {
+            "{\"kind\":\"native-request\",\"native_protocol\":1,\"tool\":\"cxx\",\"argv\":["
+        }
         (_, false) => "{\"kind\":\"consult\",\"argv\":[",
     });
     for (index, arg) in args.iter().enumerate() {
@@ -122,7 +128,7 @@ where
         (InvocationKind::Rustc, true) => {
             "],\"wait_for_inflight\":true,\"remote_protocol\":1,\"metadata_protocol\":1}"
         }
-        (InvocationKind::NativeArchive, true) => "],\"wait_for_inflight\":true}",
+        (InvocationKind::NativeArchive | InvocationKind::NativeC | InvocationKind::NativeCxx, true) => "],\"wait_for_inflight\":true}",
         (_, false) => "]}",
     };
     push(&mut frame, end)?;
