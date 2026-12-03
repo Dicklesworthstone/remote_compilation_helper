@@ -903,6 +903,7 @@ fn build_remote_verify_script(bin_dir: Option<&Path>) -> String {
          printf 'BIN_DIR\\t%s\\n' \"$bin_dir\"\n\
          printf 'DIR_STAT\\t%s\\n' \"$(stat -c '%u %a %F' \"$bin_dir\")\"\n\
          printf 'VER_STAT\\t%s\\n' \"$(stat -c '%u %a %F' \"$bin_dir/{VERSIONS}\")\"\n\
+         printf 'CUR_STAT\\t%s\\n' \"$(stat -c '%u %F' \"$bin_dir/{CURRENT}\")\"\n\
          cur=\"$(readlink \"$bin_dir/{CURRENT}\")\"\n\
          case \"$cur\" in .rabs-versions/*) : ;; *) printf 'invalid .rabs-current target\\n' >&2; exit 1 ;; esac\n\
          case \"${{cur#.rabs-versions/}}\" in ''|*/*|.|..) printf 'invalid generation name\\n' >&2; exit 1 ;; esac\n\
@@ -911,10 +912,11 @@ fn build_remote_verify_script(bin_dir: Option<&Path>) -> String {
          printf 'GEN_STAT\\t%s\\n' \"$(stat -c '%u %a %F' \"$gen\")\"\n\
          ls -A \"$gen\" | LC_ALL=C sort | while IFS= read -r entry; do printf 'GEN_ENTRY\\t%s\\n' \"$entry\"; done\n\
          for t in {tools_list}; do\n\
+             lst=\"$(stat -c '%u %F' \"$bin_dir/$t\")\"\n\
              lnk=\"$(readlink \"$bin_dir/$t\")\"\n\
              st=\"$(stat -c '%u %a %h %s %F' \"$gen/$t\")\"\n\
              sh=\"$(sha256sum \"$gen/$t\" | awk '{{print $1}}')\"\n\
-             printf 'TOOL\\t%s\\t%s\\t%s\\t%s\\n' \"$t\" \"$lnk\" \"$st\" \"$sh\"\n\
+             printf 'TOOL\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \"$t\" \"$lst\" \"$lnk\" \"$st\" \"$sh\"\n\
          done\n\
          printf 'MANIFEST_STAT\\t%s\\n' \"$(stat -c '%u %a %h %s %F' \"$gen/manifest.json\")\"\n\
          printf 'MANIFEST_BEGIN\\n'\n\
@@ -941,12 +943,30 @@ fn check_stat_dir(stat_line: &str, expected_uid: &str, private: bool) -> io::Res
     )
 }
 
-enum TrustedToolsets<'a> {
+fn check_stat_symlink(stat_line: &str, expected_uid: &str, name: &str) -> io::Result<()> {
+    let mut parts = stat_line.splitn(2, ' ');
+    let uid = parts.next().unwrap_or("");
+    let kind = parts.next().unwrap_or("");
+    require(
+        uid == expected_uid && kind == "symbolic link",
+        format!("remote managed symlink {name} has unsafe ownership or type ({stat_line})"),
+    )
+}
+
+fn set_unique<'a>(slot: &mut Option<&'a str>, value: &'a str, field: &str) -> io::Result<()> {
+    require(
+        slot.replace(value).is_none(),
+        format!("duplicate remote verification field: {field}"),
+    )
+}
+
+#[cfg_attr(test, allow(dead_code))]
+pub(super) enum TrustedToolsets<'a> {
     Single(&'a Manifest),
     ByTarget(BTreeMap<String, Manifest>),
 }
 
-fn verify_remote_output(
+pub(super) fn verify_remote_output(
     stdout: &[u8],
     toolsets: &TrustedToolsets<'_>,
     expected_bin_dir: Option<&Path>,
@@ -966,6 +986,7 @@ fn verify_remote_output(
 
     let mut uid = None;
     let mut bin_dir = None;
+    let mut cur_stat = None;
     let mut current = None;
     let mut dir_stat = None;
     let mut ver_stat = None;
@@ -978,7 +999,7 @@ fn verify_remote_output(
     for line in header_part.lines() {
         let fields: Vec<&str> = line.split('\t').collect();
         match fields.as_slice() {
-            ["UID", val] => uid = Some(*val),
+            ["UID", val] => set_unique(&mut uid, val, "UID")?,
             ["UNAME", sys, mach] => {
                 require(remote_machine.is_none(), "duplicate remote architecture")?;
                 require(*sys == "Linux", "remote verification target is not Linux")?;
@@ -988,22 +1009,26 @@ fn verify_remote_output(
                     _ => return Err(invalid("unsupported remote architecture")),
                 });
             }
-            ["BIN_DIR", val] => bin_dir = Some(*val),
-            ["DIR_STAT", val] => dir_stat = Some(*val),
-            ["VER_STAT", val] => ver_stat = Some(*val),
-            ["CURRENT", val] => current = Some(*val),
-            ["GEN_STAT", val] => gen_stat = Some(*val),
+            ["BIN_DIR", val] => set_unique(&mut bin_dir, val, "BIN_DIR")?,
+            ["DIR_STAT", val] => set_unique(&mut dir_stat, val, "DIR_STAT")?,
+            ["VER_STAT", val] => set_unique(&mut ver_stat, val, "VER_STAT")?,
+            ["CUR_STAT", val] => set_unique(&mut cur_stat, val, "CUR_STAT")?,
+            ["CURRENT", val] => set_unique(&mut current, val, "CURRENT")?,
+            ["GEN_STAT", val] => set_unique(&mut gen_stat, val, "GEN_STAT")?,
             ["GEN_ENTRY", val] => {
                 require(
                     !val.is_empty() && actual_entries.insert(*val),
                     "duplicate or empty remote generation entry",
                 )?;
             }
-            ["MANIFEST_STAT", val] => manifest_stat = Some(*val),
-            ["TOOL", name, link_target, stat_str, sha] => {
+            ["MANIFEST_STAT", val] => set_unique(&mut manifest_stat, val, "MANIFEST_STAT")?,
+            ["TOOL", name, link_stat, link_target, stat_str, sha] => {
                 require(
                     tools
-                        .insert((*name).to_owned(), (*link_target, *stat_str, *sha))
+                        .insert(
+                            (*name).to_owned(),
+                            (*link_stat, *link_target, *stat_str, *sha),
+                        )
                         .is_none(),
                     format!("duplicate remote verification tool entry: {name}"),
                 )?;
@@ -1042,6 +1067,11 @@ fn verify_remote_output(
         ver_stat.ok_or_else(|| invalid("missing remote .rabs-versions stat"))?,
         uid,
         true,
+    )?;
+    check_stat_symlink(
+        cur_stat.ok_or_else(|| invalid("missing remote .rabs-current stat"))?,
+        uid,
+        CURRENT,
     )?;
     check_stat_dir(
         gen_stat.ok_or_else(|| invalid("missing remote generation stat"))?,
@@ -1092,9 +1122,10 @@ fn verify_remote_output(
     // Validate every tool symlink, metadata, byte size, and SHA-256.
     require(tools.len() == TOOLS.len(), "incomplete remote tool list")?;
     for name in TOOLS {
-        let (link_target, stat_str, sha) = tools
+        let (link_stat, link_target, stat_str, sha) = tools
             .get(name)
             .ok_or_else(|| invalid(format!("missing remote tool report: {name}")))?;
+        check_stat_symlink(link_stat, uid, name)?;
         require(
             *link_target == format!("{CURRENT}/{name}"),
             format!("remote public symlink {name} does not target active generation"),

@@ -1050,3 +1050,79 @@ fn ssh_option_matrix_refuses_invalid_combinations_and_bounds() {
         .is_err()
     );
 }
+
+#[test]
+fn verify_remote_output_rejects_foreign_symlink_owner_and_duplicate_singleton_fields() {
+    let fixture = Fixture::new();
+    let expected = fixture.sources().expected;
+    let arch = std::env::consts::ARCH;
+    let manifest_json = serde_json::to_string(&expected).unwrap();
+    let build_reply = |uid_lines: &[&str], cur_stat: &str, rabsd_link_stat: &str| -> Vec<u8> {
+        let mut out = String::new();
+        for uid_line in uid_lines {
+            out.push_str(uid_line);
+            out.push('\n');
+        }
+        out.push_str(&format!("UNAME\tLinux\t{arch}\n"));
+        out.push_str("BIN_DIR\t/opt/rabs/bin\n");
+        out.push_str("DIR_STAT\t1000 755 directory\n");
+        out.push_str("VER_STAT\t1000 700 directory\n");
+        out.push_str(&format!("CUR_STAT\t{cur_stat}\n"));
+        out.push_str("CURRENT\t.rabs-versions/gen-test-1\n");
+        out.push_str("GEN_STAT\t1000 700 directory\n");
+        let mut entries: Vec<&str> = TOOLS.into_iter().collect();
+        entries.push("manifest.json");
+        entries.sort_unstable();
+        for entry in entries {
+            out.push_str(&format!("GEN_ENTRY\t{entry}\n"));
+        }
+        for name in TOOLS {
+            let tool = &expected.files[name];
+            let lstat = if name == "rabsd" {
+                rabsd_link_stat
+            } else {
+                "1000 symbolic link"
+            };
+            out.push_str(&format!(
+                "TOOL\t{name}\t{lstat}\t.rabs-current/{name}\t1000 555 1 {} regular file\t{}\n",
+                tool.bytes, tool.sha256
+            ));
+        }
+        out.push_str(&format!(
+            "MANIFEST_STAT\t1000 600 1 {} regular file\n",
+            manifest_json.len()
+        ));
+        out.push_str("MANIFEST_BEGIN\n");
+        out.push_str(&manifest_json);
+        out.push_str("\nMANIFEST_END\n");
+        out.into_bytes()
+    };
+
+    let toolsets = ssh::TrustedToolsets::Single(&expected);
+    let bin_dir = Path::new("/opt/rabs/bin");
+
+    // Baseline valid wire output must pass.
+    let valid = build_reply(&["UID\t1000"], "1000 symbolic link", "1000 symbolic link");
+    let receipt = ssh::verify_remote_output(&valid, &toolsets, Some(bin_dir)).unwrap();
+    assert_eq!(receipt["state"], "verified");
+
+    // Foreign-owned .rabs-current symlink must fail closed.
+    let foreign_cur = build_reply(&["UID\t1000"], "0 symbolic link", "1000 symbolic link");
+    assert!(ssh::verify_remote_output(&foreign_cur, &toolsets, Some(bin_dir)).is_err());
+
+    // Non-symlink .rabs-current entry must fail closed.
+    let nonsym_cur = build_reply(&["UID\t1000"], "1000 regular file", "1000 symbolic link");
+    assert!(ssh::verify_remote_output(&nonsym_cur, &toolsets, Some(bin_dir)).is_err());
+
+    // Foreign-owned public tool symlink must fail closed.
+    let foreign_tool = build_reply(&["UID\t1000"], "1000 symbolic link", "0 symbolic link");
+    assert!(ssh::verify_remote_output(&foreign_tool, &toolsets, Some(bin_dir)).is_err());
+
+    // Duplicate singleton UID line must fail closed.
+    let dup_uid = build_reply(
+        &["UID\t1000", "UID\t1000"],
+        "1000 symbolic link",
+        "1000 symbolic link",
+    );
+    assert!(ssh::verify_remote_output(&dup_uid, &toolsets, Some(bin_dir)).is_err());
+}
