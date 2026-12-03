@@ -2927,6 +2927,48 @@ mod tests {
     }
 
     #[test]
+    fn hello_preserves_native_archive_intent_inside_bounded_settings() {
+        let message = Message::Hello {
+            version: WIRE_VERSION.into(),
+            build_identity: "native-archive-build".into(),
+            require_release: true,
+            settings: Box::new(
+                serde_json::from_value(json!({
+                    "command":"build", "native_archive":"bin/llvm-ar", "env":{"ARFLAGS":"D"},
+                }))
+                .unwrap(),
+            ),
+            source_manifest: SourceDeclaration::from_native(&source_manifest()),
+            toolchain_identity: Toolchain::from_native(&ToolchainIdentity {
+                sha256: [7; 32],
+                files: 3,
+                bytes: 1024,
+            }),
+            cargo_home: None,
+        };
+        let bytes = serde_json::to_vec(&message).unwrap();
+        assert!(bytes.len() < MAX_JSON_RECORD);
+        let decoded = serde_json::from_slice::<Message>(&bytes).unwrap();
+        assert_eq!(serde_json::to_vec(&decoded).unwrap(), bytes);
+        let Message::Hello { settings, .. } = decoded else {
+            panic!("native archive selection changed the wire phase");
+        };
+        settings.validate().unwrap();
+        assert_eq!(settings.native_archive.as_deref(), Some("bin/llvm-ar"));
+        assert_eq!(settings.env.get("ARFLAGS").map(String::as_str), Some("D"));
+
+        // Native selection does not admit a wrapper or SDK host pathname.
+        for field in ["wrapper", "toolchain_root", "native_archive_program"] {
+            let mut forged: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            forged["settings"][field] = json!("/server/unretained-program");
+            assert!(
+                serde_json::from_value::<Message>(forged).is_err(),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
     fn wire_refuses_duplicate_unknown_and_host_control_fields() {
         for bytes in [
             br#"{"kind":"poll","extra":1}"#.as_slice(),

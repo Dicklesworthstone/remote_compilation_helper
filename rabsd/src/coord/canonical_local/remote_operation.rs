@@ -31,8 +31,9 @@ fn complete_selection(selection: &SourceSelection) -> bool {
     *selection == SourceSelection::Complete
 }
 
-/// A strict wire whitelist. Physical roots, executables, socket paths, worker
-/// endpoints and persistent-target controls are exclusively server supplied.
+/// A strict wire whitelist. Physical roots, wrapper executables, socket paths,
+/// worker endpoints and persistent-target controls are exclusively server
+/// supplied. Optional native tools name only members of the captured SDK.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RemoteOperationSettings {
@@ -58,6 +59,10 @@ pub(super) struct RemoteOperationSettings {
     pub(super) timeout_seconds: u64,
     #[serde(default, deserialize_with = "project_environment")]
     pub(super) env: BTreeMap<String, String>,
+    /// An ordinary relative ar/llvm-ar member of the transferred, verified SDK.
+    /// The server retains the wrapper and binds this member before execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) native_archive: Option<String>,
 }
 
 impl RemoteOperationSettings {
@@ -103,6 +108,7 @@ impl RemoteOperationSettings {
             state_root: PathBuf::new(),
             operation_root: PathBuf::new(),
             wrapper: PathBuf::new(),
+            native_archive: self.native_archive.clone(),
             service_socket: None,
             command: self.command,
             stdin: self.stdin,
@@ -486,6 +492,7 @@ mod tests {
         assert!(encoded.get("source_selection").is_none());
         assert!(encoded.get("stdin").is_none());
         assert!(encoded.get("stdin_file").is_none());
+        assert!(encoded.get("native_archive").is_none());
         assert!(encoded.get("source_root").is_none());
         settings(encoded).validate().unwrap();
         let request = selected
@@ -518,6 +525,96 @@ mod tests {
             assert!(
                 serde_json::from_value::<RemoteOperationSettings>(injected).is_err(),
                 "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_native_archive_selection_reaches_the_server_owned_profile() {
+        for member in [
+            "bin/ar",
+            "bin/llvm-ar",
+            "lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-ar",
+        ] {
+            let selected = settings(json!({
+                "command":"build", "native_archive":member,
+                "env":{"ARFLAGS":"D", "CC":"/__rabs/toolchain/bin/cc"},
+            }));
+            selected.validate().unwrap();
+            let encoded = serde_json::to_value(&selected).unwrap();
+            assert_eq!(encoded["native_archive"], member);
+            let restored = settings(encoded.clone());
+            restored.validate().unwrap();
+            assert_eq!(serde_json::to_value(&restored).unwrap(), encoded);
+            let profile = restored.profile();
+            assert_eq!(profile.native_archive.as_deref(), Some(member));
+            assert_eq!(
+                profile.native_archive_program().unwrap(),
+                Some(format!("/__rabs/toolchain/{member}"))
+            );
+            assert!(profile.wrapper.as_os_str().is_empty());
+            assert!(profile.toolchain_root.as_os_str().is_empty());
+            let request = restored
+                .source_specification(Path::new("/client/captured-sdk"), None)
+                .unwrap();
+            assert_eq!(request["toolchain_source"], "/client/captured-sdk");
+            assert_eq!(request["command_context"]["env"]["ARFLAGS"], "D");
+            assert_eq!(
+                request["command_context"]["env"]["CC"],
+                "/__rabs/toolchain/bin/cc"
+            );
+            // Source planning gets no endpoint. Only admitted run_operation
+            // installs the server-retained wrapper and selected SDK member.
+            assert!(request["command_context"]["env"].get("AR").is_none());
+            assert!(
+                request["command_context"]["env"]
+                    .get("RABS_REAL_AR")
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn remote_native_archive_selection_refuses_host_paths_and_competing_overrides() {
+        for member in [
+            "",
+            "/usr/bin/ar",
+            "../bin/ar",
+            "bin/../bin/ar",
+            "bin//ar",
+            "bin/./ar",
+            "bin/clang",
+            "bin/ar\0",
+        ] {
+            let selected = settings(json!({"native_archive":member}));
+            assert!(selected.validate().is_err(), "{member:?}");
+            assert!(
+                selected
+                    .source_specification(Path::new("/unopened/toolchain"), None)
+                    .is_err()
+            );
+        }
+        for member in [json!(true), json!(["bin/ar"]), json!({"path":"bin/ar"})] {
+            assert!(
+                serde_json::from_value::<RemoteOperationSettings>(json!({"native_archive":member}))
+                    .is_err()
+            );
+        }
+        for name in ["AR", "AR_aarch64_unknown_linux_gnu", "HOST_AR", "TARGET_AR"] {
+            let mut selected = settings(json!({"native_archive":"bin/llvm-ar"}));
+            selected
+                .env
+                .insert(name.into(), "private-override-value".into());
+            let reason = selected.validate().unwrap_err().to_string();
+            assert!(reason.contains("archiver override"), "{name}: {reason}");
+            assert!(!reason.contains("private-override-value"));
+            selected.native_archive = None;
+            selected.validate().unwrap();
+            assert!(
+                serde_json::to_value(&selected)
+                    .unwrap()
+                    .get("native_archive")
+                    .is_none()
             );
         }
     }

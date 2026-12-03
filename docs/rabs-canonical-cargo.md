@@ -1960,7 +1960,7 @@ capability; a wrapper-supplied path or environment flag cannot construct one.
 
 ### Cache deterministic native archives
 
-A local canonical profile can opt into the native archive lane by selecting an
+A canonical profile can opt into the native archive lane by selecting an
 ordinary `ar` or `llvm-ar` executable already present in its captured toolchain:
 
 ```json
@@ -1968,10 +1968,21 @@ ordinary `ar` or `llvm-ar` executable already present in its captured toolchain:
 ```
 
 `"native_archive": "bin/ar"` and `"native_archive": "bin/llvm-ar"` also work
-when those ordinary executable members exist in the selected SDK. This setting
-is accepted by the local `rabs-cargo`/`cargo rabs` frontend and direct or shared
-local canonical driver. It does not install an archiver or select an ambient
-host program. The driver retains a second entrypoint for the exact captured
+when those ordinary executable members exist in the selected SDK. Put this field
+at the top level of a local profile, or inside `settings` for a remote profile:
+
+```json
+"settings": {
+  "command": "build",
+  "native_archive": "lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-ar"
+}
+```
+
+The local and remote `rabs-cargo`/`cargo rabs` frontend routes and native drivers
+accept this setting. A remote operation selects the member from its sealed,
+transferred or verified reused SDK; it cannot name an executable on the
+coordinator host. This setting does not install an archiver. The driver retains a
+second entrypoint for the exact captured
 wrapper, sets `AR` to `/__rabs/home/control/rabs-ar`, and separately binds the
 real tool to its immutable SDK. Conflicting `AR`, target-specific `AR_*`,
 `HOST_AR` and `TARGET_AR` profile environment overrides are refused. Ordinary
@@ -3716,6 +3727,12 @@ Nextest controls input inheritance for its child processes. Any inherited
 stdin remains unsupported even when the client redirects its input: the service
 does not forward that stream. Test, program and benchmark bodies still execute
 for each newly admitted operation and retain their actual exit status.
+
+`settings.native_archive` opts into [deterministic native archive caching](#cache-deterministic-native-archives)
+with an ordinary relative `ar` or `llvm-ar` member of the captured SDK. The
+coordinator verifies that member and supplies its own retained wrapper. Keep
+`AR`, target-specific `AR_*`, `HOST_AR` and `TARGET_AR` out of `settings.env` when
+this option is selected; `ARFLAGS` remains an ordinary literal environment input.
 
 For a vendored source graph, omit `cargo_home_source` and add
 `"vendor": "vendor"` inside `settings`; `source_selection` may also select

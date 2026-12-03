@@ -1512,51 +1512,92 @@ fn remote_execution_retains_explicit_input_and_local_presentation() {
 }
 
 #[test]
-fn native_archive_selection_reaches_the_local_driver_without_rewriting_environment() {
-    let fixture = Fixture::new();
-    let original = fs::read(&fixture.local).unwrap();
-    rewrite_json(&fixture.local, |profile| {
-        profile["native_archive"] = json!("lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-ar");
-        profile["env"]["ARFLAGS"] = json!("D");
-    });
-    let selected = fs::read(&fixture.local).unwrap();
-    assert_ne!(original, selected);
-    let report = fixture.handed_off(fixture.command(false).arg("build").output().unwrap());
-    assert_eq!(
-        report["profile"]["native_archive"],
-        "lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-ar"
-    );
-    assert_eq!(report["profile"]["env"]["ARFLAGS"], "D");
-    assert!(report["profile"]["env"].get("AR").is_none());
-    assert!(report["profile"]["env"].get("RABS_REAL_AR").is_none());
-    assert_eq!(fs::read(&fixture.local).unwrap(), selected);
+fn native_archive_selection_reaches_local_and_remote_drivers_without_rewriting_environment() {
+    for remote in [false, true] {
+        let fixture = Fixture::new();
+        let path = if remote {
+            &fixture.remote
+        } else {
+            &fixture.local
+        };
+        let original = fs::read(path).unwrap();
+        rewrite_json(path, |profile| {
+            let settings = if remote {
+                &mut profile["settings"]
+            } else {
+                profile
+            };
+            settings["native_archive"] = json!("lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-ar");
+            settings["env"]["ARFLAGS"] = json!("D");
+        });
+        let selected = fs::read(path).unwrap();
+        assert_ne!(original, selected);
+        let report = fixture.handed_off(fixture.command(remote).arg("build").output().unwrap());
+        let settings = if remote {
+            &report["profile"]["settings"]
+        } else {
+            &report["profile"]
+        };
+        assert_eq!(
+            settings["native_archive"],
+            "lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-ar"
+        );
+        assert_eq!(settings["env"]["ARFLAGS"], "D");
+        assert!(settings["env"].get("AR").is_none());
+        assert!(settings["env"].get("RABS_REAL_AR").is_none());
+        assert_eq!(fs::read(path).unwrap(), selected);
+    }
 }
 
 #[test]
 fn native_archive_invalid_selection_and_overrides_are_refused_before_handoff() {
-    for member in [
-        json!(true),
-        json!("/usr/bin/ar"),
-        json!("bin/../bin/ar"),
-        json!("bin/clang"),
-    ] {
-        let fixture = Fixture::new();
-        rewrite_json(&fixture.local, |profile| profile["native_archive"] = member);
-        assert!(
-            fixture
-                .refused(fixture.command(false).arg("build").output().unwrap())
-                .contains("native_archive")
-        );
-    }
-    for name in ["AR", "AR_aarch64_unknown_linux_gnu", "HOST_AR", "TARGET_AR"] {
-        let fixture = Fixture::new();
-        rewrite_json(&fixture.local, |profile| {
-            profile["native_archive"] = json!("bin/llvm-ar");
-            profile["env"][name] = json!("private-archive-override");
-        });
-        let reason = fixture.refused(fixture.command(false).arg("build").output().unwrap());
-        assert!(reason.contains("archiver override"));
-        assert!(!reason.contains("private-archive-override"));
+    for remote in [false, true] {
+        for member in [
+            json!(true),
+            json!("/usr/bin/ar"),
+            json!("bin/../bin/ar"),
+            json!("bin/clang"),
+        ] {
+            let fixture = Fixture::new();
+            let path = if remote {
+                &fixture.remote
+            } else {
+                &fixture.local
+            };
+            rewrite_json(path, |profile| {
+                let settings = if remote {
+                    &mut profile["settings"]
+                } else {
+                    profile
+                };
+                settings["native_archive"] = member;
+            });
+            assert!(
+                fixture
+                    .refused(fixture.command(remote).arg("build").output().unwrap())
+                    .contains("native_archive")
+            );
+        }
+        for name in ["AR", "AR_aarch64_unknown_linux_gnu", "HOST_AR", "TARGET_AR"] {
+            let fixture = Fixture::new();
+            let path = if remote {
+                &fixture.remote
+            } else {
+                &fixture.local
+            };
+            rewrite_json(path, |profile| {
+                let settings = if remote {
+                    &mut profile["settings"]
+                } else {
+                    profile
+                };
+                settings["native_archive"] = json!("bin/llvm-ar");
+                settings["env"][name] = json!("private-archive-override");
+            });
+            let reason = fixture.refused(fixture.command(remote).arg("build").output().unwrap());
+            assert!(reason.contains("archiver override"));
+            assert!(!reason.contains("private-archive-override"));
+        }
     }
 }
 
