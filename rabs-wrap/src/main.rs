@@ -58,6 +58,8 @@ use std::time::{Duration, Instant};
 enum InvocationKind {
     Rustc,
     NativeArchive,
+    NativeC,
+    NativeCxx,
 }
 
 struct Invocation {
@@ -67,21 +69,28 @@ struct Invocation {
 }
 
 /// The canonical driver installs this same authenticated executable as
-/// `rabs-ar` and supplies its captured archive program separately. An explicit
-/// mode also permits launcher use without changing the original tool's argv.
+/// `rabs-ar`, `rabs-cc`, or `rabs-cxx` and supplies the captured native program.
+/// Explicit modes preserve the original tool's argv for standalone launchers.
 fn invocation(
     mut argv: impl Iterator<Item = OsString>,
-    real_archive: impl FnOnce() -> Option<OsString>,
+    real_native: impl FnOnce(InvocationKind) -> Option<OsString>,
 ) -> Option<Invocation> {
     let executable = argv.next()?;
-    let (kind, program) = if Path::new(&executable).file_name() == Some(OsStr::new("rabs-ar")) {
-        (InvocationKind::NativeArchive, real_archive()?)
+    let implicit = match Path::new(&executable).file_name().and_then(OsStr::to_str) {
+        Some("rabs-ar") => Some(InvocationKind::NativeArchive),
+        Some("rabs-cc") => Some(InvocationKind::NativeC),
+        Some("rabs-cxx") => Some(InvocationKind::NativeCxx),
+        _ => None,
+    };
+    let (kind, program) = if let Some(kind) = implicit {
+        (kind, real_native(kind)?)
     } else {
         let first = argv.next()?;
-        if first == "--native-ar" {
-            (InvocationKind::NativeArchive, argv.next()?)
-        } else {
-            (InvocationKind::Rustc, first)
+        match first.to_str() {
+            Some("--native-ar") => (InvocationKind::NativeArchive, argv.next()?),
+            Some("--native-cc") => (InvocationKind::NativeC, argv.next()?),
+            Some("--native-cxx") => (InvocationKind::NativeCxx, argv.next()?),
+            _ => (InvocationKind::Rustc, first),
         }
     };
     if program.is_empty() || program == executable {
@@ -393,7 +402,7 @@ fn socket_path() -> String {
 
 /// Probes never consult: they are sub-millisecond cargo internals.
 fn is_probe(kind: InvocationKind, args: &[OsString]) -> bool {
-    if kind == InvocationKind::NativeArchive {
+    if kind != InvocationKind::Rustc {
         return matches!(args, [option] if matches!(option.to_str(), Some("--version" | "-V" | "--help" | "-h")));
     }
     args.iter().any(|a| a == "-vV" || a == "-V")
@@ -1465,10 +1474,16 @@ fn main() {
         return;
     }
     supervision::run_if_guard();
-    let Some(invocation) = invocation(std::env::args_os(), || std::env::var_os("RABS_REAL_AR"))
-    else {
+    let Some(invocation) = invocation(std::env::args_os(), |kind| {
+        std::env::var_os(match kind {
+            InvocationKind::NativeArchive => "RABS_REAL_AR",
+            InvocationKind::NativeC => "RABS_REAL_CC",
+            InvocationKind::NativeCxx => "RABS_REAL_CXX",
+            InvocationKind::Rustc => unreachable!(),
+        })
+    }) else {
         eprintln!(
-            "rabs-wrap: usage: rabs-wrap <real-rustc> <args…> or rabs-wrap --native-ar <real-ar> <args…>; rabs-ar requires RABS_REAL_AR"
+            "rabs-wrap: usage: rabs-wrap <real-rustc> <args…> or rabs-wrap --native-ar/--native-cc/--native-cxx <real-tool> <args…>; native aliases require RABS_REAL_AR/CC/CXX"
         );
         std::process::exit(2);
     };
@@ -2280,7 +2295,7 @@ mod tests {
         let original = vec!["rcsD".into(), "libfixture.a".into(), raw];
         let implicit = invocation(
             std::iter::once("/control/rabs-ar".into()).chain(original.clone()),
-            || Some("/toolchain/bin/llvm-ar".into()),
+            |_| Some("/toolchain/bin/llvm-ar".into()),
         )
         .unwrap();
         assert_eq!(implicit.kind, InvocationKind::NativeArchive);
@@ -2291,7 +2306,7 @@ mod tests {
                 .into_iter()
                 .map(OsString::from)
                 .chain(original.clone()),
-            || panic!("explicit mode does not read the archive environment"),
+            |_| panic!("explicit mode does not read the archive environment"),
         )
         .unwrap();
         assert_eq!(explicit.kind, InvocationKind::NativeArchive);
@@ -2302,13 +2317,13 @@ mod tests {
 
     #[test]
     fn native_archive_invocation_requires_an_unambiguous_real_program() {
-        assert!(invocation(["rabs-ar".into()].into_iter(), || None).is_none());
-        assert!(invocation(["rabs-ar".into()].into_iter(), || Some("".into())).is_none());
-        assert!(invocation(["rabs-ar".into()].into_iter(), || Some("rabs-ar".into())).is_none());
+        assert!(invocation(["rabs-ar".into()].into_iter(), |_| None).is_none());
+        assert!(invocation(["rabs-ar".into()].into_iter(), |_| Some("".into())).is_none());
+        assert!(invocation(["rabs-ar".into()].into_iter(), |_| Some("rabs-ar".into())).is_none());
         assert!(
             invocation(
                 ["rabs-wrap", "--native-ar"].into_iter().map(OsString::from),
-                || None
+                |_| None
             )
             .is_none()
         );
@@ -2316,7 +2331,7 @@ mod tests {
             ["rabs-wrap", "rustc", "--crate-name", "test"]
                 .into_iter()
                 .map(OsString::from),
-            || panic!("rustc does not read archive configuration"),
+            |_| panic!("rustc does not read archive configuration"),
         )
         .unwrap();
         assert_eq!(rustc.kind, InvocationKind::Rustc);
