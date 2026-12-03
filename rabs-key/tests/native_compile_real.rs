@@ -33,6 +33,7 @@ struct Fixture {
     owner: tempfile::TempDir,
     source: PathBuf,
     compiler: PathBuf,
+    clang: bool,
     language: NativeCompileLanguage,
     toolchain: TypedDigest,
     sequence: u32,
@@ -61,6 +62,10 @@ impl Fixture {
         let source = owner.path().join("source");
         fs::create_dir_all(source.join("late")).unwrap();
         fs::create_dir(owner.path().join("output")).unwrap();
+        let clang = compiler
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("clang"));
         let compiler = fs::canonicalize(compiler).unwrap();
         let toolchain = compute(
             DOMAIN_NATIVE_COMPILE_TOOLCHAIN,
@@ -70,6 +75,7 @@ impl Fixture {
             owner,
             source,
             compiler,
+            clang,
             language,
             toolchain,
             sequence: 0,
@@ -91,14 +97,19 @@ impl Fixture {
 
     fn plan(&self, offset: i32, epoch: &str) -> NativeCompilePlan {
         let mut argv = vec![
-            match self.language {
-                NativeCompileLanguage::C => "/__rabs/toolchain/bin/cc".into(),
-                NativeCompileLanguage::Cxx => "/__rabs/toolchain/bin/c++".into(),
+            match (self.clang, self.language) {
+                (true, NativeCompileLanguage::C) => "/__rabs/toolchain/bin/clang".into(),
+                (true, NativeCompileLanguage::Cxx) => "/__rabs/toolchain/bin/clang++".into(),
+                (false, NativeCompileLanguage::C) => "/__rabs/toolchain/bin/cc".into(),
+                (false, NativeCompileLanguage::Cxx) => "/__rabs/toolchain/bin/c++".into(),
             },
             "-nostdinc".into(),
         ];
         if self.language == NativeCompileLanguage::Cxx {
             argv.push("-nostdinc++".into());
+        }
+        if self.clang {
+            argv.extend(["--no-default-config".into(), "-fintegrated-as".into()]);
         }
         argv.extend(["-O2", "-g0", "-fno-ident", "-Wall", "-c"].map(str::to_owned));
         argv.extend([
@@ -293,6 +304,19 @@ fn compilers() -> Vec<(PathBuf, NativeCompileLanguage)> {
             selected.push((PathBuf::from(path), language));
         }
     }
+    for (variable, language) in [
+        ("RABS_NATIVE_TEST_CLANG", NativeCompileLanguage::C),
+        ("RABS_NATIVE_TEST_CLANGXX", NativeCompileLanguage::Cxx),
+    ] {
+        if let Some(path) = std::env::var_os(variable) {
+            let path = PathBuf::from(path);
+            assert!(
+                path.is_absolute() && path.is_file(),
+                "{variable} must name a real absolute compiler"
+            );
+            selected.push((path, language));
+        }
+    }
     selected
 }
 
@@ -300,15 +324,22 @@ fn compilers() -> Vec<(PathBuf, NativeCompileLanguage)> {
 fn real_c_and_cxx_header_macro_and_new_precedence_inputs_change_keys_and_objects() {
     for (compiler, language) in compilers() {
         let mut fixture = Fixture::new(&compiler, language);
-        fixture.write("late/value.h", "#define VALUE 17\n");
+        // There is deliberately no macro include guard: the second include
+        // would redefine this struct unless the real compiler honors once.
+        let header_source = |value| {
+            format!(
+                "#pragma once\n#define VALUE {value}\nstruct NativeHeaderValue {{ int value; }};\ntypedef struct NativeHeaderValue NativeHeaderValue;\n"
+            )
+        };
+        fixture.write("late/value.h", &header_source(17));
         fixture.write(
             fixture.filename(),
             match language {
                 NativeCompileLanguage::C => {
-                    "#include <value.h>\nint native_answer(void) { return VALUE + OFFSET; }\n"
+                    "#include <value.h>\n#include <value.h>\nint native_answer(void) { NativeHeaderValue chosen = { VALUE + OFFSET }; return chosen.value; }\n"
                 }
                 NativeCompileLanguage::Cxx => {
-                    "#include <value.h>\ntemplate<int N> struct NativeValue { static constexpr int value = N; };\nextern \"C\" int native_answer(void) { return NativeValue<VALUE + OFFSET>::value; }\n"
+                    "#include <value.h>\n#include <value.h>\ntemplate<int N> struct NativeValue { static constexpr int value = N; };\nextern \"C\" int native_answer(void) { NativeHeaderValue chosen = { NativeValue<VALUE + OFFSET>::value }; return chosen.value; }\n"
                 }
             },
         );
@@ -325,7 +356,7 @@ fn real_c_and_cxx_header_macro_and_new_precedence_inputs_change_keys_and_objects
         assert_ne!(defined.object, first.object);
         fixture.assert_answer(&defined, 20);
 
-        fixture.write("late/value.h", "#define VALUE 31\n");
+        fixture.write("late/value.h", &header_source(31));
         let header = fixture.compile(2, "1700000000");
         assert_ne!(header.key.action_key, first.key.action_key);
         assert_ne!(header.object, first.object);
@@ -338,7 +369,7 @@ fn real_c_and_cxx_header_macro_and_new_precedence_inputs_change_keys_and_objects
         let empty_root = fixture.compile(2, "1700000000");
         assert_ne!(empty_root.key.action_key, header.key.action_key);
         assert_eq!(empty_root.object, header.object);
-        fixture.write("early/value.h", "#define VALUE 43\n");
+        fixture.write("early/value.h", &header_source(43));
         let preferred = fixture.compile(2, "1700000000");
         assert_ne!(preferred.key.action_key, empty_root.key.action_key);
         assert_ne!(preferred.object, empty_root.object);
@@ -388,4 +419,69 @@ fn real_c_and_cxx_date_macros_follow_source_date_epoch_not_source_mtime() {
                 .any(|bytes| bytes == b"22:13:21")
         );
     }
+}
+
+#[test]
+#[ignore = "requires an actual Clang driver selected with RABS_NATIVE_TEST_CLANG; no namespace required"]
+fn real_clang_default_configuration_appearance_is_disabled_by_the_admitted_flag() {
+    let compiler = PathBuf::from(
+        std::env::var_os("RABS_NATIVE_TEST_CLANG").expect("select a real Clang compiler"),
+    );
+    assert!(compiler.is_absolute() && compiler.is_file());
+    let owner = tempfile::tempdir().unwrap();
+    let user_config = owner.path().join("user-config");
+    let system_config = owner.path().join("system-config");
+    fs::create_dir(&user_config).unwrap();
+    fs::create_dir(&system_config).unwrap();
+    fs::write(
+        owner.path().join("source.c"),
+        b"#ifndef CONFIG_VALUE\n#define CONFIG_VALUE 7\n#endif\nint native_answer(void) { return CONFIG_VALUE; }\n",
+    )
+    .unwrap();
+    let compile = |disabled: bool, label: &str| {
+        let mut command = Command::new(&compiler);
+        command
+            .current_dir(owner.path())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("LC_ALL", "C")
+            .env("SOURCE_DATE_EPOCH", "1700000000")
+            .stdin(Stdio::null())
+            // These test-only search overrides isolate the actual driver's
+            // implicit-config mechanism from the host's package defaults.
+            // The production planner does not admit either override.
+            .arg(format!("--config-user-dir={}", user_config.display()))
+            .arg(format!("--config-system-dir={}", system_config.display()));
+        if disabled {
+            command.arg("--no-default-config");
+        }
+        let output = checked(command.args([
+            "-nostdinc",
+            "-fintegrated-as",
+            "-g0",
+            "-c",
+            "source.c",
+            "-o",
+            "object.o",
+        ]));
+        assert!(output.stdout.is_empty() && output.stderr.is_empty());
+        let path = owner.path().join("object.o");
+        let bytes = fs::read(&path).unwrap();
+        fs::rename(path, owner.path().join(format!("{label}.o"))).unwrap();
+        bytes
+    };
+    let disabled_before = compile(true, "disabled-before");
+    let implicit_before = compile(false, "implicit-before");
+    assert_eq!(disabled_before, implicit_before);
+    fs::write(user_config.join("clang.cfg"), b"-DCONFIG_VALUE=31\n").unwrap();
+    let implicit_after = compile(false, "implicit-after");
+    assert_ne!(
+        implicit_before, implicit_after,
+        "a newly present driver config must change the actual unguarded compilation"
+    );
+    let disabled_after = compile(true, "disabled-after");
+    assert_eq!(
+        disabled_before, disabled_after,
+        "the admitted flag must make implicit config appearance unobservable"
+    );
 }

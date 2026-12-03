@@ -75,7 +75,7 @@ fn operand(cwd: &str, raw: &str) -> Result<String, IsolationError> {
     Ok(resolved)
 }
 
-fn private_backing(path: &Path, directory: bool) -> Result<(), IsolationError> {
+pub(super) fn private_backing(path: &Path, directory: bool) -> Result<(), IsolationError> {
     if !path.is_absolute()
         || path.starts_with("/__rabs")
         || !path.components().all(|component| {
@@ -100,7 +100,7 @@ fn private_backing(path: &Path, directory: bool) -> Result<(), IsolationError> {
     Ok(())
 }
 
-fn overlaps(left: &Path, right: &Path) -> bool {
+pub(super) fn overlaps(left: &Path, right: &Path) -> bool {
     left.starts_with(right) || right.starts_with(left)
 }
 

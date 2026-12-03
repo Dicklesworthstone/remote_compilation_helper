@@ -23,6 +23,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 pub mod native_archive;
+pub mod native_compile;
 
 /// Both peers must explicitly select this capability before dependency execution.
 pub const DEPENDENCY_CONTEXT_VERSION: &str = "dependency-exec-v8";

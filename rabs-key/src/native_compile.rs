@@ -7,6 +7,8 @@
 //! the exact command again in an independently supervised closed namespace.
 //! Planning and key construction alone grant no execution or serving authority.
 
+pub mod source;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -46,8 +48,9 @@ pub const NATIVE_COMPILE_PROFILE: &str = "canonical-native-compile-v1: captured 
     presented environment; C/POSIX locale and explicit SOURCE_DATE_EPOCH; no implicit system \
     include directories; complete retained ordinary source/cwd/include trees, directory \
     membership and absent roots; preserve copied input mtimes but refuse __TIMESTAMP__, \
-    include-presence builtins, macro includes, token pasting, escaped identifiers, pragmas \
-    and inline assembly; bounded literal-include source profile; no debug information, plugins, response files, \
+    include-presence builtins, macro includes, token pasting, escaped identifiers, non-once \
+    pragmas, target-specific attributes and inline assembly; bounded literal-include source \
+    profile; no debug information, plugins, response files, \
     PCH, modules, LTO, auxiliary \
     outputs or unobserved search controls; independently supervise the exact command in a \
     closed input view with retained runtime and fresh private output; compare complete object \
@@ -429,6 +432,9 @@ pub fn plan_native_compile(
             "-c" if !compile => compile = true,
             "-nostdinc" if !no_system => no_system = true,
             "-nostdinc++" if !no_cxx_system => no_cxx_system = true,
+            // Live admission additionally requires this search-disable flag,
+            // the integrated assembler, and a verified captured Clang image.
+            "--no-default-config" if matches!(compiler, "clang" | "clang++") => {}
             "-o" if output.is_none() => {
                 let operand = args
                     .next()
@@ -997,6 +1003,62 @@ mod tests {
     }
 
     #[test]
+    fn clang_driver_controls_are_literal_key_inputs_and_do_not_admit_config_files() {
+        let mut command = args();
+        command[0] = "/__rabs/toolchain/bin/clang".into();
+        let original = plan_native_compile(NativeCompileRequest {
+            argv: &command,
+            cwd: CWD,
+            env: &env(),
+        })
+        .unwrap();
+        command.extend(["--no-default-config".into(), "-fintegrated-as".into()]);
+        let closed = plan_native_compile(NativeCompileRequest {
+            argv: &command,
+            cwd: CWD,
+            env: &env(),
+        })
+        .unwrap();
+        assert_eq!(closed.argv, command);
+        assert_ne!(
+            keyed(&original, &inputs(), &negatives())
+                .unwrap()
+                .action_key,
+            keyed(&closed, &inputs(), &negatives()).unwrap().action_key
+        );
+        for extra in [
+            "--config=compiler.cfg",
+            "--config-user-dir=/__rabs/workspace",
+            "--config-system-dir=/__rabs/workspace",
+            "--driver-mode=gcc",
+            "-specs=/__rabs/toolchain/specs",
+            "-fno-integrated-cc1",
+        ] {
+            let mut changed = command.clone();
+            changed.push(extra.into());
+            assert!(
+                plan_native_compile(NativeCompileRequest {
+                    argv: &changed,
+                    cwd: CWD,
+                    env: &env(),
+                })
+                .is_err(),
+                "admitted {extra}"
+            );
+        }
+        command[0] = "/__rabs/toolchain/bin/gcc".into();
+        assert!(
+            plan_native_compile(NativeCompileRequest {
+                argv: &command,
+                cwd: CWD,
+                env: &env(),
+            })
+            .is_err(),
+            "Clang-specific configuration controls are not GCC flags"
+        );
+    }
+
+    #[test]
     fn refuses_open_ended_flags_side_effects_and_ambiguous_command_shapes() {
         for flag in [
             "-M",
@@ -1191,6 +1253,7 @@ mod tests {
             "SUNPRO_DEPENDENCIES",
             "LLVM_PROFILE_FILE",
             "CLANG_CONFIG_FILE",
+            "CCC_OVERRIDE_OPTIONS",
             "LD_PRELOAD",
             "GLIBC_TUNABLES",
             "SOURCE_DATE_EPOCH",
