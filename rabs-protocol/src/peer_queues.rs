@@ -89,10 +89,37 @@ impl PeerQueue {
         }
     }
 
+    /// Configured queue limits.
+    #[must_use]
+    pub const fn limits(&self) -> PeerQueueLimits {
+        self.limits
+    }
+
+    /// Number of committed messages currently waiting in the queue.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.queued.len()
+    }
+
+    /// Whether no committed messages are waiting in the queue.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.queued.is_empty()
+    }
+
+    /// Total reserved + committed messages currently attributed to `lane`.
+    #[must_use]
+    pub fn lane_count(&self, lane: Lane) -> usize {
+        self.queued.iter().filter(|q| q.lane == lane).count()
+            + self.reservations.iter().filter(|r| r.lane == lane).count()
+    }
+
     /// Total bytes in use (reserved + committed).
     #[must_use]
     pub fn in_use_bytes(&self) -> u64 {
-        self.reserved_bytes + self.queued.iter().map(|q| q.bytes).sum::<u64>()
+        self.queued
+            .iter()
+            .fold(self.reserved_bytes, |acc, q| acc.saturating_add(q.bytes))
     }
 
     /// Reserve capacity. Nonblocking: over-limit is a typed refusal
@@ -103,7 +130,7 @@ impl PeerQueue {
     /// [`RefusalReceipt`] naming the limit.
     pub fn reserve(&mut self, bytes: u64, lane: Lane) -> Result<Reservation, RefusalReceipt> {
         let in_use = self.in_use_bytes();
-        if in_use + bytes > self.limits.max_bytes {
+        if in_use.saturating_add(bytes) > self.limits.max_bytes {
             return Err(RefusalReceipt {
                 limit: "max_bytes",
                 requested_bytes: bytes,
@@ -149,25 +176,39 @@ impl PeerQueue {
 
     /// Abort a reservation (producer failed): capacity returns.
     pub fn abort(&mut self, reservation: Reservation) {
+        let _ = self.abort_checked(reservation);
+    }
+
+    pub(crate) fn abort_checked(&mut self, reservation: Reservation) -> bool {
         if let Some(pos) = self
             .reservations
             .iter()
             .position(|r| r.id == reservation.id)
         {
             self.reservations.remove(pos);
-            self.reserved_bytes -= reservation.bytes;
+            self.reserved_bytes = self.reserved_bytes.saturating_sub(reservation.bytes);
+            true
+        } else {
+            false
         }
     }
 
-    /// Dequeue the next message: highest lane first, FIFO within.
-    pub fn dequeue(&mut self) -> Option<Vec<u8>> {
+    /// Dequeue the next message along with its priority lane: highest lane
+    /// first, FIFO within a lane.
+    pub fn dequeue_with_lane(&mut self) -> Option<(Lane, Vec<u8>)> {
         let best = self
             .queued
             .iter()
             .enumerate()
             .min_by_key(|(_, q)| (q.lane, q.order))
             .map(|(i, _)| i)?;
-        Some(self.queued.remove(best).payload)
+        let item = self.queued.remove(best);
+        Some((item.lane, item.payload))
+    }
+
+    /// Dequeue the next message: highest lane first, FIFO within.
+    pub fn dequeue(&mut self) -> Option<Vec<u8>> {
+        self.dequeue_with_lane().map(|(_, payload)| payload)
     }
 }
 

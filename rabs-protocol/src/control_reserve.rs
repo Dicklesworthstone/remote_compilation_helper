@@ -19,6 +19,9 @@ pub struct ReservedPeerQueue {
     queue: PeerQueue,
     /// Bytes reserved exclusively for control traffic.
     control_reserve_bytes: u64,
+    /// Message slots reserved exclusively for control traffic so a flood of
+    /// tiny bulk frames cannot starve control via `max_messages`.
+    control_reserve_messages: usize,
     /// The full byte limit (the queue's own limit).
     total_bytes: u64,
     /// Bulk bytes currently in use (reserved + committed via bulk).
@@ -27,33 +30,81 @@ pub struct ReservedPeerQueue {
 
 impl ReservedPeerQueue {
     /// New queue: `control_reserve_bytes` of `limits.max_bytes` is
-    /// control-only.
+    /// control-only, and at least one quarter of `limits.max_messages` (when
+    /// `max_messages > 1`) is reserved for control frames.
     #[must_use]
     pub fn new(limits: PeerQueueLimits, control_reserve_bytes: u64) -> Self {
+        let control_reserve_messages = if limits.max_messages > 1 {
+            (limits.max_messages / 4).max(1)
+        } else {
+            0
+        };
+        Self::with_message_reserve(limits, control_reserve_bytes, control_reserve_messages)
+    }
+
+    /// New queue with explicit byte and message-slot reserves for control traffic.
+    #[must_use]
+    pub fn with_message_reserve(
+        limits: PeerQueueLimits,
+        control_reserve_bytes: u64,
+        control_reserve_messages: usize,
+    ) -> Self {
         Self {
             queue: PeerQueue::new(limits),
             control_reserve_bytes,
+            control_reserve_messages: control_reserve_messages.min(limits.max_messages),
             total_bytes: limits.max_bytes,
             bulk_in_use: 0,
         }
     }
 
+    /// Number of committed messages currently waiting in the queue.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Whether no committed messages are waiting in the queue.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    /// Bulk bytes currently reserved or in flight (awaiting [`Self::bulk_drained`]).
+    #[must_use]
+    pub const fn bulk_in_use(&self) -> u64 {
+        self.bulk_in_use
+    }
+
     /// Reserve BULK capacity: admitted only inside the bulk budget
-    /// (`total - control_reserve`) — the reserve is untouchable.
+    /// (`total - control_reserve` bytes and `max_messages - control_reserve_messages`
+    /// message slots) — the control reserve is untouchable.
     ///
     /// # Errors
     /// [`RefusalReceipt`] when the bulk budget (not the total) refuses.
     pub fn reserve_bulk(&mut self, bytes: u64) -> Result<Reservation, RefusalReceipt> {
-        let bulk_budget = self.total_bytes - self.control_reserve_bytes;
-        if self.bulk_in_use + bytes > bulk_budget {
+        let bulk_budget = self.total_bytes.saturating_sub(self.control_reserve_bytes);
+        if self.bulk_in_use.saturating_add(bytes) > bulk_budget {
             return Err(RefusalReceipt {
                 limit: "bulk_budget_excludes_control_reserve",
                 requested_bytes: bytes,
                 in_use_bytes: self.bulk_in_use,
             });
         }
+        let bulk_msg_budget = self
+            .queue
+            .limits()
+            .max_messages
+            .saturating_sub(self.control_reserve_messages);
+        if self.queue.lane_count(Lane::Bulk) >= bulk_msg_budget {
+            return Err(RefusalReceipt {
+                limit: "bulk_messages_exclude_control_reserve",
+                requested_bytes: bytes,
+                in_use_bytes: self.bulk_in_use,
+            });
+        }
         let reservation = self.queue.reserve(bytes, Lane::Bulk)?;
-        self.bulk_in_use += bytes;
+        self.bulk_in_use = self.bulk_in_use.saturating_add(bytes);
         Ok(reservation)
     }
 
@@ -70,6 +121,18 @@ impl ReservedPeerQueue {
     /// Commit a reservation with its payload.
     pub fn commit(&mut self, reservation: Reservation, payload: Vec<u8>) {
         self.queue.commit(reservation, payload);
+    }
+
+    /// Abort an uncommitted reservation, returning any bulk byte budget claimed.
+    pub fn abort(&mut self, reservation: Reservation) {
+        if self.queue.abort_checked(reservation) && reservation.lane == Lane::Bulk {
+            self.bulk_in_use = self.bulk_in_use.saturating_sub(reservation.bytes);
+        }
+    }
+
+    /// Dequeue the next message along with its priority lane (Control first).
+    pub fn dequeue_with_lane(&mut self) -> Option<(Lane, Vec<u8>)> {
+        self.queue.dequeue_with_lane()
     }
 
     /// Dequeue (Control first, per J007).
@@ -174,6 +237,66 @@ mod tests {
             q.reserve_bulk(100).is_ok(),
             "drained bulk capacity admits new bulk"
         );
+    }
+
+    #[test]
+    fn tiny_bulk_flood_never_starves_control_message_slots() {
+        let mut q = ReservedPeerQueue::new(
+            PeerQueueLimits {
+                max_bytes: 10_000,
+                max_messages: 8,
+            },
+            2_000,
+        );
+        // 8 messages with 25% (2) reserved for control => at most 6 bulk slots.
+        for _ in 0..6 {
+            let r = q.reserve_bulk(1).expect("bulk within message budget");
+            q.commit(r, vec![0xAA]);
+        }
+        let refusal = q.reserve_bulk(1).unwrap_err();
+        assert_eq!(refusal.limit, "bulk_messages_exclude_control_reserve");
+        // Control traffic still admits into its reserved message slots and dequeues first.
+        let c1 = q.reserve_control(64).expect("control slot 1 reserved");
+        q.commit(c1, b"CANCEL-1".to_vec());
+        let c2 = q.reserve_control(64).expect("control slot 2 reserved");
+        q.commit(c2, b"LEASE-RENEW".to_vec());
+        assert_eq!(
+            q.dequeue_with_lane(),
+            Some((Lane::Control, b"CANCEL-1".to_vec()))
+        );
+        assert_eq!(
+            q.dequeue_with_lane(),
+            Some((Lane::Control, b"LEASE-RENEW".to_vec()))
+        );
+        assert_eq!(q.dequeue_with_lane(), Some((Lane::Bulk, vec![0xAA])));
+    }
+
+    #[test]
+    fn saturating_limits_and_bulk_abort_never_panic_or_leak_budget() {
+        let mut oversized_reserve = ReservedPeerQueue::new(
+            PeerQueueLimits {
+                max_bytes: 100,
+                max_messages: 4,
+            },
+            500,
+        );
+        assert_eq!(
+            oversized_reserve.reserve_bulk(1).unwrap_err().limit,
+            "bulk_budget_excludes_control_reserve"
+        );
+        let mut q = queue();
+        assert_eq!(
+            q.reserve_bulk(u64::MAX).unwrap_err().limit,
+            "bulk_budget_excludes_control_reserve"
+        );
+        assert_eq!(q.reserve_control(u64::MAX).unwrap_err().limit, "max_bytes");
+        let r = q.reserve_bulk(800).expect("fills entire bulk budget");
+        assert_eq!(q.bulk_in_use(), 800);
+        assert!(q.reserve_bulk(1).is_err());
+        q.abort(r);
+        q.abort(r); // idempotent double abort must not underflow
+        assert_eq!(q.bulk_in_use(), 0);
+        assert!(q.reserve_bulk(800).is_ok());
     }
 
     #[test]
