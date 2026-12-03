@@ -157,10 +157,11 @@ bundles are refused before activation. The installed generation contains its own
 native validator, so `install.sh --verify-only --with-rabs` works without a
 source checkout or the original archive.
 
-Source-verified packaging, retained images, and SSH fleet deployment still use
-the legacy `scripts/install-rabs` contract pending their native port. Installing
-the frontend does not establish a fleet rollout, compiler-cache hit or
-performance result.
+Source-verified packaging (`--package --require-source`), retained transfer
+images (`--from-image`), and SSH fleet deployment/verification (`--ssh`) are
+owned directly by the native Rust `rabs-install` executable with zero Python.
+Installing the frontend does not establish a fleet rollout, compiler-cache hit
+or performance result.
 
 ## Native canonical Cargo entry point
 

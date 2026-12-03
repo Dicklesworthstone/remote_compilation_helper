@@ -2395,6 +2395,13 @@ mod tests {
                                     bulk_chunk_record(seq, chunk_bytes)
                                 );
                             }
+                            // Send an explicit ack so the client keeps the TLS
+                            // socket open until every frame has been read.
+                            peer.stream
+                                .write_all(b"{\"kind\":\"ack\"}\n")
+                                .await
+                                .unwrap();
+                            peer.stream.flush().await.unwrap();
                         },
                     )
                     .await
@@ -2432,6 +2439,9 @@ mod tests {
                         peer.stream.flush().await.unwrap();
                         assert_eq!(peer.stream.pending_outbound_frames(), 0);
                         assert_eq!(peer.stream.outbound_bulk_in_use(), 0);
+                        let mut ack = [0_u8; 15];
+                        peer.stream.read_exact(&mut ack).await.unwrap();
+                        assert_eq!(&ack, b"{\"kind\":\"ack\"}\n");
                     },
                 )
                 .await
