@@ -329,7 +329,11 @@ fn inspect_bytes(name: &str, reader: &mut File, size: u64) -> io::Result<(ToolId
     inspect_tool_stream(name, reader, size)
 }
 
-fn inspect_tool_stream(name: &str, reader: &mut dyn Read, size: u64) -> io::Result<(ToolIdentity, u16)> {
+fn inspect_tool_stream(
+    name: &str,
+    reader: &mut dyn Read,
+    size: u64,
+) -> io::Result<(ToolIdentity, u16)> {
     let mut digest = Sha256::new();
     let mut prefix = Vec::with_capacity(64);
     let mut remaining = size;
@@ -531,11 +535,7 @@ fn unpack_archive(path: &Path, destination: &Path, limit: u64) -> io::Result<()>
         let mut file = File::from(rustix::fs::openat(
             &destination,
             name,
-            OFlags::WRONLY
-                | OFlags::CREATE
-                | OFlags::EXCL
-                | OFlags::NOFOLLOW
-                | OFlags::CLOEXEC,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::from_raw_mode(0o700),
         )?);
         let count = io::copy(entry, &mut file)?;
@@ -765,6 +765,14 @@ impl Installation {
                 && Stamp::of(&rustix::fs::fstat(&self.lock)?) == self.lock_stamp,
             "installation lock changed",
         )
+    }
+}
+
+impl Drop for Installation {
+    fn drop(&mut self) {
+        // Explicit unlock fences transient pre-exec descriptor copies
+        // inherited by concurrent fork/exec threads in the same process.
+        let _ = rustix::fs::flock(&self.lock, FlockOperation::Unlock);
     }
 }
 
@@ -2017,7 +2025,11 @@ pub(crate) fn run(arguments: &[OsString]) -> io::Result<(Value, bool)> {
     if let Some(ssh_opts) = &options.ssh {
         if options.verify {
             if !options.from_targets.is_empty() {
-                return ssh::verify_targets(&options.from_targets, options.root.as_deref(), ssh_opts);
+                return ssh::verify_targets(
+                    &options.from_targets,
+                    options.root.as_deref(),
+                    ssh_opts,
+                );
             }
             if let Some(image_path) = &options.from_image {
                 let header = ssh::load_transfer_image(image_path)?;

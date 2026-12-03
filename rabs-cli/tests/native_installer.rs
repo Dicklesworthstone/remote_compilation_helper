@@ -595,6 +595,15 @@ fn ssh_headroom_accounts_for_overlapping_expanded_copies_on_one_device() {
     );
     assert!(!hosts.join("shared/home/.local/bin/.rabs-current").exists());
     assert_eq!(workers[1]["state"], "installed", "{report}");
+    for host in ["shared", "split"] {
+        assert!(
+            fs::read_dir(hosts.join(host).join("tmp"))
+                .unwrap()
+                .next()
+                .is_none(),
+            "remote deploy staging directory leaked on {host}"
+        );
+    }
 }
 
 #[test]
@@ -633,6 +642,13 @@ fn native_cli_ssh_deploys_probes_retains_image_and_verifies_lost_ack_end_to_end(
     assert_eq!(
         receipt["workers"][0]["receipt"]["bin_dir"],
         host_bin.to_str().unwrap()
+    );
+    assert!(
+        fs::read_dir(hosts_root.join("host-a/tmp"))
+            .unwrap()
+            .next()
+            .is_none(),
+        "remote deploy staging directory leaked after successful deploy"
     );
 
     // Retained transfer image exists at mode 0400 inside a private 0700 dir.
@@ -680,7 +696,9 @@ fn native_cli_ssh_deploys_probes_retains_image_and_verifies_lost_ack_end_to_end(
         .output()
         .unwrap();
     assert!(!refused.status.success());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("disagrees with archive member: rabsd"));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("disagrees with archive member: rabsd")
+    );
     assert!(!unexpected_contact.exists());
 
     // Capture manifest inode/timestamps to prove --verify is strictly read-only.
@@ -1053,7 +1071,13 @@ fn ssh_verify_selects_trusted_archives_from_each_workers_uname() {
             .env("FAKE_SSH_HOSTS", &hosts)
             .env("FAKE_SSH_LOG", &log)
             .args([
-                "--verify", "--ssh", "aarch64", "--ssh", "x86_64", "--ssh-jobs", "2",
+                "--verify",
+                "--ssh",
+                "aarch64",
+                "--ssh",
+                "x86_64",
+                "--ssh-jobs",
+                "2",
             ]);
         for spec in specs {
             command.arg("--from-target").arg(spec);

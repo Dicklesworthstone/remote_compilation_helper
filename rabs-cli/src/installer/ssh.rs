@@ -9,10 +9,10 @@
 //! (`--verify --ssh`) never executes any installed binary on the remote host.
 
 use super::{
-    CURRENT, MAX_ARCHIVE_BYTES, MAX_MANIFEST_BYTES, Manifest, ProbeChild, Source, Sources, Stamp, TOOLS,
-    VERSIONS, check_directory, copy_staged_tools, digest_hex, directory_flags, generation_name,
-    hash_regular_file, invalid, parse_unique_json, read_flags, require, require_child_ownership,
-    source_paths, target_machine, unpack_archive,
+    CURRENT, MAX_ARCHIVE_BYTES, MAX_MANIFEST_BYTES, Manifest, ProbeChild, Source, Sources, Stamp,
+    TOOLS, VERSIONS, check_directory, copy_staged_tools, digest_hex, directory_flags,
+    generation_name, hash_regular_file, invalid, parse_unique_json, read_flags, require,
+    require_child_ownership, source_paths, target_machine, unpack_archive,
 };
 use flate2::{Compression, GzBuilder};
 use rustix::fs::{FileType, Mode, OFlags};
@@ -392,7 +392,10 @@ pub(super) fn load_transfer_image(path: &Path) -> io::Result<TransferImageHeader
             )?;
             Ok(identity.bytes)
         })?;
-        require(archive.input.limit() == 0, "incomplete transfer image archive")?;
+        require(
+            archive.input.limit() == 0,
+            "incomplete transfer image archive",
+        )?;
         digest_hex(&archive.hasher.finalize())
     };
     require(
@@ -632,9 +635,15 @@ fn build_remote_deploy_script(image: &SealedTransferImage, probe: bool) -> Strin
     let probe_arg = if probe { " --probe" } else { "" };
     format!(
         "set -eu\n\
+         export LC_ALL=C\n\
          umask 077\n\
          bin_dir={bin_dir_expr}\n\
          stage=\"$(mktemp -d \"${{TMPDIR:-/tmp}}/rabs-deploy-recv-XXXXXX\")\"\n\
+         cleanup() {{ rm -rf -- \"$stage\"; }}\n\
+         trap cleanup EXIT\n\
+         trap 'cleanup; trap - HUP; kill -HUP $$' HUP\n\
+         trap 'cleanup; trap - INT; kill -INT $$' INT\n\
+         trap 'cleanup; trap - TERM; kill -TERM $$' TERM\n\
          check_dir=\"$bin_dir\"\n\
          while [ ! -d \"$check_dir\" ] && [ \"$check_dir\" != \"/\" ]; do check_dir=\"$(dirname \"$check_dir\")\"; done\n\
          check_space() {{\n\
@@ -657,7 +666,9 @@ fn build_remote_deploy_script(image: &SealedTransferImage, probe: bool) -> Strin
          mkdir -m 700 \"$stage/boot\"\n\
          tar -xzf \"$stage/release.tar.gz\" -C \"$stage/boot\" rabs-install\n\
          chmod 500 \"$stage/boot/rabs-install\"\n\
-         exec \"$stage/boot/rabs-install\" --from-archive \"$stage/release.tar.gz\" --bin-dir \"$bin_dir\"{probe_arg}\n",
+         rc=0\n\
+         \"$stage/boot/rabs-install\" --from-archive \"$stage/release.tar.gz\" --bin-dir \"$bin_dir\"{probe_arg} || rc=$?\n\
+         exit \"$rc\"\n",
         archive_bytes = image.header.archive_bytes,
         archive_sha256 = image.header.archive_sha256,
     )
@@ -896,6 +907,7 @@ fn build_remote_verify_script(bin_dir: Option<&Path>) -> String {
     let tools_list = TOOLS.join(" ");
     format!(
         "set -eu\n\
+         export LC_ALL=C\n\
          bin_dir={bin_dir_expr}\n\
          uid=\"$(id -u)\"\n\
          printf 'UID\\t%s\\n' \"$uid\"\n\
@@ -915,10 +927,12 @@ fn build_remote_verify_script(bin_dir: Option<&Path>) -> String {
              lst=\"$(stat -c '%u %F' \"$bin_dir/$t\")\"\n\
              lnk=\"$(readlink \"$bin_dir/$t\")\"\n\
              st=\"$(stat -c '%u %a %h %s %F' \"$gen/$t\")\"\n\
+             [ -f \"$gen/$t\" ] && [ ! -L \"$gen/$t\" ] || {{ printf 'remote tool %s is not a regular file\\n' \"$t\" >&2; exit 1; }}\n\
              sh=\"$(sha256sum \"$gen/$t\" | awk '{{print $1}}')\"\n\
              printf 'TOOL\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \"$t\" \"$lst\" \"$lnk\" \"$st\" \"$sh\"\n\
          done\n\
          printf 'MANIFEST_STAT\\t%s\\n' \"$(stat -c '%u %a %h %s %F' \"$gen/manifest.json\")\"\n\
+         [ -f \"$gen/manifest.json\" ] && [ ! -L \"$gen/manifest.json\" ] || {{ printf 'remote manifest is not a regular file\\n' >&2; exit 1; }}\n\
          printf 'MANIFEST_BEGIN\\n'\n\
          head -c {max_manifest} \"$gen/manifest.json\"\n\
          printf '\\nMANIFEST_END\\n'\n",
@@ -1051,7 +1065,9 @@ pub(super) fn verify_remote_output(
     let expected = match toolsets {
         TrustedToolsets::Single(expected) => *expected,
         TrustedToolsets::ByTarget(targets) => targets.get(target).ok_or_else(|| {
-            invalid(format!("no trusted archive supplied for remote target {target}"))
+            invalid(format!(
+                "no trusted archive supplied for remote target {target}"
+            ))
         })?,
     };
     require(

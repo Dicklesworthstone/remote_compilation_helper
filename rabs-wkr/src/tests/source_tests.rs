@@ -419,6 +419,7 @@ fn source_completion_wakes_a_partial_control_frame_without_losing_bytes() {
     let mut active = None;
     let mut toolchain = ToolchainTransferTask::default();
     let mut input_deadline = InputDeadline::new(InputBudgets::default());
+    let mut result_ranges = ResultRangeTask::default();
     match wait(next_event(
         &mut reader,
         &mut wire,
@@ -427,6 +428,7 @@ fn source_completion_wakes_a_partial_control_frame_without_losing_bytes() {
         &mut toolchain,
         &mut deferred,
         &mut input_deadline,
+        &mut result_ranges,
     )) {
         SessionEvent::SourceCompleted(result) => {
             let completed = (*result).unwrap();

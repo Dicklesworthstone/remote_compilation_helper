@@ -669,7 +669,8 @@ fn successful_probe_reaps_leader_after_signaling_surviving_descendants() {
 fn unsupported_or_conflicting_cli_options_fail_before_creating_an_installation() {
     let fixture = Fixture::new();
     for extra in [
-        vec!["--ssh", "worker"],
+        vec!["--unsupported-flag", "value"],
+        vec!["--ssh", "-invalid-host"],
         vec!["--package", "release.tar.gz"],
         vec!["--verify", "--probe"],
         vec!["--probe-installed"],
