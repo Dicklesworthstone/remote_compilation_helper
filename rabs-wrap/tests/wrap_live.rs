@@ -181,6 +181,144 @@ fn exec_preserves_non_utf8_argv_and_compiler_path() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn native_archive_fail_open_preserves_real_archives_and_indexing() {
+    // Exercise both installed entry points with the actual archiver. A dead
+    // sidecar must preserve split flags, ordered members and the later index
+    // operation used by cc-rs, even when that operation is not cacheable.
+    let dir = tempfile::tempdir().unwrap();
+    let alias = dir.path().join("rabs-ar");
+    std::os::unix::fs::symlink(wrap(), &alias).unwrap();
+    let mut objects = Vec::new();
+    for (symbol, value) in [("first", 17), ("second", 25)] {
+        let source = dir.path().join(format!("{symbol}.c"));
+        let object = dir.path().join(format!("{symbol}.o"));
+        std::fs::write(
+            &source,
+            format!("int {symbol}(void) {{ return {value}; }}\n"),
+        )
+        .unwrap();
+        let compiled = Command::new("cc")
+            .args(["-c", "-fno-lto"])
+            .arg(&source)
+            .arg("-o")
+            .arg(&object)
+            .output()
+            .expect("native archive regression requires a C compiler");
+        assert!(compiled.status.success(), "{compiled:?}");
+        objects.push(object);
+    }
+    let consumer = dir.path().join("consumer.c");
+    std::fs::write(
+        &consumer,
+        b"int first(void); int second(void); int main(void) { return first()+second()==42 ? 0 : 1; }\n",
+    )
+    .unwrap();
+
+    for (number, options) in [
+        vec!["crsD"],
+        vec!["-D", "-cqD"],
+        vec!["cqD", "-D"],
+        vec!["-c", "-q", "-D"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let stock = dir.path().join(format!("stock-{number}.a"));
+        let wrapped = dir.path().join(format!("wrapped-{number}.a"));
+        let direct = Command::new("ar")
+            .args(&options)
+            .arg(&stock)
+            .args(&objects)
+            .output()
+            .expect("native archive regression requires ar");
+        assert!(direct.status.success(), "{options:?}: {direct:?}");
+
+        let mut command = if number % 2 == 0 {
+            let mut command = Command::new(wrap());
+            command.args(["--native-ar", "ar"]);
+            command
+        } else {
+            let mut command = Command::new(&alias);
+            command.env("RABS_REAL_AR", "ar");
+            command
+        };
+        let output = command
+            .args(&options)
+            .arg(&wrapped)
+            .args(&objects)
+            .envs(wrap_env(dir.path()))
+            .output()
+            .unwrap();
+        assert_eq!(output.status, direct.status, "{options:?}");
+        assert_eq!(output.stdout, direct.stdout, "{options:?}");
+        assert_eq!(output.stderr, direct.stderr, "{options:?}");
+        assert_eq!(
+            std::fs::read(&wrapped).unwrap(),
+            std::fs::read(&stock).unwrap(),
+            "native argv or archive member order changed: {options:?}",
+        );
+
+        let indexed = Command::new("ar").arg("sD").arg(&stock).output().unwrap();
+        assert!(indexed.status.success(), "{indexed:?}");
+        let indexed_wrapped = Command::new(&alias)
+            .arg("sD")
+            .arg(&wrapped)
+            .env("RABS_REAL_AR", "ar")
+            .envs(wrap_env(dir.path()))
+            .output()
+            .unwrap();
+        assert_eq!(indexed_wrapped.status, indexed.status);
+        assert_eq!(indexed_wrapped.stdout, indexed.stdout);
+        assert_eq!(indexed_wrapped.stderr, indexed.stderr);
+        assert_eq!(
+            std::fs::read(&wrapped).unwrap(),
+            std::fs::read(&stock).unwrap(),
+        );
+        let executable = dir.path().join(format!("consumer-{number}"));
+        let linked = Command::new("cc")
+            .arg(&consumer)
+            .arg(&wrapped)
+            .arg("-o")
+            .arg(&executable)
+            .output()
+            .unwrap();
+        assert!(linked.status.success(), "{linked:?}");
+        assert!(Command::new(executable).status().unwrap().success());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn native_archive_failure_preserves_real_tool_status_and_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("missing-input.a");
+    let absent = dir.path().join("missing.o");
+    let direct = Command::new("ar")
+        .arg("crsD")
+        .arg(&archive)
+        .arg(&absent)
+        .output()
+        .expect("native archive regression requires ar");
+    assert!(!direct.status.success());
+    // GNU ar can leave a partial empty archive on failure. Use the SAME state
+    // for both invocations, retaining any original instead of deleting it.
+    if archive.exists() {
+        std::fs::rename(&archive, dir.path().join("failed-stock.a")).unwrap();
+    }
+    let wrapped = Command::new(wrap())
+        .args(["--native-ar", "ar", "crsD"])
+        .arg(&archive)
+        .arg(&absent)
+        .envs(wrap_env(dir.path()))
+        .output()
+        .unwrap();
+    assert_eq!(wrapped.status, direct.status);
+    assert_eq!(wrapped.stdout, direct.stdout);
+    assert_eq!(wrapped.stderr, direct.stderr);
+}
+
 #[test]
 fn exec_preserves_death_by_signal() {
     let dir = tempfile::tempdir().unwrap();

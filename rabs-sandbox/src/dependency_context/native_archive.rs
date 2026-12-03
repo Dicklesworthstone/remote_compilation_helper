@@ -14,6 +14,7 @@ use crate::canonical_namespace::{
 };
 use crate::layout;
 use crate::runtime_cohort::RetainedRuntime;
+use rabs_protocol::native_archive_options::fresh_archive_output_index;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -110,12 +111,8 @@ fn validate(
     output: &Path,
     home: &Path,
 ) -> Result<(PathBuf, BTreeSet<PathBuf>), IsolationError> {
-    if invocation.argv.len() < 4
-        || !matches!(
-            invocation.argv[1].as_str(),
-            "rcsD" | "crsD" | "-rcsD" | "-crsD" | "cqD" | "-cqD"
-        )
-        || invocation.inputs.len() != invocation.argv.len() - 3
+    let output_index = fresh_archive_output_index(invocation.argv).map_err(invalid)?;
+    if invocation.inputs.len() != invocation.argv.len() - output_index - 1
         || !canonical(&invocation.argv[0])
         || !invocation.argv[0].starts_with("/__rabs/toolchain/")
         || !matches!(
@@ -127,7 +124,7 @@ fn validate(
         || !data_path(invocation.cwd)
         || !data_path(invocation.output)
         || !invocation.output.starts_with(&format!("{TARGET}/"))
-        || operand(invocation.cwd, &invocation.argv[2])? != invocation.output
+        || operand(invocation.cwd, &invocation.argv[output_index])? != invocation.output
     {
         return Err(invalid(
             "native archive invocation differs from its canonical plan",
@@ -141,7 +138,10 @@ fn validate(
     directories.insert(PathBuf::from(invocation.cwd));
     directories.insert(output_dir.clone());
     let mut names = BTreeSet::new();
-    for (raw, resolved) in invocation.argv[3..].iter().zip(invocation.inputs) {
+    for (raw, resolved) in invocation.argv[output_index + 1..]
+        .iter()
+        .zip(invocation.inputs)
+    {
         if operand(invocation.cwd, raw)? != *resolved
             || overlaps(Path::new(resolved), Path::new(invocation.output))
         {
@@ -467,6 +467,105 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn split_options_keep_the_same_exact_archive_mount_contract() {
+        let backings = Backings::new();
+        let inputs = vec![INPUT.to_owned()];
+        let output = format!("{OUT}/libanswer.a");
+        for options in [
+            vec!["D", "cqD"],
+            vec!["-D", "-cqD"],
+            vec!["cq", "-D"],
+            vec!["r", "-c", "-s", "-D"],
+        ] {
+            let argv = std::iter::once("/__rabs/toolchain/bin/ar")
+                .chain(options.iter().copied())
+                .chain([output.as_str(), INPUT])
+                .map(String::from)
+                .collect::<Vec<_>>();
+            let mut invocation = NativeArchiveInvocation {
+                argv: &argv,
+                cwd: OUT,
+                env: &[],
+                output: &output,
+                inputs: &inputs,
+            };
+            let validate_invocation = |invocation: &NativeArchiveInvocation<'_>| {
+                validate(
+                    invocation,
+                    &backings.binds(),
+                    &backings.sdk,
+                    &backings.output,
+                    &backings.home,
+                )
+            };
+            assert!(validate_invocation(&invocation).is_ok(), "{argv:?}");
+            invocation.output = "/__rabs/out/cargo/native/unkeyed.a";
+            assert!(validate_invocation(&invocation).is_err(), "{argv:?}");
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn split_option_grammar_matches_real_gnu_ar_output() {
+        use std::process::Command;
+
+        let version = Command::new("/usr/bin/ar").arg("--version").output();
+        if !version.is_ok_and(|output| {
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("GNU ar")
+        }) {
+            eprintln!("SKIP GNU ar option grammar fixture: /usr/bin/ar is not GNU ar");
+            return;
+        }
+        let owner = tempfile::tempdir().unwrap();
+        let input = owner.path().join("member.o");
+        // Archive option parsing does not depend on the member format. Native
+        // object validity and symbol indices have separate closed-lane tests.
+        std::fs::write(&input, b"exact member payload\n").unwrap();
+        let mut expected = None;
+        for (index, options) in [
+            vec!["cqD"],
+            vec!["D", "cqD"],
+            vec!["-D", "cqD"],
+            vec!["D", "cq"],
+            vec!["-D", "-cqD"],
+            vec!["cq", "-D"],
+            vec!["-c", "-q", "-D"],
+            vec!["rcsD"],
+            vec!["crsD"],
+            vec!["rDcs"],
+            vec!["r", "-c", "-s", "-D"],
+            vec!["rcs", "-D"],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let output = owner.path().join(format!("archive-{index}.a"));
+            let argv = std::iter::once("/usr/bin/ar".to_owned())
+                .chain(options.iter().map(|option| (*option).to_owned()))
+                .chain([
+                    output.to_str().unwrap().to_owned(),
+                    input.to_str().unwrap().to_owned(),
+                ])
+                .collect::<Vec<_>>();
+            assert_eq!(fresh_archive_output_index(&argv), Ok(options.len() + 1));
+            let actual = Command::new(&argv[0]).args(&argv[1..]).output().unwrap();
+            assert!(
+                actual.status.success(),
+                "{argv:?}: {}",
+                String::from_utf8_lossy(&actual.stderr)
+            );
+            assert!(actual.stdout.is_empty(), "{argv:?}");
+            assert!(actual.stderr.is_empty(), "{argv:?}");
+            let bytes = std::fs::read(output).unwrap();
+            if let Some(expected) = &expected {
+                assert_eq!(&bytes, expected, "{argv:?}");
+            } else {
+                expected = Some(bytes);
+            }
+        }
     }
 
     #[test]

@@ -16,6 +16,7 @@ use rabs_protocol::input_evidence::{
     ActionInputManifest, INPUT_EVIDENCE_SCHEMA_VERSION, InputFileType, NegativeDependency,
     NegativeDependencySet,
 };
+use rabs_protocol::native_archive_options::fresh_archive_output_index;
 use rabs_protocol::raw_bytes::RawBytes;
 use rabs_protocol::result_identity::TypedDigest;
 
@@ -245,22 +246,16 @@ pub fn plan_native_archive(
     {
         return Err(NativeArchiveRefusal::Path(tool.clone()));
     }
-    if !matches!(
-        request.argv[1].as_str(),
-        "rcsD" | "crsD" | "-rcsD" | "-crsD" | "cqD" | "-cqD"
-    ) {
-        return Err(NativeArchiveRefusal::Invocation(
-            "only explicit deterministic rcsD, crsD or fresh cqD creation is admitted",
-        ));
-    }
+    let output_index =
+        fresh_archive_output_index(request.argv).map_err(NativeArchiveRefusal::Invocation)?;
     if !data_path(request.cwd) {
         return Err(NativeArchiveRefusal::Path(request.cwd.to_owned()));
     }
-    let output = resolve_operand(request.cwd, &request.argv[2])?;
+    let output = resolve_operand(request.cwd, &request.argv[output_index])?;
     if !within(&output, TARGET) {
         return Err(NativeArchiveRefusal::Path(output));
     }
-    let inputs = request.argv[3..]
+    let inputs = request.argv[output_index + 1..]
         .iter()
         .map(|operand| resolve_operand(request.cwd, operand))
         .collect::<Result<Vec<_>, _>>()?;
@@ -629,14 +624,14 @@ mod tests {
         ] {
             let mut args = argv();
             args[0] = tool.into();
-            assert!(
+            assert!(matches!(
                 plan_native_archive(NativeArchiveRequest {
                     argv: &args,
                     cwd: CWD,
                     env: &[],
-                })
-                .is_err()
-            );
+                }),
+                Err(NativeArchiveRefusal::Path(path)) if path == tool
+            ));
         }
         let mut args = argv();
         args[2] = "/__rabs/workspace/libnative.a".into();
@@ -652,6 +647,46 @@ mod tests {
         assert!(
             plan_native_archive(NativeArchiveRequest {
                 argv: &args,
+                cwd: CWD,
+                env: &[],
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn split_archiver_flags_preserve_exact_argv_and_key_every_group() {
+        let mut combined = argv();
+        combined[0] = "/__rabs/toolchain/bin/ar".into();
+        let combined_plan = plan(&combined, &[]);
+        let combined_key = key(&combined_plan, &manifest(&combined_plan));
+        for options in [
+            vec!["D", "crsD"],
+            vec!["-D", "-crsD"],
+            vec!["r", "-c", "-s", "-D"],
+            vec!["rcs", "-D"],
+        ] {
+            let split = std::iter::once(combined[0].as_str())
+                .chain(options.iter().copied())
+                .chain(combined[2..].iter().map(String::as_str))
+                .map(String::from)
+                .collect::<Vec<_>>();
+            let planned = plan(&split, &[]);
+            assert_eq!(planned.argv, split);
+            assert_eq!(planned.inputs, combined_plan.inputs);
+            assert_eq!(planned.output, combined_plan.output);
+            assert_ne!(key(&planned, &manifest(&planned)), combined_key);
+        }
+        let mut append = combined;
+        append.splice(1..2, ["D".to_owned(), "cqD".to_owned()]);
+        let planned = plan(&append, &[]);
+        assert_eq!(planned.argv, append);
+        assert_eq!(planned.inputs, combined_plan.inputs);
+        assert_eq!(planned.output, combined_plan.output);
+        append[0] = "/__rabs/toolchain/bin/llvm-ar".to_owned();
+        assert!(
+            plan_native_archive(NativeArchiveRequest {
+                argv: &append,
                 cwd: CWD,
                 env: &[],
             })
