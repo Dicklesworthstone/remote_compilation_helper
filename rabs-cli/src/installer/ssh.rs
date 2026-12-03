@@ -9,8 +9,8 @@
 //! (`--verify --ssh`) never executes any installed binary on the remote host.
 
 use super::{
-    CURRENT, MAX_ARCHIVE_BYTES, MAX_MANIFEST_BYTES, Manifest, ProbeChild, Source, Sources, Stamp,
-    TOOLS, VERSIONS, check_directory, copy_staged_tools, digest_hex, directory_flags,
+    CURRENT, LOCK, MAX_ARCHIVE_BYTES, MAX_MANIFEST_BYTES, Manifest, ProbeChild, Source, Sources,
+    Stamp, TOOLS, VERSIONS, check_directory, copy_staged_tools, digest_hex, directory_flags,
     generation_name, hash_regular_file, invalid, parse_unique_json, read_flags, require,
     require_child_ownership, source_paths, target_machine, unpack_archive,
 };
@@ -441,8 +441,17 @@ fn run_ssh(
     }
     let connect_timeout = remaining.as_secs().clamp(1, PROBE_DEADLINE_CAP_SECS);
     let mut cmd = Command::new(ssh_bin);
-    cmd.arg("-o")
+    cmd.arg("-T")
+        .arg("-o")
         .arg("BatchMode=yes")
+        .arg("-o")
+        .arg("StrictHostKeyChecking=yes")
+        .arg("-o")
+        .arg("ForwardAgent=no")
+        .arg("-o")
+        .arg("ForwardX11=no")
+        .arg("-o")
+        .arg("ClearAllForwardings=yes")
         .arg("-o")
         .arg(format!("ConnectTimeout={connect_timeout}"))
         .arg("-o")
@@ -909,11 +918,17 @@ fn build_remote_verify_script(bin_dir: Option<&Path>) -> String {
         "set -eu\n\
          export LC_ALL=C\n\
          bin_dir={bin_dir_expr}\n\
+         lock=\"$bin_dir/{LOCK}\"\n\
+         [ -f \"$lock\" ] && [ ! -L \"$lock\" ] || {{ printf 'missing or unsafe remote installation lock\\n' >&2; exit 1; }}\n\
+         exec 9< \"$lock\"\n\
+         flock -s -n 9 || {{ printf 'remote installation lock is unavailable\\n' >&2; exit 1; }}\n\
+         lock_before=\"$(stat -c '%d:%i %u %a %h %F' \"$lock\")\"\n\
          uid=\"$(id -u)\"\n\
          printf 'UID\\t%s\\n' \"$uid\"\n\
          printf 'UNAME\\t%s\\t%s\\n' \"$(uname -s)\" \"$(uname -m)\"\n\
          printf 'BIN_DIR\\t%s\\n' \"$bin_dir\"\n\
          printf 'DIR_STAT\\t%s\\n' \"$(stat -c '%u %a %F' \"$bin_dir\")\"\n\
+         printf 'LOCK_STAT\\t%s\\n' \"$lock_before\"\n\
          printf 'VER_STAT\\t%s\\n' \"$(stat -c '%u %a %F' \"$bin_dir/{VERSIONS}\")\"\n\
          printf 'CUR_STAT\\t%s\\n' \"$(stat -c '%u %F' \"$bin_dir/{CURRENT}\")\"\n\
          cur=\"$(readlink \"$bin_dir/{CURRENT}\")\"\n\
@@ -935,6 +950,8 @@ fn build_remote_verify_script(bin_dir: Option<&Path>) -> String {
          [ -f \"$gen/manifest.json\" ] && [ ! -L \"$gen/manifest.json\" ] || {{ printf 'remote manifest is not a regular file\\n' >&2; exit 1; }}\n\
          printf 'MANIFEST_BEGIN\\n'\n\
          head -c {max_manifest} \"$gen/manifest.json\"\n\
+         [ \"$(readlink \"$bin_dir/{CURRENT}\")\" = \"$cur\" ] || {{ printf 'remote active generation changed during verification\\n' >&2; exit 1; }}\n\
+         [ \"$(stat -c '%d:%i %u %a %h %F' \"$lock\")\" = \"$lock_before\" ] || {{ printf 'remote installation lock changed during verification\\n' >&2; exit 1; }}\n\
          printf '\\nMANIFEST_END\\n'\n",
         max_manifest = MAX_MANIFEST_BYTES + 1,
     )
@@ -964,6 +981,30 @@ fn check_stat_symlink(stat_line: &str, expected_uid: &str, name: &str) -> io::Re
     require(
         uid == expected_uid && kind == "symbolic link",
         format!("remote managed symlink {name} has unsafe ownership or type ({stat_line})"),
+    )
+}
+
+fn check_stat_lock(stat_line: &str, expected_uid: &str) -> io::Result<()> {
+    let mut parts = stat_line.splitn(5, ' ');
+    let dev_ino = parts.next().unwrap_or("");
+    let uid = parts.next().unwrap_or("");
+    let mode_str = parts.next().unwrap_or("");
+    let links_str = parts.next().unwrap_or("");
+    let kind = parts.next().unwrap_or("");
+    let mode = parse_octal_mode(mode_str)?;
+    let links: u64 = links_str
+        .parse()
+        .map_err(|_| invalid("invalid remote lock link count"))?;
+    require(
+        !dev_ino.is_empty()
+            && dev_ino.contains(':')
+            && uid == expected_uid
+            && mode & 0o077 == 0
+            && links == 1
+            && matches!(kind, "regular file" | "regular empty file"),
+        format!(
+            "remote installation lock has unsafe ownership, permissions, link count, or type ({stat_line})"
+        ),
     )
 }
 
@@ -1000,6 +1041,7 @@ pub(super) fn verify_remote_output(
 
     let mut uid = None;
     let mut bin_dir = None;
+    let mut lock_stat = None;
     let mut cur_stat = None;
     let mut current = None;
     let mut dir_stat = None;
@@ -1025,6 +1067,7 @@ pub(super) fn verify_remote_output(
             }
             ["BIN_DIR", val] => set_unique(&mut bin_dir, val, "BIN_DIR")?,
             ["DIR_STAT", val] => set_unique(&mut dir_stat, val, "DIR_STAT")?,
+            ["LOCK_STAT", val] => set_unique(&mut lock_stat, val, "LOCK_STAT")?,
             ["VER_STAT", val] => set_unique(&mut ver_stat, val, "VER_STAT")?,
             ["CUR_STAT", val] => set_unique(&mut cur_stat, val, "CUR_STAT")?,
             ["CURRENT", val] => set_unique(&mut current, val, "CURRENT")?,
@@ -1078,6 +1121,10 @@ pub(super) fn verify_remote_output(
         dir_stat.ok_or_else(|| invalid("missing remote bin_dir stat"))?,
         uid,
         false,
+    )?;
+    check_stat_lock(
+        lock_stat.ok_or_else(|| invalid("missing remote installation lock stat"))?,
+        uid,
     )?;
     check_stat_dir(
         ver_stat.ok_or_else(|| invalid("missing remote .rabs-versions stat"))?,

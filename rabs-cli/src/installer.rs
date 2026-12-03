@@ -1542,7 +1542,7 @@ fn package_archive(sources: &mut Sources, opts: &PackageOptions) -> io::Result<V
 
     // Keep the private stage directory on the same filesystem as `output` so
     // publication can use an atomic no-clobber hard link (`linkat`). Failed
-    // stages stay retained for inspection, matching `scripts/install-rabs`.
+    // stages stay retained for operator inspection.
     let stage_path = tempfile::Builder::new()
         .prefix(".rabs-package-")
         .permissions(fs::Permissions::from_mode(0o700))

@@ -506,6 +506,9 @@ while [ "$#" -gt 0 ]; do
         shift
         break
     fi
+    if [ -n "${FAKE_SSH_ARGS:-}" ]; then
+        printf '%s\n' "$1" >> "$FAKE_SSH_ARGS"
+    fi
     shift
 done
 host="$1"
@@ -617,12 +620,14 @@ fn native_cli_ssh_deploys_probes_retains_image_and_verifies_lost_ack_end_to_end(
         fixture.native_only_path.display()
     );
 
+    let args_log = fixture.temporary.path().join("fake-ssh-args.log");
     let deployed = Command::new(env!("CARGO_BIN_EXE_rabs-install"))
         .env("PATH", &ssh_path)
         .env("HOME", fixture.temporary.path())
         .env("TMPDIR", fixture.temporary.path())
         .env("FAKE_SSH_HOSTS", &hosts_root)
         .env("FAKE_SSH_LOG", &log_file)
+        .env("FAKE_SSH_ARGS", &args_log)
         .arg("--from-build")
         .arg(&fixture.build)
         .arg("--bin-dir")
@@ -632,6 +637,20 @@ fn native_cli_ssh_deploys_probes_retains_image_and_verifies_lost_ack_end_to_end(
         .output()
         .unwrap();
     success(&deployed);
+    let ssh_args = fs::read_to_string(&args_log).unwrap();
+    for required in [
+        "-T",
+        "BatchMode=yes",
+        "StrictHostKeyChecking=yes",
+        "ForwardAgent=no",
+        "ForwardX11=no",
+        "ClearAllForwardings=yes",
+    ] {
+        assert!(
+            ssh_args.lines().any(|line| line == required),
+            "SSH transport omitted required security flag {required}; got:\n{ssh_args}"
+        );
+    }
     let receipt: Value = serde_json::from_slice(&deployed.stdout).unwrap();
     assert_eq!(receipt["kind"], "rabs-deployed");
     assert_eq!(receipt["services_started"], false);
@@ -1025,6 +1044,9 @@ fn ssh_verify_selects_trusted_archives_from_each_workers_uname() {
         for directory in [&bin, &versions, &generation] {
             fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
         }
+        let lock_file = bin.join(".rabs-install.lock");
+        fs::write(&lock_file, b"").unwrap();
+        fs::set_permissions(&lock_file, fs::Permissions::from_mode(0o600)).unwrap();
         symlink(".rabs-versions/gen-fixture", bin.join(".rabs-current")).unwrap();
         let shim = host.join("shim");
         fs::create_dir(&shim).unwrap();
@@ -1114,6 +1136,30 @@ fn ssh_verify_selects_trusted_archives_from_each_workers_uname() {
     let receipt: Value = serde_json::from_slice(&partial.stdout).unwrap();
     assert_eq!(receipt["workers"][0]["state"], "unverified");
     assert_eq!(receipt["workers"][1]["state"], "verified");
+
+    // An installation actively holding an exclusive lock on .rabs-install.lock
+    // must fail closed as unverified instead of observing a torn generation.
+    let locked_file =
+        fs::File::open(hosts.join("x86_64/home/.local/bin/.rabs-install.lock")).unwrap();
+    rustix::fs::flock(
+        &locked_file,
+        rustix::fs::FlockOperation::NonBlockingLockExclusive,
+    )
+    .unwrap();
+    let contended = verify(&specs);
+    rustix::fs::flock(&locked_file, rustix::fs::FlockOperation::Unlock).unwrap();
+    drop(locked_file);
+    assert!(!contended.status.success());
+    let receipt: Value = serde_json::from_slice(&contended.stdout).unwrap();
+    assert_eq!(receipt["workers"][0]["state"], "verified");
+    assert_eq!(receipt["workers"][1]["state"], "unverified");
+    assert!(
+        receipt["workers"][1]["error"]
+            .as_str()
+            .unwrap()
+            .contains("lock is unavailable"),
+        "expected lock refusal, got: {receipt}"
+    );
 
     // With both architectures supplied a changed installed file still fails,
     // and the healthy worker still has its verified receipt.

@@ -31,11 +31,11 @@ const NAMED_ONLY: &[(&str, usize)] = &[
 ];
 
 /// `.py` files left in the workspace. Shrink only.
-const PY_FILES_DEBT: usize = 78;
+const PY_FILES_DEBT: usize = 67;
 
 /// Extensionless scripts whose shebang still invokes Python. Shrink only;
 /// never add an entry.
-const EXTENSIONLESS_PY_DEBT: &[&str] = &["scripts/install-rabs"];
+const EXTENSIONLESS_PY_DEBT: &[&str] = &[];
 
 /// Sources that still run Python. Shrink only; never add or raise an entry.
 const PORT_DEBT: &[(&str, usize)] = &[
@@ -314,15 +314,34 @@ fn guard_sees_the_workspace() {
         "the workspace scan did not find the embedded shell scripts"
     );
     assert!(
-        found
-            .extensionless_py_scripts
-            .iter()
-            .any(|path| path.ends_with("scripts/install-rabs")),
-        "the workspace scan did not find extensionless Python scripts (scripts/install-rabs)"
+        found.extensionless_py_scripts.is_empty(),
+        "unexpected extensionless Python scripts remained in workspace: {:?}",
+        found.extensionless_py_scripts
     );
     assert!(
         found.sources.len() > 100,
         "only {} sources found",
         found.sources.len()
     );
+}
+
+#[test]
+fn scan_detects_extensionless_python_scripts_and_ignores_shell_scripts() {
+    let dir = tempfile::tempdir().expect("create temp dir for scanner regression");
+    std::fs::write(
+        dir.path().join("sneaky-py"),
+        "#!/usr/bin/env python3\nprint('no')\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("plain-sh"), "#!/bin/sh\necho ok\n").unwrap();
+    std::fs::write(dir.path().join("module.py"), "x = 1\n").unwrap();
+
+    let mut found = Scan::default();
+    scan(dir.path(), dir.path(), &mut found);
+
+    assert_eq!(
+        found.extensionless_py_scripts,
+        vec![PathBuf::from("sneaky-py")]
+    );
+    assert_eq!(found.py_files, vec![PathBuf::from("module.py")]);
 }
