@@ -504,7 +504,9 @@ mod source_topology_cli {
                             json!({"worker": {
                                 "id": worker, "host": format!("fixture-{worker}.invalid"),
                                 "user": "fixture", "identity_file": "/fixture-key",
-                                "slots_available": 4, "speed_score": 80.0,
+                                // A current daemon commits the slots it charges; the
+                                // hook refuses a disk-budgeted build without that grant.
+                                "slots_available": 4, "reserved_slots": 1, "speed_score": 80.0,
                             }, "reason": "success", "build_id": build})
                         }
                     } else if route.starts_with("POST /release-worker?") {
@@ -536,7 +538,8 @@ mod source_topology_cli {
                             "worker_id": heartbeat["worker_id"], "phase": heartbeat["phase"]})
                     } else if route == "GET /status" {
                         status_reply(layout, state.cached.as_ref())
-                    } else if route == "GET /workers/capabilities" {
+                    } else if route == "GET /workers/capabilities?refresh=false" {
+                        // Only the cached read: a refresh would contact the worker again.
                         json!({"workers": [{"id": "bad", "host": "fixture-bad.invalid",
                             "user": "fixture", "capabilities": {},
                             "source_topology_mismatches": state.cached.iter().collect::<Vec<_>>()
