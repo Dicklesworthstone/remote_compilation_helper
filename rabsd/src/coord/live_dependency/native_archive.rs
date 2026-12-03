@@ -420,7 +420,14 @@ impl PreparedArchive {
             {
                 return Err(error("private object generation changed"));
             }
-            if digest_stable(&bind.backing).map_err(error)?.1 != input.object.0 {
+            if let Some(compile) = &self.compile {
+                compile.verify_private_input(&bind.visible, &metadata)?;
+            }
+            let (signature, digest) = digest_stable(&bind.backing).map_err(error)?;
+            if signature != FileSig::of(&metadata) {
+                return Err(error("private object changed during metadata verification"));
+            }
+            if digest != input.object.0 {
                 return Err(error("private object differs from the keyed bytes"));
             }
         }

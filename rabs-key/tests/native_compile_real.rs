@@ -6,16 +6,16 @@
 //! closed namespace executed or a cache row was published on this host.
 #![cfg(target_os = "linux")]
 
+use std::collections::BTreeSet;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, UNIX_EPOCH};
 
-use rabs_key::canonical::CanonicalEncoder;
 use rabs_key::native_compile::source::literal_includes;
 use rabs_key::native_compile::{
-    DOMAIN_NATIVE_COMPILE_METADATA, DOMAIN_NATIVE_COMPILE_TOOLCHAIN, NativeCompileKey,
+    DOMAIN_NATIVE_COMPILE_TOOLCHAIN, NativeCompileInputMetadata, NativeCompileKey,
     NativeCompileLanguage, NativeCompilePlan, NativeCompileRequest, native_compile_key,
     plan_native_compile,
 };
@@ -141,7 +141,7 @@ impl Fixture {
             schema_version: INPUT_EVIDENCE_SCHEMA_VERSION,
             ..ActionInputManifest::default()
         };
-        let mut metadata = CanonicalEncoder::new();
+        let mut metadata = Vec::new();
         inventory(&self.source, CWD, &mut inputs, &mut metadata);
         let mut negatives = NegativeDependencySet {
             schema_version: INPUT_EVIDENCE_SCHEMA_VERSION,
@@ -166,8 +166,20 @@ impl Fixture {
                 "rabs.native-compile.test-host-runtime.v1",
                 b"local conformance only",
             ),
-            &compute(DOMAIN_NATIVE_COMPILE_METADATA, &metadata.finish()),
+            &metadata,
         )
+        .unwrap()
+    }
+
+    fn plan_with_flags(&self, flags: &[&str]) -> NativeCompilePlan {
+        let mut base = self.plan(2, "1700000000");
+        base.argv
+            .extend(flags.iter().map(|flag| (*flag).to_owned()));
+        plan_native_compile(NativeCompileRequest {
+            argv: &base.argv,
+            cwd: CWD,
+            env: &base.env,
+        })
         .unwrap()
     }
 
@@ -183,6 +195,8 @@ impl Fixture {
             !destination.exists(),
             "each compile starts with absent output"
         );
+        let mut expected_paths = fixture_paths(self.owner.path());
+        expected_paths.insert(destination.clone());
         let mut command = Command::new(&self.compiler);
         command
             .current_dir(&self.source)
@@ -198,6 +212,11 @@ impl Fixture {
             }
         }
         let output = checked(&mut command);
+        assert_eq!(
+            fixture_paths(self.owner.path()),
+            expected_paths,
+            "the admitted compiler invocation must create exactly its declared object"
+        );
         let object = fs::read(&destination).unwrap();
         assert!(
             object.starts_with(b"\x7fELF"),
@@ -248,15 +267,18 @@ fn inventory(
     path: &Path,
     visible: &str,
     inputs: &mut ActionInputManifest,
-    metadata: &mut CanonicalEncoder,
+    metadata: &mut Vec<NativeCompileInputMetadata>,
 ) {
     let observed = fs::symlink_metadata(path).unwrap();
     assert!(!observed.file_type().is_symlink());
-    metadata
-        .str(visible)
-        .u32(observed.permissions().mode() & 0o777);
+    metadata.push(NativeCompileInputMetadata {
+        virtual_path: visible.into(),
+        directory: observed.is_dir(),
+        mode: observed.mode() & 0o777,
+        modified_seconds: observed.mtime(),
+        modified_nanoseconds: observed.mtime_nsec().try_into().unwrap(),
+    });
     if observed.is_file() {
-        metadata.str("file");
         inputs.inputs.push(PositiveInput {
             virtual_path: RawBytes::from(visible),
             object: ObjectId(compute(
@@ -264,12 +286,11 @@ fn inventory(
                 &fs::read(path).unwrap(),
             )),
             file_type: InputFileType::Regular,
-            executable: observed.permissions().mode() & 0o111 != 0,
+            executable: observed.mode() & 0o111 != 0,
             symlink_resolution: Vec::new(),
         });
     } else {
         assert!(observed.is_dir());
-        metadata.str("directory");
         let mut entries = fs::read_dir(path)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -291,6 +312,36 @@ fn inventory(
             );
         }
     }
+}
+
+fn fixture_paths(root: &Path) -> BTreeSet<PathBuf> {
+    let mut paths = BTreeSet::new();
+    let mut directories = vec![root.to_owned()];
+    while let Some(directory) = directories.pop() {
+        for entry in fs::read_dir(directory).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            assert!(paths.insert(path.clone()));
+            if entry.file_type().unwrap().is_dir() {
+                directories.push(path);
+            }
+        }
+    }
+    paths
+}
+
+fn debug_sections(compilation: &Compilation) -> BTreeSet<String> {
+    let output = checked(
+        Command::new("readelf")
+            .args(["--wide", "--sections"])
+            .arg(&compilation.object_path),
+    );
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .split_whitespace()
+        .filter(|field| field.starts_with(".debug_"))
+        .map(str::to_owned)
+        .collect()
 }
 
 fn compilers() -> Vec<(PathBuf, NativeCompileLanguage)> {
@@ -322,6 +373,269 @@ fn compilers() -> Vec<(PathBuf, NativeCompileLanguage)> {
         }
     }
     selected
+}
+
+#[test]
+fn real_c_and_cxx_bounded_debug_flags_emit_repeatable_single_objects() {
+    for (compiler, language) in compilers() {
+        let mut fixture = Fixture::new(&compiler, language);
+        fixture.write(
+            "late/value.h",
+            "#pragma once\nstatic inline int header_answer(void) { return 17; }\n",
+        );
+        let linkage = match language {
+            NativeCompileLanguage::C => "",
+            NativeCompileLanguage::Cxx => "extern \"C\" ",
+        };
+        fixture.write(
+            fixture.filename(),
+            &format!(
+                "#include <value.h>\n{linkage}int native_answer(void) {{ return header_answer() + OFFSET; }}\n"
+            ),
+        );
+        let mut cases: Vec<(&[&str], bool)> = vec![
+            (&["-g"], true),
+            (&["-g1"], true),
+            (&["-g2"], true),
+            (&["-g3"], true),
+            (&["-ggdb"], true),
+            (&["-ggdb1"], true),
+            (&["-ggdb2"], true),
+            (&["-ggdb3"], true),
+            (&["-gdwarf-2"], true),
+            (&["-gdwarf-3"], true),
+            (&["-gdwarf-4"], true),
+            (&["-gdwarf-5"], true),
+            (&["-g0"], false),
+            (&["-ggdb0"], false),
+            (&["-g0", "-g"], true),
+            (&["-g", "-g0"], false),
+            (&["-ggdb0", "-ggdb3"], true),
+            (&["-ggdb3", "-ggdb0"], false),
+            (&["-g0", "-gdwarf-4"], true),
+            (&["-gdwarf-5", "-g0"], false),
+        ];
+        if fixture.clang {
+            cases.extend([
+                (&["-gline-tables-only"][..], true),
+                (&["-gline-directives-only"][..], true),
+                (&["-gline-tables-only", "-g0"][..], false),
+            ]);
+            if cfg!(target_arch = "x86_64") {
+                cases.push((
+                    &[
+                        "-O0",
+                        "-ffunction-sections",
+                        "-fdata-sections",
+                        "-fPIC",
+                        "-gdwarf-4",
+                        "-fno-omit-frame-pointer",
+                        "-mno-omit-leaf-frame-pointer",
+                        "-m64",
+                        "--target=x86_64-unknown-linux-gnu",
+                        "-Wall",
+                        "-Wextra",
+                    ],
+                    true,
+                ));
+            }
+        }
+        let mut distinct_keys = Vec::new();
+        for (flags, debug_expected) in cases {
+            let plan = fixture.plan_with_flags(flags);
+            assert_eq!(plan.debug_info, debug_expected, "{flags:?}");
+            let first = fixture.compile_plan(&plan);
+            let sections = debug_sections(&first);
+            assert_eq!(
+                !sections.is_empty(),
+                debug_expected,
+                "{flags:?}: {sections:?}"
+            );
+            if debug_expected {
+                assert!(sections.contains(".debug_line"), "{flags:?}: {sections:?}");
+            }
+            assert!(
+                !distinct_keys.contains(&first.key.action_key),
+                "different debug flags or their order aliased: {flags:?}"
+            );
+            distinct_keys.push(first.key.action_key.clone());
+            let repeated = fixture.compile_plan(&plan);
+            assert_eq!(first.key.action_key, repeated.key.action_key, "{flags:?}");
+            assert_eq!(first.object, repeated.object, "{flags:?}");
+            assert_eq!(first.output.stdout, repeated.output.stdout, "{flags:?}");
+            assert_eq!(first.output.stderr, repeated.output.stderr, "{flags:?}");
+            fixture.assert_answer(&first, 19);
+        }
+        for unsupported in [
+            "-gsplit-dwarf",
+            "-gsplit-dwarf=single",
+            "-gmodules",
+            "-gembed-source",
+            "-gcodeview",
+            "-ftest-coverage",
+        ] {
+            let mut base = fixture.plan(2, "1700000000");
+            base.argv.push(unsupported.into());
+            assert!(
+                plan_native_compile(NativeCompileRequest {
+                    argv: &base.argv,
+                    cwd: CWD,
+                    env: &base.env,
+                })
+                .is_err(),
+                "admitted unsupported debug/side-output control {unsupported}"
+            );
+        }
+    }
+}
+
+#[test]
+fn real_c_and_cxx_debug_metadata_binds_file_mtimes_and_final_disable_is_neutral() {
+    for (compiler, language) in compilers() {
+        let mut fixture = Fixture::new(&compiler, language);
+        let header = "#pragma once\nstatic inline int header_answer(void) { return 17; }\n";
+        fixture.write("late/value.h", header);
+        let linkage = match language {
+            NativeCompileLanguage::C => "",
+            NativeCompileLanguage::Cxx => "extern \"C\" ",
+        };
+        let source = format!(
+            "#include <value.h>\n{linkage}int native_answer(void) {{ return header_answer() + OFFSET; }}\n"
+        );
+        fixture.write(fixture.filename(), &source);
+        let source_path = fixture.source.join(fixture.filename());
+        let header_path = fixture.source.join("late/value.h");
+        for path in [&source_path, &header_path] {
+            fs::File::open(path)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::new(1000, 123_456_789))
+                .unwrap();
+        }
+        let plan = fixture.plan_with_flags(&["-gdwarf-4", "-g3"]);
+        assert!(plan.debug_info);
+        let first = fixture.compile_plan(&plan);
+        assert!(debug_sections(&first).contains(".debug_line"));
+        fixture.assert_answer(&first, 19);
+
+        fs::File::open(&source_path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::new(2000, 123_456_789))
+            .unwrap();
+        assert_eq!(fs::metadata(&source_path).unwrap().mtime(), 2000);
+        assert_eq!(fs::read(&source_path).unwrap(), source.as_bytes());
+        let source_time = fixture.compile_plan(&plan);
+        assert_ne!(first.key.action_key, source_time.key.action_key);
+
+        // Nanoseconds are part of the captured file fact even when compiler
+        // versions normalize DWARF timestamps and emit the same object bytes.
+        let header_time = UNIX_EPOCH + Duration::new(1000, 987_654_321);
+        fs::File::open(&header_path)
+            .unwrap()
+            .set_modified(header_time)
+            .unwrap();
+        assert_eq!(fs::metadata(&header_path).unwrap().mtime(), 1000);
+        assert_eq!(
+            fs::metadata(&header_path).unwrap().mtime_nsec(),
+            987_654_321
+        );
+        assert_eq!(fs::read(&header_path).unwrap(), header.as_bytes());
+        let header_time_change = fixture.compile_plan(&plan);
+        assert_ne!(
+            source_time.key.action_key,
+            header_time_change.key.action_key
+        );
+        let repeated = fixture.compile_plan(&plan);
+        assert_eq!(header_time_change.key.action_key, repeated.key.action_key);
+        assert_eq!(header_time_change.object, repeated.object);
+        assert_eq!(header_time_change.output.stdout, repeated.output.stdout);
+        assert_eq!(header_time_change.output.stderr, repeated.output.stderr);
+        fixture.assert_answer(&repeated, 19);
+
+        fixture.write("late/value.h", &header.replace("17", "31"));
+        fs::File::open(&header_path)
+            .unwrap()
+            .set_modified(header_time)
+            .unwrap();
+        let changed_header = fixture.compile_plan(&plan);
+        assert_ne!(repeated.key.action_key, changed_header.key.action_key);
+        assert_ne!(repeated.object, changed_header.object);
+        fixture.assert_answer(&changed_header, 33);
+
+        for (index, flags) in [["-gdwarf-5", "-g0"], ["-ggdb3", "-ggdb0"]]
+            .into_iter()
+            .enumerate()
+        {
+            let disabled = fixture.plan_with_flags(&flags);
+            assert!(!disabled.debug_info);
+            let before_touch = fixture.compile_plan(&disabled);
+            assert!(debug_sections(&before_touch).is_empty());
+            for path in [&source_path, &header_path] {
+                fs::File::open(path)
+                    .unwrap()
+                    .set_modified(UNIX_EPOCH + Duration::new(3000 + index as u64, 111_222_333))
+                    .unwrap();
+            }
+            let after_touch = fixture.compile_plan(&disabled);
+            assert_eq!(before_touch.key.action_key, after_touch.key.action_key);
+            assert_eq!(before_touch.object, after_touch.object);
+            assert_eq!(before_touch.output.stdout, after_touch.output.stdout);
+            assert_eq!(before_touch.output.stderr, after_touch.output.stderr);
+            fixture.assert_answer(&after_touch, 33);
+        }
+    }
+}
+
+#[test]
+fn real_debug_pwd_alias_appearance_changes_objects_and_is_refused() {
+    for (compiler, language) in compilers() {
+        let fixture = Fixture::new(&compiler, language);
+        fixture.write(
+            fixture.filename(),
+            "int native_value(int value) { return value + 1; }\n",
+        );
+        let plan = fixture.plan_with_flags(&["-g"]);
+        let alias = fixture.owner.path().join("cwd-alias");
+        let mut env = plan.env.clone();
+        env.push(("PWD".into(), alias.to_str().unwrap().into()));
+        assert!(
+            plan_native_compile(NativeCompileRequest {
+                argv: &plan.argv,
+                cwd: CWD,
+                env: &env,
+            })
+            .is_err()
+        );
+        let destination = fixture.owner.path().join("output/object.o");
+        let compile_without_admission = |retained: &str| {
+            let mut command = Command::new(&fixture.compiler);
+            command
+                .current_dir(&fixture.source)
+                .env_clear()
+                .envs(env.iter().filter(|(name, _)| name != "PATH").cloned())
+                .env("PATH", "/usr/bin:/bin")
+                .stdin(Stdio::null());
+            assert!(!destination.exists());
+            for argument in &plan.argv[1..] {
+                if argument == OUTPUT {
+                    command.arg(&destination);
+                } else {
+                    command.arg(argument);
+                }
+            }
+            checked(&mut command);
+            let object = fs::read(&destination).unwrap();
+            assert!(object.starts_with(b"\x7fELF"));
+            fs::rename(&destination, fixture.owner.path().join(retained)).unwrap();
+            object
+        };
+        // The invocation/environment and all captured source inputs stay
+        // unchanged. The compiler starts trusting PWD only after the alias
+        // resolves to its physical cwd, changing the recorded DWARF directory.
+        let absent = compile_without_admission("pwd-absent.o");
+        std::os::unix::fs::symlink(&fixture.source, &alias).unwrap();
+        let appeared = compile_without_admission("pwd-appeared.o");
+        assert_ne!(absent, appeared);
+    }
 }
 
 #[test]

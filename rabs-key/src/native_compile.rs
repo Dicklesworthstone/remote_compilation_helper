@@ -38,22 +38,22 @@ const DATA_ROOTS: [&str; 3] = ["/__rabs/workspace", "/__rabs/cargo-home", TARGET
 
 /// Digest of the complete retained SDK, not the compiler's name or version.
 pub const DOMAIN_NATIVE_COMPILE_TOOLCHAIN: &str = "rabs.native-compile.captured-toolchain.v1";
-/// Digest of retained input type/mode facts and the bounded source policy.
-/// Incidental mtimes are excluded only because timestamp-observing syntax is
-/// refused by this profile; this digest is not authority for arbitrary sources.
-pub const DOMAIN_NATIVE_COMPILE_METADATA: &str = "rabs.native-compile.input-metadata.v1";
+/// Digest of complete retained input type/mode facts. Debug actions also bind
+/// signed nanosecond file mtimes, conservatively covering captured SDK variants.
+pub const DOMAIN_NATIVE_COMPILE_METADATA: &str = "rabs.native-compile.input-metadata.v2";
 /// Versioned admission and independently verified execution policy.
-pub const NATIVE_COMPILE_PROFILE: &str = "canonical-native-compile-v3: captured SDK C/C++ compiler; \
+pub const NATIVE_COMPILE_PROFILE: &str = "canonical-native-compile-v4: captured SDK C/C++ compiler; \
     one source and one initially absent ordinary ELF object; fixed Linux ELF target selection; \
     exact ordered argv and complete \
     presented environment; SDK-only tool search and observed closed canonical loader roots; \
-    C/POSIX locale and explicit SOURCE_DATE_EPOCH; no implicit system \
+    C/POSIX locale and explicit SOURCE_DATE_EPOCH; canonical PWD for debug records; no implicit system \
     include directories; complete retained ordinary source/cwd/include trees, directory \
     membership and absent roots; preserve copied input mtimes but refuse __TIMESTAMP__, \
     include-presence builtins, macro includes, token pasting, escaped identifiers, non-once \
     pragmas, target-specific attributes and inline assembly; analyze standard phase-2 line \
     splices and ordinary escaped literals without rewriting retained source bytes; bounded \
-    literal-include source profile; no debug information, plugins, response files, \
+    literal-include source profile; ordinary embedded DWARF debug information with complete \
+    retained input modes and signed nanosecond file mtimes; no split debug outputs, plugins, response files, \
     PCH, modules, LTO, auxiliary \
     outputs or unobserved search controls; independently supervise the exact command in a \
     closed input view with retained runtime and fresh private output; compare complete object \
@@ -103,6 +103,9 @@ pub struct NativeCompilePlan {
     pub env: Vec<(String, String)>,
     /// Selected language.
     pub language: NativeCompileLanguage,
+    /// Whether the ordered original flags enable embedded debug information.
+    /// Such actions conservatively bind retained file mtimes in their keys.
+    pub debug_info: bool,
     /// Absolute canonical source path.
     pub source: String,
     /// Absolute destination, which must be absent.
@@ -114,6 +117,25 @@ pub struct NativeCompilePlan {
     /// Complete inventory roots, sorted and deduplicated. Include search order
     /// remains in argv and must never be reconstructed from this set.
     pub include_roots: Vec<String>,
+}
+
+/// Metadata presented with one retained native compiler input.
+///
+/// Every positive file and enumerated directory needs exactly one entry. The
+/// live caller captures these facts with the same generation as the file bytes
+/// and verifies the private copies before executing or serving the action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeCompileInputMetadata {
+    /// Exact canonical path present in the input manifest.
+    pub virtual_path: String,
+    /// True only for an enumerated directory, false for an ordinary file.
+    pub directory: bool,
+    /// Presented POSIX read/write/execute permission bits, bounded to 0o777.
+    pub mode: u32,
+    /// Signed whole Unix seconds, including dates before the Unix epoch.
+    pub modified_seconds: i64,
+    /// Subsecond component in the range 0..1_000_000_000.
+    pub modified_nanoseconds: u32,
 }
 
 /// A refusal leaves the original compiler invocation available for stock execution.
@@ -311,6 +333,19 @@ fn supported_clang_target(target: &str) -> bool {
     )
 }
 
+// These modes put all debug information in the declared ordinary object.
+// Keep split DWARF, module/PCH debug references, CodeView and side-output
+// controls outside the profile. Exact original flags remain in the key.
+fn debug_flag(flag: &str, clang: bool) -> Option<bool> {
+    match flag {
+        "-g0" | "-ggdb0" => Some(false),
+        "-g" | "-g1" | "-g2" | "-g3" | "-ggdb" | "-ggdb1" | "-ggdb2" | "-ggdb3" | "-gdwarf-2"
+        | "-gdwarf-3" | "-gdwarf-4" | "-gdwarf-5" => Some(true),
+        "-gline-tables-only" | "-gline-directives-only" if clang => Some(true),
+        _ => None,
+    }
+}
+
 fn simple_flag(flag: &str) -> bool {
     matches!(
         flag,
@@ -321,7 +356,6 @@ fn simple_flag(flag: &str) -> bool {
             | "-Os"
             | "-Oz"
             | "-Og"
-            | "-g0"
             | "-fPIC"
             | "-fpic"
             | "-fPIE"
@@ -456,11 +490,16 @@ pub fn plan_native_compile(
     let mut no_cxx_system = false;
     let mut selected_language = None;
     let mut selected_target = false;
+    let mut debug_info = false;
     let mut source = None;
     let mut output = None;
     let mut roots = BTreeSet::from([request.cwd.to_owned()]);
     let mut args = request.argv[1..].iter();
     while let Some(arg) = args.next() {
+        if let Some(enabled) = debug_flag(arg, matches!(compiler, "clang" | "clang++")) {
+            debug_info = enabled;
+            continue;
+        }
         match arg.as_str() {
             "-c" if !compile => compile = true,
             "-nostdinc" if !no_system => no_system = true,
@@ -564,12 +603,26 @@ pub fn plan_native_compile(
             .0
             .to_owned(),
     );
+    let env = environment(request.env)?;
+    // Both Clang and GCC may prefer PWD to getcwd() in debug records when
+    // that spelling resolves to the working directory. An arbitrary alias
+    // would add an unretained filesystem identity test to this action.
+    if debug_info
+        && env
+            .iter()
+            .any(|(name, value)| name == "PWD" && !value.is_empty() && value != request.cwd)
+    {
+        return Err(NativeCompileRefusal::Environment(
+            "debug compilation requires PWD to match the canonical working directory".into(),
+        ));
+    }
     Ok(NativeCompilePlan {
         tool: tool.clone(),
         argv: request.argv.to_vec(),
         cwd: request.cwd.to_owned(),
-        env: environment(request.env)?,
+        env,
         language,
+        debug_info,
         source,
         output_dir: output_dir.to_owned(),
         output_name: output_name.to_owned(),
@@ -719,11 +772,96 @@ fn validate_inputs(
     Ok(())
 }
 
+/// Validate and identify the exact metadata accompanying a retained input tree.
+///
+/// File mtimes are conservatively bound for debug actions because the captured
+/// SDK may encode them in debug records. No-debug actions retain touch-neutral
+/// reuse under the bounded source policy. Directory mtimes are never semantic.
+/// This digest alone is not evidence that the input tree or execution is closed.
+///
+/// # Errors
+/// Refuses a modified plan, incomplete or duplicate metadata, mismatched input
+/// types or executable bits, unsupported modes and invalid nanoseconds.
+pub fn native_compile_metadata(
+    plan: &NativeCompilePlan,
+    inputs: &ActionInputManifest,
+    metadata: &[NativeCompileInputMetadata],
+) -> Result<TypedDigest, NativeCompileRefusal> {
+    let checked = plan_native_compile(NativeCompileRequest {
+        argv: &plan.argv,
+        cwd: &plan.cwd,
+        env: &plan.env,
+    })?;
+    if &checked != plan {
+        return Err(facts("plan fields differ from the untouched invocation"));
+    }
+    if inputs.schema_version != INPUT_EVIDENCE_SCHEMA_VERSION
+        || !inputs.approved_generated_objects.is_empty()
+    {
+        return Err(facts("unsupported metadata input evidence schema"));
+    }
+    let mut expected = BTreeMap::new();
+    for input in &inputs.inputs {
+        let path = captured_path(plan, input.virtual_path.as_bytes())?;
+        if input.file_type != InputFileType::Regular
+            || !input.symlink_resolution.is_empty()
+            || expected.insert(path, (false, input.executable)).is_some()
+        {
+            return Err(facts("metadata requires unique ordinary input files"));
+        }
+    }
+    for directory in &inputs.directory_enumerations {
+        let path = captured_path(plan, directory.virtual_path.as_bytes())?;
+        if expected.insert(path, (true, false)).is_some() {
+            return Err(facts("metadata input path has conflicting types"));
+        }
+    }
+    if metadata.len() != expected.len() {
+        return Err(facts(
+            "metadata must cover the complete retained input tree",
+        ));
+    }
+    let mut ordered = Vec::with_capacity(metadata.len());
+    for entry in metadata {
+        let Some((directory, executable)) = expected.remove(entry.virtual_path.as_str()) else {
+            return Err(facts(
+                "metadata path is duplicate or absent from the input tree",
+            ));
+        };
+        if entry.directory != directory
+            || entry.mode & !0o777 != 0
+            || (!directory && (entry.mode & 0o111 != 0) != executable)
+            || entry.modified_nanoseconds >= 1_000_000_000
+        {
+            return Err(facts(
+                "metadata type, permissions or timestamp differs from the input",
+            ));
+        }
+        ordered.push(entry);
+    }
+    ordered.sort_by(|left, right| left.virtual_path.cmp(&right.virtual_path));
+    let mut encoded = CanonicalEncoder::new();
+    encoded
+        .str("complete-native-input-metadata-v2")
+        .bool(plan.debug_info)
+        .seq(&ordered, |encoder, entry| {
+            encoder
+                .str(&entry.virtual_path)
+                .bool(entry.directory)
+                .u32(entry.mode);
+            if plan.debug_info && !entry.directory {
+                encoder
+                    .bytes(&entry.modified_seconds.to_le_bytes())
+                    .u32(entry.modified_nanoseconds);
+            }
+        });
+    Ok(compute(DOMAIN_NATIVE_COMPILE_METADATA, &encoded.finish()))
+}
+
 /// Build the shared semantic key from complete, retained input evidence.
 ///
-/// `metadata` binds retained input path/type/mode facts and the bounded source
-/// policy. The profile refuses timestamp-observing and indirect-read syntax;
-/// incidental capture mtimes must not fragment otherwise identical actions.
+/// Metadata coverage and consistency are mandatory. Debug actions bind file
+/// mtimes; no-debug actions omit them only under the bounded source policy.
 /// Source syntax validation, retained-generation checks, output absence,
 /// non-SDK loader absence witnesses and independent execution remain the live
 /// coordinator's responsibilities. A parsed loader path is not a witness.
@@ -733,24 +871,15 @@ pub fn native_compile_key(
     negatives: &NegativeDependencySet,
     toolchain: &TypedDigest,
     runtime: &TypedDigest,
-    metadata: &TypedDigest,
+    metadata: &[NativeCompileInputMetadata],
 ) -> Result<NativeCompileKey, NativeCompileRefusal> {
-    let checked = plan_native_compile(NativeCompileRequest {
-        argv: &plan.argv,
-        cwd: &plan.cwd,
-        env: &plan.env,
-    })?;
-    if &checked != plan {
-        return Err(facts("plan fields differ from the untouched invocation"));
-    }
+    let metadata = native_compile_metadata(plan, inputs, metadata)?;
     if toolchain.algorithm != DigestAlgorithm::Sha256V1
         || toolchain.domain != DOMAIN_NATIVE_COMPILE_TOOLCHAIN
         || runtime.algorithm != DigestAlgorithm::Sha256V1
-        || metadata.algorithm != DigestAlgorithm::Sha256V1
-        || metadata.domain != DOMAIN_NATIVE_COMPILE_METADATA
     {
         return Err(facts(
-            "captured SDK, runtime and metadata require their typed SHA-256 identities",
+            "captured SDK and runtime require their typed SHA-256 identities",
         ));
     }
     validate_inputs(plan, inputs, negatives)?;
@@ -962,6 +1091,30 @@ mod tests {
         }
     }
 
+    fn metadata(inputs: &ActionInputManifest) -> Vec<NativeCompileInputMetadata> {
+        inputs
+            .inputs
+            .iter()
+            .map(|input| NativeCompileInputMetadata {
+                virtual_path: String::from_utf8(input.virtual_path.as_bytes().to_vec()).unwrap(),
+                directory: false,
+                mode: if input.executable { 0o755 } else { 0o644 },
+                modified_seconds: 1_234_567_890,
+                modified_nanoseconds: 123_456_789,
+            })
+            .chain(inputs.directory_enumerations.iter().map(|directory| {
+                NativeCompileInputMetadata {
+                    virtual_path: String::from_utf8(directory.virtual_path.as_bytes().to_vec())
+                        .unwrap(),
+                    directory: true,
+                    mode: 0o755,
+                    modified_seconds: 1_234_567_890,
+                    modified_nanoseconds: 123_456_789,
+                }
+            }))
+            .collect()
+    }
+
     fn keyed(
         plan: &NativeCompilePlan,
         inputs: &ActionInputManifest,
@@ -973,10 +1126,7 @@ mod tests {
             negatives,
             &compute(DOMAIN_NATIVE_COMPILE_TOOLCHAIN, b"sdk"),
             &compute("rabs.native-compile.test-runtime.v1", b"runtime"),
-            &compute(
-                DOMAIN_NATIVE_COMPILE_METADATA,
-                b"retained path/type/mode facts",
-            ),
+            &metadata(inputs),
         )
     }
 
@@ -1273,6 +1423,245 @@ mod tests {
     }
 
     #[test]
+    fn embedded_debug_flags_preserve_order_and_derive_metadata_policy() {
+        for compiler in ["gcc", "g++", "clang", "clang++"] {
+            let mut flags = vec![
+                "-g",
+                "-g1",
+                "-g2",
+                "-g3",
+                "-ggdb",
+                "-ggdb1",
+                "-ggdb2",
+                "-ggdb3",
+                "-gdwarf-2",
+                "-gdwarf-3",
+                "-gdwarf-4",
+                "-gdwarf-5",
+            ];
+            if compiler.starts_with("clang") {
+                flags.extend(["-gline-tables-only", "-gline-directives-only"]);
+            }
+            for flag in flags {
+                for (tail, expected) in [
+                    (vec![flag], true),
+                    (vec![flag, "-g0"], false),
+                    (vec!["-g0", flag], true),
+                    (vec![flag, "-ggdb0"], false),
+                    (vec!["-ggdb0", flag], true),
+                ] {
+                    let mut command = args();
+                    command[0] = format!("/__rabs/toolchain/bin/{compiler}");
+                    if compiler.ends_with("++") {
+                        command.push("-nostdinc++".into());
+                    }
+                    command.extend(tail.into_iter().map(str::to_owned));
+                    let plan = plan_native_compile(NativeCompileRequest {
+                        argv: &command,
+                        cwd: CWD,
+                        env: &env(),
+                    })
+                    .unwrap();
+                    assert_eq!(plan.argv, command);
+                    assert_eq!(plan.debug_info, expected, "{compiler}: {flag}");
+                    assert!(keyed(&plan, &inputs(), &negatives()).is_ok());
+                    let mut forged = plan;
+                    forged.debug_info = !expected;
+                    assert!(keyed(&forged, &inputs(), &negatives()).is_err());
+                }
+            }
+        }
+        for flag in ["-gline-tables-only", "-gline-directives-only"] {
+            let mut command = args();
+            command.push(flag.into());
+            assert!(
+                plan_native_compile(NativeCompileRequest {
+                    argv: &command,
+                    cwd: CWD,
+                    env: &env(),
+                })
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn debug_keys_bind_signed_file_times_and_no_debug_keys_remain_touch_neutral() {
+        let inputs = inputs();
+        let original = metadata(&inputs);
+        let no_debug = planned();
+        let mut command = args();
+        command.push("-gdwarf-4".into());
+        let debug = plan_native_compile(NativeCompileRequest {
+            argv: &command,
+            cwd: CWD,
+            env: &env(),
+        })
+        .unwrap();
+        let key = |plan: &NativeCompilePlan, metadata: &[NativeCompileInputMetadata]| {
+            native_compile_key(
+                plan,
+                &inputs,
+                &negatives(),
+                &compute(DOMAIN_NATIVE_COMPILE_TOOLCHAIN, b"sdk"),
+                &compute("rabs.native-compile.test-runtime.v1", b"runtime"),
+                metadata,
+            )
+            .unwrap()
+            .action_key
+        };
+        let base = key(&debug, &original);
+        for (index, entry) in original.iter().enumerate() {
+            for (seconds, nanoseconds) in [
+                (entry.modified_seconds + 1, entry.modified_nanoseconds),
+                (entry.modified_seconds, entry.modified_nanoseconds + 1),
+                (-1, 999_999_999),
+                (i64::MIN, 0),
+            ] {
+                let mut changed = original.clone();
+                changed[index].modified_seconds = seconds;
+                changed[index].modified_nanoseconds = nanoseconds;
+                if entry.directory {
+                    assert_eq!(base, key(&debug, &changed));
+                } else {
+                    assert_ne!(base, key(&debug, &changed), "{}", entry.virtual_path);
+                }
+                assert_eq!(key(&no_debug, &original), key(&no_debug, &changed));
+            }
+        }
+        command.push("-g0".into());
+        let disabled = plan_native_compile(NativeCompileRequest {
+            argv: &command,
+            cwd: CWD,
+            env: &env(),
+        })
+        .unwrap();
+        assert!(!disabled.debug_info);
+        let mut changed = original.clone();
+        for entry in &mut changed {
+            entry.modified_seconds = -1;
+            entry.modified_nanoseconds = 999_999_999;
+        }
+        assert_eq!(key(&disabled, &original), key(&disabled, &changed));
+        assert_ne!(base, key(&disabled, &original));
+        assert_ne!(key(&no_debug, &original), key(&disabled, &original));
+    }
+
+    #[test]
+    fn debug_working_directory_cannot_depend_on_an_unretained_pwd_alias() {
+        for compiler in ["gcc", "g++", "clang", "clang++"] {
+            let mut command = args();
+            command[0] = format!("/__rabs/toolchain/bin/{compiler}");
+            if compiler.ends_with("++") {
+                command.push("-nostdinc++".into());
+            }
+            command.push("-g".into());
+            for pwd in ["", CWD] {
+                let mut environment = env();
+                environment.push(("PWD".into(), pwd.into()));
+                let plan = plan_native_compile(NativeCompileRequest {
+                    argv: &command,
+                    cwd: CWD,
+                    env: &environment,
+                })
+                .unwrap();
+                assert!(
+                    plan.env
+                        .iter()
+                        .any(|(name, value)| name == "PWD" && value == pwd)
+                );
+            }
+            for pwd in ["/__rabs/workspace", "/proc/self/cwd", "/outside/alias", "."] {
+                let mut environment = env();
+                environment.push(("PWD".into(), pwd.into()));
+                assert!(
+                    matches!(
+                        plan_native_compile(NativeCompileRequest {
+                            argv: &command,
+                            cwd: CWD,
+                            env: &environment,
+                        }),
+                        Err(NativeCompileRefusal::Environment(_))
+                    ),
+                    "unclosed debug PWD admitted: {pwd}"
+                );
+            }
+            command.push("-g0".into());
+            let mut environment = env();
+            environment.push(("PWD".into(), "/outside/alias".into()));
+            assert!(
+                !plan_native_compile(NativeCompileRequest {
+                    argv: &command,
+                    cwd: CWD,
+                    env: &environment,
+                })
+                .unwrap()
+                .debug_info
+            );
+        }
+    }
+
+    #[test]
+    fn metadata_requires_exact_input_coverage_types_permissions_and_valid_timestamps() {
+        let plan = planned();
+        let inputs = inputs();
+        let original = metadata(&inputs);
+        let base = native_compile_metadata(&plan, &inputs, &original).unwrap();
+        let mut reordered = original.clone();
+        reordered.reverse();
+        assert_eq!(
+            base,
+            native_compile_metadata(&plan, &inputs, &reordered).unwrap()
+        );
+        let mut corruptions = Vec::new();
+        let mut changed = original.clone();
+        changed.pop();
+        corruptions.push(changed);
+        let mut changed = original.clone();
+        changed.push(changed[0].clone());
+        corruptions.push(changed);
+        let mut changed = original.clone();
+        changed[1] = changed[0].clone();
+        corruptions.push(changed);
+        let mut changed = original.clone();
+        changed[0].virtual_path = format!("{CWD}/unobserved.h");
+        corruptions.push(changed);
+        let mut changed = original.clone();
+        changed[0].directory = true;
+        corruptions.push(changed);
+        let mut changed = original.clone();
+        changed[0].mode = 0o755;
+        corruptions.push(changed);
+        let mut changed = original.clone();
+        changed[0].mode = 0o10_644;
+        corruptions.push(changed);
+        let mut changed = original.clone();
+        changed[0].modified_nanoseconds = 1_000_000_000;
+        corruptions.push(changed);
+        for changed in corruptions {
+            assert!(native_compile_metadata(&plan, &inputs, &changed).is_err());
+            assert!(
+                native_compile_key(
+                    &plan,
+                    &inputs,
+                    &negatives(),
+                    &compute(DOMAIN_NATIVE_COMPILE_TOOLCHAIN, b"sdk"),
+                    &compute("rabs.native-compile.test-runtime.v1", b"runtime"),
+                    &changed,
+                )
+                .is_err(),
+                "the serving key cannot accept incomplete metadata"
+            );
+        }
+        let mut changed = original;
+        changed[0].mode = 0o600;
+        assert_ne!(
+            base,
+            native_compile_metadata(&plan, &inputs, &changed).unwrap()
+        );
+    }
+
+    #[test]
     fn refuses_open_ended_flags_side_effects_and_ambiguous_command_shapes() {
         for flag in [
             "-M",
@@ -1291,10 +1680,12 @@ mod tests {
             "-fmodules",
             "-fmodules-ts",
             "-fplugin=plugin.so",
-            "-g",
-            "-g1",
-            "-g3",
-            "-gdwarf-5",
+            "-gsplit-dwarf",
+            "-gsplit-dwarf=single",
+            "-gmodules",
+            "-gcodeview",
+            "-gdwarf-6",
+            "-g4",
             "-gline-tables-only",
             "-DSTAMP=__TIMESTAMP__",
             "-DSTAMP=__TIME##STAMP__",
@@ -1662,22 +2053,19 @@ mod tests {
     #[test]
     fn retained_metadata_and_runtime_are_separately_bound_to_the_key() {
         let plan = planned();
-        let key = |sdk: &TypedDigest, runtime: &TypedDigest, metadata: &TypedDigest| {
-            native_compile_key(&plan, &inputs(), &negatives(), sdk, runtime, metadata)
-        };
+        let key =
+            |sdk: &TypedDigest, runtime: &TypedDigest, metadata: &[NativeCompileInputMetadata]| {
+                native_compile_key(&plan, &inputs(), &negatives(), sdk, runtime, metadata)
+            };
         let sdk = compute(DOMAIN_NATIVE_COMPILE_TOOLCHAIN, b"sdk");
         let runtime = compute("rabs.native-compile.test-runtime.v1", b"runtime");
-        let metadata = compute(DOMAIN_NATIVE_COMPILE_METADATA, b"regular mode 0644");
+        let metadata = metadata(&inputs());
         let base = key(&sdk, &runtime, &metadata).unwrap();
+        let mut changed = metadata.clone();
+        changed[0].mode = 0o600;
         assert_ne!(
             base.action_key,
-            key(
-                &sdk,
-                &runtime,
-                &compute(DOMAIN_NATIVE_COMPILE_METADATA, b"regular mode 0755")
-            )
-            .unwrap()
-            .action_key
+            key(&sdk, &runtime, &changed).unwrap().action_key
         );
         assert_ne!(
             base.action_key,
@@ -1686,14 +2074,7 @@ mod tests {
                 .action_key
         );
         assert!(key(&compute("rabs.wrong-sdk.v1", b"sdk"), &runtime, &metadata).is_err());
-        assert!(
-            key(
-                &sdk,
-                &runtime,
-                &compute("rabs.wrong-metadata.v1", b"regular mode 0644")
-            )
-            .is_err()
-        );
+        assert!(key(&sdk, &runtime, &[]).is_err());
         let mut forged = base.descriptor;
         forged.sandbox_semantic_policy = compute(
             "rabs.native-compile.isolation.v1",

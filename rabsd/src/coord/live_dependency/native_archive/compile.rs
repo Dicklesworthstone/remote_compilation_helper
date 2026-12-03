@@ -4,11 +4,13 @@
 //! copied, including empty directories; missing roots and exact membership are
 //! revalidated before publication and installation. The admitted source syntax
 //! cannot manufacture paths, inspect timestamps, or issue assembler file reads.
+//! Debug modes additionally bind captured file modification times to remain
+//! conservative across the supported captured compiler SDKs.
 
 use super::*;
 use rabs_key::native_compile::source::{literal_includes, reject_indirect_tokens};
 use rabs_key::native_compile::{
-    DOMAIN_NATIVE_COMPILE_METADATA, DOMAIN_NATIVE_COMPILE_TOOLCHAIN, NativeCompilePlan,
+    DOMAIN_NATIVE_COMPILE_TOOLCHAIN, NativeCompileInputMetadata, NativeCompilePlan,
     native_compile_key,
 };
 use rabs_protocol::input_evidence::{
@@ -39,6 +41,7 @@ pub(super) struct CompileInventory {
     pub(super) plan: NativeCompilePlan,
     directories: Vec<DirectoryGeneration>,
     missing: Vec<String>,
+    metadata: Vec<NativeCompileInputMetadata>,
 }
 
 impl CompileInventory {
@@ -47,6 +50,35 @@ impl CompileInventory {
             .iter()
             .map(|entry| entry.visible.clone())
             .collect()
+    }
+
+    pub(super) fn verify_private_input(
+        &self,
+        visible: &Path,
+        observed: &std::fs::Metadata,
+    ) -> Result<(), String> {
+        let visible = visible
+            .to_str()
+            .ok_or_else(|| error("non-Unicode private compiler input"))?;
+        let index = self
+            .metadata
+            .binary_search_by(|entry| entry.virtual_path.as_str().cmp(visible))
+            .map_err(|_| error("private compiler input has no captured metadata"))?;
+        let expected = &self.metadata[index];
+        if expected.directory || !observed.is_file() || observed.mode() & 0o777 != expected.mode {
+            return Err(error(
+                "private compiler input mode differs from captured metadata",
+            ));
+        }
+        if self.plan.debug_info
+            && (observed.mtime() != expected.modified_seconds
+                || observed.mtime_nsec() != i64::from(expected.modified_nanoseconds))
+        {
+            return Err(error(
+                "private compiler input modification time differs from captured metadata",
+            ));
+        }
+        Ok(())
     }
 
     pub(super) fn verify(
@@ -268,11 +300,11 @@ impl PreparedArchive {
             plan: plan.clone(),
             directories: Vec::new(),
             missing: Vec::new(),
+            metadata: Vec::new(),
         };
         let mut generations = Vec::new();
         let mut input_backings = Vec::new();
         let mut files = BTreeMap::new();
-        let mut modes = BTreeMap::new();
         let mut seen = BTreeSet::new();
         let mut todo = plan.include_roots.clone();
         let mut total = 0_u64;
@@ -309,10 +341,13 @@ impl PreparedArchive {
                     "existing output or precompiled header in compiler inventory",
                 ));
             }
-            modes.insert(
-                visible.clone(),
-                (metadata.is_dir(), metadata.mode() & 0o777),
-            );
+            inventory.metadata.push(NativeCompileInputMetadata {
+                virtual_path: visible.clone(),
+                directory: metadata.is_dir(),
+                mode: metadata.mode() & 0o777,
+                modified_seconds: metadata.mtime(),
+                modified_nanoseconds: u32::try_from(metadata.mtime_nsec()).map_err(error)?,
+            });
             if metadata.is_dir() {
                 let entries = directory_entries(&physical)?;
                 std::fs::create_dir_all(&destination).map_err(error)?;
@@ -392,6 +427,9 @@ impl PreparedArchive {
                 .as_bytes()
                 .cmp(right.virtual_path.as_bytes())
         });
+        inventory
+            .metadata
+            .sort_by(|left, right| left.virtual_path.cmp(&right.virtual_path));
         let mappings = COMPILE_ROOTS
             .iter()
             .filter(|(root, _)| roots.contains_key(*root))
@@ -425,17 +463,15 @@ impl PreparedArchive {
             .u64(image.identity().files)
             .u64(image.identity().bytes);
         let toolchain = compute(DOMAIN_NATIVE_COMPILE_TOOLCHAIN, &identity.finish());
-        let mut metadata = rabs_key::canonical::CanonicalEncoder::new();
-        metadata.bytes(b"literal-include-spliced-time-independent-source-v2");
-        for (path, (directory, mode)) in modes {
-            metadata
-                .bytes(path.as_bytes())
-                .u64(u64::from(directory))
-                .u64(u64::from(mode));
-        }
-        let metadata = compute(DOMAIN_NATIVE_COMPILE_METADATA, &metadata.finish());
-        let key = native_compile_key(&plan, &inputs, &negatives, &toolchain, &runtime, &metadata)
-            .map_err(error)?;
+        let key = native_compile_key(
+            &plan,
+            &inputs,
+            &negatives,
+            &toolchain,
+            &runtime,
+            &inventory.metadata,
+        )
+        .map_err(error)?;
         let common_plan = NativeArchivePlan {
             tool: plan.tool,
             argv: plan.argv,
@@ -480,6 +516,7 @@ impl PreparedArchive {
             compile: Some(inventory),
         };
         prepared.verify(true)?;
+        prepared.verify_private_inputs()?;
         checkpoint(stopped)?;
         Ok(prepared)
     }
@@ -600,9 +637,22 @@ mod tests {
         }
 
         fn prepared(&self) -> Arc<PreparedArchive> {
+            self.prepared_with_flags(&[])
+        }
+
+        fn prepared_with_flags(&self, flags: &[&str]) -> Arc<PreparedArchive> {
+            let original = self.plan();
+            let mut argv = original.argv.clone();
+            argv.extend(flags.iter().map(|flag| (*flag).to_owned()));
+            let plan = plan_native_compile(NativeCompileRequest {
+                argv: &argv,
+                cwd: &original.cwd,
+                env: &original.env,
+            })
+            .unwrap();
             Arc::new(
                 PreparedArchive::prepare_compile(
-                    self.plan(),
+                    plan,
                     Arc::clone(&self.paths),
                     &AtomicBool::new(false),
                     Arc::new(AtomicBool::new(false)),
@@ -877,6 +927,140 @@ mod tests {
         assert!(second.verify(true).is_err());
         fixture.write("/__rabs/workspace/extra.h", b"#define EXTRA 1\n");
         assert!(second.verify(false).is_err());
+    }
+
+    #[test]
+    fn native_compile_debug_keys_bind_file_times_but_ignore_directory_times() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let fixture = InventoryFixture::new();
+        let source = std::fs::File::open(fixture.path(SOURCE)).unwrap();
+        let header =
+            std::fs::File::open(fixture.path("/__rabs/workspace/include/value.h")).unwrap();
+        source
+            .set_modified(UNIX_EPOCH + Duration::new(1234, 1))
+            .unwrap();
+        header
+            .set_modified(UNIX_EPOCH - Duration::new(4, 3))
+            .unwrap();
+        let first = fixture.prepared_with_flags(&["-g", "-gdwarf-4"]);
+        assert!(first.compile.as_ref().unwrap().plan.debug_info);
+        assert!(first.verify_private_inputs().is_ok());
+
+        // Even subsecond changes are part of conservative debug metadata.
+        // The original generations remain independently fenced.
+        source
+            .set_modified(UNIX_EPOCH + Duration::new(1234, 2))
+            .unwrap();
+        assert!(first.verify(true).is_err());
+        let source_changed = fixture.prepared_with_flags(&["-g", "-gdwarf-4"]);
+        assert_ne!(first.key.action_key, source_changed.key.action_key);
+
+        header
+            .set_modified(UNIX_EPOCH - Duration::new(3, 3))
+            .unwrap();
+        assert!(source_changed.verify(true).is_err());
+        let header_changed = fixture.prepared_with_flags(&["-g", "-gdwarf-4"]);
+        assert_ne!(source_changed.key.action_key, header_changed.key.action_key);
+        assert!(header_changed.verify_private_inputs().is_ok());
+
+        std::fs::File::open(fixture.path("/__rabs/workspace/include"))
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::new(5678, 9))
+            .unwrap();
+        assert!(header_changed.verify(true).is_ok());
+        assert_eq!(
+            header_changed.key.action_key,
+            fixture
+                .prepared_with_flags(&["-g", "-gdwarf-4"])
+                .key
+                .action_key,
+            "directory timestamps do not enter debug metadata"
+        );
+    }
+
+    #[test]
+    fn native_compile_final_g0_keeps_source_and_header_times_neutral() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let fixture = InventoryFixture::new();
+        let flags = ["-gdwarf-5", "-g0"];
+        let first = fixture.prepared_with_flags(&flags);
+        assert!(!first.compile.as_ref().unwrap().plan.debug_info);
+        for visible in [SOURCE, "/__rabs/workspace/include/value.h"] {
+            std::fs::File::open(fixture.path(visible))
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::new(4321, 5))
+                .unwrap();
+        }
+        assert!(first.verify(true).is_err());
+        let second = fixture.prepared_with_flags(&flags);
+        assert_eq!(first.key.action_key, second.key.action_key);
+
+        // A no-debug private view still checks bytes and modes; a different
+        // modification time has no semantic authority in this source profile.
+        let backing = second
+            .input_backings
+            .iter()
+            .find(|bind| bind.visible == Path::new(SOURCE))
+            .unwrap();
+        std::fs::File::open(&backing.backing)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::new(5678, 9))
+            .unwrap();
+        assert!(second.verify_private_inputs().is_ok());
+    }
+
+    #[test]
+    fn native_compile_private_debug_file_times_cannot_differ_from_keyed_facts() {
+        use std::time::Duration;
+
+        let fixture = InventoryFixture::new();
+        for visible in [SOURCE, "/__rabs/workspace/include/value.h"] {
+            let prepared = fixture.prepared_with_flags(&["-g0", "-gdwarf-5"]);
+            assert!(prepared.compile.as_ref().unwrap().plan.debug_info);
+            assert!(prepared.verify_private_inputs().is_ok());
+            let backing = prepared
+                .input_backings
+                .iter()
+                .find(|bind| bind.visible == Path::new(visible))
+                .unwrap();
+            let file = std::fs::File::open(&backing.backing).unwrap();
+            let original = file.metadata().unwrap().modified().unwrap();
+            file.set_modified(original + Duration::from_nanos(1))
+                .unwrap();
+            assert!(
+                prepared.verify(true).is_ok(),
+                "source generation was unchanged"
+            );
+            let reason = prepared.verify_private_inputs().unwrap_err();
+            assert!(reason.contains("modification time"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn native_compile_private_modes_are_verified_beyond_the_executable_bit() {
+        let fixture = InventoryFixture::new();
+        for flags in [vec![], vec!["-g"]] {
+            let prepared = fixture.prepared_with_flags(&flags);
+            let backing = prepared
+                .input_backings
+                .iter()
+                .find(|bind| bind.visible == Path::new(SOURCE))
+                .unwrap();
+            let permissions = std::fs::metadata(&backing.backing).unwrap().mode() & 0o777;
+            std::fs::set_permissions(
+                &backing.backing,
+                std::fs::Permissions::from_mode(permissions ^ 0o020),
+            )
+            .unwrap();
+            assert!(
+                prepared.verify(true).is_ok(),
+                "source generation was unchanged"
+            );
+            let reason = prepared.verify_private_inputs().unwrap_err();
+            assert!(reason.contains("mode differs"), "{reason}");
+        }
     }
 
     #[test]

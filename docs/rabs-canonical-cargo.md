@@ -2039,9 +2039,8 @@ Canonical profiles can select captured C and C++ compilers independently:
   "LC_ALL": "C",
   "LANG": "C",
   "SOURCE_DATE_EPOCH": "1700000000",
-  "CRATE_CC_NO_DEFAULTS": "1",
-  "CFLAGS": "--no-default-config -fintegrated-as -nostdinc -O2 -fPIC -g0",
-  "CXXFLAGS": "--no-default-config -fintegrated-as -nostdinc -nostdinc++ -O2 -fPIC -g0 -std=c++17"
+  "CFLAGS": "--no-default-config -fintegrated-as -nostdinc",
+  "CXXFLAGS": "--no-default-config -fintegrated-as -nostdinc -nostdinc++ -std=c++17"
 }
 ```
 
@@ -2062,13 +2061,15 @@ wrapper intercepts them. Cargo-added loader paths are accepted only with fresh
 observations that the non-SDK directories contain no possible dynamic-loader
 inputs, and those observations are rechecked before serving or publication.
 
-`CRATE_CC_NO_DEFAULTS=1` is the explicit `cc-rs` option for supplying the desired
-compiler flags yourself. It avoids automatic target and debug flags outside
-this initial profile. Build scripts that construct compiler commands directly
-must supply the admitted arguments themselves; `CFLAGS` is not automatically
-added to every arbitrary process. Add any required include roots explicitly
-with `-I`, `-isystem` or `-iquote` under the captured workspace, Cargo home,
-target or SDK. Implicit host and standard-library include searches are disabled.
+Ordinary `cc-rs` optimization, section, frame-pointer, Linux target and embedded
+DWARF debug flags are supported within the bounded profile below. The example
+keeps those defaults; `CRATE_CC_NO_DEFAULTS=1` remains available when a project
+wants to supply all flags itself. Build scripts that construct compiler commands
+directly must supply the admitted arguments themselves; `CFLAGS` is not
+automatically added to every arbitrary process. Add any required include roots
+explicitly with `-I`, `-isystem` or `-iquote` under the captured workspace, Cargo
+home, target or SDK. Implicit host and standard-library include searches are
+disabled.
 
 The first served compiler profile supports captured `clang` and `clang++`, one
 C or C++ translation unit, an explicit `-c`, and one initially absent `.o` below
@@ -2089,6 +2090,23 @@ empty directories and missing search roots. A successful depfile alone never
 establishes header closure. Inventories are bounded to 4096 entries and 64 MiB;
 the object is bounded to 256 MiB.
 
+Embedded debug information supports `-g`, `-g1` through `-g3`, `-ggdb` and its
+numbered levels, `-gdwarf-2` through `-gdwarf-5`, and Clang's
+`-gline-tables-only` and `-gline-directives-only`. The final debug flag determines
+whether debug metadata is active: `-g0` and `-ggdb0` disable it, and a later
+supported debug flag enables it again. Every flag and its original order remain
+in the key. For debug actions, a supplied nonempty `PWD` must exactly equal the
+canonical working directory; an arbitrary alias can otherwise change the path
+embedded in debug information based on an uncaptured filesystem lookup.
+
+The key requires metadata for every retained file and directory. It binds
+their presented permission bits and, conservatively for debug actions, each
+file's signed modification seconds and nanoseconds. Retained copies must match
+those facts as well as the keyed bytes. Directory timestamps remain irrelevant;
+no-debug compilations also retain timestamp-neutral reuse under the bounded
+source policy. Timestamp binding protects captured compiler variants and does
+not imply that every supported compiler writes timestamps into its objects.
+
 Before publishing a cold result, the coordinator independently executes the
 exact captured compiler with retained source, SDK and runtime bytes in the
 closed compiler namespace. It compares the complete ordinary non-LTO ELF
@@ -2099,7 +2117,7 @@ invocation. Native compiler actions have their own qualification and quarantine
 class, separate from Rust compilation and archive construction.
 
 Unsupported invocations execute the original compiler. These include GCC/G++
-serving, debug information, modules, PCH, LTO, response files, compiler plugins,
+serving, split debug files, debug modules, CodeView, PCH, LTO, response files, compiler plugins,
 implicit driver configuration, diagnostics files, auxiliary outputs, inline
 assembly, target-specific attributes, dynamic includes and timestamp-observing
 source. Header or macro changes and newly appearing earlier include candidates
