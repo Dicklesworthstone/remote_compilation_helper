@@ -137,34 +137,64 @@ check_rabs_archive() {
         return 1
     fi
 
-    local list_out
-    if ! list_out="$(tar -tzvf "$archive" 2>/dev/null)"; then
+    local names_out list_out
+    if ! names_out="$(tar -tzf "$archive" 2>/dev/null)" || ! list_out="$(tar -tzvf "$archive" 2>/dev/null)"; then
         echo "RCH-GATE-RABS-ARCHIVE: failed to list tar.gz archive: $archive" >&2
         return 1
     fi
 
-    # Reject non-regular entries, duplicates, non-flat paths, or unexpected names.
-    local -A seen=()
+    # Reject non-regular entries, duplicates, non-flat paths, non-executable
+    # RABS binaries, or unexpected member names (matching rabs-install).
+    local -a member_names=() member_modes=()
     local line mode name
+    while IFS= read -r name; do
+        [[ -z "$name" ]] && continue
+        member_names+=("$name")
+    done <<<"$names_out"
     while IFS= read -r line; do
         [[ -z "$line" ]] && continue
         mode="${line%% *}"
-        # Last whitespace-separated field is member path (links also contain " -> ").
         if [[ "$mode" != -* ]]; then
             echo "RCH-GATE-RABS-ARCHIVE: non-regular tar entry rejected: $line" >&2
             return 1
         fi
-        name="${line##* }"
-        if [[ "$name" == */* || "$name" == "." || "$name" == ".." ]]; then
-            echo "RCH-GATE-RABS-ARCHIVE: non-flat tar member path rejected: $name" >&2
+        member_modes+=("$mode")
+    done <<<"$list_out"
+
+    if [[ "${#member_names[@]}" -ne "${#member_modes[@]}" ]]; then
+        echo "RCH-GATE-RABS-ARCHIVE: tar listing mismatch (names=${#member_names[@]}, entries=${#member_modes[@]})" >&2
+        return 1
+    fi
+
+    local -A seen=()
+    local idx
+    for (( idx=0; idx < ${#member_names[@]}; idx++ )); do
+        name="${member_names[$idx]}"
+        mode="${member_modes[$idx]}"
+        if [[ "$name" == */* || "$name" == "." || "$name" == ".." || "$name" == *[[:space:]]* ]]; then
+            echo "RCH-GATE-RABS-ARCHIVE: non-flat or unsafe tar member path rejected: $name" >&2
             return 1
         fi
         if [[ -n "${seen[$name]+x}" ]]; then
             echo "RCH-GATE-RABS-ARCHIVE: duplicate tar member rejected: $name" >&2
             return 1
         fi
+        case "$name" in
+            cargo-rabs|rabs-wrap|rabsd|rabs-wkr|rabs-cargo-root|rabs-delivery-cas|rabs-recover|rabs-cargo|rabs-install)
+                if [[ "${mode:1:9}" != *x* ]]; then
+                    echo "RCH-GATE-RABS-ARCHIVE: RABS binary is not executable in tar header: $name ($mode)" >&2
+                    return 1
+                fi
+                ;;
+            rch|rchd|rch-wkr|install-rabs)
+                ;;
+            *)
+                echo "RCH-GATE-RABS-ARCHIVE: unexpected tar member rejected: $name" >&2
+                return 1
+                ;;
+        esac
         seen["$name"]=1
-    done <<<"$list_out"
+    done
 
     local tool
     for tool in "${RABS_ALL_TOOLS[@]}"; do
@@ -534,6 +564,26 @@ run_self_test() {
         else
             echo "  self-test[11] panic=abort wrapper fails ......... OK"
         fi
+    fi
+
+    # 12) unexpected extra member alongside the 9 tools fails closed
+    _make_fake_elf "$rabs_dir/rabs-wrap" '\x3e' '\x00'
+    _make_fake_elf "$rabs_dir/unexpected-extra" '\x3e' '\x00'
+    tar -czf "$tmp/rabs-extra.tar.gz" -C "$rabs_dir" "${RABS_ALL_TOOLS[@]}" unexpected-extra
+    if check_rabs_archive "$tmp/rabs-extra.tar.gz" x86_64-unknown-linux-gnu 1 >/dev/null 2>&1; then
+        echo "  self-test[12] unexpected tar member fails ....... FAIL" >&2; fails=1
+    else
+        echo "  self-test[12] unexpected tar member fails ....... OK"
+    fi
+    rm -f "$rabs_dir/unexpected-extra"
+
+    # 13) non-executable RABS binary in tar header fails closed
+    chmod 644 "$rabs_dir/rabs-wrap"
+    tar -czf "$tmp/rabs-nonexec.tar.gz" -C "$rabs_dir" "${RABS_ALL_TOOLS[@]}"
+    if check_rabs_archive "$tmp/rabs-nonexec.tar.gz" x86_64-unknown-linux-gnu 1 >/dev/null 2>&1; then
+        echo "  self-test[13] non-executable RABS binary fails .. FAIL" >&2; fails=1
+    else
+        echo "  self-test[13] non-executable RABS binary fails .. OK"
     fi
 
     if [[ "$fails" -ne 0 ]]; then
