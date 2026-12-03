@@ -247,16 +247,28 @@ pub struct OwnedProcessGroup {
     // Read/write the pipes directly, but reap only through Self::wait so an
     // unexpected leader exit cannot orphan a proxy before group cleanup.
     pub(crate) child: tokio::process::Child,
+    // Install and retain the caught disposition before spawning. An inherited
+    // SIG_IGN/SA_NOCLDWAIT would otherwise auto-reap the leader and invalidate
+    // the unreaped PID that pins our authority to signal its process group.
+    child_exits: Option<tokio::signal::unix::Signal>,
 }
 
 impl OwnedProcessGroup {
     /// Spawn a foreground child in its own process group, owned until reaped.
     ///
     /// # Errors
-    /// Returns the underlying process-spawn error.
+    /// Returns an error if child-signal registration or process spawning fails.
     pub fn spawn(command: &mut tokio::process::Command) -> std::io::Result<Self> {
+        // Tokio's pidfd child backend does not install a SIGCHLD handler, and
+        // its fallback registers only after spawn. Neither protects a fast
+        // child from an inherited auto-reaping disposition. Fail before spawn
+        // if we cannot establish the explicit-wait ownership invariant.
+        let child_exits = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())?;
         let child = command.process_group(0).kill_on_drop(true).spawn()?;
-        Ok(Self { child })
+        Ok(Self {
+            child,
+            child_exits: Some(child_exits),
+        })
     }
 
     /// Take the child's input pipe without exposing its reaping operations.
@@ -304,8 +316,8 @@ impl OwnedProcessGroup {
     pub async fn wait(&mut self) -> std::io::Result<ExitStatus> {
         // Inspect exit without reaping, then stop remaining group members
         // while the leader's unreaped PID still prevents reuse. SIGCHLD is
-        // only a readiness hint: subscribe before checking to avoid losing a
-        // fast exit, and recheck after unrelated/coalesced child signals. A
+        // only a readiness hint: the receiver was registered before spawn,
+        // and we recheck after unrelated/coalesced child signals. A
         // caller can also inherit a blocked signal mask, so periodically
         // inspect the kernel state even when no notification reaches Tokio.
         // rustix exposes waitid on Linux/macOS and the other Unix targets
@@ -320,18 +332,6 @@ impl OwnedProcessGroup {
         if let Some(pid) = self.unreaped_pid() {
             use rustix::process::{WaitId, WaitIdOptions, waitid};
             const EXIT_RECHECK_INTERVAL: Duration = Duration::from_millis(100);
-            let mut exits = match tokio::signal::unix::signal(
-                tokio::signal::unix::SignalKind::child(),
-            ) {
-                Ok(exits) => Some(exits),
-                Err(error) => {
-                    debug!(
-                        %error,
-                        "SSH child signal notification unavailable; inspecting exit periodically"
-                    );
-                    None
-                }
-            };
             loop {
                 match waitid(
                     WaitId::Pid(pid),
@@ -344,7 +344,7 @@ impl OwnedProcessGroup {
                     Ok(None) => {
                         tokio::select! {
                             notification = async {
-                                match exits.as_mut() {
+                                match self.child_exits.as_mut() {
                                     Some(exits) => exits.recv().await,
                                     None => std::future::pending().await,
                                 }
@@ -352,7 +352,7 @@ impl OwnedProcessGroup {
                                 if notification.is_none() {
                                     // Disable a closed receiver so it cannot
                                     // spin and starve the periodic inspection.
-                                    exits = None;
+                                    self.child_exits = None;
                                 }
                             }
                             () = tokio::time::sleep(EXIT_RECHECK_INTERVAL) => {}
@@ -456,7 +456,10 @@ enum ControlCaptureOwnership {
 
 enum CapturedControlProcess {
     ProcessGroup(OwnedProcessGroup),
-    InheritedGroup(tokio::process::Child),
+    InheritedGroup {
+        child: tokio::process::Child,
+        _child_exits: tokio::signal::unix::Signal,
+    },
 }
 
 impl CapturedControlProcess {
@@ -468,27 +471,36 @@ impl CapturedControlProcess {
             ControlCaptureOwnership::ProcessGroup => {
                 OwnedProcessGroup::spawn(command).map(Self::ProcessGroup)
             }
-            ControlCaptureOwnership::InheritedGroup => command
-                // Explicitly replace any earlier command-builder group setting.
-                // No cleanup path may signal this shared group.
-                .process_group(rustix::process::getpgrp().as_raw_nonzero().get())
-                .kill_on_drop(true)
-                .spawn()
-                .map(Self::InheritedGroup),
+            ControlCaptureOwnership::InheritedGroup => {
+                // This branch bypasses OwnedProcessGroup but still requires
+                // explicit reaping: install before spawn, not after pipe EOF.
+                let child_exits =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())?;
+                let child = command
+                    // Explicitly replace any earlier command-builder group setting.
+                    // No cleanup path may signal this shared group.
+                    .process_group(rustix::process::getpgrp().as_raw_nonzero().get())
+                    .kill_on_drop(true)
+                    .spawn()?;
+                Ok(Self::InheritedGroup {
+                    child,
+                    _child_exits: child_exits,
+                })
+            }
         }
     }
 
     fn child(&mut self) -> &mut tokio::process::Child {
         match self {
             Self::ProcessGroup(process) => &mut process.child,
-            Self::InheritedGroup(child) => child,
+            Self::InheritedGroup { child, .. } => child,
         }
     }
 
     async fn wait(&mut self) -> std::io::Result<ExitStatus> {
         match self {
             Self::ProcessGroup(process) => process.wait().await,
-            Self::InheritedGroup(child) => loop {
+            Self::InheritedGroup { child, .. } => loop {
                 // Do not rely solely on SIGCHLD notification: the caller may
                 // inherit a blocked mask. Pipes already reached natural EOF,
                 // so reaping this exact child cannot hide a partial response.
@@ -6694,6 +6706,267 @@ exit 37
     #[tokio::test]
     async fn owned_process_group_wait_can_resume_with_blocked_sigchld() {
         run_blocked_sigchld_fixture("resume").await;
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn run_ignored_sigchld_fixture(mode: &str) {
+        // Only this disposable test process inherits SIG_IGN. Exec preserves
+        // ignored dispositions, and no shared test-runner handler is changed.
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .args([
+                "-c",
+                "trap '' CHLD; exec \"$@\"",
+                "rch-ignored-child-signal",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "ssh::ssh_connection_tests::owned_process_group_ignored_sigchld_child",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("RCH_TEST_IGNORED_SIGCHLD_MODE", mode)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(20), command.output())
+            .await
+            .expect("isolated ignored-SIGCHLD fixture must finish")
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "ignored-SIGCHLD {mode} fixture failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("ignored-sigchld-verified"),
+            "the exact helper must run, not an empty filtered test suite"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn owned_process_group_reaps_with_ignored_sigchld() {
+        run_ignored_sigchld_fixture("exit").await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn owned_process_group_cancellation_reaps_with_ignored_sigchld() {
+        run_ignored_sigchld_fixture("cancel").await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn owned_process_group_drop_reaps_with_ignored_sigchld() {
+        run_ignored_sigchld_fixture("drop").await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn inherited_group_capture_reaps_with_ignored_sigchld() {
+        for mode in ["capture-success", "capture-failure", "capture-signal"] {
+            run_ignored_sigchld_fixture(mode).await;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "invoked in an isolated process by the ignored-SIGCHLD tests"]
+    async fn owned_process_group_ignored_sigchld_child() {
+        use std::os::unix::process::ExitStatusExt;
+        use tokio::io::AsyncWriteExt;
+
+        fn child_signal_mask(field: &str) -> u64 {
+            let status = std::fs::read_to_string("/proc/thread-self/status").unwrap();
+            let mask = status
+                .lines()
+                .find_map(|line| line.strip_prefix(field))
+                .unwrap();
+            u64::from_str_radix(mask.trim(), 16).unwrap()
+                & (1_u64 << (rustix::process::Signal::CHILD.as_raw() - 1))
+        }
+
+        fn alive(pid: u32) -> bool {
+            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Ok(stat) => !matches!(
+                    stat.rsplit_once(") ")
+                        .and_then(|(_, fields)| fields.chars().next()),
+                    Some('Z' | 'X')
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => panic!("inspect owned fixture process {pid}: {error}"),
+            }
+        }
+
+        let mode = std::env::var("RCH_TEST_IGNORED_SIGCHLD_MODE").unwrap();
+        assert_ne!(
+            child_signal_mask("SigIgn:"),
+            0,
+            "inherit explicit SIGCHLD ignore"
+        );
+        let original_mask = child_signal_mask("SigBlk:");
+        if let Some(outcome) = mode.strip_prefix("capture-") {
+            let mut command = tokio::process::Command::new("sh");
+            command.args([
+                "-c",
+                "printf 'complete receipt\\n'; printf 'diagnostic\\n' >&2; case $1 in success) exit 0;; failure) exit 37;; signal) kill -TERM \"$$\";; *) exit 99;; esac",
+                "rch-inherited-capture",
+                outcome,
+            ]);
+            let output = capture_supervised_output_inherited_group(
+                &mut command,
+                None,
+                128,
+                128,
+                Instant::now() + Duration::from_secs(3),
+            )
+            .await
+            .expect("pipe EOF must not lose the auto-reaped supervisor's exit status");
+            match outcome {
+                "success" => assert!(output.status.success()),
+                "failure" => assert_eq!(output.status.code(), Some(37)),
+                "signal" => assert_eq!(output.status.signal(), Some(15)),
+                _ => panic!("unknown capture outcome"),
+            }
+            assert_eq!(output.stdout, b"complete receipt\n");
+            assert_eq!(output.stderr, b"diagnostic\n");
+            assert_eq!(child_signal_mask("SigBlk:"), original_mask);
+            println!("ignored-sigchld-verified {mode}");
+            return;
+        }
+
+        assert!(matches!(mode.as_str(), "exit" | "cancel" | "drop"));
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .args([
+                "-c",
+                "sleep 30 &\nprintf '%s\\n' \"$!\"\nIFS= read -r release\nprintf 'leader exited\\n'\nexit 37\n",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped());
+        let mut group = OwnedProcessGroup::spawn(&mut command).unwrap();
+        let leader = group.child.id().unwrap();
+        let mut input = group.take_stdin().unwrap();
+        let mut output = BufReader::new(group.take_stdout().unwrap());
+        let mut ready = String::new();
+        tokio::time::timeout(Duration::from_secs(3), output.read_line(&mut ready))
+            .await
+            .expect("owned descendant must announce its PID")
+            .unwrap();
+        let descendant = ready.trim().parse::<u32>().unwrap();
+        assert!(alive(leader) && alive(descendant));
+
+        let exact_process = |pid: u32| {
+            let pid = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+            rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).unwrap()
+        };
+        let mut exact_processes = vec![exact_process(leader), exact_process(descendant)];
+        // This separate group must survive every cleanup path below.
+        let mut unrelated_command = tokio::process::Command::new("sleep");
+        unrelated_command.arg("30");
+        let mut unrelated = OwnedProcessGroup::spawn(&mut unrelated_command).unwrap();
+        let unrelated_pid = unrelated.child.id().unwrap();
+        exact_processes.push(exact_process(unrelated_pid));
+        if mode == "cancel" {
+            group.start_kill().unwrap();
+        } else {
+            input.write_all(b"exit now\n").await.unwrap();
+        }
+
+        // Do not poll group.wait() yet: its old late handler installation
+        // would hide the spawn-time defect. The exited leader must remain
+        // waitable while its inherited output pipe is still held by a child.
+        let pid = rustix::process::Pid::from_raw(i32::try_from(leader).unwrap()).unwrap();
+        let inspected = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                use rustix::process::{WaitId, WaitIdOptions, waitid};
+                match waitid(
+                    WaitId::Pid(pid),
+                    WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG,
+                ) {
+                    Ok(Some(_)) => break Ok(()),
+                    Ok(None) | Err(rustix::io::Errno::INTR) => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Err(error) => break Err(error),
+                }
+            }
+        })
+        .await
+        .expect("leader must exit before the first owned wait");
+        if let Err(error) = inspected {
+            // A regression can invalidate the old owner's numeric PID. Do not
+            // exercise its unsafe Drop while reporting that failed invariant;
+            // the test retained exact kernel handles before releasing anyone.
+            std::mem::forget(group);
+            std::mem::forget(unrelated);
+            for process in &exact_processes {
+                let _ = rustix::process::pidfd_send_signal(process, rustix::process::Signal::KILL);
+            }
+            panic!("owned leader was auto-reaped before explicit wait: {error}");
+        }
+        if mode != "cancel" {
+            assert!(
+                alive(descendant),
+                "the descendant must still hold the output pipe"
+            );
+        }
+        if mode == "drop" {
+            drop(group);
+        } else {
+            let status = tokio::time::timeout(Duration::from_secs(3), group.wait())
+                .await
+                .expect("explicit wait must finish")
+                .unwrap();
+            if mode == "cancel" {
+                assert_eq!(
+                    status.signal(),
+                    Some(rustix::process::Signal::KILL.as_raw())
+                );
+            } else {
+                assert_eq!(status.code(), Some(37));
+            }
+            assert!(group.child.id().is_none(), "the leader must be reaped");
+            assert_eq!(
+                group.wait().await.unwrap(),
+                status,
+                "repeated wait is harmless"
+            );
+        }
+        let mut tail = String::new();
+        tokio::time::timeout(Duration::from_secs(3), output.read_to_string(&mut tail))
+            .await
+            .expect("cleanup must stop the pipe-holding descendant")
+            .unwrap();
+        assert_eq!(
+            tail,
+            if mode == "cancel" {
+                ""
+            } else {
+                "leader exited\n"
+            }
+        );
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while Path::new(&format!("/proc/{leader}")).exists() || alive(descendant) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("cleanup must reap the leader and stop its descendant");
+        assert!(
+            alive(unrelated_pid),
+            "cleanup must leave unrelated groups alone"
+        );
+        unrelated.start_kill().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), unrelated.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(child_signal_mask("SigBlk:"), original_mask);
+        println!("ignored-sigchld-verified {mode}");
     }
 
     #[cfg(target_os = "linux")]
