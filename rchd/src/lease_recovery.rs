@@ -948,7 +948,8 @@ impl RecoveryScan {
 }
 
 enum RecoveryEvent {
-    Completed(RecoveryCandidate, Result<RecoveryOutcome, String>),
+    // Boxed so one completion does not size every scan and tick event.
+    Completed(Box<RecoveryCandidate>, Result<RecoveryOutcome, String>),
     Scanned(Result<Vec<RecoveryCandidate>, tokio::task::JoinError>),
     ScanDue,
 }
@@ -966,7 +967,7 @@ async fn next_recovery_event(
             if !scan.task.is_empty() {
                 scan.completed.insert(candidate.wrapper_id.clone());
             }
-            RecoveryEvent::Completed(candidate, outcome)
+            RecoveryEvent::Completed(Box::new(candidate), outcome)
         }
         Some(result) = scan.task.join_next(), if !scan.task.is_empty() => {
             RecoveryEvent::Scanned(result)
@@ -1709,7 +1710,7 @@ mod tests {
             let wrapper = candidate.wrapper_id;
             let count = started.clone();
             let (entered, observing) = tokio::sync::oneshot::channel();
-            let (release, blocked) = std::sync::mpsc::channel();
+            let (release, blocked) = std::sync::mpsc::channel::<()>();
             releases.push(release);
             let mut read = Box::pin(reads.read_with(path.clone(), move || {
                 count.fetch_add(1, Ordering::SeqCst);
@@ -1793,7 +1794,7 @@ mod tests {
         let root = directory.path().to_owned();
         let wrapper = selected.wrapper_id.clone();
         let (entered, observing) = tokio::sync::oneshot::channel();
-        let (release, blocked) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
         let mut abandoned = Box::pin(reads.read_with(path.clone(), move || {
             let old = read_lease(&root, &wrapper);
             let _ = entered.send(());
@@ -1903,7 +1904,7 @@ mod tests {
         let root = directory.path().to_owned();
         let wrapper = slow.wrapper_id.clone();
         let (entered, observing) = tokio::sync::oneshot::channel();
-        let (release, blocked) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
         let mut abandoned = Box::pin(reads.read_with(path.clone(), move || {
             let result = read_lease(&root, &wrapper);
             let _ = entered.send(());
