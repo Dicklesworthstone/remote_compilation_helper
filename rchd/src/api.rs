@@ -7246,6 +7246,117 @@ mod tests {
         assert!(restored.active_build(selected.build_id.unwrap()).is_some());
     }
 
+    /// GH #155: an existing waiter must drive its own bounded capacity refresh,
+    /// even when no later build completes and no newcomer causes a probe.
+    /// Only capability transport is mocked; queue persistence, completion and
+    /// final resource admission use their normal paths.
+    #[tokio::test]
+    async fn disk_contention_waiter_reprobes_after_completion_without_another_build() {
+        let _guard = test_guard!();
+        struct MockProbeGuard;
+        impl Drop for MockProbeGuard {
+            fn drop(&mut self) {
+                rch_common::mock::clear_thread_mock_override();
+            }
+        }
+        rch_common::mock::set_thread_mock_override(Some(true));
+        let _mock = MockProbeGuard;
+
+        let (tmp, mut ctx, mut request, owner_id) = disk_contention_fixture().await;
+        request.job_mode = true;
+        request.preferred_workers = vec![WorkerId::new("disk-worker")];
+        Arc::make_mut(&mut ctx.worker_selector).set_ssh_pool(Some(Arc::new(
+            rch_common::SshPool::new(rch_common::SshOptions::default()),
+        )));
+        let worker = ctx.pool.get(&WorkerId::new("disk-worker")).await.unwrap();
+        let wrapper = format!("rchw-{}", Uuid::new_v4());
+        let waiting_ctx = ctx.clone();
+        let waiting_wrapper = wrapper.clone();
+        let waiter = tokio::spawn(async move {
+            handle_select_worker_with_wrapper(
+                &waiting_ctx,
+                request,
+                true,
+                Some(10),
+                Some(waiting_wrapper),
+            )
+            .await
+        });
+        let queued = wait_for_disk_queue(&ctx).await;
+        assert_eq!(worker.used_slots(), 1);
+        assert_eq!(ctx.history.reserved_disk_headroom_gib("disk-worker"), 64);
+
+        // An already-running probe can prevent this round from refreshing.
+        // The same durable waiter must remain retryable when that probe ends.
+        let in_flight = worker.try_capability_probe().unwrap();
+        handle_release_worker(&ctx, disk_contention_release(owner_id))
+            .await
+            .unwrap();
+        let previous_audit = ctx.worker_selector.get_last_audit_entry().await.unwrap().id;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if ctx
+                    .worker_selector
+                    .get_last_audit_entry()
+                    .await
+                    .is_some_and(|entry| entry.id > previous_audit)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the queued request must retry while another probe is in flight");
+        assert!(!waiter.is_finished());
+        assert_eq!(worker.used_slots(), 0);
+        assert_eq!(ctx.history.reserved_disk_headroom_gib("disk-worker"), 0);
+        assert_eq!(worker.capabilities().await.build_disk_free_gb, Some(100.0));
+        let waiting = ctx.history.queued_build(queued.id).unwrap();
+        assert_eq!(waiting.queued_at, queued.queued_at);
+        assert_eq!(waiting.queued_at_mono, queued.queued_at_mono);
+        assert_eq!(waiting.local_wrapper_id.as_deref(), Some(wrapper.as_str()));
+        let contract = waiting.selection_contract.as_ref().unwrap();
+        assert_eq!(contract.timeout_secs, 10);
+        assert_eq!(contract.digest, queued.selection_contract.unwrap().digest);
+
+        // No test-side publication follows completion. The next queue poll
+        // must obtain and use the probe's fresh generation itself.
+        drop(in_flight);
+        let selected = tokio::time::timeout(Duration::from_secs(3), waiter)
+            .await
+            .expect("the waiter must re-probe without another build or request")
+            .unwrap()
+            .unwrap();
+        let admitted_worker = selected.worker.unwrap();
+        assert_eq!(admitted_worker.id.as_str(), "disk-worker");
+        let budget = admitted_worker.disk_budget.unwrap();
+        assert_eq!(
+            budget.max_growth_bytes,
+            64 * rch_common::BuildDiskBudget::GIB
+        );
+        assert_eq!(budget.min_free_bytes, 10 * rch_common::BuildDiskBudget::GIB);
+        assert_eq!(worker.capabilities().await.build_disk_free_gb, Some(1024.0));
+        assert_eq!(worker.used_slots(), 1);
+        assert_eq!(ctx.history.queue_depth(), 0);
+        assert_eq!(ctx.history.reserved_disk_headroom_gib("disk-worker"), 64);
+        let build_id = selected.build_id.unwrap();
+        assert_ne!(build_id, owner_id);
+        let restored =
+            BuildHistory::load_from_file(&tmp.path().join("history.jsonl"), 100).unwrap();
+        assert!(restored.queued_build(queued.id).is_none());
+        let active = restored.active_build(build_id).unwrap();
+        assert_eq!(active.project_id, "disk-waiter");
+        assert_eq!(active.local_wrapper_id.as_deref(), Some(wrapper.as_str()));
+        assert_eq!(active.disk_headroom_gib, 64);
+
+        handle_release_worker(&ctx, disk_contention_release(owner_id))
+            .await
+            .unwrap();
+        assert_eq!(worker.used_slots(), 1);
+        assert_eq!(ctx.history.reserved_disk_headroom_gib("disk-worker"), 64);
+    }
+
     #[tokio::test]
     async fn disk_contention_cold_retry_queue_preserves_restart_and_cancellation_ownership() {
         let _guard = test_guard!();

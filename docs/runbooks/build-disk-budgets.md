@@ -207,10 +207,30 @@ refusals.
 An existing queued request can bridge the short interval between a competing
 owner's confirmed completion and the next capacity probe. This permits waiting
 only: the old observation cannot fund admission, and its ordinary age and
-generation limits still apply. New requests retain the normal stale-capacity
-refresh/refusal behavior. A post-completion probe must prove enough current
-space, including retained artifacts and remaining owners, before the waiter
-receives a reservation.
+generation limits still apply. When no worker is otherwise admissible, queued
+requests and new requests both trigger one bounded disk-capacity refresh pass
+per eligibility round for workers with stale capacity. A queued request does not
+depend on another build completing, a new project arriving, or a background
+health check to request this probe.
+
+The durable queue waits one second between selection rounds, retaining its
+original deadline and cancellation identity. Each refresh uses the shared SSH
+pool and the selection refresh budget (15 seconds per phase and 31 seconds
+overall at the default timing scale, subject to the global control-timeout
+cap). If another probe is already running for the worker, selection skips the
+overlapping probe and can retry on the next queue iteration. A failed probe
+permits continued waiting only while the old observation still satisfies the
+age, generation, and individual-capacity requirements above; it never
+authorizes admission.
+
+After a successful refresh, every admission check runs again. A probe must
+start strictly after the latest budget release and prove enough current space,
+including retained artifacts, remaining owners, and the protected floor,
+before the waiter receives a reservation. A probe started before completion
+is insufficient even if it finishes afterward. If another completion
+invalidates the refresh, a later queue iteration can probe again; the current
+round does not loop indefinitely. Queue timeout or cancellation still ends
+the wait.
 
 A connection loss invalidates earlier capacity measurements, including copies
 already held by an admission attempt. Reconnecting or re-enabling a worker

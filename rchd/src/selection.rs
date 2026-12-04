@@ -2650,14 +2650,19 @@ impl WorkerSelector {
                 .disk_headroom_availability(&worker, worker_id.as_str(), request)
                 .await;
             let disk_waiting = disk_availability.can_wait(self.queued_disk_wait);
-            if !disk_waiting && let Some(failure) = disk_availability.rejection() {
-                debug!("Worker {} excluded: {}", worker_id, failure);
+            if let Some(failure) = disk_availability.rejection() {
                 if failure == DiskHeadroomRejection::Stale {
+                    // Waiting across a completion fence must also drive the
+                    // bounded refresh below. Otherwise only newcomers probe,
+                    // while an existing waiter can starve on the same sample.
                     stale_disk_excluded.push(Arc::clone(&worker));
                 }
-                filtered_by_disk_headroom += 1;
-                filtered_by_hard_preflight += 1;
-                continue;
+                if !disk_waiting {
+                    debug!("Worker {} excluded: {}", worker_id, failure);
+                    filtered_by_disk_headroom += 1;
+                    filtered_by_hard_preflight += 1;
+                    continue;
+                }
             }
 
             let capabilities = worker.capabilities().await;
@@ -9548,9 +9553,10 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
     }
 
     /// A peer's source fence or occupied slots must not hide usable capacity
-    /// on another worker whose last build invalidated its disk sample. The
-    /// capability transport is mocked; selection, durable budget release and
-    /// generation-fenced capability publication are the production paths.
+    /// on another worker whose last build invalidated its disk sample. An
+    /// existing waiter must drive the same refresh as a newcomer (GH #155).
+    /// The capability transport is mocked; selection, durable budget release
+    /// and generation-fenced publication are the production paths.
     #[tokio::test]
     async fn stale_disk_capacity_refresh_precedes_mixed_fleet_contention() {
         struct MockProbeGuard;
@@ -9564,7 +9570,9 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
 
         for peer_busy in [false, true] {
             for pinned in [false, true] {
-                for job_mode in [false, true] {
+                for (job_mode, existing_waiter) in
+                    [(false, false), (false, true), (true, false), (true, true)]
+                {
                     let (pool, mut selector, mut request) = active_project_capacity_fixture().await;
                     request.estimated_cores = 1;
                     request.job_mode = job_mode;
@@ -9605,6 +9613,8 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
                         )
                         .unwrap()
                         .unwrap();
+                    let in_flight_probe = free.capability_probe_context().await;
+                    let old_capacity = free.capabilities().await;
                     history
                         .complete_durable(
                             active.id,
@@ -9631,12 +9641,48 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
                         "completion must invalidate the old free-space sample"
                     );
 
+                    if existing_waiter {
+                        let probe_guard = free.try_capability_probe().unwrap();
+                        let (waiting, candidates) = tokio::time::timeout(
+                            Duration::from_secs(1),
+                            selector.select_with_queue_candidates(&pool, &request, &excluded, true),
+                        )
+                        .await
+                        .expect("an overlapping probe must not block the queue poll");
+                        assert!(waiting.worker.is_none());
+                        assert_eq!(waiting.reason, SelectionReason::AllWorkersBusy);
+                        assert!(candidates.contains("free-small"));
+                        assert!(waiting.diagnostics.unwrap().workers.iter().any(|worker| {
+                            worker.worker_id.as_str() == "free-small"
+                                && worker
+                                    .reason_codes
+                                    .iter()
+                                    .any(|code| code == "disk_headroom_awaiting_probe")
+                        }));
+                        // A pre-completion probe can finish while the request
+                        // waits, but its publication cannot fund admission.
+                        assert!(
+                            free.publish_capabilities(in_flight_probe, old_capacity)
+                                .await
+                        );
+                        assert_eq!(
+                            selector
+                                .disk_headroom_failure(&free, "free-small", &request)
+                                .await,
+                            Some(DiskHeadroomRejection::Stale),
+                        );
+                        assert_eq!(free.used_slots(), 0);
+                        assert_eq!(history.reserved_disk_headroom_gib("free-small"), 0);
+                        drop(probe_guard);
+                    }
+
                     let result = selector
-                        .select_with_exclusions(&pool, &request, &excluded)
+                        .select_with_waiter(&pool, &request, &excluded, existing_waiter)
                         .await;
                     let selected = result.worker.unwrap_or_else(|| {
                         panic!(
-                            "peer_busy={peer_busy}, pinned={pinned}, job_mode={job_mode}: {:?}",
+                            "peer_busy={peer_busy}, pinned={pinned}, job_mode={job_mode}, \
+                             existing_waiter={existing_waiter}: {:?}",
                             result.reason
                         )
                     });
