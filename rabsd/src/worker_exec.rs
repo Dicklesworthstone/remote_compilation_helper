@@ -1047,6 +1047,848 @@ pub fn run_tls(args: &[String]) -> i32 {
     report_result(run_tls_once(args, mode, source_root, resume_from))
 }
 
+fn atp_hex_bytes(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn resolve_atp_tls_files(
+    ca: Option<PathBuf>,
+    cert: Option<PathBuf>,
+    key: Option<PathBuf>,
+) -> Result<rabs_asupersync::worker_transport::TlsFiles, String> {
+    let pick = |explicit: Option<PathBuf>, env_a: &str, env_b: &str, label: &str| {
+        let path = explicit
+            .or_else(|| std::env::var_os(env_a).map(PathBuf::from))
+            .or_else(|| std::env::var_os(env_b).map(PathBuf::from))
+            .ok_or_else(|| format!("missing {label} (set --tls-{label} or {env_a}/{env_b})"))?;
+        if !path.is_absolute() {
+            return Err(format!("{label} path must be absolute: {}", path.display()));
+        }
+        Ok(path)
+    };
+    Ok(rabs_asupersync::worker_transport::TlsFiles {
+        ca: pick(ca, "RABS_COORD_TLS_CA", "RABS_WORKER_TLS_CA", "ca")?,
+        certificate: pick(cert, "RABS_COORD_TLS_CERT", "RABS_WORKER_TLS_CERT", "cert")?,
+        private_key: pick(key, "RABS_COORD_TLS_KEY", "RABS_WORKER_TLS_KEY", "key")?,
+    })
+}
+
+fn open_atp_cas(
+    cas_dir: &Path,
+) -> Result<
+    (
+        rabs_cas::blob_store::BlobStoreLayout,
+        rabs_cas::metadata_store::SqlMetadataStore<rabs_cas::metadata_store::RusqliteEngine>,
+    ),
+    String,
+> {
+    use rabs_cas::blob_store::BlobStoreLayout;
+    use rabs_cas::metadata_store::{RusqliteEngine, SqlMetadataStore};
+    if !cas_dir.is_absolute() {
+        return Err(format!("--cas-dir must be absolute: {}", cas_dir.display()));
+    }
+    std::fs::create_dir_all(cas_dir)
+        .map_err(|error| format!("create cas dir {}: {error}", cas_dir.display()))?;
+    let layout = BlobStoreLayout::open(cas_dir)
+        .map_err(|error| format!("open BlobStoreLayout {}: {error:?}", cas_dir.display()))?;
+    let db_path = cas_dir.join("cas.sqlite");
+    let engine = RusqliteEngine::open(&db_path)
+        .map_err(|error| format!("open sqlite {}: {error:?}", db_path.display()))?;
+    let store = SqlMetadataStore::open(engine)
+        .map_err(|error| format!("open SqlMetadataStore: {error:?}"))?;
+    Ok((layout, store))
+}
+
+fn seed_file_into_atp_cas(
+    layout: &rabs_cas::blob_store::BlobStoreLayout,
+    store: &mut dyn rabs_cas::metadata_store::RabsMetadataStore,
+    source_path: &Path,
+    seed_id: u128,
+) -> Result<Value, String> {
+    use rabs_cas::blob_store::{DurabilityPolicy, PutOutcome, RAW_PROFILE_V1};
+    use rabs_cas::digest_set::ATP_OBJECT_CONTENT_DOMAIN;
+    use rabs_cas::sparse_writer::SparseTransfer;
+    use rabs_protocol::result_identity::{DigestAlgorithm, TypedDigest};
+
+    if !source_path.is_absolute() {
+        return Err(format!(
+            "--seed-file path must be absolute: {}",
+            source_path.display()
+        ));
+    }
+    let meta = std::fs::symlink_metadata(source_path)
+        .map_err(|error| format!("stat {}: {error}", source_path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "--seed-file must be a regular file: {}",
+            source_path.display()
+        ));
+    }
+    let total_bytes = meta.len();
+
+    // Pass 1: streaming SHA-256 over the source file.
+    let mut file = File::open(source_path)
+        .map_err(|error| format!("open {}: {error}", source_path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut scratch = vec![0_u8; 1024 * 1024];
+    let mut hashed_bytes = 0_u64;
+    loop {
+        let n = file
+            .read(&mut scratch)
+            .map_err(|error| format!("read {}: {error}", source_path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&scratch[..n]);
+        hashed_bytes = hashed_bytes.saturating_add(n as u64);
+    }
+    if hashed_bytes != total_bytes {
+        return Err(format!(
+            "source file changed while seeding: expected {total_bytes} bytes, read {hashed_bytes}"
+        ));
+    }
+    let digest_bytes: [u8; 32] = hasher.finalize().into();
+    let declared = TypedDigest {
+        algorithm: DigestAlgorithm::Sha256V1,
+        domain: ATP_OBJECT_CONTENT_DOMAIN,
+        bytes: digest_bytes,
+    };
+
+    // Idempotent skip if already stored & unquarantined in CAS.
+    let existing = store
+        .object_locations(&declared)
+        .map_err(|error| format!("object_locations: {error:?}"))?;
+    let already_present = existing
+        .iter()
+        .any(|(_, encoding, _)| encoding == RAW_PROFILE_V1);
+    let outcome_label = if already_present {
+        "already-stored"
+    } else {
+        let mut transfer = SparseTransfer::start(layout, seed_id, 1, &declared, total_bytes)
+            .map_err(|error| format!("SparseTransfer::start: {error:?}"))?;
+        let mut reader = File::open(source_path)
+            .map_err(|error| format!("reopen {}: {error}", source_path.display()))?;
+        let mut buf = vec![0_u8; 16 * 1024 * 1024];
+        let mut offset = 0_u64;
+        while offset < total_bytes {
+            let want = usize::try_from((total_bytes - offset).min(buf.len() as u64))
+                .map_err(|_| "seed chunk overflow".to_owned())?;
+            let slice = &mut buf[..want];
+            reader
+                .read_exact(slice)
+                .map_err(|error| format!("read seed chunk: {error}"))?;
+            transfer
+                .write_range(offset, slice)
+                .map_err(|error| format!("SparseTransfer::write_range: {error:?}"))?;
+            offset = offset.saturating_add(want as u64);
+        }
+        match transfer
+            .finish(store, DurabilityPolicy::FULL)
+            .map_err(|error| format!("SparseTransfer::finish: {error:?}"))?
+        {
+            PutOutcome::Stored { .. } => "stored",
+            PutOutcome::IdempotentDuplicate { .. } => "idempotent-duplicate",
+        }
+    };
+    Ok(json!({
+        "path": source_path.display().to_string(),
+        "digest_hex": atp_hex_bytes(&digest_bytes),
+        "bytes": total_bytes,
+        "outcome": outcome_label,
+    }))
+}
+
+fn sha256_file_streaming(path: &Path) -> Result<(String, u64), String> {
+    let mut file = File::open(path).map_err(|error| format!("open {}: {error}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0_u8; 1024 * 1024];
+    let mut total = 0_u64;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|error| format!("read {}: {error}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    Ok((atp_hex_bytes(&digest), total))
+}
+
+/// Serve verified CAS objects over native multiplexed binary ATP (`rabs-object-atp/1`)
+/// with mutual TLS and explicit SPKI pin enrollment (M7/M8 / bead 9.1).
+pub fn run_atp_object_serve(args: &[String]) -> i32 {
+    use asupersync::net::TcpListener as AsyncTcpListener;
+    use asupersync::runtime::RuntimeBuilder;
+    use rabs_asupersync::daemon_runtime::block_on_top_level;
+    use rabs_asupersync::worker_transport::accept_object_mux;
+    use rabs_cas::metadata_store::RabsMetadataStore;
+    use rabs_protocol::identity_store::TrustScope;
+    use rabsd::coord::atp_object_transfer::{
+        CasObjectProvider, ServerFaultInjection, serve_object_mux_session,
+    };
+    use rabsd::coord::secure_worker_delivery::parse_worker_pin;
+    use std::sync::{Arc, Mutex};
+
+    let usage = "usage: rabsd --atp-object-serve --bind <IP:port> --cas-dir <abs-dir> --allow-pin <64-hex> [--allow-pin <64-hex>...] [--seed-file <abs-path>...] [--max-sessions <N>] [--tls-ca <abs> --tls-cert <abs> --tls-key <abs>]";
+    let mut bind: Option<SocketAddr> = None;
+    let mut cas_dir: Option<PathBuf> = None;
+    let mut allow_pins: Vec<[u8; 32]> = Vec::new();
+    let mut seed_files: Vec<PathBuf> = Vec::new();
+    let mut max_sessions: Option<usize> = None;
+    let mut tls_ca: Option<PathBuf> = None;
+    let mut tls_cert: Option<PathBuf> = None;
+    let mut tls_key: Option<PathBuf> = None;
+
+    let mut iter = args.iter();
+    while let Some(flag) = iter.next() {
+        let next_val = |iter: &mut std::slice::Iter<'_, String>, name: &str| {
+            iter.next()
+                .cloned()
+                .ok_or_else(|| format!("{name} requires a value"))
+        };
+        let parsed: Result<(), String> = match flag.as_str() {
+            "--bind" => next_val(&mut iter, "--bind").and_then(|v| {
+                bind = Some(
+                    v.parse::<SocketAddr>()
+                        .map_err(|_| format!("--bind must be literal IP:port: {v}"))?,
+                );
+                Ok(())
+            }),
+            "--cas-dir" => next_val(&mut iter, "--cas-dir").and_then(|v| {
+                let p = PathBuf::from(v);
+                if !p.is_absolute() {
+                    return Err(format!("--cas-dir must be absolute: {}", p.display()));
+                }
+                cas_dir = Some(p);
+                Ok(())
+            }),
+            "--allow-pin" => next_val(&mut iter, "--allow-pin").and_then(|v| {
+                let pin = parse_worker_pin(&v).map_err(|e| e.to_string())?;
+                if pin == [0; 32] {
+                    return Err("--allow-pin must be nonzero".to_owned());
+                }
+                allow_pins.push(pin);
+                Ok(())
+            }),
+            "--seed-file" => next_val(&mut iter, "--seed-file").and_then(|v| {
+                let p = PathBuf::from(v);
+                if !p.is_absolute() {
+                    return Err(format!("--seed-file must be absolute: {}", p.display()));
+                }
+                seed_files.push(p);
+                Ok(())
+            }),
+            "--max-sessions" => next_val(&mut iter, "--max-sessions").and_then(|v| {
+                let n = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --max-sessions: {v}"))?;
+                if n == 0 {
+                    return Err("--max-sessions must be >= 1".to_owned());
+                }
+                max_sessions = Some(n);
+                Ok(())
+            }),
+            "--tls-ca" => next_val(&mut iter, "--tls-ca").map(|v| tls_ca = Some(PathBuf::from(v))),
+            "--tls-cert" => {
+                next_val(&mut iter, "--tls-cert").map(|v| tls_cert = Some(PathBuf::from(v)))
+            }
+            "--tls-key" => {
+                next_val(&mut iter, "--tls-key").map(|v| tls_key = Some(PathBuf::from(v)))
+            }
+            other => Err(format!("unknown flag {other:?}")),
+        };
+        if let Err(error) = parsed {
+            eprintln!("rabsd --atp-object-serve: {error}\n{usage}");
+            return 2;
+        }
+    }
+    let (Some(bind_addr), Some(cas_dir)) = (bind, cas_dir) else {
+        eprintln!("rabsd --atp-object-serve: --bind and --cas-dir are required\n{usage}");
+        return 2;
+    };
+    if allow_pins.is_empty() {
+        eprintln!("rabsd --atp-object-serve: at least one --allow-pin is required\n{usage}");
+        return 2;
+    }
+
+    let tls = match resolve_atp_tls_files(tls_ca, tls_cert, tls_key) {
+        Ok(tls) => tls,
+        Err(error) => {
+            eprintln!("rabsd --atp-object-serve: {error}");
+            return 2;
+        }
+    };
+    let server_pin = match tls.local_identity() {
+        Ok(id) => atp_hex_bytes(&id.peer_id),
+        Err(error) => {
+            eprintln!("rabsd --atp-object-serve: local TLS identity: {error}");
+            return 1;
+        }
+    };
+    let acceptor = match tls.object_transfer_acceptor() {
+        Ok(acceptor) => Arc::new(acceptor),
+        Err(error) => {
+            eprintln!("rabsd --atp-object-serve: TLS acceptor: {error}");
+            return 1;
+        }
+    };
+    let (layout, mut store) = match open_atp_cas(&cas_dir) {
+        Ok(pair) => pair,
+        Err(error) => {
+            eprintln!("rabsd --atp-object-serve: {error}");
+            return 1;
+        }
+    };
+    let mut seeded = Vec::with_capacity(seed_files.len());
+    for (idx, path) in seed_files.iter().enumerate() {
+        match seed_file_into_atp_cas(&layout, &mut store, path, (idx as u128) + 1) {
+            Ok(entry) => seeded.push(entry),
+            Err(error) => {
+                eprintln!("rabsd --atp-object-serve: seed {}: {error}", path.display());
+                return 1;
+            }
+        }
+    }
+    let shared_store: Arc<Mutex<Box<dyn RabsMetadataStore + Send>>> =
+        Arc::new(Mutex::new(Box::new(store)));
+    let allowed_pins = Arc::new(allow_pins);
+
+    let runtime = match RuntimeBuilder::new()
+        .worker_threads(4)
+        .thread_name_prefix("rabs-atp-obj-srv")
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(error) => {
+            eprintln!("rabsd --atp-object-serve: build runtime: {error:?}");
+            return 1;
+        }
+    };
+    let listener = match block_on_top_level(&runtime, AsyncTcpListener::bind(bind_addr)) {
+        Ok(listener) => listener,
+        Err(error) => {
+            eprintln!("rabsd --atp-object-serve: bind {bind_addr}: {error}");
+            return 1;
+        }
+    };
+    let actual_addr = match listener.local_addr() {
+        Ok(addr) => addr.to_string(),
+        Err(error) => {
+            eprintln!("rabsd --atp-object-serve: local_addr: {error}");
+            return 1;
+        }
+    };
+    println!(
+        "{}",
+        json!({
+            "v": 1,
+            "kind": "atp-object-server-listening",
+            "address": actual_addr,
+            "server_pin": server_pin,
+            "alpn": "rabs-object-atp/1",
+            "seeded": seeded,
+        })
+    );
+    let _ = io::stdout().flush();
+
+    let mut handles = Vec::new();
+    let mut accepted_sessions = 0_usize;
+    let mut total_wire_sent = 0_u64;
+    let mut total_payload_sent = 0_u64;
+    let mut total_control_sent = 0_u64;
+    let mut total_preempted = 0_u64;
+
+    loop {
+        if max_sessions.is_some_and(|limit| accepted_sessions >= limit) {
+            break;
+        }
+        let stream = match block_on_top_level(&runtime, listener.accept()) {
+            Ok((stream, _)) => stream,
+            Err(error) => {
+                eprintln!("rabsd --atp-object-serve: accept: {error}");
+                return 1;
+            }
+        };
+        accepted_sessions += 1;
+        let child_acceptor = Arc::clone(&acceptor);
+        let child_pins = Arc::clone(&allowed_pins);
+        let child_store = Arc::clone(&shared_store);
+        let task = match runtime.handle().try_spawn_checked(async move {
+            let mut peer =
+                accept_object_mux(&child_acceptor, stream, &child_pins, TrustScope::Worker)
+                    .await
+                    .map_err(|error| format!("accept_object_mux: {error}"))?;
+            let mut provider = CasObjectProvider::new(child_store);
+            serve_object_mux_session(
+                &mut peer.mux,
+                &mut provider,
+                ServerFaultInjection::default(),
+            )
+            .await
+            .map_err(|error| error.to_string())
+        }) {
+            Ok(handle) => handle,
+            Err(error) => {
+                eprintln!("rabsd --atp-object-serve: spawn session: {error:?}");
+                return 1;
+            }
+        };
+        handles.push(task);
+
+        // Reap already-finished session handles to keep memory bounded on long-lived servers.
+        let mut active = Vec::with_capacity(handles.len());
+        for handle in handles.drain(..) {
+            if handle.is_finished() {
+                if let Ok(Ok(stats)) = block_on_top_level(&runtime, handle) {
+                    total_wire_sent = total_wire_sent.saturating_add(stats.bulk_wire_bytes_sent);
+                    total_payload_sent =
+                        total_payload_sent.saturating_add(stats.bulk_payload_bytes_sent);
+                    total_control_sent =
+                        total_control_sent.saturating_add(stats.control_frames_sent);
+                    total_preempted = total_preempted.saturating_add(stats.control_preempted_bulk);
+                }
+            } else {
+                active.push(handle);
+            }
+        }
+        handles = active;
+    }
+
+    for handle in handles {
+        match block_on_top_level(&runtime, handle) {
+            Ok(Ok(stats)) => {
+                total_wire_sent = total_wire_sent.saturating_add(stats.bulk_wire_bytes_sent);
+                total_payload_sent =
+                    total_payload_sent.saturating_add(stats.bulk_payload_bytes_sent);
+                total_control_sent = total_control_sent.saturating_add(stats.control_frames_sent);
+                total_preempted = total_preempted.saturating_add(stats.control_preempted_bulk);
+            }
+            Ok(Err(error)) => eprintln!("rabsd --atp-object-serve: session error: {error}"),
+            Err(error) => eprintln!("rabsd --atp-object-serve: session join error: {error:?}"),
+        }
+    }
+    println!(
+        "{}",
+        json!({
+            "v": 1,
+            "kind": "atp-object-server-stopped",
+            "sessions": accepted_sessions,
+            "bulk_wire_bytes_sent": total_wire_sent,
+            "bulk_payload_bytes_sent": total_payload_sent,
+            "control_frames_sent": total_control_sent,
+            "control_preempted_bulk": total_preempted,
+        })
+    );
+    0
+}
+
+/// Fetch a verified CAS object from a remote `rabsd --atp-object-serve` peer over
+/// native multiplexed binary ATP (`rabs-object-atp/1`), optionally measuring live
+/// J027 physically-separated control-plane RTT under bulk saturation.
+pub fn run_atp_object_fetch(args: &[String]) -> i32 {
+    use asupersync::runtime::RuntimeBuilder;
+    use rabs_asupersync::daemon_runtime::block_on_top_level;
+    use rabs_asupersync::worker_transport::{
+        MAX_OBJECT_CHUNK_BYTES, connect_object_mux, runtime_transport_now,
+    };
+    use rabs_cas::blob_store::{DurabilityPolicy, PutOutcome, RAW_PROFILE_V1};
+    use rabs_cas::digest_set::ATP_OBJECT_CONTENT_DOMAIN;
+    use rabs_cas::metadata_store::RabsMetadataStore;
+    use rabs_protocol::identity_store::TrustScope;
+    use rabs_protocol::result_identity::{DigestAlgorithm, TypedDigest};
+    use rabsd::coord::atp_object_transfer::{
+        ControlProbeConfig, DedicatedControlPlusBulkSession, ObjectFetchOptions,
+        SessionBindingContext, connect_dedicated_control_plus_bulk_session,
+        fetch_object_over_atp_mux, probe_control_rtt_us,
+    };
+    use rabsd::coord::secure_worker_delivery::parse_worker_pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let usage = "usage: rabsd --atp-object-fetch --connect <host:port> --server-pin <64-hex> --cas-dir <abs-dir> --digest <64-hex> --total-bytes <N> [--server-name <sni>] [--chunk-bytes <N>] [--credit-window <N>] [--ack-batch <N>] [--j027-probes <N>] [--j027-probe-interval-ms <N>] [--tls-ca <abs> --tls-cert <abs> --tls-key <abs>]";
+    let mut connect: Option<String> = None;
+    let mut server_name = "localhost".to_owned();
+    let mut server_pin: Option<[u8; 32]> = None;
+    let mut cas_dir: Option<PathBuf> = None;
+    let mut digest_bytes: Option<[u8; 32]> = None;
+    let mut total_bytes: Option<u64> = None;
+    let mut chunk_bytes: u32 = 256 * 1024;
+    let mut credit_window: u64 = 64;
+    let mut ack_batch: Option<u64> = None;
+    let mut j027_probes: u64 = 0;
+    let mut j027_interval_ms: u64 = 15;
+    let mut tls_ca: Option<PathBuf> = None;
+    let mut tls_cert: Option<PathBuf> = None;
+    let mut tls_key: Option<PathBuf> = None;
+
+    let mut iter = args.iter();
+    while let Some(flag) = iter.next() {
+        let next_val = |iter: &mut std::slice::Iter<'_, String>, name: &str| {
+            iter.next()
+                .cloned()
+                .ok_or_else(|| format!("{name} requires a value"))
+        };
+        let parsed: Result<(), String> = match flag.as_str() {
+            "--connect" => next_val(&mut iter, "--connect").map(|v| connect = Some(v)),
+            "--server-name" => next_val(&mut iter, "--server-name").map(|v| server_name = v),
+            "--server-pin" => next_val(&mut iter, "--server-pin").and_then(|v| {
+                let pin = parse_worker_pin(&v).map_err(|e| e.to_string())?;
+                if pin == [0; 32] {
+                    return Err("--server-pin must be nonzero".to_owned());
+                }
+                server_pin = Some(pin);
+                Ok(())
+            }),
+            "--cas-dir" => next_val(&mut iter, "--cas-dir").and_then(|v| {
+                let p = PathBuf::from(v);
+                if !p.is_absolute() {
+                    return Err(format!("--cas-dir must be absolute: {}", p.display()));
+                }
+                cas_dir = Some(p);
+                Ok(())
+            }),
+            "--digest" => next_val(&mut iter, "--digest").and_then(|v| {
+                digest_bytes = Some(parse_worker_pin(&v).map_err(|e| e.to_string())?);
+                Ok(())
+            }),
+            "--total-bytes" => next_val(&mut iter, "--total-bytes").and_then(|v| {
+                total_bytes = Some(
+                    v.parse::<u64>()
+                        .map_err(|_| format!("invalid --total-bytes: {v}"))?,
+                );
+                Ok(())
+            }),
+            "--chunk-bytes" => next_val(&mut iter, "--chunk-bytes").and_then(|v| {
+                let n = v
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --chunk-bytes: {v}"))?;
+                if n == 0 || (n as usize) > MAX_OBJECT_CHUNK_BYTES {
+                    return Err(format!(
+                        "--chunk-bytes must be 1..={MAX_OBJECT_CHUNK_BYTES}"
+                    ));
+                }
+                chunk_bytes = n;
+                Ok(())
+            }),
+            "--credit-window" => next_val(&mut iter, "--credit-window").and_then(|v| {
+                let n = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --credit-window: {v}"))?;
+                if n == 0 || n > 1024 {
+                    return Err("--credit-window must be 1..=1024".to_owned());
+                }
+                credit_window = n;
+                Ok(())
+            }),
+            "--ack-batch" => next_val(&mut iter, "--ack-batch").and_then(|v| {
+                let n = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --ack-batch: {v}"))?;
+                if n == 0 {
+                    return Err("--ack-batch must be >= 1".to_owned());
+                }
+                ack_batch = Some(n);
+                Ok(())
+            }),
+            "--j027-probes" => next_val(&mut iter, "--j027-probes").and_then(|v| {
+                j027_probes = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --j027-probes: {v}"))?;
+                Ok(())
+            }),
+            "--j027-probe-interval-ms" => {
+                next_val(&mut iter, "--j027-probe-interval-ms").and_then(|v| {
+                    j027_interval_ms = v
+                        .parse::<u64>()
+                        .map_err(|_| format!("invalid --j027-probe-interval-ms: {v}"))?;
+                    Ok(())
+                })
+            }
+            "--tls-ca" => next_val(&mut iter, "--tls-ca").map(|v| tls_ca = Some(PathBuf::from(v))),
+            "--tls-cert" => {
+                next_val(&mut iter, "--tls-cert").map(|v| tls_cert = Some(PathBuf::from(v)))
+            }
+            "--tls-key" => {
+                next_val(&mut iter, "--tls-key").map(|v| tls_key = Some(PathBuf::from(v)))
+            }
+            other => Err(format!("unknown flag {other:?}")),
+        };
+        if let Err(error) = parsed {
+            eprintln!("rabsd --atp-object-fetch: {error}\n{usage}");
+            return 2;
+        }
+    }
+    let (Some(connect), Some(server_pin), Some(cas_dir), Some(digest_bytes), Some(total_bytes)) =
+        (connect, server_pin, cas_dir, digest_bytes, total_bytes)
+    else {
+        eprintln!(
+            "rabsd --atp-object-fetch: --connect, --server-pin, --cas-dir, --digest, and --total-bytes are required\n{usage}"
+        );
+        return 2;
+    };
+    let ack_batch_chunks = ack_batch
+        .unwrap_or_else(|| (credit_window / 2).max(1))
+        .min(credit_window);
+
+    let tls = match resolve_atp_tls_files(tls_ca, tls_cert, tls_key) {
+        Ok(tls) => tls,
+        Err(error) => {
+            eprintln!("rabsd --atp-object-fetch: {error}");
+            return 2;
+        }
+    };
+    let (layout, mut store) = match open_atp_cas(&cas_dir) {
+        Ok(pair) => pair,
+        Err(error) => {
+            eprintln!("rabsd --atp-object-fetch: {error}");
+            return 1;
+        }
+    };
+    let declared = TypedDigest {
+        algorithm: DigestAlgorithm::Sha256V1,
+        domain: ATP_OBJECT_CONTENT_DOMAIN,
+        bytes: digest_bytes,
+    };
+    let options = ObjectFetchOptions {
+        transfer_id: 1,
+        operation_id: 1,
+        attempt_id: 1,
+        chunk_size: chunk_bytes,
+        credit_window,
+        ack_batch_chunks,
+        durability: DurabilityPolicy::FULL,
+        control_probes: ControlProbeConfig::default(),
+    };
+
+    let runtime = match RuntimeBuilder::new()
+        .worker_threads(2)
+        .thread_name_prefix("rabs-atp-obj-cli")
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(error) => {
+            eprintln!("rabsd --atp-object-fetch: build runtime: {error:?}");
+            return 1;
+        }
+    };
+
+    let started = Instant::now();
+    let (receipt, elapsed_ms, j027_binding_hex, mut control_rtts) = if j027_probes > 0 {
+        let binding_ctx = SessionBindingContext {
+            session_generation: 1,
+            coordinator_authority: TypedDigest {
+                algorithm: DigestAlgorithm::Sha256V1,
+                domain: "rabs.coordinator-authority.sha256.v1",
+                bytes: server_pin,
+            },
+            capability_set_digest: TypedDigest {
+                algorithm: DigestAlgorithm::Sha256V1,
+                domain: "rabs.worker-capabilities.sha256.v1",
+                bytes: [0xA1; 32],
+            },
+        };
+        let dual = match block_on_top_level(
+            &runtime,
+            connect_dedicated_control_plus_bulk_session(
+                &connect,
+                &server_name,
+                &tls,
+                server_pin,
+                TrustScope::Worker,
+                binding_ctx,
+            ),
+        ) {
+            Ok(dual) => dual,
+            Err(error) => {
+                eprintln!("rabsd --atp-object-fetch: J027 connect: {error}");
+                return 1;
+            }
+        };
+        let DedicatedControlPlusBulkSession {
+            mut control,
+            mut bulk,
+            binding_digest,
+        } = dual;
+        let bulk_active = Arc::new(AtomicBool::new(true));
+        let probe_active = Arc::clone(&bulk_active);
+        let probe_handle = match runtime.handle().try_spawn_checked(async move {
+            let mut samples = Vec::with_capacity(usize::try_from(j027_probes).unwrap_or(100));
+            for probe_id in 1..=j027_probes {
+                if !probe_active.load(Ordering::Acquire) {
+                    break;
+                }
+                let rtt_us = probe_control_rtt_us(&mut control, 1, probe_id)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                samples.push(rtt_us);
+                if j027_interval_ms > 0 {
+                    asupersync::time::sleep(
+                        runtime_transport_now(),
+                        Duration::from_millis(j027_interval_ms),
+                    )
+                    .await;
+                }
+            }
+            Ok::<Vec<u64>, String>(samples)
+        }) {
+            Ok(handle) => handle,
+            Err(error) => {
+                eprintln!("rabsd --atp-object-fetch: spawn J027 probes: {error:?}");
+                return 1;
+            }
+        };
+        let fetch_result = block_on_top_level(
+            &runtime,
+            fetch_object_over_atp_mux(
+                &mut bulk,
+                &layout,
+                &mut store,
+                &declared,
+                total_bytes,
+                &options,
+            ),
+        );
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        bulk_active.store(false, Ordering::Release);
+        drop(bulk);
+        let samples = match block_on_top_level(&runtime, probe_handle) {
+            Ok(Ok(samples)) => samples,
+            Ok(Err(error)) => {
+                eprintln!("rabsd --atp-object-fetch: J027 control probe error: {error}");
+                return 1;
+            }
+            Err(error) => {
+                eprintln!("rabsd --atp-object-fetch: J027 probe join error: {error:?}");
+                return 1;
+            }
+        };
+        let receipt = match fetch_result {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                eprintln!("rabsd --atp-object-fetch: fetch failed: {error}");
+                return 1;
+            }
+        };
+        (
+            receipt,
+            elapsed_ms,
+            Some(atp_hex_bytes(&binding_digest.bytes)),
+            samples,
+        )
+    } else {
+        let mut peer = match block_on_top_level(
+            &runtime,
+            connect_object_mux(&connect, &server_name, &tls, server_pin, TrustScope::Worker),
+        ) {
+            Ok(peer) => peer,
+            Err(error) => {
+                eprintln!("rabsd --atp-object-fetch: connect: {error}");
+                return 1;
+            }
+        };
+        let receipt = match block_on_top_level(
+            &runtime,
+            fetch_object_over_atp_mux(
+                &mut peer.mux,
+                &layout,
+                &mut store,
+                &declared,
+                total_bytes,
+                &options,
+            ),
+        ) {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                eprintln!("rabsd --atp-object-fetch: fetch failed: {error}");
+                return 1;
+            }
+        };
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        (receipt, elapsed_ms, None, Vec::new())
+    };
+
+    let stored_path = match store.object_locations(&declared) {
+        Ok(locs) => locs
+            .into_iter()
+            .find(|(_, encoding, _)| encoding == RAW_PROFILE_V1)
+            .map(|(path, _, _)| path),
+        Err(error) => {
+            eprintln!("rabsd --atp-object-fetch: query CAS locations: {error:?}");
+            return 1;
+        }
+    };
+    let Some(stored_path) = stored_path else {
+        eprintln!("rabsd --atp-object-fetch: CAS object missing after verified publish");
+        return 1;
+    };
+    let (verified_sha256, verified_bytes) = match sha256_file_streaming(Path::new(&stored_path)) {
+        Ok(pair) => pair,
+        Err(error) => {
+            eprintln!("rabsd --atp-object-fetch: verify CAS blob: {error}");
+            return 1;
+        }
+    };
+    if verified_sha256 != atp_hex_bytes(&digest_bytes) || verified_bytes != total_bytes {
+        eprintln!(
+            "rabsd --atp-object-fetch: post-fetch digest/size mismatch: sha={verified_sha256} bytes={verified_bytes}"
+        );
+        return 1;
+    }
+
+    control_rtts.sort_unstable();
+    let percentile = |samples: &[u64], pct: usize| -> Option<u64> {
+        if samples.is_empty() {
+            return None;
+        }
+        let idx = ((samples.len() * pct) / 100).min(samples.len() - 1);
+        Some(samples[idx])
+    };
+    let wire_bytes = receipt.stats.bulk_wire_bytes_received;
+    let payload_bytes = receipt.stats.bulk_payload_bytes_received;
+    let overhead_bps = if payload_bytes > 0 {
+        (wire_bytes.saturating_sub(payload_bytes) * 10_000) / payload_bytes
+    } else {
+        0
+    };
+    let outcome = match receipt.outcome {
+        PutOutcome::Stored { .. } => "stored",
+        PutOutcome::IdempotentDuplicate { .. } => "idempotent-duplicate",
+    };
+    println!(
+        "{}",
+        json!({
+            "v": 1,
+            "kind": "atp-object-fetch-complete",
+            "outcome": outcome,
+            "elapsed_ms": elapsed_ms,
+            "total_bytes": total_bytes,
+            "payload_bytes": payload_bytes,
+            "wire_bytes": wire_bytes,
+            "overhead_bps": overhead_bps,
+            "chunks_received": receipt.chunks_received_this_session,
+            "resumed_from_cumulative": receipt.resumed_from_cumulative,
+            "acks_sent": receipt.acks_sent,
+            "sha256": verified_sha256,
+            "stored_path": stored_path,
+            "j027_binding_digest": j027_binding_hex,
+            "control_probes": control_rtts.len(),
+            "control_p50_us": percentile(&control_rtts, 50),
+            "control_p95_us": percentile(&control_rtts, 95),
+            "control_p99_us": percentile(&control_rtts, 99),
+            "control_max_us": control_rtts.last().copied(),
+        })
+    );
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1885,5 +2727,66 @@ mod tests {
             !started,
             "accepted cancellation must precede even an immediately ready handshake"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atp_object_cli_validates_arguments_and_seeds_persistent_cas_idempotently() {
+        // Missing required flags fail closed with exit code 2.
+        assert_eq!(run_atp_object_serve(&[]), 2);
+        assert_eq!(run_atp_object_fetch(&[]), 2);
+        assert_eq!(
+            run_atp_object_serve(&[
+                "--bind".to_owned(),
+                "127.0.0.1:0".to_owned(),
+                "--cas-dir".to_owned(),
+                "relative/path".to_owned(),
+                "--allow-pin".to_owned(),
+                "11".repeat(32),
+            ]),
+            2
+        );
+        assert_eq!(
+            run_atp_object_fetch(&[
+                "--connect".to_owned(),
+                "127.0.0.1:1".to_owned(),
+                "--server-pin".to_owned(),
+                "11".repeat(32),
+                "--cas-dir".to_owned(),
+                "/tmp/nonexistent".to_owned(),
+                "--digest".to_owned(),
+                "22".repeat(32),
+                "--total-bytes".to_owned(),
+                "1024".to_owned(),
+                "--chunk-bytes".to_owned(),
+                "0".to_owned(),
+            ]),
+            2
+        );
+
+        // Persistent CAS seeding rejects symlinks and is idempotent on regular files.
+        let temp = tempfile::tempdir().unwrap();
+        let cas_dir = temp.path().join("cas");
+        let (layout, mut store) = open_atp_cas(&cas_dir).unwrap();
+        let payload = vec![0x5Au8; 131_072];
+        let src = temp.path().join("blob.bin");
+        std::fs::write(&src, &payload).unwrap();
+        let link = temp.path().join("blob.link");
+        std::os::unix::fs::symlink(&src, &link).unwrap();
+
+        assert!(
+            seed_file_into_atp_cas(&layout, &mut store, &link, 1).is_err(),
+            "symlinks must be refused by --seed-file"
+        );
+        let first = seed_file_into_atp_cas(&layout, &mut store, &src, 1).unwrap();
+        assert_eq!(first["outcome"], "stored");
+        assert_eq!(first["bytes"], payload.len() as u64);
+        let (expected_sha, expected_len) = sha256_file_streaming(&src).unwrap();
+        assert_eq!(first["digest_hex"], expected_sha);
+        assert_eq!(expected_len, payload.len() as u64);
+
+        let second = seed_file_into_atp_cas(&layout, &mut store, &src, 2).unwrap();
+        assert_eq!(second["outcome"], "already-stored");
+        assert_eq!(second["digest_hex"], expected_sha);
     }
 }
