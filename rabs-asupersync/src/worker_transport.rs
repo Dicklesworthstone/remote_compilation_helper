@@ -42,6 +42,12 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 mod bulk;
+pub mod object_mux;
+pub use object_mux::{
+    AtpControlMessage, AtpMuxEvent, AtpMuxFrame, AtpMuxStats, AtpObjectChunk, AtpObjectMux,
+    AuthenticatedObjectMux, MAX_CONTROL_PAYLOAD_BYTES, MAX_OBJECT_CHUNK_BYTES, OBJECT_MUX_ALPN,
+    accept_object_mux, connect_object_mux,
+};
 
 /// Injectable runtime clock for transport deadlines (bead J011).
 ///
@@ -93,6 +99,7 @@ pub const EDGE_COORDINATOR_ALPN: &[u8] = b"rabs-edge-coordinator-atp/2";
 enum PeerProtocol {
     Worker,
     EdgeCoordinator,
+    ObjectTransfer,
 }
 
 impl PeerProtocol {
@@ -100,6 +107,7 @@ impl PeerProtocol {
         match self {
             Self::Worker => WORKER_ALPN,
             Self::EdgeCoordinator => EDGE_COORDINATOR_ALPN,
+            Self::ObjectTransfer => OBJECT_MUX_ALPN,
         }
     }
 
@@ -107,6 +115,7 @@ impl PeerProtocol {
         match self {
             Self::Worker => "worker",
             Self::EdgeCoordinator => "edge/coordinator",
+            Self::ObjectTransfer => "object-transfer",
         }
     }
 }
@@ -201,6 +210,41 @@ pub fn enforce_zero_rtt_policy(
             class,
             operation: operation.to_owned(),
         })
+    }
+}
+
+/// Map a live worker/coordinator ATP record `kind` to its J022 [`MessageClass`]
+/// and reviewed J006 operation name for [`enforce_zero_rtt_policy`].
+/// Unknown kinds fail closed (`ReadOnlyQuery` with a non-allowlisted name),
+/// requiring a completed 1-RTT session.
+#[must_use]
+pub fn classify_worker_record_for_zero_rtt(kind: &str) -> (MessageClass, &'static str) {
+    match kind {
+        "ping" | "pong" | "worker-hello" | "worker-standby-heartbeat" => {
+            (MessageClass::ReadOnlyQuery, "rabs.worker.probe.v1")
+        }
+        "request-status" => (MessageClass::ReadOnlyQuery, "rabs.worker.query_attempt.v1"),
+        "canonical-exec"
+        | "source-begin"
+        | "source-chunk"
+        | "source-seal"
+        | "toolchain-begin"
+        | "toolchain-file-manifest"
+        | "toolchain-file-manifest-seal"
+        | "toolchain-entry"
+        | "toolchain-chunk"
+        | "toolchain-seal"
+        | "result-resume"
+        | "output-read"
+        | "artifact-read" => (MessageClass::ActionSubmission, "rabs.worker.execute_action.v1"),
+        "session-challenge" | "worker-auth" | "session-ok" | "execution-lease-renew" => {
+            (MessageClass::LeaseChange, "rabs.worker.lease.v1")
+        }
+        "cancel" => (MessageClass::Cancellation, "rabs.worker.cancel.v1"),
+        "output-ack" | "artifact-ack" => {
+            (MessageClass::Publication, "rabs.worker.publication.v1")
+        }
+        _ => (MessageClass::ReadOnlyQuery, "rabs.worker.unclassified.v1"),
     }
 }
 
@@ -429,6 +473,16 @@ impl<S> JsonAtpStream<S> {
         enforce_zero_rtt_policy(self.handshake_complete, class, operation)
     }
 
+    /// Enforce J022 0-RTT policy for a worker JSON record `kind` on this stream.
+    ///
+    /// # Errors
+    /// Returns [`ZeroRttRefusal`] when `handshake_complete` is `false` and the
+    /// record kind is not an allowlisted read-only probe/query.
+    pub fn check_record_zero_rtt_admission(&self, kind: &str) -> Result<(), ZeroRttRefusal> {
+        let (class, operation) = classify_worker_record_for_zero_rtt(kind);
+        self.check_operation_admission(class, operation)
+    }
+
     /// Number of queued plus currently transmitting outbound ATP frames.
     #[must_use]
     pub fn pending_outbound_frames(&self) -> usize {
@@ -570,6 +624,12 @@ impl<S: AsyncWrite + Unpin> JsonAtpStream<S> {
     /// queued Bulk frames) and flush the underlying transport.
     pub fn poll_flush_prioritized(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.flush_output(cx)
+    }
+
+    /// Asynchronously flush every prioritized outbound frame (`Control` ahead of
+    /// queued `Bulk` frames) and flush the underlying transport.
+    pub async fn flush_prioritized(&mut self) -> io::Result<()> {
+        poll_fn(|cx| self.poll_flush_prioritized(cx)).await
     }
 
     fn finish_current_output(&mut self) {
@@ -1003,6 +1063,13 @@ impl TlsFiles {
         self.acceptor_for(PeerProtocol::EdgeCoordinator)
     }
 
+    /// Require mutual TLS and the dedicated binary object-transfer ALPN
+    /// (`rabs-object-atp/1`). Callers must still pass accepted sockets through
+    /// [`accept_object_mux`] to verify explicit SPKI enrollment.
+    pub fn object_transfer_acceptor(&self) -> Result<TlsAcceptor, String> {
+        self.acceptor_for(PeerProtocol::ObjectTransfer)
+    }
+
     fn acceptor_for(&self, protocol: PeerProtocol) -> Result<TlsAcceptor, String> {
         let mut roots = RootCertStore::empty();
         for cert in Certificate::from_pem(&read_pem(&self.ca)?).map_err(|e| e.to_string())? {
@@ -1041,10 +1108,10 @@ pub struct AuthenticatedPeer {
     pub identity: TransportIdentity,
 }
 
-fn established(
+fn established_raw(
     stream: TlsStream<TcpStream>,
     protocol: PeerProtocol,
-) -> Result<AuthenticatedPeer, String> {
+) -> Result<(TlsStream<TcpStream>, TransportIdentity), String> {
     if stream.alpn_protocol() != Some(protocol.alpn()) {
         return Err(format!("{} ALPN was not negotiated", protocol.name()));
     }
@@ -1052,6 +1119,14 @@ fn established(
         .peer_leaf_certificate_der()
         .ok_or_else(|| format!("{} TLS peer did not provide a certificate", protocol.name()))?;
     let identity = certificate_identity(&Certificate::from_der(certificate))?;
+    Ok((stream, identity))
+}
+
+fn established(
+    stream: TlsStream<TcpStream>,
+    protocol: PeerProtocol,
+) -> Result<AuthenticatedPeer, String> {
+    let (stream, identity) = established_raw(stream, protocol)?;
     Ok(AuthenticatedPeer {
         stream: JsonAtpStream::new(stream),
         identity,
@@ -1066,23 +1141,35 @@ pub async fn accept_peer(
     accept_peer_for(acceptor, stream, PeerProtocol::Worker).await
 }
 
-async fn accept_peer_for(
+async fn accept_peer_raw(
     acceptor: &TlsAcceptor,
     stream: TcpStream,
     protocol: PeerProtocol,
-) -> Result<AuthenticatedPeer, String> {
+) -> Result<(TlsStream<TcpStream>, TransportIdentity), String> {
     // ATP exchanges bounded control records and per-chunk acknowledgments.
     // Do not hold those records behind Nagle while the peer waits for credit.
     stream
         .set_nodelay(true)
         .map_err(|e| format!("{} TCP no-delay configuration: {e}", protocol.name()))?;
-    established(
+    established_raw(
         acceptor
             .accept(stream)
             .await
             .map_err(|e| format!("{} TLS accept: {e}", protocol.name()))?,
         protocol,
     )
+}
+
+async fn accept_peer_for(
+    acceptor: &TlsAcceptor,
+    stream: TcpStream,
+    protocol: PeerProtocol,
+) -> Result<AuthenticatedPeer, String> {
+    let (stream, identity) = accept_peer_raw(acceptor, stream, protocol).await?;
+    Ok(AuthenticatedPeer {
+        stream: JsonAtpStream::new(stream),
+        identity,
+    })
 }
 
 /// Client connection with no plaintext fallback, even on a TLS configuration error.
@@ -1094,12 +1181,12 @@ pub async fn connect_peer(
     connect_peer_for(address, server_name, files, PeerProtocol::Worker).await
 }
 
-async fn connect_peer_for(
+async fn connect_peer_raw(
     address: &str,
     server_name: &str,
     files: &TlsFiles,
     protocol: PeerProtocol,
-) -> Result<AuthenticatedPeer, String> {
+) -> Result<(TlsStream<TcpStream>, TransportIdentity), String> {
     let connector = files.connector_for(protocol)?;
     let connect = async {
         let stream = TcpStream::connect(address.to_owned())
@@ -1108,7 +1195,7 @@ async fn connect_peer_for(
         stream
             .set_nodelay(true)
             .map_err(|e| format!("{} TCP no-delay configuration: {e}", protocol.name()))?;
-        established(
+        established_raw(
             connector
                 .connect(server_name, stream)
                 .await
@@ -1119,6 +1206,19 @@ async fn connect_peer_for(
     asupersync::time::timeout(runtime_transport_now(), CONNECT_TIMEOUT, connect)
         .await
         .map_err(|_| format!("{} connection deadline exceeded", protocol.name()))?
+}
+
+async fn connect_peer_for(
+    address: &str,
+    server_name: &str,
+    files: &TlsFiles,
+    protocol: PeerProtocol,
+) -> Result<AuthenticatedPeer, String> {
+    let (stream, identity) = connect_peer_raw(address, server_name, files, protocol).await?;
+    Ok(AuthenticatedPeer {
+        stream: JsonAtpStream::new(stream),
+        identity,
+    })
 }
 
 fn validate_enrollment(pins: &[[u8; 32]], role: TrustScope) -> Result<(), String> {
@@ -1201,6 +1301,29 @@ impl WorkerConnection {
         match self {
             Self::Authenticated { local, .. } => Some(*local),
             Self::LoopbackFixture(_) => None,
+        }
+    }
+
+    /// Whether the underlying transport has completed its 1-RTT authenticated
+    /// handshake (always `true` for loopback fixtures).
+    #[must_use]
+    pub fn is_handshake_complete(&self) -> bool {
+        match self {
+            Self::Authenticated { peer, .. } => peer.stream.is_handshake_complete(),
+            Self::LoopbackFixture(_) => true,
+        }
+    }
+
+    /// Enforce J022 0-RTT policy for an authenticated worker record kind.
+    ///
+    /// # Errors
+    /// Returns [`ZeroRttRefusal`] if the underlying authenticated stream has
+    /// not yet completed its 1-RTT handshake and the record kind is not an
+    /// allowlisted read-only operation.
+    pub fn check_record_zero_rtt_admission(&self, kind: &str) -> Result<(), ZeroRttRefusal> {
+        match self {
+            Self::Authenticated { peer, .. } => peer.stream.check_record_zero_rtt_admission(kind),
+            Self::LoopbackFixture(_) => Ok(()),
         }
     }
 }

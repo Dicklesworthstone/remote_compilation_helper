@@ -132,6 +132,12 @@ impl ReservedPeerQueue {
         }
     }
 
+    /// Highest-priority lane among committed queued messages, if any.
+    #[must_use]
+    pub fn peek_lane(&self) -> Option<Lane> {
+        self.queue.peek_lane()
+    }
+
     /// Dequeue the next message along with its priority lane (Control first).
     pub fn dequeue_with_lane(&mut self) -> Option<(Lane, Vec<u8>)> {
         self.queue.dequeue_with_lane()

@@ -189,6 +189,12 @@ impl PeerQueue {
         Some(removed)
     }
 
+    /// Highest-priority lane among committed queued messages, if any.
+    #[must_use]
+    pub fn peek_lane(&self) -> Option<Lane> {
+        self.queued.iter().map(|q| q.lane).min()
+    }
+
     /// Dequeue the next message along with its priority lane: highest lane
     /// first, FIFO within a lane.
     pub fn dequeue_with_lane(&mut self) -> Option<(Lane, Vec<u8>)> {
