@@ -3932,6 +3932,12 @@ fn parse_maintenance_query(query: &str) -> Result<MaintenanceQuery> {
 /// Taking the write lock fences recovery against any selection still reserving
 /// durable work, and against shutdown's final ownership/quiescence check.
 pub(crate) async fn recover_restart_admission(ctx: &DaemonContext) {
+    // Selection holds a shared guard through probing and durable reservation.
+    // An unconditional writer here makes an unrelated worker's slow SSH probe
+    // block every new selector, including each retry from the durable queue.
+    if !ctx.admission_barrier.read().await.needs_recovery_check() {
+        return;
+    }
     let mut admission = ctx.admission_barrier.write().await;
     admission.recover(Instant::now(), maintenance_wall_ms());
     let events = admission.take_events();
@@ -10295,6 +10301,38 @@ mod tests {
                 vec!["live-wrapper"]
             );
         }
+    }
+
+    #[tokio::test]
+    async fn open_restart_barrier_allows_concurrent_worker_admission() {
+        let _guard = test_guard!();
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("ready", 4)).await;
+        set_test_build_disk(&pool, "ready", 100.0).await;
+        let ctx = make_test_context(pool);
+        let ApiRequest::SelectWorker { request, .. } = parse_request(
+            "GET /select-worker?project=next&command=cargo%20check&cores=1&worker=ready&runtime=none",
+        ).unwrap() else {
+            panic!("expected selection");
+        };
+
+        // Stand in for another selector holding its read guard over a slow
+        // capability probe. Admission on a ready worker must still complete.
+        let probing = ctx.admission_barrier.read().await;
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            handle_select_worker(&ctx, request, false, None),
+        )
+        .await
+        .expect("an idle maintenance barrier blocked a second selection")
+        .unwrap();
+        assert_eq!(response.worker.unwrap().id.as_str(), "ready");
+        assert!(
+            ctx.history
+                .active_build(response.build_id.unwrap())
+                .is_some()
+        );
+        drop(probing);
     }
 
     #[tokio::test]
