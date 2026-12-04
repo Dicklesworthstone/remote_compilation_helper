@@ -663,7 +663,14 @@ async fn resumption_requires_a_real_waiting_request_with_wrapper_and_process_ide
 async fn resume_connects_when_the_daemon_socket_reappears() {
     let root = tempfile::tempdir().unwrap().keep();
     let path = root.join("reappearing.sock");
-    let query = "project=queued&cores=1&wait=1&local_wrapper_id=rchw-delayed&hook_pid=42";
+    let mut query =
+        "project=queued&cores=1&command=cargo%20check&local_wrapper_id=rchw-delayed&hook_pid=42"
+            .to_owned();
+    daemon_response_timeout_for(true, false, None, Some("1500")).append_queue_parameters(
+        &mut query,
+        "cargo check",
+        false,
+    );
     let server = async {
         tokio::time::sleep(Duration::from_millis(60)).await;
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
@@ -678,13 +685,14 @@ async fn resume_connects_when_the_daemon_socket_reappears() {
         (listener, request)
     };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    let client = resume_queued_selection(path.to_str().unwrap(), query, deadline, 0, false);
+    let client = resume_queued_selection(path.to_str().unwrap(), &query, deadline, 0, false);
     let (result, (listener, request)) = timeout(Duration::from_secs(3), async {
         tokio::join!(client, server)
     })
     .await
     .expect("a replacement listener must be discoverable within the same deadline");
     assert_eq!(result.unwrap().build_id, Some(42));
+    assert!(request.ends_with("&wait=1&wait_timeout_secs=1499&queue_wait_class=batch\n"));
     assert_eq!(
         request,
         format!("GET /select-worker/resume-queued?{query}\n")

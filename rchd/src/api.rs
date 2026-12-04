@@ -124,9 +124,9 @@ enum ApiRequest {
         local_wrapper_id: Option<String>,
         /// If true and all workers are busy, enqueue and wait for a worker.
         wait_for_worker: bool,
-        /// Optional client-provided max queue wait timeout (seconds).
-        /// Effective wait timeout is min(daemon queue timeout, client timeout).
-        wait_timeout_secs: Option<u64>,
+        /// Requested queue duration and whether a compile explicitly opted in
+        /// to a longer batch wait.
+        queue_wait: QueueWait,
         /// Report which worker would be chosen without reserving slots or
         /// opening a durable build (`rch diagnose`).
         dry_run: bool,
@@ -884,7 +884,7 @@ async fn handle_connection_with_metrics(
             request,
             local_wrapper_id,
             wait_for_worker,
-            wait_timeout_secs,
+            queue_wait,
             dry_run,
             resume_queued,
         }) => {
@@ -896,7 +896,7 @@ async fn handle_connection_with_metrics(
                     &ctx,
                     request,
                     wait_for_worker,
-                    wait_timeout_secs,
+                    queue_wait,
                     local_wrapper_id,
                     resume_queued,
                 )
@@ -2271,7 +2271,8 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
     let mut disk_observation_version = None;
     let mut wait_for_worker = false;
     let mut job_mode = false;
-    let mut wait_timeout_secs = None;
+    let mut wait_timeout_value = None;
+    let mut batch_wait = false;
     let mut toolchain = None;
     let mut required_runtime = RequiredRuntime::default();
     let mut command_priority = CommandPriority::Normal;
@@ -2341,7 +2342,14 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
                 wait_for_worker = value == "1" || value.eq_ignore_ascii_case("true");
             }
             "wait_timeout_secs" => {
-                wait_timeout_secs = value.parse::<u64>().ok().filter(|secs| *secs > 0);
+                anyhow::ensure!(
+                    wait_timeout_value.replace(value).is_none(),
+                    "duplicate wait_timeout_secs"
+                );
+            }
+            "queue_wait_class" => {
+                anyhow::ensure!(!batch_wait && value == "batch", "invalid queue wait class");
+                batch_wait = true;
             }
             "toolchain" => {
                 let json = percent_unescape_query_value(value);
@@ -2401,6 +2409,26 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
     }
 
     let project = project.ok_or_else(|| anyhow!("Missing 'project' parameter"))?;
+    let wait_timeout_secs = wait_timeout_value
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .filter(|secs| *secs > 0);
+    let queue_wait = if batch_wait {
+        anyhow::ensure!(
+            wait_for_worker
+                && !dry_run
+                && !job_mode
+                && command
+                    .as_deref()
+                    .is_some_and(|cmd| rch_common::classify_command(cmd).is_compilation),
+            "batch queue wait requires a waiting compilation selection"
+        );
+        QueueWait::Batch {
+            batch_wait_secs: wait_timeout_secs
+                .context("batch queue wait requires a positive wait_timeout_secs")?,
+        }
+    } else {
+        QueueWait::Standard(wait_timeout_secs)
+    };
     let isolated_source = isolated_source.unwrap_or(false);
     if isolated_source {
         source_topology
@@ -2448,7 +2476,7 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
             isolated_source,
         },
         wait_for_worker,
-        wait_timeout_secs,
+        queue_wait,
         local_wrapper_id,
         dry_run,
         resume_queued,
@@ -3034,11 +3062,11 @@ async fn handle_select_worker_with_wrapper(
 
 fn queue_selection_digest(
     request: &SelectionRequest,
-    wait_timeout_secs: Option<u64>,
+    wait: impl Into<QueueWait>,
 ) -> Result<[u8; 32]> {
     let mut digest = Sha256::new();
     digest.update(b"rch-queued-selection-v1\0");
-    digest.update(serde_json::to_vec(&(request, wait_timeout_secs))?);
+    digest.update(serde_json::to_vec(&(request, wait.into()))?);
     Ok(digest.finalize().into())
 }
 
@@ -3046,10 +3074,11 @@ async fn handle_select_worker_mode(
     ctx: &DaemonContext,
     request: SelectionRequest,
     wait_for_worker: bool,
-    wait_timeout_secs: Option<u64>,
+    wait: impl Into<QueueWait>,
     local_wrapper_id: Option<String>,
     resume_queued: bool,
 ) -> Result<SelectionResponse> {
+    let wait = wait.into();
     recover_restart_admission(ctx).await;
     // Resume refusal must close the exchange, never look like a confirmed busy
     // response that permits local fallback. No selector runs before this claim.
@@ -3065,7 +3094,7 @@ async fn handle_select_worker_mode(
             request
                 .hook_pid
                 .ok_or_else(|| anyhow!("missing queued process"))?,
-            &queue_selection_digest(&request, wait_timeout_secs)?,
+            &queue_selection_digest(&request, wait)?,
         )?;
         drop(admission);
         // One line per reattached waiter, so a restart can be checked for
@@ -3193,6 +3222,7 @@ async fn handle_select_worker_mode(
             // Retry if admission evidence changes between selection and reservation.
             let mut reservation_attempts = 0;
             const MAX_ATTEMPTS: u32 = 3;
+            let mut classify_disk_refusal_only = false;
             let mut project_holds = project_exclusions(ctx, &request.project);
             let mut excluded_worker_ids: std::collections::HashSet<String> =
                 project_holds.keys().cloned().collect();
@@ -3254,10 +3284,24 @@ async fn handle_select_worker_mode(
                 let execution_requirements = crate::admission::ExecutionRequirements::new(request)
                     .with_source_topology(&source_topology);
                 let selected_worker_id = selected_endpoint.config.id.clone();
-                if held_worker.as_deref() == Some(selected_worker_id.as_str()) {
+                if held_worker.as_deref() == Some(selected_worker_id.as_str())
+                    && ctx.history.queue_hold_against(waiter).as_deref()
+                        == Some(selected_worker_id.as_str())
+                {
                     steered_off_hold = true;
                     excluded_worker_ids.insert(selected_worker_id.as_str().to_string());
                     continue;
+                }
+                if classify_disk_refusal_only {
+                    // The reservation retry budget is spent. A hard refusal
+                    // would already have returned above. This worker is
+                    // eligible again, so the caller may queue.
+                    return Ok(SelectionResponse {
+                        worker: None,
+                        reason: SelectionReason::AllWorkersBusy,
+                        build_id: None,
+                        diagnostics: None,
+                    });
                 }
 
                 // Reserve the slots.
@@ -3357,6 +3401,8 @@ async fn handle_select_worker_mode(
                         Ok(ActiveBuildAdmission::Admitted(state)) => *state,
                         Ok(
                             refusal @ (ActiveBuildAdmission::Rejected
+                            | ActiveBuildAdmission::DiskHeadroomRejected(_)
+                            | ActiveBuildAdmission::HeldForOlderWaiter
                             | ActiveBuildAdmission::SourceFenceChanged),
                         ) => {
                             drop(circuit_permit);
@@ -3383,7 +3429,14 @@ async fn handle_select_worker_mode(
                                         .is_some_and(|id| ctx.history.has_queued_wrapper(id)),
                                 "wrapper already owns a queued selection"
                             );
-                            if matches!(refusal, ActiveBuildAdmission::SourceFenceChanged) {
+                            if let ActiveBuildAdmission::DiskHeadroomRejected(reason) = refusal {
+                                // A concurrent release, reservation or probe changed
+                                // the final disk verdict. Re-evaluate the same allow-set
+                                // so stale capacity can refresh, contention can queue,
+                                // and a real shortage still returns its disk diagnostic.
+                                debug!(worker = %id, %reason, reservation_attempts, "Rechecking disk admission");
+                                classify_disk_refusal_only = reservation_attempts >= MAX_ATTEMPTS;
+                            } else if matches!(refusal, ActiveBuildAdmission::SourceFenceChanged) {
                                 if reservation_attempts >= MAX_ATTEMPTS {
                                     return Ok(SelectionResponse {
                                         worker: None,
@@ -3399,6 +3452,9 @@ async fn handle_select_worker_mode(
                                 project_holds = project_exclusions(ctx, &request.project);
                                 excluded_worker_ids.extend(project_holds.keys().cloned());
                             } else {
+                                if matches!(refusal, ActiveBuildAdmission::HeldForOlderWaiter) {
+                                    steered_off_hold = true;
+                                }
                                 excluded_worker_ids.insert(id.as_str().to_string());
                             }
                             continue;
@@ -3545,8 +3601,8 @@ async fn handle_select_worker_mode(
         .unwrap_or_else(|| "<unknown>".to_string());
 
     let effective_queue_timeout_secs =
-        queue_wait_secs(request.job_mode, wait_timeout_secs, ctx.queue_timeout_secs);
-    let selection_digest = queue_selection_digest(&request, wait_timeout_secs)?;
+        queue_wait_secs(request.job_mode, wait, ctx.queue_timeout_secs);
+    let selection_digest = queue_selection_digest(&request, wait)?;
     recover_restart_admission(ctx).await;
     let admission = ctx.admission_barrier.read().await;
     if admission.is_closed() || ctx.history.ownership_failed() {
@@ -3780,15 +3836,31 @@ async fn handle_select_worker_mode(
     }
 }
 
-/// Longest admission wait the daemon grants a `--job` request (bd-decdd).
+/// Generous upper bound for a client's explicit extended queue wait.
 const JOB_QUEUE_WAIT_CEILING_SECS: u64 = 24 * 3600;
 
-/// How long a queued request waits: the client's wait, capped at the daemon's
-/// queue timeout. A job never falls back to local (bd-decdd), so that cap only
-/// turned its wait into a refusal and a resubmission at the back of the queue;
-/// a job's longer wait is honoured up to a ceiling. The hook-exit check still
-/// drops a dead waiter's row.
-fn queue_wait_secs(job_mode: bool, client_secs: Option<u64>, daemon_secs: u64) -> u64 {
+/// This is part of the persisted queue identity. Standard must serialize as
+/// the original optional number so pre-upgrade waiters can still reattach.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+enum QueueWait {
+    Standard(Option<u64>),
+    Batch { batch_wait_secs: u64 },
+}
+
+impl From<Option<u64>> for QueueWait {
+    fn from(value: Option<u64>) -> Self {
+        Self::Standard(value)
+    }
+}
+
+fn queue_wait_secs(job_mode: bool, wait: impl Into<QueueWait>, daemon_secs: u64) -> u64 {
+    let client_secs = match wait.into() {
+        QueueWait::Batch { batch_wait_secs } => {
+            return batch_wait_secs.min(JOB_QUEUE_WAIT_CEILING_SECS);
+        }
+        QueueWait::Standard(client_secs) => client_secs,
+    };
     let daemon_secs = daemon_secs.max(1);
     let cap = if job_mode {
         daemon_secs.max(JOB_QUEUE_WAIT_CEILING_SECS)
@@ -3932,6 +4004,12 @@ fn parse_maintenance_query(query: &str) -> Result<MaintenanceQuery> {
 /// Taking the write lock fences recovery against any selection still reserving
 /// durable work, and against shutdown's final ownership/quiescence check.
 pub(crate) async fn recover_restart_admission(ctx: &DaemonContext) {
+    // Selection holds a shared guard through probing and durable reservation.
+    // An unconditional writer here makes an unrelated worker's slow SSH probe
+    // block every new selector, including each retry from the durable queue.
+    if !ctx.admission_barrier.read().await.needs_recovery_check() {
+        return;
+    }
     let mut admission = ctx.admission_barrier.write().await;
     admission.recover(Instant::now(), maintenance_wall_ms());
     let events = admission.take_events();
@@ -7246,6 +7324,24 @@ mod tests {
         assert!(restored.active_build(selected.build_id.unwrap()).is_some());
     }
 
+    struct MockCapacityProbe;
+
+    impl MockCapacityProbe {
+        fn enable(ctx: &mut DaemonContext) -> Self {
+            rch_common::mock::set_thread_mock_override(Some(true));
+            Arc::make_mut(&mut ctx.worker_selector).set_ssh_pool(Some(Arc::new(
+                rch_common::SshPool::new(rch_common::SshOptions::default()),
+            )));
+            Self
+        }
+    }
+
+    impl Drop for MockCapacityProbe {
+        fn drop(&mut self) {
+            rch_common::mock::clear_thread_mock_override();
+        }
+    }
+
     /// GH #155: an existing waiter must drive its own bounded capacity refresh,
     /// even when no later build completes and no newcomer causes a probe.
     /// Only capability transport is mocked; queue persistence, completion and
@@ -7253,21 +7349,10 @@ mod tests {
     #[tokio::test]
     async fn disk_contention_waiter_reprobes_after_completion_without_another_build() {
         let _guard = test_guard!();
-        struct MockProbeGuard;
-        impl Drop for MockProbeGuard {
-            fn drop(&mut self) {
-                rch_common::mock::clear_thread_mock_override();
-            }
-        }
-        rch_common::mock::set_thread_mock_override(Some(true));
-        let _mock = MockProbeGuard;
-
         let (tmp, mut ctx, mut request, owner_id) = disk_contention_fixture().await;
+        let _mock = MockCapacityProbe::enable(&mut ctx);
         request.job_mode = true;
         request.preferred_workers = vec![WorkerId::new("disk-worker")];
-        Arc::make_mut(&mut ctx.worker_selector).set_ssh_pool(Some(Arc::new(
-            rch_common::SshPool::new(rch_common::SshOptions::default()),
-        )));
         let worker = ctx.pool.get(&WorkerId::new("disk-worker")).await.unwrap();
         let wrapper = format!("rchw-{}", Uuid::new_v4());
         let waiting_ctx = ctx.clone();
@@ -7355,6 +7440,108 @@ mod tests {
             .unwrap();
         assert_eq!(worker.used_slots(), 1);
         assert_eq!(ctx.history.reserved_disk_headroom_gib("disk-worker"), 64);
+    }
+
+    #[tokio::test]
+    async fn final_disk_refusal_rechecks_capacity_and_competing_reservations() {
+        let _guard = test_guard!();
+        for change in ["completion", "reservation", "insufficient", "unknown"] {
+            let (_tmp, mut ctx, mut request, owner_id) = disk_contention_fixture().await;
+            let _mock = MockCapacityProbe::enable(&mut ctx);
+            let worker = ctx.pool.get(&WorkerId::new("disk-worker")).await.unwrap();
+            // 24 GiB fits beside the 64 GiB owner and the 10 GiB floor.
+            request.disk_headroom_gib = 24;
+            // Suspend the real selection after choosing the worker and before
+            // reserving its slots, as in the source-fence race regression.
+            let audit = ctx.worker_selector.audit_log.write().await;
+            let selecting = handle_select_worker_with_wrapper(
+                &ctx,
+                request,
+                false,
+                None,
+                Some("rchw-racing-disk-selection".into()),
+            );
+            tokio::pin!(selecting);
+            tokio::task::unconstrained(std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(selecting.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            }))
+            .await;
+            assert_eq!(worker.used_slots(), 1);
+            assert_eq!(ctx.history.reserved_disk_headroom_gib("disk-worker"), 64);
+
+            match change {
+                "completion" => handle_release_worker(&ctx, disk_contention_release(owner_id))
+                    .await
+                    .unwrap(),
+                "reservation" => {
+                    assert!(worker.reserve_slots(1).await);
+                    ctx.history
+                        .try_start_active_build_with_waiter(
+                            "disk-competitor".into(),
+                            "disk-worker".into(),
+                            "cargo check".into(),
+                            0,
+                            Some("rchw-racing-disk-owner".into()),
+                            1,
+                            rch_common::BuildLocation::Remote,
+                            None,
+                            crate::disk_pressure::DiskHeadroomAdmission {
+                                requested_gib: 8,
+                                floor_gib: 10,
+                                capacity: worker.disk_capacity_observation().await,
+                                warm_policy: None,
+                            },
+                            Some(worker.endpoint_snapshot().await),
+                        )
+                        .unwrap()
+                        .unwrap();
+                }
+                "insufficient" => set_test_build_disk(&ctx.pool, "disk-worker", 32.0).await,
+                "unknown" => {
+                    let mut caps = worker.capabilities().await;
+                    caps.build_disk_free_gb = None;
+                    worker.set_capabilities(caps).await;
+                }
+                _ => unreachable!(),
+            }
+            drop(audit);
+            let response = selecting.await.unwrap();
+            if change == "completion" {
+                assert_eq!(response.worker.unwrap().id.as_str(), "disk-worker");
+                assert_eq!(worker.capabilities().await.build_disk_free_gb, Some(1024.0));
+                assert_eq!(worker.used_slots(), 1);
+                assert_eq!(ctx.history.reserved_disk_headroom_gib("disk-worker"), 24);
+                continue;
+            }
+
+            assert!(response.worker.is_none(), "{change}");
+            let expected_code = if change == "reservation" {
+                assert_eq!(response.reason, SelectionReason::AllWorkersBusy);
+                assert_eq!(worker.used_slots(), 2);
+                assert_eq!(ctx.history.reserved_disk_headroom_gib("disk-worker"), 72);
+                "disk_headroom_reserved"
+            } else {
+                assert!(matches!(
+                    response.reason,
+                    SelectionReason::NoAdmissibleWorkers(_)
+                ));
+                assert_eq!(worker.used_slots(), 1);
+                assert_eq!(ctx.history.reserved_disk_headroom_gib("disk-worker"), 64);
+                if change == "unknown" {
+                    "disk_headroom_unknown"
+                } else {
+                    "disk_headroom_insufficient"
+                }
+            };
+            assert!(
+                response.diagnostics.unwrap().workers[0]
+                    .reason_codes
+                    .iter()
+                    .any(|code| code == expected_code),
+                "{change}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -10298,6 +10485,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn open_restart_barrier_allows_concurrent_worker_admission() {
+        let _guard = test_guard!();
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("ready", 4)).await;
+        set_test_build_disk(&pool, "ready", 100.0).await;
+        let ctx = make_test_context(pool);
+        let ApiRequest::SelectWorker { request, .. } = parse_request(
+            "GET /select-worker?project=next&command=cargo%20check&cores=1&worker=ready&runtime=none",
+        ).unwrap() else {
+            panic!("expected selection");
+        };
+
+        // Stand in for another selector holding its read guard over a slow
+        // capability probe. Admission on a ready worker must still complete.
+        let probing = ctx.admission_barrier.read().await;
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            handle_select_worker(&ctx, request, false, None),
+        )
+        .await
+        .expect("an idle maintenance barrier blocked a second selection")
+        .unwrap();
+        assert_eq!(response.worker.unwrap().id.as_str(), "ready");
+        assert!(
+            ctx.history
+                .active_build(response.build_id.unwrap())
+                .is_some()
+        );
+        drop(probing);
+    }
+
+    #[tokio::test]
     async fn restart_admission_lifecycle_logging_releases_lock_before_output() {
         use tracing::instrument::WithSubscriber;
         use tracing_subscriber::prelude::*;
@@ -10794,6 +11013,91 @@ mod tests {
         assert_eq!(queue_wait_secs(true, Some(0), 0), 1);
     }
 
+    #[tokio::test]
+    async fn explicit_batch_compile_persists_its_long_wait_without_job_mode() {
+        let (tmp, ctx, _, _owner_id) = disk_contention_fixture().await;
+        let hook_pid = crate::history::observable_test_process_id();
+        let line = format!(
+            "GET /select-worker/disk-budget?project=batch-compile&command=cargo%20check&cores=1&disk_headroom_gib=64&runtime=none&hook_pid={hook_pid}&local_wrapper_id=rchw-batch&wait=1&wait_timeout_secs=1499"
+        );
+        let ApiRequest::SelectWorker {
+            queue_wait: ordinary,
+            ..
+        } = parse_request(&line).unwrap()
+        else {
+            panic!("selection expected")
+        };
+        let ApiRequest::SelectWorker {
+            request,
+            queue_wait,
+            local_wrapper_id,
+            ..
+        } = parse_request(&format!("{line}&queue_wait_class=batch")).unwrap()
+        else {
+            panic!("batch selection expected")
+        };
+        assert!(!request.job_mode);
+        assert_eq!(queue_wait_secs(false, ordinary, 300), 300);
+        let digest = queue_selection_digest(&request, queue_wait).unwrap();
+        assert_ne!(digest, queue_selection_digest(&request, ordinary).unwrap());
+
+        let waiting_ctx = ctx.clone();
+        let waiter = tokio::spawn(async move {
+            handle_select_worker_mode(
+                &waiting_ctx,
+                request,
+                true,
+                queue_wait,
+                local_wrapper_id,
+                false,
+            )
+            .await
+        });
+        let queued = wait_for_disk_queue(&ctx).await;
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        let restored =
+            BuildHistory::load_from_file(&tmp.path().join("history.jsonl"), 100).unwrap();
+        let row = restored.queued_build(queued.id).unwrap();
+        let contract = row.selection_contract.unwrap();
+        assert_eq!(row.queued_at, queued.queued_at);
+        assert_eq!(contract.timeout_secs, 1499);
+        assert_eq!(contract.digest, digest);
+        assert!(
+            restored
+                .resume_queued_build("rchw-batch", hook_pid, &digest)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn batch_queue_wait_requires_an_explicit_bounded_compile_request() {
+        let base = "GET /select-worker?project=batch&queue_wait_class=batch";
+        for query in [
+            "&wait=1&command=cargo%20check",
+            "&wait=1&command=cargo%20check&wait_timeout_secs=0",
+            "&wait=1&command=cargo%20check&wait_timeout_secs=x",
+            "&wait=1&command=echo%20hello&wait_timeout_secs=1499",
+            "&wait=0&command=cargo%20check&wait_timeout_secs=1499",
+            "&job_mode=1&wait=1&command=cargo%20check&wait_timeout_secs=1499",
+            "&dry_run=1&wait=1&command=cargo%20check&wait_timeout_secs=1499",
+            "&queue_wait_class=batch&wait=1&command=cargo%20check&wait_timeout_secs=1499",
+        ] {
+            assert!(parse_request(&format!("{base}{query}")).is_err(), "{query}");
+        }
+        let ApiRequest::SelectWorker { queue_wait, .. } = parse_request(&format!(
+            "{base}&wait=1&command=cargo%20check&wait_timeout_secs={}",
+            u64::MAX
+        ))
+        .unwrap() else {
+            panic!("selection expected")
+        };
+        assert_eq!(
+            queue_wait_secs(false, queue_wait, 300),
+            JOB_QUEUE_WAIT_CEILING_SECS
+        );
+    }
+
     fn hold_diagnostic(
         id: &str,
         available: u32,
@@ -11010,14 +11314,23 @@ mod tests {
                 },
             )
             .unwrap();
+        // Stop this request after its worker choice and before reservation.
+        // An older waiter claims that worker during the handoff to history.
+        let audit = ctx.worker_selector.audit_log.write().await;
+        let selecting = handle_select_worker(&ctx, request.clone(), false, None);
+        tokio::pin!(selecting);
+        tokio::task::unconstrained(std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(selecting.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        }))
+        .await;
         assert!(ctx.history.claim_queue_hold(
             queued.id,
             queued.queued_at_mono,
             "recovering".into()
         ));
-        let blocked = handle_select_worker(&ctx, request.clone(), false, None)
-            .await
-            .unwrap();
+        drop(audit);
+        let blocked = selecting.await.unwrap();
         assert!(blocked.worker.is_none());
         assert_eq!(blocked.reason, SelectionReason::AllWorkersBusy);
         assert_eq!(worker.used_slots(), 0);
@@ -13287,11 +13600,11 @@ mod tests {
         match req {
             ApiRequest::SelectWorker {
                 wait_for_worker,
-                wait_timeout_secs,
+                queue_wait,
                 ..
             } => {
                 assert!(wait_for_worker);
-                assert_eq!(wait_timeout_secs, Some(45));
+                assert_eq!(queue_wait, QueueWait::Standard(Some(45)));
             }
             _ => assert!(false, "expected select worker request"),
         }
@@ -13300,21 +13613,19 @@ mod tests {
         match req {
             ApiRequest::SelectWorker {
                 wait_for_worker,
-                wait_timeout_secs,
+                queue_wait,
                 ..
             } => {
                 assert!(!wait_for_worker);
-                assert_eq!(wait_timeout_secs, None);
+                assert_eq!(queue_wait, QueueWait::Standard(None));
             }
             _ => assert!(false, "expected select worker request"),
         }
 
         let req = parse_request("GET /select-worker?project=test&wait_timeout_secs=0").unwrap();
         match req {
-            ApiRequest::SelectWorker {
-                wait_timeout_secs, ..
-            } => {
-                assert_eq!(wait_timeout_secs, None);
+            ApiRequest::SelectWorker { queue_wait, .. } => {
+                assert_eq!(queue_wait, QueueWait::Standard(None));
             }
             _ => assert!(false, "expected select worker request"),
         }

@@ -160,6 +160,12 @@ impl RestartAdmissionState {
         self.lease.is_some() || self.shutdown_committed
     }
 
+    /// The recovery tick only mutates a recoverable lease or drains lifecycle
+    /// events left by an interrupted maintenance command.
+    pub(crate) fn needs_recovery_check(&self) -> bool {
+        (self.lease.is_some() && !self.shutdown_committed) || !self.pending_events.is_empty()
+    }
+
     pub(crate) fn recover(&mut self, now: Instant, wall_ms: u64) -> bool {
         self.recover_with(now, wall_ms, |owner| {
             owner_presence(owner.pid, Some(&owner.process_identity))
