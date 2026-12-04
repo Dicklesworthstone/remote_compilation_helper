@@ -2929,7 +2929,12 @@ mod tests {
             }
         }
 
-        let mut receiver = AtpObjectMux::new(Wire::from_input(sender.inner().output.clone()));
+        let mut receiver = AtpObjectMux::new(Wire {
+            input: VecDeque::from(sender.inner().output.clone()),
+            eof: true,
+            quantum: 4096,
+            ..Wire::default()
+        });
         let mut delivered = Vec::new();
         loop {
             match receiver.poll_pump_once(&mut cx, 0) {
