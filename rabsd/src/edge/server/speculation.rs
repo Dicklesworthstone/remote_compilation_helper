@@ -657,9 +657,9 @@ fn handle_speculation_edit(
                     .iter()
                     .filter(|path| {
                         manifest.is_some_and(|m| {
-                            m.members.iter().any(|entry| {
-                                entry.relative_path == **path && entry.kind == MemberKind::Regular
-                            })
+                            m.members
+                                .get(*path)
+                                .is_some_and(|kind| matches!(kind, MemberKind::Regular { .. }))
                         })
                     })
                     .cloned()
@@ -674,7 +674,7 @@ fn handle_speculation_edit(
                     "files": files,
                     "snapshot_published": true,
                     "superseded_previous_snapshot": superseded_previous,
-                    "snapshot_digest": hex_bytes(&snapshot_digest.bytes),
+                    "snapshot_digest": hex_bytes(&snapshot_digest),
                     "superseded": superseded_json,
                     "submission": {
                         "status": "no-regular-source-files",
@@ -1504,8 +1504,12 @@ fn validate_workspace_root(value: &Value) -> Result<PathBuf, String> {
     }
     let canonical = std::fs::canonicalize(&path)
         .map_err(|error| format!("workspace_root {} unavailable: {error}", path.display()))?;
-    let meta = std::fs::metadata(&canonical)
-        .map_err(|error| format!("workspace_root {} unavailable: {error}", canonical.display()))?;
+    let meta = std::fs::metadata(&canonical).map_err(|error| {
+        format!(
+            "workspace_root {} unavailable: {error}",
+            canonical.display()
+        )
+    })?;
     if !meta.is_dir() {
         return Err(format!(
             "workspace_root {} is not a directory",
@@ -2990,8 +2994,16 @@ mod tests {
         std::fs::create_dir_all(&state_dir).unwrap();
         let workspace = temp.path().join("workspace");
         std::fs::create_dir_all(workspace.join("src")).unwrap();
-        std::fs::write(workspace.join("src/keep.rs"), b"pub fn keep() -> u32 { 1 }\n").unwrap();
-        std::fs::write(workspace.join("src/gone.rs"), b"pub fn gone() -> u32 { 2 }\n").unwrap();
+        std::fs::write(
+            workspace.join("src/keep.rs"),
+            b"pub fn keep() -> u32 { 1 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            workspace.join("src/gone.rs"),
+            b"pub fn gone() -> u32 { 2 }\n",
+        )
+        .unwrap();
 
         let alias = temp.path().join("workspace-symlink");
         std::os::unix::fs::symlink(&workspace, &alias).unwrap();
@@ -2999,7 +3011,9 @@ mod tests {
 
         let cas = Arc::new(mount_and_reconcile(&state_dir.join("cas")).unwrap());
         let coord = Arc::new(CoordLive::with_cas(Arc::clone(&cas)));
-        coord.acquire_boot_authority("m14-fresh-eyes-cluster").unwrap();
+        coord
+            .acquire_boot_authority("m14-fresh-eyes-cluster")
+            .unwrap();
         coord.mark_up();
         let edge = Arc::new(Mutex::new(SpeculationEdge::default()));
 
@@ -3115,8 +3129,8 @@ mod tests {
         assert!(err.contains("exceeds maximum"), "{err}");
 
         let huge_hex = "ab".repeat(MAX_CI_SIGNATURE_BYTES + 1);
-        let hex_err = parse_hex_bytes(&huge_hex, "claim.signature_hex", MAX_CI_SIGNATURE_BYTES)
-            .unwrap_err();
+        let hex_err =
+            parse_hex_bytes(&huge_hex, "claim.signature_hex", MAX_CI_SIGNATURE_BYTES).unwrap_err();
         assert!(hex_err.contains("exceeds maximum"), "{hex_err}");
 
         // 5. Git prewarm action_key uses 64-char hex consistent with speculation-edit.
@@ -3131,6 +3145,7 @@ mod tests {
                 "event_kind": "branch-checkout",
                 "workspace_root": workspace.to_str().unwrap(),
                 "head_commit_oid": "commit-hex-1",
+                "worktree_id": "wt-fmt",
                 "dependency_critical_path": [{
                     "invocation_tag": "dep-hex-1",
                     "source_files": ["src/keep.rs"],

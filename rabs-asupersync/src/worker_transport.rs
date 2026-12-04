@@ -236,14 +236,15 @@ pub fn classify_worker_record_for_zero_rtt(kind: &str) -> (MessageClass, &'stati
         | "toolchain-seal"
         | "result-resume"
         | "output-read"
-        | "artifact-read" => (MessageClass::ActionSubmission, "rabs.worker.execute_action.v1"),
+        | "artifact-read" => (
+            MessageClass::ActionSubmission,
+            "rabs.worker.execute_action.v1",
+        ),
         "session-challenge" | "worker-auth" | "session-ok" | "execution-lease-renew" => {
             (MessageClass::LeaseChange, "rabs.worker.lease.v1")
         }
         "cancel" => (MessageClass::Cancellation, "rabs.worker.cancel.v1"),
-        "output-ack" | "artifact-ack" => {
-            (MessageClass::Publication, "rabs.worker.publication.v1")
-        }
+        "output-ack" | "artifact-ack" => (MessageClass::Publication, "rabs.worker.publication.v1"),
         _ => (MessageClass::ReadOnlyQuery, "rabs.worker.unclassified.v1"),
     }
 }
@@ -1122,17 +1123,6 @@ fn established_raw(
     Ok((stream, identity))
 }
 
-fn established(
-    stream: TlsStream<TcpStream>,
-    protocol: PeerProtocol,
-) -> Result<AuthenticatedPeer, String> {
-    let (stream, identity) = established_raw(stream, protocol)?;
-    Ok(AuthenticatedPeer {
-        stream: JsonAtpStream::new(stream),
-        identity,
-    })
-}
-
 /// Authenticate an accepted socket before reading a single application record.
 pub async fn accept_peer(
     acceptor: &TlsAcceptor,
@@ -1574,11 +1564,19 @@ mod tests {
         test_ca(root.path(), "ca");
         let files = test_identity(root.path(), "ca", "peer", "serverAuth,clientAuth", "2");
         for _ in 0..2 {
-            for protocol in [PeerProtocol::Worker, PeerProtocol::EdgeCoordinator] {
+            for protocol in [
+                PeerProtocol::Worker,
+                PeerProtocol::EdgeCoordinator,
+                PeerProtocol::ObjectTransfer,
+            ] {
                 let (acceptor, connector) = match protocol {
                     PeerProtocol::Worker => (files.acceptor().unwrap(), files.connector().unwrap()),
                     PeerProtocol::EdgeCoordinator => (
                         files.edge_coordinator_acceptor().unwrap(),
+                        files.connector_for(protocol).unwrap(),
+                    ),
+                    PeerProtocol::ObjectTransfer => (
+                        files.object_transfer_acceptor().unwrap(),
                         files.connector_for(protocol).unwrap(),
                     ),
                 };
@@ -1638,6 +1636,9 @@ mod tests {
                                 PeerProtocol::EdgeCoordinator => {
                                     server.edge_coordinator_acceptor()?
                                 }
+                                PeerProtocol::ObjectTransfer => {
+                                    server.object_transfer_acceptor()?
+                                }
                             };
                             let listener = asupersync::net::TcpListener::bind("127.0.0.1:0")
                                 .await
@@ -1651,6 +1652,9 @@ mod tests {
                                 PeerProtocol::Worker => accept_peer(&acceptor, stream).await?,
                                 PeerProtocol::EdgeCoordinator => {
                                     accept_edge_peer(&acceptor, stream, allowed_edges).await?
+                                }
+                                PeerProtocol::ObjectTransfer => {
+                                    return Err("object-transfer uses AtpObjectMux".to_owned());
                                 }
                             };
                             let mut bytes = [0; REQUEST.len()];
@@ -1685,6 +1689,9 @@ mod tests {
                     PeerProtocol::EdgeCoordinator => {
                         connect_coordinator_peer(&address, "localhost", client, coordinator_pin)
                             .await?
+                    }
+                    PeerProtocol::ObjectTransfer => {
+                        return Err("object-transfer uses AtpObjectMux".to_owned());
                     }
                 };
                 peer.stream
@@ -2800,5 +2807,91 @@ mod tests {
             payload,
             &signature,
         ));
+    }
+
+    #[test]
+    fn object_mux_control_preempts_saturated_bulk_and_classifies_zero_rtt_records() {
+        use rabs_protocol::sequence_domains::SequenceDomain;
+
+        // 1. Verify worker record kind classification against J022 0-RTT policy.
+        let early = JsonAtpStream::new_early_data(Wire::default());
+        assert!(early.check_record_zero_rtt_admission("ping").is_ok());
+        assert!(
+            early
+                .check_record_zero_rtt_admission("request-status")
+                .is_ok()
+        );
+        for state_changing in [
+            "canonical-exec",
+            "source-begin",
+            "cancel",
+            "execution-lease-renew",
+            "output-ack",
+            "artifact-ack",
+            "unknown-op",
+        ] {
+            assert!(
+                early
+                    .check_record_zero_rtt_admission(state_changing)
+                    .is_err(),
+                "{state_changing} must be refused in 0-RTT"
+            );
+        }
+
+        // 2. Verify AtpObjectMux control reserve admits and preempts saturated bulk.
+        let limits = PeerQueueLimits {
+            max_bytes: 2 * 1024,
+            max_messages: 16,
+        };
+        let mut sender = AtpObjectMux::new(Wire::default()).with_queue_limits(limits, 512);
+        let chunk = AtpObjectChunk {
+            transfer_id: 7,
+            chunk_index: 1,
+            offset: 0,
+            chunk_digest: [0xAB; 32],
+            data: vec![0x55; 400],
+        };
+        let mut bulk_enqueued = 0;
+        loop {
+            match sender.enqueue_object_chunk(&chunk) {
+                Ok(()) => bulk_enqueued += 1,
+                Err(OutboundEnqueueError::Backpressure(_)) => break,
+                Err(OutboundEnqueueError::Invalid(e)) => panic!("unexpected invalid: {e}"),
+            }
+        }
+        assert!(
+            bulk_enqueued >= 2,
+            "bulk lane should accept multiple chunks"
+        );
+        // Control MUST still admit into the untouchable 512-byte reserve!
+        sender
+            .enqueue_control(
+                SequenceDomain::AuthorityControl,
+                1,
+                b"{\"kind\":\"cancel\"}",
+            )
+            .expect("control must enter untouchable reserve under bulk saturation");
+
+        // Drain all frames and verify Control was emitted FIRST on the wire!
+        let mut drained = Vec::new();
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        loop {
+            match sender.poll_drain_outbound(&mut cx, usize::MAX) {
+                Poll::Ready(Ok(_)) if sender.pending_outbound_frames() == 0 => break,
+                Poll::Ready(Ok(_)) | Poll::Pending => {}
+                Poll::Ready(Err(e)) => panic!("drain failed: {e}"),
+            }
+        }
+        drained.extend_from_slice(&sender.inner().output);
+        assert!(sender.stats().control_preempted_bulk >= 1);
+
+        // Decode frames from wire bytes and assert frame #0 is Control!
+        let mut codec = AtpFrameCodec::with_max_frame_size(MAX_WIRE_FRAME as u64);
+        let mut buf = BytesMut::from(drained.as_slice());
+        let first = codec.decode(&mut buf).unwrap().expect("first wire frame");
+        assert_eq!(first.frame_type(), FrameType::Control);
+        let second = codec.decode(&mut buf).unwrap().expect("second wire frame");
+        assert_eq!(second.frame_type(), FrameType::ObjectData);
     }
 }

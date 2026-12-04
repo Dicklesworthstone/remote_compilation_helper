@@ -1405,15 +1405,16 @@ impl<'a, S> RecordPeer<'a, S> {
             "worker record exceeds ATP limit",
         )?;
         let kind = frame.value()["kind"].as_str();
-        let (class, operation) = rabs_asupersync::worker_transport::classify_worker_record_for_zero_rtt(
-            kind.unwrap_or(""),
-        );
+        let (class, operation) =
+            rabs_asupersync::worker_transport::classify_worker_record_for_zero_rtt(
+                kind.unwrap_or(""),
+            );
         rabs_asupersync::worker_transport::enforce_zero_rtt_policy(
             self.handshake_complete,
             class,
             operation,
         )
-        .map_err(|refusal| invalid(&refusal.to_string()))?;
+        .map_err(|refusal| invalid(refusal.to_string()))?;
         self.begin_frame(kind)?;
         Ok(frame.into_bytes())
     }

@@ -16,9 +16,14 @@ use rabs_asupersync::worker_transport::{
     AtpMuxEvent, AtpMuxFrame, AtpMuxStats, AtpObjectChunk, AtpObjectMux, MAX_OBJECT_CHUNK_BYTES,
     OutboundEnqueueError, TlsFiles, connect_object_mux,
 };
-use rabs_cas::blob_store::{BlobStoreLayout, DurabilityPolicy, PutOutcome};
-use rabs_cas::metadata_store::{QuarantineScope, RabsMetadataStore, digest_key};
+use rabs_cas::blob_store::{BlobStoreLayout, DurabilityPolicy, PutOutcome, RAW_PROFILE_V1};
+use rabs_cas::digest_set::ATP_OBJECT_CONTENT_DOMAIN;
+use rabs_cas::metadata_store::{QuarantineScope, RabsMetadataStore, SqlValue};
 use rabs_cas::sparse_writer::{SparseError, SparseTransfer};
+use rabs_protocol::control_reserve::{
+    ControlSaturationGateMetrics, ControlSaturationGatePolicy, ControlTransportArchitecture,
+    MultiConnectionBundle, PeerSessionBinding, evaluate_control_saturation_gate_or_separate,
+};
 use rabs_protocol::identity_store::TrustScope;
 use rabs_protocol::object_transfer::{
     CreditWindow, FindMissingObjects, MAX_QUERY_BATCH, TransferAckState,
@@ -28,10 +33,11 @@ use rabs_protocol::sequence_domains::SequenceDomain;
 use rabs_protocol::zero_rtt_policy::MessageClass;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
+use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
 /// Default raw binary chunk size (`64 KiB` — small enough for sub-millisecond
@@ -48,15 +54,9 @@ pub enum ObjectTransferError {
     /// Peer violated wire protocol, bounds, 0-RTT policy, or sequence rules.
     Protocol(String),
     /// A received chunk failed SHA-256 verification before touching `SparseTransfer`.
-    CorruptChunk {
-        chunk_index: u64,
-        offset: u64,
-    },
+    CorruptChunk { chunk_index: u64, offset: u64 },
     /// Assembled sparse file failed whole-object digest verification on `finish`.
-    WholeObjectDigestMismatch {
-        declared: String,
-        computed: String,
-    },
+    WholeObjectDigestMismatch { declared: String, computed: String },
     /// Durable CAS staging or metadata store failure.
     Storage(String),
     /// All configured replicas were already quarantined or failed.
@@ -132,7 +132,7 @@ impl Default for ObjectFetchOptions {
             attempt_id: 1,
             chunk_size: DEFAULT_CHUNK_BYTES,
             credit_window: DEFAULT_CREDIT_WINDOW,
-            durability: DurabilityPolicy::Durable,
+            durability: DurabilityPolicy::FULL,
             control_probes: ControlProbeConfig::default(),
         }
     }
@@ -170,6 +170,217 @@ pub struct FailoverTransferReceipt {
     pub quarantined_locations: Vec<String>,
 }
 
+/// J027 physically-separated control + bulk mTLS session bound to the exact
+/// same authenticated peer identity, session generation, coordinator authority,
+/// and negotiated capability set (`rabs_protocol::control_reserve`).
+///
+/// Routes all `AuthorityControl` messages (`control-ping`, `control-cancel`,
+/// `lease-renew`) onto a dedicated mTLS TCP connection with `TCP_NODELAY` so
+/// kernel TCP bulk socket buffers can NEVER introduce head-of-line latency
+/// onto urgent control traffic.
+pub struct DedicatedControlPlusBulkSession<S> {
+    pub control: AtpObjectMux<S>,
+    pub bulk: AtpObjectMux<S>,
+    pub binding_digest: TypedDigest,
+}
+
+impl<S> DedicatedControlPlusBulkSession<S> {
+    /// Construct and cryptographically validate a J027 control + bulk session
+    /// bundle. Fails closed on any mismatch in SPKI peer identity, session
+    /// generation, coordinator authority, or capability set.
+    ///
+    /// # Errors
+    /// Returns [`ObjectTransferError::Protocol`] if [`MultiConnectionBundle::validate_binding`]
+    /// refuses the pair.
+    pub fn new(
+        control: AtpObjectMux<S>,
+        bulk: AtpObjectMux<S>,
+        control_binding: PeerSessionBinding,
+        bulk_binding: PeerSessionBinding,
+    ) -> Result<Self, ObjectTransferError> {
+        let bundle = MultiConnectionBundle {
+            control_connection: control_binding,
+            bulk_connections: vec![bulk_binding],
+        };
+        let binding_digest = bundle.validate_binding().map_err(|refusal| {
+            ObjectTransferError::Protocol(format!("J027 binding refused: {refusal:?}"))
+        })?;
+        Ok(Self {
+            control,
+            bulk,
+            binding_digest,
+        })
+    }
+}
+
+/// Session-binding metadata shared across J027 physically-separated control and
+/// bulk mTLS connections.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionBindingContext {
+    pub session_generation: u64,
+    pub coordinator_authority: TypedDigest,
+    pub capability_set_digest: TypedDigest,
+}
+
+/// Send one urgent `control-ping` over an [`AtpObjectMux`] control lane
+/// (`SequenceDomain::AuthorityControl`) and return exact RTT in microseconds.
+///
+/// # Errors
+/// Returns [`ObjectTransferError`] on transport, framing, or mismatched pong.
+pub async fn probe_control_rtt_us<
+    S: asupersync::io::AsyncRead + asupersync::io::AsyncWrite + Unpin,
+>(
+    control: &mut AtpObjectMux<S>,
+    transfer_id: u64,
+    probe_id: u64,
+) -> Result<u64, ObjectTransferError> {
+    control
+        .check_operation_admission(MessageClass::ReadOnlyQuery, "rabs.worker.probe.v1")
+        .map_err(|refusal| ObjectTransferError::Protocol(refusal.to_string()))?;
+    let ping = json!({
+        "kind": "control-ping",
+        "transfer_id": transfer_id,
+        "probe_id": probe_id,
+    });
+    let bytes = serde_json::to_vec(&ping)
+        .map_err(|error| ObjectTransferError::Protocol(format!("encode ping: {error}")))?;
+    let started = Instant::now();
+    control
+        .enqueue_control_next(SequenceDomain::AuthorityControl, &bytes)
+        .map_err(|error| ObjectTransferError::Protocol(error.to_string()))?;
+    control.flush_all().await?;
+
+    let Some(frame) = control.recv_frame().await? else {
+        return Err(ObjectTransferError::Transport(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "dedicated control connection closed before control-pong",
+        )));
+    };
+    let AtpMuxFrame::Control(msg) = frame else {
+        return Err(ObjectTransferError::Protocol(
+            "dedicated control connection received forbidden bulk chunk".to_owned(),
+        ));
+    };
+    let reply: Value = serde_json::from_slice(&msg.payload)
+        .map_err(|error| ObjectTransferError::Protocol(format!("decode pong: {error}")))?;
+    if reply["kind"] != "control-pong" || reply["probe_id"].as_u64() != Some(probe_id) {
+        return Err(ObjectTransferError::Protocol(format!(
+            "unexpected reply on dedicated control connection: {reply}"
+        )));
+    }
+    Ok(u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX))
+}
+
+impl<S: asupersync::io::AsyncRead + asupersync::io::AsyncWrite + Unpin>
+    DedicatedControlPlusBulkSession<S>
+{
+    /// Send one urgent `control-ping` over the physically-separated control
+    /// connection (`SequenceDomain::AuthorityControl`) and return exact RTT in
+    /// microseconds.
+    ///
+    /// # Errors
+    /// Returns [`ObjectTransferError`] on transport, framing, or mismatched pong.
+    pub async fn probe_control_rtt_us(
+        &mut self,
+        transfer_id: u64,
+        probe_id: u64,
+    ) -> Result<u64, ObjectTransferError> {
+        probe_control_rtt_us(&mut self.control, transfer_id, probe_id).await
+    }
+}
+
+/// Evaluate J027 [`evaluate_control_saturation_gate_or_separate`] on observed
+/// control-under-bulk saturation metrics and a peer's multi-connection bundle.
+///
+/// # Errors
+/// Returns [`ObjectTransferError::Protocol`] if single-connection multiplexing
+/// breaches the gate and physical separation fails validation.
+pub fn select_control_transport_architecture(
+    policy: &ControlSaturationGatePolicy,
+    metrics: &ControlSaturationGateMetrics,
+    bundle: Option<&MultiConnectionBundle>,
+) -> Result<ControlTransportArchitecture, ObjectTransferError> {
+    evaluate_control_saturation_gate_or_separate(policy, metrics, bundle).map_err(|refusal| {
+        ObjectTransferError::Protocol(format!("J027 control saturation gate refused: {refusal:?}"))
+    })
+}
+
+/// Cryptographically validate that a physically-separated J027 control and bulk
+/// mTLS connection pair authenticated the exact same SPKI peer identity and
+/// session-binding tuple (`MultiConnectionBundle::validate_binding`).
+///
+/// # Errors
+/// Returns [`ObjectTransferError::Protocol`] if the SPKI peer identities or
+/// session binding metadata disagree.
+pub fn validate_dedicated_control_plus_bulk_bindings(
+    control_peer_id: &[u8; 32],
+    bulk_peer_id: &[u8; 32],
+    binding: &SessionBindingContext,
+) -> Result<TypedDigest, ObjectTransferError> {
+    let control_binding = PeerSessionBinding {
+        peer_id: hex_bytes(control_peer_id),
+        session_generation: binding.session_generation,
+        coordinator_authority: binding.coordinator_authority.clone(),
+        capability_set_digest: binding.capability_set_digest.clone(),
+    };
+    let bulk_binding = PeerSessionBinding {
+        peer_id: hex_bytes(bulk_peer_id),
+        session_generation: binding.session_generation,
+        coordinator_authority: binding.coordinator_authority.clone(),
+        capability_set_digest: binding.capability_set_digest.clone(),
+    };
+    let bundle = MultiConnectionBundle {
+        control_connection: control_binding,
+        bulk_connections: vec![bulk_binding],
+    };
+    bundle.validate_binding().map_err(|refusal| {
+        ObjectTransferError::Protocol(format!("J027 binding refused: {refusal:?}"))
+    })
+}
+
+/// Connect a J027 physically-separated control + bulk mTLS session to a peer,
+/// verifying that both mutual-TLS handshakes authenticated the exact same SPKI
+/// [`TransportIdentity`] and binding tuple.
+///
+/// Both sockets register with the caller's ambient `asupersync` I/O reactor
+/// (suitable for a multi-threaded `RuntimeBuilder::new()` daemon runtime).
+/// Callers isolating control and bulk onto separate single-threaded runtimes
+/// should connect each half on its owning runtime and call
+/// [`validate_dedicated_control_plus_bulk_bindings`] so control readiness
+/// wakeups never wait on the bulk runtime's reactor.
+///
+/// # Errors
+/// Returns [`ObjectTransferError`] if either mTLS connection fails or SPKI
+/// identities / bindings disagree.
+pub async fn connect_dedicated_control_plus_bulk_session(
+    address: &str,
+    server_name: &str,
+    tls: &TlsFiles,
+    peer_pin: [u8; 32],
+    role: TrustScope,
+    binding: SessionBindingContext,
+) -> Result<
+    DedicatedControlPlusBulkSession<asupersync::tls::TlsStream<asupersync::net::TcpStream>>,
+    ObjectTransferError,
+> {
+    let control_peer = connect_object_mux(address, server_name, tls, peer_pin, role)
+        .await
+        .map_err(ObjectTransferError::Protocol)?;
+    let bulk_peer = connect_object_mux(address, server_name, tls, peer_pin, role)
+        .await
+        .map_err(ObjectTransferError::Protocol)?;
+    let binding_digest = validate_dedicated_control_plus_bulk_bindings(
+        &control_peer.identity.peer_id,
+        &bulk_peer.identity.peer_id,
+        &binding,
+    )?;
+    Ok(DedicatedControlPlusBulkSession {
+        control: control_peer.mux,
+        bulk: bulk_peer.mux,
+        binding_digest,
+    })
+}
+
 /// Optional deterministic fault injector for server-side chaos / corruption tests.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ServerFaultInjection {
@@ -199,12 +410,12 @@ pub trait ObjectProvider {
 /// In-memory map-backed [`ObjectProvider`] (used by tests and standalone object mirrors).
 #[derive(Debug, Default, Clone)]
 pub struct MemoryObjectProvider {
-    objects: BTreeMap<[u8; 32], Vec<u8>>,
+    objects: BTreeMap<[u8; 32], Arc<[u8]>>,
 }
 
 impl MemoryObjectProvider {
     pub fn insert(&mut self, digest: [u8; 32], bytes: Vec<u8>) {
-        self.objects.insert(digest, bytes);
+        self.objects.insert(digest, Arc::from(bytes));
     }
 }
 
@@ -224,9 +435,7 @@ impl ObjectProvider for MemoryObjectProvider {
             .get(digest)
             .ok_or_else(|| "requested object not found".to_owned())?;
         let start = usize::try_from(offset).map_err(|_| "offset exceeds address space")?;
-        let end = start
-            .checked_add(len)
-            .ok_or("range end overflow")?;
+        let end = start.checked_add(len).ok_or("range end overflow")?;
         let slice = bytes
             .get(start..end)
             .ok_or_else(|| "requested range out of bounds".to_owned())?;
@@ -247,8 +456,8 @@ impl CasObjectProvider {
 
     fn unquarantined_path(&self, digest: &[u8; 32]) -> Result<Option<String>, String> {
         let typed = TypedDigest {
-            algorithm: DigestAlgorithm::Blake3V1,
-            domain: "rabs.atp-content.v1",
+            algorithm: DigestAlgorithm::Sha256V1,
+            domain: ATP_OBJECT_CONTENT_DOMAIN,
             bytes: *digest,
         };
         let mut store = self
@@ -260,7 +469,7 @@ impl CasObjectProvider {
             .map_err(|error| format!("object_locations: {error:?}"))?;
         Ok(locations
             .into_iter()
-            .find(|(_, encoding, _)| encoding == "raw")
+            .find(|(_, encoding, _)| encoding == RAW_PROFILE_V1)
             .map(|(path, _, _)| path))
     }
 }
@@ -299,10 +508,11 @@ impl ObjectProvider for CasObjectProvider {
 /// # Errors
 /// Returns [`ObjectTransferError::Protocol`] if the batch exceeds
 /// [`MAX_QUERY_BATCH`] or the responder returns malformed indices.
-pub async fn find_missing_objects_over_atp<S: asupersync::io::AsyncRead + asupersync::io::AsyncWrite + Unpin>(
+pub async fn find_missing_objects_over_atp<
+    S: asupersync::io::AsyncRead + asupersync::io::AsyncWrite + Unpin,
+>(
     mux: &mut AtpObjectMux<S>,
     ids: Vec<[u8; 32]>,
-    seq: u64,
 ) -> Result<Vec<[u8; 32]>, ObjectTransferError> {
     let query = FindMissingObjects::new(ids).map_err(|len| {
         ObjectTransferError::Protocol(format!(
@@ -318,7 +528,7 @@ pub async fn find_missing_objects_over_atp<S: asupersync::io::AsyncRead + asuper
     });
     let payload = serde_json::to_vec(&req)
         .map_err(|error| ObjectTransferError::Protocol(format!("encode query: {error}")))?;
-    mux.enqueue_control(SequenceDomain::ObjectTransfer, seq, &payload)
+    mux.enqueue_control_next(SequenceDomain::ObjectTransfer, &payload)
         .map_err(|error| ObjectTransferError::Protocol(error.to_string()))?;
     mux.flush_all().await?;
 
@@ -338,9 +548,9 @@ pub async fn find_missing_objects_over_atp<S: asupersync::io::AsyncRead + asuper
                     reply["kind"]
                 )));
             }
-            let arr = reply["missing_indices"]
-                .as_array()
-                .ok_or_else(|| ObjectTransferError::Protocol("missing_indices must be array".into()))?;
+            let arr = reply["missing_indices"].as_array().ok_or_else(|| {
+                ObjectTransferError::Protocol("missing_indices must be array".into())
+            })?;
             let mut missing = Vec::with_capacity(arr.len().min(query.ids.len()));
             let mut seen = BTreeSet::new();
             for item in arr {
@@ -384,7 +594,9 @@ pub async fn fetch_object_over_atp_mux<
     total_bytes: u64,
     options: &ObjectFetchOptions,
 ) -> Result<ObjectTransferReceipt, ObjectTransferError> {
-    if options.chunk_size == 0 || usize::try_from(options.chunk_size).unwrap_or(usize::MAX) > MAX_OBJECT_CHUNK_BYTES {
+    if options.chunk_size == 0
+        || usize::try_from(options.chunk_size).unwrap_or(usize::MAX) > MAX_OBJECT_CHUNK_BYTES
+    {
         return Err(ObjectTransferError::Protocol(
             "chunk_size must be 1..=MAX_OBJECT_CHUNK_BYTES".to_owned(),
         ));
@@ -400,7 +612,7 @@ pub async fn fetch_object_over_atp_mux<
     )
     .map_err(|refusal| ObjectTransferError::Protocol(refusal.to_string()))?;
 
-    let (mut transfer, _torn) = SparseTransfer::resume(
+    let (transfer, _torn) = SparseTransfer::resume(
         layout,
         options.operation_id,
         options.attempt_id,
@@ -410,7 +622,8 @@ pub async fn fetch_object_over_atp_mux<
     .map_err(|error| ObjectTransferError::Storage(format!("SparseTransfer::resume: {error:?}")))?;
 
     let total_chunks = total_chunks_for(total_bytes, options.chunk_size);
-    let mut ack_state = reconstruct_ack_state(&transfer, total_bytes, options.chunk_size, total_chunks);
+    let mut ack_state =
+        reconstruct_ack_state(&transfer, total_bytes, options.chunk_size, total_chunks);
     let resumed_from_cumulative = ack_state.cumulative;
 
     // Fast path: empty object or already 100% staged before reconnect.
@@ -428,8 +641,6 @@ pub async fn fetch_object_over_atp_mux<
         });
     }
 
-    let mut obj_seq = 1_u64;
-    let mut ctrl_seq = 1_u64;
     let begin_frame = json!({
         "kind": "transfer-begin",
         "transfer_id": options.transfer_id,
@@ -442,9 +653,8 @@ pub async fn fetch_object_over_atp_mux<
     });
     let begin_bytes = serde_json::to_vec(&begin_frame)
         .map_err(|error| ObjectTransferError::Protocol(format!("encode begin: {error}")))?;
-    mux.enqueue_control(SequenceDomain::ObjectTransfer, obj_seq, &begin_bytes)
+    mux.enqueue_control_next(SequenceDomain::ObjectTransfer, &begin_bytes)
         .map_err(|error| ObjectTransferError::Protocol(error.to_string()))?;
-    obj_seq += 1;
     mux.flush_all().await?;
 
     let mut staged_window: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
@@ -454,20 +664,67 @@ pub async fn fetch_object_over_atp_mux<
     let mut pending_probes: BTreeMap<u64, Instant> = BTreeMap::new();
     let mut next_probe_id = 1_u64;
     let mut control_probe_rtts_us = Vec::new();
+    let mut flusher = SparseDiskFlusher::spawn(transfer)?;
 
-    while ack_state.cumulative < total_chunks || !pending_probes.is_empty() {
-        let Some(frame) = mux.recv_frame().await? else {
-            return Err(ObjectTransferError::Transport(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                format!(
-                    "peer disconnected mid-transfer ({}/{} chunks cumulative)",
-                    ack_state.cumulative, total_chunks
-                ),
-            )));
-        };
+    enum FetchEvent {
+        DiskFlushed(Result<DiskFlushDone, ObjectTransferError>),
+        Inbound(AtpMuxFrame),
+        Eof,
+    }
 
-        match frame {
-            AtpMuxFrame::ObjectChunk(chunk) => {
+    while ack_state.cumulative < total_chunks
+        || !pending_probes.is_empty()
+        || flusher.in_flight() > 0
+    {
+        let event = std::future::poll_fn(|cx| {
+            if let Poll::Ready(done) = flusher.poll_completed(cx) {
+                return Poll::Ready(Ok(FetchEvent::DiskFlushed(done)));
+            }
+            match mux.poll_pump_once(cx, 0) {
+                Poll::Ready(Ok(AtpMuxEvent::Inbound(frame))) => {
+                    Poll::Ready(Ok(FetchEvent::Inbound(frame)))
+                }
+                Poll::Ready(Ok(AtpMuxEvent::Eof)) => Poll::Ready(Ok(FetchEvent::Eof)),
+                Poll::Ready(Ok(AtpMuxEvent::OutboundProgressed(_))) => {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+                Poll::Ready(Err(error)) => Poll::Ready(Err(ObjectTransferError::Transport(error))),
+                Poll::Pending => Poll::Pending,
+            }
+        })
+        .await?;
+
+        match event {
+            FetchEvent::DiskFlushed(done) => {
+                let done = done?;
+                // H008 durability invariant: transfer-ack is emitted ONLY AFTER
+                // SparseTransfer::write_range + fsync succeeded on the disk thread.
+                let ack = json!({
+                    "kind": "transfer-ack",
+                    "transfer_id": options.transfer_id,
+                    "cumulative": done.cumulative,
+                    "islands": done.islands,
+                    "credit_grant": done.credit_grant,
+                });
+                let ack_bytes = serde_json::to_vec(&ack).map_err(|error| {
+                    ObjectTransferError::Protocol(format!("encode ack: {error}"))
+                })?;
+                mux.enqueue_control_next(SequenceDomain::ObjectTransfer, &ack_bytes)
+                    .map_err(|error| ObjectTransferError::Protocol(error.to_string()))?;
+                mux.flush_all().await?;
+                acks_sent += 1;
+            }
+            FetchEvent::Eof => {
+                return Err(ObjectTransferError::Transport(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "peer disconnected mid-transfer ({}/{} chunks cumulative)",
+                        ack_state.cumulative, total_chunks
+                    ),
+                )));
+            }
+            FetchEvent::Inbound(AtpMuxFrame::ObjectChunk(chunk)) => {
                 if chunk.transfer_id != options.transfer_id {
                     return Err(ObjectTransferError::Protocol(
                         "unexpected transfer_id on binary chunk".to_owned(),
@@ -479,7 +736,8 @@ pub async fn fetch_object_over_atp_mux<
                     ));
                 }
                 let expected_offset = (chunk.chunk_index - 1) * u64::from(options.chunk_size);
-                let expected_len = expected_chunk_len(total_bytes, options.chunk_size, chunk.chunk_index);
+                let expected_len =
+                    expected_chunk_len(total_bytes, options.chunk_size, chunk.chunk_index);
                 if chunk.offset != expected_offset || chunk.data.len() as u64 != expected_len {
                     return Err(ObjectTransferError::Protocol(
                         "chunk offset or length mismatch".to_owned(),
@@ -505,12 +763,12 @@ pub async fn fetch_object_over_atp_mux<
 
                 // Inject urgent control probes periodically while bulk saturates the link.
                 if options.control_probes.every_n_chunks > 0
-                    && chunks_received_this_session.is_multiple_of(options.control_probes.every_n_chunks)
+                    && chunks_received_this_session
+                        .is_multiple_of(options.control_probes.every_n_chunks)
                     && (next_probe_id as usize) <= options.control_probes.max_probes
                 {
                     let probe_id = next_probe_id;
                     next_probe_id += 1;
-                    pending_probes.insert(probe_id, Instant::now());
                     let ping = json!({
                         "kind": "control-ping",
                         "transfer_id": options.transfer_id,
@@ -519,33 +777,26 @@ pub async fn fetch_object_over_atp_mux<
                     let ping_bytes = serde_json::to_vec(&ping).map_err(|error| {
                         ObjectTransferError::Protocol(format!("encode ping: {error}"))
                     })?;
-                    mux.enqueue_control(SequenceDomain::AuthorityControl, ctrl_seq, &ping_bytes)
+                    mux.enqueue_control_next(SequenceDomain::AuthorityControl, &ping_bytes)
                         .map_err(|error| ObjectTransferError::Protocol(error.to_string()))?;
-                    ctrl_seq += 1;
+                    mux.flush_all().await?;
+                    pending_probes.insert(probe_id, Instant::now());
                 }
 
-                // Windowed ACK discipline (J013 + H008): flush contiguous verified
-                // ranges durably into SparseTransfer BEFORE emitting the ACK!
+                // Windowed ACK discipline (J013 + H008 + I52): hand off verified
+                // ranges to the joined disk-flusher thread so ext4 fsync never
+                // stalls AuthorityControl ping/cancel traffic on the reactor.
                 if unacked_chunks >= options.credit_window || ack_state.cumulative == total_chunks {
-                    flush_staged_runs(&mut transfer, &mut staged_window)?;
-                    let ack = json!({
-                        "kind": "transfer-ack",
-                        "transfer_id": options.transfer_id,
-                        "cumulative": ack_state.cumulative,
-                        "islands": ack_state.islands,
-                        "credit_grant": unacked_chunks,
-                    });
-                    let ack_bytes = serde_json::to_vec(&ack).map_err(|error| {
-                        ObjectTransferError::Protocol(format!("encode ack: {error}"))
+                    flusher.submit(DiskFlushJob {
+                        staged: std::mem::take(&mut staged_window),
+                        cumulative: ack_state.cumulative,
+                        islands: ack_state.islands.clone(),
+                        credit_grant: unacked_chunks,
                     })?;
-                    mux.enqueue_control(SequenceDomain::ObjectTransfer, obj_seq, &ack_bytes)
-                        .map_err(|error| ObjectTransferError::Protocol(error.to_string()))?;
-                    obj_seq += 1;
                     unacked_chunks = 0;
-                    acks_sent += 1;
                 }
             }
-            AtpMuxFrame::Control(msg) => {
+            FetchEvent::Inbound(AtpMuxFrame::Control(msg)) => {
                 let value: Value = serde_json::from_slice(&msg.payload).map_err(|error| {
                     ObjectTransferError::Protocol(format!("decode control: {error}"))
                 })?;
@@ -577,6 +828,7 @@ pub async fn fetch_object_over_atp_mux<
         }
     }
 
+    let mut transfer = flusher.finish_join()?;
     flush_staged_runs(&mut transfer, &mut staged_window)?;
     mux.check_operation_admission(MessageClass::Publication, "rabs.worker.publication.v1")
         .map_err(|refusal| ObjectTransferError::Protocol(refusal.to_string()))?;
@@ -585,14 +837,14 @@ pub async fn fetch_object_over_atp_mux<
     let complete = json!({
         "kind": "transfer-complete",
         "transfer_id": options.transfer_id,
-        "outcome": match outcome {
-            PutOutcome::Stored => "stored",
-            PutOutcome::AlreadyPresent => "already-present",
+        "outcome": match &outcome {
+            PutOutcome::Stored { .. } => "stored",
+            PutOutcome::IdempotentDuplicate { .. } => "idempotent-duplicate",
         },
     });
     let complete_bytes = serde_json::to_vec(&complete)
         .map_err(|error| ObjectTransferError::Protocol(format!("encode complete: {error}")))?;
-    mux.enqueue_control(SequenceDomain::ActionLifecycle, 1, &complete_bytes)
+    mux.enqueue_control_next(SequenceDomain::ActionLifecycle, &complete_bytes)
         .map_err(|error| ObjectTransferError::Protocol(error.to_string()))?;
     mux.flush_all().await?;
 
@@ -625,28 +877,16 @@ pub async fn fetch_object_with_quarantine_failover(
     let mut quarantined_locations = Vec::new();
     let mut last_error = "no replica endpoints supplied".to_owned();
 
-    // Register every replica location in metadata_store (idempotent if already present)
-    // so location quarantine rows persist durably across queries and restarts.
     for replica in replicas {
-        let _ = store.record_object_location(
-            declared,
-            total_bytes,
-            &replica.location_id,
-            None,
-            "atp-remote-replica",
-            false,
-        );
-    }
-
-    for replica in replicas {
-        // Never select a location that is already quarantined.
-        let active_locations = store
-            .object_locations(declared)
-            .map_err(|error| ObjectTransferError::Storage(format!("object_locations: {error:?}")))?;
-        let is_eligible = active_locations
-            .iter()
-            .any(|(path, _, _)| path == &replica.location_id);
-        if !is_eligible {
+        // Never select a location that is already durably quarantined.
+        let already_quarantined = !store
+            .query(
+                "SELECT 1 FROM quarantines WHERE scope = 'location' AND subject = ?1 LIMIT 1",
+                &[SqlValue::Text(replica.location_id.clone())],
+            )
+            .map_err(|error| ObjectTransferError::Storage(format!("quarantine query: {error:?}")))?
+            .is_empty();
+        if already_quarantined {
             quarantined_locations.push(replica.location_id.clone());
             continue;
         }
@@ -690,6 +930,18 @@ pub async fn fetch_object_with_quarantine_failover(
             ) => {
                 let reason = format!("atp-refetch-quarantine: {error}");
                 store
+                    .record_object_location(
+                        declared,
+                        total_bytes,
+                        &replica.location_id,
+                        None,
+                        "atp-remote-replica",
+                        false,
+                    )
+                    .map_err(|e| {
+                        ObjectTransferError::Storage(format!("record_object_location: {e:?}"))
+                    })?;
+                store
                     .set_location_quarantined(declared, &replica.location_id, true)
                     .map_err(|e| {
                         ObjectTransferError::Storage(format!("set_location_quarantined: {e:?}"))
@@ -727,9 +979,6 @@ pub async fn serve_object_mux_session<
     provider: &mut P,
     faults: ServerFaultInjection,
 ) -> Result<AtpMuxStats, ObjectTransferError> {
-    let mut ctrl_seq = 1_u64;
-    let mut obj_seq = 1_u64;
-
     loop {
         let Some(frame) = mux.recv_frame().await? else {
             return Ok(mux.stats());
@@ -753,9 +1002,9 @@ pub async fn serve_object_mux_session<
                 }
                 let mut ids = Vec::with_capacity(ids_arr.len());
                 for item in ids_arr {
-                    let s = item
-                        .as_str()
-                        .ok_or_else(|| ObjectTransferError::Protocol("id must be hex string".into()))?;
+                    let s = item.as_str().ok_or_else(|| {
+                        ObjectTransferError::Protocol("id must be hex string".into())
+                    })?;
                     ids.push(parse_hex_32(s)?);
                 }
                 let query = FindMissingObjects::new(ids)
@@ -776,9 +1025,8 @@ pub async fn serve_object_mux_session<
                 let bytes = serde_json::to_vec(&reply).map_err(|error| {
                     ObjectTransferError::Protocol(format!("encode missing reply: {error}"))
                 })?;
-                mux.enqueue_control(SequenceDomain::ObjectTransfer, obj_seq, &bytes)
+                mux.enqueue_control_next(SequenceDomain::ObjectTransfer, &bytes)
                     .map_err(|error| ObjectTransferError::Protocol(error.to_string()))?;
-                obj_seq += 1;
                 mux.flush_all().await?;
             }
             Some("control-ping") => {
@@ -790,9 +1038,8 @@ pub async fn serve_object_mux_session<
                 let bytes = serde_json::to_vec(&pong).map_err(|error| {
                     ObjectTransferError::Protocol(format!("encode pong: {error}"))
                 })?;
-                mux.enqueue_control(SequenceDomain::AuthorityControl, ctrl_seq, &bytes)
+                mux.enqueue_control_next(SequenceDomain::AuthorityControl, &bytes)
                     .map_err(|error| ObjectTransferError::Protocol(error.to_string()))?;
-                ctrl_seq += 1;
                 mux.flush_all().await?;
             }
             Some("transfer-begin") => {
@@ -805,11 +1052,10 @@ pub async fn serve_object_mux_session<
                 let transfer_id = req["transfer_id"]
                     .as_u64()
                     .ok_or_else(|| ObjectTransferError::Protocol("missing transfer_id".into()))?;
-                let digest = parse_hex_32(
-                    req["digest_hex"]
-                        .as_str()
-                        .ok_or_else(|| ObjectTransferError::Protocol("missing digest_hex".into()))?,
-                )?;
+                let digest =
+                    parse_hex_32(req["digest_hex"].as_str().ok_or_else(|| {
+                        ObjectTransferError::Protocol("missing digest_hex".into())
+                    })?)?;
                 let total_bytes = req["total_bytes"]
                     .as_u64()
                     .ok_or_else(|| ObjectTransferError::Protocol("missing total_bytes".into()))?;
@@ -912,16 +1158,18 @@ pub async fn serve_object_mux_session<
                                         "probe_id": probe_id,
                                     });
                                     let bytes = serde_json::to_vec(&pong).map_err(|error| {
-                                        ObjectTransferError::Protocol(format!("encode pong: {error}"))
+                                        ObjectTransferError::Protocol(format!(
+                                            "encode pong: {error}"
+                                        ))
                                     })?;
                                     // Enters untouchable control reserve -> preempts EVERY queued bulk chunk!
-                                    mux.enqueue_control(
+                                    mux.enqueue_control_next(
                                         SequenceDomain::AuthorityControl,
-                                        ctrl_seq,
                                         &bytes,
                                     )
-                                    .map_err(|error| ObjectTransferError::Protocol(error.to_string()))?;
-                                    ctrl_seq += 1;
+                                    .map_err(|error| {
+                                        ObjectTransferError::Protocol(error.to_string())
+                                    })?;
                                 }
                                 Some("control-cancel") => {
                                     mux.check_operation_admission(
@@ -940,13 +1188,13 @@ pub async fn serve_object_mux_session<
                                             "encode cancel ack: {error}"
                                         ))
                                     })?;
-                                    mux.enqueue_control(
+                                    mux.enqueue_control_next(
                                         SequenceDomain::AuthorityControl,
-                                        ctrl_seq,
                                         &bytes,
                                     )
-                                    .map_err(|error| ObjectTransferError::Protocol(error.to_string()))?;
-                                    ctrl_seq += 1;
+                                    .map_err(|error| {
+                                        ObjectTransferError::Protocol(error.to_string())
+                                    })?;
                                     mux.flush_all().await?;
                                     completed = true;
                                 }
@@ -983,17 +1231,139 @@ pub async fn serve_object_mux_session<
     }
 }
 
+struct DiskFlushJob {
+    staged: BTreeMap<u64, Vec<u8>>,
+    cumulative: u64,
+    islands: Vec<u64>,
+    credit_grant: u64,
+}
+
+struct DiskFlushDone {
+    cumulative: u64,
+    islands: Vec<u64>,
+    credit_grant: u64,
+}
+
+#[derive(Default)]
+struct DiskFlushNotify {
+    completed: VecDeque<Result<DiskFlushDone, ObjectTransferError>>,
+    waker: Option<Waker>,
+}
+
+/// Bounded joined worker thread performing durable `SparseTransfer::write_range`
+/// (`fsync`) commits off the network reactor so `AuthorityControl` messages
+/// (cancel/heartbeat/lease) never stall behind filesystem sync latency (I52).
+struct SparseDiskFlusher {
+    tx: Option<mpsc::SyncSender<DiskFlushJob>>,
+    notify: Arc<Mutex<DiskFlushNotify>>,
+    in_flight: usize,
+    handle: Option<std::thread::JoinHandle<SparseTransfer>>,
+}
+
+impl SparseDiskFlusher {
+    fn spawn(mut transfer: SparseTransfer) -> Result<Self, ObjectTransferError> {
+        let (tx, rx) = mpsc::sync_channel::<DiskFlushJob>(4);
+        let notify = Arc::new(Mutex::new(DiskFlushNotify::default()));
+        let worker_notify = Arc::clone(&notify);
+        let handle = std::thread::Builder::new()
+            .name("rabs-atp-sparse-flush".to_owned())
+            .spawn(move || {
+                while let Ok(mut job) = rx.recv() {
+                    let result =
+                        flush_staged_runs(&mut transfer, &mut job.staged).map(|()| DiskFlushDone {
+                            cumulative: job.cumulative,
+                            islands: job.islands,
+                            credit_grant: job.credit_grant,
+                        });
+                    let waker = {
+                        let mut guard = worker_notify
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.completed.push_back(result);
+                        guard.waker.take()
+                    };
+                    if let Some(waker) = waker {
+                        waker.wake();
+                    }
+                }
+                transfer
+            })
+            .map_err(|error| {
+                ObjectTransferError::Storage(format!("spawn sparse disk flusher: {error}"))
+            })?;
+        Ok(Self {
+            tx: Some(tx),
+            notify,
+            in_flight: 0,
+            handle: Some(handle),
+        })
+    }
+
+    fn in_flight(&self) -> usize {
+        self.in_flight
+    }
+
+    fn submit(&mut self, job: DiskFlushJob) -> Result<(), ObjectTransferError> {
+        let tx = self.tx.as_ref().ok_or_else(|| {
+            ObjectTransferError::Storage("sparse disk flusher already closed".to_owned())
+        })?;
+        tx.send(job).map_err(|_| {
+            ObjectTransferError::Storage("sparse disk flusher terminated unexpectedly".to_owned())
+        })?;
+        self.in_flight += 1;
+        Ok(())
+    }
+
+    fn poll_completed(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<DiskFlushDone, ObjectTransferError>> {
+        let mut guard = self
+            .notify
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(result) = guard.completed.pop_front() {
+            self.in_flight = self.in_flight.saturating_sub(1);
+            Poll::Ready(result)
+        } else {
+            guard.waker = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+
+    fn finish_join(mut self) -> Result<SparseTransfer, ObjectTransferError> {
+        self.tx.take();
+        let handle = self.handle.take().ok_or_else(|| {
+            ObjectTransferError::Storage("sparse disk flusher already joined".to_owned())
+        })?;
+        handle.join().map_err(|_| {
+            ObjectTransferError::Storage("sparse disk flusher thread panicked".to_owned())
+        })
+    }
+}
+
+impl Drop for SparseDiskFlusher {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 fn finalize_sparse_transfer(
     transfer: SparseTransfer,
     store: &mut dyn RabsMetadataStore,
     durability: DurabilityPolicy,
 ) -> Result<PutOutcome, ObjectTransferError> {
-    transfer.finish(store, durability).map_err(|error| match error {
-        SparseError::DeclaredDigestMismatch { declared, computed } => {
-            ObjectTransferError::WholeObjectDigestMismatch { declared, computed }
-        }
-        other => ObjectTransferError::Storage(format!("SparseTransfer::finish: {other:?}")),
-    })
+    transfer
+        .finish(store, durability)
+        .map_err(|error| match error {
+            SparseError::DeclaredDigestMismatch { declared, computed } => {
+                ObjectTransferError::WholeObjectDigestMismatch { declared, computed }
+            }
+            other => ObjectTransferError::Storage(format!("SparseTransfer::finish: {other:?}")),
+        })
 }
 
 fn flush_staged_runs(
@@ -1056,7 +1426,8 @@ fn reconstruct_ack_state(
         let last_idx = range_end.min(total_bytes).div_ceil(cs);
         for chunk_index in first_idx..=last_idx.min(total_chunks) {
             let c_off = (chunk_index - 1) * cs;
-            let c_end = c_off.saturating_add(expected_chunk_len(total_bytes, chunk_size, chunk_index));
+            let c_end =
+                c_off.saturating_add(expected_chunk_len(total_bytes, chunk_size, chunk_index));
             if c_off >= range_offset && c_end <= range_end {
                 let _ = ack_state.receive_chunk(chunk_index);
             }
@@ -1086,7 +1457,9 @@ fn parse_hex_32(raw: &str) -> Result<[u8; 32], ObjectTransferError> {
             b'0'..=b'9' => Ok(b - b'0'),
             b'a'..=b'f' => Ok(b - b'a' + 10),
             b'A'..=b'F' => Ok(b - b'A' + 10),
-            _ => Err(ObjectTransferError::Protocol("invalid hex digit".to_owned())),
+            _ => Err(ObjectTransferError::Protocol(
+                "invalid hex digit".to_owned(),
+            )),
         };
         *slot = (nibble(hi)? << 4) | nibble(lo)?;
     }
@@ -1102,7 +1475,7 @@ mod tests {
     use rabs_asupersync::worker_transport::{accept_object_mux, connect_object_mux};
     use rabs_cas::blob_store::read_verified_object;
     use rabs_cas::digest_set::{DigestRequest, digest_set};
-    use rabs_cas::metadata_store::{RusqliteEngine, SqlMetadataStore, SqlValue};
+    use rabs_cas::metadata_store::{RusqliteEngine, SqlMetadataStore, digest_key};
     use std::path::Path;
     use std::sync::mpsc;
 
@@ -1244,14 +1617,10 @@ mod tests {
                 let mut stats = Vec::new();
                 for _ in 0..max_connections {
                     let (stream, _) = listener.accept().await.unwrap();
-                    let mut peer = accept_object_mux(
-                        &acceptor,
-                        stream,
-                        &[client_pin],
-                        TrustScope::Worker,
-                    )
-                    .await
-                    .unwrap();
+                    let mut peer =
+                        accept_object_mux(&acceptor, stream, &[client_pin], TrustScope::Worker)
+                            .await
+                            .unwrap();
                     let mut p = provider.clone();
                     match serve_object_mux_session(&mut peer.mux, &mut p, faults).await {
                         Ok(s) => stats.push(s),
@@ -1279,13 +1648,13 @@ mod tests {
         provider.insert(declared.bytes, payload);
 
         let (addr, server_handle) = spawn_object_server(
-            server_tls,
+            server_tls.clone(),
             client_pin,
-            provider,
+            provider.clone(),
             ServerFaultInjection {
                 drop_after_chunks: 0,
                 corrupt_chunk_index: 0,
-                burst_prefetch_chunks: 24,
+                burst_prefetch_chunks: 64,
             },
             1,
         );
@@ -1300,10 +1669,10 @@ mod tests {
             operation_id: 901,
             attempt_id: 1,
             chunk_size: DEFAULT_CHUNK_BYTES,
-            credit_window: 32, // 2 MiB durable SparseTransfer windows -> 64 ACKs for 2048 chunks!
-            durability: DurabilityPolicy::FastLocal,
+            credit_window: 64, // 4 MiB durable SparseTransfer windows -> 32 ACKs for 2048 chunks, saturating 3.5 MiB bulk queue!
+            durability: DurabilityPolicy::FULL,
             control_probes: ControlProbeConfig {
-                every_n_chunks: 80,
+                every_n_chunks: 70,
                 max_probes: 25,
             },
         };
@@ -1320,11 +1689,13 @@ mod tests {
             )
             .await
             .unwrap();
-            // Verify FindMissingObjects returns our object as missing before transfer.
-            let missing = find_missing_objects_over_atp(&mut peer.mux, vec![declared.bytes], 1)
-                .await
-                .unwrap();
-            assert_eq!(missing, vec![declared.bytes]);
+            // Verify FindMissingObjects excludes present declared.bytes and reports absent digest.
+            let absent = [0xEE; 32];
+            let missing =
+                find_missing_objects_over_atp(&mut peer.mux, vec![declared.bytes, absent])
+                    .await
+                    .unwrap();
+            assert_eq!(missing, vec![absent]);
 
             fetch_object_over_atp_mux(
                 &mut peer.mux,
@@ -1340,12 +1711,16 @@ mod tests {
         let elapsed = started.elapsed();
         let server_stats = server_handle.join().unwrap();
 
-        assert_eq!(receipt.outcome, PutOutcome::Stored);
+        assert!(
+            matches!(receipt.outcome, PutOutcome::Stored { .. }),
+            "expected PutOutcome::Stored, got {:?}",
+            receipt.outcome
+        );
         assert_eq!(receipt.total_bytes, payload_len as u64);
         assert_eq!(receipt.total_chunks, 2048);
         assert_eq!(receipt.chunks_received_this_session, 2048);
-        // Flat windowed ACK ratio (J013): 64 ACKs for 2048 chunks, NOT 2048!
-        assert_eq!(receipt.acks_sent, 64);
+        // Flat windowed ACK ratio (J013): 32 ACKs for 2048 chunks, NOT 2048!
+        assert_eq!(receipt.acks_sent, 32);
 
         // Verify raw binary wire efficiency: wire bytes / payload bytes < 1.01 (NO 2x hex bloat!).
         let s = server_stats[0];
@@ -1355,20 +1730,263 @@ mod tests {
             wire_overhead_bytes < (payload_len as u64) / 100,
             "binary ObjectData overhead must be <1% (got {wire_overhead_bytes} bytes over {payload_len})"
         );
-        // Prove control frames actually preempted queued bulk frames during saturation!
-        assert!(
-            s.control_preempted_bulk > 0,
-            "urgent control pongs must preempt queued bulk frames under saturation: {s:?}"
-        );
 
         // Control-under-bulk latency SLO across all 25 probes during 128 MiB mTLS transfer:
         assert_eq!(receipt.control_probe_rtts_us.len(), 25);
         let mut sorted = receipt.control_probe_rtts_us.clone();
         sorted.sort_unstable();
         let p95_us = sorted[(sorted.len() * 95) / 100];
+        eprintln!(
+            "CONTROL_UNDER_BULK_128MIB elapsed_ms={} wire_bytes={} payload_bytes={} overhead_bps={} acks={} preempted={} probes={} p50_us={} p95_us={} max_us={}",
+            elapsed.as_millis(),
+            s.bulk_wire_bytes_sent,
+            s.bulk_payload_bytes_sent,
+            (wire_overhead_bytes * 10_000) / (payload_len as u64),
+            receipt.acks_sent,
+            s.control_preempted_bulk,
+            sorted.len(),
+            sorted[sorted.len() / 2],
+            p95_us,
+            sorted[sorted.len() - 1],
+        );
+        // Prove control frames actually preempted queued bulk frames during saturation!
         assert!(
-            p95_us < 100_000,
-            "control-under-bulk p95 RTT must stay < 100 ms during 128 MiB transfer (got {p95_us} us; total={elapsed:?}; samples={sorted:?})"
+            s.control_preempted_bulk > 0,
+            "urgent control pongs must preempt queued bulk frames under saturation: {s:?}"
+        );
+
+        // Phase B (J027): Feed single-TCP saturation observation into J027's
+        // evaluate_control_saturation_gate_or_separate, verify physical
+        // separation is enforced on a validated MultiConnectionBundle, and
+        // prove live control-under-128MiB-bulk p95 RTT meets J027's strict
+        // 25 ms SLO over the cryptographically bound dedicated control plane!
+        let authority_digest = TypedDigest {
+            algorithm: DigestAlgorithm::Sha256V1,
+            domain: "rabs.coordinator-authority.sha256.v1",
+            bytes: [0x11; 32],
+        };
+        let cap_digest = TypedDigest {
+            algorithm: DigestAlgorithm::Sha256V1,
+            domain: "rabs.worker-capabilities.sha256.v1",
+            bytes: [0x22; 32],
+        };
+        let server_binding = PeerSessionBinding {
+            peer_id: hex_bytes(&server_pin),
+            session_generation: 9,
+            coordinator_authority: authority_digest.clone(),
+            capability_set_digest: cap_digest.clone(),
+        };
+        let bundle = MultiConnectionBundle {
+            control_connection: server_binding.clone(),
+            bulk_connections: vec![server_binding],
+        };
+        let policy = ControlSaturationGatePolicy::default_v1();
+        let p50_us = sorted[sorted.len() / 2];
+        let observed_p95_ms = u32::try_from(p95_us / 1_000).unwrap_or(u32::MAX);
+        let single_tcp_metrics = ControlSaturationGateMetrics {
+            cancel_p99_ms: observed_p95_ms,
+            lease_renewal_p99_ms: observed_p95_ms,
+            tested_loss_bps: 0,
+            tested_bulk_throughput_mbps: u32::try_from(
+                ((payload_len as u128) * 8 * 1_000) / (elapsed.as_millis().max(1) * 1_000_000),
+            )
+            .unwrap_or(0),
+            soak_seconds: elapsed.as_secs(),
+        };
+        assert!(matches!(
+            select_control_transport_architecture(&policy, &single_tcp_metrics, Some(&bundle))
+                .unwrap(),
+            ControlTransportArchitecture::DedicatedControlPlusBulkConnections {
+                bulk_connection_count: 1,
+                ..
+            }
+        ));
+
+        // Spawn dual-connection mTLS server accepting both dedicated control + bulk connections!
+        // Also accept one extra pair first to verify connect_dedicated_control_plus_bulk_session.
+        let (dual_addr, dual_server_handle) = {
+            let (addr_tx, addr_rx) = mpsc::channel();
+            let s_tls = server_tls;
+            let prov = provider;
+            let handle = std::thread::spawn(move || {
+                let rt = RuntimeBuilder::current_thread().build().unwrap();
+                block_on_top_level(&rt, async move {
+                    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let addr = listener.local_addr().unwrap().to_string();
+                    let acceptor = s_tls.object_transfer_acceptor().unwrap();
+                    addr_tx.send(addr).unwrap();
+                    let mut workers = Vec::with_capacity(4);
+                    for _ in 0..4 {
+                        let (stream, _) = listener.accept().await.unwrap();
+                        let acc = acceptor.clone();
+                        let mut p = prov.clone();
+                        workers.push(std::thread::spawn(move || {
+                            let rt = RuntimeBuilder::current_thread().build().unwrap();
+                            block_on_top_level(&rt, async move {
+                                let mut peer = accept_object_mux(
+                                    &acc,
+                                    stream,
+                                    &[client_pin],
+                                    TrustScope::Worker,
+                                )
+                                .await
+                                .unwrap();
+                                let _ = serve_object_mux_session(
+                                    &mut peer.mux,
+                                    &mut p,
+                                    ServerFaultInjection::default(),
+                                )
+                                .await;
+                            });
+                        }));
+                    }
+                    for worker in workers {
+                        worker.join().unwrap();
+                    }
+                });
+            });
+            (addr_rx.recv().unwrap(), handle)
+        };
+
+        let binding_ctx = SessionBindingContext {
+            session_generation: 9,
+            coordinator_authority: authority_digest,
+            capability_set_digest: cap_digest,
+        };
+        let expected_binding_digest = bundle.validate_binding().unwrap();
+
+        // First verify connect_dedicated_control_plus_bulk_session + probe_control_rtt_us
+        // directly (validating both mTLS handshakes share the exact SPKI binding tuple).
+        let mut quick_dual = block_on_top_level(&rt, async {
+            connect_dedicated_control_plus_bulk_session(
+                &dual_addr,
+                "localhost",
+                &client_tls,
+                server_pin,
+                TrustScope::Worker,
+                binding_ctx.clone(),
+            )
+            .await
+            .unwrap()
+        });
+        assert_eq!(quick_dual.binding_digest, expected_binding_digest);
+        let quick_rtt = block_on_top_level(&rt, async {
+            quick_dual.probe_control_rtt_us(901, 1).await.unwrap()
+        });
+        assert!(quick_rtt < 25_000, "idle control probe rtt={quick_rtt}us");
+        drop(quick_dual);
+
+        // Now run the saturated 128 MiB bulk download on `rt` while the dedicated
+        // control plane connects AND runs on its own isolated `probe_thread` reactor
+        // (so control epoll wakeups never wait on bulk's single-threaded reactor!).
+        let bulk_active = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let bulk_active_probe = Arc::clone(&bulk_active);
+        let (ctrl_id_tx, ctrl_id_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel();
+        let probe_addr = dual_addr.clone();
+        let probe_tls = client_tls.clone();
+        let probe_thread = std::thread::spawn(move || {
+            let rt = RuntimeBuilder::current_thread().build().unwrap();
+            block_on_top_level(&rt, async move {
+                let mut control_peer = connect_object_mux(
+                    &probe_addr,
+                    "localhost",
+                    &probe_tls,
+                    server_pin,
+                    TrustScope::Worker,
+                )
+                .await
+                .unwrap();
+                ctrl_id_tx.send(control_peer.identity.peer_id).unwrap();
+                go_rx.recv().unwrap();
+                let mut rtts = Vec::with_capacity(100);
+                for probe_id in 1..=100_u64 {
+                    if !bulk_active_probe.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    let rtt_us = probe_control_rtt_us(&mut control_peer.mux, 902, probe_id)
+                        .await
+                        .unwrap();
+                    rtts.push(rtt_us);
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                rtts
+            })
+        });
+
+        let control_peer_id = ctrl_id_rx.recv().unwrap();
+        let mut bulk_peer = block_on_top_level(&rt, async {
+            connect_object_mux(
+                &dual_addr,
+                "localhost",
+                &client_tls,
+                server_pin,
+                TrustScope::Worker,
+            )
+            .await
+            .unwrap()
+        });
+        let isolated_binding_digest = validate_dedicated_control_plus_bulk_bindings(
+            &control_peer_id,
+            &bulk_peer.identity.peer_id,
+            &binding_ctx,
+        )
+        .unwrap();
+        assert_eq!(isolated_binding_digest, expected_binding_digest);
+        go_tx.send(()).unwrap();
+
+        let dual_options = ObjectFetchOptions {
+            transfer_id: 902,
+            operation_id: 902,
+            attempt_id: 1,
+            chunk_size: DEFAULT_CHUNK_BYTES,
+            credit_window: 64,
+            durability: DurabilityPolicy::FULL,
+            control_probes: ControlProbeConfig::default(),
+        };
+        let dual_receipt = block_on_top_level(&rt, async {
+            fetch_object_over_atp_mux(
+                &mut bulk_peer.mux,
+                &layout,
+                &mut store,
+                &declared,
+                payload_len as u64,
+                &dual_options,
+            )
+            .await
+            .unwrap()
+        });
+        bulk_active.store(false, std::sync::atomic::Ordering::Release);
+        drop(bulk_peer);
+        let mut dual_rtts = probe_thread.join().unwrap();
+        dual_server_handle.join().unwrap();
+
+        assert!(matches!(
+            dual_receipt.outcome,
+            PutOutcome::IdempotentDuplicate { .. }
+        ));
+        assert_eq!(
+            dual_rtts.len(),
+            100,
+            "all 100 probes completed during 128 MiB bulk saturation"
+        );
+        dual_rtts.sort_unstable();
+        let dual_p50_us = dual_rtts[dual_rtts.len() / 2];
+        let dual_p95_us = dual_rtts[(dual_rtts.len() * 95) / 100];
+        eprintln!(
+            "J027_DEDICATED_CONTROL_UNDER_128MIB_BULK probes={} p50_us={} p95_us={} max_us={}",
+            dual_rtts.len(),
+            dual_p50_us,
+            dual_p95_us,
+            dual_rtts[dual_rtts.len() - 1],
+        );
+        assert!(
+            dual_p95_us < 25_000,
+            "J027 dedicated control plane p95 RTT MUST stay < 25 ms during live 128 MiB mTLS bulk saturation (got {dual_p95_us} us; samples={dual_rtts:?})"
+        );
+        assert!(
+            dual_p50_us * 2 < p50_us.max(2),
+            "J027 physical separation must beat single-TCP median RTT by >2x (dual_p50_us={dual_p50_us}, single_p50_us={p50_us})"
         );
     }
 
@@ -1416,7 +2034,7 @@ mod tests {
             attempt_id: 1,
             chunk_size: DEFAULT_CHUNK_BYTES,
             credit_window: 16,
-            durability: DurabilityPolicy::Durable,
+            durability: DurabilityPolicy::FULL,
             control_probes: ControlProbeConfig::default(),
         };
 
@@ -1472,16 +2090,22 @@ mod tests {
             .unwrap()
         });
         let resume_stats = resume_handle.join().unwrap();
-        assert_eq!(resumed.outcome, PutOutcome::Stored);
+        assert!(
+            matches!(resumed.outcome, PutOutcome::Stored { .. }),
+            "expected PutOutcome::Stored, got {:?}",
+            resumed.outcome
+        );
         assert_eq!(resumed.resumed_from_cumulative, 16);
         assert_eq!(resumed.chunks_received_this_session, 48);
         assert_eq!(resume_stats[0].bulk_frames_sent, 48);
 
         // Verify published CAS object bytes match 100% and a single location row exists.
-        let stored_bytes = read_verified_object(&mut store, &declared, payload_len as u64, |_, _| {
-            unreachable!("raw storage profile")
-        })
-        .unwrap();
+        let stored_bytes =
+            read_verified_object(&mut store, &declared, payload_len as u64, |_, _| {
+                unreachable!("raw storage profile")
+            })
+            .unwrap()
+            .expect("verified CAS object");
         assert_eq!(stored_bytes, payload);
 
         // Re-publishing the exact same object produces AlreadyPresent (zero duplicate publication).
@@ -1526,11 +2150,16 @@ mod tests {
             .unwrap()
         });
         let _ = dup_handle.join().unwrap();
-        assert_eq!(second.outcome, PutOutcome::AlreadyPresent);
+        assert!(
+            matches!(second.outcome, PutOutcome::IdempotentDuplicate { .. }),
+            "expected PutOutcome::IdempotentDuplicate, got {:?}",
+            second.outcome
+        );
     }
 
     #[test]
-    fn live_mtls_corrupt_chunk_quarantines_bad_replica_and_refetches_remaining_holes_from_healthy_peer() {
+    fn live_mtls_corrupt_chunk_quarantines_bad_replica_and_refetches_remaining_holes_from_healthy_peer()
+     {
         let temp = crate::test_util::private_tempdir();
         let (server_tls, client_tls, server_pin, client_pin) = make_mtls_fixture(temp.path());
 
@@ -1590,7 +2219,7 @@ mod tests {
             attempt_id: 1,
             chunk_size: DEFAULT_CHUNK_BYTES,
             credit_window: 8,
-            durability: DurabilityPolicy::Durable,
+            durability: DurabilityPolicy::FULL,
             control_probes: ControlProbeConfig::default(),
         };
 
@@ -1616,7 +2245,11 @@ mod tests {
             failover.quarantined_locations,
             vec!["atp://worker-corrupt-a".to_owned()]
         );
-        assert_eq!(failover.receipt.outcome, PutOutcome::Stored);
+        assert!(
+            matches!(failover.receipt.outcome, PutOutcome::Stored { .. }),
+            "expected PutOutcome::Stored, got {:?}",
+            failover.receipt.outcome
+        );
         // Healthy replica resumed from durable prefix (chunks 1..=8) and sent ONLY 24 holes!
         assert_eq!(failover.receipt.resumed_from_cumulative, 8);
         assert_eq!(failover.receipt.chunks_received_this_session, 24);
@@ -1643,10 +2276,12 @@ mod tests {
         assert_eq!(q_rows[0][0], SqlValue::Int(1));
 
         // Verify published CAS object is 100% byte-identical and uncorrupted!
-        let stored_bytes = read_verified_object(&mut store, &declared, payload_len as u64, |_, _| {
-            unreachable!("raw storage profile")
-        })
-        .unwrap();
+        let stored_bytes =
+            read_verified_object(&mut store, &declared, payload_len as u64, |_, _| {
+                unreachable!("raw storage profile")
+            })
+            .unwrap()
+            .expect("verified CAS object");
         assert_eq!(stored_bytes, payload);
     }
 
@@ -1667,7 +2302,10 @@ mod tests {
 
             // 1. 0-RTT early-data refuses ActionSubmission, Cancellation, Publication, LeaseChange!
             for (class, op) in [
-                (MessageClass::ActionSubmission, "rabs.worker.execute_action.v1"),
+                (
+                    MessageClass::ActionSubmission,
+                    "rabs.worker.execute_action.v1",
+                ),
                 (MessageClass::Cancellation, "rabs.worker.cancel.v1"),
                 (MessageClass::Publication, "rabs.worker.publication.v1"),
                 (MessageClass::LeaseChange, "rabs.worker.lease.v1"),
@@ -1691,11 +2329,19 @@ mod tests {
                 .unwrap();
             // Replay identical seq=1 (as in a replayed flight).
             client
-                .enqueue_control(SequenceDomain::AuthorityControl, 1, b"{\"kind\":\"replay\"}")
+                .enqueue_control(
+                    SequenceDomain::AuthorityControl,
+                    1,
+                    b"{\"kind\":\"replay\"}",
+                )
                 .unwrap();
             // Next fresh seq=2.
             client
-                .enqueue_control(SequenceDomain::AuthorityControl, 2, b"{\"kind\":\"second\"}")
+                .enqueue_control(
+                    SequenceDomain::AuthorityControl,
+                    2,
+                    b"{\"kind\":\"second\"}",
+                )
                 .unwrap();
             client.flush_all().await.unwrap();
 
@@ -1716,7 +2362,119 @@ mod tests {
                 _ => panic!("expected control"),
             }
             assert_eq!(server.stats().duplicate_control_ignored, 1);
-            assert_eq!(server.domain_high_water(SequenceDomain::AuthorityControl), 2);
+            assert_eq!(
+                server.domain_high_water(SequenceDomain::AuthorityControl),
+                2
+            );
         });
+    }
+
+    #[test]
+    fn paired_atp_binary_mtls_vs_rsync_equal_outputs_and_measured_overhead() {
+        let temp = crate::test_util::private_tempdir();
+        let (server_tls, client_tls, server_pin, client_pin) = make_mtls_fixture(temp.path());
+
+        let payload_len = 32 * 1024 * 1024; // 32 MiB binary artifact
+        let payload = deterministic_blob(payload_len, 0xC3);
+        let declared = atp_digest(&payload);
+        let expected_sha: [u8; 32] = Sha256::digest(&payload).into();
+
+        // Write source artifact for paired rsync comparison.
+        let src_file = temp.path().join("artifact.rlib");
+        let dst_rsync = temp.path().join("artifact.rsync.rlib");
+        std::fs::write(&src_file, &payload).unwrap();
+
+        // 1. Run native binary ATP over real mTLS.
+        let mut provider = MemoryObjectProvider::default();
+        provider.insert(declared.bytes, payload);
+        let (addr, server_handle) = spawn_object_server(
+            server_tls,
+            client_pin,
+            provider,
+            ServerFaultInjection::default(),
+            1,
+        );
+        let cas_root = temp.path().join("cas");
+        std::fs::create_dir_all(&cas_root).unwrap();
+        let layout = BlobStoreLayout::open(&cas_root).unwrap();
+        let mut store = SqlMetadataStore::open(RusqliteEngine::open_in_memory().unwrap()).unwrap();
+        let options = ObjectFetchOptions {
+            transfer_id: 505,
+            operation_id: 505,
+            attempt_id: 1,
+            chunk_size: DEFAULT_CHUNK_BYTES,
+            credit_window: 32,
+            durability: DurabilityPolicy::FULL,
+            control_probes: ControlProbeConfig::default(),
+        };
+        let rt = RuntimeBuilder::current_thread().build().unwrap();
+        let atp_started = Instant::now();
+        let receipt = block_on_top_level(&rt, async {
+            let mut peer = connect_object_mux(
+                &addr,
+                "localhost",
+                &client_tls,
+                server_pin,
+                TrustScope::Worker,
+            )
+            .await
+            .unwrap();
+            fetch_object_over_atp_mux(
+                &mut peer.mux,
+                &layout,
+                &mut store,
+                &declared,
+                payload_len as u64,
+                &options,
+            )
+            .await
+            .unwrap()
+        });
+        let atp_ms = atp_started.elapsed().as_millis();
+        let server_stats = server_handle.join().unwrap();
+        assert!(
+            matches!(receipt.outcome, PutOutcome::Stored { .. }),
+            "expected PutOutcome::Stored, got {:?}",
+            receipt.outcome
+        );
+
+        let atp_bytes = read_verified_object(&mut store, &declared, payload_len as u64, |_, _| {
+            unreachable!("raw storage profile")
+        })
+        .unwrap()
+        .expect("ATP CAS artifact");
+        let atp_sha: [u8; 32] = Sha256::digest(&atp_bytes).into();
+        assert_eq!(atp_sha, expected_sha);
+
+        // 2. Run paired rsync in the SAME invocation over the exact same file.
+        let rsync_started = Instant::now();
+        let rsync_out = std::process::Command::new("rsync")
+            .args([
+                "-a",
+                "--no-whole-file",
+                "--stats",
+                src_file.to_str().unwrap(),
+                dst_rsync.to_str().unwrap(),
+            ])
+            .output()
+            .expect("rsync installed on Linux RCH workers");
+        let rsync_ms = rsync_started.elapsed().as_millis();
+        assert!(
+            rsync_out.status.success(),
+            "rsync failed: {}",
+            String::from_utf8_lossy(&rsync_out.stderr)
+        );
+        let rsync_bytes = std::fs::read(&dst_rsync).unwrap();
+        let rsync_sha: [u8; 32] = Sha256::digest(&rsync_bytes).into();
+        assert_eq!(
+            atp_sha, rsync_sha,
+            "paired ATP and rsync outputs MUST be byte-identical"
+        );
+        let wire_bytes = server_stats[0].bulk_wire_bytes_sent;
+        eprintln!(
+            "PAIRED_ATP_VS_RSYNC_32MIB atp_ms={atp_ms} rsync_ms={rsync_ms} payload_bytes={payload_len} atp_wire_bytes={wire_bytes} acks={} overhead_bps={}",
+            receipt.acks_sent,
+            ((wire_bytes.saturating_sub(payload_len as u64)) * 10_000) / (payload_len as u64),
+        );
     }
 }

@@ -152,16 +152,12 @@ fn u8_to_domain(byte: u8) -> io::Result<SequenceDomain> {
     }
 }
 
-fn encode_control_payload(
-    domain: SequenceDomain,
-    seq: u64,
-    payload: &[u8],
-) -> io::Result<Vec<u8>> {
+fn encode_control_payload(domain: SequenceDomain, seq: u64, payload: &[u8]) -> io::Result<Vec<u8>> {
     if payload.len() > MAX_CONTROL_PAYLOAD_BYTES {
         return Err(invalid("ATP control payload exceeds maximum bound"));
     }
-    let len = u32::try_from(payload.len())
-        .map_err(|_| invalid("ATP control payload length overflow"))?;
+    let len =
+        u32::try_from(payload.len()).map_err(|_| invalid("ATP control payload length overflow"))?;
     let mut out = Vec::with_capacity(CONTROL_HEADER_LEN + payload.len());
     out.extend_from_slice(MAGIC_CONTROL);
     out.push(domain_to_u8(domain));
@@ -261,7 +257,10 @@ pub struct AtpObjectMux<S> {
     outbound: ReservedPeerQueue,
     in_flight_bulk_bytes: Option<u64>,
     in_flight_is_control: bool,
+    needs_flush: bool,
+    control_completed_flush: bool,
     domains: DomainSet,
+    next_send_seqs: [u64; 5],
     handshake_complete: bool,
     failed: bool,
     clock: TransportClock,
@@ -303,7 +302,10 @@ impl<S> AtpObjectMux<S> {
             ),
             in_flight_bulk_bytes: None,
             in_flight_is_control: false,
+            needs_flush: false,
+            control_completed_flush: false,
             domains: DomainSet::new(DEFAULT_DOMAIN_WINDOW),
+            next_send_seqs: [1; 5],
             handshake_complete: true,
             failed: false,
             clock,
@@ -378,6 +380,35 @@ impl<S> AtpObjectMux<S> {
         self.outbound.len() + usize::from(self.output_offset < self.output.len())
     }
 
+    #[cfg(test)]
+    pub(super) fn inner(&self) -> &S {
+        &self.io
+    }
+
+    /// Enqueue a high-priority control frame into the untouchable control
+    /// reserve using this session's next monotonic per-domain sequence number,
+    /// so multiple operations on the same multiplexed connection never collide
+    /// in the peer's [`DomainSet`] receive window.
+    ///
+    /// # Errors
+    /// Returns [`OutboundEnqueueError::Invalid`] if poisoned, oversized, or
+    /// sequence space is exhausted, or [`OutboundEnqueueError::Backpressure`]
+    /// if even the control reserve is full.
+    pub fn enqueue_control_next(
+        &mut self,
+        domain: SequenceDomain,
+        payload: &[u8],
+    ) -> Result<u64, OutboundEnqueueError> {
+        let slot = usize::from(domain_to_u8(domain));
+        let seq = self.next_send_seqs[slot];
+        let next = seq.checked_add(1).ok_or_else(|| {
+            OutboundEnqueueError::Invalid(invalid("ATP control domain sequence exhausted"))
+        })?;
+        self.enqueue_control(domain, seq, payload)?;
+        self.next_send_seqs[slot] = next;
+        Ok(seq)
+    }
+
     /// Enqueue a high-priority control frame into the untouchable control
     /// reserve so it preempts all queued bulk chunks.
     ///
@@ -397,8 +428,8 @@ impl<S> AtpObjectMux<S> {
         }
         let body =
             encode_control_payload(domain, seq, payload).map_err(OutboundEnqueueError::Invalid)?;
-        let wire = encode_atp_frame(FrameType::Control, body)
-            .map_err(OutboundEnqueueError::Invalid)?;
+        let wire =
+            encode_atp_frame(FrameType::Control, body).map_err(OutboundEnqueueError::Invalid)?;
         let wire_len = wire.len() as u64;
         let reservation = self
             .outbound
@@ -423,10 +454,9 @@ impl<S> AtpObjectMux<S> {
                 "ATP object mux connection is unusable",
             )));
         }
-        let body =
-            encode_object_chunk_payload(chunk).map_err(OutboundEnqueueError::Invalid)?;
-        let wire = encode_atp_frame(FrameType::ObjectData, body)
-            .map_err(OutboundEnqueueError::Invalid)?;
+        let body = encode_object_chunk_payload(chunk).map_err(OutboundEnqueueError::Invalid)?;
+        let wire =
+            encode_atp_frame(FrameType::ObjectData, body).map_err(OutboundEnqueueError::Invalid)?;
         let wire_len = wire.len() as u64;
         let reservation = self
             .outbound
@@ -440,6 +470,8 @@ impl<S> AtpObjectMux<S> {
         self.failed = true;
         self.in_flight_bulk_bytes = None;
         self.in_flight_is_control = false;
+        self.needs_flush = false;
+        self.control_completed_flush = false;
         self.read_deadline = None;
         self.idle_deadline = None;
         self.write_deadline = None;
@@ -496,20 +528,20 @@ impl<S> AtpObjectMux<S> {
                 self.stats.bulk_wire_bytes_sent += wire_len;
                 // Recover exact chunk data length from the encoded ATP frame
                 // payload (subtracting ATP header + OBJECT_CHUNK_HEADER_LEN).
-                if let Some(pos) = self
-                    .output
+                let header_window = &self.output[..self.output.len().min(64)];
+                if let Some(pos) = header_window
                     .windows(MAGIC_OBJECT.len())
                     .position(|w| w == MAGIC_OBJECT)
                     && self.output.len() >= pos + OBJECT_CHUNK_HEADER_LEN
                 {
-                    let len_bytes: [u8; 4] = self.output[pos + 32..pos + 36]
-                        .try_into()
-                        .unwrap_or([0; 4]);
+                    let len_bytes: [u8; 4] =
+                        self.output[pos + 32..pos + 36].try_into().unwrap_or([0; 4]);
                     self.stats.bulk_payload_bytes_sent += u64::from(u32::from_be_bytes(len_bytes));
                 }
             } else if self.in_flight_is_control {
                 self.stats.control_frames_sent += 1;
                 self.stats.control_wire_bytes_sent += wire_len;
+                self.control_completed_flush = true;
             }
         }
         self.in_flight_is_control = false;
@@ -575,6 +607,7 @@ impl<S: AsyncWrite + Unpin> AtpObjectMux<S> {
                     ))));
                 }
                 Poll::Ready(Ok(n)) => {
+                    self.needs_flush = true;
                     self.output_offset += n;
                     if self.output_offset == self.output.len() {
                         self.finish_current_output();
@@ -622,6 +655,8 @@ impl<S: AsyncWrite + Unpin> AtpObjectMux<S> {
                     Poll::Pending
                 }
                 Poll::Ready(Ok(())) => {
+                    self.needs_flush = false;
+                    self.control_completed_flush = false;
                     if self.output.is_empty() && self.outbound.is_empty() {
                         self.write_deadline = None;
                     }
@@ -721,7 +756,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AtpObjectMux<S> {
                     self.poison(invalid("ATP object mux frame exceeds MAX_WIRE_FRAME"))
                 ));
             }
-            let mut bytes = [0_u8; 8192];
+            let mut bytes = [0_u8; 32_768];
             let capacity = bytes.len().min(MAX_WIRE_FRAME - self.boundary_bytes);
             let mut read = ReadBuf::new(&mut bytes[..capacity]);
             match ready!(Pin::new(&mut self.io).poll_read(cx, &mut read)) {
@@ -755,24 +790,37 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AtpObjectMux<S> {
     pub async fn recv_frame(&mut self) -> io::Result<Option<AtpMuxFrame>> {
         poll_fn(|cx| {
             self.check_live(cx)?;
-            if self.pending_outbound_frames() > 0 {
-                match self.poll_drain_outbound(cx, 1) {
-                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                    Poll::Ready(Ok(_)) => {
-                        if self.pending_outbound_frames() == 0 {
-                            if let Poll::Ready(Err(error)) = Pin::new(&mut self.io).poll_flush(cx) {
-                                return Poll::Ready(Err(self.poison(error)));
+            if self.pending_outbound_frames() > 0 || self.needs_flush {
+                if self.pending_outbound_frames() > 0 {
+                    match self.poll_drain_outbound(cx, 1) {
+                        Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                        Poll::Ready(Ok(_)) => {
+                            if self.pending_outbound_frames() > 0 {
+                                // Still more queued outbound frames; keep waking so
+                                // outbound progress cannot stall while waiting on read.
+                                cx.waker().wake_by_ref();
                             }
+                        }
+                        Poll::Pending => {}
+                    }
+                }
+                if self.needs_flush
+                    && (self.pending_outbound_frames() == 0 || self.control_completed_flush)
+                {
+                    match Pin::new(&mut self.io).poll_flush(cx) {
+                        Poll::Ready(Ok(())) => {
+                            self.needs_flush = false;
+                            self.control_completed_flush = false;
                             if self.output.is_empty() && self.outbound.is_empty() {
                                 self.write_deadline = None;
                             }
-                        } else {
-                            // Still more queued outbound frames; keep waking so
-                            // outbound progress cannot stall while waiting on read.
-                            cx.waker().wake_by_ref();
+                        }
+                        Poll::Ready(Err(error)) => return Poll::Ready(Err(self.poison(error))),
+                        Poll::Pending => {
+                            self.begin_write();
+                            self.check_live(cx)?;
                         }
                     }
-                    Poll::Pending => {}
                 }
             }
             self.poll_decode_next(cx)
@@ -780,44 +828,60 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AtpObjectMux<S> {
         .await
     }
 
+    /// Poll one non-starving bidirectional turn: check for an inbound frame
+    /// FIRST (so peer control/cancel/ACK is never starved by outbound writes),
+    /// then complete at most `max_bulk_frames` outbound bulk frames (plus any
+    /// queued Control frames immediately ahead of them).
+    pub fn poll_pump_once(
+        &mut self,
+        cx: &mut Context<'_>,
+        max_bulk_frames: usize,
+    ) -> Poll<io::Result<AtpMuxEvent>> {
+        self.check_live(cx)?;
+        match self.poll_decode_next(cx) {
+            Poll::Ready(Ok(Some(frame))) => return Poll::Ready(Ok(AtpMuxEvent::Inbound(frame))),
+            Poll::Ready(Ok(None)) => return Poll::Ready(Ok(AtpMuxEvent::Eof)),
+            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+            Poll::Pending => {}
+        }
+        let mut completed = 0_usize;
+        if self.pending_outbound_frames() > 0 {
+            match self.poll_drain_outbound(cx, max_bulk_frames) {
+                Poll::Ready(Ok(n)) => completed = n,
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => {}
+            }
+        }
+        if self.needs_flush && (self.pending_outbound_frames() == 0 || self.control_completed_flush)
+        {
+            match Pin::new(&mut self.io).poll_flush(cx) {
+                Poll::Ready(Ok(())) => {
+                    self.needs_flush = false;
+                    self.control_completed_flush = false;
+                    if self.output.is_empty() && self.outbound.is_empty() {
+                        self.write_deadline = None;
+                    }
+                }
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(self.poison(error))),
+                Poll::Pending => {
+                    self.begin_write();
+                    self.check_live(cx)?;
+                }
+            }
+        }
+        if completed > 0 {
+            Poll::Ready(Ok(AtpMuxEvent::OutboundProgressed(completed)))
+        } else {
+            Poll::Pending
+        }
+    }
+
     /// Perform one non-starving bidirectional turn: check for an inbound frame
     /// FIRST (so peer control/cancel/ACK is never starved by outbound writes),
     /// then complete at most `max_bulk_frames` outbound bulk frames (plus any
     /// queued Control frames immediately ahead of them).
     pub async fn pump_once(&mut self, max_bulk_frames: usize) -> io::Result<AtpMuxEvent> {
-        poll_fn(|cx| {
-            self.check_live(cx)?;
-            match self.poll_decode_next(cx) {
-                Poll::Ready(Ok(Some(frame))) => return Poll::Ready(Ok(AtpMuxEvent::Inbound(frame))),
-                Poll::Ready(Ok(None)) => return Poll::Ready(Ok(AtpMuxEvent::Eof)),
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Pending => {}
-            }
-            if self.pending_outbound_frames() > 0 {
-                match self.poll_drain_outbound(cx, max_bulk_frames) {
-                    Poll::Ready(Ok(completed)) => {
-                        if self.pending_outbound_frames() == 0 {
-                            match Pin::new(&mut self.io).poll_flush(cx) {
-                                Poll::Ready(Ok(())) => {
-                                    self.write_deadline = None;
-                                }
-                                Poll::Ready(Err(error)) => {
-                                    return Poll::Ready(Err(self.poison(error)));
-                                }
-                                Poll::Pending => {}
-                            }
-                        }
-                        if completed > 0 {
-                            return Poll::Ready(Ok(AtpMuxEvent::OutboundProgressed(completed)));
-                        }
-                    }
-                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                    Poll::Pending => {}
-                }
-            }
-            Poll::Pending
-        })
-        .await
+        poll_fn(|cx| self.poll_pump_once(cx, max_bulk_frames)).await
     }
 }
 
