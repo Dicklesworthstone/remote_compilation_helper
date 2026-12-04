@@ -19,6 +19,7 @@
 //! immutable blobs and evidence but can never publish (risk R120).
 
 pub mod action_actor;
+pub mod atp_object_transfer;
 #[cfg(target_os = "linux")]
 pub mod canonical_local;
 pub mod target_lease;
