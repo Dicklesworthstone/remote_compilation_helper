@@ -124,9 +124,9 @@ enum ApiRequest {
         local_wrapper_id: Option<String>,
         /// If true and all workers are busy, enqueue and wait for a worker.
         wait_for_worker: bool,
-        /// Optional client-provided max queue wait timeout (seconds).
-        /// Effective wait timeout is min(daemon queue timeout, client timeout).
-        wait_timeout_secs: Option<u64>,
+        /// Requested queue duration and whether a compile explicitly opted in
+        /// to a longer batch wait.
+        queue_wait: QueueWait,
         /// Report which worker would be chosen without reserving slots or
         /// opening a durable build (`rch diagnose`).
         dry_run: bool,
@@ -884,7 +884,7 @@ async fn handle_connection_with_metrics(
             request,
             local_wrapper_id,
             wait_for_worker,
-            wait_timeout_secs,
+            queue_wait,
             dry_run,
             resume_queued,
         }) => {
@@ -896,7 +896,7 @@ async fn handle_connection_with_metrics(
                     &ctx,
                     request,
                     wait_for_worker,
-                    wait_timeout_secs,
+                    queue_wait,
                     local_wrapper_id,
                     resume_queued,
                 )
@@ -2271,7 +2271,8 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
     let mut disk_observation_version = None;
     let mut wait_for_worker = false;
     let mut job_mode = false;
-    let mut wait_timeout_secs = None;
+    let mut wait_timeout_value = None;
+    let mut batch_wait = false;
     let mut toolchain = None;
     let mut required_runtime = RequiredRuntime::default();
     let mut command_priority = CommandPriority::Normal;
@@ -2341,7 +2342,14 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
                 wait_for_worker = value == "1" || value.eq_ignore_ascii_case("true");
             }
             "wait_timeout_secs" => {
-                wait_timeout_secs = value.parse::<u64>().ok().filter(|secs| *secs > 0);
+                anyhow::ensure!(
+                    wait_timeout_value.replace(value).is_none(),
+                    "duplicate wait_timeout_secs"
+                );
+            }
+            "queue_wait_class" => {
+                anyhow::ensure!(!batch_wait && value == "batch", "invalid queue wait class");
+                batch_wait = true;
             }
             "toolchain" => {
                 let json = percent_unescape_query_value(value);
@@ -2401,6 +2409,26 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
     }
 
     let project = project.ok_or_else(|| anyhow!("Missing 'project' parameter"))?;
+    let wait_timeout_secs = wait_timeout_value
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .filter(|secs| *secs > 0);
+    let queue_wait = if batch_wait {
+        anyhow::ensure!(
+            wait_for_worker
+                && !dry_run
+                && !job_mode
+                && command
+                    .as_deref()
+                    .is_some_and(|cmd| rch_common::classify_command(cmd).is_compilation),
+            "batch queue wait requires a waiting compilation selection"
+        );
+        QueueWait::Batch {
+            batch_wait_secs: wait_timeout_secs
+                .context("batch queue wait requires a positive wait_timeout_secs")?,
+        }
+    } else {
+        QueueWait::Standard(wait_timeout_secs)
+    };
     let isolated_source = isolated_source.unwrap_or(false);
     if isolated_source {
         source_topology
@@ -2448,7 +2476,7 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
             isolated_source,
         },
         wait_for_worker,
-        wait_timeout_secs,
+        queue_wait,
         local_wrapper_id,
         dry_run,
         resume_queued,
@@ -3034,11 +3062,11 @@ async fn handle_select_worker_with_wrapper(
 
 fn queue_selection_digest(
     request: &SelectionRequest,
-    wait_timeout_secs: Option<u64>,
+    wait: impl Into<QueueWait>,
 ) -> Result<[u8; 32]> {
     let mut digest = Sha256::new();
     digest.update(b"rch-queued-selection-v1\0");
-    digest.update(serde_json::to_vec(&(request, wait_timeout_secs))?);
+    digest.update(serde_json::to_vec(&(request, wait.into()))?);
     Ok(digest.finalize().into())
 }
 
@@ -3046,10 +3074,11 @@ async fn handle_select_worker_mode(
     ctx: &DaemonContext,
     request: SelectionRequest,
     wait_for_worker: bool,
-    wait_timeout_secs: Option<u64>,
+    wait: impl Into<QueueWait>,
     local_wrapper_id: Option<String>,
     resume_queued: bool,
 ) -> Result<SelectionResponse> {
+    let wait = wait.into();
     recover_restart_admission(ctx).await;
     // Resume refusal must close the exchange, never look like a confirmed busy
     // response that permits local fallback. No selector runs before this claim.
@@ -3065,7 +3094,7 @@ async fn handle_select_worker_mode(
             request
                 .hook_pid
                 .ok_or_else(|| anyhow!("missing queued process"))?,
-            &queue_selection_digest(&request, wait_timeout_secs)?,
+            &queue_selection_digest(&request, wait)?,
         )?;
         drop(admission);
         // One line per reattached waiter, so a restart can be checked for
@@ -3545,8 +3574,8 @@ async fn handle_select_worker_mode(
         .unwrap_or_else(|| "<unknown>".to_string());
 
     let effective_queue_timeout_secs =
-        queue_wait_secs(request.job_mode, wait_timeout_secs, ctx.queue_timeout_secs);
-    let selection_digest = queue_selection_digest(&request, wait_timeout_secs)?;
+        queue_wait_secs(request.job_mode, wait, ctx.queue_timeout_secs);
+    let selection_digest = queue_selection_digest(&request, wait)?;
     recover_restart_admission(ctx).await;
     let admission = ctx.admission_barrier.read().await;
     if admission.is_closed() || ctx.history.ownership_failed() {
@@ -3780,15 +3809,31 @@ async fn handle_select_worker_mode(
     }
 }
 
-/// Longest admission wait the daemon grants a `--job` request (bd-decdd).
+/// Generous upper bound for a client's explicit extended queue wait.
 const JOB_QUEUE_WAIT_CEILING_SECS: u64 = 24 * 3600;
 
-/// How long a queued request waits: the client's wait, capped at the daemon's
-/// queue timeout. A job never falls back to local (bd-decdd), so that cap only
-/// turned its wait into a refusal and a resubmission at the back of the queue;
-/// a job's longer wait is honoured up to a ceiling. The hook-exit check still
-/// drops a dead waiter's row.
-fn queue_wait_secs(job_mode: bool, client_secs: Option<u64>, daemon_secs: u64) -> u64 {
+/// This is part of the persisted queue identity. Standard must serialize as
+/// the original optional number so pre-upgrade waiters can still reattach.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+enum QueueWait {
+    Standard(Option<u64>),
+    Batch { batch_wait_secs: u64 },
+}
+
+impl From<Option<u64>> for QueueWait {
+    fn from(value: Option<u64>) -> Self {
+        Self::Standard(value)
+    }
+}
+
+fn queue_wait_secs(job_mode: bool, wait: impl Into<QueueWait>, daemon_secs: u64) -> u64 {
+    let client_secs = match wait.into() {
+        QueueWait::Batch { batch_wait_secs } => {
+            return batch_wait_secs.min(JOB_QUEUE_WAIT_CEILING_SECS);
+        }
+        QueueWait::Standard(client_secs) => client_secs,
+    };
     let daemon_secs = daemon_secs.max(1);
     let cap = if job_mode {
         daemon_secs.max(JOB_QUEUE_WAIT_CEILING_SECS)
@@ -10832,6 +10877,91 @@ mod tests {
         assert_eq!(queue_wait_secs(true, Some(0), 0), 1);
     }
 
+    #[tokio::test]
+    async fn explicit_batch_compile_persists_its_long_wait_without_job_mode() {
+        let (tmp, ctx, _, _owner_id) = disk_contention_fixture().await;
+        let hook_pid = crate::history::observable_test_process_id();
+        let line = format!(
+            "GET /select-worker/disk-budget?project=batch-compile&command=cargo%20check&cores=1&disk_headroom_gib=64&runtime=none&hook_pid={hook_pid}&local_wrapper_id=rchw-batch&wait=1&wait_timeout_secs=1499"
+        );
+        let ApiRequest::SelectWorker {
+            queue_wait: ordinary,
+            ..
+        } = parse_request(&line).unwrap()
+        else {
+            panic!("selection expected")
+        };
+        let ApiRequest::SelectWorker {
+            request,
+            queue_wait,
+            local_wrapper_id,
+            ..
+        } = parse_request(&format!("{line}&queue_wait_class=batch")).unwrap()
+        else {
+            panic!("batch selection expected")
+        };
+        assert!(!request.job_mode);
+        assert_eq!(queue_wait_secs(false, ordinary, 300), 300);
+        let digest = queue_selection_digest(&request, queue_wait).unwrap();
+        assert_ne!(digest, queue_selection_digest(&request, ordinary).unwrap());
+
+        let waiting_ctx = ctx.clone();
+        let waiter = tokio::spawn(async move {
+            handle_select_worker_mode(
+                &waiting_ctx,
+                request,
+                true,
+                queue_wait,
+                local_wrapper_id,
+                false,
+            )
+            .await
+        });
+        let queued = wait_for_disk_queue(&ctx).await;
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        let restored =
+            BuildHistory::load_from_file(&tmp.path().join("history.jsonl"), 100).unwrap();
+        let row = restored.queued_build(queued.id).unwrap();
+        let contract = row.selection_contract.unwrap();
+        assert_eq!(row.queued_at, queued.queued_at);
+        assert_eq!(contract.timeout_secs, 1499);
+        assert_eq!(contract.digest, digest);
+        assert!(
+            restored
+                .resume_queued_build("rchw-batch", hook_pid, &digest)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn batch_queue_wait_requires_an_explicit_bounded_compile_request() {
+        let base = "GET /select-worker?project=batch&queue_wait_class=batch";
+        for query in [
+            "&wait=1&command=cargo%20check",
+            "&wait=1&command=cargo%20check&wait_timeout_secs=0",
+            "&wait=1&command=cargo%20check&wait_timeout_secs=x",
+            "&wait=1&command=echo%20hello&wait_timeout_secs=1499",
+            "&wait=0&command=cargo%20check&wait_timeout_secs=1499",
+            "&job_mode=1&wait=1&command=cargo%20check&wait_timeout_secs=1499",
+            "&dry_run=1&wait=1&command=cargo%20check&wait_timeout_secs=1499",
+            "&queue_wait_class=batch&wait=1&command=cargo%20check&wait_timeout_secs=1499",
+        ] {
+            assert!(parse_request(&format!("{base}{query}")).is_err(), "{query}");
+        }
+        let ApiRequest::SelectWorker { queue_wait, .. } = parse_request(&format!(
+            "{base}&wait=1&command=cargo%20check&wait_timeout_secs={}",
+            u64::MAX
+        ))
+        .unwrap() else {
+            panic!("selection expected")
+        };
+        assert_eq!(
+            queue_wait_secs(false, queue_wait, 300),
+            JOB_QUEUE_WAIT_CEILING_SECS
+        );
+    }
+
     fn hold_diagnostic(
         id: &str,
         available: u32,
@@ -13325,11 +13455,11 @@ mod tests {
         match req {
             ApiRequest::SelectWorker {
                 wait_for_worker,
-                wait_timeout_secs,
+                queue_wait,
                 ..
             } => {
                 assert!(wait_for_worker);
-                assert_eq!(wait_timeout_secs, Some(45));
+                assert_eq!(queue_wait, QueueWait::Standard(Some(45)));
             }
             _ => assert!(false, "expected select worker request"),
         }
@@ -13338,21 +13468,19 @@ mod tests {
         match req {
             ApiRequest::SelectWorker {
                 wait_for_worker,
-                wait_timeout_secs,
+                queue_wait,
                 ..
             } => {
                 assert!(!wait_for_worker);
-                assert_eq!(wait_timeout_secs, None);
+                assert_eq!(queue_wait, QueueWait::Standard(None));
             }
             _ => assert!(false, "expected select worker request"),
         }
 
         let req = parse_request("GET /select-worker?project=test&wait_timeout_secs=0").unwrap();
         match req {
-            ApiRequest::SelectWorker {
-                wait_timeout_secs, ..
-            } => {
-                assert_eq!(wait_timeout_secs, None);
+            ApiRequest::SelectWorker { queue_wait, .. } => {
+                assert_eq!(queue_wait, QueueWait::Standard(None));
             }
             _ => assert!(false, "expected select worker request"),
         }

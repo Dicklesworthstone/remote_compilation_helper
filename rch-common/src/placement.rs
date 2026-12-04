@@ -292,7 +292,9 @@ pub fn placement_controls() -> &'static [PlacementControl] {
             flag: None,
             kind: ControlKind::WaitTimeout,
             value_form: "secs (>0)",
-            description: "Maximum time to wait for a queued worker before falling back.",
+            description: "Client deadline for queued selection. A wait-specific override lets a \
+                          queued compilation request up to 24 hours. A valid global response \
+                          timeout takes precedence and uses the standard queue cap.",
         },
         PlacementControl {
             canonical_env: "RCH_VISIBILITY",
@@ -1005,41 +1007,30 @@ fn merge_worker_lists(primary: &str, alias: &str) -> String {
     seen.join(",")
 }
 
-/// Resolve the wait timeout from the canonical var or its alias.
+/// Mirror the daemon client's response deadline for a waiting selection.
 fn resolve_wait_timeout<F>(get: &F) -> (Option<u64>, Vec<ControlDiagnostic>)
 where
     F: Fn(&str) -> Option<String>,
 {
-    const CANONICAL: &str = "RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS";
-    const ALIAS: &str = "RCH_DAEMON_RESPONSE_TIMEOUT_SECS";
+    const GLOBAL: &str = "RCH_DAEMON_RESPONSE_TIMEOUT_SECS";
     let mut diags = Vec::new();
-
-    let (name, raw) = match (get(CANONICAL), get(ALIAS)) {
-        (Some(v), _) => (CANONICAL, Some(v)),
-        (None, Some(v)) => {
-            diags.push(ControlDiagnostic::info(
-                ALIAS,
-                "RCH_DAEMON_RESPONSE_TIMEOUT_SECS also applies to non-wait queries; \
-                 prefer RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS for the queue wait timeout",
-            ));
-            (ALIAS, Some(v))
+    for name in [GLOBAL, "RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS"] {
+        let Some(raw) = get(name) else { continue };
+        if let Some(secs) = raw.trim().parse::<u64>().ok().filter(|secs| *secs > 0) {
+            if name == GLOBAL {
+                diags.push(ControlDiagnostic::info(
+                    name,
+                    "The global response timeout takes precedence over the queue wait setting.",
+                ));
+            }
+            return (Some(secs.saturating_mul(1000)), diags);
         }
-        (None, None) => (CANONICAL, None),
-    };
-
-    let Some(raw) = raw else {
-        return (None, diags);
-    };
-    match raw.trim().parse::<u64>() {
-        Ok(secs) if secs > 0 => (Some(secs.saturating_mul(1000)), diags),
-        _ => {
-            diags.push(ControlDiagnostic::warning(
-                name,
-                format!("invalid timeout {raw:?}; expected a positive integer in seconds; using the default"),
-            ));
-            (None, diags)
-        }
+        diags.push(ControlDiagnostic::warning(
+            name,
+            format!("ignoring invalid timeout {raw:?}, expected a positive integer in seconds"),
+        ));
     }
+    (None, diags)
 }
 
 /// Resolve the visibility mode from the canonical var or its quiet/verbose
@@ -1249,6 +1240,17 @@ mod tests {
                 .any(|d| d.control == "RCH_DAEMON_RESPONSE_TIMEOUT_SECS"
                     && d.level == ControlDiagnosticLevel::Info)
         );
+    }
+
+    #[test]
+    fn wait_timeout_reports_the_effective_client_override() {
+        for (global, expected) in [("45", 45_000), ("invalid", 1_500_000)] {
+            let plan = resolve_placement(env(&[
+                ("RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS", "1500"),
+                ("RCH_DAEMON_RESPONSE_TIMEOUT_SECS", global),
+            ]));
+            assert_eq!(plan.wait_timeout_ms, Some(expected));
+        }
     }
 
     #[test]

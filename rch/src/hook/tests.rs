@@ -7228,6 +7228,7 @@ async fn test_daemon_query_wait_parameters() {
 
     let listener = UnixListener::bind(&socket_path).expect("Failed to create test socket");
     let expected_wait_timeout_secs = daemon_response_timeout_for(true, false, None, None)
+        .budget
         .as_secs()
         .saturating_sub(1)
         .max(1);
@@ -16680,38 +16681,62 @@ fn test_queue_when_busy_enabled_parser() {
 fn test_daemon_response_timeout_defaults_and_overrides() {
     let _guard = test_guard!();
     assert_eq!(
-        daemon_response_timeout_for(false, false, None, None),
+        daemon_response_timeout_for(false, false, None, None).budget,
         Duration::from_secs(DEFAULT_DAEMON_RESPONSE_TIMEOUT_SECS)
     );
     assert_eq!(
-        daemon_response_timeout_for(true, false, None, None),
+        daemon_response_timeout_for(true, false, None, None).budget,
         Duration::from_secs(DEFAULT_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS)
     );
     assert_eq!(
-        daemon_response_timeout_for(true, false, None, Some("900")),
+        daemon_response_timeout_for(true, false, None, Some("900")).budget,
         Duration::from_secs(900)
     );
     assert_eq!(
-        daemon_response_timeout_for(true, false, Some("45"), Some("900")),
+        daemon_response_timeout_for(true, false, Some("45"), Some("900")).budget,
         Duration::from_secs(45)
     );
     assert_eq!(
-        daemon_response_timeout_for(true, false, Some("invalid"), Some("invalid")),
+        daemon_response_timeout_for(true, false, Some("invalid"), Some("invalid")).budget,
         Duration::from_secs(DEFAULT_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS)
     );
     // bd-decdd: a job waits for admission instead of timing out into a refusal.
     assert_eq!(
-        daemon_response_timeout_for(true, true, None, None),
+        daemon_response_timeout_for(true, true, None, None).budget,
         Duration::from_secs(DEFAULT_JOB_WAIT_RESPONSE_TIMEOUT_SECS)
     );
     assert_eq!(
-        daemon_response_timeout_for(true, true, None, Some("900")),
+        daemon_response_timeout_for(true, true, None, Some("900")).budget,
         Duration::from_secs(900)
     );
     assert_eq!(
-        daemon_response_timeout_for(false, true, None, None),
+        daemon_response_timeout_for(false, true, None, None).budget,
         Duration::from_secs(DEFAULT_DAEMON_RESPONSE_TIMEOUT_SECS)
     );
+}
+
+#[test]
+fn only_explicit_classified_waits_request_the_batch_queue() {
+    let query = |job, global, wait, command: &str, dry_run| {
+        let mut query = String::new();
+        daemon_response_timeout_for(true, job, global, wait)
+            .append_queue_parameters(&mut query, command, dry_run);
+        query
+    };
+    assert_eq!(
+        query(false, None, Some("1500"), "cargo check", false),
+        "&wait=1&wait_timeout_secs=1499&queue_wait_class=batch"
+    );
+    for ordinary in [
+        query(false, None, None, "cargo check", false),
+        query(false, None, Some("0"), "cargo check", false),
+        query(false, Some("45"), Some("1500"), "cargo check", false),
+        query(true, None, Some("1500"), "cargo check", false),
+        query(false, None, Some("1500"), "echo ok", false),
+        query(false, None, Some("1500"), "cargo check", true),
+    ] {
+        assert!(!ordinary.contains("queue_wait_class"), "{ordinary}");
+    }
 }
 
 // ============================================================================

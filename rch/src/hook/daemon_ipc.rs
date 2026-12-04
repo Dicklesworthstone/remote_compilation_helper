@@ -717,16 +717,9 @@ async fn query_daemon_with_mode(
 
     // When all workers are at capacity, queue the build on the daemon instead of
     // falling back to a local compilation storm. Disable with RCH_QUEUE_WHEN_BUSY=0.
+    let response_timeout = daemon_response_timeout(wait_for_worker, job_mode);
     if wait_for_worker {
-        query.push_str("&wait=1");
-        // Keep daemon queue timeout aligned with the client-side socket timeout
-        // so queued requests return a structured SelectionReason instead of
-        // triggering a client communication timeout.
-        let wait_timeout_secs = daemon_response_timeout(wait_for_worker, job_mode)
-            .as_secs()
-            .saturating_sub(1)
-            .max(1);
-        query.push_str(&format!("&wait_timeout_secs={}", wait_timeout_secs));
+        response_timeout.append_queue_parameters(&mut query, command, dry_run);
     }
 
     if dry_run {
@@ -736,8 +729,10 @@ async fn query_daemon_with_mode(
     // Bound writes independently from the longer, queue-aware response wait.
     let route = selection_route(disk_headroom_gib, false, !required_tools.is_empty());
     let request = format!("GET {route}?{query}\n");
-    let response_budget = daemon_response_timeout(wait_for_worker, job_mode);
-    let deadline = tokio::time::Instant::now() + response_budget;
+    let response_budget = response_timeout.budget;
+    let deadline = tokio::time::Instant::now()
+        .checked_add(response_budget)
+        .context("configured daemon response timeout exceeds the clock range")?;
     let result = timeout(
         response_budget,
         exchange_selection_request(
@@ -1325,31 +1320,59 @@ fn parse_timeout_secs(raw: &str) -> Option<u64> {
     raw.trim().parse::<u64>().ok().filter(|secs| *secs > 0)
 }
 
+#[derive(Debug)]
+pub(super) struct DaemonResponseTimeout {
+    pub(super) budget: Duration,
+    // Only a wait-specific override opts a classified compilation into the
+    // extended queue. The general socket timeout still takes precedence.
+    batch_wait: bool,
+}
+
+impl DaemonResponseTimeout {
+    pub(super) fn append_queue_parameters(&self, query: &mut String, command: &str, dry_run: bool) {
+        // Give the daemon a second to return its queue outcome before the
+        // client's response deadline.
+        let secs = self.budget.as_secs().saturating_sub(1).max(1);
+        query.push_str(&format!("&wait=1&wait_timeout_secs={secs}"));
+        if self.batch_wait && !dry_run && classify_command(command).is_compilation {
+            query.push_str("&queue_wait_class=batch");
+        }
+    }
+}
+
 pub(super) fn daemon_response_timeout_for(
     wait_for_worker: bool,
     job_mode: bool,
     global_override: Option<&str>,
     wait_override: Option<&str>,
-) -> Duration {
+) -> DaemonResponseTimeout {
     if let Some(secs) = global_override.and_then(parse_timeout_secs) {
-        return Duration::from_secs(secs);
+        return DaemonResponseTimeout {
+            budget: Duration::from_secs(secs),
+            batch_wait: false,
+        };
     }
 
     if wait_for_worker {
-        let secs = wait_override
-            .and_then(parse_timeout_secs)
-            .unwrap_or(if job_mode {
-                DEFAULT_JOB_WAIT_RESPONSE_TIMEOUT_SECS
-            } else {
-                DEFAULT_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS
-            });
-        return Duration::from_secs(secs);
+        let explicit_secs = wait_override.and_then(parse_timeout_secs);
+        let secs = explicit_secs.unwrap_or(if job_mode {
+            DEFAULT_JOB_WAIT_RESPONSE_TIMEOUT_SECS
+        } else {
+            DEFAULT_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS
+        });
+        return DaemonResponseTimeout {
+            budget: Duration::from_secs(secs),
+            batch_wait: !job_mode && explicit_secs.is_some(),
+        };
     }
 
-    Duration::from_secs(DEFAULT_DAEMON_RESPONSE_TIMEOUT_SECS)
+    DaemonResponseTimeout {
+        budget: Duration::from_secs(DEFAULT_DAEMON_RESPONSE_TIMEOUT_SECS),
+        batch_wait: false,
+    }
 }
 
-fn daemon_response_timeout(wait_for_worker: bool, job_mode: bool) -> Duration {
+fn daemon_response_timeout(wait_for_worker: bool, job_mode: bool) -> DaemonResponseTimeout {
     let global_override = std::env::var("RCH_DAEMON_RESPONSE_TIMEOUT_SECS").ok();
     let wait_override = std::env::var("RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS").ok();
     daemon_response_timeout_for(
@@ -2499,15 +2522,15 @@ mod bounded_ipc_tests {
             .unwrap_err();
         assert!(error.to_string().contains("response timed out"));
         assert_eq!(
-            daemon_response_timeout_for(false, false, None, None),
+            daemon_response_timeout_for(false, false, None, None).budget,
             Duration::from_secs(30)
         );
         assert_eq!(
-            daemon_response_timeout_for(true, false, None, None),
+            daemon_response_timeout_for(true, false, None, None).budget,
             Duration::from_secs(330)
         );
         assert_eq!(
-            daemon_response_timeout_for(true, false, Some("90"), Some("450")),
+            daemon_response_timeout_for(true, false, Some("90"), Some("450")).budget,
             Duration::from_secs(90)
         );
     }
