@@ -216,21 +216,6 @@ impl LiveEdge {
             .and_then(|remote| remote.worst_fresh_stall_permille(std::time::Instant::now()))
     }
 
-    /// Synchronize current standby worker PSI pressure into `CoordLive`'s
-    /// speculation brownout band.
-    pub(super) fn sync_worker_speculation_pressure(
-        &self,
-    ) -> Option<
-        Result<
-            Option<rabs_scheduler::speculation_brownout::PressureBand>,
-            crate::coord::live::SubmissionRefusal,
-        >,
-    > {
-        self.remote
-            .as_ref()
-            .map(|remote| remote.sync_speculation_pressure(self.lane.coord()))
-    }
-
     pub(super) fn configured(lane: LiveDependencyLane, state: &Path) -> Result<Self, String> {
         let mut live = Self::new(lane);
         let remote =

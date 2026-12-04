@@ -477,7 +477,16 @@ fn daemon_json_exchange(socket_path: &str, request: &serde_json::Value) -> Resul
     let hello_line = read_bounded_line(&mut reader, 64 * 1024)?;
     let hello_reply: serde_json::Value = serde_json::from_str(&hello_line)
         .map_err(|error| format!("invalid hello reply: {error}"))?;
-    if hello_reply.get("kind").and_then(serde_json::Value::as_str) != Some("hello-ok") {
+    if hello_reply.get("kind").and_then(serde_json::Value::as_str) != Some("hello-ok")
+        || hello_reply
+            .get("transport")
+            .and_then(serde_json::Value::as_u64)
+            != Some(1)
+        || hello_reply
+            .get("application")
+            .and_then(serde_json::Value::as_u64)
+            != Some(1)
+    {
         return Err(format!("daemon rejected hello: {hello_line}"));
     }
 
@@ -990,13 +999,30 @@ fn main() {
                 eprintln!("usage: rabsd --speculation-status");
                 std::process::exit(2);
             }
-            let config = load_config().unwrap_or_default();
+            let config = match load_config() {
+                Ok(config) => config,
+                Err(error) => {
+                    eprintln!("rabsd: config error: {error}");
+                    std::process::exit(1);
+                }
+            };
             match daemon_json_exchange(
                 &config.socket_path,
                 &serde_json::json!({"kind": "speculation-status"}),
             ) {
                 Ok(reply) => {
                     println!("{reply}");
+                    let refused = serde_json::from_str::<serde_json::Value>(&reply)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("kind")
+                                .and_then(serde_json::Value::as_str)
+                                .map(|k| k == "refusal")
+                        })
+                        .unwrap_or(false);
+                    if refused {
+                        std::process::exit(1);
+                    }
                     return;
                 }
                 Err(error) => {
@@ -1026,7 +1052,13 @@ fn main() {
                 std::process::exit(2);
             };
             map.insert("kind".to_owned(), serde_json::json!("speculation-gate"));
-            let config = load_config().unwrap_or_default();
+            let config = match load_config() {
+                Ok(config) => config,
+                Err(error) => {
+                    eprintln!("rabsd: config error: {error}");
+                    std::process::exit(1);
+                }
+            };
             match daemon_json_exchange(&config.socket_path, &request) {
                 Ok(reply) => {
                     println!("{reply}");
@@ -1071,7 +1103,13 @@ fn main() {
                 "ci-prewarm-promote"
             };
             map.insert("kind".to_owned(), serde_json::json!(kind));
-            let config = load_config().unwrap_or_default();
+            let config = match load_config() {
+                Ok(config) => config,
+                Err(error) => {
+                    eprintln!("rabsd: config error: {error}");
+                    std::process::exit(1);
+                }
+            };
             match daemon_json_exchange(&config.socket_path, &request) {
                 Ok(reply) => {
                     println!("{reply}");

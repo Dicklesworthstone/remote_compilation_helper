@@ -306,6 +306,18 @@ impl RemoteDependencyTransport {
         Some(pressure)
     }
 
+    /// Fresh memory/I/O PSI stall permille from the currently parked standby
+    /// worker, independent of placement headroom eligibility (a worker under
+    /// severe memory/disk pressure that fails `placement_readiness` must still
+    /// drive speculation brownout rather than being ignored).
+    pub(crate) fn standby_stall_permille(&self, now: Instant) -> Option<u16> {
+        self.readiness
+            .snapshot()?
+            .load?
+            .fresh_at(now)?
+            .stall_permille()
+    }
+
     /// Whether this exact authenticated standby connection can reuse verified
     /// toolchain files. This is only a placement hint: the transfer protocol
     /// still negotiates reuse and verifies every imported file before execution.
@@ -1051,7 +1063,21 @@ mod tests {
             transport.placement_readiness(None),
             PlacementReadiness::Incompatible
         );
-        drop((first, replacement));
+        // Even when headroom makes a worker ineligible for placement, its fresh
+        // PSI stall signal must remain visible to speculation brownout.
+        let severely_pressured = serde_json::json!({
+            "slots": 4,
+            "memory_available_mib": 512,
+            "memory_psi_permille": 950,
+            "io_psi_permille": 100,
+        });
+        let pressured_guard = transport.advertise_for_test(&severely_pressured);
+        assert_eq!(
+            transport.placement_readiness(None),
+            PlacementReadiness::Incompatible
+        );
+        assert_eq!(transport.standby_stall_permille(Instant::now()), Some(950));
+        drop((first, replacement, pressured_guard));
         let recovered = transport.advertise_for_test(&roomy);
         let reservation = transport.try_reserve_for(None, None).unwrap();
         assert!(reservation.request_id.is_none());

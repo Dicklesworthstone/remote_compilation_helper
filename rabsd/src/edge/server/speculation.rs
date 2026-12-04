@@ -39,7 +39,7 @@ use rabs_protocol::serving::{
     CI_POLICY_CLAIM_SCHEMA_VERSION, CI_POLICY_CONTENT_DOMAIN, CI_POLICY_ID_DOMAIN,
     CI_RESULT_MANIFEST_DOMAIN, CI_SIGNER_FINGERPRINT_DOMAIN, CiActionKeyScope,
     CiCanonicalWriterClaim, CiCanonicalWriterPolicy, CiClaimAuthenticator, CiLaneAuthorization,
-    CiLaneRole, CiSignatureAlgorithm, TrustEvidenceTier,
+    CiLaneRole, CiSignatureAlgorithm, MAX_CI_POLICY_AUTHORIZATIONS, TrustEvidenceTier,
 };
 use rabs_protocol::wire_time::PeerId;
 use rabs_sandbox::edit_watcher::{
@@ -63,6 +63,10 @@ const MAX_PREWARM_ACTIONS_PER_STAGE: usize = 32;
 const MAX_PREWARM_WORKERS: usize = 64;
 const MAX_SNAPSHOT_ATTEMPTS: u32 = 3;
 const MAX_SNAPSHOT_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_CI_POLICIES: usize = 64;
+const MAX_CI_SIGNERS: usize = 256;
+const MAX_CI_PUBLIC_KEY_BYTES: usize = 128;
+const MAX_CI_SIGNATURE_BYTES: usize = 256;
 const MAX_CI_POLICY_FILE_BYTES: u64 = 256 * 1024;
 
 /// Dedicated high operation-ID namespace so speculative and prewarm subscriber
@@ -175,6 +179,11 @@ impl CiPrewarmAuthority {
         let policies_arr = value["policies"]
             .as_array()
             .ok_or("policies must be an array")?;
+        if policies_arr.len() > MAX_CI_POLICIES {
+            return Err(format!(
+                "policies exceeds maximum {MAX_CI_POLICIES} entries"
+            ));
+        }
         let mut policies = Vec::with_capacity(policies_arr.len());
         for policy_val in policies_arr {
             policies.push(parse_ci_policy(policy_val)?);
@@ -182,6 +191,9 @@ impl CiPrewarmAuthority {
         let signers_arr = value["signers"]
             .as_array()
             .ok_or("signers must be an array")?;
+        if signers_arr.len() > MAX_CI_SIGNERS {
+            return Err(format!("signers exceeds maximum {MAX_CI_SIGNERS} entries"));
+        }
         let mut signers = Vec::with_capacity(signers_arr.len());
         for signer_val in signers_arr {
             require_exact_fields(
@@ -207,6 +219,7 @@ impl CiPrewarmAuthority {
                     .as_str()
                     .ok_or("public_key_hex must be a string")?,
                 "public_key_hex",
+                MAX_CI_PUBLIC_KEY_BYTES,
             )?;
             signers.push((
                 TypedDigest {
@@ -596,13 +609,10 @@ fn handle_speculation_edit(
                 })?;
 
             // Phase 3: Finish publication under edge lock, rejecting stale/edited captures.
-            let (source, snapshot_digest, superseded_previous, operation) = {
+            let (source, snapshot_digest, superseded_previous) = {
                 let mut guard = edge
                     .lock()
                     .map_err(|_| ("speculation-unavailable", "edge lock poisoned".to_owned()))?;
-                let op = guard
-                    .alloc_operation_id()
-                    .map_err(|detail| ("operation-id-exhausted", detail))?;
                 let Some(state) = guard.workspaces.get_mut(&workspace_root) else {
                     return Err((
                         "speculation-abandoned",
@@ -632,16 +642,52 @@ fn handle_speculation_edit(
                             )
                         })?;
                         let digest = source.closure_digest();
-                        (source, digest, superseded_previous, op)
+                        (source, digest, superseded_previous)
                     }
                 }
             };
 
             // Phase 4: Build ActionSubmission from sealed bytes and submit to CoordLive.
+            // When the caller omits explicit source_files, filter settled paths to
+            // regular files present in the sealed snapshot so pure deletions or
+            // directory events do not fail-crash the watcher.
             let selected_files = if action.source_files.is_empty() {
-                files.clone()
+                let manifest = source.manifest("workspace");
+                files
+                    .iter()
+                    .filter(|path| {
+                        manifest.is_some_and(|m| {
+                            m.members.iter().any(|entry| {
+                                entry.relative_path == **path && entry.kind == MemberKind::Regular
+                            })
+                        })
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>()
             } else {
                 action.source_files.clone()
+            };
+            if selected_files.is_empty() {
+                return Ok(json!({
+                    "kind": "speculation-edit-result",
+                    "boundary": "stable",
+                    "files": files,
+                    "snapshot_published": true,
+                    "superseded_previous_snapshot": superseded_previous,
+                    "snapshot_digest": hex_bytes(&snapshot_digest.bytes),
+                    "superseded": superseded_json,
+                    "submission": {
+                        "status": "no-regular-source-files",
+                    },
+                }));
+            }
+            let operation = {
+                let mut guard = edge
+                    .lock()
+                    .map_err(|_| ("speculation-unavailable", "edge lock poisoned".to_owned()))?;
+                guard
+                    .alloc_operation_id()
+                    .map_err(|detail| ("operation-id-exhausted", detail))?
             };
             let submission = build_action_submission(
                 &source,
@@ -905,13 +951,15 @@ fn handle_speculation_pressure(
             .apply_speculation_pressure_permille(permille, soft, hard)
             .map_err(|error| ("speculation-pressure-failed", format!("{error:?}")))?
     } else if sync_workers {
-        if let Some(result) = live.and_then(LiveEdge::sync_worker_speculation_pressure) {
-            let _ =
-                result.map_err(|error| ("speculation-pressure-failed", format!("{error:?}")))?;
+        if let Some(stall) = worker_stall {
+            coord
+                .apply_speculation_pressure_permille(stall, soft, hard)
+                .map_err(|error| ("speculation-pressure-failed", format!("{error:?}")))?
+        } else {
+            coord
+                .speculation_pressure()
+                .map_err(|error| ("speculation-pressure-failed", format!("{error:?}")))?
         }
-        coord
-            .speculation_pressure()
-            .map_err(|error| ("speculation-pressure-failed", format!("{error:?}")))?
     } else {
         coord
             .speculation_pressure()
@@ -1454,20 +1502,23 @@ fn validate_workspace_root(value: &Value) -> Result<PathBuf, String> {
     if !path.is_absolute() {
         return Err("workspace_root must be an absolute path".to_owned());
     }
-    let meta = std::fs::metadata(&path)
+    let canonical = std::fs::canonicalize(&path)
         .map_err(|error| format!("workspace_root {} unavailable: {error}", path.display()))?;
+    let meta = std::fs::metadata(&canonical)
+        .map_err(|error| format!("workspace_root {} unavailable: {error}", canonical.display()))?;
     if !meta.is_dir() {
         return Err(format!(
             "workspace_root {} is not a directory",
-            path.display()
+            canonical.display()
         ));
     }
-    Ok(path)
+    Ok(canonical)
 }
 
 fn validate_relative_source_path(path: &str) -> Result<(), String> {
     if path.is_empty()
         || path.starts_with('/')
+        || path.contains('\\')
         || path.contains('\0')
         || path.chars().any(char::is_control)
         || path
@@ -1645,6 +1696,11 @@ fn parse_ci_policy(value: &Value) -> Result<CiCanonicalWriterPolicy, String> {
     let auths = value["authorizations"]
         .as_array()
         .ok_or("policy.authorizations must be array")?;
+    if auths.len() > MAX_CI_POLICY_AUTHORIZATIONS {
+        return Err(format!(
+            "policy.authorizations exceeds maximum {MAX_CI_POLICY_AUTHORIZATIONS} entries"
+        ));
+    }
     let mut authorizations = Vec::with_capacity(auths.len());
     for auth in auths {
         authorizations.push(parse_ci_lane_authorization(auth)?);
@@ -1833,6 +1889,7 @@ fn parse_ci_claim(value: &Value) -> Result<CiCanonicalWriterClaim, String> {
             .as_str()
             .ok_or("claim.signature_hex must be string")?,
         "claim.signature_hex",
+        MAX_CI_SIGNATURE_BYTES,
     )?;
     Ok(CiCanonicalWriterClaim {
         schema_version,
@@ -1942,11 +1999,15 @@ fn parse_optional_u64(value: Option<&Value>, default: u64) -> Result<u64, String
     }
 }
 
-fn parse_hex_bytes(hex: &str, field: &str) -> Result<Vec<u8>, String> {
+fn parse_hex_bytes(hex: &str, field: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
     if !hex.len().is_multiple_of(2) || hex.is_empty() {
         return Err(format!("{field} must be non-empty even-length hex"));
     }
-    let mut out = Vec::with_capacity(hex.len() / 2);
+    let decoded_len = hex.len() / 2;
+    if decoded_len > max_bytes {
+        return Err(format!("{field} exceeds maximum {max_bytes} bytes"));
+    }
+    let mut out = Vec::with_capacity(decoded_len);
     for &[hi_byte, lo_byte] in hex.as_bytes().as_chunks::<2>().0 {
         let hi = hex_nibble(hi_byte).ok_or_else(|| format!("{field} contains invalid hex"))?;
         let lo = hex_nibble(lo_byte).ok_or_else(|| format!("{field} contains invalid hex"))?;
@@ -1959,7 +2020,7 @@ fn parse_hex_32(hex: &str, field: &str) -> Result<[u8; 32], String> {
     if hex.len() != 64 {
         return Err(format!("{field} must be 64 hex characters"));
     }
-    let bytes = parse_hex_bytes(hex, field)?;
+    let bytes = parse_hex_bytes(hex, field, 32)?;
     bytes
         .try_into()
         .map_err(|_| format!("{field} must decode to 32 bytes"))
@@ -2090,19 +2151,22 @@ fn prewarm_outcome_json(outcome: &PrewarmStageOutcome) -> Value {
     match outcome {
         PrewarmStageOutcome::AlreadyWarm { action_key } => json!({
             "outcome": "already-warm",
-            "action_key": digest_key(action_key),
+            "action_key": hex_bytes(&action_key.bytes),
+            "action_key_typed": digest_key(action_key),
         }),
         PrewarmStageOutcome::QueuedPrewarm {
             action_key,
             actor_created,
         } => json!({
             "outcome": "queued-prewarm",
-            "action_key": digest_key(action_key),
+            "action_key": hex_bytes(&action_key.bytes),
+            "action_key_typed": digest_key(action_key),
             "actor_created": actor_created,
         }),
         PrewarmStageOutcome::StoppedUnderForegroundPressure { action_key } => json!({
             "outcome": "stopped-under-foreground-pressure",
-            "action_key": digest_key(action_key),
+            "action_key": hex_bytes(&action_key.bytes),
+            "action_key_typed": digest_key(action_key),
         }),
     }
 }
@@ -2917,5 +2981,173 @@ mod tests {
             )
             .unwrap();
         assert_eq!(ci_rows[0][0], rabs_cas::metadata_store::SqlValue::Int(1));
+    }
+
+    #[test]
+    fn speculation_edge_canonicalizes_workspace_aliases_handles_removals_and_bounds_inputs() {
+        let temp = crate::test_util::private_tempdir();
+        let state_dir = temp.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(workspace.join("src")).unwrap();
+        std::fs::write(workspace.join("src/keep.rs"), b"pub fn keep() -> u32 { 1 }\n").unwrap();
+        std::fs::write(workspace.join("src/gone.rs"), b"pub fn gone() -> u32 { 2 }\n").unwrap();
+
+        let alias = temp.path().join("workspace-symlink");
+        std::os::unix::fs::symlink(&workspace, &alias).unwrap();
+        let trailing = format!("{}/", workspace.display());
+
+        let cas = Arc::new(mount_and_reconcile(&state_dir.join("cas")).unwrap());
+        let coord = Arc::new(CoordLive::with_cas(Arc::clone(&cas)));
+        coord.acquire_boot_authority("m14-fresh-eyes-cluster").unwrap();
+        coord.mark_up();
+        let edge = Arc::new(Mutex::new(SpeculationEdge::default()));
+
+        // 1. Trailing slash and symlink alias map to a single watched workspace entry.
+        let r_start: Value = serde_json::from_str(&handle_request(
+            &edge,
+            &coord.edge_subscriber(),
+            None,
+            None,
+            &json!({
+                "kind": "speculation-edit",
+                "workspace_root": trailing,
+                "debounce_ms": 100,
+                "now_ms": 1_000,
+                "events": [{"op": "write", "path": "src/keep.rs"}],
+            }),
+        ))
+        .unwrap();
+        assert_eq!(r_start["boundary"], "unstable", "{r_start}");
+
+        let r_alias: Value = serde_json::from_str(&handle_request(
+            &edge,
+            &coord.edge_subscriber(),
+            None,
+            None,
+            &json!({
+                "kind": "speculation-edit",
+                "workspace_root": alias.to_str().unwrap(),
+                "now_ms": 1_150,
+                "events": [],
+                "action": {
+                    "mode": "opt-in",
+                    "invocation_tag": "alias-check",
+                },
+            }),
+        ))
+        .unwrap();
+        assert_eq!(r_alias["boundary"], "stable", "{r_alias}");
+        assert_eq!(r_alias["submission"]["status"], "submitted", "{r_alias}");
+        assert_eq!(
+            edge.lock().unwrap().workspaces.len(),
+            1,
+            "workspace aliases must collapse onto one canonical entry"
+        );
+
+        // 2. Pure removal with omitted source_files skips cleanly instead of crashing.
+        std::fs::remove_file(workspace.join("src/gone.rs")).unwrap();
+        let r_rm_1: Value = serde_json::from_str(&handle_request(
+            &edge,
+            &coord.edge_subscriber(),
+            None,
+            None,
+            &json!({
+                "kind": "speculation-edit",
+                "workspace_root": workspace.to_str().unwrap(),
+                "debounce_ms": 50,
+                "now_ms": 2_000,
+                "events": [{"op": "remove", "path": "src/gone.rs"}],
+            }),
+        ))
+        .unwrap();
+        assert_eq!(r_rm_1["boundary"], "unstable", "{r_rm_1}");
+
+        let r_rm_2: Value = serde_json::from_str(&handle_request(
+            &edge,
+            &coord.edge_subscriber(),
+            None,
+            None,
+            &json!({
+                "kind": "speculation-edit",
+                "workspace_root": workspace.to_str().unwrap(),
+                "now_ms": 2_100,
+                "events": [],
+                "action": {
+                    "mode": "opt-in",
+                    "invocation_tag": "rm-only-check",
+                },
+            }),
+        ))
+        .unwrap();
+        assert_eq!(r_rm_2["boundary"], "stable", "{r_rm_2}");
+        assert_eq!(
+            r_rm_2["submission"]["status"], "no-regular-source-files",
+            "{r_rm_2}"
+        );
+
+        // 3. Backslashes in relative source paths are refused fail-closed.
+        let r_backslash: Value = serde_json::from_str(&handle_request(
+            &edge,
+            &coord.edge_subscriber(),
+            None,
+            None,
+            &json!({
+                "kind": "speculation-edit",
+                "workspace_root": workspace.to_str().unwrap(),
+                "now_ms": 3_000,
+                "events": [{"op": "write", "path": "src\\keep.rs"}],
+            }),
+        ))
+        .unwrap();
+        assert_eq!(r_backslash["kind"], "refusal", "{r_backslash}");
+
+        // 4. Oversized CI policy / hex bounds fail closed before allocation.
+        let too_many_policies: Vec<Value> = (0..=MAX_CI_POLICIES).map(|_| json!({})).collect();
+        let err = CiPrewarmAuthority::from_json_value(
+            Arc::clone(&coord),
+            &json!({
+                "policies": too_many_policies,
+                "signers": [],
+            }),
+        )
+        .unwrap_err();
+        assert!(err.contains("exceeds maximum"), "{err}");
+
+        let huge_hex = "ab".repeat(MAX_CI_SIGNATURE_BYTES + 1);
+        let hex_err = parse_hex_bytes(&huge_hex, "claim.signature_hex", MAX_CI_SIGNATURE_BYTES)
+            .unwrap_err();
+        assert!(hex_err.contains("exceeds maximum"), "{hex_err}");
+
+        // 5. Git prewarm action_key uses 64-char hex consistent with speculation-edit.
+        let r_git: Value = serde_json::from_str(&handle_request(
+            &edge,
+            &coord.edge_subscriber(),
+            None,
+            None,
+            &json!({
+                "kind": "git-prewarm",
+                "event_id": "git-fmt-1",
+                "event_kind": "branch-checkout",
+                "workspace_root": workspace.to_str().unwrap(),
+                "head_commit_oid": "commit-hex-1",
+                "dependency_critical_path": [{
+                    "invocation_tag": "dep-hex-1",
+                    "source_files": ["src/keep.rs"],
+                }],
+            }),
+        ))
+        .unwrap();
+        let ak = r_git["dependency_actions"][0]["action_key"]
+            .as_str()
+            .unwrap();
+        assert_eq!(ak.len(), 64, "action_key must be 64-char hex: {r_git}");
+        assert!(
+            r_git["dependency_actions"][0]["action_key_typed"]
+                .as_str()
+                .unwrap()
+                .contains(ak),
+            "action_key_typed must retain typed digest form: {r_git}"
+        );
     }
 }

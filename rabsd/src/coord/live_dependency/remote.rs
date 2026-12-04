@@ -363,12 +363,7 @@ impl DependencyWorkerPool {
     fn worst_fresh_stall_permille(&self, now: Instant) -> Option<u16> {
         self.workers
             .iter()
-            .filter_map(|worker| {
-                let PlacementReadiness::Ready(generation) = worker.placement_readiness(None) else {
-                    return None;
-                };
-                worker.placement_load(generation, now)?.stall_permille()
-            })
+            .filter_map(|worker| worker.standby_stall_permille(now))
             .max()
     }
 
@@ -390,15 +385,7 @@ impl DependencyWorkerPool {
                 let now = Instant::now();
                 let worst_stall = worker_refs
                     .iter()
-                    .filter_map(|weak| {
-                        let worker = weak.upgrade()?;
-                        let PlacementReadiness::Ready(generation) =
-                            worker.placement_readiness(None)
-                        else {
-                            return None;
-                        };
-                        worker.placement_load(generation, now)?.stall_permille()
-                    })
+                    .filter_map(|weak| weak.upgrade()?.standby_stall_permille(now))
                     .max();
                 if let Some(stall) = worst_stall {
                     let _ = coord.apply_speculation_pressure_permille(
