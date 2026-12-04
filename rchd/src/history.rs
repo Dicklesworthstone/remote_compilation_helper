@@ -197,13 +197,15 @@ impl SourceFence {
     }
 }
 
-/// A new source fence needs lease reconciliation before selection can retry.
-/// Distinguish that advisory refresh from ordinary admission rejection and
-/// from an I/O failure that may already have published durable ownership.
+/// A source fence needs lease reconciliation. A disk refusal needs a fresh
+/// selection using current capacity and reservations. I/O errors travel
+/// separately because the ownership write may already have reached storage.
 #[derive(Debug)]
 pub(crate) enum ActiveBuildAdmission {
     Admitted(Box<ActiveBuildState>),
     Rejected,
+    DiskHeadroomRejected(DiskHeadroomRejection),
+    HeldForOlderWaiter,
     SourceFenceChanged,
 }
 
@@ -817,7 +819,10 @@ impl BuildHistory {
         )
         .map(|admission| match admission {
             ActiveBuildAdmission::Admitted(state) => Some(*state),
-            ActiveBuildAdmission::Rejected | ActiveBuildAdmission::SourceFenceChanged => None,
+            ActiveBuildAdmission::Rejected
+            | ActiveBuildAdmission::DiskHeadroomRejected(_)
+            | ActiveBuildAdmission::HeldForOlderWaiter
+            | ActiveBuildAdmission::SourceFenceChanged => None,
         })
     }
 
@@ -985,11 +990,8 @@ impl BuildHistory {
         }
         // This lock also serializes completion. Two selectors may have seen
         // the same free-space sample; only durable admission spends its budget.
-        if self
-            .check_disk_headroom_locked(&active, &state.worker_id, &disk)
-            .is_err()
-        {
-            return Ok(ActiveBuildAdmission::Rejected);
+        if let Err(reason) = self.check_disk_headroom_locked(&active, &state.worker_id, &disk) {
+            return Ok(ActiveBuildAdmission::DiskHeadroomRejected(reason));
         }
         {
             let queue = self.queued.read().unwrap_or_else(|e| e.into_inner());
@@ -1048,6 +1050,12 @@ impl BuildHistory {
             None => return Ok(ActiveBuildAdmission::Rejected),
         }
         if state.location == BuildLocation::Remote {
+            // A waiter can claim or move a hold while selection is probing.
+            // claim_queue_hold takes the active lock before publishing, so a
+            // younger request cannot commit ownership across that change.
+            if self.queue_hold_against(waiter).as_deref() == Some(state.worker_id.as_str()) {
+                return Ok(ActiveBuildAdmission::HeldForOlderWaiter);
+            }
             // Overlapping builds on one worker share its free-space drop, so
             // none of them can attribute that growth to itself (bd-wv746).
             for other in active.values_mut().filter(|other| {
@@ -2419,6 +2427,7 @@ impl BuildHistory {
     /// owned by an older waiter is never displaced; a younger one is. Returns
     /// whether the hold changed hands or workers (a refresh returns false).
     pub fn claim_queue_hold(&self, queue_id: u64, since: Instant, worker_id: String) -> bool {
+        let _active = self.active.read().unwrap_or_else(|e| e.into_inner());
         let mut hold = self.live_queue_hold();
         if let Some(current) = hold.as_ref()
             && current.queue_id != queue_id
@@ -4584,6 +4593,10 @@ mod tests {
             match admission {
                 ActiveBuildAdmission::Admitted(state) => Some(*state),
                 ActiveBuildAdmission::Rejected => None,
+                ActiveBuildAdmission::DiskHeadroomRejected(reason) => {
+                    panic!("lane fixture has no disk budget: {reason}");
+                }
+                ActiveBuildAdmission::HeldForOlderWaiter => panic!("lane fixture has no waiter"),
                 ActiveBuildAdmission::SourceFenceChanged => {
                     panic!("lane fixture has no unresolved source fence");
                 }
@@ -7276,6 +7289,24 @@ mod tests {
         let history = BuildHistory::new(10);
         let (old, old_claim) = queue_resume_enqueue(&history, Some("old"));
         let (young, young_claim) = queue_resume_enqueue(&history, Some("young"));
+        let admit = |row: &QueuedBuildState, claim: &QueuedWaiterClaim, worker: &str| {
+            history
+                .try_start_active_build_in_lanes(
+                    row.project_id.clone(),
+                    worker.into(),
+                    row.command.clone(),
+                    row.hook_pid,
+                    row.local_wrapper_id.clone(),
+                    row.slots_needed,
+                    BuildLocation::Remote,
+                    Some(claim),
+                    DiskHeadroomAdmission::default(),
+                    None,
+                    None,
+                    2,
+                )
+                .unwrap()
+        };
         assert!(old.queued_at_mono <= young.queued_at_mono && old.id < young.id);
         assert_eq!(history.queue_hold_against(None), None);
 
@@ -7287,6 +7318,11 @@ mod tests {
         assert!(history.claim_queue_hold(old.id, old.queued_at_mono, "w2".into()));
         assert_eq!(history.queue_hold_of(young.id), None);
         assert_eq!(history.queue_hold_of(old.id).as_deref(), Some("w2"));
+        assert!(matches!(
+            admit(&young, &young_claim, "w2"),
+            ActiveBuildAdmission::HeldForOlderWaiter
+        ));
+        assert!(history.owns_queued_waiter(&young_claim));
         assert_eq!(
             history.queue_hold_against(Some(&young_claim)).as_deref(),
             Some("w2")
@@ -7315,6 +7351,14 @@ mod tests {
             .refreshed -= QUEUE_HOLD_STALE;
         assert_eq!(history.queue_hold_against(None), None);
         assert!(history.claim_queue_hold(young.id, young.queued_at_mono, "w4".into()));
+        // Both the older waiter and the holder may commit on this worker,
+        // using separate project lanes under the ordinary admission policy.
+        for (row, claim, lane) in [(&old, &old_claim, 0), (&young, &young_claim, 1)] {
+            assert!(matches!(
+                admit(row, claim, "w4"),
+                ActiveBuildAdmission::Admitted(state) if state.project_lane == lane
+            ));
+        }
     }
 
     #[test]

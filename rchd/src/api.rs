@@ -3222,6 +3222,7 @@ async fn handle_select_worker_mode(
             // Retry if admission evidence changes between selection and reservation.
             let mut reservation_attempts = 0;
             const MAX_ATTEMPTS: u32 = 3;
+            let mut classify_disk_refusal_only = false;
             let mut project_holds = project_exclusions(ctx, &request.project);
             let mut excluded_worker_ids: std::collections::HashSet<String> =
                 project_holds.keys().cloned().collect();
@@ -3283,10 +3284,24 @@ async fn handle_select_worker_mode(
                 let execution_requirements = crate::admission::ExecutionRequirements::new(request)
                     .with_source_topology(&source_topology);
                 let selected_worker_id = selected_endpoint.config.id.clone();
-                if held_worker.as_deref() == Some(selected_worker_id.as_str()) {
+                if held_worker.as_deref() == Some(selected_worker_id.as_str())
+                    && ctx.history.queue_hold_against(waiter).as_deref()
+                        == Some(selected_worker_id.as_str())
+                {
                     steered_off_hold = true;
                     excluded_worker_ids.insert(selected_worker_id.as_str().to_string());
                     continue;
+                }
+                if classify_disk_refusal_only {
+                    // The reservation retry budget is spent. A hard refusal
+                    // would already have returned above. This worker is
+                    // eligible again, so the caller may queue.
+                    return Ok(SelectionResponse {
+                        worker: None,
+                        reason: SelectionReason::AllWorkersBusy,
+                        build_id: None,
+                        diagnostics: None,
+                    });
                 }
 
                 // Reserve the slots.
@@ -3386,6 +3401,8 @@ async fn handle_select_worker_mode(
                         Ok(ActiveBuildAdmission::Admitted(state)) => *state,
                         Ok(
                             refusal @ (ActiveBuildAdmission::Rejected
+                            | ActiveBuildAdmission::DiskHeadroomRejected(_)
+                            | ActiveBuildAdmission::HeldForOlderWaiter
                             | ActiveBuildAdmission::SourceFenceChanged),
                         ) => {
                             drop(circuit_permit);
@@ -3412,7 +3429,14 @@ async fn handle_select_worker_mode(
                                         .is_some_and(|id| ctx.history.has_queued_wrapper(id)),
                                 "wrapper already owns a queued selection"
                             );
-                            if matches!(refusal, ActiveBuildAdmission::SourceFenceChanged) {
+                            if let ActiveBuildAdmission::DiskHeadroomRejected(reason) = refusal {
+                                // A concurrent release, reservation or probe changed
+                                // the final disk verdict. Re-evaluate the same allow-set
+                                // so stale capacity can refresh, contention can queue,
+                                // and a real shortage still returns its disk diagnostic.
+                                debug!(worker = %id, %reason, reservation_attempts, "Rechecking disk admission");
+                                classify_disk_refusal_only = reservation_attempts >= MAX_ATTEMPTS;
+                            } else if matches!(refusal, ActiveBuildAdmission::SourceFenceChanged) {
                                 if reservation_attempts >= MAX_ATTEMPTS {
                                     return Ok(SelectionResponse {
                                         worker: None,
@@ -3428,6 +3452,9 @@ async fn handle_select_worker_mode(
                                 project_holds = project_exclusions(ctx, &request.project);
                                 excluded_worker_ids.extend(project_holds.keys().cloned());
                             } else {
+                                if matches!(refusal, ActiveBuildAdmission::HeldForOlderWaiter) {
+                                    steered_off_hold = true;
+                                }
                                 excluded_worker_ids.insert(id.as_str().to_string());
                             }
                             continue;
@@ -7297,6 +7324,24 @@ mod tests {
         assert!(restored.active_build(selected.build_id.unwrap()).is_some());
     }
 
+    struct MockCapacityProbe;
+
+    impl MockCapacityProbe {
+        fn enable(ctx: &mut DaemonContext) -> Self {
+            rch_common::mock::set_thread_mock_override(Some(true));
+            Arc::make_mut(&mut ctx.worker_selector).set_ssh_pool(Some(Arc::new(
+                rch_common::SshPool::new(rch_common::SshOptions::default()),
+            )));
+            Self
+        }
+    }
+
+    impl Drop for MockCapacityProbe {
+        fn drop(&mut self) {
+            rch_common::mock::clear_thread_mock_override();
+        }
+    }
+
     /// GH #155: an existing waiter must drive its own bounded capacity refresh,
     /// even when no later build completes and no newcomer causes a probe.
     /// Only capability transport is mocked; queue persistence, completion and
@@ -7304,21 +7349,10 @@ mod tests {
     #[tokio::test]
     async fn disk_contention_waiter_reprobes_after_completion_without_another_build() {
         let _guard = test_guard!();
-        struct MockProbeGuard;
-        impl Drop for MockProbeGuard {
-            fn drop(&mut self) {
-                rch_common::mock::clear_thread_mock_override();
-            }
-        }
-        rch_common::mock::set_thread_mock_override(Some(true));
-        let _mock = MockProbeGuard;
-
         let (tmp, mut ctx, mut request, owner_id) = disk_contention_fixture().await;
+        let _mock = MockCapacityProbe::enable(&mut ctx);
         request.job_mode = true;
         request.preferred_workers = vec![WorkerId::new("disk-worker")];
-        Arc::make_mut(&mut ctx.worker_selector).set_ssh_pool(Some(Arc::new(
-            rch_common::SshPool::new(rch_common::SshOptions::default()),
-        )));
         let worker = ctx.pool.get(&WorkerId::new("disk-worker")).await.unwrap();
         let wrapper = format!("rchw-{}", Uuid::new_v4());
         let waiting_ctx = ctx.clone();
@@ -7406,6 +7440,108 @@ mod tests {
             .unwrap();
         assert_eq!(worker.used_slots(), 1);
         assert_eq!(ctx.history.reserved_disk_headroom_gib("disk-worker"), 64);
+    }
+
+    #[tokio::test]
+    async fn final_disk_refusal_rechecks_capacity_and_competing_reservations() {
+        let _guard = test_guard!();
+        for change in ["completion", "reservation", "insufficient", "unknown"] {
+            let (_tmp, mut ctx, mut request, owner_id) = disk_contention_fixture().await;
+            let _mock = MockCapacityProbe::enable(&mut ctx);
+            let worker = ctx.pool.get(&WorkerId::new("disk-worker")).await.unwrap();
+            // 24 GiB fits beside the 64 GiB owner and the 10 GiB floor.
+            request.disk_headroom_gib = 24;
+            // Suspend the real selection after choosing the worker and before
+            // reserving its slots, as in the source-fence race regression.
+            let audit = ctx.worker_selector.audit_log.write().await;
+            let selecting = handle_select_worker_with_wrapper(
+                &ctx,
+                request,
+                false,
+                None,
+                Some("rchw-racing-disk-selection".into()),
+            );
+            tokio::pin!(selecting);
+            tokio::task::unconstrained(std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(selecting.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            }))
+            .await;
+            assert_eq!(worker.used_slots(), 1);
+            assert_eq!(ctx.history.reserved_disk_headroom_gib("disk-worker"), 64);
+
+            match change {
+                "completion" => handle_release_worker(&ctx, disk_contention_release(owner_id))
+                    .await
+                    .unwrap(),
+                "reservation" => {
+                    assert!(worker.reserve_slots(1).await);
+                    ctx.history
+                        .try_start_active_build_with_waiter(
+                            "disk-competitor".into(),
+                            "disk-worker".into(),
+                            "cargo check".into(),
+                            0,
+                            Some("rchw-racing-disk-owner".into()),
+                            1,
+                            rch_common::BuildLocation::Remote,
+                            None,
+                            crate::disk_pressure::DiskHeadroomAdmission {
+                                requested_gib: 8,
+                                floor_gib: 10,
+                                capacity: worker.disk_capacity_observation().await,
+                                warm_policy: None,
+                            },
+                            Some(worker.endpoint_snapshot().await),
+                        )
+                        .unwrap()
+                        .unwrap();
+                }
+                "insufficient" => set_test_build_disk(&ctx.pool, "disk-worker", 32.0).await,
+                "unknown" => {
+                    let mut caps = worker.capabilities().await;
+                    caps.build_disk_free_gb = None;
+                    worker.set_capabilities(caps).await;
+                }
+                _ => unreachable!(),
+            }
+            drop(audit);
+            let response = selecting.await.unwrap();
+            if change == "completion" {
+                assert_eq!(response.worker.unwrap().id.as_str(), "disk-worker");
+                assert_eq!(worker.capabilities().await.build_disk_free_gb, Some(1024.0));
+                assert_eq!(worker.used_slots(), 1);
+                assert_eq!(ctx.history.reserved_disk_headroom_gib("disk-worker"), 24);
+                continue;
+            }
+
+            assert!(response.worker.is_none(), "{change}");
+            let expected_code = if change == "reservation" {
+                assert_eq!(response.reason, SelectionReason::AllWorkersBusy);
+                assert_eq!(worker.used_slots(), 2);
+                assert_eq!(ctx.history.reserved_disk_headroom_gib("disk-worker"), 72);
+                "disk_headroom_reserved"
+            } else {
+                assert!(matches!(
+                    response.reason,
+                    SelectionReason::NoAdmissibleWorkers(_)
+                ));
+                assert_eq!(worker.used_slots(), 1);
+                assert_eq!(ctx.history.reserved_disk_headroom_gib("disk-worker"), 64);
+                if change == "unknown" {
+                    "disk_headroom_unknown"
+                } else {
+                    "disk_headroom_insufficient"
+                }
+            };
+            assert!(
+                response.diagnostics.unwrap().workers[0]
+                    .reason_codes
+                    .iter()
+                    .any(|code| code == expected_code),
+                "{change}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -11178,14 +11314,23 @@ mod tests {
                 },
             )
             .unwrap();
+        // Stop this request after its worker choice and before reservation.
+        // An older waiter claims that worker during the handoff to history.
+        let audit = ctx.worker_selector.audit_log.write().await;
+        let selecting = handle_select_worker(&ctx, request.clone(), false, None);
+        tokio::pin!(selecting);
+        tokio::task::unconstrained(std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(selecting.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        }))
+        .await;
         assert!(ctx.history.claim_queue_hold(
             queued.id,
             queued.queued_at_mono,
             "recovering".into()
         ));
-        let blocked = handle_select_worker(&ctx, request.clone(), false, None)
-            .await
-            .unwrap();
+        drop(audit);
+        let blocked = selecting.await.unwrap();
         assert!(blocked.worker.is_none());
         assert_eq!(blocked.reason, SelectionReason::AllWorkersBusy);
         assert_eq!(worker.used_slots(), 0);
