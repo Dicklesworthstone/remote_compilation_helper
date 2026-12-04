@@ -3053,6 +3053,9 @@ async fn session_loop(
     if retain_result {
         journal.authorize_result_recipient(recipient.clone());
     }
+    if let Err(refusal) = stream.check_record_zero_rtt_admission("canonical-exec") {
+        return Err(refusal.to_string());
+    }
     health.admitted_at = Some(std::time::Instant::now());
     let outcome = drive_session_with_reader(
         &mut stream,

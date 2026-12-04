@@ -1249,6 +1249,7 @@ struct RecordPeer<'a, S> {
     execution_budget: Duration,
     phase: Phase,
     failed: bool,
+    handshake_complete: bool,
     artifact_byte_cache: Option<Arc<ArtifactByteCache>>,
 }
 
@@ -1268,8 +1269,14 @@ impl<'a, S> RecordPeer<'a, S> {
             execution_budget: Duration::from_millis(millis) + Duration::from_secs(60),
             phase: Phase::Admission,
             failed: false,
+            handshake_complete: true,
             artifact_byte_cache: None,
         }
+    }
+
+    fn with_handshake_complete(mut self, complete: bool) -> Self {
+        self.handshake_complete = complete;
+        self
     }
 
     fn with_artifact_byte_cache(mut self, cache: Option<Arc<ArtifactByteCache>>) -> Self {
@@ -1397,7 +1404,17 @@ impl<'a, S> RecordPeer<'a, S> {
             frame.encoded_len() <= MAX_JSON_RECORD + 1,
             "worker record exceeds ATP limit",
         )?;
-        self.begin_frame(frame.value()["kind"].as_str())?;
+        let kind = frame.value()["kind"].as_str();
+        let (class, operation) = rabs_asupersync::worker_transport::classify_worker_record_for_zero_rtt(
+            kind.unwrap_or(""),
+        );
+        rabs_asupersync::worker_transport::enforce_zero_rtt_policy(
+            self.handshake_complete,
+            class,
+            operation,
+        )
+        .map_err(|refusal| invalid(&refusal.to_string()))?;
+        self.begin_frame(kind)?;
         Ok(frame.into_bytes())
     }
 }
@@ -1546,8 +1563,11 @@ pub fn receive_authenticated_operation(
     let cache = configured_artifact_byte_cache().map_err(&failure)?;
     let admission = Arc::new(admission);
     let expected_worker = admission.worker().to_owned();
+    let handshake_complete = peer.stream.is_handshake_complete();
     let raw = interrupt::OperatorPeer::new(
-        RecordPeer::new(runtime, peer.stream, request).with_artifact_byte_cache(cache),
+        RecordPeer::new(runtime, peer.stream, request)
+            .with_handshake_complete(handshake_complete)
+            .with_artifact_byte_cache(cache),
     )
     .map_err(&failure)?;
     let mut admitted = AdmittedPeer::new(
@@ -1596,9 +1616,12 @@ pub fn acknowledge_authenticated(
         )));
     }
     let admission = Arc::new(admission);
-    let raw =
-        interrupt::OperatorPeer::new(RecordPeer::new(runtime, peer.stream, pending.request()))
-            .map_err(&failure)?;
+    let handshake_complete = peer.stream.is_handshake_complete();
+    let raw = interrupt::OperatorPeer::new(
+        RecordPeer::new(runtime, peer.stream, pending.request())
+            .with_handshake_complete(handshake_complete),
+    )
+    .map_err(&failure)?;
     let mut admitted = AdmittedPeer::new(
         raw,
         peer.identity,
@@ -1636,8 +1659,10 @@ pub fn acknowledge_authenticated_controlled(
         )));
     }
     let admission = Arc::new(admission);
+    let handshake_complete = peer.stream.is_handshake_complete();
     let raw = interrupt::OperatorPeer::with_interrupts(
-        RecordPeer::new(runtime, peer.stream, pending.request()),
+        RecordPeer::new(runtime, peer.stream, pending.request())
+            .with_handshake_complete(handshake_complete),
         interrupt::OperationInterrupts::new(cancellation),
     );
     let mut admitted = AdmittedPeer::new(
@@ -1681,8 +1706,11 @@ pub fn receive_authenticated_source(
     let cache = configured_artifact_byte_cache().map_err(&failure)?;
     let admission = Arc::new(admission);
     let expected_worker = admission.worker().to_owned();
+    let handshake_complete = peer.stream.is_handshake_complete();
     let raw = interrupt::OperatorPeer::new(
-        RecordPeer::new(runtime, peer.stream, request).with_artifact_byte_cache(cache),
+        RecordPeer::new(runtime, peer.stream, request)
+            .with_handshake_complete(handshake_complete)
+            .with_artifact_byte_cache(cache),
     )
     .map_err(&failure)?;
     let mut admitted = AdmittedPeer::new(
