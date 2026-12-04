@@ -45,6 +45,8 @@ use std::time::Instant;
 pub const DEFAULT_CHUNK_BYTES: u32 = 64 * 1024;
 /// Default credit window in chunks (`16 × 64 KiB = 1 MiB` per windowed ACK).
 pub const DEFAULT_CREDIT_WINDOW: u64 = 16;
+/// Maximum out-of-order resume islands accepted in a single `transfer-begin`.
+pub const MAX_ACK_ISLANDS: usize = 4096;
 
 /// Typed errors for native binary ATP object transfers.
 #[derive(Debug)]
@@ -120,6 +122,10 @@ pub struct ObjectFetchOptions {
     pub attempt_id: u128,
     pub chunk_size: u32,
     pub credit_window: u64,
+    /// Optional sliding-window flush/ACK batch size in chunks (`0` defaults to
+    /// `credit_window`). Setting `credit_window / 2` enables full-duplex
+    /// double-buffered pipelining over WAN links without idle RTT/fsync bubbles.
+    pub ack_batch_chunks: u64,
     pub durability: DurabilityPolicy,
     pub control_probes: ControlProbeConfig,
 }
@@ -132,6 +138,7 @@ impl Default for ObjectFetchOptions {
             attempt_id: 1,
             chunk_size: DEFAULT_CHUNK_BYTES,
             credit_window: DEFAULT_CREDIT_WINDOW,
+            ack_batch_chunks: 0,
             durability: DurabilityPolicy::FULL,
             control_probes: ControlProbeConfig::default(),
         }
@@ -398,6 +405,11 @@ pub trait ObjectProvider {
     /// Return whether an unquarantined verified object exists for `digest`.
     fn has_object(&mut self, digest: &[u8; 32]) -> Result<bool, String>;
 
+    /// Return the authoritative byte length of an unquarantined verified object
+    /// for `digest`, or `None` if absent/quarantined. Used to validate
+    /// `transfer-begin` bounds fail-closed before computing resume holes.
+    fn object_size(&mut self, digest: &[u8; 32]) -> Result<Option<u64>, String>;
+
     /// Read raw slice `[offset..offset+len]` of object `digest`.
     fn read_object_range(
         &mut self,
@@ -424,6 +436,10 @@ impl ObjectProvider for MemoryObjectProvider {
         Ok(self.objects.contains_key(digest))
     }
 
+    fn object_size(&mut self, digest: &[u8; 32]) -> Result<Option<u64>, String> {
+        Ok(self.objects.get(digest).map(|bytes| bytes.len() as u64))
+    }
+
     fn read_object_range(
         &mut self,
         digest: &[u8; 32],
@@ -443,15 +459,26 @@ impl ObjectProvider for MemoryObjectProvider {
     }
 }
 
+struct CachedCasReader {
+    digest: [u8; 32],
+    path: String,
+    file: std::fs::File,
+    size: u64,
+}
+
 /// Authoritative CAS-backed [`ObjectProvider`] reading verified objects from
 /// [`RabsMetadataStore`] (never serving quarantined locations).
 pub struct CasObjectProvider {
     store: Arc<Mutex<Box<dyn RabsMetadataStore + Send>>>,
+    cached: Option<CachedCasReader>,
 }
 
 impl CasObjectProvider {
     pub fn new(store: Arc<Mutex<Box<dyn RabsMetadataStore + Send>>>) -> Self {
-        Self { store }
+        Self {
+            store,
+            cached: None,
+        }
     }
 
     fn unquarantined_path(&self, digest: &[u8; 32]) -> Result<Option<String>, String> {
@@ -467,16 +494,64 @@ impl CasObjectProvider {
         let locations = store
             .object_locations(&typed)
             .map_err(|error| format!("object_locations: {error:?}"))?;
-        Ok(locations
-            .into_iter()
-            .find(|(_, encoding, _)| encoding == RAW_PROFILE_V1)
-            .map(|(path, _, _)| path))
+        for (path, encoding, _) in locations {
+            if encoding != RAW_PROFILE_V1 {
+                continue;
+            }
+            let location_quarantined = !store
+                .query(
+                    "SELECT 1 FROM quarantines WHERE scope = 'location' AND subject = ?1 LIMIT 1",
+                    &[SqlValue::Text(path.clone())],
+                )
+                .map_err(|error| format!("quarantine query: {error:?}"))?
+                .is_empty();
+            if !location_quarantined {
+                return Ok(Some(path));
+            }
+        }
+        Ok(None)
+    }
+
+    fn open_verified(&mut self, digest: &[u8; 32]) -> Result<Option<&mut CachedCasReader>, String> {
+        let Some(path) = self.unquarantined_path(digest)? else {
+            if self.cached.as_ref().is_some_and(|c| &c.digest == digest) {
+                self.cached = None;
+            }
+            return Ok(None);
+        };
+        let reuse = self
+            .cached
+            .as_ref()
+            .is_some_and(|c| &c.digest == digest && c.path == path);
+        if !reuse {
+            let file =
+                std::fs::File::open(&path).map_err(|error| format!("open {path}: {error}"))?;
+            let size = file
+                .metadata()
+                .map_err(|error| format!("stat {path}: {error}"))?
+                .len();
+            self.cached = Some(CachedCasReader {
+                digest: *digest,
+                path,
+                file,
+                size,
+            });
+        }
+        Ok(self.cached.as_mut())
     }
 }
 
 impl ObjectProvider for CasObjectProvider {
     fn has_object(&mut self, digest: &[u8; 32]) -> Result<bool, String> {
-        Ok(self.unquarantined_path(digest)?.is_some())
+        let present = self.unquarantined_path(digest)?.is_some();
+        if !present && self.cached.as_ref().is_some_and(|c| &c.digest == digest) {
+            self.cached = None;
+        }
+        Ok(present)
+    }
+
+    fn object_size(&mut self, digest: &[u8; 32]) -> Result<Option<u64>, String> {
+        Ok(self.open_verified(digest)?.map(|reader| reader.size))
     }
 
     fn read_object_range(
@@ -486,16 +561,21 @@ impl ObjectProvider for CasObjectProvider {
         len: usize,
     ) -> Result<Vec<u8>, String> {
         use std::io::{Read as _, Seek as _, SeekFrom};
-        let path = self
-            .unquarantined_path(digest)?
-            .ok_or_else(|| "verified CAS object location unavailable".to_owned())?;
-        let mut file =
-            std::fs::File::open(&path).map_err(|error| format!("open {path}: {error}"))?;
-        file.seek(SeekFrom::Start(offset))
-            .map_err(|error| format!("seek {path}: {error}"))?;
+        let reader = if self.cached.as_ref().is_some_and(|c| &c.digest == digest) {
+            self.cached.as_mut().expect("checked cached reader")
+        } else {
+            self.open_verified(digest)?
+                .ok_or_else(|| "verified CAS object location unavailable".to_owned())?
+        };
+        reader
+            .file
+            .seek(SeekFrom::Start(offset))
+            .map_err(|error| format!("seek {}: {error}", reader.path))?;
         let mut buf = vec![0_u8; len];
-        file.read_exact(&mut buf)
-            .map_err(|error| format!("read {path}: {error}"))?;
+        reader
+            .file
+            .read_exact(&mut buf)
+            .map_err(|error| format!("read {}: {error}", reader.path))?;
         Ok(buf)
     }
 }
@@ -532,42 +612,43 @@ pub async fn find_missing_objects_over_atp<
         .map_err(|error| ObjectTransferError::Protocol(error.to_string()))?;
     mux.flush_all().await?;
 
-    loop {
-        let Some(frame) = mux.recv_frame().await? else {
-            return Err(ObjectTransferError::Transport(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "peer closed before find-missing-objects reply",
-            )));
-        };
-        if let AtpMuxFrame::Control(msg) = frame {
-            let reply: Value = serde_json::from_slice(&msg.payload)
-                .map_err(|error| ObjectTransferError::Protocol(format!("decode reply: {error}")))?;
-            if reply["kind"] != "find-missing-objects-reply" {
-                return Err(ObjectTransferError::Protocol(format!(
-                    "unexpected control reply kind {:?}",
-                    reply["kind"]
-                )));
-            }
-            let arr = reply["missing_indices"].as_array().ok_or_else(|| {
-                ObjectTransferError::Protocol("missing_indices must be array".into())
-            })?;
-            let mut missing = Vec::with_capacity(arr.len().min(query.ids.len()));
-            let mut seen = BTreeSet::new();
-            for item in arr {
-                let idx = item
-                    .as_u64()
-                    .and_then(|v| usize::try_from(v).ok())
-                    .ok_or_else(|| ObjectTransferError::Protocol("invalid missing index".into()))?;
-                if idx >= query.ids.len() || !seen.insert(idx) {
-                    return Err(ObjectTransferError::Protocol(
-                        "out-of-range or duplicate missing index".into(),
-                    ));
-                }
-                missing.push(query.ids[idx]);
-            }
-            return Ok(missing);
-        }
+    let Some(frame) = mux.recv_frame().await? else {
+        return Err(ObjectTransferError::Transport(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "peer closed before find-missing-objects reply",
+        )));
+    };
+    let AtpMuxFrame::Control(msg) = frame else {
+        return Err(ObjectTransferError::Protocol(
+            "unexpected bulk chunk while awaiting find-missing-objects-reply".to_owned(),
+        ));
+    };
+    let reply: Value = serde_json::from_slice(&msg.payload)
+        .map_err(|error| ObjectTransferError::Protocol(format!("decode reply: {error}")))?;
+    if reply["kind"] != "find-missing-objects-reply" {
+        return Err(ObjectTransferError::Protocol(format!(
+            "unexpected control reply kind {:?}",
+            reply["kind"]
+        )));
     }
+    let arr = reply["missing_indices"]
+        .as_array()
+        .ok_or_else(|| ObjectTransferError::Protocol("missing_indices must be array".into()))?;
+    let mut missing = Vec::with_capacity(arr.len().min(query.ids.len()));
+    let mut seen = BTreeSet::new();
+    for item in arr {
+        let idx = item
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(|| ObjectTransferError::Protocol("invalid missing index".into()))?;
+        if idx >= query.ids.len() || !seen.insert(idx) {
+            return Err(ObjectTransferError::Protocol(
+                "out-of-range or duplicate missing index".into(),
+            ));
+        }
+        missing.push(query.ids[idx]);
+    }
+    Ok(missing)
 }
 
 /// Fetch one content-addressed object over a live [`AtpObjectMux`] session into
@@ -735,7 +816,8 @@ pub async fn fetch_object_over_atp_mux<
                         "chunk_index out of range".to_owned(),
                     ));
                 }
-                let expected_offset = (chunk.chunk_index - 1) * u64::from(options.chunk_size);
+                let expected_offset =
+                    (chunk.chunk_index - 1).saturating_mul(u64::from(options.chunk_size));
                 let expected_len =
                     expected_chunk_len(total_bytes, options.chunk_size, chunk.chunk_index);
                 if chunk.offset != expected_offset || chunk.data.len() as u64 != expected_len {
@@ -762,7 +844,8 @@ pub async fn fetch_object_over_atp_mux<
                 }
 
                 // Inject urgent control probes periodically while bulk saturates the link.
-                if options.control_probes.every_n_chunks > 0
+                if is_new
+                    && options.control_probes.every_n_chunks > 0
                     && chunks_received_this_session
                         .is_multiple_of(options.control_probes.every_n_chunks)
                     && (next_probe_id as usize) <= options.control_probes.max_probes
@@ -786,7 +869,14 @@ pub async fn fetch_object_over_atp_mux<
                 // Windowed ACK discipline (J013 + H008 + I52): hand off verified
                 // ranges to the joined disk-flusher thread so ext4 fsync never
                 // stalls AuthorityControl ping/cancel traffic on the reactor.
-                if unacked_chunks >= options.credit_window || ack_state.cumulative == total_chunks {
+                let ack_threshold = if options.ack_batch_chunks > 0 {
+                    options.ack_batch_chunks.min(options.credit_window)
+                } else {
+                    options.credit_window
+                };
+                if unacked_chunks > 0
+                    && (unacked_chunks >= ack_threshold || ack_state.cumulative == total_chunks)
+                {
                     flusher.submit(DiskFlushJob {
                         staged: std::mem::take(&mut staged_window),
                         cumulative: ack_state.cumulative,
@@ -1069,12 +1159,76 @@ pub async fn serve_object_mux_session<
                     .filter(|&v| v > 0 && v <= 1024)
                     .ok_or_else(|| ObjectTransferError::Protocol("invalid credit_window".into()))?;
                 let cumulative = req["cumulative"].as_u64().unwrap_or(0);
-                let islands: Vec<u64> = req["islands"]
-                    .as_array()
-                    .map(|arr| arr.iter().filter_map(Value::as_u64).collect())
-                    .unwrap_or_default();
+                let raw_islands = req["islands"].as_array();
+                if let Some(arr) = raw_islands
+                    && arr.len() > MAX_ACK_ISLANDS
+                {
+                    send_transfer_error(
+                        mux,
+                        transfer_id,
+                        "transfer-begin islands array exceeds MAX_ACK_ISLANDS",
+                    )
+                    .await?;
+                    continue;
+                }
+
+                // Verify the object exists and matches the declared byte length BEFORE
+                // computing resume holes (prevents OOM DoS from bogus total_bytes).
+                let Some(actual_size) = provider
+                    .object_size(&digest)
+                    .map_err(ObjectTransferError::Storage)?
+                else {
+                    send_transfer_error(mux, transfer_id, "requested object unavailable").await?;
+                    continue;
+                };
+                if actual_size != total_bytes {
+                    send_transfer_error(
+                        mux,
+                        transfer_id,
+                        &format!(
+                            "object size mismatch: declared={total_bytes} actual={actual_size}"
+                        ),
+                    )
+                    .await?;
+                    continue;
+                }
 
                 let total_chunks = total_chunks_for(total_bytes, chunk_size);
+                if cumulative > total_chunks {
+                    send_transfer_error(
+                        mux,
+                        transfer_id,
+                        "transfer-begin cumulative exceeds total_chunks",
+                    )
+                    .await?;
+                    continue;
+                }
+                let mut island_set = BTreeSet::new();
+                if let Some(arr) = raw_islands {
+                    let mut invalid_island = false;
+                    for item in arr {
+                        let Some(idx) = item.as_u64() else {
+                            invalid_island = true;
+                            break;
+                        };
+                        if idx <= cumulative || idx > total_chunks {
+                            invalid_island = true;
+                            break;
+                        }
+                        island_set.insert(idx);
+                    }
+                    if invalid_island {
+                        send_transfer_error(
+                            mux,
+                            transfer_id,
+                            "transfer-begin island index out of valid range",
+                        )
+                        .await?;
+                        continue;
+                    }
+                }
+                let islands: Vec<u64> = island_set.into_iter().collect();
+
                 let ack_state = TransferAckState {
                     cumulative,
                     islands,
@@ -1106,7 +1260,7 @@ pub async fn serve_object_mux_session<
                             return Ok(mux.stats());
                         }
                         let chunk_index = holes[cursor];
-                        let offset = (chunk_index - 1) * u64::from(chunk_size);
+                        let offset = (chunk_index - 1).saturating_mul(u64::from(chunk_size));
                         let len = usize::try_from(expected_chunk_len(
                             total_bytes,
                             chunk_size,
@@ -1141,8 +1295,8 @@ pub async fn serve_object_mux_session<
                         }
                     }
 
-                    // Non-starving bidirectional turn: check inbound controls FIRST,
-                    // drain at most 1 bulk chunk (and ALL queued Control frames immediately!).
+                    // Non-starving bidirectional turn: flush urgent outbound controls first,
+                    // check inbound controls, and drain at most 1 bulk chunk.
                     match mux.pump_once(1).await? {
                         AtpMuxEvent::Inbound(AtpMuxFrame::Control(in_msg)) => {
                             let ctrl: Value =
@@ -1172,6 +1326,11 @@ pub async fn serve_object_mux_session<
                                     })?;
                                 }
                                 Some("control-cancel") => {
+                                    if ctrl["transfer_id"].as_u64() != Some(transfer_id) {
+                                        return Err(ObjectTransferError::Protocol(
+                                            "control-cancel transfer_id mismatch".to_owned(),
+                                        ));
+                                    }
                                     mux.check_operation_admission(
                                         MessageClass::Cancellation,
                                         "rabs.worker.cancel.v1",
@@ -1199,10 +1358,20 @@ pub async fn serve_object_mux_session<
                                     completed = true;
                                 }
                                 Some("transfer-ack") => {
+                                    if ctrl["transfer_id"].as_u64() != Some(transfer_id) {
+                                        return Err(ObjectTransferError::Protocol(
+                                            "transfer-ack transfer_id mismatch".to_owned(),
+                                        ));
+                                    }
                                     let granted = ctrl["credit_grant"].as_u64().unwrap_or(0);
                                     credit.acked(granted);
                                 }
                                 Some("transfer-complete") => {
+                                    if ctrl["transfer_id"].as_u64() != Some(transfer_id) {
+                                        return Err(ObjectTransferError::Protocol(
+                                            "transfer-complete transfer_id mismatch".to_owned(),
+                                        ));
+                                    }
                                     completed = true;
                                 }
                                 other => {
@@ -1405,7 +1574,7 @@ fn total_chunks_for(total_bytes: u64, chunk_size: u32) -> u64 {
 
 fn expected_chunk_len(total_bytes: u64, chunk_size: u32, chunk_index: u64) -> u64 {
     let cs = u64::from(chunk_size);
-    let offset = (chunk_index - 1) * cs;
+    let offset = chunk_index.saturating_sub(1).saturating_mul(cs);
     total_bytes.saturating_sub(offset).min(cs)
 }
 
@@ -1422,10 +1591,10 @@ fn reconstruct_ack_state(
     let cs = u64::from(chunk_size);
     for (range_offset, range_len) in transfer.received() {
         let range_end = range_offset.saturating_add(range_len);
-        let first_idx = range_offset.div_ceil(cs) + 1;
+        let first_idx = range_offset.div_ceil(cs).saturating_add(1);
         let last_idx = range_end.min(total_bytes).div_ceil(cs);
         for chunk_index in first_idx..=last_idx.min(total_chunks) {
-            let c_off = (chunk_index - 1) * cs;
+            let c_off = chunk_index.saturating_sub(1).saturating_mul(cs);
             let c_end =
                 c_off.saturating_add(expected_chunk_len(total_bytes, chunk_size, chunk_index));
             if c_off >= range_offset && c_end <= range_end {
@@ -1434,6 +1603,25 @@ fn reconstruct_ack_state(
         }
     }
     ack_state
+}
+
+async fn send_transfer_error<S: asupersync::io::AsyncRead + asupersync::io::AsyncWrite + Unpin>(
+    mux: &mut AtpObjectMux<S>,
+    transfer_id: u64,
+    detail: &str,
+) -> Result<(), ObjectTransferError> {
+    let err_frame = json!({
+        "kind": "transfer-error",
+        "transfer_id": transfer_id,
+        "detail": detail,
+    });
+    let bytes = serde_json::to_vec(&err_frame).map_err(|error| {
+        ObjectTransferError::Protocol(format!("encode transfer-error: {error}"))
+    })?;
+    mux.enqueue_control_next(SequenceDomain::ObjectTransfer, &bytes)
+        .map_err(|error| ObjectTransferError::Protocol(error.to_string()))?;
+    mux.flush_all().await?;
+    Ok(())
 }
 
 fn hex_bytes(bytes: &[u8]) -> String {
@@ -1670,6 +1858,7 @@ mod tests {
             attempt_id: 1,
             chunk_size: DEFAULT_CHUNK_BYTES,
             credit_window: 64, // 4 MiB durable SparseTransfer windows -> 32 ACKs for 2048 chunks, saturating 3.5 MiB bulk queue!
+            ack_batch_chunks: 0,
             durability: DurabilityPolicy::FULL,
             control_probes: ControlProbeConfig {
                 every_n_chunks: 70,
@@ -1941,6 +2130,7 @@ mod tests {
             attempt_id: 1,
             chunk_size: DEFAULT_CHUNK_BYTES,
             credit_window: 64,
+            ack_batch_chunks: 0,
             durability: DurabilityPolicy::FULL,
             control_probes: ControlProbeConfig::default(),
         };
@@ -2034,6 +2224,7 @@ mod tests {
             attempt_id: 1,
             chunk_size: DEFAULT_CHUNK_BYTES,
             credit_window: 16,
+            ack_batch_chunks: 0,
             durability: DurabilityPolicy::FULL,
             control_probes: ControlProbeConfig::default(),
         };
@@ -2219,6 +2410,7 @@ mod tests {
             attempt_id: 1,
             chunk_size: DEFAULT_CHUNK_BYTES,
             credit_window: 8,
+            ack_batch_chunks: 0,
             durability: DurabilityPolicy::FULL,
             control_probes: ControlProbeConfig::default(),
         };
@@ -2404,6 +2596,7 @@ mod tests {
             attempt_id: 1,
             chunk_size: DEFAULT_CHUNK_BYTES,
             credit_window: 32,
+            ack_batch_chunks: 0,
             durability: DurabilityPolicy::FULL,
             control_probes: ControlProbeConfig::default(),
         };
@@ -2476,5 +2669,178 @@ mod tests {
             receipt.acks_sent,
             ((wire_bytes.saturating_sub(payload_len as u64)) * 10_000) / (payload_len as u64),
         );
+    }
+
+    #[test]
+    fn server_validates_object_size_bounds_islands_and_cas_provider_respects_quarantine() {
+        let temp = crate::test_util::private_tempdir();
+        let (server_tls, client_tls, server_pin, client_pin) = make_mtls_fixture(temp.path());
+
+        let src_cas = temp.path().join("src_cas");
+        std::fs::create_dir_all(&src_cas).unwrap();
+        let src_layout = BlobStoreLayout::open(&src_cas).unwrap();
+        let mut src_store =
+            SqlMetadataStore::open(RusqliteEngine::open_in_memory().unwrap()).unwrap();
+
+        let payload = deterministic_blob(192 * 1024, 0x4E); // 3 × 64 KiB chunks
+        let declared = atp_digest(&payload);
+        let mut stage =
+            SparseTransfer::start(&src_layout, 1, 1, &declared, payload.len() as u64).unwrap();
+        stage.write_range(0, &payload).unwrap();
+        stage
+            .finish(&mut src_store, DurabilityPolicy::FULL)
+            .unwrap();
+
+        let shared_store: Arc<Mutex<Box<dyn RabsMetadataStore + Send>>> =
+            Arc::new(Mutex::new(Box::new(src_store)));
+        let server_store = Arc::clone(&shared_store);
+
+        let (addr_tx, addr_rx) = mpsc::channel();
+        let s_tls = server_tls;
+        let server_handle = std::thread::spawn(move || {
+            let rt = RuntimeBuilder::current_thread().build().unwrap();
+            block_on_top_level(&rt, async move {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap().to_string();
+                let acceptor = s_tls.object_transfer_acceptor().unwrap();
+                addr_tx.send(addr).unwrap();
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut peer =
+                    accept_object_mux(&acceptor, stream, &[client_pin], TrustScope::Worker)
+                        .await
+                        .unwrap();
+                let mut provider = CasObjectProvider::new(server_store);
+                serve_object_mux_session(
+                    &mut peer.mux,
+                    &mut provider,
+                    ServerFaultInjection::default(),
+                )
+                .await
+                .unwrap()
+            })
+        });
+        let addr = addr_rx.recv().unwrap();
+
+        let dst_cas = temp.path().join("dst_cas");
+        std::fs::create_dir_all(&dst_cas).unwrap();
+        let dst_layout = BlobStoreLayout::open(&dst_cas).unwrap();
+        let mut dst_store =
+            SqlMetadataStore::open(RusqliteEngine::open_in_memory().unwrap()).unwrap();
+
+        let rt = RuntimeBuilder::current_thread().build().unwrap();
+        block_on_top_level(&rt, async {
+            let mut peer = connect_object_mux(
+                &addr,
+                "localhost",
+                &client_tls,
+                server_pin,
+                TrustScope::Worker,
+            )
+            .await
+            .unwrap();
+
+            // 1. Bogus huge total_bytes (DoS vector) is refused cleanly with transfer-error
+            //    without OOM or tearing down the authenticated mTLS session!
+            let bogus_begin = json!({
+                "kind": "transfer-begin",
+                "transfer_id": 1,
+                "digest_hex": hex_bytes(&declared.bytes),
+                "total_bytes": u64::MAX / 2,
+                "chunk_size": DEFAULT_CHUNK_BYTES,
+                "credit_window": 4,
+                "cumulative": 0,
+                "islands": [],
+            });
+            peer.mux
+                .enqueue_control_next(
+                    SequenceDomain::ObjectTransfer,
+                    &serde_json::to_vec(&bogus_begin).unwrap(),
+                )
+                .unwrap();
+            peer.mux.flush_all().await.unwrap();
+            let AtpMuxFrame::Control(err_msg) = peer.mux.recv_frame().await.unwrap().unwrap()
+            else {
+                panic!("expected transfer-error control frame");
+            };
+            let err_val: Value = serde_json::from_slice(&err_msg.payload).unwrap();
+            assert_eq!(err_val["kind"], "transfer-error");
+            assert!(
+                err_val["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("object size mismatch"),
+                "{err_val}"
+            );
+
+            // 2. Oversized islands array is refused cleanly with transfer-error.
+            let oversized_islands: Vec<u64> = (2..=(MAX_ACK_ISLANDS as u64 + 2)).collect();
+            let bad_islands = json!({
+                "kind": "transfer-begin",
+                "transfer_id": 2,
+                "digest_hex": hex_bytes(&declared.bytes),
+                "total_bytes": payload.len() as u64,
+                "chunk_size": DEFAULT_CHUNK_BYTES,
+                "credit_window": 4,
+                "cumulative": 0,
+                "islands": oversized_islands,
+            });
+            peer.mux
+                .enqueue_control_next(
+                    SequenceDomain::ObjectTransfer,
+                    &serde_json::to_vec(&bad_islands).unwrap(),
+                )
+                .unwrap();
+            peer.mux.flush_all().await.unwrap();
+            let AtpMuxFrame::Control(err_msg2) = peer.mux.recv_frame().await.unwrap().unwrap()
+            else {
+                panic!("expected transfer-error control frame");
+            };
+            let err_val2: Value = serde_json::from_slice(&err_msg2.payload).unwrap();
+            assert_eq!(err_val2["kind"], "transfer-error");
+
+            // 3. Valid transfer on the EXACT SAME live mTLS session succeeds via CasObjectProvider!
+            let receipt = fetch_object_over_atp_mux(
+                &mut peer.mux,
+                &dst_layout,
+                &mut dst_store,
+                &declared,
+                payload.len() as u64,
+                &ObjectFetchOptions {
+                    transfer_id: 3,
+                    operation_id: 3,
+                    attempt_id: 1,
+                    chunk_size: DEFAULT_CHUNK_BYTES,
+                    credit_window: 2,
+                    ack_batch_chunks: 0,
+                    durability: DurabilityPolicy::FULL,
+                    control_probes: ControlProbeConfig::default(),
+                },
+            )
+            .await
+            .unwrap();
+            assert!(matches!(receipt.outcome, PutOutcome::Stored { .. }));
+            assert_eq!(receipt.chunks_received_this_session, 3);
+
+            // 4. Now quarantine that CAS location in SQLite -> provider MUST immediately
+            //    invalidate its cached handle and refuse serving it!
+            {
+                let mut guard = shared_store.lock().unwrap();
+                let locs = guard.object_locations(&declared).unwrap();
+                assert_eq!(locs.len(), 1);
+                guard
+                    .add_quarantine(QuarantineScope::Location, &locs[0].0, "audit-test")
+                    .unwrap();
+            }
+            let missing = find_missing_objects_over_atp(&mut peer.mux, vec![declared.bytes])
+                .await
+                .unwrap();
+            assert_eq!(
+                missing,
+                vec![declared.bytes],
+                "quarantined CAS location must be reported missing"
+            );
+            drop(peer);
+        });
+        let _ = server_handle.join().unwrap();
     }
 }

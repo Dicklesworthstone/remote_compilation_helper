@@ -2894,4 +2894,71 @@ mod tests {
         let second = codec.decode(&mut buf).unwrap().expect("second wire frame");
         assert_eq!(second.frame_type(), FrameType::ObjectData);
     }
+
+    #[test]
+    fn object_mux_holds_out_of_order_controls_for_strict_causal_delivery_and_deduplicates_buffered()
+    {
+        use rabs_protocol::sequence_domains::{ReceiveOutcome, SequenceDomain};
+
+        let mut sender = AtpObjectMux::new(Wire::default());
+        // Enqueue out-of-order: seq=3, duplicate seq=3, seq=2, then gap-closing seq=1.
+        sender
+            .enqueue_control(SequenceDomain::AuthorityControl, 3, b"third")
+            .unwrap();
+        sender
+            .enqueue_control(SequenceDomain::AuthorityControl, 3, b"third-dup")
+            .unwrap();
+        sender
+            .enqueue_control(SequenceDomain::AuthorityControl, 2, b"second")
+            .unwrap();
+        sender
+            .enqueue_control(SequenceDomain::AuthorityControl, 1, b"first")
+            .unwrap();
+        // Also enqueue a buffered-ahead frame (seq=5) with gap at seq=4 for resume_domain check.
+        sender
+            .enqueue_control(SequenceDomain::AuthorityControl, 5, b"fifth-gapped")
+            .unwrap();
+
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        loop {
+            match sender.poll_drain_outbound(&mut cx, usize::MAX) {
+                Poll::Ready(Ok(_)) if sender.pending_outbound_frames() == 0 => break,
+                Poll::Ready(Ok(_)) | Poll::Pending => {}
+                Poll::Ready(Err(e)) => panic!("drain failed: {e}"),
+            }
+        }
+
+        let mut receiver = AtpObjectMux::new(Wire::from_input(sender.inner().output.clone()));
+        let mut delivered = Vec::new();
+        loop {
+            match receiver.poll_pump_once(&mut cx, 0) {
+                Poll::Ready(Ok(AtpMuxEvent::Inbound(AtpMuxFrame::Control(msg)))) => {
+                    assert_eq!(msg.receive_outcome, ReceiveOutcome::Deliver);
+                    delivered.push((msg.seq, msg.payload));
+                }
+                Poll::Ready(Ok(AtpMuxEvent::Eof)) => break,
+                Poll::Ready(Ok(other)) => panic!("unexpected event: {other:?}"),
+                Poll::Ready(Err(e)) => panic!("recv failed: {e}"),
+                Poll::Pending => panic!("in-memory wire should not pend"),
+            }
+        }
+        assert_eq!(
+            delivered,
+            vec![
+                (1, b"first".to_vec()),
+                (2, b"second".to_vec()),
+                (3, b"third".to_vec()),
+            ],
+            "out-of-order controls must be released strictly in causal sequence order"
+        );
+        assert_eq!(receiver.stats().duplicate_control_ignored, 1);
+        assert_eq!(receiver.stats().control_frames_received, 3);
+        assert_eq!(
+            receiver.domain_high_water(SequenceDomain::AuthorityControl),
+            3
+        );
+        // resume_domain discards buffered seq=5 and returns exact acked high-water 3.
+        assert_eq!(receiver.resume_domain(SequenceDomain::AuthorityControl), 3);
+    }
 }

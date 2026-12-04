@@ -32,6 +32,7 @@ use rabs_protocol::identity_store::{IdentityStore, TransportIdentity, TrustScope
 use rabs_protocol::peer_queues::{Lane, PeerQueueLimits};
 use rabs_protocol::sequence_domains::{DomainSet, ReceiveOutcome, SequenceDomain};
 use rabs_protocol::zero_rtt_policy::MessageClass;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::poll_fn;
 use std::io;
 use std::pin::Pin;
@@ -115,6 +116,7 @@ pub struct AtpMuxStats {
     pub bulk_frames_received: u64,
     pub control_wire_bytes_sent: u64,
     pub bulk_wire_bytes_sent: u64,
+    pub bulk_wire_bytes_received: u64,
     pub bulk_payload_bytes_sent: u64,
     pub bulk_payload_bytes_received: u64,
     /// Number of times a queued `Control` frame was selected for transmission
@@ -260,6 +262,8 @@ pub struct AtpObjectMux<S> {
     needs_flush: bool,
     control_completed_flush: bool,
     domains: DomainSet,
+    buffered_controls: [BTreeMap<u64, Vec<u8>>; 5],
+    ready_controls: VecDeque<AtpControlMessage>,
     next_send_seqs: [u64; 5],
     handshake_complete: bool,
     failed: bool,
@@ -305,6 +309,8 @@ impl<S> AtpObjectMux<S> {
             needs_flush: false,
             control_completed_flush: false,
             domains: DomainSet::new(DEFAULT_DOMAIN_WINDOW),
+            buffered_controls: std::array::from_fn(|_| BTreeMap::new()),
+            ready_controls: VecDeque::new(),
             next_send_seqs: [1; 5],
             handshake_complete: true,
             failed: false,
@@ -359,6 +365,8 @@ impl<S> AtpObjectMux<S> {
     /// Reset out-of-order buffer for a domain on reconnect, returning its
     /// exact acked high-water resume point.
     pub fn resume_domain(&mut self, domain: SequenceDomain) -> u64 {
+        let slot = usize::from(domain_to_u8(domain));
+        self.buffered_controls[slot].clear();
         self.domains.window(domain).resume_from()
     }
 
@@ -472,6 +480,10 @@ impl<S> AtpObjectMux<S> {
         self.in_flight_is_control = false;
         self.needs_flush = false;
         self.control_completed_flush = false;
+        for buffered in &mut self.buffered_controls {
+            buffered.clear();
+        }
+        self.ready_controls.clear();
         self.read_deadline = None;
         self.idle_deadline = None;
         self.write_deadline = None;
@@ -671,10 +683,17 @@ impl<S: AsyncWrite + Unpin> AtpObjectMux<S> {
 
 impl<S: AsyncRead + AsyncWrite + Unpin> AtpObjectMux<S> {
     fn poll_decode_next(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<AtpMuxFrame>>> {
+        self.check_live(cx)?;
+        if let Some(ready_msg) = self.ready_controls.pop_front() {
+            self.stats.control_frames_received += 1;
+            return Poll::Ready(Ok(Some(AtpMuxFrame::Control(ready_msg))));
+        }
         for _ in 0..32 {
             self.check_live(cx)?;
+            let before_decode = self.input.len();
             match self.decoder.decode(&mut self.input) {
                 Ok(Some(frame)) => {
+                    let frame_wire_bytes = before_decode.saturating_sub(self.input.len()) as u64;
                     if frame.version() != ProtocolVersion::CURRENT
                         || !frame.header.extensions.is_empty()
                     {
@@ -692,11 +711,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AtpObjectMux<S> {
                                     Ok(decoded) => decoded,
                                     Err(error) => return Poll::Ready(Err(self.poison(error))),
                                 };
-                            let outcome = if seq == 0 {
-                                ReceiveOutcome::Deliver
-                            } else {
-                                self.domains.window(domain).receive(seq)
-                            };
+                            if seq == 0 {
+                                self.stats.control_frames_received += 1;
+                                return Poll::Ready(Ok(Some(AtpMuxFrame::Control(
+                                    AtpControlMessage {
+                                        domain,
+                                        seq,
+                                        payload,
+                                        receive_outcome: ReceiveOutcome::Deliver,
+                                    },
+                                ))));
+                            }
+                            let slot = usize::from(domain_to_u8(domain));
+                            let outcome = self.domains.window(domain).receive(seq);
                             match outcome {
                                 ReceiveOutcome::DuplicateIgnored => {
                                     self.stats.duplicate_control_ignored += 1;
@@ -707,14 +734,39 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AtpObjectMux<S> {
                                         "ATP control sequence exceeded bounded domain window",
                                     ))));
                                 }
-                                ReceiveOutcome::Deliver | ReceiveOutcome::Buffered => {
+                                ReceiveOutcome::Buffered => {
+                                    // Hold out-of-order frames until the causal gap closes;
+                                    // suppress duplicate re-arrivals of already-buffered seqs.
+                                    if self.buffered_controls[slot].contains_key(&seq) {
+                                        self.stats.duplicate_control_ignored += 1;
+                                    } else {
+                                        self.buffered_controls[slot].insert(seq, payload);
+                                    }
+                                    continue;
+                                }
+                                ReceiveOutcome::Deliver => {
+                                    let high_water = self.domains.window(domain).acked_high_water;
+                                    let mut next_seq = seq;
+                                    while next_seq < high_water {
+                                        next_seq += 1;
+                                        if let Some(buffered_payload) =
+                                            self.buffered_controls[slot].remove(&next_seq)
+                                        {
+                                            self.ready_controls.push_back(AtpControlMessage {
+                                                domain,
+                                                seq: next_seq,
+                                                payload: buffered_payload,
+                                                receive_outcome: ReceiveOutcome::Deliver,
+                                            });
+                                        }
+                                    }
                                     self.stats.control_frames_received += 1;
                                     return Poll::Ready(Ok(Some(AtpMuxFrame::Control(
                                         AtpControlMessage {
                                             domain,
                                             seq,
                                             payload,
-                                            receive_outcome: outcome,
+                                            receive_outcome: ReceiveOutcome::Deliver,
                                         },
                                     ))));
                                 }
@@ -726,6 +778,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AtpObjectMux<S> {
                                 Err(error) => return Poll::Ready(Err(self.poison(error))),
                             };
                             self.stats.bulk_frames_received += 1;
+                            self.stats.bulk_wire_bytes_received += frame_wire_bytes;
                             self.stats.bulk_payload_bytes_received += chunk.data.len() as u64;
                             return Poll::Ready(Ok(Some(AtpMuxFrame::ObjectChunk(chunk))));
                         }
@@ -828,26 +881,55 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AtpObjectMux<S> {
         .await
     }
 
-    /// Poll one non-starving bidirectional turn: check for an inbound frame
-    /// FIRST (so peer control/cancel/ACK is never starved by outbound writes),
-    /// then complete at most `max_bulk_frames` outbound bulk frames (plus any
-    /// queued Control frames immediately ahead of them).
+    /// Poll one non-starving bidirectional turn: flush any urgent queued
+    /// outbound `Control` frames first (so `control-pong`/`cancel`/`transfer-ack`
+    /// never wait behind a full receive buffer of bulk chunks), then check for
+    /// an inbound frame (so peer controls are never starved by bulk writes),
+    /// then complete at most `max_bulk_frames` outbound bulk frames.
     pub fn poll_pump_once(
         &mut self,
         cx: &mut Context<'_>,
         max_bulk_frames: usize,
     ) -> Poll<io::Result<AtpMuxEvent>> {
         self.check_live(cx)?;
+        let mut completed = 0_usize;
+        if self.in_flight_is_control
+            || matches!(
+                self.outbound.peek_lane(),
+                Some(Lane::Control | Lane::Interactive)
+            )
+        {
+            match self.poll_drain_outbound(cx, 0) {
+                Poll::Ready(Ok(n)) => completed += n,
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => {}
+            }
+            if self.needs_flush && self.control_completed_flush {
+                match Pin::new(&mut self.io).poll_flush(cx) {
+                    Poll::Ready(Ok(())) => {
+                        self.needs_flush = false;
+                        self.control_completed_flush = false;
+                        if self.output.is_empty() && self.outbound.is_empty() {
+                            self.write_deadline = None;
+                        }
+                    }
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(self.poison(error))),
+                    Poll::Pending => {
+                        self.begin_write();
+                        self.check_live(cx)?;
+                    }
+                }
+            }
+        }
         match self.poll_decode_next(cx) {
             Poll::Ready(Ok(Some(frame))) => return Poll::Ready(Ok(AtpMuxEvent::Inbound(frame))),
             Poll::Ready(Ok(None)) => return Poll::Ready(Ok(AtpMuxEvent::Eof)),
             Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
             Poll::Pending => {}
         }
-        let mut completed = 0_usize;
         if self.pending_outbound_frames() > 0 {
             match self.poll_drain_outbound(cx, max_bulk_frames) {
-                Poll::Ready(Ok(n)) => completed = n,
+                Poll::Ready(Ok(n)) => completed += n,
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                 Poll::Pending => {}
             }
