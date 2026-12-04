@@ -1104,6 +1104,36 @@ fn open_atp_cas(
     Ok((layout, store))
 }
 
+fn atp_digest_and_sha256_streaming(
+    path: &Path,
+) -> Result<(rabs_protocol::result_identity::TypedDigest, String, u64), String> {
+    use rabs_cas::digest_set::{DigestRequest, StreamingObjectWriter};
+    let mut file = File::open(path).map_err(|error| format!("open {}: {error}", path.display()))?;
+    let mut atp_writer = StreamingObjectWriter::new(DigestRequest::default(), None);
+    let mut raw_sha = Sha256::new();
+    let mut buf = vec![0_u8; 1024 * 1024];
+    let mut total = 0_u64;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|error| format!("read {}: {error}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        atp_writer
+            .write(&buf[..n])
+            .map_err(|error| format!("atp digest {}: {error:?}", path.display()))?;
+        raw_sha.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    let atp_id = atp_writer
+        .finish()
+        .map_err(|error| format!("finish atp digest {}: {error:?}", path.display()))?
+        .atp_content_id;
+    let raw_bytes: [u8; 32] = raw_sha.finalize().into();
+    Ok((atp_id, atp_hex_bytes(&raw_bytes), total))
+}
+
 fn seed_file_into_atp_cas(
     layout: &rabs_cas::blob_store::BlobStoreLayout,
     store: &mut dyn rabs_cas::metadata_store::RabsMetadataStore,
@@ -1111,9 +1141,7 @@ fn seed_file_into_atp_cas(
     seed_id: u128,
 ) -> Result<Value, String> {
     use rabs_cas::blob_store::{DurabilityPolicy, PutOutcome, RAW_PROFILE_V1};
-    use rabs_cas::digest_set::ATP_OBJECT_CONTENT_DOMAIN;
     use rabs_cas::sparse_writer::SparseTransfer;
-    use rabs_protocol::result_identity::{DigestAlgorithm, TypedDigest};
 
     if !source_path.is_absolute() {
         return Err(format!(
@@ -1131,33 +1159,13 @@ fn seed_file_into_atp_cas(
     }
     let total_bytes = meta.len();
 
-    // Pass 1: streaming SHA-256 over the source file.
-    let mut file = File::open(source_path)
-        .map_err(|error| format!("open {}: {error}", source_path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut scratch = vec![0_u8; 1024 * 1024];
-    let mut hashed_bytes = 0_u64;
-    loop {
-        let n = file
-            .read(&mut scratch)
-            .map_err(|error| format!("read {}: {error}", source_path.display()))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&scratch[..n]);
-        hashed_bytes = hashed_bytes.saturating_add(n as u64);
-    }
+    // Pass 1: streaming authoritative ATP object content digest + raw SHA-256.
+    let (declared, raw_sha256, hashed_bytes) = atp_digest_and_sha256_streaming(source_path)?;
     if hashed_bytes != total_bytes {
         return Err(format!(
             "source file changed while seeding: expected {total_bytes} bytes, read {hashed_bytes}"
         ));
     }
-    let digest_bytes: [u8; 32] = hasher.finalize().into();
-    let declared = TypedDigest {
-        algorithm: DigestAlgorithm::Sha256V1,
-        domain: ATP_OBJECT_CONTENT_DOMAIN,
-        bytes: digest_bytes,
-    };
 
     // Idempotent skip if already stored & unquarantined in CAS.
     let existing = store
@@ -1169,8 +1177,8 @@ fn seed_file_into_atp_cas(
     let outcome_label = if already_present {
         "already-stored"
     } else {
-        let mut transfer = SparseTransfer::start(layout, seed_id, 1, &declared, total_bytes)
-            .map_err(|error| format!("SparseTransfer::start: {error:?}"))?;
+        let mut transfer = SparseTransfer::begin(layout, seed_id, 1, &declared, total_bytes)
+            .map_err(|error| format!("SparseTransfer::begin: {error:?}"))?;
         let mut reader = File::open(source_path)
             .map_err(|error| format!("reopen {}: {error}", source_path.display()))?;
         let mut buf = vec![0_u8; 16 * 1024 * 1024];
@@ -1197,29 +1205,11 @@ fn seed_file_into_atp_cas(
     };
     Ok(json!({
         "path": source_path.display().to_string(),
-        "digest_hex": atp_hex_bytes(&digest_bytes),
+        "digest_hex": atp_hex_bytes(&declared.bytes),
+        "sha256": raw_sha256,
         "bytes": total_bytes,
         "outcome": outcome_label,
     }))
-}
-
-fn sha256_file_streaming(path: &Path) -> Result<(String, u64), String> {
-    let mut file = File::open(path).map_err(|error| format!("open {}: {error}", path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0_u8; 1024 * 1024];
-    let mut total = 0_u64;
-    loop {
-        let n = file
-            .read(&mut buf)
-            .map_err(|error| format!("read {}: {error}", path.display()))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        total = total.saturating_add(n as u64);
-    }
-    let digest: [u8; 32] = hasher.finalize().into();
-    Ok((atp_hex_bytes(&digest), total))
 }
 
 /// Serve verified CAS objects over native multiplexed binary ATP (`rabs-object-atp/1`)
@@ -1737,6 +1727,7 @@ pub fn run_atp_object_fetch(args: &[String]) -> i32 {
                     .await;
                 }
             }
+            let _ = control.shutdown().await;
             Ok::<Vec<u64>, String>(samples)
         }) {
             Ok(handle) => handle,
@@ -1758,6 +1749,7 @@ pub fn run_atp_object_fetch(args: &[String]) -> i32 {
         );
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         bulk_active.store(false, Ordering::Release);
+        let _ = block_on_top_level(&runtime, bulk.shutdown());
         drop(bulk);
         let samples = match block_on_top_level(&runtime, probe_handle) {
             Ok(Ok(samples)) => samples,
@@ -1812,6 +1804,7 @@ pub fn run_atp_object_fetch(args: &[String]) -> i32 {
             }
         };
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let _ = block_on_top_level(&runtime, peer.mux.shutdown());
         (receipt, elapsed_ms, None, Vec::new())
     };
 
@@ -1829,16 +1822,18 @@ pub fn run_atp_object_fetch(args: &[String]) -> i32 {
         eprintln!("rabsd --atp-object-fetch: CAS object missing after verified publish");
         return 1;
     };
-    let (verified_sha256, verified_bytes) = match sha256_file_streaming(Path::new(&stored_path)) {
-        Ok(pair) => pair,
-        Err(error) => {
-            eprintln!("rabsd --atp-object-fetch: verify CAS blob: {error}");
-            return 1;
-        }
-    };
-    if verified_sha256 != atp_hex_bytes(&digest_bytes) || verified_bytes != total_bytes {
+    let (verified_atp_id, verified_sha256, verified_bytes) =
+        match atp_digest_and_sha256_streaming(Path::new(&stored_path)) {
+            Ok(triple) => triple,
+            Err(error) => {
+                eprintln!("rabsd --atp-object-fetch: verify CAS blob: {error}");
+                return 1;
+            }
+        };
+    if verified_atp_id != declared || verified_bytes != total_bytes {
         eprintln!(
-            "rabsd --atp-object-fetch: post-fetch digest/size mismatch: sha={verified_sha256} bytes={verified_bytes}"
+            "rabsd --atp-object-fetch: post-fetch digest/size mismatch: atp={} bytes={verified_bytes}",
+            atp_hex_bytes(&verified_atp_id.bytes),
         );
         return 1;
     }
@@ -1876,6 +1871,7 @@ pub fn run_atp_object_fetch(args: &[String]) -> i32 {
             "chunks_received": receipt.chunks_received_this_session,
             "resumed_from_cumulative": receipt.resumed_from_cumulative,
             "acks_sent": receipt.acks_sent,
+            "digest_hex": atp_hex_bytes(&verified_atp_id.bytes),
             "sha256": verified_sha256,
             "stored_path": stored_path,
             "j027_binding_digest": j027_binding_hex,
@@ -2781,12 +2777,15 @@ mod tests {
         let first = seed_file_into_atp_cas(&layout, &mut store, &src, 1).unwrap();
         assert_eq!(first["outcome"], "stored");
         assert_eq!(first["bytes"], payload.len() as u64);
-        let (expected_sha, expected_len) = sha256_file_streaming(&src).unwrap();
-        assert_eq!(first["digest_hex"], expected_sha);
+        let (expected_atp, expected_sha, expected_len) =
+            atp_digest_and_sha256_streaming(&src).unwrap();
+        assert_eq!(first["digest_hex"], atp_hex_bytes(&expected_atp.bytes));
+        assert_eq!(first["sha256"], expected_sha);
         assert_eq!(expected_len, payload.len() as u64);
 
         let second = seed_file_into_atp_cas(&layout, &mut store, &src, 2).unwrap();
         assert_eq!(second["outcome"], "already-stored");
-        assert_eq!(second["digest_hex"], expected_sha);
+        assert_eq!(second["digest_hex"], atp_hex_bytes(&expected_atp.bytes));
+        assert_eq!(second["sha256"], expected_sha);
     }
 }

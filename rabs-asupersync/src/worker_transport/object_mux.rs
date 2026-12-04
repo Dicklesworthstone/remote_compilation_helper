@@ -679,6 +679,28 @@ impl<S: AsyncWrite + Unpin> AtpObjectMux<S> {
         })
         .await
     }
+
+    /// Flush all queued frames and send a clean transport shutdown (including
+    /// TLS `close_notify` on `TlsStream`) so the peer observes clean EOF.
+    pub async fn shutdown(&mut self) -> io::Result<()> {
+        self.flush_all().await?;
+        poll_fn(|cx| {
+            self.check_live(cx)?;
+            match Pin::new(&mut self.io).poll_shutdown(cx) {
+                Poll::Pending => {
+                    self.begin_write();
+                    self.check_live(cx)?;
+                    Poll::Pending
+                }
+                Poll::Ready(Ok(())) => {
+                    self.write_deadline = None;
+                    Poll::Ready(Ok(()))
+                }
+                Poll::Ready(Err(error)) => Poll::Ready(Err(self.poison(error))),
+            }
+        })
+        .await
+    }
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> AtpObjectMux<S> {

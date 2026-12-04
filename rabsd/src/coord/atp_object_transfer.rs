@@ -2685,7 +2685,7 @@ mod tests {
         let payload = deterministic_blob(192 * 1024, 0x4E); // 3 × 64 KiB chunks
         let declared = atp_digest(&payload);
         let mut stage =
-            SparseTransfer::start(&src_layout, 1, 1, &declared, payload.len() as u64).unwrap();
+            SparseTransfer::begin(&src_layout, 1, 1, &declared, payload.len() as u64).unwrap();
         stage.write_range(0, &payload).unwrap();
         stage
             .finish(&mut src_store, DurabilityPolicy::FULL)
@@ -2839,7 +2839,7 @@ mod tests {
                 vec![declared.bytes],
                 "quarantined CAS location must be reported missing"
             );
-            drop(peer);
+            peer.mux.shutdown().await.unwrap();
         });
         let _ = server_handle.join().unwrap();
     }
