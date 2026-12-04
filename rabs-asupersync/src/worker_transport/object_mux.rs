@@ -759,10 +759,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AtpObjectMux<S> {
                                 ReceiveOutcome::Buffered => {
                                     // Hold out-of-order frames until the causal gap closes;
                                     // suppress duplicate re-arrivals of already-buffered seqs.
-                                    if self.buffered_controls[slot].contains_key(&seq) {
-                                        self.stats.duplicate_control_ignored += 1;
+                                    if let std::collections::btree_map::Entry::Vacant(slot_entry) =
+                                        self.buffered_controls[slot].entry(seq)
+                                    {
+                                        slot_entry.insert(payload);
                                     } else {
-                                        self.buffered_controls[slot].insert(seq, payload);
+                                        self.stats.duplicate_control_ignored += 1;
                                     }
                                     continue;
                                 }
