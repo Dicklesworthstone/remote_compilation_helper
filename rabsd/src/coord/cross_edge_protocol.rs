@@ -60,7 +60,9 @@ use rabs_cas::metadata_store::{ActionEntryRow, RabsMetadataStore, digest_key};
 use rabs_cas::publication::{OfferPreparedActionResult, PublicationOutcome, authority_digest};
 use rabs_key::action_key::compute_action_key;
 use rabs_key::logical_output_map::{bundle_root_bytes, compute_bundle_root};
-use rabs_key::typed_digest::{DOMAIN_ACTION_KEY, compute as compute_typed_digest};
+use rabs_key::typed_digest::{
+    DOMAIN_ACTION_KEY, DOMAIN_DESCRIPTOR, compute as compute_typed_digest,
+};
 use rabs_protocol::authority::{ClusterId, CoordinatorAuthority, CoordinatorIncarnationId};
 use rabs_protocol::authority_matrix::IsolationProfile;
 use rabs_protocol::capability_tokens::{CapabilityKind, mint as mint_capability};
@@ -642,7 +644,7 @@ fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, CrossEdgeError> {
             ))),
         }
     };
-    for pair in hex.as_bytes().chunks_exact(2) {
+    for pair in hex.as_bytes().as_chunks::<2>().0 {
         out.push((nibble(pair[0])? << 4) | nibble(pair[1])?);
     }
     Ok(out)
@@ -1118,7 +1120,7 @@ enum ActionDeliveryOutcome {
 #[derive(Debug, Clone)]
 enum WorkerCommand {
     DispatchAttempt {
-        authority: AttemptAuthority,
+        authority: Box<AttemptAuthority>,
         descriptor_digest_hex: String,
         workload: Value,
     },
@@ -1131,11 +1133,9 @@ enum WorkerCommand {
 }
 
 struct ConnectedWorker {
-    session_id: u64,
     worker_peer_id: PeerId,
     boot_generation: WorkerBootGeneration,
     incarnation: WorkerIncarnationId,
-    admitted_seq: u64,
     slots: u32,
     busy_attempts: u32,
     commands: Arc<AsyncQueue<WorkerCommand>>,
@@ -1149,14 +1149,12 @@ struct EdgeRecord {
 
 struct EdgeSubscriberBinding {
     edge_id: String,
-    exposure: ExposurePhase,
     waiter: Arc<WaitCell<ActionDeliveryOutcome>>,
 }
 
 struct ActiveWorkerAttempt {
     authority: AttemptAuthority,
     worker_session_id: u64,
-    worker_peer_id: String,
     cancelled: bool,
 }
 
@@ -1173,11 +1171,15 @@ struct PendingDispatch {
     action_key: TypedDigest,
 }
 
+const MAX_RETAINED_COMPLETED_DELIVERIES: usize = 4096;
+
 struct CoordinatorInner {
     registry: ShardedCoordinatorRegistry,
     edges: BTreeMap<String, EdgeRecord>,
     workers: BTreeMap<u64, ConnectedWorker>,
     flights: HashMap<TypedDigest, InFlightAction>,
+    completed_deliveries: HashMap<(TypedDigest, u128), (String, ActionDeliveryOutcome)>,
+    completed_delivery_order: VecDeque<(TypedDigest, u128)>,
     pending_dispatches: VecDeque<PendingDispatch>,
     handoff_seq: u64,
     next_session_id: u64,
@@ -1274,6 +1276,8 @@ impl CrossEdgeCoordinator {
                 edges: BTreeMap::new(),
                 workers: BTreeMap::new(),
                 flights: HashMap::new(),
+                completed_deliveries: HashMap::new(),
+                completed_delivery_order: VecDeque::new(),
                 pending_dispatches: VecDeque::new(),
                 handoff_seq: 1,
                 next_session_id: 1,
@@ -1621,16 +1625,15 @@ impl CrossEdgeCoordinator {
                 "error_code": "store-error",
                 "message": format!("edge_fence lookup: {err:?}"),
             })
-        })? {
-            if incarnation < fenced_owner {
-                return Err(json!({
-                    "kind": "error",
-                    "error_code": "edge-fenced",
-                    "message": format!(
-                        "stale edge incarnation {incarnation} < durable fenced owner {fenced_owner}"
-                    ),
-                }));
-            }
+        })? && incarnation < fenced_owner
+        {
+            return Err(json!({
+                "kind": "error",
+                "error_code": "edge-fenced",
+                "message": format!(
+                    "stale edge incarnation {incarnation} < durable fenced owner {fenced_owner}"
+                ),
+            }));
         }
         store
             .advance_edge_fence(&auth_digest, &edge_id, incarnation)
@@ -1772,7 +1775,6 @@ impl CrossEdgeCoordinator {
         let action_key_hex = encode_hex(&action_key.bytes);
 
         enum SubmitPlan {
-            Cached(CommittedActionResult),
             Wait {
                 actor_created: bool,
                 prior_joins: u64,
@@ -1811,26 +1813,24 @@ impl CrossEdgeCoordinator {
             );
 
             // 1. Check durable CAS first (zero worker execution on verified hit!).
-            if let Some(cas) = self.coord.live_cas() {
-                if let Ok(mut store) = cas.store().lock() {
-                    if let Ok(Some(cached)) =
-                        load_committed_result_from_cas(&mut *store, &action_key, authority.term)
-                    {
-                        return json!({
-                            "kind": "action-completed",
-                            "action_key_hex": action_key_hex,
-                            "operation_id": operation_id.0.to_string(),
-                            "actor_created": false,
-                            "prior_joins": 0,
-                            "coordinator_term": authority.term,
-                            "manifest_digest_hex": cached.manifest_digest_hex,
-                            "executed_by_worker": cached.executed_by_worker,
-                            "attempt_id": cached.attempt_id.to_string(),
-                            "from_cache": true,
-                            "outputs": encode_outputs_json(&cached.outputs),
-                        });
-                    }
-                }
+            if let Some(cas) = self.coord.live_cas()
+                && let Ok(mut store) = cas.store().lock()
+                && let Ok(Some(cached)) =
+                    load_committed_result_from_cas(&mut *store, &action_key, authority.term)
+            {
+                return json!({
+                    "kind": "action-completed",
+                    "action_key_hex": action_key_hex,
+                    "operation_id": operation_id.0.to_string(),
+                    "actor_created": false,
+                    "prior_joins": 0,
+                    "coordinator_term": authority.term,
+                    "manifest_digest_hex": cached.manifest_digest_hex,
+                    "executed_by_worker": cached.executed_by_worker,
+                    "attempt_id": cached.attempt_id.to_string(),
+                    "from_cache": true,
+                    "outputs": encode_outputs_json(&cached.outputs),
+                });
             }
 
             // 2. Route demand through ShardedCoordinatorRegistry (singleflight +
@@ -1881,6 +1881,9 @@ impl CrossEdgeCoordinator {
                 requirements: SubscriptionRequirements::unrestricted(),
             };
 
+            let sub_seq = guard.handoff_seq;
+            guard.handoff_seq = guard.handoff_seq.saturating_add(1);
+
             if let Some(flight) = guard.flights.get_mut(&action_key) {
                 if flight.descriptor != descriptor {
                     guard.registry.complete_actor_mailbox_item(&action_key);
@@ -1906,16 +1909,13 @@ impl CrossEdgeCoordinator {
                     && let Ok(mut store) = cas.store().lock()
                 {
                     let sub_key = format!("{}:{}", action_key_hex, operation_id.0);
-                    let seq = guard.handoff_seq;
-                    guard.handoff_seq = guard.handoff_seq.saturating_add(1);
-                    let _ = store.register_edge_subscriber(edge_id, &sub_key, seq);
+                    let _ = store.register_edge_subscriber(edge_id, &sub_key, sub_seq);
                 }
                 flight.actor.join(join_request, 1, 0);
                 flight.subscribers.insert(
                     operation_id.0,
                     EdgeSubscriberBinding {
                         edge_id: edge_id.to_owned(),
-                        exposure,
                         waiter: Arc::clone(&waiter),
                     },
                 );
@@ -1926,9 +1926,7 @@ impl CrossEdgeCoordinator {
                     && let Ok(mut store) = cas.store().lock()
                 {
                     let sub_key = format!("{}:{}", action_key_hex, operation_id.0);
-                    let seq = guard.handoff_seq;
-                    guard.handoff_seq = guard.handoff_seq.saturating_add(1);
-                    let _ = store.register_edge_subscriber(edge_id, &sub_key, seq);
+                    let _ = store.register_edge_subscriber(edge_id, &sub_key, sub_seq);
                 }
                 // First demand for this key: create THE authoritative ActionActor,
                 // allocate a durable generation bound to the active authority,
@@ -1999,7 +1997,11 @@ impl CrossEdgeCoordinator {
 
                 let mut actor =
                     ActionActor::new(descriptor.clone(), &authority, &authority.cluster_id.0, 1);
-                let descriptor_digest = actor.descriptor_digest().clone();
+                let descriptor_digest = TypedDigest {
+                    algorithm: DigestAlgorithm::Sha256V1,
+                    domain: DOMAIN_DESCRIPTOR,
+                    bytes: actor.descriptor_digest().bytes,
+                };
                 actor.join(join_request, 1, 0);
                 if actor.open_generation(generation) != OpenGenerationReceipt::Opened {
                     guard.registry.retire_key(&action_key);
@@ -2015,7 +2017,6 @@ impl CrossEdgeCoordinator {
                     operation_id.0,
                     EdgeSubscriberBinding {
                         edge_id: edge_id.to_owned(),
-                        exposure,
                         waiter: Arc::clone(&waiter),
                     },
                 );
@@ -2055,19 +2056,6 @@ impl CrossEdgeCoordinator {
         };
 
         match plan {
-            SubmitPlan::Cached(cached) => json!({
-                "kind": "action-completed",
-                "action_key_hex": action_key_hex,
-                "operation_id": operation_id.0.to_string(),
-                "actor_created": false,
-                "prior_joins": 0,
-                "coordinator_term": cached.coordinator_term,
-                "manifest_digest_hex": cached.manifest_digest_hex,
-                "executed_by_worker": cached.executed_by_worker,
-                "attempt_id": cached.attempt_id.to_string(),
-                "from_cache": true,
-                "outputs": encode_outputs_json(&cached.outputs),
-            }),
             SubmitPlan::Accepted {
                 actor_created,
                 prior_joins,
@@ -2145,8 +2133,8 @@ impl CrossEdgeCoordinator {
             }
         };
 
-        let (waiter, coordinator_term) = {
-            let Ok(guard) = self.inner.lock() else {
+        let (waiter, completed, coordinator_term) = {
+            let Ok(mut guard) = self.inner.lock() else {
                 return json!({
                     "kind": "error",
                     "error_code": "coordinator-lock-poisoned",
@@ -2168,11 +2156,33 @@ impl CrossEdgeCoordinator {
                 && let Some(sub) = flight.subscribers.get(&operation_id.0)
                 && sub.edge_id == edge_id
             {
-                (Some(Arc::clone(&sub.waiter)), authority.term)
+                (Some(Arc::clone(&sub.waiter)), None, authority.term)
+            } else if guard
+                .completed_deliveries
+                .get(&(action_key.clone(), operation_id.0))
+                .is_some_and(|(owner, _)| owner == edge_id)
+            {
+                let outcome = guard
+                    .completed_deliveries
+                    .remove(&(action_key.clone(), operation_id.0))
+                    .map(|(_, o)| o);
+                (None, outcome, authority.term)
             } else {
-                (None, authority.term)
+                (None, None, authority.term)
             }
         };
+
+        if let Some(outcome) = completed {
+            return self.format_delivery_outcome(
+                action_key_hex,
+                operation_id,
+                false,
+                0,
+                coordinator_term,
+                exposure,
+                outcome,
+            );
+        }
 
         if let Some(waiter) = waiter {
             let outcome = waiter.wait().await;
@@ -2812,7 +2822,6 @@ impl CrossEdgeCoordinator {
             flight.active_attempt = Some(ActiveWorkerAttempt {
                 authority: attempt_authority.clone(),
                 worker_session_id: worker_sid,
-                worker_peer_id: worker_peer_id.0.clone(),
                 cancelled: false,
             });
 
@@ -2821,7 +2830,7 @@ impl CrossEdgeCoordinator {
             }
 
             let _ = worker_queue.push(WorkerCommand::DispatchAttempt {
-                authority: attempt_authority,
+                authority: Box::new(attempt_authority),
                 descriptor_digest_hex,
                 workload,
             });
@@ -2912,42 +2921,45 @@ impl CrossEdgeCoordinator {
         // Release worker session slot, clean up any orphaned in-flight attempts
         // assigned to this disconnected worker so waiting edges never hang, and
         // release the durable worker incarnation fence on exit.
+        // Note: when the coordinator itself is shutting down for restart, leave
+        // active generations open in SQLite so the restarted coordinator's
+        // `acquire_boot_authority` durably closes prior-authority generations!
         if let Ok(mut guard) = self.inner.lock() {
             guard.workers.remove(&session_id);
-            let orphaned_keys: Vec<TypedDigest> = guard
-                .flights
-                .iter()
-                .filter_map(|(key, flight)| {
-                    flight
-                        .active_attempt
-                        .as_ref()
-                        .filter(|att| att.worker_session_id == session_id && !att.cancelled)
-                        .map(|_| key.clone())
-                })
-                .collect();
-            for key in orphaned_keys {
-                if let Some(flight) = guard.flights.remove(&key) {
-                    if let Some(active) = flight.active_attempt
-                        && let Some(cas) = self.coord.live_cas()
-                        && let Ok(mut store) = cas.store().lock()
-                    {
-                        let _ = store.tombstone_generation(
-                            active.authority.action_generation.generation_id.0,
-                        );
-                        let _ = store.release_lease(active.authority.execution_lease_id.0);
+            if !guard.shutting_down {
+                let orphaned_keys: Vec<TypedDigest> = guard
+                    .flights
+                    .iter()
+                    .filter_map(|(key, flight)| {
+                        flight
+                            .active_attempt
+                            .as_ref()
+                            .filter(|att| att.worker_session_id == session_id && !att.cancelled)
+                            .map(|_| key.clone())
+                    })
+                    .collect();
+                for key in orphaned_keys {
+                    if let Some(flight) = guard.flights.remove(&key) {
+                        if let Some(active) = flight.active_attempt
+                            && let Some(cas) = self.coord.live_cas()
+                            && let Ok(mut store) = cas.store().lock()
+                        {
+                            let _ = store.tombstone_generation(
+                                active.authority.action_generation.generation_id.0,
+                            );
+                            let _ = store.release_lease(active.authority.execution_lease_id.0);
+                        }
+                        for (_, sub) in flight.subscribers {
+                            sub.waiter.resolve(ActionDeliveryOutcome::Failed(
+                                "assigned worker disconnected before commit".to_owned(),
+                            ));
+                        }
                     }
-                    for (_, sub) in flight.subscribers {
-                        sub.waiter.resolve(ActionDeliveryOutcome::Failed(
-                            "assigned worker disconnected before commit".to_owned(),
-                        ));
-                    }
+                    guard.registry.retire_key(&key);
                 }
-                guard.registry.retire_key(&key);
-            }
-            if !guard.shutting_down
-                && let Some(authority) = self.coord.authority()
-            {
-                self.try_dispatch_pending_locked(&mut guard, &authority);
+                if let Some(authority) = self.coord.authority() {
+                    self.try_dispatch_pending_locked(&mut guard, &authority);
+                }
             }
         }
         let _ = self.coord.release_worker_session(
@@ -3125,11 +3137,9 @@ impl CrossEdgeCoordinator {
         guard.workers.insert(
             session_id,
             ConnectedWorker {
-                session_id,
                 worker_peer_id: worker_offer.worker_peer_id.clone(),
                 boot_generation: worker_offer.boot_generation,
                 incarnation: worker_offer.incarnation,
-                admitted_seq,
                 slots,
                 busy_attempts: 0,
                 commands: Arc::clone(&commands_queue),
@@ -3445,7 +3455,7 @@ impl CrossEdgeCoordinator {
         let expected_descriptor_digest = match frame["descriptor_digest_hex"]
             .as_str()
             .ok_or_else(|| CrossEdgeError::Protocol("missing descriptor_digest_hex".to_owned()))
-            .and_then(|hex| decode_digest_32(hex, DOMAIN_ACTION_KEY))
+            .and_then(|hex| decode_digest_32(hex, DOMAIN_DESCRIPTOR))
         {
             Ok(d) => d,
             Err(err) => {
@@ -3638,7 +3648,7 @@ impl CrossEdgeCoordinator {
         let action_key = offer.manifest.action_key.clone();
         let reply = match commit_res {
             Ok(PublicationOutcome::Committed(_))
-            | Ok(PublicationOutcome::IdempotentDuplicate { .. }) => {
+            | Ok(PublicationOutcome::IdempotentEvidenceAppended) => {
                 let committed = CommittedActionResult {
                     action_key_hex: encode_hex(&action_key.bytes),
                     manifest_digest_hex: manifest_digest_hex.clone(),
@@ -3660,14 +3670,24 @@ impl CrossEdgeCoordinator {
                         deterministic_failure: false,
                         evidence_bundle: offer.evidence_id.0.clone(),
                         attestation: ResultAttestation {
-                            isolation_attained: IsolationProfile::LinuxCanonical,
+                            isolation_attained: IsolationProfile::StrictHermeticLinux,
                             privacy_scope: "fleet".to_owned(),
                             platform: flight.descriptor.output_platform.clone(),
                         },
                     });
-                    for (_, sub) in flight.subscribers {
-                        sub.waiter
-                            .resolve(ActionDeliveryOutcome::Committed(committed.clone()));
+                    for (op_id, sub) in flight.subscribers {
+                        let outcome = ActionDeliveryOutcome::Committed(committed.clone());
+                        sub.waiter.resolve(outcome.clone());
+                        let delivery_key = (action_key.clone(), op_id);
+                        if guard.completed_deliveries.len() >= MAX_RETAINED_COMPLETED_DELIVERIES
+                            && let Some(oldest) = guard.completed_delivery_order.pop_front()
+                        {
+                            guard.completed_deliveries.remove(&oldest);
+                        }
+                        guard
+                            .completed_deliveries
+                            .insert(delivery_key.clone(), (sub.edge_id, outcome));
+                        guard.completed_delivery_order.push_back(delivery_key);
                     }
                 }
                 guard.registry.retire_key(&action_key);
@@ -4172,7 +4192,7 @@ pub struct RemoteWorkerClient {
 #[derive(Debug, Clone)]
 pub enum WorkerReceivedCommand {
     DispatchAttempt {
-        authority: AttemptAuthority,
+        authority: Box<AttemptAuthority>,
         descriptor_digest_hex: String,
         workload: Value,
     },
@@ -4265,7 +4285,7 @@ impl RemoteWorkerClient {
         };
         match frame["kind"].as_str() {
             Some("dispatch-attempt") => Ok(Some(WorkerReceivedCommand::DispatchAttempt {
-                authority: decode_attempt_authority_json(&frame["authority"])?,
+                authority: Box::new(decode_attempt_authority_json(&frame["authority"])?),
                 descriptor_digest_hex: frame["descriptor_digest_hex"]
                     .as_str()
                     .unwrap_or("")
@@ -5147,11 +5167,13 @@ mod tests {
             // WITHOUT committing it yet (simulating an in-flight worker across a coordinator crash!).
             let captured_term1_dispatch = Arc::new(WaitCell::<(AttemptAuthority, String)>::new());
             let r50_verified = Arc::new(WaitCell::<Value>::new());
+            let coord1_stopped = Arc::new(WaitCell::<()>::new());
             {
                 let addr = worker_addr_1.clone();
                 let tls = bundle.worker_1_tls.clone();
                 let cap = Arc::clone(&captured_term1_dispatch);
                 let r50 = Arc::clone(&r50_verified);
+                let hold_until_restart = Arc::clone(&coord1_stopped);
                 handle.spawn(async move {
                     let mut worker = RemoteWorkerClient::connect(
                         &addr,
@@ -5182,8 +5204,11 @@ mod tests {
                         ..
                     })) = worker.next_command().await
                     {
-                        cap.resolve((authority, descriptor_digest_hex));
+                        cap.resolve((*authority, descriptor_digest_hex));
                     }
+                    // Keep the in-flight worker connected until coord1 shuts down,
+                    // matching a real coordinator crash/restart mid-attempt.
+                    hold_until_restart.wait().await;
                     let _ = worker.shutdown().await;
                 });
             }
@@ -5309,6 +5334,7 @@ mod tests {
             let _ = edge_a_new.shutdown().await;
             stop_1.store(true, Ordering::Relaxed);
             coord1.shutdown();
+            coord1_stopped.resolve(());
             // Give listener accept tasks a tick to drop their Arc<CrossEdgeCoordinator>.
             drop(coord1);
             asupersync::time::sleep(runtime_transport_now(), Duration::from_millis(120)).await;

@@ -1409,7 +1409,11 @@ pub fn run_atp_object_serve(args: &[String]) -> i32 {
     );
     let _ = io::stdout().flush();
 
-    let mut handles = Vec::new();
+    let mut handles: Vec<
+        asupersync::runtime::CheckedJoinHandle<
+            Result<rabs_asupersync::worker_transport::AtpMuxStats, String>,
+        >,
+    > = Vec::new();
     let mut accepted_sessions = 0_usize;
     let mut total_wire_sent = 0_u64;
     let mut total_payload_sent = 0_u64;
@@ -2015,7 +2019,7 @@ pub fn run_cross_edge_coord_serve(args: &[String]) -> i32 {
         return 2;
     }
 
-    let tls = match load_atp_tls_files(tls_ca, tls_cert, tls_key) {
+    let tls = match resolve_atp_tls_files(tls_ca, tls_cert, tls_key) {
         Ok(files) => files,
         Err(err) => {
             eprintln!("rabsd --cross-edge-coord-serve: {err}");
@@ -2076,14 +2080,15 @@ pub fn run_cross_edge_coord_serve(args: &[String]) -> i32 {
         }
     };
 
-    let edge_listener = match block_on_top_level(&runtime, TcpListener::bind(&edge_bind)) {
+    let edge_listener = match block_on_top_level(&runtime, TcpListener::bind(edge_bind.clone())) {
         Ok(l) => l,
         Err(err) => {
             eprintln!("rabsd --cross-edge-coord-serve: bind edge {edge_bind}: {err}");
             return 1;
         }
     };
-    let worker_listener = match block_on_top_level(&runtime, TcpListener::bind(&worker_bind)) {
+    let worker_listener = match block_on_top_level(&runtime, TcpListener::bind(worker_bind.clone()))
+    {
         Ok(l) => l,
         Err(err) => {
             eprintln!("rabsd --cross-edge-coord-serve: bind worker {worker_bind}: {err}");
