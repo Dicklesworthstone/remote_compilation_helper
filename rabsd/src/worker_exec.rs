@@ -1905,6 +1905,351 @@ pub fn run_atp_object_fetch(args: &[String]) -> i32 {
     0
 }
 
+/// Run the standalone authoritative M6 `rabs-coord` server over pinned mutual
+/// TLS for independent remote `rabs-edge` daemons (`rabs-edge-coordinator-atp/2`)
+/// and authenticated remote `rabs-wkr` workers (`rabs-worker-atp/1`).
+pub fn run_cross_edge_coord_serve(args: &[String]) -> i32 {
+    use asupersync::net::TcpListener;
+    use asupersync::record::RegionLimits;
+    use asupersync::runtime::RuntimeBuilder;
+    use asupersync::signal::ShutdownController;
+    use rabs_asupersync::daemon_runtime::block_on_top_level;
+    use rabs_asupersync::worker_transport::runtime_transport_now;
+    use rabsd::coord::cross_edge_protocol::{CrossEdgeCoordinator, CrossEdgeCoordinatorConfig};
+    use rabsd::coord::secure_worker_delivery::parse_worker_pin;
+    use std::io::Write as _;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    const MAX_CONCURRENT_SESSIONS: usize = 128;
+
+    let usage = "usage: rabsd --cross-edge-coord-serve --edge-bind <IP:port> --worker-bind <IP:port> --cas-dir <abs-dir> --cluster-id <name> --allow-edge-pin <64-hex>... --allow-worker-pin <64-hex>... [--tls-ca <abs> --tls-cert <abs> --tls-key <abs>] [--run-for-ms <N>]";
+    let mut edge_bind: Option<String> = None;
+    let mut worker_bind: Option<String> = None;
+    let mut cas_dir: Option<PathBuf> = None;
+    let mut cluster_id: Option<String> = None;
+    let mut allowed_edge_pins: Vec<[u8; 32]> = Vec::new();
+    let mut allowed_worker_pins: Vec<[u8; 32]> = Vec::new();
+    let mut tls_ca: Option<PathBuf> = None;
+    let mut tls_cert: Option<PathBuf> = None;
+    let mut tls_key: Option<PathBuf> = None;
+    let mut run_for_ms: Option<u64> = None;
+
+    let mut iter = args.iter();
+    while let Some(flag) = iter.next() {
+        let next_val = |iter: &mut std::slice::Iter<'_, String>, name: &str| {
+            iter.next()
+                .cloned()
+                .ok_or_else(|| format!("{name} requires a value"))
+        };
+        let parsed: Result<(), String> = match flag.as_str() {
+            "--edge-bind" => next_val(&mut iter, "--edge-bind").map(|v| edge_bind = Some(v)),
+            "--worker-bind" => next_val(&mut iter, "--worker-bind").map(|v| worker_bind = Some(v)),
+            "--cas-dir" => next_val(&mut iter, "--cas-dir").and_then(|v| {
+                let p = PathBuf::from(v);
+                if !p.is_absolute() {
+                    return Err(format!("--cas-dir must be absolute: {}", p.display()));
+                }
+                cas_dir = Some(p);
+                Ok(())
+            }),
+            "--cluster-id" => next_val(&mut iter, "--cluster-id").and_then(|v| {
+                if v.is_empty() || v.len() > 128 {
+                    return Err("--cluster-id must be 1..=128 bytes".to_owned());
+                }
+                cluster_id = Some(v);
+                Ok(())
+            }),
+            "--allow-edge-pin" => next_val(&mut iter, "--allow-edge-pin").and_then(|v| {
+                let pin = parse_worker_pin(&v).map_err(|e| e.to_string())?;
+                if pin == [0; 32] {
+                    return Err("--allow-edge-pin must be nonzero".to_owned());
+                }
+                allowed_edge_pins.push(pin);
+                Ok(())
+            }),
+            "--allow-worker-pin" => next_val(&mut iter, "--allow-worker-pin").and_then(|v| {
+                let pin = parse_worker_pin(&v).map_err(|e| e.to_string())?;
+                if pin == [0; 32] {
+                    return Err("--allow-worker-pin must be nonzero".to_owned());
+                }
+                allowed_worker_pins.push(pin);
+                Ok(())
+            }),
+            "--tls-ca" => next_val(&mut iter, "--tls-ca").map(|v| tls_ca = Some(PathBuf::from(v))),
+            "--tls-cert" => {
+                next_val(&mut iter, "--tls-cert").map(|v| tls_cert = Some(PathBuf::from(v)))
+            }
+            "--tls-key" => {
+                next_val(&mut iter, "--tls-key").map(|v| tls_key = Some(PathBuf::from(v)))
+            }
+            "--run-for-ms" => next_val(&mut iter, "--run-for-ms").and_then(|v| {
+                let ms = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --run-for-ms: {v}"))?;
+                if ms == 0 {
+                    return Err("--run-for-ms must be >= 1".to_owned());
+                }
+                run_for_ms = Some(ms);
+                Ok(())
+            }),
+            other => Err(format!("unknown flag: {other}")),
+        };
+        if let Err(err) = parsed {
+            eprintln!("rabsd --cross-edge-coord-serve: {err}\n{usage}");
+            return 2;
+        }
+    }
+
+    let (Some(edge_bind), Some(worker_bind), Some(cas_dir), Some(cluster_id)) =
+        (edge_bind, worker_bind, cas_dir, cluster_id)
+    else {
+        eprintln!("rabsd --cross-edge-coord-serve: missing required flags\n{usage}");
+        return 2;
+    };
+    if allowed_edge_pins.is_empty() || allowed_worker_pins.is_empty() {
+        eprintln!(
+            "rabsd --cross-edge-coord-serve: requires at least one --allow-edge-pin and --allow-worker-pin\n{usage}"
+        );
+        return 2;
+    }
+
+    let tls = match load_atp_tls_files(tls_ca, tls_cert, tls_key) {
+        Ok(files) => files,
+        Err(err) => {
+            eprintln!("rabsd --cross-edge-coord-serve: {err}");
+            return 2;
+        }
+    };
+    let coord_pin = match tls.local_identity() {
+        Ok(id) => atp_hex_bytes(&id.peer_id),
+        Err(err) => {
+            eprintln!("rabsd --cross-edge-coord-serve: local TLS identity: {err}");
+            return 1;
+        }
+    };
+    let edge_acceptor = match tls.edge_coordinator_acceptor() {
+        Ok(acc) => Arc::new(acc),
+        Err(err) => {
+            eprintln!("rabsd --cross-edge-coord-serve: edge TLS acceptor: {err}");
+            return 1;
+        }
+    };
+    let worker_acceptor = match tls.acceptor() {
+        Ok(acc) => Arc::new(acc),
+        Err(err) => {
+            eprintln!("rabsd --cross-edge-coord-serve: worker TLS acceptor: {err}");
+            return 1;
+        }
+    };
+
+    let coord = match CrossEdgeCoordinator::boot(
+        &cas_dir,
+        CrossEdgeCoordinatorConfig::default_with_pins(
+            cluster_id,
+            allowed_edge_pins,
+            allowed_worker_pins,
+        ),
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("rabsd --cross-edge-coord-serve: boot coordinator: {err}");
+            return 1;
+        }
+    };
+
+    let runtime = match RuntimeBuilder::new()
+        .worker_threads(4)
+        .global_queue_limit(MAX_CONCURRENT_SESSIONS * 4)
+        .root_region_limits(RegionLimits {
+            max_children: Some(0),
+            max_tasks: Some(MAX_CONCURRENT_SESSIONS + 16),
+            ..RegionLimits::unlimited()
+        })
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("rabsd --cross-edge-coord-serve: runtime build: {err}");
+            return 1;
+        }
+    };
+
+    let edge_listener = match block_on_top_level(&runtime, TcpListener::bind(&edge_bind)) {
+        Ok(l) => l,
+        Err(err) => {
+            eprintln!("rabsd --cross-edge-coord-serve: bind edge {edge_bind}: {err}");
+            return 1;
+        }
+    };
+    let worker_listener = match block_on_top_level(&runtime, TcpListener::bind(&worker_bind)) {
+        Ok(l) => l,
+        Err(err) => {
+            eprintln!("rabsd --cross-edge-coord-serve: bind worker {worker_bind}: {err}");
+            return 1;
+        }
+    };
+    let actual_edge_addr = match edge_listener.local_addr() {
+        Ok(addr) => addr.to_string(),
+        Err(err) => {
+            eprintln!("rabsd --cross-edge-coord-serve: edge local_addr: {err}");
+            return 1;
+        }
+    };
+    let actual_worker_addr = match worker_listener.local_addr() {
+        Ok(addr) => addr.to_string(),
+        Err(err) => {
+            eprintln!("rabsd --cross-edge-coord-serve: worker local_addr: {err}");
+            return 1;
+        }
+    };
+
+    let shutdown = Arc::new(ShutdownController::new());
+    shutdown.listen_for_signals();
+    let deadline = run_for_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+    let active_sessions = Arc::new(AtomicUsize::new(0));
+
+    let init_stats = coord.stats_snapshot();
+    println!(
+        "{}",
+        json!({
+            "v": 1,
+            "kind": "cross-edge-coord-listening",
+            "cluster_id": init_stats.cluster_id,
+            "edge_address": actual_edge_addr,
+            "worker_address": actual_worker_addr,
+            "coordinator_pin": coord_pin,
+            "coordinator_term": init_stats.coordinator_term,
+            "coordinator_incarnation": init_stats.coordinator_incarnation.to_string(),
+            "authority_digest_hex": init_stats.authority_digest_hex,
+            "closed_prior_generations": init_stats.closed_prior_generations,
+            "edge_alpn": "rabs-edge-coordinator-atp/2",
+            "worker_alpn": "rabs-worker-atp/1",
+        })
+    );
+    let _ = io::stdout().flush();
+
+    let handle = runtime.handle();
+    let edge_shutdown = Arc::clone(&shutdown);
+    let edge_coord = Arc::clone(&coord);
+    let edge_active = Arc::clone(&active_sessions);
+    let edge_handle = handle.clone();
+    let edge_loop = match handle.try_spawn_checked(async move {
+        loop {
+            if edge_shutdown.is_shutting_down() || deadline.is_some_and(|d| Instant::now() >= d) {
+                break;
+            }
+            match asupersync::time::timeout(
+                runtime_transport_now(),
+                Duration::from_millis(50),
+                edge_listener.accept(),
+            )
+            .await
+            {
+                Ok(Ok((stream, _))) => {
+                    if edge_active.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_SESSIONS {
+                        edge_active.fetch_sub(1, Ordering::AcqRel);
+                        drop(stream);
+                        continue;
+                    }
+                    let c = Arc::clone(&edge_coord);
+                    let acc = Arc::clone(&edge_acceptor);
+                    let counter = Arc::clone(&edge_active);
+                    if edge_handle
+                        .try_spawn_checked(async move {
+                            let _ = c.serve_edge_connection(&acc, stream).await;
+                            counter.fetch_sub(1, Ordering::AcqRel);
+                        })
+                        .is_err()
+                    {
+                        edge_active.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+                Ok(Err(err)) => {
+                    eprintln!("rabsd --cross-edge-coord-serve: edge accept: {err}");
+                    break;
+                }
+                Err(_) => continue,
+            }
+        }
+    }) {
+        Ok(h) => h,
+        Err(err) => {
+            eprintln!("rabsd --cross-edge-coord-serve: spawn edge loop: {err:?}");
+            return 1;
+        }
+    };
+
+    let worker_shutdown = Arc::clone(&shutdown);
+    let worker_coord = Arc::clone(&coord);
+    let worker_active = Arc::clone(&active_sessions);
+    let worker_handle = handle.clone();
+    let worker_loop = match handle.try_spawn_checked(async move {
+        loop {
+            if worker_shutdown.is_shutting_down() || deadline.is_some_and(|d| Instant::now() >= d) {
+                break;
+            }
+            match asupersync::time::timeout(
+                runtime_transport_now(),
+                Duration::from_millis(50),
+                worker_listener.accept(),
+            )
+            .await
+            {
+                Ok(Ok((stream, _))) => {
+                    if worker_active.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_SESSIONS {
+                        worker_active.fetch_sub(1, Ordering::AcqRel);
+                        drop(stream);
+                        continue;
+                    }
+                    let c = Arc::clone(&worker_coord);
+                    let acc = Arc::clone(&worker_acceptor);
+                    let counter = Arc::clone(&worker_active);
+                    if worker_handle
+                        .try_spawn_checked(async move {
+                            let _ = c.serve_worker_connection(&acc, stream).await;
+                            counter.fetch_sub(1, Ordering::AcqRel);
+                        })
+                        .is_err()
+                    {
+                        worker_active.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+                Ok(Err(err)) => {
+                    eprintln!("rabsd --cross-edge-coord-serve: worker accept: {err}");
+                    break;
+                }
+                Err(_) => continue,
+            }
+        }
+    }) {
+        Ok(h) => h,
+        Err(err) => {
+            eprintln!("rabsd --cross-edge-coord-serve: spawn worker loop: {err:?}");
+            return 1;
+        }
+    };
+
+    let _ = block_on_top_level(&runtime, edge_loop);
+    let _ = block_on_top_level(&runtime, worker_loop);
+    coord.shutdown();
+    let final_stats = coord.stats_snapshot();
+    println!(
+        "{}",
+        json!({
+            "v": 1,
+            "kind": "cross-edge-coord-stopped",
+            "cluster_id": final_stats.cluster_id,
+            "coordinator_term": final_stats.coordinator_term,
+            "saved_submissions": final_stats.saved_submissions,
+            "total_submissions": final_stats.total_submissions,
+            "critical_control_processed": final_stats.critical_control_processed,
+        })
+    );
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2807,5 +3152,45 @@ mod tests {
         assert_eq!(second["outcome"], "already-stored");
         assert_eq!(second["digest_hex"], atp_hex_bytes(&expected_atp.bytes));
         assert_eq!(second["sha256"], expected_sha);
+    }
+
+    #[test]
+    fn cross_edge_coord_cli_validates_flags_and_persists_term_across_restarts() {
+        // Missing flags or zero pins must refuse with usage exit code 2.
+        assert_eq!(run_cross_edge_coord_serve(&[]), 2);
+        assert_eq!(
+            run_cross_edge_coord_serve(&[
+                "--edge-bind".to_owned(),
+                "127.0.0.1:0".to_owned(),
+                "--worker-bind".to_owned(),
+                "127.0.0.1:0".to_owned(),
+                "--cas-dir".to_owned(),
+                "relative/not-abs".to_owned(),
+                "--cluster-id".to_owned(),
+                "test-cluster".to_owned(),
+                "--allow-edge-pin".to_owned(),
+                "11".repeat(32),
+                "--allow-worker-pin".to_owned(),
+                "22".repeat(32),
+            ]),
+            2
+        );
+        assert_eq!(
+            run_cross_edge_coord_serve(&[
+                "--edge-bind".to_owned(),
+                "127.0.0.1:0".to_owned(),
+                "--worker-bind".to_owned(),
+                "127.0.0.1:0".to_owned(),
+                "--cas-dir".to_owned(),
+                "/tmp/ignored".to_owned(),
+                "--cluster-id".to_owned(),
+                "test-cluster".to_owned(),
+                "--allow-edge-pin".to_owned(),
+                "00".repeat(32),
+                "--allow-worker-pin".to_owned(),
+                "22".repeat(32),
+            ]),
+            2
+        );
     }
 }

@@ -755,6 +755,7 @@ fn main() {
                  BUILD LOCAL: rabsd --worker-build-loopback [--replay-diagnostics] [--resume] <127.0.0.1:port> <worker> <bundle> <delivery> <outputs>\n\
                  ATP OBJECT SERVE: rabsd --atp-object-serve --bind <IP:port> --cas-dir <abs-dir> --allow-pin <64-hex> [--seed-file <abs-path>...] [--max-sessions <N>]\n\
                  ATP OBJECT FETCH: rabsd --atp-object-fetch --connect <host:port> --server-pin <64-hex> --cas-dir <abs-dir> --digest <64-hex> --total-bytes <N> [--j027-probes <N>]\n\
+                 CROSS-EDGE COORD: rabsd --cross-edge-coord-serve --edge-bind <IP:port> --worker-bind <IP:port> --cas-dir <abs-dir> --cluster-id <name> --allow-edge-pin <64-hex>... --allow-worker-pin <64-hex>... [--run-for-ms <N>]\n\
                  Build paths are absolute. Successful builds install every verified artifact into a new output tree.\n\
                  --replay-diagnostics prints verified stdout/stderr on success or failure, with the JSON report on stderr.\n\
                  Repeating a complete build verifies local delivery and outputs without a worker; --resume never executes.\n\
@@ -958,6 +959,9 @@ fn main() {
         }
         Some("--atp-object-fetch") => {
             std::process::exit(worker_exec::run_atp_object_fetch(&args[1..]));
+        }
+        Some("--cross-edge-coord-serve") => {
+            std::process::exit(worker_exec::run_cross_edge_coord_serve(&args[1..]));
         }
         Some(
             "--job-build"

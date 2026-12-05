@@ -22,6 +22,7 @@ pub mod action_actor;
 pub mod atp_object_transfer;
 #[cfg(target_os = "linux")]
 pub mod canonical_local;
+pub mod cross_edge_protocol;
 pub mod target_lease;
 
 pub mod delivery_ack;
