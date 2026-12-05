@@ -625,37 +625,78 @@ impl<S: AsyncRead + AsyncWrite + Unpin> JsonAtpLineCodec<S> {
 // Wire encoding helpers for ActionDescriptor, AttemptAuthority, TypedDigest
 // ---------------------------------------------------------------------------
 
+fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, CrossEdgeError> {
+    if !hex.len().is_multiple_of(2) {
+        return Err(CrossEdgeError::Protocol(
+            "hex string must have even length".to_owned(),
+        ));
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    let nibble = |b: u8| -> Result<u8, CrossEdgeError> {
+        match b {
+            b'0'..=b'9' => Ok(b - b'0'),
+            b'a'..=b'f' => Ok(b - b'a' + 10),
+            b'A'..=b'F' => Ok(b - b'A' + 10),
+            _ => Err(CrossEdgeError::Protocol(format!(
+                "invalid hex digit byte 0x{b:02x}"
+            ))),
+        }
+    };
+    for pair in hex.as_bytes().chunks_exact(2) {
+        out.push((nibble(pair[0])? << 4) | nibble(pair[1])?);
+    }
+    Ok(out)
+}
+
 fn encode_action_class(class: ActionClass) -> &'static str {
     match class {
+        ActionClass::CargoWholeCommandBounded => "cargo-whole-command-bounded",
         ActionClass::RustcDependencyCompile => "rustc-dependency-compile",
         ActionClass::RustcWorkspaceCompile => "rustc-workspace-compile",
-        ActionClass::RustcProcMacroCompile => "rustc-proc-macro-compile",
-        ActionClass::CargoBuildScriptCompile => "cargo-build-script-compile",
-        ActionClass::CargoBuildScriptRun => "cargo-build-script-run",
-        ActionClass::Rustdoc => "rustdoc",
-        ActionClass::NativeArchive => "native-archive",
+        ActionClass::RustdocCompile => "rustdoc-compile",
+        ActionClass::Link => "link",
+        ActionClass::BuildScriptCompile => "build-script-compile",
+        ActionClass::BuildScriptRun => "build-script-run",
         ActionClass::NativeCompileC => "native-compile-c",
         ActionClass::NativeCompileCxx => "native-compile-cxx",
-        ActionClass::LinkFinalArtifact => "link-final-artifact",
-        ActionClass::TestBinaryCompile => "test-binary-compile",
-        ActionClass::TestExecution => "test-execution",
+        ActionClass::NativeArchive => "native-archive",
+        ActionClass::BindgenGeneration => "bindgen-generation",
+        ActionClass::CodeGeneratorRun => "code-generator-run",
+        ActionClass::NextestTestCase => "nextest-test-case",
+        ActionClass::TestBinaryBatch => "test-binary-batch",
+        ActionClass::DoctestCompile => "doctest-compile",
+        ActionClass::DoctestRun => "doctest-run",
+        ActionClass::ClippyCompile => "clippy-compile",
+        ActionClass::BenchmarkCompile => "benchmark-compile",
+        ActionClass::BenchmarkRun => "benchmark-run",
+        ActionClass::ToolchainProbe => "toolchain-probe",
+        ActionClass::WorkerProbe => "worker-probe",
     }
 }
 
 fn decode_action_class(raw: &str) -> Result<ActionClass, CrossEdgeError> {
     match raw {
+        "cargo-whole-command-bounded" => Ok(ActionClass::CargoWholeCommandBounded),
         "rustc-dependency-compile" => Ok(ActionClass::RustcDependencyCompile),
         "rustc-workspace-compile" => Ok(ActionClass::RustcWorkspaceCompile),
-        "rustc-proc-macro-compile" => Ok(ActionClass::RustcProcMacroCompile),
-        "cargo-build-script-compile" => Ok(ActionClass::CargoBuildScriptCompile),
-        "cargo-build-script-run" => Ok(ActionClass::CargoBuildScriptRun),
-        "rustdoc" => Ok(ActionClass::Rustdoc),
-        "native-archive" => Ok(ActionClass::NativeArchive),
+        "rustdoc-compile" => Ok(ActionClass::RustdocCompile),
+        "link" => Ok(ActionClass::Link),
+        "build-script-compile" => Ok(ActionClass::BuildScriptCompile),
+        "build-script-run" => Ok(ActionClass::BuildScriptRun),
         "native-compile-c" => Ok(ActionClass::NativeCompileC),
         "native-compile-cxx" => Ok(ActionClass::NativeCompileCxx),
-        "link-final-artifact" => Ok(ActionClass::LinkFinalArtifact),
-        "test-binary-compile" => Ok(ActionClass::TestBinaryCompile),
-        "test-execution" => Ok(ActionClass::TestExecution),
+        "native-archive" => Ok(ActionClass::NativeArchive),
+        "bindgen-generation" => Ok(ActionClass::BindgenGeneration),
+        "code-generator-run" => Ok(ActionClass::CodeGeneratorRun),
+        "nextest-test-case" => Ok(ActionClass::NextestTestCase),
+        "test-binary-batch" => Ok(ActionClass::TestBinaryBatch),
+        "doctest-compile" => Ok(ActionClass::DoctestCompile),
+        "doctest-run" => Ok(ActionClass::DoctestRun),
+        "clippy-compile" => Ok(ActionClass::ClippyCompile),
+        "benchmark-compile" => Ok(ActionClass::BenchmarkCompile),
+        "benchmark-run" => Ok(ActionClass::BenchmarkRun),
+        "toolchain-probe" => Ok(ActionClass::ToolchainProbe),
+        "worker-probe" => Ok(ActionClass::WorkerProbe),
         other => Err(CrossEdgeError::Protocol(format!(
             "unknown action_class {other:?}"
         ))),
@@ -664,21 +705,27 @@ fn decode_action_class(raw: &str) -> Result<ActionClass, CrossEdgeError> {
 
 fn encode_subscriber_kind(kind: SubscriberKind) -> &'static str {
     match kind {
+        SubscriberKind::ForegroundInteractive => "foreground-interactive",
         SubscriberKind::ForegroundAgent => "foreground-agent",
-        SubscriberKind::ForegroundHuman => "foreground-human",
-        SubscriberKind::Ci => "ci",
+        SubscriberKind::CiRequired => "ci-required",
         SubscriberKind::Speculative => "speculative",
         SubscriberKind::GitPrewarm => "git-prewarm",
+        SubscriberKind::VerificationAudit => "verification-audit",
+        SubscriberKind::DeterminismAudit => "determinism-audit",
+        SubscriberKind::AdministrativeRepair => "administrative-repair",
     }
 }
 
 fn decode_subscriber_kind(raw: Option<&str>) -> Result<SubscriberKind, CrossEdgeError> {
     match raw {
         None | Some("foreground-agent") => Ok(SubscriberKind::ForegroundAgent),
-        Some("foreground-human") => Ok(SubscriberKind::ForegroundHuman),
-        Some("ci") => Ok(SubscriberKind::Ci),
+        Some("foreground-interactive") => Ok(SubscriberKind::ForegroundInteractive),
+        Some("ci-required") => Ok(SubscriberKind::CiRequired),
         Some("speculative") => Ok(SubscriberKind::Speculative),
         Some("git-prewarm") => Ok(SubscriberKind::GitPrewarm),
+        Some("verification-audit") => Ok(SubscriberKind::VerificationAudit),
+        Some("determinism-audit") => Ok(SubscriberKind::DeterminismAudit),
+        Some("administrative-repair") => Ok(SubscriberKind::AdministrativeRepair),
         Some(other) => Err(CrossEdgeError::Protocol(format!(
             "unknown subscriber_kind {other:?}"
         ))),
@@ -686,9 +733,7 @@ fn decode_subscriber_kind(raw: Option<&str>) -> Result<SubscriberKind, CrossEdge
 }
 
 fn decode_digest_32(hex_str: &str, domain: &'static str) -> Result<TypedDigest, CrossEdgeError> {
-    let raw = decode_hex(hex_str).map_err(|err| {
-        CrossEdgeError::Protocol(format!("invalid digest hex for {domain}: {err}"))
-    })?;
+    let raw = decode_hex_bytes(hex_str)?;
     let bytes: [u8; 32] = raw.try_into().map_err(|_| {
         CrossEdgeError::Protocol(format!("digest for {domain} must be exactly 32 bytes"))
     })?;
@@ -809,9 +854,9 @@ fn decode_attempt_authority_json(val: &Value) -> Result<AttemptAuthority, CrossE
         .ok_or_else(|| CrossEdgeError::Protocol("authority missing action_key_hex".to_owned()))?;
     let action_key = decode_digest_32(action_key_hex, DOMAIN_ACTION_KEY)?;
     let generation_id = decode_u128_field(val, "generation_id")?;
-    let generation_ordinal = val["generation_ordinal"].as_u64().ok_or_else(|| {
-        CrossEdgeError::Protocol("authority missing generation_ordinal".to_owned())
-    })?;
+    let per_key_ordinal = val["per_key_ordinal"]
+        .as_u64()
+        .ok_or_else(|| CrossEdgeError::Protocol("authority missing per_key_ordinal".to_owned()))?;
     let gen_auth_hex = val["generation_authority_digest_hex"]
         .as_str()
         .ok_or_else(|| {
@@ -842,7 +887,7 @@ fn decode_attempt_authority_json(val: &Value) -> Result<AttemptAuthority, CrossE
         action_key,
         action_generation: ActionGeneration {
             generation_id: ActionGenerationId(generation_id),
-            generation_ordinal,
+            per_key_ordinal,
             created_under_authority_digest,
         },
         attempt_id: AttemptId(attempt_id),
@@ -898,18 +943,14 @@ fn decode_outputs_json(val: &Value) -> Result<Vec<VerifiedArtifact>, CrossEdgeEr
         let bytes_hex = item["bytes_hex"]
             .as_str()
             .ok_or_else(|| CrossEdgeError::Protocol("output missing bytes_hex".to_owned()))?;
-        let bytes = decode_hex(bytes_hex).map_err(|err| {
-            CrossEdgeError::Protocol(format!(
-                "invalid output bytes_hex for {virtual_path}: {err}"
-            ))
-        })?;
+        let bytes = decode_hex_bytes(bytes_hex)?;
         if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_INLINE_ARTIFACT_BYTES {
             return Err(CrossEdgeError::Protocol(format!(
                 "inline artifact {virtual_path} exceeds MAX_INLINE_ARTIFACT_BYTES"
             )));
         }
         let computed = digest_set(&bytes, DigestRequest::default(), None)
-            .map_err(|err| CrossEdgeError::Protocol(format!("digest output: {err}")))?
+            .map_err(|err| CrossEdgeError::Protocol(format!("digest output: {err:?}")))?
             .atp_content_id;
         let computed_hex = encode_hex(&computed.bytes);
         if computed_hex != content_digest_hex {
@@ -1232,7 +1273,7 @@ impl CrossEdgeCoordinator {
                 registry,
                 edges: BTreeMap::new(),
                 workers: BTreeMap::new(),
-                flights: BTreeMap::new(),
+                flights: HashMap::new(),
                 pending_dispatches: VecDeque::new(),
                 handoff_seq: 1,
                 next_session_id: 1,
@@ -1861,7 +1902,7 @@ impl CrossEdgeCoordinator {
                 }
                 flight.actor.join(join_request, 1, 0);
                 flight.subscribers.insert(
-                    operation_id,
+                    operation_id.0,
                     EdgeSubscriberBinding {
                         edge_id: edge_id.to_owned(),
                         exposure,
@@ -1952,7 +1993,7 @@ impl CrossEdgeCoordinator {
 
                 let mut subscribers = BTreeMap::new();
                 subscribers.insert(
-                    operation_id,
+                    operation_id.0,
                     EdgeSubscriberBinding {
                         edge_id: edge_id.to_owned(),
                         exposure,
@@ -2105,7 +2146,7 @@ impl CrossEdgeCoordinator {
             };
 
             if let Some(flight) = guard.flights.get(&action_key)
-                && let Some(sub) = flight.subscribers.get(&operation_id)
+                && let Some(sub) = flight.subscribers.get(&operation_id.0)
                 && sub.edge_id == edge_id
             {
                 (Some(Arc::clone(&sub.waiter)), authority.term)
@@ -2279,7 +2320,7 @@ impl CrossEdgeCoordinator {
         };
 
         // Ensure edge A cannot cancel edge B's subscriber operation!
-        if let Some(sub) = flight.subscribers.get(&operation_id)
+        if let Some(sub) = flight.subscribers.get(&operation_id.0)
             && sub.edge_id != edge_id
         {
             return json!({
@@ -2291,7 +2332,7 @@ impl CrossEdgeCoordinator {
 
         let active_gen_id = flight.actor.active_generation().map(|g| g.generation_id.0);
         let receipt = flight.actor.cancel_subscriber(operation_id);
-        if let Some(removed) = flight.subscribers.remove(&operation_id) {
+        if let Some(removed) = flight.subscribers.remove(&operation_id.0) {
             removed.waiter.resolve(ActionDeliveryOutcome::Cancelled);
         }
         let remaining_subscribers = flight.subscribers.len();
@@ -2308,7 +2349,8 @@ impl CrossEdgeCoordinator {
         let receipt_label = match receipt {
             CancelReceipt::UnknownSubscriber => "unknown-subscriber",
             CancelReceipt::InterestDecremented { .. } => "interest-decremented",
-            CancelReceipt::Detached => "detached",
+            CancelReceipt::SharedWorkContinues { .. } => "detached",
+            CancelReceipt::LastInterestFinishedForCache => "last-interest-finished-for-cache",
             CancelReceipt::LastInterestCancelledGeneration => {
                 // Drain worker and durably tombstone the generation + release lease!
                 if let Some(active) = flight.active_attempt.as_mut()
@@ -3154,16 +3196,14 @@ impl CrossEdgeCoordinator {
             sender: worker_offer.worker_peer_id.clone(),
             destination: PeerId("coordinator".to_owned()),
             durable_identity: Some(DurableWireIdentity {
-                operation_id: BuildOperationId(1),
-                action_generation: ActionGenerationId(1),
-                attempt_id: AttemptId(1),
-                execution_lease_id: ExecutionLeaseId(1),
-                worker_boot_generation: Some(worker_offer.boot_generation),
-                worker_incarnation_id: Some(worker_offer.incarnation),
+                operation: BuildOperationId(1),
+                generation: ActionGenerationId(1),
+                attempt: AttemptId(1),
+                lease: ExecutionLeaseId(1),
             }),
             subscriber_id: None,
             idempotency_key: u128::from(sequence),
-            sequence_domain: SequenceDomain::ActionLifecycle.as_str().to_owned(),
+            sequence_domain: "action-lifecycle".to_owned(),
             sequence,
             payload_length: payload_len,
             collection_counts: Vec::new(),
@@ -4272,7 +4312,7 @@ pub fn make_verified_artifact(
     bytes: Vec<u8>,
 ) -> Result<VerifiedArtifact, CrossEdgeError> {
     let digest = digest_set(&bytes, DigestRequest::default(), None)
-        .map_err(|err| CrossEdgeError::Protocol(format!("digest artifact: {err}")))?
+        .map_err(|err| CrossEdgeError::Protocol(format!("digest artifact: {err:?}")))?
         .atp_content_id;
     Ok(VerifiedArtifact {
         virtual_path: virtual_path.into(),
@@ -4427,7 +4467,7 @@ mod tests {
     }
 
     async fn spawn_coordinator_listeners(
-        rt: &asupersync::runtime::Runtime,
+        handle: &asupersync::runtime::RuntimeHandle,
         coord: Arc<CrossEdgeCoordinator>,
         coord_tls: &TlsFiles,
     ) -> (String, String, Arc<std::sync::atomic::AtomicBool>) {
@@ -4449,7 +4489,6 @@ mod tests {
 
         let edge_stop = Arc::clone(&stop);
         let edge_coord = Arc::clone(&coord);
-        let handle = rt.handle();
         let handle_for_edges = handle.clone();
         handle.spawn(async move {
             loop {
@@ -4527,7 +4566,7 @@ mod tests {
             assert_eq!(coord.authority().unwrap().term, 1);
 
             let (edge_addr, worker_addr, stop) =
-                spawn_coordinator_listeners(&rt, Arc::clone(&coord), &bundle.coord_tls).await;
+                spawn_coordinator_listeners(&handle, Arc::clone(&coord), &bundle.coord_tls).await;
 
             // Connect 2 independent authenticated mTLS workers (`worker-1`, `worker-2`)
             // and gate worker completion with a barrier so BOTH edges are guaranteed
@@ -4753,7 +4792,7 @@ mod tests {
             )
             .expect("boot coordinator");
             let (edge_addr, worker_addr, stop) =
-                spawn_coordinator_listeners(&rt, Arc::clone(&coord), &bundle.coord_tls).await;
+                spawn_coordinator_listeners(&handle, Arc::clone(&coord), &bundle.coord_tls).await;
 
             // Scenario 1: Edge A cancels while Edge B remains subscribed ->
             // worker MUST NOT receive Cancel and MUST complete cleanly for Edge B!
@@ -5006,7 +5045,7 @@ mod tests {
             assert_eq!(coord1.closed_prior_generations(), 0);
 
             let (edge_addr_1, worker_addr_1, stop_1) =
-                spawn_coordinator_listeners(&rt, Arc::clone(&coord1), &bundle.coord_tls).await;
+                spawn_coordinator_listeners(&handle, Arc::clone(&coord1), &bundle.coord_tls).await;
 
             // Connect worker-1 under Term 1 and capture its dispatched Term-1 AttemptAuthority
             // WITHOUT committing it yet (simulating an in-flight worker across a coordinator crash!).
@@ -5200,7 +5239,7 @@ mod tests {
             );
 
             let (edge_addr_2, worker_addr_2, stop_2) =
-                spawn_coordinator_listeners(&rt, Arc::clone(&coord2), &bundle.coord_tls).await;
+                spawn_coordinator_listeners(&handle, Arc::clone(&coord2), &bundle.coord_tls).await;
 
             // 1. Stale worker-1 reconnects to Term 2 coordinator (boot_gen 2) and
             //    attempts to offer its stale Term-1 prepared result -> MUST be refused
