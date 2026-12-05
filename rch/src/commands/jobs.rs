@@ -31,6 +31,15 @@ pub enum JobsAction {
         /// Daemon build id, as listed by `rch --json queue`
         build_id: u64,
     },
+    /// Preview reclaimable terminal job history; pass --apply to remove it
+    Prune {
+        /// Minimum heartbeat age, as a positive integer with s, m, h or d
+        #[arg(long, default_value = "24h", value_parser = parse_prune_age)]
+        older_than: std::time::Duration,
+        /// Remove only acknowledged terminal journals whose evidence is released
+        #[arg(long)]
+        apply: bool,
+    },
     /// Reconcile completion and retrieve outstanding outputs; never replay
     Recover {
         wrapper_id: String,
@@ -51,6 +60,32 @@ pub enum JobsAction {
         )]
         daemon_local_only: bool,
     },
+}
+
+fn parse_prune_age(value: &str) -> std::result::Result<std::time::Duration, String> {
+    let invalid =
+        || "expected a positive integer duration with s, m, h or d (for example 24h)".to_owned();
+    let (number, seconds_per_unit) = if let Some(number) = value.strip_suffix('s') {
+        (number, 1)
+    } else if let Some(number) = value.strip_suffix('m') {
+        (number, 60)
+    } else if let Some(number) = value.strip_suffix('h') {
+        (number, 60 * 60)
+    } else if let Some(number) = value.strip_suffix('d') {
+        (number, 24 * 60 * 60)
+    } else {
+        return Err(invalid());
+    };
+    if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    let seconds = number
+        .parse::<u64>()
+        .ok()
+        .and_then(|amount| amount.checked_mul(seconds_per_unit))
+        .filter(|seconds| *seconds > 0 && seconds.checked_mul(1000).is_some())
+        .ok_or_else(invalid)?;
+    Ok(std::time::Duration::from_secs(seconds))
 }
 
 pub async fn run(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()> {
@@ -759,6 +794,40 @@ fn parse_forget_response(response: &str) -> Result<Value> {
 }
 
 #[cfg(unix)]
+async fn prune_jobs(older_than: Duration, apply: bool, ctx: &OutputContext) -> Result<()> {
+    let report = tokio::task::spawn_blocking(move || {
+        rch_common::job_identity::journal::prune_job_leases(
+            &default_job_lease_directory(),
+            older_than,
+            apply,
+        )
+    })
+    .await
+    .context("job history prune task failed")??;
+    let complete = report.errors.is_empty();
+    let report = serde_json::to_value(report).context("encode job history prune report")?;
+    emit(
+        ctx,
+        &json!({
+            "apply": apply,
+            "older_than_secs": older_than.as_secs(),
+            "complete": complete,
+            "report": report,
+        }),
+    )?;
+    if !complete {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "[RCH] job history prune is incomplete; entries with errors were retained; inspect report.errors"
+        );
+        // The report is already delivered; do not append another JSON document.
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()> {
     use crate::hook::DurableLeaseWriter;
     let Some(action) = action else {
@@ -780,6 +849,7 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
     };
     let (wrapper_id, recover, cancel, timeout, cargo_json, local_only) = match action {
         JobsAction::Forget { build_id } => return forget_build(build_id, ctx).await,
+        JobsAction::Prune { older_than, apply } => return prune_jobs(older_than, apply, ctx).await,
         JobsAction::Attach {
             wrapper_id,
             timeout_secs,
@@ -1280,6 +1350,29 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use std::os::fd::AsFd;
+
+    #[test]
+    fn prune_age_requires_a_positive_bounded_duration_with_explicit_units() {
+        for (value, seconds) in [("1s", 1), ("15m", 900), ("24h", 86_400), ("7d", 604_800)] {
+            assert_eq!(parse_prune_age(value).unwrap().as_secs(), seconds);
+        }
+        for value in [
+            "",
+            "1",
+            "0s",
+            "-1h",
+            "+1h",
+            "1.5h",
+            "1h30m",
+            "1w",
+            " 1h",
+            "1h ",
+            "18446744073709551615s",
+            "18446744073709551615d",
+        ] {
+            assert!(parse_prune_age(value).is_err(), "accepted {value:?}");
+        }
+    }
 
     #[cfg(unix)]
     #[test]

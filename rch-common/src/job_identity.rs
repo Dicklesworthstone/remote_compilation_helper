@@ -62,13 +62,14 @@ pub mod journal {
     use anyhow::{Context, Result, ensure};
     use rustix::fs::{Mode, OFlags};
     use serde::Serialize;
-    use std::ffi::{CStr, CString};
+    use std::ffi::{CStr, CString, OsStr, OsString};
     use std::fs::{File, Metadata};
     use std::io::{Read, Write};
     use std::os::fd::{AsFd, BorrowedFd};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
 
     const READ_FLAGS: OFlags = OFlags::RDONLY
         .union(OFlags::CLOEXEC)
@@ -77,15 +78,18 @@ pub mod journal {
         .union(OFlags::NOCTTY);
 
     fn open_directory(parent: &Path) -> Result<File> {
-        Ok(File::from(rustix::fs::open(
-            parent,
-            OFlags::RDONLY
-                | OFlags::DIRECTORY
-                | OFlags::CLOEXEC
-                | OFlags::NOFOLLOW
-                | OFlags::NONBLOCK,
-            Mode::empty(),
-        )?))
+        Ok(File::from(
+            rustix::fs::open(
+                parent,
+                OFlags::RDONLY
+                    | OFlags::DIRECTORY
+                    | OFlags::CLOEXEC
+                    | OFlags::NOFOLLOW
+                    | OFlags::NONBLOCK,
+                Mode::empty(),
+            )
+            .map_err(std::io::Error::from)?,
+        ))
     }
 
     fn verify_directory(directory: &File, parent: &Path) -> Result<()> {
@@ -99,12 +103,10 @@ pub mod journal {
     }
 
     fn read_regular_at(directory: BorrowedFd<'_>, name: &CStr) -> Result<(File, Vec<u8>)> {
-        let mut file = File::from(rustix::fs::openat(
-            directory,
-            name,
-            READ_FLAGS,
-            Mode::empty(),
-        )?);
+        let mut file = File::from(
+            rustix::fs::openat(directory, name, READ_FLAGS, Mode::empty())
+                .map_err(std::io::Error::from)?,
+        );
         ensure!(file.metadata()?.is_file(), "journal is not a regular file");
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)
@@ -124,6 +126,303 @@ pub mod journal {
         let (_, bytes) = read_regular_at(directory.as_fd(), &name)?;
         verify_directory(&directory, parent)?;
         Ok(bytes)
+    }
+
+    /// A single directory binding for a complete lease census. Opening the
+    /// same parent for every historical journal makes restart admission spend
+    /// its deadline on redundant filesystem work. Reads here stay relative to
+    /// one held descriptor; callers must `verify` before trusting the census.
+    pub struct JobLeaseDirectory {
+        directory: File,
+        parent: PathBuf,
+    }
+
+    impl JobLeaseDirectory {
+        pub fn open(parent: &Path) -> Result<Self> {
+            Self::from_directory(open_directory(parent)?, parent)
+        }
+
+        /// Absence is conclusive only at the initial open. Once a directory
+        /// has been held, its disappearance is a namespace failure, never an
+        /// empty census (even when verification fails with `NotFound`).
+        pub fn open_if_exists(parent: &Path) -> Result<Option<Self>> {
+            let directory = match open_directory(parent) {
+                Ok(directory) => directory,
+                Err(error) if journal_not_found(&error) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            Self::from_directory(directory, parent).map(Some)
+        }
+
+        fn from_directory(directory: File, parent: &Path) -> Result<Self> {
+            let directory = Self {
+                directory,
+                parent: parent.to_owned(),
+            };
+            directory.verify()?;
+            Ok(directory)
+        }
+
+        /// Only direct child names are accepted. Symlinks and special files
+        /// are rejected by the same nonblocking reader as single-lease reads.
+        pub fn read_lease_bytes(&self, name: &OsStr) -> Result<Vec<u8>> {
+            ensure!(
+                Path::new(name).file_name() == Some(name),
+                "lease census requires a direct child name"
+            );
+            let name = CString::new(name.as_bytes())?;
+            read_regular_at(self.directory.as_fd(), &name).map(|(_, bytes)| bytes)
+        }
+
+        /// Enumerate the same directory descriptor used to read journals. A
+        /// separate path-based `read_dir` could race directory replacement and
+        /// enumerate one inode while inspecting another, missing live leases.
+        pub fn entries(&self) -> Result<impl Iterator<Item = std::io::Result<OsString>>> {
+            let mut entries =
+                rustix::fs::Dir::read_from(&self.directory).map_err(std::io::Error::from)?;
+            Ok(std::iter::from_fn(move || {
+                loop {
+                    match entries.read()? {
+                        Ok(entry) => {
+                            let name = entry.file_name().to_bytes();
+                            if name != b"." && name != b".." {
+                                return Some(Ok(OsStr::from_bytes(name).to_owned()));
+                            }
+                        }
+                        Err(error) => return Some(Err(std::io::Error::from(error))),
+                    }
+                }
+            }))
+        }
+
+        pub fn verify(&self) -> Result<()> {
+            verify_directory(&self.directory, &self.parent)
+        }
+
+        /// A candidate read from this census cannot authorize a mutation in a
+        /// replacement directory opened by a later gate acquisition.
+        pub fn verify_gate(&self, gate: &JobJournalGate) -> Result<()> {
+            self.verify()?;
+            gate.verify()?;
+            let observed = self.directory.metadata()?;
+            let owned = gate.directory().metadata()?;
+            ensure!(
+                observed.dev() == owned.dev() && observed.ino() == owned.ino(),
+                "job journal gate does not own the inspected lease directory"
+            );
+            Ok(())
+        }
+    }
+
+    /// Scheduling release does not release recovery evidence. Only terminal,
+    /// acknowledged history without a recipe, or with an exact final custody
+    /// release, can be reclaimed. Dead/unacknowledged wrappers remain inputs to
+    /// settlement even when they no longer block a restart.
+    pub fn lease_reap_candidate(
+        path: &Path,
+        lease: &DurableJobLease,
+        now_unix_ms: u64,
+        retention_ms: u64,
+    ) -> bool {
+        let wrapper = &lease.identity.local_wrapper_id;
+        lease.schema_version == 1
+            && canonical_wrapper(wrapper)
+            && path
+                .extension()
+                .is_some_and(|extension| extension == "json")
+            && path.file_stem().and_then(|stem| stem.to_str()) == Some(wrapper.as_str())
+            && lease.state.is_terminal()
+            && lease.terminal_acknowledged
+            && match (&lease.recovery, &lease.custody_release) {
+                (None, None) => true,
+                (Some(_), Some(release)) => release.validate_for(lease).is_ok(),
+                _ => false,
+            }
+            && now_unix_ms
+                .checked_sub(lease.heartbeat_unix_ms)
+                .is_some_and(|age| age >= retention_ms)
+    }
+
+    /// Serde's forward-compatible reader ignores unknown fields. That is useful
+    /// for observation, but cannot authorize throwing away unmodeled custody,
+    /// including on a journal that appears to have no recovery recipe.
+    pub fn lease_bytes_fully_modeled(bytes: &[u8], lease: &DurableJobLease) -> bool {
+        match (
+            serde_json::from_slice::<serde_json::Value>(bytes),
+            serde_json::to_value(lease),
+        ) {
+            (Ok(original), Ok(modeled)) => original == modeled,
+            _ => false,
+        }
+    }
+
+    #[derive(Debug, Default, Serialize)]
+    pub struct JobLeasePruneReport {
+        pub entries_scanned: usize,
+        pub leases_scanned: usize,
+        /// Candidates observed before taking a gate; apply always revalidates.
+        pub candidates: Vec<String>,
+        pub reclaimed: Vec<String>,
+        /// Ineligible, busy, changed, or unreadable journals left in place.
+        pub retained: usize,
+        pub busy: usize,
+        pub changed: usize,
+        pub errors: Vec<JobLeasePruneError>,
+    }
+
+    #[derive(Debug, Serialize)]
+    pub struct JobLeasePruneError {
+        pub path: String,
+        /// Preserve the exact name when a lossy display path is insufficient.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub path_bytes: Option<Vec<u8>>,
+        pub error: String,
+    }
+
+    /// Preview or reclaim disposable job history without contacting a daemon.
+    /// Preview is strictly read-only, including when no recovery gate exists.
+    /// Apply owns the persistent gate and rereads each candidate before using
+    /// exact payload receipts and inode/byte checks. Lock files, predecessors,
+    /// unreleased sidecars and worker/caller paths are never age-pruned.
+    pub fn prune_job_leases(
+        lease_dir: &Path,
+        older_than: Duration,
+        apply: bool,
+    ) -> Result<JobLeasePruneReport> {
+        prune_job_leases_with(lease_dir, older_than, apply, |_| Ok(()))
+    }
+
+    fn prune_job_leases_with(
+        lease_dir: &Path,
+        older_than: Duration,
+        apply: bool,
+        mut before_apply: impl FnMut(&Path) -> Result<()>,
+    ) -> Result<JobLeasePruneReport> {
+        let retention_ms = u64::try_from(older_than.as_millis())
+            .context("lease retention duration is too large")?;
+        ensure!(
+            retention_ms > 0,
+            "lease retention must be at least one millisecond"
+        );
+        let directory = match JobLeaseDirectory::open_if_exists(lease_dir) {
+            Ok(Some(directory)) => directory,
+            Ok(None) => {
+                return Ok(JobLeasePruneReport::default());
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("cannot inspect {}", lease_dir.display()));
+            }
+        };
+        let mut report = JobLeasePruneReport::default();
+        let mut journals = Vec::new();
+        // Finish enumeration before mutation: removing entries while walking
+        // the directory can otherwise skip history on some filesystems.
+        for name in directory.entries()? {
+            let name = name.with_context(|| format!("cannot enumerate {}", lease_dir.display()))?;
+            report.entries_scanned += 1;
+            if Path::new(&name)
+                .extension()
+                .is_some_and(|extension| extension == "json")
+            {
+                journals.push(name);
+            }
+        }
+        directory.verify()?;
+        let now_unix_ms = u64::try_from(chrono::Utc::now().timestamp_millis())
+            .context("system time is before the Unix epoch")?;
+        for name in journals {
+            let path = lease_dir.join(&name);
+            report.leases_scanned += 1;
+            let outcome = (|| -> Result<()> {
+                let bytes = match directory.read_lease_bytes(&name) {
+                    Ok(bytes) => bytes,
+                    Err(error) if journal_not_found(&error) => {
+                        directory.verify()?;
+                        report.changed += 1;
+                        report.retained += 1;
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error),
+                };
+                let lease: DurableJobLease = serde_json::from_slice(&bytes)?;
+                if !lease_reap_candidate(&path, &lease, now_unix_ms, retention_ms)
+                    || !lease_bytes_fully_modeled(&bytes, &lease)
+                {
+                    report.retained += 1;
+                    return Ok(());
+                }
+                report
+                    .candidates
+                    .push(lease.identity.local_wrapper_id.clone());
+                if !apply {
+                    return Ok(());
+                }
+                before_apply(&path)?;
+                directory.verify()?;
+                let Some(gate) = JobJournalGate::try_acquire(&path)? else {
+                    report.busy += 1;
+                    report.retained += 1;
+                    return Ok(());
+                };
+                directory.verify_gate(&gate)?;
+                let (snapshot, current_bytes) = match gate.read_snapshot() {
+                    Ok(snapshot) => snapshot,
+                    Err(error) if journal_not_found(&error) => {
+                        gate.verify()?;
+                        report.changed += 1;
+                        report.retained += 1;
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error),
+                };
+                let current: DurableJobLease = serde_json::from_slice(&current_bytes)?;
+                if current_bytes != bytes
+                    || !lease_reap_candidate(&path, &current, now_unix_ms, retention_ms)
+                    || !lease_bytes_fully_modeled(&current_bytes, &current)
+                {
+                    report.changed += 1;
+                    report.retained += 1;
+                    return Ok(());
+                }
+                if current.custody_release.is_some() {
+                    ensure!(
+                        gate.remove_released_payloads_if_unchanged(&snapshot, &current_bytes)?,
+                        "released payload cleanup is incomplete; journal retained"
+                    );
+                }
+                ensure!(
+                    gate.remove_journal_if_unchanged(&snapshot, &current_bytes)?,
+                    "journal removal failed; retry reclamation"
+                );
+                report.reclaimed.push(current.identity.local_wrapper_id);
+                Ok(())
+            })();
+            if let Err(error) = outcome {
+                report.retained += 1;
+                report.errors.push(JobLeasePruneError {
+                    path: path.to_string_lossy().into_owned(),
+                    path_bytes: path
+                        .to_str()
+                        .is_none()
+                        .then(|| path.as_os_str().as_bytes().to_vec()),
+                    error: format!("{error:#}"),
+                });
+            }
+        }
+        directory.verify()?;
+        report.candidates.sort();
+        report.reclaimed.sort();
+        report
+            .errors
+            .sort_by(|left, right| left.path.cmp(&right.path));
+        Ok(report)
+    }
+
+    fn journal_not_found(error: &anyhow::Error) -> bool {
+        error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
     }
 
     /// A retained journal is evidence of an earlier observation, never the
@@ -546,10 +845,7 @@ pub mod journal {
                     );
                     file
                 }
-                Err(error)
-                    if error.downcast_ref::<rustix::io::Errno>()
-                        == Some(&rustix::io::Errno::NOENT) =>
-                {
+                Err(error) if journal_not_found(&error) => {
                     // A failed write must not occupy the stable content-bound
                     // name. Keep its partial temporary and the current journal
                     // so a later retry can publish a new complete snapshot.
@@ -987,6 +1283,270 @@ pub mod journal {
                     .map(|payload| self.path.parent().unwrap().join(&payload.name))
                     .collect()
             }
+        }
+
+        fn prunable_history(directory: &Path) -> (DurableJobLease, PathBuf) {
+            let mut lease = DurableJobLease::new(
+                super::super::JobIdentity::new_local(),
+                std::process::id(),
+                None,
+                None,
+                1,
+                true,
+                false,
+                "blake3:disposable-history".into(),
+            );
+            lease.acknowledge_terminal(1);
+            let path = directory.join(format!("{}.json", lease.identity.local_wrapper_id));
+            write_private(&path, &serde_json::to_vec(&lease).unwrap());
+            (lease, path)
+        }
+
+        #[test]
+        fn prune_preview_never_creates_gates_or_discards_unknown_custody() {
+            let root = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let (eligible, eligible_path) = prunable_history(root.path());
+            let (retained, retained_path) = prunable_history(root.path());
+            let mut value = serde_json::to_value(retained).unwrap();
+            value["future_custody"] = serde_json::json!({"pending_delivery": true});
+            let retained_bytes = serde_json::to_vec(&value).unwrap();
+            std::fs::write(&retained_path, &retained_bytes).unwrap();
+
+            let report = prune_job_leases(root.path(), Duration::from_secs(3600), false).unwrap();
+            assert_eq!(report.entries_scanned, 2);
+            assert_eq!(report.leases_scanned, 2);
+            assert_eq!(
+                report.candidates,
+                [eligible.identity.local_wrapper_id.clone()]
+            );
+            assert!(report.reclaimed.is_empty());
+            assert_eq!(report.retained, 1);
+            assert!(report.errors.is_empty());
+            assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);
+            assert_eq!(
+                std::fs::read(&eligible_path).unwrap(),
+                serde_json::to_vec(&eligible).unwrap()
+            );
+            assert_eq!(std::fs::read(&retained_path).unwrap(), retained_bytes);
+
+            let applied = prune_job_leases(root.path(), Duration::from_secs(3600), true).unwrap();
+            assert_eq!(applied.reclaimed, [eligible.identity.local_wrapper_id]);
+            assert_eq!(std::fs::read(&retained_path).unwrap(), retained_bytes);
+            assert!(!retained_path.with_extension("recovery.lock").exists());
+        }
+
+        #[test]
+        fn prune_revalidates_refreshed_unknown_and_missing_candidates() {
+            for change in ["heartbeat", "unknown-fields", "missing"] {
+                let root = tempfile::Builder::new()
+                    .disable_cleanup(true)
+                    .tempdir()
+                    .unwrap();
+                let (mut lease, path) = prunable_history(root.path());
+                let saved = root.path().join("retained-before-prune");
+                let report = prune_job_leases_with(
+                    root.path(),
+                    Duration::from_secs(3600),
+                    true,
+                    |candidate| {
+                        assert_eq!(candidate, path);
+                        match change {
+                            "heartbeat" => {
+                                lease.state = super::super::JobLifecycleState::Running;
+                                lease.terminal_acknowledged = false;
+                                lease.heartbeat_unix_ms = u64::MAX;
+                                std::fs::write(candidate, serde_json::to_vec(&lease)?)?;
+                            }
+                            "unknown-fields" => {
+                                let mut value = serde_json::to_value(&lease)?;
+                                value["future_custody"] = serde_json::json!({"pending": true});
+                                std::fs::write(candidate, serde_json::to_vec(&value)?)?;
+                            }
+                            "missing" => std::fs::rename(candidate, &saved)?,
+                            _ => unreachable!(),
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert_eq!(report.candidates.len(), 1, "{change}");
+                assert!(report.reclaimed.is_empty(), "{change}");
+                assert_eq!(report.changed, 1, "{change}");
+                assert_eq!(report.retained, 1, "{change}");
+                assert!(report.errors.is_empty(), "{change}: {:?}", report.errors);
+                assert!(if change == "missing" {
+                    saved.is_file()
+                } else {
+                    path.is_file()
+                });
+            }
+        }
+
+        #[test]
+        fn prune_defers_busy_ownership_and_keeps_the_same_gate_inode() {
+            let root = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let (lease, path) = prunable_history(root.path());
+            let gate = JobJournalGate::try_acquire(&path).unwrap().unwrap();
+            let gate_path = path.with_extension("recovery.lock");
+            let inode = gate.lock_metadata().unwrap().ino();
+            let busy = prune_job_leases(root.path(), Duration::from_secs(3600), true).unwrap();
+            assert_eq!(busy.busy, 1);
+            assert!(busy.reclaimed.is_empty());
+            assert!(busy.errors.is_empty());
+            assert!(path.is_file());
+            drop(gate);
+
+            let complete = prune_job_leases(root.path(), Duration::from_secs(3600), true).unwrap();
+            assert_eq!(complete.reclaimed, [lease.identity.local_wrapper_id]);
+            assert!(!path.exists());
+            assert_eq!(std::fs::metadata(&gate_path).unwrap().ino(), inode);
+            let retry = prune_job_leases(root.path(), Duration::from_secs(3600), true).unwrap();
+            assert!(retry.candidates.is_empty());
+            assert!(retry.errors.is_empty());
+            assert_eq!(std::fs::metadata(&gate_path).unwrap().ino(), inode);
+        }
+
+        #[test]
+        fn prune_verifies_released_payloads_before_removing_the_index() {
+            for changed_payload in [false, true] {
+                let fixture = Fixture::released();
+                let payloads = fixture.payload_paths();
+                let predecessor = fixture.path.with_extension("recovery-preserved.before");
+                write_private(&predecessor, b"independent retained evidence");
+                if changed_payload {
+                    std::fs::write(&payloads[1], b"changed delivery evidence").unwrap();
+                }
+                drop(fixture.gate);
+                let report = prune_job_leases(
+                    fixture.path.parent().unwrap(),
+                    Duration::from_secs(3600),
+                    true,
+                )
+                .unwrap();
+                assert_eq!(report.candidates, [fixture.lease.identity.local_wrapper_id]);
+                if changed_payload {
+                    assert!(report.reclaimed.is_empty());
+                    assert_eq!(report.errors.len(), 1);
+                    assert_eq!(std::fs::read(&fixture.path).unwrap(), fixture.bytes);
+                    assert!(payloads.iter().all(|path| path.is_file()));
+                } else {
+                    assert_eq!(report.reclaimed.len(), 1);
+                    assert!(report.errors.is_empty());
+                    assert!(!fixture.path.exists());
+                    assert!(payloads.iter().all(|path| !path.exists()));
+                }
+                assert_eq!(
+                    std::fs::read(predecessor).unwrap(),
+                    b"independent retained evidence"
+                );
+                assert!(fixture.path.with_extension("recovery.lock").is_file());
+            }
+        }
+
+        #[test]
+        fn prune_reports_non_utf8_journal_names_without_losing_the_exact_path() {
+            use std::os::unix::ffi::OsStringExt;
+
+            let root = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let path = root
+                .path()
+                .join(std::ffi::OsString::from_vec(b"unknown-\xff.json".to_vec()));
+            write_private(&path, b"unreadable retained journal");
+            let report = prune_job_leases(root.path(), Duration::from_secs(3600), true).unwrap();
+            assert_eq!(report.errors.len(), 1);
+            assert_eq!(
+                report.errors[0].path_bytes.as_deref(),
+                Some(path.as_os_str().as_bytes())
+            );
+            let encoded = serde_json::to_value(&report).unwrap();
+            assert!(encoded["errors"][0]["path"].is_string());
+            assert!(encoded["errors"][0]["path_bytes"].is_array());
+            assert_eq!(std::fs::read(path).unwrap(), b"unreadable retained journal");
+        }
+
+        #[test]
+        fn lease_directory_census_reuses_and_verifies_its_original_parent() {
+            let root = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let parent = root.path().join("journals");
+            std::fs::create_dir(&parent).unwrap();
+            write_private(&parent.join("first.json"), b"first journal");
+            write_private(&parent.join("second.json"), b"second journal");
+            let directory = JobLeaseDirectory::open(&parent).unwrap();
+            let gate = JobJournalGate::try_acquire(&parent.join("first.json"))
+                .unwrap()
+                .unwrap();
+            directory.verify_gate(&gate).unwrap();
+            let other = root.path().join("other-journals");
+            std::fs::create_dir(&other).unwrap();
+            let foreign_gate = JobJournalGate::try_acquire(&other.join("first.json"))
+                .unwrap()
+                .unwrap();
+            assert!(directory.verify_gate(&foreign_gate).is_err());
+            assert_eq!(
+                directory
+                    .read_lease_bytes(OsStr::new("first.json"))
+                    .unwrap(),
+                b"first journal"
+            );
+            assert_eq!(
+                directory
+                    .read_lease_bytes(OsStr::new("second.json"))
+                    .unwrap(),
+                b"second journal"
+            );
+            assert!(
+                directory
+                    .read_lease_bytes(OsStr::new("../journals/first.json"))
+                    .is_err()
+            );
+            std::os::unix::fs::symlink(parent.join("first.json"), parent.join("alias.json"))
+                .unwrap();
+            assert!(
+                directory
+                    .read_lease_bytes(OsStr::new("alias.json"))
+                    .is_err()
+            );
+            directory.verify().unwrap();
+
+            let saved = root.path().join("original-journals");
+            std::fs::rename(&parent, &saved).unwrap();
+            std::fs::create_dir(&parent).unwrap();
+            write_private(&parent.join("first.json"), b"replacement journal");
+            let names = directory
+                .entries()
+                .unwrap()
+                .collect::<std::io::Result<Vec<_>>>()
+                .unwrap();
+            assert!(names.iter().any(|name| name == "second.json"));
+            assert!(names.iter().any(|name| name == "alias.json"));
+            assert_eq!(
+                directory
+                    .read_lease_bytes(OsStr::new("first.json"))
+                    .unwrap(),
+                b"first journal"
+            );
+            assert!(directory.verify().is_err());
+            assert!(directory.verify_gate(&gate).is_err());
+            assert_eq!(
+                std::fs::read(parent.join("first.json")).unwrap(),
+                b"replacement journal"
+            );
+            assert_eq!(
+                std::fs::read(saved.join("first.json")).unwrap(),
+                b"first journal"
+            );
         }
 
         #[test]

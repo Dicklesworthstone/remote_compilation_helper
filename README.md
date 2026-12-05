@@ -801,6 +801,35 @@ rch jobs cancel <wrapper-id>                   # cancel the identity-matched job
 rch jobs recover <wrapper-id> --timeout-secs 300
 ```
 
+To inspect and reclaim old terminal history locally, including while the daemon
+is stopped:
+
+```bash
+rch jobs prune                                # preview history older than 24h
+rch jobs prune --older-than 7d                 # preview a longer retention period
+rch jobs prune --older-than 7d --apply         # reclaim the eligible history
+```
+
+`--older-than` accepts a positive integer followed by `s`, `m`, `h` or `d` and
+measures age from the journal's last heartbeat. Preview is the default and does
+not create locks or change files. `--apply` rechecks each journal under its
+exclusive ownership lock. Only acknowledged terminal journals with no recovery
+recipe, or with a valid explicit release of their exact evidence, are eligible.
+A dead wrapper alone does not authorize deletion: unfinished, unacknowledged,
+legacy, unknown and recoverable evidence remains. Persistent recovery-lock
+inodes also remain because replacing them could split journal ownership.
+Unreleased predecessor snapshots, source trees, staging and caller outputs are
+not pruned.
+
+The JSON report includes `apply`, `older_than_secs`, `complete`, and a `report`
+with entry/lease counts, candidate and reclaimed wrapper IDs, retained/busy/changed
+counts, and per-entry errors. Preview candidates remain subject to apply-time
+ownership and exact payload validation. Busy or changed journals are deferred. An unreadable
+or malformed entry is retained and makes `complete` false; the command exits 1
+after emitting the report, while still reporting any eligible history reclaimed
+elsewhere in the directory. Neither preview nor apply requires daemon admission
+or replays a job.
+
 For an unfinished detached retrieval, the current `[transfer]` configuration
 can extend the original recipe's `max_transfer_time_ms`. Recovery persists a
 larger positive budget under its exclusive journal lock; smaller values never

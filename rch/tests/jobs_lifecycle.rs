@@ -92,6 +92,29 @@ impl Fixture {
         OwnedChild(Some(self.command(action, timeout_secs).spawn().unwrap()))
     }
 
+    fn prune_command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rch"));
+        command
+            .env_clear()
+            .env("HOME", self.root.path().join("home"))
+            .env("XDG_CONFIG_HOME", self.root.path().join("config"))
+            .env("RCH_STATE_HOME", self.root.path().join("state"))
+            .env("RCH_SOCKET_PATH", &self.socket)
+            .env("RCH_LOG_LEVEL", "error")
+            .env("NO_COLOR", "1")
+            .current_dir(self.root.path())
+            .args(["--json", "jobs", "prune"])
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    fn prune(&self, args: &[&str]) -> Output {
+        OwnedChild(Some(self.prune_command(args).spawn().unwrap())).finish()
+    }
+
     fn spawn_local_settlement(&self, transport_bin: &Path, sentinel: &Path) -> OwnedChild {
         let mut command = self.command("recover", Some(5));
         command
@@ -234,6 +257,196 @@ fn output_text(output: &Output) -> String {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     )
+}
+
+#[test]
+fn prune_previews_without_mutation_and_applies_only_when_requested() {
+    let mut fixture = Fixture::new(true);
+    fixture.lease.exit_code = Some(0);
+    fixture.lease.acknowledge_terminal(1);
+    write_lease(&fixture.lease_path, &fixture.lease);
+    let before = fs::read(&fixture.lease_path).unwrap();
+    let lock = fixture.lease_path.with_extension("recovery.lock");
+    let wrapper = &fixture.lease.identity.local_wrapper_id;
+
+    let preview = output_json(&fixture.prune(&[]));
+    assert_eq!(preview["apply"], false);
+    assert_eq!(preview["older_than_secs"], 86_400);
+    assert_eq!(preview["complete"], true);
+    assert_eq!(preview["report"]["entries_scanned"], 1);
+    assert_eq!(preview["report"]["leases_scanned"], 1);
+    assert_eq!(preview["report"]["candidates"], json!([wrapper]));
+    assert_eq!(preview["report"]["reclaimed"], json!([]));
+    assert_eq!(fs::read(&fixture.lease_path).unwrap(), before);
+    assert!(!lock.exists(), "preview created a persistent lock");
+    assert_eq!(
+        fs::read_dir(fixture.lease_path.parent().unwrap())
+            .unwrap()
+            .count(),
+        1
+    );
+
+    let applied = output_json(&fixture.prune(&["--older-than", "1h", "--apply"]));
+    assert_eq!(applied["apply"], true);
+    assert_eq!(applied["older_than_secs"], 3600);
+    assert_eq!(applied["complete"], true);
+    assert_eq!(applied["report"]["reclaimed"], json!([wrapper]));
+    assert!(!fixture.lease_path.exists());
+    assert!(
+        lock.is_file(),
+        "pruning must retain the ownership lock inode"
+    );
+    assert!(!fixture.socket.exists(), "local pruning contacted a daemon");
+
+    let repeated = output_json(&fixture.prune(&["--older-than", "1h", "--apply"]));
+    assert_eq!(repeated["report"]["candidates"], json!([]));
+    assert_eq!(repeated["report"]["reclaimed"], json!([]));
+    assert!(lock.is_file());
+}
+
+#[test]
+fn prune_retains_active_unacknowledged_unreleased_and_recent_jobs() {
+    for case in ["active", "unacknowledged", "unreleased", "recent"] {
+        let mut fixture = Fixture::new(true);
+        if case != "active" {
+            fixture.lease.exit_code = Some(0);
+            fixture.lease.acknowledge_terminal(1);
+        }
+        match case {
+            "unacknowledged" => fixture.lease.terminal_acknowledged = false,
+            "unreleased" => fixture.lease.recovery = Some(json!({"retired": true})),
+            "recent" => {
+                fixture.lease.heartbeat_unix_ms =
+                    u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+            }
+            _ => {}
+        }
+        write_lease(&fixture.lease_path, &fixture.lease);
+        let before = fs::read(&fixture.lease_path).unwrap();
+        let result = output_json(&fixture.prune(&["--older-than", "1h", "--apply"]));
+        assert_eq!(result["complete"], true, "{case}");
+        assert_eq!(result["report"]["reclaimed"], json!([]), "{case}");
+        assert_eq!(fs::read(&fixture.lease_path).unwrap(), before, "{case}");
+        assert!(!fixture.cancel_receipt().exists(), "{case}");
+    }
+}
+
+#[test]
+fn prune_defers_to_a_held_journal_owner() {
+    let mut fixture = Fixture::new(true);
+    fixture.lease.exit_code = Some(0);
+    fixture.lease.acknowledge_terminal(1);
+    write_lease(&fixture.lease_path, &fixture.lease);
+    let before = fs::read(&fixture.lease_path).unwrap();
+    let gate = JobJournalGate::try_acquire(&fixture.lease_path)
+        .unwrap()
+        .unwrap();
+
+    let result = output_json(&fixture.prune(&["--older-than", "1h", "--apply"]));
+    assert_eq!(result["report"]["busy"], 1);
+    assert_eq!(result["report"]["reclaimed"], json!([]));
+    assert_eq!(fs::read(&fixture.lease_path).unwrap(), before);
+
+    drop(gate);
+    let retry = output_json(&fixture.prune(&["--older-than", "1h", "--apply"]));
+    assert_eq!(
+        retry["report"]["reclaimed"],
+        json!([fixture.lease.identity.local_wrapper_id])
+    );
+}
+
+#[test]
+fn prune_reports_errors_once_and_preserves_unknown_or_unsafe_evidence() {
+    let mut fixture = Fixture::new(true);
+    fixture.lease.exit_code = Some(0);
+    fixture.lease.acknowledge_terminal(1);
+    write_lease(&fixture.lease_path, &fixture.lease);
+    let directory = fixture.lease_path.parent().unwrap();
+    let malformed = directory.join(format!(
+        "{}.json",
+        JobIdentity::new_local().local_wrapper_id
+    ));
+    fs::write(&malformed, b"{unfinished journal").unwrap();
+
+    let mut unknown = serde_json::to_value(&fixture.lease).unwrap();
+    let unknown_id = JobIdentity::new_local().local_wrapper_id;
+    unknown["identity"]["local_wrapper_id"] = json!(unknown_id);
+    unknown["future_custody_evidence"] = json!({"keep": true});
+    let unknown_path = directory.join(format!("{unknown_id}.json"));
+    let unknown_bytes = serde_json::to_vec(&unknown).unwrap();
+    fs::write(&unknown_path, &unknown_bytes).unwrap();
+
+    let outside = fixture.root.path().join("outside-journal");
+    fs::write(&outside, b"outside evidence").unwrap();
+    let alias = directory.join(format!(
+        "{}.json",
+        JobIdentity::new_local().local_wrapper_id
+    ));
+    std::os::unix::fs::symlink(&outside, &alias).unwrap();
+
+    let output = fixture.prune(&["--older-than", "1h", "--apply"]);
+    assert!(!output.status.success());
+    // from_slice rejects trailing content, including a second error envelope.
+    let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let result = envelope.get("data").unwrap_or(&envelope);
+    assert_eq!(result["complete"], false);
+    assert!(result["report"]["errors"].as_array().unwrap().len() >= 2);
+    assert_eq!(
+        result["report"]["reclaimed"],
+        json!([fixture.lease.identity.local_wrapper_id])
+    );
+    assert!(!fixture.lease_path.exists());
+    assert_eq!(fs::read(&malformed).unwrap(), b"{unfinished journal");
+    assert_eq!(fs::read(&unknown_path).unwrap(), unknown_bytes);
+    assert_eq!(fs::read(&outside).unwrap(), b"outside evidence");
+    assert!(
+        fs::symlink_metadata(&alias)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
+
+#[test]
+fn prune_rejects_invalid_options_before_mutating_history() {
+    let mut fixture = Fixture::new(true);
+    fixture.lease.exit_code = Some(0);
+    fixture.lease.acknowledge_terminal(1);
+    write_lease(&fixture.lease_path, &fixture.lease);
+    let before = fs::read(&fixture.lease_path).unwrap();
+    for args in [
+        vec!["--older-than", "0s", "--apply"],
+        vec!["--older-than", "10", "--apply"],
+        vec!["--older-than", "18446744073709551615d", "--apply"],
+        vec!["--force"],
+        vec!["--apply=true"],
+    ] {
+        assert!(!fixture.prune(&args).status.success(), "{args:?}");
+        assert_eq!(fs::read(&fixture.lease_path).unwrap(), before);
+        assert!(!fixture.lease_path.with_extension("recovery.lock").exists());
+    }
+}
+
+#[test]
+fn prune_missing_directory_is_empty_without_creating_it() {
+    let fixture = Fixture::new(false);
+    let missing = fixture.root.path().join("missing-state");
+    for args in [vec![], vec!["--apply"]] {
+        let output = OwnedChild(Some(
+            fixture
+                .prune_command(&args)
+                .env("RCH_STATE_HOME", &missing)
+                .spawn()
+                .unwrap(),
+        ))
+        .finish();
+        let result = output_json(&output);
+        assert_eq!(result["complete"], true);
+        assert_eq!(result["report"]["entries_scanned"], 0);
+        assert_eq!(result["report"]["candidates"], json!([]));
+        assert_eq!(result["report"]["reclaimed"], json!([]));
+        assert!(!missing.exists());
+    }
 }
 
 #[test]
