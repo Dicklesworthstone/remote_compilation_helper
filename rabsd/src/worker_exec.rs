@@ -2234,6 +2234,13 @@ pub fn run_cross_edge_coord_serve(args: &[String]) -> i32 {
     let _ = block_on_top_level(&runtime, edge_loop);
     let _ = block_on_top_level(&runtime, worker_loop);
     coord.shutdown();
+    let drain_deadline = Instant::now() + Duration::from_millis(200);
+    while active_sessions.load(Ordering::Acquire) > 0 && Instant::now() < drain_deadline {
+        let _ = block_on_top_level(
+            &runtime,
+            asupersync::time::sleep(runtime_transport_now(), Duration::from_millis(10)),
+        );
+    }
     let final_stats = coord.stats_snapshot();
     println!(
         "{}",

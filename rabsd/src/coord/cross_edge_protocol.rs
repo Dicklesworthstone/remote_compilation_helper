@@ -1881,16 +1881,6 @@ impl CrossEdgeCoordinator {
                 requirements: SubscriptionRequirements::unrestricted(),
             };
 
-            // Durable edge subscriber registration in SQLite.
-            if let Some(cas) = self.coord.live_cas()
-                && let Ok(mut store) = cas.store().lock()
-            {
-                let sub_key = format!("{}:{}", action_key_hex, operation_id.0);
-                let seq = guard.handoff_seq;
-                guard.handoff_seq = guard.handoff_seq.saturating_add(1);
-                let _ = store.register_edge_subscriber(edge_id, &sub_key, seq);
-            }
-
             if let Some(flight) = guard.flights.get_mut(&action_key) {
                 if flight.descriptor != descriptor {
                     guard.registry.complete_actor_mailbox_item(&action_key);
@@ -1899,6 +1889,26 @@ impl CrossEdgeCoordinator {
                         "error_code": "descriptor-mismatch",
                         "message": "same action key presented with different descriptor",
                     });
+                }
+                if flight
+                    .subscribers
+                    .get(&operation_id.0)
+                    .is_some_and(|existing| existing.edge_id != edge_id)
+                {
+                    guard.registry.complete_actor_mailbox_item(&action_key);
+                    return json!({
+                        "kind": "error",
+                        "error_code": "operation-id-conflict",
+                        "message": format!("operation_id {} is already owned by another edge", operation_id.0),
+                    });
+                }
+                if let Some(cas) = self.coord.live_cas()
+                    && let Ok(mut store) = cas.store().lock()
+                {
+                    let sub_key = format!("{}:{}", action_key_hex, operation_id.0);
+                    let seq = guard.handoff_seq;
+                    guard.handoff_seq = guard.handoff_seq.saturating_add(1);
+                    let _ = store.register_edge_subscriber(edge_id, &sub_key, seq);
                 }
                 flight.actor.join(join_request, 1, 0);
                 flight.subscribers.insert(
@@ -1911,6 +1921,15 @@ impl CrossEdgeCoordinator {
                 );
                 guard.registry.complete_actor_mailbox_item(&action_key);
             } else {
+                // Durable edge subscriber registration for new actor entry.
+                if let Some(cas) = self.coord.live_cas()
+                    && let Ok(mut store) = cas.store().lock()
+                {
+                    let sub_key = format!("{}:{}", action_key_hex, operation_id.0);
+                    let seq = guard.handoff_seq;
+                    guard.handoff_seq = guard.handoff_seq.saturating_add(1);
+                    let _ = store.register_edge_subscriber(edge_id, &sub_key, seq);
+                }
                 // First demand for this key: create THE authoritative ActionActor,
                 // allocate a durable generation bound to the active authority,
                 // and schedule ONE primary worker attempt.
@@ -2890,9 +2909,46 @@ impl CrossEdgeCoordinator {
             )
             .await;
 
-        // Release worker session slot and durable worker incarnation fence on exit.
+        // Release worker session slot, clean up any orphaned in-flight attempts
+        // assigned to this disconnected worker so waiting edges never hang, and
+        // release the durable worker incarnation fence on exit.
         if let Ok(mut guard) = self.inner.lock() {
             guard.workers.remove(&session_id);
+            let orphaned_keys: Vec<TypedDigest> = guard
+                .flights
+                .iter()
+                .filter_map(|(key, flight)| {
+                    flight
+                        .active_attempt
+                        .as_ref()
+                        .filter(|att| att.worker_session_id == session_id && !att.cancelled)
+                        .map(|_| key.clone())
+                })
+                .collect();
+            for key in orphaned_keys {
+                if let Some(flight) = guard.flights.remove(&key) {
+                    if let Some(active) = flight.active_attempt
+                        && let Some(cas) = self.coord.live_cas()
+                        && let Ok(mut store) = cas.store().lock()
+                    {
+                        let _ = store.tombstone_generation(
+                            active.authority.action_generation.generation_id.0,
+                        );
+                        let _ = store.release_lease(active.authority.execution_lease_id.0);
+                    }
+                    for (_, sub) in flight.subscribers {
+                        sub.waiter.resolve(ActionDeliveryOutcome::Failed(
+                            "assigned worker disconnected before commit".to_owned(),
+                        ));
+                    }
+                }
+                guard.registry.retire_key(&key);
+            }
+            if !guard.shutting_down
+                && let Some(authority) = self.coord.authority()
+            {
+                self.try_dispatch_pending_locked(&mut guard, &authority);
+            }
         }
         let _ = self.coord.release_worker_session(
             &worker_offer.worker_peer_id,
@@ -3267,7 +3323,7 @@ impl CrossEdgeCoordinator {
                 }))
             }
             WorkerFrame::PreparedOffer | WorkerFrame::ExecResult => {
-                Some(self.handle_worker_prepared_offer(session_id, frame))
+                Some(self.handle_worker_prepared_offer(session_id, worker_offer, frame))
             }
             WorkerFrame::Error => {
                 let reason = frame["message"]
@@ -3304,7 +3360,12 @@ impl CrossEdgeCoordinator {
         }
     }
 
-    fn handle_worker_prepared_offer(&self, session_id: u64, frame: &Value) -> Value {
+    fn handle_worker_prepared_offer(
+        &self,
+        session_id: u64,
+        worker_offer: &WorkerSessionOffer,
+        frame: &Value,
+    ) -> Value {
         let offer_authority = match decode_attempt_authority_json(&frame["authority"]) {
             Ok(a) => a,
             Err(err) => {
@@ -3315,6 +3376,62 @@ impl CrossEdgeCoordinator {
                 });
             }
         };
+        // Fast-path G019 authority fence check BEFORE touching CAS blobs:
+        // guarantees stale worker offers from a dead coordinator incarnation
+        // fail closed immediately with exact offered_term & active_term!
+        let held_authority = match self.coord.authority() {
+            Some(a) => a,
+            None => {
+                if let Ok(mut guard) = self.inner.lock()
+                    && let Some(w) = guard.workers.get_mut(&session_id)
+                {
+                    w.busy_attempts = w.busy_attempts.saturating_sub(1);
+                }
+                return json!({
+                    "kind": "offer-refused",
+                    "error_code": "no-coordinator-authority",
+                    "message": "coordinator holds no active authority",
+                });
+            }
+        };
+        if authority_digest(&offer_authority.coordinator) != authority_digest(&held_authority) {
+            if let Ok(mut guard) = self.inner.lock()
+                && let Some(w) = guard.workers.get_mut(&session_id)
+            {
+                w.busy_attempts = w.busy_attempts.saturating_sub(1);
+            }
+            return json!({
+                "kind": "offer-refused",
+                "error_code": "stale-coordinator-authority",
+                "offered_term": offer_authority.coordinator.term,
+                "active_term": held_authority.term,
+                "message": format!(
+                    "offer prepared under stale coordinator authority (offered term {}, active term {})",
+                    offer_authority.coordinator.term, held_authority.term
+                ),
+            });
+        }
+        // Prevent cross-worker impersonation: an offer must match the
+        // authenticated mTLS worker's exact peer_id, boot_generation, and
+        // process incarnation!
+        if offer_authority.worker_peer_id != worker_offer.worker_peer_id
+            || offer_authority.worker_boot_generation != worker_offer.boot_generation
+            || offer_authority.worker_incarnation_id != worker_offer.incarnation
+        {
+            return json!({
+                "kind": "offer-refused",
+                "error_code": "worker-identity-mismatch",
+                "message": format!(
+                    "offer worker tuple ({}, gen {}, inc {}) does not match authenticated session ({}, gen {}, inc {})",
+                    offer_authority.worker_peer_id.0,
+                    offer_authority.worker_boot_generation.0,
+                    offer_authority.worker_incarnation_id.0,
+                    worker_offer.worker_peer_id.0,
+                    worker_offer.boot_generation.0,
+                    worker_offer.incarnation.0,
+                ),
+            });
+        }
         let outputs = match decode_outputs_json(&frame["outputs"]) {
             Ok(o) => o,
             Err(err) => {
@@ -3347,39 +3464,6 @@ impl CrossEdgeCoordinator {
             }
         };
 
-        let held_authority = match self.coord.authority() {
-            Some(a) => a,
-            None => {
-                if let Ok(mut guard) = self.inner.lock() {
-                    release_worker_slot(&mut guard);
-                }
-                return json!({
-                    "kind": "offer-refused",
-                    "error_code": "no-coordinator-authority",
-                    "message": "coordinator holds no active authority",
-                });
-            }
-        };
-
-        // Fast-path G019 authority fence check BEFORE touching CAS blobs:
-        // guarantees stale worker offers from a dead coordinator incarnation
-        // fail closed immediately with exact offered_term & active_term!
-        if authority_digest(&offer_authority.coordinator) != authority_digest(&held_authority) {
-            if let Ok(mut guard) = self.inner.lock() {
-                release_worker_slot(&mut guard);
-            }
-            return json!({
-                "kind": "offer-refused",
-                "error_code": "stale-coordinator-authority",
-                "offered_term": offer_authority.coordinator.term,
-                "active_term": held_authority.term,
-                "message": format!(
-                    "offer prepared under stale coordinator authority (offered term {}, active term {})",
-                    offer_authority.coordinator.term, held_authority.term
-                ),
-            });
-        }
-
         let Some(cas) = self.coord.live_cas() else {
             if let Ok(mut guard) = self.inner.lock() {
                 release_worker_slot(&mut guard);
@@ -3391,7 +3475,7 @@ impl CrossEdgeCoordinator {
             });
         };
 
-        let staging_seq = {
+        let (staging_seq, flight_epochs) = {
             let Ok(mut guard) = self.inner.lock() else {
                 return json!({
                     "kind": "offer-refused",
@@ -3410,9 +3494,13 @@ impl CrossEdgeCoordinator {
                     "message": format!("serialized writer saturated: {overload:?}"),
                 });
             }
+            let epochs = guard
+                .flights
+                .get(&offer_authority.action_key)
+                .map(|f| (f.descriptor.key_epoch, f.descriptor.projection_epoch));
             let s = guard.next_staging_seq;
             guard.next_staging_seq = guard.next_staging_seq.saturating_add(1);
-            s
+            (s, epochs)
         };
 
         // Stage verified output objects, evidence objects, bundle root, and
@@ -3423,6 +3511,14 @@ impl CrossEdgeCoordinator {
                 .store()
                 .lock()
                 .map_err(|_| "CAS store lock poisoned".to_owned())?;
+
+            let (key_epoch, projection_epoch) = match flight_epochs {
+                Some(pair) => pair,
+                None => store
+                    .lookup_action(&offer_authority.action_key)
+                    .map_err(|err| format!("lookup_action: {err:?}"))?
+                    .map_or((1, 1), |row| (row.key_epoch, row.projection_epoch)),
+            };
 
             let mut logical_outputs = Vec::with_capacity(outputs.len());
             let mut declared = Vec::with_capacity(outputs.len());
@@ -3456,8 +3552,8 @@ impl CrossEdgeCoordinator {
             let manifest = CanonicalActionResultManifest {
                 action_key: offer_authority.action_key.clone(),
                 canonical_descriptor_digest: expected_descriptor_digest.clone(),
-                key_epoch: 1,
-                projection_epoch: 1,
+                key_epoch,
+                projection_epoch,
                 result_kind: ResultKind::Success,
                 artifact_bundle_root: None,
                 logical_outputs,
