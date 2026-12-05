@@ -567,16 +567,22 @@ impl ObjectProvider for CasObjectProvider {
             self.open_verified(digest)?
                 .ok_or_else(|| "verified CAS object location unavailable".to_owned())?
         };
-        reader
-            .file
-            .seek(SeekFrom::Start(offset))
-            .map_err(|error| format!("seek {}: {error}", reader.path))?;
-        let mut buf = vec![0_u8; len];
-        reader
-            .file
-            .read_exact(&mut buf)
-            .map_err(|error| format!("read {}: {error}", reader.path))?;
-        Ok(buf)
+        let result = (|| {
+            reader
+                .file
+                .seek(SeekFrom::Start(offset))
+                .map_err(|error| format!("seek {}: {error}", reader.path))?;
+            let mut buf = vec![0_u8; len];
+            reader
+                .file
+                .read_exact(&mut buf)
+                .map_err(|error| format!("read {}: {error}", reader.path))?;
+            Ok(buf)
+        })();
+        if result.is_err() {
+            self.cached = None;
+        }
+        result
     }
 }
 

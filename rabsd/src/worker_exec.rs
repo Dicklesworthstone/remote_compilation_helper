@@ -1167,13 +1167,27 @@ fn seed_file_into_atp_cas(
         ));
     }
 
-    // Idempotent skip if already stored & unquarantined in CAS.
+    // Idempotent skip only if an unquarantined on-disk RAW_PROFILE_V1 location exists.
     let existing = store
         .object_locations(&declared)
         .map_err(|error| format!("object_locations: {error:?}"))?;
-    let already_present = existing
-        .iter()
-        .any(|(_, encoding, _)| encoding == RAW_PROFILE_V1);
+    let mut already_present = false;
+    for (loc_path, encoding, _) in &existing {
+        if encoding != RAW_PROFILE_V1 || !Path::new(loc_path).is_file() {
+            continue;
+        }
+        let quarantined = !store
+            .query(
+                "SELECT 1 FROM quarantines WHERE scope = 'location' AND subject = ?1 LIMIT 1",
+                &[rabs_cas::metadata_store::SqlValue::Text(loc_path.clone())],
+            )
+            .map_err(|error| format!("quarantine query: {error:?}"))?
+            .is_empty();
+        if !quarantined {
+            already_present = true;
+            break;
+        }
+    }
     let outcome_label = if already_present {
         "already-stored"
     } else {
@@ -1351,9 +1365,15 @@ pub fn run_atp_object_serve(args: &[String]) -> i32 {
         Arc::new(Mutex::new(Box::new(store)));
     let allowed_pins = Arc::new(allow_pins);
 
+    const MAX_CONCURRENT_SESSIONS: usize = 64;
     let runtime = match RuntimeBuilder::new()
         .worker_threads(4)
         .thread_name_prefix("rabs-atp-obj-srv")
+        .global_queue_limit(MAX_CONCURRENT_SESSIONS * 2)
+        .root_region_limits(asupersync::record::RegionLimits {
+            max_tasks: Some(MAX_CONCURRENT_SESSIONS + 4),
+            ..asupersync::record::RegionLimits::UNLIMITED
+        })
         .build()
     {
         Ok(rt) => rt,
@@ -1396,6 +1416,20 @@ pub fn run_atp_object_serve(args: &[String]) -> i32 {
     let mut total_control_sent = 0_u64;
     let mut total_preempted = 0_u64;
 
+    let mut record_finished = |outcome: Result<
+        Result<rabs_asupersync::worker_transport::AtpMuxStats, String>,
+        asupersync::runtime::JoinError,
+    >| match outcome {
+        Ok(Ok(stats)) => {
+            total_wire_sent = total_wire_sent.saturating_add(stats.bulk_wire_bytes_sent);
+            total_payload_sent = total_payload_sent.saturating_add(stats.bulk_payload_bytes_sent);
+            total_control_sent = total_control_sent.saturating_add(stats.control_frames_sent);
+            total_preempted = total_preempted.saturating_add(stats.control_preempted_bulk);
+        }
+        Ok(Err(error)) => eprintln!("rabsd --atp-object-serve: session error: {error}"),
+        Err(error) => eprintln!("rabsd --atp-object-serve: session join error: {error:?}"),
+    };
+
     loop {
         if max_sessions.is_some_and(|limit| accepted_sessions >= limit) {
             break;
@@ -1407,6 +1441,26 @@ pub fn run_atp_object_serve(args: &[String]) -> i32 {
                 return 1;
             }
         };
+
+        // Reap finished session handles before enforcing the concurrency cap.
+        let mut active = Vec::with_capacity(handles.len());
+        for handle in handles.drain(..) {
+            if handle.is_finished() {
+                record_finished(block_on_top_level(&runtime, handle));
+            } else {
+                active.push(handle);
+            }
+        }
+        handles = active;
+
+        if handles.len() >= MAX_CONCURRENT_SESSIONS {
+            eprintln!(
+                "rabsd --atp-object-serve: concurrency cap ({MAX_CONCURRENT_SESSIONS}) reached; refusing connection"
+            );
+            drop(stream);
+            continue;
+        }
+
         accepted_sessions += 1;
         let child_acceptor = Arc::clone(&acceptor);
         let child_pins = Arc::clone(&allowed_pins);
@@ -1432,38 +1486,10 @@ pub fn run_atp_object_serve(args: &[String]) -> i32 {
             }
         };
         handles.push(task);
-
-        // Reap already-finished session handles to keep memory bounded on long-lived servers.
-        let mut active = Vec::with_capacity(handles.len());
-        for handle in handles.drain(..) {
-            if handle.is_finished() {
-                if let Ok(Ok(stats)) = block_on_top_level(&runtime, handle) {
-                    total_wire_sent = total_wire_sent.saturating_add(stats.bulk_wire_bytes_sent);
-                    total_payload_sent =
-                        total_payload_sent.saturating_add(stats.bulk_payload_bytes_sent);
-                    total_control_sent =
-                        total_control_sent.saturating_add(stats.control_frames_sent);
-                    total_preempted = total_preempted.saturating_add(stats.control_preempted_bulk);
-                }
-            } else {
-                active.push(handle);
-            }
-        }
-        handles = active;
     }
 
     for handle in handles {
-        match block_on_top_level(&runtime, handle) {
-            Ok(Ok(stats)) => {
-                total_wire_sent = total_wire_sent.saturating_add(stats.bulk_wire_bytes_sent);
-                total_payload_sent =
-                    total_payload_sent.saturating_add(stats.bulk_payload_bytes_sent);
-                total_control_sent = total_control_sent.saturating_add(stats.control_frames_sent);
-                total_preempted = total_preempted.saturating_add(stats.control_preempted_bulk);
-            }
-            Ok(Err(error)) => eprintln!("rabsd --atp-object-serve: session error: {error}"),
-            Err(error) => eprintln!("rabsd --atp-object-serve: session join error: {error:?}"),
-        }
+        record_finished(block_on_top_level(&runtime, handle));
     }
     println!(
         "{}",
@@ -1489,9 +1515,8 @@ pub fn run_atp_object_fetch(args: &[String]) -> i32 {
     use rabs_asupersync::worker_transport::{
         MAX_OBJECT_CHUNK_BYTES, connect_object_mux, runtime_transport_now,
     };
-    use rabs_cas::blob_store::{DurabilityPolicy, PutOutcome, RAW_PROFILE_V1};
+    use rabs_cas::blob_store::{DurabilityPolicy, PutOutcome};
     use rabs_cas::digest_set::ATP_OBJECT_CONTENT_DOMAIN;
-    use rabs_cas::metadata_store::RabsMetadataStore;
     use rabs_protocol::identity_store::TrustScope;
     use rabs_protocol::result_identity::{DigestAlgorithm, TypedDigest};
     use rabsd::coord::atp_object_transfer::{
@@ -1589,16 +1614,24 @@ pub fn run_atp_object_fetch(args: &[String]) -> i32 {
                 Ok(())
             }),
             "--j027-probes" => next_val(&mut iter, "--j027-probes").and_then(|v| {
-                j027_probes = v
+                let n = v
                     .parse::<u64>()
                     .map_err(|_| format!("invalid --j027-probes: {v}"))?;
+                if n > 10_000 {
+                    return Err("--j027-probes must be <= 10000".to_owned());
+                }
+                j027_probes = n;
                 Ok(())
             }),
             "--j027-probe-interval-ms" => {
                 next_val(&mut iter, "--j027-probe-interval-ms").and_then(|v| {
-                    j027_interval_ms = v
+                    let n = v
                         .parse::<u64>()
                         .map_err(|_| format!("invalid --j027-probe-interval-ms: {v}"))?;
+                    if n > 60_000 {
+                        return Err("--j027-probe-interval-ms must be <= 60000".to_owned());
+                    }
+                    j027_interval_ms = n;
                     Ok(())
                 })
             }
@@ -1710,7 +1743,8 @@ pub fn run_atp_object_fetch(args: &[String]) -> i32 {
         let bulk_active = Arc::new(AtomicBool::new(true));
         let probe_active = Arc::clone(&bulk_active);
         let probe_handle = match runtime.handle().try_spawn_checked(async move {
-            let mut samples = Vec::with_capacity(usize::try_from(j027_probes).unwrap_or(100));
+            let mut samples =
+                Vec::with_capacity(usize::try_from(j027_probes.min(1024)).unwrap_or(1024));
             for probe_id in 1..=j027_probes {
                 if !probe_active.load(Ordering::Acquire) {
                     break;
@@ -1808,19 +1842,9 @@ pub fn run_atp_object_fetch(args: &[String]) -> i32 {
         (receipt, elapsed_ms, None, Vec::new())
     };
 
-    let stored_path = match store.object_locations(&declared) {
-        Ok(locs) => locs
-            .into_iter()
-            .find(|(_, encoding, _)| encoding == RAW_PROFILE_V1)
-            .map(|(path, _, _)| path),
-        Err(error) => {
-            eprintln!("rabsd --atp-object-fetch: query CAS locations: {error:?}");
-            return 1;
-        }
-    };
-    let Some(stored_path) = stored_path else {
-        eprintln!("rabsd --atp-object-fetch: CAS object missing after verified publish");
-        return 1;
+    let (outcome, stored_path) = match &receipt.outcome {
+        PutOutcome::Stored { path } => ("stored", path.clone()),
+        PutOutcome::IdempotentDuplicate { path } => ("idempotent-duplicate", path.clone()),
     };
     let (verified_atp_id, verified_sha256, verified_bytes) =
         match atp_digest_and_sha256_streaming(Path::new(&stored_path)) {
@@ -1852,10 +1876,6 @@ pub fn run_atp_object_fetch(args: &[String]) -> i32 {
         (wire_bytes.saturating_sub(payload_bytes) * 10_000) / payload_bytes
     } else {
         0
-    };
-    let outcome = match receipt.outcome {
-        PutOutcome::Stored { .. } => "stored",
-        PutOutcome::IdempotentDuplicate { .. } => "idempotent-duplicate",
     };
     println!(
         "{}",
