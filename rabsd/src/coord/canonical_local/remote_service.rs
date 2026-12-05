@@ -2691,8 +2691,12 @@ mod tests {
     fn terminal_cleanup_waits_leave_every_network_worker_available() {
         let network = session_runtime(NETWORK_WORKERS + 1).unwrap();
         let now = Instant::now();
-        let registry =
-            Registry::new(cleanup_authority(), NETWORK_WORKERS, Duration::from_secs(60)).unwrap();
+        let registry = Registry::new(
+            cleanup_authority(),
+            NETWORK_WORKERS,
+            Duration::from_secs(60),
+        )
+        .unwrap();
         let admissions = OperationAdmissions::new(NETWORK_WORKERS, 1);
         let (entered, observed) = std::sync::mpsc::channel();
         let (pending, pending_receipts) = std::sync::mpsc::channel();
@@ -2717,12 +2721,7 @@ mod tests {
                     CleanupPayload {
                         entered: entered.clone(),
                         release: cleanup_allowed,
-                        _admission: admissions
-                            .enqueue()
-                            .unwrap()
-                            .try_start()
-                            .unwrap()
-                            .unwrap(),
+                        _admission: admissions.enqueue().unwrap().try_start().unwrap().unwrap(),
                     },
                     now + Duration::from_secs(30),
                     now,
@@ -2804,12 +2803,7 @@ mod tests {
                 CleanupPayload {
                     entered,
                     release: released,
-                    _admission: admissions
-                        .enqueue()
-                        .unwrap()
-                        .try_start()
-                        .unwrap()
-                        .unwrap(),
+                    _admission: admissions.enqueue().unwrap().try_start().unwrap().unwrap(),
                 },
                 now + Duration::from_millis(20),
                 now,

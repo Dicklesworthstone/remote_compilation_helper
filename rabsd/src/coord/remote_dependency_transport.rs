@@ -292,11 +292,7 @@ impl RemoteDependencyTransport {
 
     /// Pressure is advisory and belongs only to this still-current connection.
     /// Stale, absent or malformed samples leave ordinary placement available.
-    pub(crate) fn placement_load(
-        &self,
-        generation: u64,
-        now: Instant,
-    ) -> Option<StandbyPressure> {
+    pub(crate) fn placement_load(&self, generation: u64, now: Instant) -> Option<StandbyPressure> {
         let snapshot = self.readiness.snapshot()?;
         if snapshot.generation != generation {
             return None;

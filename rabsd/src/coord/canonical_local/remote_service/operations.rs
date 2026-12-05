@@ -669,7 +669,10 @@ impl<T> Attachment<T> {
     /// and registry/admission capacity stays owned until the receipt is drained.
     /// The service must join all sessions before finishing the reaper.
     pub(super) fn retire(mut self) -> CancellationReceipt {
-        let value = self.value.take().expect("terminal attachment owns its payload");
+        let value = self
+            .value
+            .take()
+            .expect("terminal attachment owns its payload");
         let mut state = lock(&self.entry.state);
         assert!(state.payload.is_none(), "attached custody is exclusive");
         state.retired = true;
@@ -1259,8 +1262,7 @@ mod tests {
         let registry = Registry::new(authority(), 1, Duration::from_secs(60)).unwrap();
         let drops = Arc::new(AtomicUsize::new(0));
         let (entered, observed) = mpsc::channel();
-        let (stopped, release, attached) =
-            blocking_attachment(&registry, &drops, &entered, now);
+        let (stopped, release, attached) = blocking_attachment(&registry, &drops, &entered, now);
         let token = attached.entry.token.clone();
         let mut reaper = Reaper::start(Arc::clone(&registry)).unwrap();
         let release = ReleaseDrops(vec![release]);
@@ -1294,8 +1296,7 @@ mod tests {
         let registry = Registry::new(authority(), 1, Duration::from_secs(60)).unwrap();
         let drops = Arc::new(AtomicUsize::new(0));
         let (entered, observed) = mpsc::channel();
-        let (_, release, mut attached) =
-            blocking_attachment(&registry, &drops, &entered, now);
+        let (_, release, mut attached) = blocking_attachment(&registry, &drops, &entered, now);
         let token = attached.entry.token.clone();
         let mut reaper = Reaper::start(Arc::clone(&registry)).unwrap();
         let release = ReleaseDrops(vec![release]);
@@ -1321,8 +1322,7 @@ mod tests {
         let registry = Registry::new(authority(), 1, Duration::from_secs(60)).unwrap();
         let drops = Arc::new(AtomicUsize::new(0));
         let (entered, observed) = mpsc::channel();
-        let (stopped, release, attached) =
-            blocking_attachment(&registry, &drops, &entered, now);
+        let (stopped, release, attached) = blocking_attachment(&registry, &drops, &entered, now);
         let session = lock(&attached.entry.state).attached.clone().unwrap();
 
         thread::scope(|scope| {
@@ -1467,12 +1467,7 @@ mod tests {
                     _admission: Some(admission),
                 };
                 let mut reservation = registry_ref
-                    .reserve(
-                        [1; 32],
-                        connection(),
-                        now + Duration::from_secs(30),
-                        now,
-                    )
+                    .reserve([1; 32], connection(), now + Duration::from_secs(30), now)
                     .unwrap();
                 input_drain = reservation.input_drain_guard().unwrap();
                 assert!(reservation.input_drain_guard().is_err());
