@@ -140,6 +140,28 @@ impl CrossEdgeRegistry {
     pub fn owns(&self, key: &TypedDigest) -> bool {
         self.entries.contains_key(key)
     }
+
+    /// Detach one edge from `key`'s active convergence set, returning the
+    /// number of remaining edges still converged on `key`. When the last edge
+    /// detaches, the active actor entry is removed while lifetime
+    /// `saved_submissions` / `total_submissions` accounting is preserved.
+    pub fn remove_edge(&mut self, edge: &str, key: &TypedDigest) -> usize {
+        let Some(entry) = self.entries.get_mut(key) else {
+            return 0;
+        };
+        entry.joined_edges.remove(edge);
+        let remaining = entry.joined_edges.len();
+        if remaining == 0 {
+            self.entries.remove(key);
+        }
+        remaining
+    }
+
+    /// Retire a finished or cancelled action key from the active convergence
+    /// map while preserving lifetime saved-work counters.
+    pub fn retire_key(&mut self, key: &TypedDigest) -> bool {
+        self.entries.remove(key).is_some()
+    }
 }
 
 /// Refuse an edge's attempt to host a LOCAL authoritative actor for a
@@ -692,7 +714,107 @@ impl ShardedCoordinatorRegistry {
         let shard_index = self.shard_index_for(key);
         if let Some(depth) = self.shards[shard_index].actor_mailbox_depths.get_mut(key) {
             *depth = depth.saturating_sub(1);
+            if *depth == 0 {
+                self.shards[shard_index].actor_mailbox_depths.remove(key);
+            }
         }
+    }
+
+    /// Release one slot from the serialized metadata writer queue after a
+    /// `GenerationCreate`, `ServingMutate`, or `PublicationCommit` completes.
+    pub const fn complete_serialized_writer_item(&mut self) {
+        self.serialized_writer_depth = self.serialized_writer_depth.saturating_sub(1);
+    }
+
+    /// Release one slot from the telemetry/bulk planning queue after an item
+    /// drains.
+    pub const fn complete_telemetry_bulk_item(&mut self) {
+        self.telemetry_bulk_depth = self.telemetry_bulk_depth.saturating_sub(1);
+    }
+
+    /// Total active converged actors across all shards.
+    #[must_use]
+    pub fn actor_count(&self) -> usize {
+        self.shards.iter().map(|s| s.registry.actor_count()).sum()
+    }
+
+    /// Total deduplicated submissions across all shards.
+    #[must_use]
+    pub fn saved_submissions(&self) -> u64 {
+        self.shards
+            .iter()
+            .map(|s| s.registry.saved_submissions())
+            .sum()
+    }
+
+    /// Total submissions observed across all shards.
+    #[must_use]
+    pub fn total_submissions(&self) -> u64 {
+        self.shards
+            .iter()
+            .map(|s| s.registry.total_submissions())
+            .sum()
+    }
+
+    /// Edges currently converged on `key`.
+    #[must_use]
+    pub fn edges_for(&self, key: &TypedDigest) -> Vec<&str> {
+        let shard_index = self.shard_index_for(key);
+        self.shards[shard_index].registry.edges_for(key)
+    }
+
+    /// Whether the sharded registry currently owns `key`.
+    #[must_use]
+    pub fn owns(&self, key: &TypedDigest) -> bool {
+        let shard_index = self.shard_index_for(key);
+        self.shards[shard_index].registry.owns(key)
+    }
+
+    /// Refuse an edge's attempt to host a local authoritative actor for a key
+    /// already converged in its owning shard (I5/R44).
+    ///
+    /// # Errors
+    /// Returns [`LocalClaimRefusal`] when the owning shard holds `key`.
+    pub fn refuse_local_actor_claim(&self, key: &TypedDigest) -> Result<(), LocalClaimRefusal> {
+        let shard_index = self.shard_index_for(key);
+        refuse_local_actor_claim(&self.shards[shard_index].registry, key)
+    }
+
+    /// Detach one edge from `key`'s active convergence set, returning the
+    /// remaining converged edge count.
+    pub fn remove_edge_from_key(&mut self, edge: &str, key: &TypedDigest) -> usize {
+        let shard_index = self.shard_index_for(key);
+        let remaining = self.shards[shard_index].registry.remove_edge(edge, key);
+        if remaining == 0 {
+            self.shards[shard_index].actor_mailbox_depths.remove(key);
+        }
+        remaining
+    }
+
+    /// Retire a finished or cancelled action key from its owning shard while
+    /// preserving lifetime saved-work counters.
+    pub fn retire_key(&mut self, key: &TypedDigest) -> bool {
+        let shard_index = self.shard_index_for(key);
+        self.shards[shard_index].actor_mailbox_depths.remove(key);
+        self.shards[shard_index].registry.retire_key(key)
+    }
+
+    /// Total `CriticalControl` operations processed across the coordinator.
+    #[must_use]
+    pub const fn critical_control_processed(&self) -> u64 {
+        self.critical_control_processed
+    }
+
+    /// Current serialized metadata writer queue depth.
+    #[must_use]
+    pub const fn serialized_writer_depth(&self) -> usize {
+        self.serialized_writer_depth
+    }
+
+    /// Current telemetry/bulk planning queue depth.
+    #[must_use]
+    pub const fn telemetry_bulk_depth(&self) -> usize {
+        self.telemetry_bulk_depth
     }
 
     /// Admit an operation into its isolated coordinator lane.
