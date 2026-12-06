@@ -40,6 +40,57 @@ function exists(path: string) {
   return statSync(p).isDirectory() ? existsSync(join(p, "index.html")) : true;
 }
 
+/** Where link previews are fetched from: the site, or the preview host a build was made for (layout.ts `host`). */
+const site = process.env.SITE_ORIGIN?.replace(/\/$/, "") || "https://rch-tool.com";
+/** build.ts's content hash, which a share card's `?v=` must carry so that a new card never hides behind a cached one. */
+const contentHash = (data: Uint8Array) => Bun.hash(data).toString(16).padStart(16, "0").slice(0, 10);
+const meta = (html: string, key: string) => html.match(new RegExp(`<meta (?:property|name)="${key}" content="([^"]*)"`))?.[1];
+
+/**
+ * A page's link preview, as Open Graph and X read it: absolute https addresses on the site, a hash that matches the
+ * file, the declared size and type true of the JPEG, X's large card with its 2:1 variant, and alt text within X's limit.
+ * Sizes stay under what WhatsApp (300 KB) and X (5 MB) will fetch.
+ */
+function shareCard(page: string, html: string) {
+  for (const key of ["og:title", "og:description", "twitter:title", "twitter:description"])
+    if (!meta(html, key)) problems.push(`${page}: no ${key}`);
+  if (meta(html, "twitter:card") !== "summary_large_image") problems.push(`${page}: twitter:card is ${meta(html, "twitter:card") ?? "missing"}, not summary_large_image`);
+  if (meta(html, "og:image:type") !== "image/jpeg") problems.push(`${page}: og:image:type is ${meta(html, "og:image:type") ?? "missing"}, not image/jpeg`);
+  const declared = { w: Number(meta(html, "og:image:width")), h: Number(meta(html, "og:image:height")) };
+  for (const [key, h, suffix, limit] of [
+    ["og:image", 630, ".jpg", 300 * 1024],
+    ["twitter:image", 600, "-x.jpg", 5 * 1024 * 1024],
+  ] as const) {
+    const url = meta(html, key);
+    if (!url) {
+      problems.push(`${page}: no ${key}`);
+      continue;
+    }
+    if (!url.startsWith(`${site}/media/share/`)) {
+      problems.push(`${page}: ${key} ${url} is not an absolute address under ${site}/media/share/`);
+      continue;
+    }
+    const { pathname, searchParams } = new URL(url);
+    if (!pathname.endsWith(suffix) || (suffix === ".jpg" && pathname.endsWith("-x.jpg"))) problems.push(`${page}: ${key} should be the ${suffix === ".jpg" ? "1200 × 630" : "1200 × 600"} card, not ${pathname}`);
+    if (!exists(pathname)) {
+      problems.push(`${page}: share card missing (${pathname}); run \`bun run stills\``);
+      continue;
+    }
+    const bytes = readFileSync(join(out, pathname));
+    if (searchParams.get("v") !== contentHash(bytes)) problems.push(`${page}: ${key} ?v=${searchParams.get("v")} is not the hash of ${pathname} (${contentHash(bytes)})`);
+    const size = jpegSize(bytes);
+    if (size?.w !== 1200 || size.h !== h) problems.push(`${page}: ${key} is ${size ? `${size.w}×${size.h}` : "not a JPEG"}, not 1200×${h}`);
+    if (key === "og:image" && size && (declared.w !== size.w || declared.h !== size.h)) problems.push(`${page}: og:image:width/height say ${declared.w}×${declared.h}, the file is ${size.w}×${size.h}`);
+    if (bytes.length > limit) problems.push(`${page}: ${key} is ${Math.round(bytes.length / 1024)} KB, over ${Math.round(limit / 1024)} KB`);
+  }
+  const alt = meta(html, "og:image:alt");
+  if (!alt || alt.length < 20) problems.push(`${page}: share card has no alt text`);
+  else if (alt.length > 420) problems.push(`${page}: share card alt text is ${alt.length} characters; X keeps 420`);
+  if (meta(html, "twitter:image:alt") !== alt) problems.push(`${page}: twitter:image:alt differs from og:image:alt`);
+  const ogUrl = meta(html, "og:url");
+  if (page !== "/404.html" && ogUrl !== `${site}${page}`) problems.push(`${page}: og:url is ${ogUrl ?? "missing"}, not ${site}${page}`);
+}
+
 for (const [page, html] of pages) {
   for (const m of html.matchAll(/\s(?:href|src)="([^"]+)"/g)) {
     const raw = m[1]!.replaceAll("&amp;", "&");
@@ -55,24 +106,7 @@ for (const [page, html] of pages) {
       if (set && !set.has(decodeURIComponent(hash))) problems.push(`${page}: missing anchor ${raw}`);
     }
   }
-  for (const [tag, h] of [
-    ['property="og:image"', 630],
-    ['name="twitter:image"', 600],
-  ] as const) {
-    const url = html.match(new RegExp(`${tag} content="([^"]+)"`))?.[1];
-    if (!url) {
-      problems.push(`${page}: no ${tag}`);
-      continue;
-    }
-    const path = new URL(url).pathname;
-    if (!exists(path)) {
-      problems.push(`${page}: share card missing (${path}); run \`bun run stills\``);
-      continue;
-    }
-    const size = jpegSize(readFileSync(join(out, path)));
-    if (size?.w !== 1200 || size.h !== h) problems.push(`${page}: ${tag} is ${size ? `${size.w}×${size.h}` : "not a JPEG"}, not 1200×${h}`);
-  }
-  if (!/property="og:image:alt" content="[^"]{20,}"/.test(html)) problems.push(`${page}: share card has no alt text`);
+  shareCard(page, html);
   const canonical = html.match(/<link rel="canonical" href="([^"]+)"/)?.[1];
   if (page === "/404.html") {
     if (canonical || !html.includes('<meta name="robots" content="noindex">')) problems.push(`${page}: should be noindex, with no canonical address`);

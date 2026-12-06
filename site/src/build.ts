@@ -1,7 +1,7 @@
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { classify, initSync } from "../engine/pkg/classifier.js";
-import { cards, homeCard } from "./cards";
+import { cards } from "./cards";
 import { FIRST_COMMAND } from "./chapters";
 import { DOCS, library, missing, page, render as renderDoc } from "./docs";
 import * as F from "./facts";
@@ -65,7 +65,7 @@ for (const file of bundle.outputs) {
 
 /* ---------- Pages ---------- */
 /** A page's share cards: 1200 × 630 for Open Graph and 1200 × 600 for X, made by `bun run stills`. */
-const cardAlt = new Map([homeCard, ...cards(ask)].map((k) => [k.id, k.alt]));
+const cardAlt = new Map(cards(ask).map((k) => [k.id, k.alt]));
 function share(id: string): Shell["share"] {
   const file = (name: string) => {
     const path = `/media/share/${name}.jpg`;
