@@ -59,6 +59,9 @@ pub enum JobsAction {
             conflicts_with = "cargo_json"
         )]
         daemon_local_only: bool,
+        /// Internal retirement of an old dead wrapper that was never admitted.
+        #[arg(long, hide = true, requires = "daemon_local_only")]
+        daemon_pre_admission: bool,
     },
 }
 
@@ -847,7 +850,8 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
         }
         return Ok(());
     };
-    let (wrapper_id, recover, cancel, timeout, cargo_json, local_only) = match action {
+    let (wrapper_id, recover, cancel, timeout, cargo_json, local_only, pre_admission) = match action
+    {
         JobsAction::Forget { build_id } => return forget_build(build_id, ctx).await,
         JobsAction::Prune { older_than, apply } => return prune_jobs(older_than, apply, ctx).await,
         JobsAction::Attach {
@@ -860,6 +864,7 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
             Duration::from_secs(timeout_secs.min(86400)),
             false,
             false,
+            false,
         ),
         JobsAction::Recover {
             wrapper_id,
@@ -867,6 +872,7 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
             cargo_json,
             daemon_managed: _,
             daemon_local_only,
+            daemon_pre_admission,
         } => (
             wrapper_id,
             true,
@@ -874,6 +880,7 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
             Duration::from_secs(timeout_secs.min(86400)),
             cargo_json,
             daemon_local_only,
+            daemon_pre_admission,
         ),
         JobsAction::Cancel {
             wrapper_id,
@@ -887,10 +894,28 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
                 || super::helpers::daemon_job_cancellation_timeout(scale),
                 |secs| Duration::from_secs(secs.min(86400)),
             );
-            (wrapper_id, false, true, timeout, false, false)
+            (wrapper_id, false, true, timeout, false, false, false)
         }
     };
     let deadline = Instant::now() + timeout;
+    if pre_admission {
+        // This launch was authorized for one unadmitted wrapper only. A
+        // changed journal must never fall through into admitted recovery,
+        // daemon accounting, cancellation or worker communication.
+        let writer = DurableLeaseWriter::load(&wrapper_id)?;
+        let settled = settle_pre_admission_locally(&writer, deadline).await?;
+        emit(
+            ctx,
+            &json!({
+                "status": "failed_before_admission",
+                "identity": settled.identity,
+                "exit_code": null,
+                "terminal_acknowledged": true,
+                "admission": null,
+            }),
+        )?;
+        return Ok(());
+    }
     if local_only {
         let writer = DurableLeaseWriter::load(&wrapper_id)?;
         if writer.snapshot().recovery.is_some() {
@@ -1295,6 +1320,42 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
     }
 }
 
+/// Automatic pre-admission recovery has no daemon or worker operation. The
+/// first observation is only eligibility; the claimed gate must reload the
+/// exact same old journal before publishing its local terminal state.
+#[cfg(unix)]
+async fn settle_pre_admission_locally(
+    writer: &crate::hook::DurableLeaseWriter,
+    deadline: Instant,
+) -> Result<DurableJobLease> {
+    use rch_common::job_identity::pre_admission_settlement_candidate;
+
+    let observed = writer.snapshot();
+    anyhow::ensure!(
+        pre_admission_settlement_candidate(&observed, crate::hook::unix_ms_now())
+            && owner_presence(&observed) == OwnerPresence::Absent,
+        "local pre-admission recovery requires an unchanged unadmitted journal at least 24h old with an absent wrapper; journal retained"
+    );
+    let owned = within_job_deadline(
+        deadline,
+        "pre-admission journal ownership",
+        writer.claim_terminal_recovery(),
+    )
+    .await?;
+    let latest = owned.snapshot();
+    let now_unix_ms = crate::hook::unix_ms_now();
+    anyhow::ensure!(
+        latest == observed
+            && pre_admission_settlement_candidate(&latest, now_unix_ms)
+            && owner_presence(&latest) == OwnerPresence::Absent,
+        "pre-admission journal or owner changed before local settlement; journal retained"
+    );
+    // The writer also verifies exact fully modeled bytes under this held gate,
+    // retaining future custody fields instead of dropping them during decode.
+    owned.settle_abandoned_pre_admission(now_unix_ms)?;
+    Ok(owned.snapshot())
+}
+
 #[cfg(unix)]
 fn settle_absent_not_found_without_recovery(
     observed: &DurableJobLease,
@@ -1515,6 +1576,39 @@ mod tests {
                 "false",
                 "--daemon-local-only",
             ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn automatic_pre_admission_requires_explicit_local_managed_recovery() {
+        use clap::Parser;
+
+        let base = ["rch", "jobs", "recover", "wrapper"];
+        for flags in [
+            vec!["--daemon-pre-admission"],
+            vec!["--daemon-managed", "false", "--daemon-pre-admission"],
+            vec!["--daemon-local-only", "--daemon-pre-admission"],
+            vec![
+                "--daemon-managed",
+                "false",
+                "--daemon-local-only",
+                "--daemon-pre-admission",
+                "--cargo-json",
+            ],
+        ] {
+            assert!(
+                crate::Cli::try_parse_from(base.into_iter().chain(flags.iter().copied())).is_err(),
+                "accepted incompatible flags: {flags:?}"
+            );
+        }
+        assert!(
+            crate::Cli::try_parse_from(base.into_iter().chain([
+                "--daemon-managed",
+                "false",
+                "--daemon-local-only",
+                "--daemon-pre-admission",
+            ]))
             .is_ok()
         );
     }
@@ -2833,6 +2927,7 @@ mod tests {
                     cargo_json: false,
                     daemon_managed: None,
                     daemon_local_only: false,
+                    daemon_pre_admission: false,
                 }),
                 &ctx,
             )
@@ -3054,6 +3149,7 @@ mod tests {
                     cargo_json: false,
                     daemon_managed: Some(false),
                     daemon_local_only: true,
+                    daemon_pre_admission: false,
                 }
             };
             let result = run_unix(Some(action), &ctx).await;
@@ -3683,6 +3779,120 @@ mod tests {
                 settled.state,
                 rch_common::job_identity::JobLifecycleState::FailedBeforeAdmission
             );
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn automatic_pre_admission_reloads_and_retains_rewritten_journals() {
+        use rch_common::process_identity::{ProcessObservation, observe_process};
+
+        const CHILD_DIRECTORY: &str = "RCH_TEST_PRE_ADMISSION_RELOAD";
+        const CHILD_WRAPPER: &str = "RCH_TEST_PRE_ADMISSION_WRAPPER";
+        if let Some(directory) = std::env::var_os(CHILD_DIRECTORY) {
+            let directory = std::path::PathBuf::from(directory);
+            let wrapper = std::env::var(CHILD_WRAPPER).unwrap();
+            let writer = crate::hook::DurableLeaseWriter::load(&wrapper).unwrap();
+            let path = default_job_lease_directory().join(format!("{wrapper}.json"));
+            let replacement = std::fs::read(directory.join("replacement.json")).unwrap();
+            // An intervening writer publishes newer evidence after the CLI's
+            // observation and before its gate acquisition. A typed reload may
+            // still look eligible, or may hide an unknown future custody key.
+            std::fs::write(&path, &replacement).unwrap();
+            let result =
+                settle_pre_admission_locally(&writer, Instant::now() + Duration::from_secs(5))
+                    .await;
+            assert!(result.is_err(), "rewritten evidence was acknowledged");
+            assert_eq!(std::fs::read(&path).unwrap(), replacement);
+            assert!(!path.with_extension("cancel").exists());
+            assert!(!path.with_extension("recover").exists());
+            return;
+        }
+
+        for change in [
+            "phase",
+            "heartbeat",
+            "partial_build",
+            "partial_worker",
+            "recovery",
+            "exit",
+            "terminal",
+            "unknown_field",
+        ] {
+            let directory = tempfile::Builder::new()
+                .prefix("rch-pre-admission-reload-")
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let state = directory.path().join("state");
+            let journals = state.join("job-leases");
+            std::fs::create_dir_all(&journals).unwrap();
+            let mut wrapper = std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .spawn()
+                .unwrap();
+            let birth = observe_process(wrapper.id());
+            let pid = wrapper.id();
+            wrapper.kill().unwrap();
+            wrapper.wait().unwrap();
+            let ProcessObservation::Present(birth) = birth else {
+                panic!("native wrapper birth could not be observed");
+            };
+            let mut lease = queued_lease();
+            lease.wrapper_pid = pid;
+            lease.process_birth = Some(birth);
+            lease.heartbeat_unix_ms = crate::hook::unix_ms_now()
+                - rch_common::job_identity::PRE_ADMISSION_SETTLEMENT_MIN_AGE_MS
+                - 1_000;
+            assert_eq!(owner_presence(&lease), OwnerPresence::Absent);
+            assert!(
+                rch_common::job_identity::pre_admission_settlement_candidate(
+                    &lease,
+                    crate::hook::unix_ms_now()
+                )
+            );
+            let lease_path = journals.join(format!("{}.json", lease.identity.local_wrapper_id));
+            write_private_job_evidence(&lease_path, &serde_json::to_vec(&lease).unwrap());
+            let mut replacement = serde_json::to_value(&lease).unwrap();
+            match change {
+                "phase" => replacement["phase"] = json!("selection_pending"),
+                "heartbeat" => {
+                    replacement["heartbeat_unix_ms"] = json!(lease.heartbeat_unix_ms + 1);
+                }
+                "partial_build" => replacement["identity"]["remote_build_id"] = json!(42),
+                "partial_worker" => replacement["worker_id"] = json!("worker-a"),
+                "recovery" => {
+                    replacement["recovery"] = json!({"source_roots": ["/retained/source"]});
+                }
+                "exit" => replacement["exit_code"] = json!(0),
+                "terminal" => {
+                    replacement["state"] = json!("failed_before_admission");
+                    replacement["phase"] = json!("failed_before_admission");
+                    replacement["terminal_acknowledged"] = json!(true);
+                }
+                "unknown_field" => replacement["future_custody"] = json!("must remain"),
+                _ => unreachable!(),
+            }
+            let replacement = serde_json::to_vec(&replacement).unwrap();
+            std::fs::write(directory.path().join("replacement.json"), &replacement).unwrap();
+
+            let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", "commands::jobs::tests::automatic_pre_admission_reloads_and_retains_rewritten_journals", "--nocapture"])
+                .env_clear()
+                .env(CHILD_DIRECTORY, directory.path())
+                .env(CHILD_WRAPPER, &lease.identity.local_wrapper_id)
+                .env("RCH_STATE_HOME", &state)
+                .env("RCH_SOCKET_PATH", directory.path().join("absent.sock"))
+                .env("PATH", directory.path())
+                .current_dir(directory.path())
+                .kill_on_drop(true);
+            let output = tokio::time::timeout(Duration::from_secs(10), child.output())
+                .await
+                .expect("pre-admission reload exceeded its operation budget")
+                .unwrap();
+            assert!(output.status.success(), "{change}: {output:?}");
+            assert_eq!(std::fs::read(&lease_path).unwrap(), replacement, "{change}");
         }
     }
 }

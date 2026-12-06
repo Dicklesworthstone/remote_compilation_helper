@@ -831,6 +831,18 @@ still refuses to confirm quiescence if any journal cannot be inspected.
 Journal reads are capped at 64 MiB, including files that grow during a read;
 oversized evidence is preserved and reported as unreadable.
 
+Automatic recovery also settles abandoned pre-admission journals once their
+heartbeat is at least 24 hours old and their recorded wrapper is provably absent.
+An eligible journal must still be queued with no build ID, worker, exit code,
+recovery recipe or custody receipt. The recovery client claims and reloads the
+exact journal before recording `failed_before_admission`, with no execution
+result. This operation is entirely local and shares the daemon's four-client
+recovery budget. The queue alternates between admitted jobs and pre-admission
+journals so old local history cannot consume every recovery start. Live or
+unverified owners, unknown evidence and journals that
+change during recovery remain protected. Settlement starts a new retention
+period; the normal history maintenance pass can reclaim the journal afterward.
+
 The JSON report includes `apply`, `older_than_secs`, `complete`, and a `report`
 with entry/lease counts, candidate and reclaimed wrapper IDs, retained/busy/changed
 counts, and per-entry errors. Preview candidates remain subject to apply-time

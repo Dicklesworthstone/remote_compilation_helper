@@ -124,8 +124,23 @@ to be absent; live or unverified owners remain protected even when heartbeats
 are stale. The separate 15-minute restart barrier is not a recovery delay.
 Scheduling a recovery attempt never proves that worker ownership has ended.
 
+The same scan also selects queued journals abandoned before admission once the
+last heartbeat is at least 24 hours old. These must have no build ID, worker,
+exit code, recovery recipe or custody receipt, and their recorded wrapper must
+be provably absent. A dedicated local recovery mode claims the journal, verifies
+that the exact observed evidence is unchanged, and records
+`failed_before_admission` with no exit code. It makes no worker connection and
+does not release daemon reservations or replay a command. Unknown fields,
+contradictory phases and admission that races recovery preserve the journal.
+The acknowledged journal becomes eligible for ordinary history reclamation only
+after the retention period measured from this settlement.
+
 Recovery starts at most four clients per scan, with at most four in flight and
-one per worker. Pending executions take turns with other eligible leases. When
+one per admitted worker. Pre-admission settlement shares the four-client budget
+without occupying a worker lane. The queue alternates admitted and pre-admission
+jobs while preserving least-recent-attempt order within each group, so an old
+local backlog cannot monopolize recovery starts. Pending executions take turns
+with other eligible leases. When
 the worker still reports execution activity, or completion appears between the
 receipt read and activity probe, recovery retains ownership and retries on a
 later scan. A journal gate held by another handle also defers automatic recovery

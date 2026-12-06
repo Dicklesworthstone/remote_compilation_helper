@@ -23,7 +23,8 @@ use rch_common::WorkerConfig;
 use rch_common::bypass_record::{AdminDisableStore, AdminNetworkPermit};
 use rch_common::job_identity::{
     DurableJobLease, default_job_lease_directory, local_terminal_settlement_candidate,
-    source_recovery_resources_retired, source_sync_recovery_is_valid,
+    pre_admission_settlement_candidate, source_recovery_resources_retired,
+    source_sync_recovery_is_valid,
 };
 use rch_common::job_recovery::{
     AUTOMATIC_RECOVERY_DEFERRED_EXIT_CODE, AUTOMATIC_RECOVERY_PENDING_EXIT_CODE,
@@ -289,6 +290,23 @@ fn verify_recovery_completion(
     {
         return Err("recovery journal identity changed; completion not confirmed".into());
     }
+    if before.identity.remote_build_id.is_none() && before.worker_id.is_none() {
+        // This operation never owned an execution result. Only the exact
+        // no-start terminal transition may settle its retained journal; a
+        // generic successful CLI exit or an invented build exit is insufficient.
+        if !pre_admission_settlement_candidate(before, after.heartbeat_unix_ms) {
+            return Err("pre-admission recovery lacked an eligible original journal".into());
+        }
+        let mut expected = before.clone();
+        expected.state = rch_common::job_identity::JobLifecycleState::FailedBeforeAdmission;
+        expected.phase = "failed_before_admission".into();
+        expected.heartbeat_unix_ms = after.heartbeat_unix_ms;
+        expected.terminal_acknowledged = true;
+        if *after != expected {
+            return Err("pre-admission recovery changed ownership or invented a result".into());
+        }
+        return Ok(());
+    }
     let source_only = |recipe: &serde_json::Value| {
         recipe["version"].as_u64() == Some(3)
             || recipe
@@ -468,6 +486,12 @@ fn read_lease(lease_dir: &Path, wrapper_id: &str) -> Result<DurableJobLease, Str
         serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
     if lease.schema_version != 1 || lease.identity.local_wrapper_id != wrapper_id {
         return Err("recovery journal schema or filename identity is invalid".into());
+    }
+    if lease.identity.remote_build_id.is_none()
+        && lease.worker_id.is_none()
+        && !rch_common::job_identity::journal::lease_bytes_fully_modeled(&bytes, &lease)
+    {
+        return Err("pre-admission recovery retains unmodeled journal evidence".into());
     }
     Ok(lease)
 }
@@ -675,8 +699,7 @@ impl RecoveryReadiness {
 #[derive(Clone, Debug)]
 struct RecoveryCandidate {
     wrapper_id: String,
-    build_id: u64,
-    worker_id: String,
+    case: RecoveryCase,
     heartbeat_unix_ms: u64,
     /// Exact terminal history observed during selection, never mutation
     /// authority. A fresh local daemon query must still confirm completion.
@@ -684,10 +707,35 @@ struct RecoveryCandidate {
     readiness: RecoveryReadiness,
 }
 
-/// Only dead source owners, pending daemon handoffs, or acknowledged
-/// cancellations lacking worker settlement enter the queue. Unreadable or
-/// noncanonical journals are not execution authority; the separate restart
-/// scan retains its fail-closed treatment of bad evidence.
+#[derive(Clone, Debug)]
+enum RecoveryCase {
+    Admitted { build_id: u64, worker_id: String },
+    // Retain every observed field: later admission or a new owner must not
+    // turn this local-only task into a different recovery operation.
+    PreAdmission { observed: Box<DurableJobLease> },
+}
+
+impl RecoveryCandidate {
+    fn worker_id(&self) -> Option<&str> {
+        match &self.case {
+            RecoveryCase::Admitted { worker_id, .. } => Some(worker_id),
+            RecoveryCase::PreAdmission { .. } => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn admitted_build_id(&self) -> u64 {
+        match &self.case {
+            RecoveryCase::Admitted { build_id, .. } => *build_id,
+            RecoveryCase::PreAdmission { .. } => panic!("expected an admitted recovery fixture"),
+        }
+    }
+}
+
+/// Only old pre-admission ghosts, dead source owners, pending daemon handoffs,
+/// or acknowledged cancellations lacking worker settlement enter the queue.
+/// Unreadable or noncanonical journals are not execution authority; the
+/// separate restart scan retains its fail-closed treatment of bad evidence.
 fn recoverable_candidates(
     lease_dir: &Path,
     now_unix_ms: u64,
@@ -709,9 +757,11 @@ fn recoverable_candidates(
         })
         .filter_map(|path| read_lease(lease_dir, path.file_stem()?.to_str()?).ok())
         .filter_map(|lease| {
+            let pre_admission = pre_admission_settlement_candidate(&lease, now_unix_ms);
             let terminal_exit =
                 history.and_then(|history| completed_without_recovery(&lease, history));
-            let unfinished = terminal_cancellation_unsettled(&lease)
+            let unfinished = pre_admission
+                || terminal_cancellation_unsettled(&lease)
                 || (!lease.terminal_acknowledged
                     && (lease_owns_unretired_source(&lease)
                         || retired_delivery(&lease).is_some()
@@ -723,15 +773,32 @@ fn recoverable_candidates(
             // (GH #134). Recovery still claims the journal's exclusive gate
             // and confirms exact worker/daemon receipts before releasing any
             // source fence; merely scheduling it changes no durable evidence.
-            (unfinished && presence(&lease) == OwnerPresence::Absent)
-                .then_some((lease, terminal_exit))
+            (unfinished && presence(&lease) == OwnerPresence::Absent).then_some((
+                lease,
+                terminal_exit,
+                pre_admission,
+            ))
         })
-        .filter_map(|(lease, terminal_exit)| {
-            let readiness = RecoveryReadiness::observed(&lease, terminal_exit);
+        .filter_map(|(lease, terminal_exit, pre_admission)| {
+            let (case, readiness) = if pre_admission {
+                (
+                    RecoveryCase::PreAdmission {
+                        observed: Box::new(lease.clone()),
+                    },
+                    RecoveryReadiness::Local,
+                )
+            } else {
+                (
+                    RecoveryCase::Admitted {
+                        build_id: lease.identity.remote_build_id.filter(|id| *id > 0)?,
+                        worker_id: lease.worker_id.clone().filter(|id| !id.is_empty())?,
+                    },
+                    RecoveryReadiness::observed(&lease, terminal_exit),
+                )
+            };
             Some(RecoveryCandidate {
                 wrapper_id: lease.identity.local_wrapper_id,
-                build_id: lease.identity.remote_build_id.filter(|id| *id > 0)?,
-                worker_id: lease.worker_id.filter(|id| !id.is_empty())?,
+                case,
                 heartbeat_unix_ms: lease.heartbeat_unix_ms,
                 terminal_exit,
                 readiness,
@@ -808,7 +875,18 @@ impl RecoveryQueue {
         // than letting the oldest four consume every scan indefinitely.
         // Stable sorting preserves journal age order for equal priorities.
         candidates.sort_by_key(|candidate| self.last_started.get(&candidate.wrapper_id).copied());
-        self.pending = candidates.into();
+        // Historical pre-admission ghosts are necessarily older than most
+        // admitted source owners. Alternate the two classes so neither a large
+        // ghost backlog nor continuously retrying worker recovery can starve
+        // the other, preserving age/attempt fairness within each class.
+        let (mut admitted, mut pre_admission): (VecDeque<_>, VecDeque<_>) = candidates
+            .into_iter()
+            .partition(|candidate| matches!(candidate.case, RecoveryCase::Admitted { .. }));
+        self.pending.clear();
+        while !admitted.is_empty() || !pre_admission.is_empty() {
+            self.pending.extend(admitted.pop_front());
+            self.pending.extend(pre_admission.pop_front());
+        }
         self.starts_remaining = MAX_RECOVERIES_PER_CYCLE;
     }
 
@@ -843,7 +921,9 @@ impl RecoveryQueue {
                     && self.backoff.ready(&candidate.wrapper_id, now)
                     && !self.running.values().any(|running| {
                         running.wrapper_id == candidate.wrapper_id
-                            || running.worker_id == candidate.worker_id
+                            || candidate
+                                .worker_id()
+                                .is_some_and(|worker| running.worker_id() == Some(worker))
                     })
             });
             let Some(next) = next else { break };
@@ -1094,7 +1174,7 @@ async fn eligible_recoveries(
             let mut admission = std::pin::pin!(recovery_admission_from_readiness(
                 admin_store,
                 pool,
-                &candidate.worker_id,
+                candidate.worker_id(),
                 &candidate.readiness,
             ));
             std::future::poll_fn(|cx| std::task::Poll::Ready(admission.as_mut().poll(cx))).await
@@ -1164,8 +1244,8 @@ async fn recover_before(
                 started = true;
                 window.remaining()?;
                 let policy = if local_only {
-                    // No SSH process is needed to reconcile already-retired
-                    // delivery, including the local capability query below.
+                    // Pre-admission and already-retired settlement require no
+                    // SSH process, including the local capability query below.
                     RecoveryClientPolicy::Local
                 } else {
                     // Inspect in the daemon's owned process before spawning
@@ -1215,19 +1295,19 @@ async fn recovery_admission(
 ) -> Result<Option<RecoveryAdmission>, String> {
     let before = read_lease_async(lease_dir, &candidate.wrapper_id).await?;
     check_candidate(&before, &candidate.wrapper_id, Some(candidate))?;
-    recovery_admission_from_readiness(
-        admin_store,
-        pool,
-        &candidate.worker_id,
-        &RecoveryReadiness::observed(&before, candidate.terminal_exit),
-    )
-    .await
+    let readiness = match &candidate.case {
+        RecoveryCase::PreAdmission { .. } => RecoveryReadiness::Local,
+        RecoveryCase::Admitted { .. } => {
+            RecoveryReadiness::observed(&before, candidate.terminal_exit)
+        }
+    };
+    recovery_admission_from_readiness(admin_store, pool, candidate.worker_id(), &readiness).await
 }
 
 async fn recovery_admission_from_readiness(
     admin_store: &Mutex<AdminDisableStore>,
     pool: &WorkerPool,
-    worker_id: &str,
+    worker_id: Option<&str>,
     readiness: &RecoveryReadiness,
 ) -> Result<Option<RecoveryAdmission>, String> {
     let endpoint = match readiness {
@@ -1235,6 +1315,7 @@ async fn recovery_admission_from_readiness(
         RecoveryReadiness::Network(endpoint) => Ok(endpoint),
         RecoveryReadiness::Invalid(error) => Err(error.clone()),
     };
+    let worker_id = worker_id.ok_or("network recovery requires an admitted worker")?;
     let Some(admin) = admin_store.lock().await.automatic_network_permit(worker_id) else {
         return Ok(None);
     };
@@ -1260,12 +1341,29 @@ fn check_candidate(
     wrapper_id: &str,
     candidate: Option<&RecoveryCandidate>,
 ) -> Result<(), String> {
-    if let Some(candidate) = candidate
-        && (candidate.wrapper_id != wrapper_id
-            || before.identity.remote_build_id != Some(candidate.build_id)
-            || before.worker_id.as_deref() != Some(candidate.worker_id.as_str()))
-    {
-        return Err("recovery admission changed after scanning; client was not started".into());
+    if let Some(candidate) = candidate {
+        let unchanged = candidate.wrapper_id == wrapper_id
+            && match &candidate.case {
+                RecoveryCase::Admitted {
+                    build_id,
+                    worker_id,
+                } => {
+                    before.identity.remote_build_id == Some(*build_id)
+                        && before.worker_id.as_deref() == Some(worker_id.as_str())
+                }
+                RecoveryCase::PreAdmission { observed } => {
+                    before == observed.as_ref()
+                        && pre_admission_settlement_candidate(
+                            before,
+                            u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0),
+                        )
+                        && owner_presence(before.wrapper_pid, before.owner_identity().as_ref())
+                            == OwnerPresence::Absent
+                }
+            };
+        if !unchanged {
+            return Err("recovery admission changed after scanning; client was not started".into());
+        }
     }
     if let Some(exit) = candidate.and_then(|candidate| candidate.terminal_exit)
         && (before.recovery.is_some() || before.exit_code.is_some_and(|observed| observed != exit))
@@ -1310,7 +1408,13 @@ async fn recover_in_with_policy(
     window.remaining()?;
     let before = read_lease_before(lease_dir, wrapper_id, window.deadline).await?;
     check_candidate(&before, wrapper_id, candidate)?;
+    let pre_admission = candidate
+        .is_some_and(|candidate| matches!(candidate.case, RecoveryCase::PreAdmission { .. }));
+    if pre_admission && !matches!(policy, RecoveryClientPolicy::Local) {
+        return Err("pre-admission recovery requires enforced local-only execution".into());
+    }
     if matches!(policy, RecoveryClientPolicy::Local)
+        && !pre_admission
         && !local_terminal_settlement_candidate(&before)
         && !candidate.is_some_and(|candidate| candidate.terminal_exit.is_some())
     {
@@ -1346,6 +1450,9 @@ async fn recover_in_with_policy(
     }
     if matches!(policy, RecoveryClientPolicy::Local) {
         command.arg("--daemon-local-only");
+    }
+    if pre_admission {
+        command.arg("--daemon-pre-admission");
     }
     // Journal validation and command preparation can stall synchronously.
     // No expired window may create a recovery client or fresh SSH work.
@@ -1574,7 +1681,7 @@ mod tests {
             Instant::now(),
             |_| true,
             |job| async move {
-                if job.worker_id == "worker-b" {
+                if job.worker_id() == Some("worker-b") {
                     Err("worker settlement still needs retry".into())
                 } else {
                     Ok(RecoveryOutcome::Recovered)
@@ -1587,7 +1694,7 @@ mod tests {
             queue
                 .running
                 .values()
-                .map(|job| job.worker_id.as_str())
+                .map(|job| job.worker_id().unwrap())
                 .collect::<HashSet<_>>(),
             HashSet::from(["worker-a", "worker-b"])
         );
@@ -2107,8 +2214,10 @@ mod tests {
     fn candidate(id: &str, worker: &str) -> RecoveryCandidate {
         RecoveryCandidate {
             wrapper_id: id.to_owned(),
-            build_id: 7,
-            worker_id: worker.to_owned(),
+            case: RecoveryCase::Admitted {
+                build_id: 7,
+                worker_id: worker.to_owned(),
+            },
             heartbeat_unix_ms: 0,
             terminal_exit: None,
             readiness: RecoveryReadiness::Network(None),
@@ -2167,7 +2276,7 @@ mod tests {
         owned.recovery = Some(serde_json::json!({
             "version": 2,
             "wrapper_id": owned.identity.local_wrapper_id,
-            "build_id": candidate.build_id,
+            "build_id": candidate.admitted_build_id(),
             "worker": endpoint,
             "prepared": true,
             "execution_started": true,
@@ -3359,7 +3468,8 @@ mod tests {
         persist_recovery_fixture(&directory, &settled);
         let query = format!(
             "GET /builds/{}?local_wrapper_id={}\n",
-            candidate.build_id, candidate.wrapper_id
+            candidate.admitted_build_id(),
+            candidate.wrapper_id
         );
         let mut receipt = recovery_accounting_request(&context, query.clone()).await;
         if receipt["status"] == "active" {
@@ -3367,15 +3477,20 @@ mod tests {
                 &context,
                 format!(
                     "POST /release-worker?worker={}&build_id={}&local_wrapper_id={}&exit_code=1\n",
-                    candidate.worker_id, candidate.build_id, candidate.wrapper_id
+                    candidate.worker_id().unwrap(),
+                    candidate.admitted_build_id(),
+                    candidate.wrapper_id
                 ),
             )
             .await;
             receipt = recovery_accounting_request(&context, query).await;
         }
         assert_eq!(receipt["status"], "completed");
-        assert_eq!(receipt["record"]["id"], candidate.build_id);
-        assert_eq!(receipt["record"]["worker_id"], candidate.worker_id);
+        assert_eq!(receipt["record"]["id"], candidate.admitted_build_id());
+        assert_eq!(
+            receipt["record"]["worker_id"],
+            candidate.worker_id().unwrap()
+        );
         assert_eq!(receipt["local_wrapper_id"], candidate.wrapper_id);
         assert_eq!(receipt["record"]["exit_code"], 1);
         settled.recovery.as_mut().unwrap()["daemon_exit_code"] =
@@ -3530,7 +3645,7 @@ mod tests {
                 queue
                     .running
                     .values()
-                    .map(|job| &job.worker_id)
+                    .map(|job| job.worker_id().unwrap())
                     .collect::<HashSet<_>>()
                     .len(),
                 queue.running.len()
@@ -3630,7 +3745,8 @@ mod tests {
             &context,
             format!(
                 "GET /builds/{}?local_wrapper_id={}\n",
-                lost_candidate.build_id, leases[9].identity.local_wrapper_id
+                lost_candidate.admitted_build_id(),
+                leases[9].identity.local_wrapper_id
             ),
         )
         .await;
@@ -4509,7 +4625,11 @@ mod tests {
         queue.refresh(candidates.clone());
         queue.start_ready(Instant::now(), |_| std::future::pending());
         assert_eq!(queue.running.len(), MAX_RECOVERIES_PER_CYCLE);
-        let workers: HashSet<_> = queue.running.values().map(|job| &job.worker_id).collect();
+        let workers: HashSet<_> = queue
+            .running
+            .values()
+            .map(|job| job.worker_id().unwrap())
+            .collect();
         assert_eq!(workers.len(), MAX_RECOVERIES_PER_CYCLE);
         assert_eq!(queue.starts_remaining, 0);
         // A fresh scan cannot duplicate running wrappers or allocate more lanes.
@@ -4530,7 +4650,7 @@ mod tests {
             candidate("second", "healthy-worker"),
         ]);
         let run = |job: RecoveryCandidate| async move {
-            if job.worker_id == "blocked-worker" {
+            if job.worker_id() == Some("blocked-worker") {
                 std::future::pending::<()>().await;
             }
             Ok(())
@@ -4923,6 +5043,449 @@ mod tests {
         lease.admit(7, "worker1".to_string(), heartbeat_unix_ms);
         lease.recovery = Some(recipe);
         lease
+    }
+
+    fn pre_admission_lease(heartbeat_unix_ms: u64, pid: u32) -> DurableJobLease {
+        DurableJobLease::new(
+            JobIdentity::new_local(),
+            pid,
+            None,
+            None,
+            heartbeat_unix_ms,
+            false,
+            true,
+            "blake3:never-admitted".into(),
+        )
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn abandoned_pre_admission_fixture(directory: &Path) -> (DurableJobLease, RecoveryCandidate) {
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        let mut lease = pre_admission_lease(
+            now - rch_common::job_identity::PRE_ADMISSION_SETTLEMENT_MIN_AGE_MS - 1000,
+            std::process::id(),
+        );
+        let mut birth = rch_common::process_identity::current_process_identity().unwrap();
+        // A verified different boot establishes that this historical owner is
+        // absent even though its numeric PID now belongs to the test process.
+        let prior_boot = uuid::Uuid::new_v4().to_string();
+        assert_ne!(birth.boot_id, prior_boot);
+        birth.boot_id = prior_boot;
+        lease.process_birth = Some(birth);
+        persist_recovery_fixture(directory, &lease);
+        let selected = recoverable_candidates(
+            directory,
+            now,
+            |lease| owner_presence(lease.wrapper_pid, lease.owner_identity().as_ref()),
+            None,
+        )
+        .into_iter()
+        .find(|candidate| candidate.wrapper_id == lease.identity.local_wrapper_id)
+        .expect("a provably absent old pre-admission owner must be queued");
+        assert!(matches!(selected.case, RecoveryCase::PreAdmission { .. }));
+        (lease, selected)
+    }
+
+    #[test]
+    fn pre_admission_scan_selects_old_absent_journals_and_retains_opaque_neighbors() {
+        let directory = tempfile::tempdir().unwrap();
+        let now = 100 * 60 * 60 * 1000;
+        let threshold = now - rch_common::job_identity::PRE_ADMISSION_SETTLEMENT_MIN_AGE_MS;
+        let mut expected = Vec::new();
+        let mut originals = Vec::new();
+        for phase in [
+            "admission",
+            "queued",
+            "selection_pending",
+            "selection_unconfirmed",
+            "restart_admission_wait",
+        ] {
+            let mut lease = pre_admission_lease(threshold, 11);
+            lease.phase = phase.into();
+            let path = directory
+                .path()
+                .join(format!("{}.json", lease.identity.local_wrapper_id));
+            let bytes = serde_json::to_vec(&lease).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            originals.push((path, bytes));
+            expected.push(lease.identity.local_wrapper_id);
+        }
+        for kind in [
+            "young",
+            "zero-heartbeat",
+            "future-heartbeat",
+            "partial-admission",
+            "recipe",
+            "unknown-field",
+            "unknown-identity-field",
+            "malformed",
+        ] {
+            let mut lease = pre_admission_lease(threshold, 11);
+            match kind {
+                "young" => lease.heartbeat_unix_ms += 1,
+                "zero-heartbeat" => lease.heartbeat_unix_ms = 0,
+                "future-heartbeat" => lease.heartbeat_unix_ms = now + 1,
+                "partial-admission" => lease.identity.remote_build_id = Some(9),
+                "recipe" => lease.recovery = Some(serde_json::json!({"source_roots": ["/owned"]})),
+                _ => {}
+            }
+            let mut value = serde_json::to_value(&lease).unwrap();
+            if kind == "unknown-field" {
+                value["future_custody"] = serde_json::json!({"retain": true});
+            } else if kind == "unknown-identity-field" {
+                value["identity"]["future_admission"] = serde_json::json!(9);
+            }
+            let bytes = if kind == "malformed" {
+                b"{".to_vec()
+            } else {
+                serde_json::to_vec(&value).unwrap()
+            };
+            let path = directory
+                .path()
+                .join(format!("{}.json", lease.identity.local_wrapper_id));
+            std::fs::write(&path, &bytes).unwrap();
+            originals.push((path, bytes));
+        }
+        for presence in [OwnerPresence::Live, OwnerPresence::Unknown] {
+            assert!(recoverable_candidates(directory.path(), now, |_| presence, None).is_empty());
+        }
+        let selected =
+            recoverable_candidates(directory.path(), now, |_| OwnerPresence::Absent, None);
+        assert!(selected.iter().all(|candidate| {
+            matches!(candidate.case, RecoveryCase::PreAdmission { .. })
+                && matches!(candidate.readiness, RecoveryReadiness::Local)
+                && candidate.worker_id().is_none()
+                && candidate.terminal_exit.is_none()
+        }));
+        expected.sort();
+        assert_eq!(
+            selected
+                .into_iter()
+                .map(|candidate| candidate.wrapper_id)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        for (path, bytes) in originals {
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            assert!(!path.with_extension("recovery.lock").exists());
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn pre_admission_revalidates_the_entire_snapshot_and_owner_before_launch() {
+        let directory = tempfile::tempdir().unwrap();
+        let (original, selected) = abandoned_pre_admission_fixture(directory.path());
+        let store = Mutex::new(AdminDisableStore::with_path(directory.path().join("admin")));
+        let pool = WorkerPool::new();
+        let path = directory
+            .path()
+            .join(format!("{}.json", selected.wrapper_id));
+        for change in [
+            "admitted",
+            "recipe",
+            "heartbeat",
+            "command",
+            "live-owner",
+            "unknown-owner",
+        ] {
+            let mut changed = original.clone();
+            match change {
+                "admitted" => changed.admit(9, "new-worker".into(), original.heartbeat_unix_ms),
+                "recipe" => {
+                    changed.recovery = Some(serde_json::json!({"source_roots": ["/owned"]}))
+                }
+                "heartbeat" => changed.heartbeat_unix_ms += 1,
+                "command" => changed.command_fingerprint.push_str("-changed"),
+                "live-owner" => {
+                    changed.process_birth =
+                        rch_common::process_identity::current_process_identity();
+                }
+                "unknown-owner" => changed.process_birth = None,
+                _ => unreachable!(),
+            }
+            let bytes = serde_json::to_vec(&changed).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            let error = recovery_admission(&store, &pool, directory.path(), &selected)
+                .await
+                .err()
+                .expect("a changed journal cannot retain pre-admission authority");
+            assert!(
+                error.contains("admission changed after scanning"),
+                "{change}: {error}"
+            );
+            let error = recover_in_with_policy(
+                &directory.path().join("client-that-must-not-start"),
+                &directory.path().join("unused.sock"),
+                directory.path(),
+                &selected.wrapper_id,
+                Some(&selected),
+                RecoveryClientPolicy::Local,
+                test_recovery_window(),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error.contains("admission changed after scanning"),
+                "{change}: {error}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+            if matches!(change, "live-owner" | "unknown-owner") {
+                // Even an otherwise matching inventory observation cannot
+                // bypass the fresh kernel ownership check at launch.
+                let mut selected = selected.clone();
+                selected.case = RecoveryCase::PreAdmission {
+                    observed: Box::new(changed.clone()),
+                };
+                assert!(check_candidate(&changed, &selected.wrapper_id, Some(&selected)).is_err());
+            }
+        }
+        persist_recovery_fixture(directory.path(), &original);
+        for policy in [
+            RecoveryClientPolicy::Unmanaged,
+            RecoveryClientPolicy::Network {
+                can_disable_background: true,
+            },
+        ] {
+            let error = recover_in_with_policy(
+                &directory.path().join("client-that-must-not-start"),
+                &directory.path().join("unused.sock"),
+                directory.path(),
+                &selected.wrapper_id,
+                Some(&selected),
+                policy,
+                test_recovery_window(),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error.contains("requires enforced local-only execution"),
+                "{error}"
+            );
+        }
+        assert_eq!(
+            read_lease(directory.path(), &selected.wrapper_id).unwrap(),
+            original
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn pre_admission_uses_local_dispatch_and_requires_a_durable_terminal_receipt() {
+        let directory = tempfile::tempdir().unwrap();
+        let (original, selected) = abandoned_pre_admission_fixture(directory.path());
+        let store = Mutex::new(AdminDisableStore::with_path(directory.path().join("admin")));
+        let _held_admin = store.lock().await;
+        let pool = WorkerPool::new();
+        let eligible = tokio::time::timeout(
+            Duration::from_secs(5),
+            eligible_recoveries(&VecDeque::from([selected.clone()]), &store, &pool),
+        )
+        .await
+        .expect("local pre-admission work must not wait for a worker permit");
+        assert_eq!(eligible, HashSet::from([selected.wrapper_id.clone()]));
+        let client = fake_rch(
+            directory.path(),
+            "printf '%s\\n' \"$@\" >\"$(dirname \"$0\")/arguments\"\nexit 0\n",
+        );
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            recover_before(
+                &client,
+                &directory.path().join("unused.sock"),
+                directory.path(),
+                &selected,
+                &store,
+                &pool,
+                test_recovery_window(),
+            ),
+        )
+        .await
+        .expect("the local recovery child must not probe SSH or lock worker admission")
+        .unwrap_err();
+        assert!(error.contains("pre-admission recovery"), "{error}");
+        let arguments = std::fs::read_to_string(directory.path().join("arguments")).unwrap();
+        let arguments: Vec<_> = arguments.lines().collect();
+        assert_eq!(
+            &arguments[..3],
+            ["jobs", "recover", selected.wrapper_id.as_str()]
+        );
+        assert_eq!(
+            &arguments[arguments.len() - 4..],
+            [
+                "--daemon-managed",
+                "false",
+                "--daemon-local-only",
+                "--daemon-pre-admission"
+            ]
+        );
+        assert_eq!(
+            read_lease(directory.path(), &selected.wrapper_id).unwrap(),
+            original
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_admission_queue_shares_budget_and_fairness_with_younger_admitted_owners() {
+        let directory = tempfile::tempdir().unwrap();
+        let now = 100 * 60 * 60 * 1000;
+        for _ in 0..6 {
+            persist_recovery_fixture(directory.path(), &pre_admission_lease(1, 11));
+        }
+        for _ in 0..2 {
+            let owned = lease(
+                now - 1000,
+                11,
+                serde_json::json!({"source_roots": ["/owned"], "retired": false}),
+            );
+            persist_recovery_fixture(directory.path(), &owned);
+        }
+        let all = recoverable_candidates(directory.path(), now, |_| OwnerPresence::Absent, None);
+        assert_eq!(all.len(), 8);
+        assert!(all[..6].iter().all(|job| job.worker_id().is_none()));
+        let admitted_ids: Vec<_> = all[6..].iter().map(|job| job.wrapper_id.clone()).collect();
+        let ghost_ids: Vec<_> = all[..6].iter().map(|job| job.wrapper_id.clone()).collect();
+        let mut queue = RecoveryQueue::default();
+        queue.refresh(all.clone());
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let run = |_| {
+            let release = release.clone();
+            async move {
+                release.acquire().await.unwrap().forget();
+                Ok(RecoveryOutcome::SettlementPending)
+            }
+        };
+        queue.start_ready_if(Instant::now(), |_| true, run);
+        assert_eq!(queue.running.len(), MAX_RECOVERIES_PER_CYCLE);
+        assert_eq!(queue.starts_remaining, 0);
+        assert_eq!(
+            queue
+                .running
+                .values()
+                .filter(|job| job.worker_id().is_none())
+                .count(),
+            3
+        );
+        assert_eq!(
+            queue
+                .running
+                .values()
+                .filter(|job| job.worker_id() == Some("worker1"))
+                .count(),
+            1
+        );
+        let first: HashSet<_> = queue
+            .running
+            .values()
+            .map(|job| job.wrapper_id.clone())
+            .collect();
+        assert!(first.contains(&admitted_ids[0]));
+        assert!(ghost_ids[..3].iter().all(|id| first.contains(id)));
+        queue.refresh(all.clone());
+        queue.start_ready_if(Instant::now(), |_| true, run);
+        assert_eq!(queue.running.len(), MAX_RECOVERIES_PER_CYCLE);
+        release.add_permits(MAX_RECOVERIES_PER_CYCLE);
+        while !queue.running.is_empty() {
+            assert_eq!(
+                queue.next_completed().await.unwrap().1,
+                Ok(RecoveryOutcome::SettlementPending)
+            );
+        }
+        queue.refresh(all);
+        queue.start_ready_if(Instant::now(), |_| true, run);
+        assert_eq!(queue.running.len(), MAX_RECOVERIES_PER_CYCLE);
+        let second: HashSet<_> = queue
+            .running
+            .values()
+            .map(|job| job.wrapper_id.clone())
+            .collect();
+        assert!(second.contains(&admitted_ids[1]));
+        assert!(ghost_ids[3..].iter().all(|id| second.contains(id)));
+        assert!(
+            first.is_disjoint(&second),
+            "each class keeps least-attempted fairness"
+        );
+        queue.tasks.shutdown().await;
+    }
+
+    #[test]
+    fn pre_admission_completion_preserves_no_start_evidence_until_normal_retention() {
+        use rch_common::job_identity::{JobLifecycleState, journal::lease_reap_candidate};
+
+        let directory = tempfile::tempdir().unwrap();
+        let now = 1 + rch_common::job_identity::PRE_ADMISSION_SETTLEMENT_MIN_AGE_MS;
+        let before = pre_admission_lease(1, 11);
+        let path = directory
+            .path()
+            .join(format!("{}.json", before.identity.local_wrapper_id));
+        let mut settled = before.clone();
+        settled.state = JobLifecycleState::FailedBeforeAdmission;
+        settled.phase = "failed_before_admission".into();
+        settled.heartbeat_unix_ms = now;
+        settled.terminal_acknowledged = true;
+        assert!(verify_recovery_completion(&before, &before).is_err());
+        verify_recovery_completion(&before, &settled).unwrap();
+        assert!(settled.exit_code.is_none());
+        assert!(settled.identity.remote_build_id.is_none());
+        assert!(settled.worker_id.is_none());
+        let retention_ms = 60 * 60 * 1000;
+        assert!(!lease_reap_candidate(&path, &settled, now, retention_ms));
+        assert!(!lease_reap_candidate(
+            &path,
+            &settled,
+            now + retention_ms - 1,
+            retention_ms
+        ));
+        assert!(lease_reap_candidate(
+            &path,
+            &settled,
+            now + retention_ms,
+            retention_ms
+        ));
+        persist_recovery_fixture(directory.path(), &settled);
+        assert!(
+            recoverable_candidates(directory.path(), now, |_| OwnerPresence::Absent, None)
+                .is_empty()
+        );
+        assert_eq!(
+            read_lease(directory.path(), &before.identity.local_wrapper_id).unwrap(),
+            settled
+        );
+
+        for change in [
+            "exit",
+            "admission",
+            "recipe",
+            "state",
+            "phase",
+            "ack",
+            "young",
+            "policy",
+        ] {
+            let mut changed = settled.clone();
+            match change {
+                "exit" => changed.exit_code = Some(102),
+                "admission" => changed.identity.remote_build_id = Some(7),
+                "recipe" => changed.recovery = Some(serde_json::json!({"retired": true})),
+                "state" => changed.state = JobLifecycleState::Finished,
+                "phase" => changed.phase = "finished".into(),
+                "ack" => changed.terminal_acknowledged = false,
+                "young" => changed.heartbeat_unix_ms -= 1,
+                "policy" => changed.strict_remote = !changed.strict_remote,
+                _ => unreachable!(),
+            }
+            assert!(
+                verify_recovery_completion(&before, &changed).is_err(),
+                "{change}"
+            );
+        }
+        let mut opaque = serde_json::to_value(&settled).unwrap();
+        opaque["future_custody"] = serde_json::json!({"retain": true});
+        let bytes = serde_json::to_vec(&opaque).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(read_lease(directory.path(), &before.identity.local_wrapper_id).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
 
     #[test]
@@ -5836,7 +6399,10 @@ mod tests {
         std::fs::write(&path, &journal).unwrap();
         for (worker, build) in [("other-worker", 7), ("worker1", 8)] {
             let mut candidate = candidate(id, worker);
-            candidate.build_id = build;
+            candidate.case = RecoveryCase::Admitted {
+                build_id: build,
+                worker_id: worker.into(),
+            };
             let error = recover_in(
                 &dir.path().join("client-that-must-not-start"),
                 &dir.path().join("unused.sock"),

@@ -2943,17 +2943,24 @@ impl DurableLeaseWriter {
     pub(crate) fn settle_abandoned_pre_admission(&self, now_unix_ms: u64) -> anyhow::Result<()> {
         let mut lease = self.lease.lock().unwrap_or_else(|p| p.into_inner());
         anyhow::ensure!(
-            lease.identity.remote_build_id.is_none()
-                && lease.worker_id.is_none()
-                && lease.recovery.is_none()
-                && lease.exit_code.is_none()
-                && !lease.terminal_acknowledged,
-            "pre-admission recovery cannot retire an admitted or completed lease"
-        );
-        anyhow::ensure!(
             daemon_absence_is_conclusive(&lease, now_unix_ms),
             "original wrapper is absent before daemon admission; acknowledgement waits until the lease is 24h old"
         );
+        anyhow::ensure!(
+            rch_common::job_identity::pre_admission_settlement_candidate(&lease, now_unix_ms),
+            "pre-admission recovery requires an unfinished queued journal without execution or recovery evidence; journal retained"
+        );
+        #[cfg(unix)]
+        {
+            let owner = self
+                .recovery_ownership
+                .as_ref()
+                .context("pre-admission recovery requires exclusive journal ownership")?;
+            anyhow::ensure!(
+                owner.read_fully_modeled(&lease.identity.local_wrapper_id)? == *lease,
+                "pre-admission journal changed under its recovery owner; journal retained"
+            );
+        }
         let mut next = lease.clone();
         next.state = rch_common::job_identity::JobLifecycleState::FailedBeforeAdmission;
         next.heartbeat("failed_before_admission", now_unix_ms);

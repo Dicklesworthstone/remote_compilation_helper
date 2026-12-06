@@ -4,7 +4,9 @@
 #![cfg(target_os = "linux")]
 
 use rch_common::job_identity::journal::JobJournalGate;
-use rch_common::job_identity::{DurableJobLease, JobIdentity};
+use rch_common::job_identity::{
+    DurableJobLease, JobIdentity, JobLifecycleState, PRE_ADMISSION_SETTLEMENT_MIN_AGE_MS,
+};
 use rch_common::job_recovery::AUTOMATIC_RECOVERY_DEFERRED_EXIT_CODE;
 use rch_common::process_identity::{ProcessObservation, observe_process};
 use rch_common::{CompilationKind, TransferConfig, WorkerConfig, WorkerId};
@@ -123,6 +125,22 @@ impl Fixture {
             .env("RCH_TEST_TRANSPORT_SENTINEL", sentinel)
             .process_group(0)
             // OwnedChild keeps this parent permission pipe open until exit.
+            .stdin(Stdio::piped());
+        OwnedChild(Some(command.spawn().unwrap()))
+    }
+
+    fn spawn_pre_admission(&self, transport_bin: &Path, sentinel: &Path) -> OwnedChild {
+        let mut command = self.command("recover", Some(5));
+        command
+            .args([
+                "--daemon-managed",
+                "false",
+                "--daemon-local-only",
+                "--daemon-pre-admission",
+            ])
+            .env("PATH", transport_bin)
+            .env("RCH_TEST_TRANSPORT_SENTINEL", sentinel)
+            .process_group(0)
             .stdin(Stdio::piped());
         OwnedChild(Some(command.spawn().unwrap()))
     }
@@ -257,6 +275,248 @@ fn output_text(output: &Output) -> String {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     )
+}
+
+fn make_pre_admission_owner_absent(lease: &mut DurableJobLease) {
+    let mut owner = OwnedChild(Some(
+        Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    ));
+    let pid = owner.0.as_ref().unwrap().id();
+    let ProcessObservation::Present(birth) = observe_process(pid) else {
+        panic!("owned wrapper must expose its actual process birth identity");
+    };
+    lease.wrapper_pid = pid;
+    lease.process_start_ticks = Some(process_start_ticks(pid));
+    lease.process_birth = Some(birth);
+    drop(owner.0.as_mut().unwrap().stdin.take());
+    assert!(owner.finish().status.success());
+}
+
+fn old_pre_admission_fixture() -> Fixture {
+    let mut fixture = Fixture::new(false);
+    fixture.lease.heartbeat_unix_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap()
+        - PRE_ADMISSION_SETTLEMENT_MIN_AGE_MS
+        - 60_000;
+    fixture.lease.phase = "selection_unconfirmed".into();
+    make_pre_admission_owner_absent(&mut fixture.lease);
+    write_lease(&fixture.lease_path, &fixture.lease);
+    fixture
+}
+
+fn pre_admission_traps(fixture: &Fixture) -> (UnixListener, PathBuf, PathBuf) {
+    let listener = UnixListener::bind(&fixture.socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let transport_bin = fixture.root.path().join("transport-bin");
+    let sentinel = fixture.root.path().join("transport-attempted");
+    fs::create_dir(&transport_bin).unwrap();
+    for name in ["ssh", "rsync"] {
+        let executable = transport_bin.join(name);
+        fs::write(
+            &executable,
+            "#!/bin/sh\nprintf '%s\\n' \"$0\" >> \"$RCH_TEST_TRANSPORT_SENTINEL\"\nexit 97\n",
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    (listener, transport_bin, sentinel)
+}
+
+fn assert_pre_admission_stayed_local(listener: &UnixListener, sentinel: &Path) {
+    match listener.accept() {
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+        Ok(_) => panic!("pre-admission settlement contacted the daemon"),
+        Err(error) => panic!("inspect daemon IPC trap: {error}"),
+    }
+    assert!(!sentinel.exists(), "worker transport was invoked");
+}
+
+#[test]
+fn pre_admission_cli_settles_old_dead_wrappers_without_daemon_or_worker_transport() {
+    for phase in [
+        "admission",
+        "queued",
+        "selection_pending",
+        "selection_unconfirmed",
+        "restart_admission_wait",
+    ] {
+        let mut fixture = old_pre_admission_fixture();
+        fixture.lease.phase = phase.into();
+        write_lease(&fixture.lease_path, &fixture.lease);
+        let (listener, transport_bin, sentinel) = pre_admission_traps(&fixture);
+        let output = fixture
+            .spawn_pre_admission(&transport_bin, &sentinel)
+            .finish();
+        assert_pre_admission_stayed_local(&listener, &sentinel);
+        let result = output_json(&output);
+        assert_eq!(result["status"], "failed_before_admission", "{phase}");
+        assert_eq!(result["identity"], json!(fixture.lease.identity));
+        assert_eq!(result["terminal_acknowledged"], true);
+        assert!(result["exit_code"].is_null());
+        assert!(result["admission"].is_null());
+
+        let settled: DurableJobLease =
+            serde_json::from_slice(&fs::read(&fixture.lease_path).unwrap()).unwrap();
+        assert!(settled.heartbeat_unix_ms > fixture.lease.heartbeat_unix_ms);
+        let mut expected = fixture.lease.clone();
+        expected.state = JobLifecycleState::FailedBeforeAdmission;
+        expected.phase = "failed_before_admission".into();
+        expected.terminal_acknowledged = true;
+        expected.heartbeat_unix_ms = settled.heartbeat_unix_ms;
+        assert_eq!(settled, expected);
+        assert!(!fixture.cancel_receipt().exists());
+    }
+}
+
+#[test]
+fn pre_admission_cli_retains_live_unknown_recent_partial_and_unmodeled_journals() {
+    for case in [
+        "live",
+        "unknown-owner",
+        "recent",
+        "future-heartbeat",
+        "build-only",
+        "worker-only",
+        "empty-worker",
+        "recovery",
+        "exit-code",
+        "unknown-field",
+        "unknown-identity-field",
+    ] {
+        let mut fixture = old_pre_admission_fixture();
+        match case {
+            "live" | "unknown-owner" => {
+                fixture.lease.wrapper_pid = std::process::id();
+                fixture.lease.process_start_ticks = Some(process_start_ticks(std::process::id()));
+                fixture.lease.process_birth = None;
+                if case == "unknown-owner" {
+                    fixture.lease.process_start_ticks = None;
+                    fixture.lease.boot_id = None;
+                }
+            }
+            "recent" | "future-heartbeat" => {
+                fixture.lease.heartbeat_unix_ms =
+                    u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+                if case == "future-heartbeat" {
+                    fixture.lease.heartbeat_unix_ms += PRE_ADMISSION_SETTLEMENT_MIN_AGE_MS;
+                }
+            }
+            "build-only" => fixture.lease.identity.remote_build_id = Some(42),
+            "worker-only" => fixture.lease.worker_id = Some("worker-a".into()),
+            "empty-worker" => fixture.lease.worker_id = Some(String::new()),
+            "recovery" => fixture.lease.recovery = Some(json!({"retired": false})),
+            "exit-code" => fixture.lease.exit_code = Some(0),
+            "unknown-field" | "unknown-identity-field" => {}
+            _ => unreachable!(),
+        }
+        let mut document = serde_json::to_value(&fixture.lease).unwrap();
+        if case == "unknown-field" {
+            document["future_custody"] = json!({"retained": ["original evidence"]});
+        } else if case == "unknown-identity-field" {
+            document["identity"]["future_admission"] = json!({"retained": true});
+        }
+        let before = serde_json::to_vec(&document).unwrap();
+        fs::write(&fixture.lease_path, &before).unwrap();
+        let (listener, transport_bin, sentinel) = pre_admission_traps(&fixture);
+        let output = fixture
+            .spawn_pre_admission(&transport_bin, &sentinel)
+            .finish();
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{case}: {}",
+            output_text(&output)
+        );
+        assert_eq!(fs::read(&fixture.lease_path).unwrap(), before, "{case}");
+        assert_pre_admission_stayed_local(&listener, &sentinel);
+        assert!(!fixture.cancel_receipt().exists(), "{case}");
+    }
+}
+
+#[test]
+fn pre_admission_cli_retries_gate_contention_without_following_new_admission() {
+    for rewrite in ["unchanged", "admitted", "refreshed"] {
+        let mut fixture = old_pre_admission_fixture();
+        let (listener, transport_bin, sentinel) = pre_admission_traps(&fixture);
+        let gate = JobJournalGate::try_acquire(&fixture.lease_path)
+            .unwrap()
+            .unwrap();
+        let before = fs::read(&fixture.lease_path).unwrap();
+        let deferred = fixture
+            .spawn_pre_admission(&transport_bin, &sentinel)
+            .finish();
+        assert_eq!(
+            deferred.status.code(),
+            Some(AUTOMATIC_RECOVERY_DEFERRED_EXIT_CODE),
+            "{}",
+            output_text(&deferred)
+        );
+        assert_eq!(fs::read(&fixture.lease_path).unwrap(), before);
+        assert_pre_admission_stayed_local(&listener, &sentinel);
+
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        match rewrite {
+            "admitted" => fixture.lease.admit(42, "new-worker".into(), now),
+            "refreshed" => fixture.lease.heartbeat_unix_ms = now,
+            "unchanged" => {}
+            _ => unreachable!(),
+        }
+        write_lease(&fixture.lease_path, &fixture.lease);
+        let rewritten = fs::read(&fixture.lease_path).unwrap();
+        drop(gate);
+        let retried = fixture
+            .spawn_pre_admission(&transport_bin, &sentinel)
+            .finish();
+        assert_pre_admission_stayed_local(&listener, &sentinel);
+        if rewrite == "unchanged" {
+            assert_eq!(output_json(&retried)["status"], "failed_before_admission");
+        } else {
+            assert_eq!(retried.status.code(), Some(1), "{}", output_text(&retried));
+            assert_eq!(
+                fs::read(&fixture.lease_path).unwrap(),
+                rewritten,
+                "{rewrite}"
+            );
+        }
+    }
+}
+
+#[test]
+fn pre_admission_cli_requires_its_local_managed_flags_before_reading_history() {
+    for options in [
+        vec!["--daemon-pre-admission"],
+        vec!["--daemon-pre-admission", "--daemon-local-only"],
+        vec![
+            "--daemon-pre-admission",
+            "--daemon-local-only",
+            "--daemon-managed",
+            "false",
+            "--cargo-json",
+        ],
+    ] {
+        let fixture = old_pre_admission_fixture();
+        let before = fs::read(&fixture.lease_path).unwrap();
+        let (listener, transport_bin, sentinel) = pre_admission_traps(&fixture);
+        let mut command = fixture.command("recover", Some(5));
+        command
+            .args(&options)
+            .env("PATH", &transport_bin)
+            .env("RCH_TEST_TRANSPORT_SENTINEL", &sentinel)
+            .stdin(Stdio::piped());
+        let output = OwnedChild(Some(command.spawn().unwrap())).finish();
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{options:?}: {}",
+            output_text(&output)
+        );
+        assert_eq!(fs::read(&fixture.lease_path).unwrap(), before);
+        assert_pre_admission_stayed_local(&listener, &sentinel);
+    }
 }
 
 #[test]

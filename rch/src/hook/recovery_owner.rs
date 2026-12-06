@@ -47,6 +47,22 @@ impl RecoveryOwnership {
         DurableLeaseWriter::decode_journal(&bytes, wrapper_id)
     }
 
+    /// A local no-admission settlement cannot interpret or discard evidence
+    /// introduced by another writer version. Check the bytes under this gate,
+    /// not a second path-based observation made before ownership was acquired.
+    pub(in crate::hook) fn read_fully_modeled(
+        &self,
+        wrapper_id: &str,
+    ) -> anyhow::Result<DurableJobLease> {
+        let (_, bytes) = self.gate.read_snapshot()?;
+        let lease = DurableLeaseWriter::decode_journal(&bytes, wrapper_id)?;
+        anyhow::ensure!(
+            rch_common::job_identity::journal::lease_bytes_fully_modeled(&bytes, &lease),
+            "pre-admission journal contains unknown evidence; journal retained"
+        );
+        Ok(lease)
+    }
+
     /// Keep prior custody separately from the current attempt's authority.
     /// The gate verifies exact current bytes before and after the durable copy.
     pub(in crate::hook) fn retain_snapshot(

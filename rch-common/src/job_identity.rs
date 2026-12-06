@@ -3110,6 +3110,45 @@ pub fn source_sync_recovery_is_valid(recipe: &serde_json::Value) -> bool {
     }
 }
 
+/// Minimum age for settling a journal whose wrapper disappeared before admission.
+/// This matches the daemon's maximum lifetime for an unconfirmed admission.
+pub const PRE_ADMISSION_SETTLEMENT_MIN_AGE_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Select an abandoned pre-admission journal for local terminal settlement.
+///
+/// Age and shape only select an attempt. The caller must prove the recorded
+/// owner absent, acquire the original journal gate, and reload the exact fully
+/// modeled journal before publishing `FailedBeforeAdmission` without an exit
+/// code. No worker, execution, recovery or custody evidence may be discarded.
+#[must_use]
+pub fn pre_admission_settlement_candidate(lease: &DurableJobLease, now_unix_ms: u64) -> bool {
+    let canonical_wrapper = lease
+        .identity
+        .local_wrapper_id
+        .strip_prefix(LOCAL_WRAPPER_ID_PREFIX)
+        .is_some_and(|suffix| Uuid::parse_str(suffix).is_ok_and(|id| id.to_string() == suffix));
+    lease.schema_version == 1
+        && canonical_wrapper
+        && lease.state == JobLifecycleState::Queued
+        && matches!(
+            lease.phase.as_str(),
+            "admission"
+                | "queued"
+                | "selection_pending"
+                | "selection_unconfirmed"
+                | "restart_admission_wait"
+        )
+        && lease.identity.remote_build_id.is_none()
+        && lease.worker_id.is_none()
+        && lease.recovery.is_none()
+        && lease.custody_release.is_none()
+        && lease.exit_code.is_none()
+        && !lease.terminal_acknowledged
+        && lease.heartbeat_unix_ms > 0
+        && now_unix_ms.saturating_sub(lease.heartbeat_unix_ms)
+            >= PRE_ADMISSION_SETTLEMENT_MIN_AGE_MS
+}
+
 /// Select a retired delivery whose remaining settlement can use local daemon IPC.
 ///
 /// This is a structural admission check, not permission to run general recovery.
@@ -3235,6 +3274,116 @@ impl JobRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pre_admission_settlement_requires_the_full_absence_window() {
+        let heartbeat = 1_000_000;
+        let mut lease = DurableJobLease::new(
+            JobIdentity::new_local(),
+            4242,
+            None,
+            None,
+            heartbeat,
+            true,
+            false,
+            "blake3:original-command".into(),
+        );
+        let mature = heartbeat + PRE_ADMISSION_SETTLEMENT_MIN_AGE_MS;
+        for phase in [
+            "admission",
+            "queued",
+            "selection_pending",
+            "selection_unconfirmed",
+            "restart_admission_wait",
+        ] {
+            lease.phase = phase.into();
+            for now in [0, heartbeat - 1, heartbeat, mature - 1] {
+                assert!(
+                    !pre_admission_settlement_candidate(&lease, now),
+                    "{phase}: {now}"
+                );
+            }
+            assert!(
+                pre_admission_settlement_candidate(&lease, mature),
+                "{phase}"
+            );
+            assert!(
+                pre_admission_settlement_candidate(&lease, u64::MAX),
+                "{phase}"
+            );
+        }
+        lease.heartbeat_unix_ms = 0;
+        assert!(!pre_admission_settlement_candidate(&lease, u64::MAX));
+        lease.heartbeat_unix_ms = u64::MAX;
+        assert!(!pre_admission_settlement_candidate(&lease, u64::MAX));
+    }
+
+    #[test]
+    fn pre_admission_settlement_preserves_every_admission_or_custody_obligation() {
+        let original = DurableJobLease::new(
+            JobIdentity::new_local(),
+            4242,
+            None,
+            None,
+            1,
+            true,
+            false,
+            "blake3:original-command".into(),
+        );
+        let now = 1 + PRE_ADMISSION_SETTLEMENT_MIN_AGE_MS;
+        assert!(pre_admission_settlement_candidate(&original, now));
+        for change in [
+            "schema",
+            "wrapper",
+            "noncanonical_wrapper",
+            "zero_build",
+            "build",
+            "empty_worker",
+            "worker",
+            "recipe",
+            "custody",
+            "exit",
+            "acknowledged",
+            "running",
+            "finished",
+            "abandoned",
+            "failed_before_admission",
+            "execution_phase",
+            "unknown_phase",
+        ] {
+            let mut lease = original.clone();
+            match change {
+                "schema" => lease.schema_version = 2,
+                "wrapper" => lease.identity.local_wrapper_id = "../other-job".into(),
+                "noncanonical_wrapper" => {
+                    lease.identity.local_wrapper_id =
+                        "rchw-AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA".into();
+                }
+                "zero_build" => lease.identity.remote_build_id = Some(0),
+                "build" => lease.identity.remote_build_id = Some(7),
+                "empty_worker" => lease.worker_id = Some(String::new()),
+                "worker" => lease.worker_id = Some("worker".into()),
+                "recipe" => lease.recovery = Some(serde_json::json!({"version": 3})),
+                "custody" => {
+                    lease.custody_release = Some(JobLeaseCustodyRelease {
+                        version: 1,
+                        recovery_blake3: "0".repeat(64),
+                        payloads: Vec::new(),
+                    });
+                }
+                "exit" => lease.exit_code = Some(0),
+                "acknowledged" => lease.terminal_acknowledged = true,
+                "running" => lease.state = JobLifecycleState::Running,
+                "finished" => lease.state = JobLifecycleState::Finished,
+                "abandoned" => lease.state = JobLifecycleState::Abandoned,
+                "failed_before_admission" => lease.state = JobLifecycleState::FailedBeforeAdmission,
+                "execution_phase" => lease.phase = "execute".into(),
+                "unknown_phase" => lease.phase = "future_admission".into(),
+                _ => unreachable!(),
+            }
+            assert!(!pre_admission_settlement_candidate(&lease, now), "{change}");
+        }
+    }
 
     fn local_settlement_lease(exit: i32) -> DurableJobLease {
         let mut lease = DurableJobLease::new(
