@@ -34,6 +34,11 @@ pub type RemoteBuildId = u64;
 /// Prefix of every local wrapper id, so logs and cleanup can recognise them.
 pub const LOCAL_WRAPPER_ID_PREFIX: &str = "rchw-";
 
+/// Maximum size of one journal document read for observation or reclamation.
+/// Payload receipts have their own independent bound. Oversized documents
+/// remain evidence; rejecting them must not imply an absent or terminal job.
+pub const MAX_JOB_LEASE_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Resolve the durable client-lease directory using RCH's shared state-home
 /// policy.  Both the hook and restart remediator use this function so they
 /// cannot accidentally inspect different state roots.
@@ -58,7 +63,9 @@ pub fn default_job_lease_directory() -> PathBuf {
 /// the daemon's history reaper. The persistent lock inode is never unlinked.
 #[cfg(unix)]
 pub mod journal {
-    use super::{DurableJobLease, JobLeasePayload, LOCAL_WRAPPER_ID_PREFIX};
+    use super::{
+        DurableJobLease, JobLeasePayload, LOCAL_WRAPPER_ID_PREFIX, MAX_JOB_LEASE_JOURNAL_BYTES,
+    };
     use anyhow::{Context, Result, ensure};
     use rustix::fs::{Mode, OFlags};
     use serde::Serialize;
@@ -107,11 +114,37 @@ pub mod journal {
             rustix::fs::openat(directory, name, READ_FLAGS, Mode::empty())
                 .map_err(std::io::Error::from)?,
         );
-        ensure!(file.metadata()?.is_file(), "journal is not a regular file");
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
-            .context("journal read failed")?;
+        let metadata = file.metadata()?;
+        ensure!(metadata.is_file(), "journal is not a regular file");
+        let bytes =
+            read_bounded_journal_bytes(&mut file, metadata.len(), MAX_JOB_LEASE_JOURNAL_BYTES)?;
         Ok((file, bytes))
+    }
+
+    fn read_bounded_journal_bytes(
+        file: &mut File,
+        observed_len: u64,
+        limit: u64,
+    ) -> Result<Vec<u8>> {
+        // Reject sparse or corrupt large files before allocating their bytes.
+        // The same opened inode can grow after metadata, so that observation
+        // must never replace the independent streaming bound below.
+        ensure!(
+            observed_len <= limit,
+            "job lease journal is {observed_len} bytes, exceeding the {limit}-byte limit; evidence retained"
+        );
+        let read_limit = limit
+            .checked_add(1)
+            .context("journal size limit overflow")?;
+        let mut bytes = Vec::new();
+        file.take(read_limit)
+            .read_to_end(&mut bytes)
+            .context("journal read failed")?;
+        ensure!(
+            u64::try_from(bytes.len()).is_ok_and(|length| length <= limit),
+            "job lease journal grew beyond the {limit}-byte limit while reading; evidence retained"
+        );
+        Ok(bytes)
     }
 
     /// Observe a journal without taking ownership. Reject symlinks and special
@@ -1300,6 +1333,128 @@ pub mod journal {
             let path = directory.join(format!("{}.json", lease.identity.local_wrapper_id));
             write_private(&path, &serde_json::to_vec(&lease).unwrap());
             (lease, path)
+        }
+
+        #[test]
+        fn journal_reads_reject_oversized_files_without_discarding_evidence() {
+            let root = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let (lease, path) = prunable_history(root.path());
+            let original = serde_json::to_vec(&lease).unwrap();
+            let expanded = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            // A sparse file exercises the production 64 MiB bound without
+            // constructing a large fixture allocation in the test itself.
+            expanded.set_len(MAX_JOB_LEASE_JOURNAL_BYTES + 1).unwrap();
+            let metadata = expanded.metadata().unwrap();
+            let directory = JobLeaseDirectory::open(root.path()).unwrap();
+            let gate = JobJournalGate::try_acquire(&path).unwrap().unwrap();
+
+            for error in [
+                read_lease_bytes(&path).unwrap_err(),
+                directory
+                    .read_lease_bytes(path.file_name().unwrap())
+                    .unwrap_err(),
+                gate.read_snapshot().unwrap_err(),
+            ] {
+                assert!(error.to_string().contains("exceeding"), "{error:#}");
+                assert!(error.to_string().contains("evidence retained"), "{error:#}");
+            }
+            let after = std::fs::metadata(&path).unwrap();
+            assert_eq!(after.ino(), metadata.ino());
+            assert_eq!(after.len(), MAX_JOB_LEASE_JOURNAL_BYTES + 1);
+            let mut prefix = vec![0; original.len()];
+            File::open(&path).unwrap().read_exact(&mut prefix).unwrap();
+            assert_eq!(prefix, original);
+            assert!(path.with_extension("recovery.lock").is_file());
+        }
+
+        #[test]
+        fn journal_byte_limit_accepts_boundary_and_rejects_growth_after_metadata() {
+            use std::io::Seek;
+
+            let root = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let path = root.path().join("bounded.json");
+            let original = b"{\"retained\":true}";
+            write_private(&path, original);
+            let limit = u64::try_from(original.len()).unwrap();
+            let mut boundary = File::open(&path).unwrap();
+            let observed_len = boundary.metadata().unwrap().len();
+            assert_eq!(
+                read_bounded_journal_bytes(&mut boundary, observed_len, limit).unwrap(),
+                original
+            );
+
+            let mut growing = File::open(&path).unwrap();
+            let observed_len = growing.metadata().unwrap().len();
+            let suffix = b" additional retained evidence";
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(suffix)
+                .unwrap();
+            // This is an actual growth between metadata and read on the same
+            // opened inode. The reader must inspect at most one overflow byte.
+            let error = read_bounded_journal_bytes(&mut growing, observed_len, limit).unwrap_err();
+            assert!(error.to_string().contains("grew beyond"), "{error:#}");
+            assert_eq!(growing.stream_position().unwrap(), limit + 1);
+
+            let mut oversized = File::open(&path).unwrap();
+            let observed_len = oversized.metadata().unwrap().len();
+            assert!(read_bounded_journal_bytes(&mut oversized, observed_len, limit).is_err());
+            assert_eq!(oversized.stream_position().unwrap(), 0);
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                [original.as_slice(), suffix.as_slice()].concat()
+            );
+        }
+
+        #[test]
+        fn prune_retains_oversized_journal_and_reclaims_eligible_neighbor() {
+            let root = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let (_, oversized_path) = prunable_history(root.path());
+            let oversized_file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&oversized_path)
+                .unwrap();
+            oversized_file
+                .set_len(MAX_JOB_LEASE_JOURNAL_BYTES + 1)
+                .unwrap();
+            let oversized_inode = oversized_file.metadata().unwrap().ino();
+            let (eligible, eligible_path) = prunable_history(root.path());
+
+            let preview = prune_job_leases(root.path(), Duration::from_secs(3600), false).unwrap();
+            assert_eq!(preview.entries_scanned, 2);
+            assert_eq!(preview.leases_scanned, 2);
+            assert_eq!(
+                preview.candidates,
+                [eligible.identity.local_wrapper_id.clone()]
+            );
+            assert!(preview.reclaimed.is_empty());
+            assert_eq!(preview.retained, 1);
+            assert_eq!(preview.errors.len(), 1);
+            assert!(preview.errors[0].error.contains("exceeding"));
+            assert!(eligible_path.is_file());
+            assert!(!oversized_path.with_extension("recovery.lock").exists());
+            assert!(!eligible_path.with_extension("recovery.lock").exists());
+
+            let applied = prune_job_leases(root.path(), Duration::from_secs(3600), true).unwrap();
+            assert_eq!(applied.reclaimed, [eligible.identity.local_wrapper_id]);
+            assert_eq!(applied.retained, 1);
+            assert_eq!(applied.errors.len(), 1);
+            assert!(!eligible_path.exists());
+            let after = std::fs::metadata(&oversized_path).unwrap();
+            assert_eq!(after.ino(), oversized_inode);
+            assert_eq!(after.len(), MAX_JOB_LEASE_JOURNAL_BYTES + 1);
+            assert!(!oversized_path.with_extension("recovery.lock").exists());
         }
 
         #[test]

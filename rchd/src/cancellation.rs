@@ -213,7 +213,7 @@ fn provably_unlaunched_before_source(
     {
         return false;
     }
-    let Ok(bytes) = std::fs::read(lease_dir.join(format!("{wrapper}.json"))) else {
+    let Ok(Some(bytes)) = read_client_lease_journal(lease_dir, wrapper) else {
         return false;
     };
     let Ok(lease) = serde_json::from_slice::<DurableJobLease>(&bytes) else {
@@ -282,14 +282,43 @@ fn provably_abandoned_unlaunched(
 /// Whether this dispatcher's client lease for `wrapper` still owns worker
 /// source. An unreadable lease fails closed (treated as owning).
 pub(crate) fn client_lease_owns_source(lease_dir: &std::path::Path, wrapper: &str) -> bool {
-    let path = lease_dir.join(format!("{wrapper}.json"));
-    match std::fs::read(&path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+    match read_client_lease_journal(lease_dir, wrapper) {
+        Ok(None) => false,
         Err(_) => true,
-        Ok(bytes) => serde_json::from_slice::<rch_common::job_identity::DurableJobLease>(&bytes)
-            .map_or(true, |lease| {
-                crate::api::lease_owns_unretired_source(&lease)
-            }),
+        Ok(Some(bytes)) => {
+            serde_json::from_slice::<rch_common::job_identity::DurableJobLease>(&bytes)
+                .map_or(true, |lease| {
+                    crate::api::lease_owns_unretired_source(&lease)
+                })
+        }
+    }
+}
+
+/// Bound cancellation's observations just like admission and recovery. A
+/// missing child is conclusive only while its held directory is still current;
+/// disappearance or replacement of that directory must retain source custody.
+fn read_client_lease_journal(
+    lease_dir: &std::path::Path,
+    wrapper: &str,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    use rch_common::job_identity::journal::JobLeaseDirectory;
+
+    let Some(directory) = JobLeaseDirectory::open_if_exists(lease_dir)? else {
+        return Ok(None);
+    };
+    let name = std::ffi::OsString::from(format!("{wrapper}.json"));
+    let bytes = directory.read_lease_bytes(&name);
+    directory.verify()?;
+    match bytes {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -2585,6 +2614,127 @@ wait
         assert!(provably_abandoned_unlaunched(&build, now, no_lease));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn client_lease_journal_reads_bound_evidence_without_releasing_source() {
+        use rch_common::job_identity::{DurableJobLease, JobIdentity, MAX_JOB_LEASE_JOURNAL_BYTES};
+        use std::io::Read;
+        use std::os::unix::fs::MetadataExt;
+
+        let root = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let directory = root.path().join("journals");
+        let lease = DurableJobLease::new(
+            JobIdentity::new_local(),
+            0,
+            None,
+            None,
+            1,
+            true,
+            false,
+            "blake3:source-fence-fixture".into(),
+        );
+        let wrapper = &lease.identity.local_wrapper_id;
+        assert!(
+            read_client_lease_journal(&directory, wrapper)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!client_lease_owns_source(&directory, wrapper));
+        std::fs::create_dir(&directory).unwrap();
+        assert!(
+            read_client_lease_journal(&directory, wrapper)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!client_lease_owns_source(&directory, wrapper));
+
+        let path = directory.join(format!("{wrapper}.json"));
+        let bytes = serde_json::to_vec(&lease).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            read_client_lease_journal(&directory, wrapper).unwrap(),
+            Some(bytes.clone())
+        );
+        assert!(!client_lease_owns_source(&directory, wrapper));
+        let oversized = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        oversized.set_len(MAX_JOB_LEASE_JOURNAL_BYTES + 1).unwrap();
+        let inode = oversized.metadata().unwrap().ino();
+
+        let error = read_client_lease_journal(&directory, wrapper).unwrap_err();
+        assert!(error.to_string().contains("exceeding"), "{error:#}");
+        assert!(client_lease_owns_source(&directory, wrapper));
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!(after.ino(), inode);
+        assert_eq!(after.len(), MAX_JOB_LEASE_JOURNAL_BYTES + 1);
+        let mut prefix = vec![0; bytes.len()];
+        std::fs::File::open(&path)
+            .unwrap()
+            .read_exact(&mut prefix)
+            .unwrap();
+        assert_eq!(prefix, bytes);
+        assert!(!path.with_extension("recovery.lock").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn client_lease_journal_reads_retain_unsafe_and_malformed_evidence() {
+        let root = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let directory = root.path().join("journals");
+        std::fs::create_dir(&directory).unwrap();
+        let outside = root.path().join("outside.json");
+        std::fs::write(&outside, b"outside evidence").unwrap();
+        std::os::unix::fs::symlink(&outside, directory.join("alias.json")).unwrap();
+        std::os::unix::fs::symlink(
+            root.path().join("absent.json"),
+            directory.join("dangling.json"),
+        )
+        .unwrap();
+        std::fs::create_dir(directory.join("directory.json")).unwrap();
+        let fifo = directory.join("fifo.json");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        for wrapper in ["../outside", "alias", "dangling", "directory", "fifo"] {
+            assert!(
+                read_client_lease_journal(&directory, wrapper).is_err(),
+                "{wrapper}"
+            );
+            assert!(client_lease_owns_source(&directory, wrapper), "{wrapper}");
+        }
+        let redirected = root.path().join("redirected");
+        std::os::unix::fs::symlink(&directory, &redirected).unwrap();
+        assert!(read_client_lease_journal(&redirected, "missing").is_err());
+        assert!(client_lease_owns_source(&redirected, "missing"));
+
+        let malformed = directory.join("malformed.json");
+        std::fs::write(&malformed, b"malformed evidence").unwrap();
+        assert!(client_lease_owns_source(&directory, "malformed"));
+        assert_eq!(std::fs::read(&malformed).unwrap(), b"malformed evidence");
+        assert_eq!(std::fs::read(&outside).unwrap(), b"outside evidence");
+        assert!(
+            std::fs::symlink_metadata(directory.join("alias.json"))
+                .unwrap()
+                .is_symlink()
+        );
+        assert!(
+            std::fs::symlink_metadata(directory.join("dangling.json"))
+                .unwrap()
+                .is_symlink()
+        );
+        assert!(directory.join("directory.json").is_dir());
+        assert!(std::fs::symlink_metadata(fifo).is_ok());
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn pre_source_immediate_release_requires_verified_exit_and_no_remote_ownership() {
@@ -2746,7 +2896,19 @@ wait
                 "missing process evidence after execution is not proof of no work"
             );
         }
-        assert_eq!(std::fs::read(path).unwrap(), bytes);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let oversized = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let oversized_len = rch_common::job_identity::MAX_JOB_LEASE_JOURNAL_BYTES + 1;
+        oversized.set_len(oversized_len).unwrap();
+        assert!(
+            !eligible(&build),
+            "oversized journals cannot prove that source was never claimed"
+        );
+        assert!(client_lease_owns_source(
+            journals.path(),
+            &identity.local_wrapper_id
+        ));
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), oversized_len);
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

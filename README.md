@@ -821,6 +821,16 @@ inodes also remain because replacing them could split journal ownership.
 Unreleased predecessor snapshots, source trees, staging and caller outputs are
 not pruned.
 
+The daemon also reclaims eligible history older than one hour every minute.
+Each pass attempts at most 64 jobs, with separate 64 MiB allowances for journal
+documents and released payloads. It resumes after the previous pass's last
+attempt, so busy locks or damaged evidence cannot indefinitely prevent cleanup
+of other jobs. Maintenance retains unreadable entries and continues checking
+their neighbors. Restart readiness uses an independent, read-only scan and
+still refuses to confirm quiescence if any journal cannot be inspected.
+Journal reads are capped at 64 MiB, including files that grow during a read;
+oversized evidence is preserved and reported as unreadable.
+
 The JSON report includes `apply`, `older_than_secs`, `complete`, and a `report`
 with entry/lease counts, candidate and reclaimed wrapper IDs, retained/busy/changed
 counts, and per-entry errors. Preview candidates remain subject to apply-time

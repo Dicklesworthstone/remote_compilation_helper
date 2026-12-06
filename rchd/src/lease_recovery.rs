@@ -459,11 +459,11 @@ fn read_lease(lease_dir: &Path, wrapper_id: &str) -> Result<DurableJobLease, Str
         return Err("noncanonical recovery wrapper id".into());
     }
     let path = lease_dir.join(format!("{wrapper_id}.json"));
-    let metadata = std::fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
-        return Err("recovery journal is not a regular file".into());
-    }
-    let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
+    // Recovery and restart admission inspect the same untrusted evidence.
+    // Bind the opened directory/inode and enforce the shared document bound,
+    // including a file that grows or is replaced after its initial metadata.
+    let bytes = rch_common::job_identity::journal::read_lease_bytes(&path)
+        .map_err(|error| format!("{error:#}"))?;
     let lease: DurableJobLease =
         serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
     if lease.schema_version != 1 || lease.identity.local_wrapper_id != wrapper_id {
@@ -5771,6 +5771,59 @@ mod tests {
                 newer.identity.local_wrapper_id
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_scan_preserves_oversized_journals_and_finds_healthy_neighbors() {
+        use rch_common::job_identity::MAX_JOB_LEASE_JOURNAL_BYTES;
+        use std::io::Read;
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let now = 100 * 60 * 60 * 1000;
+        let oversized = handoff_lease(0, 11, 102);
+        let healthy = handoff_lease(0, 11, 102);
+        for lease in [&oversized, &healthy] {
+            std::fs::write(
+                dir.path()
+                    .join(format!("{}.json", lease.identity.local_wrapper_id)),
+                serde_json::to_vec(lease).unwrap(),
+            )
+            .unwrap();
+        }
+        let path = dir
+            .path()
+            .join(format!("{}.json", oversized.identity.local_wrapper_id));
+        let original = serde_json::to_vec(&oversized).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(MAX_JOB_LEASE_JOURNAL_BYTES + 1).unwrap();
+        let inode = file.metadata().unwrap().ino();
+
+        let error = read_lease(dir.path(), &oversized.identity.local_wrapper_id).unwrap_err();
+        assert!(error.contains("exceeding"), "{error}");
+        assert!(error.contains("evidence retained"), "{error}");
+        assert_eq!(
+            recoverable_lease_ids(dir.path(), now, |_| false),
+            [healthy.identity.local_wrapper_id.clone()]
+        );
+        assert_eq!(
+            read_lease(dir.path(), &healthy.identity.local_wrapper_id).unwrap(),
+            healthy
+        );
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!(after.ino(), inode);
+        assert_eq!(after.len(), MAX_JOB_LEASE_JOURNAL_BYTES + 1);
+        let mut prefix = vec![0; original.len()];
+        std::fs::File::open(&path)
+            .unwrap()
+            .read_exact(&mut prefix)
+            .unwrap();
+        assert_eq!(prefix, original);
+        assert!(!path.with_extension("recovery.lock").exists());
     }
 
     #[tokio::test]

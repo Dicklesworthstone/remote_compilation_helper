@@ -39,6 +39,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -4023,26 +4024,34 @@ pub(crate) async fn recover_restart_admission(ctx: &DaemonContext) {
 }
 
 /// Retire explicitly released client evidence even when no operator asks for
-/// restart readiness. The same single scanner and journal gates serve both
-/// paths; background maintenance grants no additional deletion authority.
+/// restart readiness. Cleanup has its own single-flight budget: a stuck fsync
+/// or payload read must not reserve the permit needed for read-only admission.
 pub(crate) fn start_client_lease_maintenance(ctx: DaemonContext) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(maintain_client_leases(ctx, Duration::from_secs(60)))
+    tokio::spawn(maintain_client_leases(
+        ctx,
+        Duration::from_secs(60),
+        Arc::new(ClientLeaseMaintenance::default()),
+    ))
 }
 
-async fn maintain_client_leases(ctx: DaemonContext, interval: Duration) {
+async fn maintain_client_leases(
+    ctx: DaemonContext,
+    interval: Duration,
+    maintenance: Arc<ClientLeaseMaintenance>,
+) {
     // Run once at startup, then skip missed ticks rather than catching up with
     // repeated full censuses after a stalled filesystem or suspended daemon.
     let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         ticker.tick().await;
-        // Let restart/shutdown own their readiness scan. A concurrent request
-        // still competes through the same semaphore, including after timeout.
+        // Do not start optional work during restart/shutdown. An already
+        // running cleanup may finish under its gates without blocking census.
         if ctx.admission_barrier.read().await.is_closed() {
             continue;
         }
         if let Err(error) =
-            bounded_client_lease_inspection(&ctx, ClientLeaseScanMode::Maintenance).await
+            bounded_client_lease_maintenance(&ctx, maintenance.clone(), |_| Ok(())).await
         {
             debug!(%error, "Client lease maintenance deferred; retaining evidence");
         }
@@ -4050,20 +4059,38 @@ async fn maintain_client_leases(ctx: DaemonContext, interval: Duration) {
 }
 
 async fn bounded_client_lease_scan(ctx: &DaemonContext) -> Result<Vec<String>> {
-    bounded_client_lease_inspection(ctx, ClientLeaseScanMode::Admission).await
-}
-
-async fn bounded_client_lease_inspection(
-    ctx: &DaemonContext,
-    mode: ClientLeaseScanMode,
-) -> Result<Vec<String>> {
     // Retain the permit inside the blocking task even if a caller times out.
     // A stuck filesystem therefore cannot create an unbounded pile of scans.
     let lease_dir = ctx.client_lease_dir.clone();
     run_bounded_client_lease_scan(
         ctx.client_lease_scans.clone(),
         Duration::from_secs(3),
-        move |progress| inspect_client_leases(&lease_dir, mode, progress, |_| Ok(())),
+        move |progress| {
+            inspect_client_leases(&lease_dir, ClientLeaseScanMode::Admission, progress, |_| {
+                Ok(())
+            })
+        },
+    )
+    .await
+}
+
+async fn bounded_client_lease_maintenance(
+    ctx: &DaemonContext,
+    maintenance: Arc<ClientLeaseMaintenance>,
+    before_reap: impl FnMut(&std::path::Path) -> Result<()> + Send + 'static,
+) -> Result<Vec<String>> {
+    let lease_dir = ctx.client_lease_dir.clone();
+    run_bounded_client_lease_scan(
+        maintenance.scans.clone(),
+        Duration::from_secs(3),
+        move |progress| {
+            inspect_client_leases(
+                &lease_dir,
+                ClientLeaseScanMode::Maintenance(maintenance),
+                progress,
+                before_reap,
+            )
+        },
     )
     .await
 }
@@ -4315,10 +4342,26 @@ async fn restart_admission_status(ctx: &DaemonContext) -> RestartAdmissionRespon
     restart_admission_snapshot(ctx, true).await
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+struct ClientLeaseMaintenance {
+    scans: Arc<tokio::sync::Semaphore>,
+    // Scheduling only, never deletion authority. Keep it in the blocking
+    // owner's state so progress survives a timed-out or cancelled caller.
+    resume_after: Mutex<Option<std::ffi::OsString>>,
+}
+
+impl Default for ClientLeaseMaintenance {
+    fn default() -> Self {
+        Self {
+            scans: Arc::new(tokio::sync::Semaphore::new(1)),
+            resume_after: Mutex::new(None),
+        }
+    }
+}
+
+#[derive(Clone)]
 enum ClientLeaseScanMode {
     Admission,
-    Maintenance,
+    Maintenance(Arc<ClientLeaseMaintenance>),
 }
 
 /// Progress is diagnostic only. A partial census never grants restart.
@@ -4356,7 +4399,7 @@ fn reap_client_leases_with(
 ) -> Result<Vec<String>> {
     inspect_client_leases(
         lease_dir,
-        ClientLeaseScanMode::Maintenance,
+        ClientLeaseScanMode::Maintenance(Arc::new(ClientLeaseMaintenance::default())),
         &ClientLeaseScanProgress::default(),
         before_reap,
     )
@@ -4371,7 +4414,7 @@ fn inspect_client_leases(
     let directory = match JobLeaseDirectory::open_if_exists(lease_dir) {
         Ok(Some(directory)) => directory,
         Ok(None) => return Ok(Vec::new()),
-        Err(error) => return Err(anyhow!("cannot inspect {}: {error}", lease_dir.display())),
+        Err(error) => return Err(anyhow!("cannot inspect {}: {error:#}", lease_dir.display())),
     };
     let entries = directory.entries()?;
     let mut journals = Vec::new();
@@ -4393,12 +4436,32 @@ fn inspect_client_leases(
     directory.verify()?;
     progress.enumeration_complete.store(true, Ordering::Release);
 
+    let maintenance = match &mode {
+        ClientLeaseScanMode::Admission => None,
+        ClientLeaseScanMode::Maintenance(maintenance) => Some(maintenance),
+    };
+    if let Some(maintenance) = maintenance {
+        journals.sort();
+        let resume_after = maintenance
+            .resume_after
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(resume_after) = resume_after {
+            let first = journals.partition_point(|name| name <= &resume_after);
+            journals.rotate_left(first);
+        }
+    }
+
     let now_unix_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
     let mut blocked = Vec::new();
     // Every cleanup attempt, including a no-recipe journal, shares these
     // budgets. Exhaustion defers mutations, never the remaining census.
     let mut cleanup_jobs = CLIENT_LEASE_CLEANUP_JOBS;
-    let mut cleanup_bytes = rch_common::job_identity::JOB_CUSTODY_RELEASE_MAX_BYTES;
+    // A valid maximum-size payload must still fit alongside its bounded
+    // journal. Keep independent quotas rather than silently excluding it.
+    let mut cleanup_payload_bytes = rch_common::job_identity::JOB_CUSTODY_RELEASE_MAX_BYTES;
+    let mut cleanup_journal_bytes = rch_common::job_identity::MAX_JOB_LEASE_JOURNAL_BYTES;
     for name in journals {
         let path = lease_dir.join(&name);
         let bytes = match directory.read_lease_bytes(&name) {
@@ -4411,21 +4474,34 @@ fn inspect_client_leases(
                 progress.inspected.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
+            Err(error) if maintenance.is_some() => {
+                directory.verify()?;
+                progress.inspected.fetch_add(1, Ordering::Relaxed);
+                debug!(path = %path.display(), error = %format!("{error:#}"), "Retaining unreadable lease; continuing optional maintenance");
+                continue;
+            }
             Err(error) => {
-                return Err(error).with_context(|| format!("cannot read {}", path.display()));
+                return Err(anyhow!("cannot read {}: {error:#}", path.display()));
             }
         };
         progress.inspected.fetch_add(1, Ordering::Relaxed);
         if torn_legacy_lease(&path, &bytes) {
             continue;
         }
-        let lease: DurableJobLease = serde_json::from_slice(&bytes)
-            .map_err(|error| anyhow!("cannot parse {}: {error}", path.display()))?;
+        let lease: DurableJobLease = match serde_json::from_slice(&bytes) {
+            Ok(lease) => lease,
+            Err(error) if maintenance.is_some() => {
+                directory.verify()?;
+                debug!(path = %path.display(), %error, "Retaining malformed lease; continuing optional maintenance");
+                continue;
+            }
+            Err(error) => return Err(anyhow!("cannot parse {}: {error}", path.display())),
+        };
         if lease_blocks_restart(&lease, now_unix_ms, || {
             owner_presence(lease.wrapper_pid, lease.owner_identity().as_ref())
         }) {
             blocked.push(lease.identity.local_wrapper_id);
-        } else if mode == ClientLeaseScanMode::Maintenance
+        } else if let Some(maintenance) = maintenance
             && cleanup_jobs > 0
             && lease_reap_candidate(&path, &lease, now_unix_ms, LEASE_REAP_RETENTION_MS)
             && lease_bytes_fully_modeled(&bytes, &lease)
@@ -4437,15 +4513,22 @@ fn inspect_client_leases(
                     .map(|payload| payload.bytes)
                     .sum::<u64>()
             });
-            let Some(bytes_to_reap) = u64::try_from(bytes.len())
-                .ok()
-                .and_then(|bytes| bytes.checked_add(payload_bytes))
-                .filter(|bytes| *bytes <= cleanup_bytes)
-            else {
+            let journal_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+            if payload_bytes > cleanup_payload_bytes || journal_bytes > cleanup_journal_bytes {
+                // Resume at this candidate with fresh quotas next time. Taking
+                // smaller later candidates indefinitely could starve this one.
+                cleanup_jobs = 0;
                 continue;
-            };
+            }
             cleanup_jobs -= 1;
-            cleanup_bytes -= bytes_to_reap;
+            cleanup_payload_bytes -= payload_bytes;
+            cleanup_journal_bytes -= journal_bytes;
+            // Advance before trying a gate: busy or unreadable gates consume
+            // bounded work too, and cannot monopolize every future pass.
+            *maintenance
+                .resume_after
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(name.clone());
             let result = before_reap(&path).and_then(|()| {
                 directory.verify()?;
                 reap_client_lease(&directory, &path, &lease, &bytes, now_unix_ms)
@@ -9763,7 +9846,7 @@ mod tests {
         let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
         let stale = now - LEASE_REAP_RETENTION_MS - 1;
         let mut paths = Vec::new();
-        for _ in 0..2 {
+        for _ in 0..3 {
             let mut lease = make_test_lease(stale, std::process::id());
             lease.acknowledge_terminal(stale);
             lease.exit_code = Some(0);
@@ -9799,6 +9882,307 @@ mod tests {
         assert_eq!(paths.iter().filter(|path| path.exists()).count(), 1);
         assert!(reap_client_leases(directory.path()).unwrap().is_empty());
         assert!(paths.iter().all(|path| !path.exists()));
+    }
+
+    #[test]
+    fn lease_maintenance_rotates_past_a_full_budget_of_busy_or_invalid_gates() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for busy in [true, false] {
+            let directory = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+            let stale = now - LEASE_REAP_RETENTION_MS - 1;
+            let mut held_gates = Vec::new();
+            let mut retained = Vec::new();
+            let mut healthy = None;
+            for index in 0..=CLIENT_LEASE_CLEANUP_JOBS {
+                let mut lease = make_test_lease(stale, std::process::id());
+                lease.identity.local_wrapper_id =
+                    format!("rchw-{}", Uuid::from_u128(index as u128 + 1));
+                lease.acknowledge_terminal(stale);
+                let path = directory
+                    .path()
+                    .join(format!("{}.json", lease.identity.local_wrapper_id));
+                let bytes = serde_json::to_vec(&lease).unwrap();
+                write_private_test_journal(&path, &bytes);
+                if index < CLIENT_LEASE_CLEANUP_JOBS {
+                    if busy {
+                        held_gates.push(JobJournalGate::try_acquire(&path).unwrap().unwrap());
+                    } else {
+                        let gate_path = path.with_extension("recovery.lock");
+                        write_private_test_journal(&gate_path, b"retain unsafe gate");
+                        std::fs::set_permissions(gate_path, std::fs::Permissions::from_mode(0o644))
+                            .unwrap();
+                    }
+                    retained.push((path, bytes));
+                } else {
+                    healthy = Some(path);
+                }
+            }
+            let healthy = healthy.unwrap();
+            let mut active = make_test_lease(now, std::process::id());
+            active.identity.local_wrapper_id = format!(
+                "rchw-{}",
+                Uuid::from_u128(CLIENT_LEASE_CLEANUP_JOBS as u128 + 2)
+            );
+            let active_path = directory
+                .path()
+                .join(format!("{}.json", active.identity.local_wrapper_id));
+            write_private_test_journal(&active_path, &serde_json::to_vec(&active).unwrap());
+            let maintenance = Arc::new(ClientLeaseMaintenance::default());
+
+            for pass in 0..2 {
+                let mut attempts = 0;
+                let progress = ClientLeaseScanProgress::default();
+                let blocked = inspect_client_leases(
+                    directory.path(),
+                    ClientLeaseScanMode::Maintenance(maintenance.clone()),
+                    &progress,
+                    |_| {
+                        attempts += 1;
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert_eq!(blocked, vec![active.identity.local_wrapper_id.clone()]);
+                assert_eq!(attempts, CLIENT_LEASE_CLEANUP_JOBS);
+                assert_eq!(
+                    progress.inspected.load(Ordering::Relaxed),
+                    CLIENT_LEASE_CLEANUP_JOBS + 2
+                );
+                assert_eq!(healthy.exists(), pass == 0);
+            }
+            for (path, bytes) in retained {
+                assert_eq!(std::fs::read(&path).unwrap(), bytes);
+                let gate_path = path.with_extension("recovery.lock");
+                assert!(gate_path.is_file());
+                if !busy {
+                    assert_eq!(std::fs::read(gate_path).unwrap(), b"retain unsafe gate");
+                }
+            }
+            assert!(active_path.is_file());
+            assert!(healthy.with_extension("recovery.lock").is_file());
+            drop(held_gates);
+        }
+    }
+
+    #[test]
+    fn lease_maintenance_retains_unreadable_neighbors_and_continues_cleanup() {
+        use rch_common::job_identity::MAX_JOB_LEASE_JOURNAL_BYTES;
+
+        for invalid in ["malformed", "symlink", "oversized"] {
+            let directory = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let bad_path = directory
+                .path()
+                .join(format!("rchw-{}.json", Uuid::from_u128(1)));
+            let output_path = directory.path().join("caller-output");
+            match invalid {
+                "malformed" => write_private_test_journal(&bad_path, b"{"),
+                "symlink" => {
+                    write_private_test_journal(&output_path, b"caller output must remain");
+                    std::os::unix::fs::symlink(&output_path, &bad_path).unwrap();
+                }
+                "oversized" => {
+                    write_private_test_journal(&bad_path, b"");
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&bad_path)
+                        .unwrap()
+                        .set_len(MAX_JOB_LEASE_JOURNAL_BYTES + 1)
+                        .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+            let stale = now - LEASE_REAP_RETENTION_MS - 1;
+            let mut lease = make_test_lease(stale, std::process::id());
+            lease.identity.local_wrapper_id = format!("rchw-{}", Uuid::from_u128(2));
+            lease.acknowledge_terminal(stale);
+            let healthy_path = directory
+                .path()
+                .join(format!("{}.json", lease.identity.local_wrapper_id));
+            write_private_test_journal(&healthy_path, &serde_json::to_vec(&lease).unwrap());
+            let mut active = make_test_lease(now, std::process::id());
+            active.identity.local_wrapper_id = format!("rchw-{}", Uuid::from_u128(3));
+            let active_path = directory
+                .path()
+                .join(format!("{}.json", active.identity.local_wrapper_id));
+            write_private_test_journal(&active_path, &serde_json::to_vec(&active).unwrap());
+
+            let error = scan_client_leases(directory.path()).unwrap_err();
+            if invalid == "oversized" {
+                assert!(
+                    error.to_string().contains(&format!(
+                        "exceeding the {MAX_JOB_LEASE_JOURNAL_BYTES}-byte limit"
+                    )),
+                    "the admission diagnostic must retain the byte limit: {error}"
+                );
+            }
+            assert!(healthy_path.is_file());
+            assert_eq!(
+                reap_client_leases(directory.path()).unwrap(),
+                vec![active.identity.local_wrapper_id]
+            );
+            assert!(!healthy_path.exists());
+            assert!(active_path.is_file());
+            assert!(!bad_path.with_extension("recovery.lock").exists());
+            match invalid {
+                "malformed" => assert_eq!(std::fs::read(&bad_path).unwrap(), b"{"),
+                "symlink" => {
+                    assert!(std::fs::symlink_metadata(&bad_path).unwrap().is_symlink());
+                    assert_eq!(
+                        std::fs::read(&output_path).unwrap(),
+                        b"caller output must remain"
+                    );
+                }
+                "oversized" => assert_eq!(
+                    std::fs::metadata(&bad_path).unwrap().len(),
+                    MAX_JOB_LEASE_JOURNAL_BYTES + 1
+                ),
+                _ => unreachable!(),
+            }
+            assert!(scan_client_leases(directory.path()).is_err());
+        }
+    }
+
+    #[test]
+    fn lease_maintenance_reclaims_a_maximum_size_released_payload() {
+        use rch_common::job_identity::{
+            JOB_CUSTODY_RELEASE_MAX_BYTES, JobLeaseCustodyRelease, JobLeasePayload,
+        };
+
+        let directory = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        let stale = now - LEASE_REAP_RETENTION_MS - 1;
+        let mut lease = make_test_lease(stale, std::process::id());
+        lease.acknowledge_terminal(stale);
+        lease.exit_code = Some(0);
+        let recipe = serde_json::json!({"completed-hook-proof": true});
+        let payload_name = format!(
+            "{}.cargo-stdout-{}",
+            lease.identity.local_wrapper_id,
+            Uuid::new_v4()
+        );
+        let payload_path = directory.path().join(&payload_name);
+        write_private_test_journal(&payload_path, b"");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&payload_path)
+            .unwrap()
+            .set_len(JOB_CUSTODY_RELEASE_MAX_BYTES)
+            .unwrap();
+        let zeros = [0_u8; 64 * 1024];
+        let mut hasher = blake3::Hasher::new();
+        for _ in 0..JOB_CUSTODY_RELEASE_MAX_BYTES / zeros.len() as u64 {
+            hasher.update(&zeros);
+        }
+        lease.custody_release = Some(JobLeaseCustodyRelease {
+            version: 1,
+            recovery_blake3: blake3::hash(&serde_json::to_vec(&recipe).unwrap())
+                .to_hex()
+                .to_string(),
+            payloads: vec![JobLeasePayload {
+                name: payload_name,
+                bytes: JOB_CUSTODY_RELEASE_MAX_BYTES,
+                blake3: hasher.finalize().to_hex().to_string(),
+            }],
+        });
+        lease.recovery = Some(recipe);
+        let path = directory
+            .path()
+            .join(format!("{}.json", lease.identity.local_wrapper_id));
+        write_private_test_journal(&path, &serde_json::to_vec(&lease).unwrap());
+
+        assert!(reap_client_leases(directory.path()).unwrap().is_empty());
+        assert!(!payload_path.exists());
+        assert!(!path.exists());
+        assert!(path.with_extension("recovery.lock").is_file());
+    }
+
+    #[test]
+    fn lease_maintenance_reserves_the_next_pass_for_a_receipt_that_did_not_fit() {
+        use rch_common::job_identity::{
+            JOB_CUSTODY_RELEASE_MAX_BYTES, JobLeaseCustodyRelease, JobLeasePayload,
+        };
+
+        let directory = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        let stale = now - LEASE_REAP_RETENTION_MS - 1;
+        let mut paths = Vec::new();
+        let mut gates = Vec::new();
+        for index in 1..=3 {
+            let mut lease = make_test_lease(stale, std::process::id());
+            lease.identity.local_wrapper_id = format!("rchw-{}", Uuid::from_u128(index));
+            lease.acknowledge_terminal(stale);
+            lease.exit_code = Some(0);
+            let recipe = serde_json::json!({"completed-hook-proof": true});
+            lease.custody_release = Some(JobLeaseCustodyRelease {
+                version: 1,
+                recovery_blake3: blake3::hash(&serde_json::to_vec(&recipe).unwrap())
+                    .to_hex()
+                    .to_string(),
+                // A prior interrupted cleanup may already have removed the
+                // payload. Its receipt still charges the full declared quota.
+                payloads: vec![JobLeasePayload {
+                    name: format!(
+                        "{}.cargo-stdout-{}",
+                        lease.identity.local_wrapper_id,
+                        Uuid::new_v4()
+                    ),
+                    bytes: if index == 2 {
+                        JOB_CUSTODY_RELEASE_MAX_BYTES
+                    } else {
+                        1
+                    },
+                    blake3: blake3::hash(b"previously removed payload")
+                        .to_hex()
+                        .to_string(),
+                }],
+            });
+            lease.recovery = Some(recipe);
+            let path = directory
+                .path()
+                .join(format!("{}.json", lease.identity.local_wrapper_id));
+            write_private_test_journal(&path, &serde_json::to_vec(&lease).unwrap());
+            if index != 2 {
+                gates.push(JobJournalGate::try_acquire(&path).unwrap().unwrap());
+            }
+            paths.push(path);
+        }
+        let maintenance = Arc::new(ClientLeaseMaintenance::default());
+        for pass in 0..2 {
+            let mut attempts = 0;
+            assert!(
+                inspect_client_leases(
+                    directory.path(),
+                    ClientLeaseScanMode::Maintenance(maintenance.clone()),
+                    &ClientLeaseScanProgress::default(),
+                    |_| {
+                        attempts += 1;
+                        Ok(())
+                    },
+                )
+                .unwrap()
+                .is_empty()
+            );
+            assert_eq!(attempts, 1);
+            assert!(paths[0].is_file());
+            assert_eq!(paths[1].exists(), pass == 0);
+            assert!(paths[2].is_file());
+        }
+        drop(gates);
     }
 
     #[tokio::test]
@@ -10134,7 +10518,12 @@ mod tests {
         retained.recovery = Some(serde_json::json!({"retired": true}));
         let retained_path = write(&ctx.client_lease_dir, &retained);
 
-        let task = start_client_lease_maintenance(ctx.clone());
+        let maintenance = Arc::new(ClientLeaseMaintenance::default());
+        let task = tokio::spawn(maintain_client_leases(
+            ctx.clone(),
+            Duration::from_secs(60),
+            maintenance.clone(),
+        ));
         tokio::time::timeout(Duration::from_secs(5), async {
             while released_path.exists() {
                 tokio::task::yield_now().await;
@@ -10144,9 +10533,9 @@ mod tests {
         .expect("the background task must reap without a restart/status request");
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
-        // Joining the async owner stops new scans. The shared permit also
+        // Joining the async owner stops new scans. Its maintenance permit also
         // fences any already-running blocking scan through its completion.
-        let _completed = ctx.client_lease_scans.acquire().await.unwrap();
+        let _completed = maintenance.scans.acquire().await.unwrap();
 
         assert!(!payload_path.exists());
         assert!(released_path.with_extension("recovery.lock").is_file());
@@ -10158,7 +10547,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn background_lease_maintenance_shares_scan_budget_and_stops_on_shutdown() {
+    async fn background_lease_maintenance_keeps_its_own_budget_and_stops_on_shutdown() {
         let ctx = make_test_context(WorkerPool::new());
         let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
         let stale = now - LEASE_REAP_RETENTION_MS - 1;
@@ -10172,16 +10561,20 @@ mod tests {
             path
         };
         let first = write();
-        let permit = ctx.client_lease_scans.clone().try_acquire_owned().unwrap();
+        let maintenance = Arc::new(ClientLeaseMaintenance::default());
+        let permit = maintenance.scans.clone().try_acquire_owned().unwrap();
         let task = tokio::spawn(maintain_client_leases(
             ctx.clone(),
             Duration::from_millis(10),
+            maintenance.clone(),
         ));
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(
             first.exists(),
-            "an existing census must retain its scan budget"
+            "an existing cleanup must retain its maintenance budget"
         );
+        assert!(bounded_client_lease_scan(&ctx).await.unwrap().is_empty());
+        assert_eq!(ctx.client_lease_scans.available_permits(), 1);
         drop(permit);
         tokio::time::timeout(Duration::from_secs(5), async {
             while first.exists() {
@@ -10190,7 +10583,7 @@ mod tests {
         })
         .await
         .expect("a later maintenance tick must retry the skipped census");
-        let completed = ctx.client_lease_scans.acquire().await.unwrap();
+        let completed = maintenance.scans.acquire().await.unwrap();
         ctx.admission_barrier.write().await.begin_shutdown();
         let retained = write();
         drop(completed);
@@ -10201,8 +10594,87 @@ mod tests {
         );
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
-        assert_eq!(ctx.client_lease_scans.available_permits(), 1);
+        assert_eq!(maintenance.scans.available_permits(), 1);
         assert!(retained.exists());
+    }
+
+    #[tokio::test]
+    async fn stalled_lease_maintenance_keeps_restart_census_available_after_timeout() {
+        let ctx = make_test_context(WorkerPool::new());
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        let stale = now - LEASE_REAP_RETENTION_MS - 1;
+        let mut finished = make_test_lease(stale, std::process::id());
+        finished.acknowledge_terminal(stale);
+        let finished_path = ctx
+            .client_lease_dir
+            .join(format!("{}.json", finished.identity.local_wrapper_id));
+        write_private_test_journal(&finished_path, &serde_json::to_vec(&finished).unwrap());
+        let mut active = make_test_lease(now, std::process::id());
+        let active_path = ctx
+            .client_lease_dir
+            .join(format!("{}.json", active.identity.local_wrapper_id));
+        write_private_test_journal(&active_path, &serde_json::to_vec(&active).unwrap());
+        let maintenance = Arc::new(ClientLeaseMaintenance::default());
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let task_ctx = ctx.clone();
+        let task_maintenance = maintenance.clone();
+        let caller = tokio::spawn(async move {
+            let mut started_tx = Some(started_tx);
+            bounded_client_lease_maintenance(&task_ctx, task_maintenance, move |_| {
+                if let Some(started_tx) = started_tx.take() {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv();
+                }
+                Ok(())
+            })
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), started_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let _fence = acquire_test_maintenance(&ctx).await;
+
+        // Exercise the real readiness and maintenance entry points with the
+        // same daemon context. Cleanup already running when the barrier closes
+        // must not reserve admission's census permit.
+        let blocked = restart_admission_snapshot(&ctx, true).await;
+        assert!(blocked.client_lease_scan_error.is_none());
+        assert_eq!(
+            blocked.client_lease_ids,
+            vec![active.identity.local_wrapper_id.clone()]
+        );
+        assert!(!blocked.restart_permitted);
+        active.acknowledge_terminal(now);
+        std::fs::write(&active_path, serde_json::to_vec(&active).unwrap()).unwrap();
+        let idle = restart_admission_snapshot(&ctx, true).await;
+        assert!(idle.client_lease_scan_error.is_none());
+        assert!(idle.client_lease_ids.is_empty());
+        assert!(idle.restart_permitted);
+
+        let error = caller.await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("timed out"));
+        assert_eq!(maintenance.scans.available_permits(), 0);
+        assert_eq!(ctx.client_lease_scans.available_permits(), 1);
+        let retry = bounded_client_lease_maintenance(&ctx, maintenance.clone(), |_| {
+            panic!("a timed-out blocking cleanup must retain its own permit")
+        })
+        .await
+        .unwrap_err();
+        assert!(retry.to_string().contains("already in progress"));
+        let idle_after_timeout = restart_admission_snapshot(&ctx, true).await;
+        assert!(idle_after_timeout.client_lease_scan_error.is_none());
+        assert!(idle_after_timeout.restart_permitted);
+        release_tx.send(()).unwrap();
+        let completed = tokio::time::timeout(Duration::from_secs(5), maintenance.scans.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!finished_path.exists());
+        assert!(finished_path.with_extension("recovery.lock").is_file());
+        assert!(active_path.is_file());
+        drop(completed);
     }
 
     #[test]
