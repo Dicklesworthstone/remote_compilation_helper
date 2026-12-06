@@ -279,6 +279,11 @@ fn installed_reply(live: Arc<LiveEdge>, key: &str, result: InstallResult) -> Str
         InstallResult::Served {
             transcript,
             installed,
+        }
+        | InstallResult::ServedWithStdout {
+            transcript,
+            installed,
+            ..
         } => {
             if transcript.len() > MAX_TRANSCRIPT_BYTES {
                 return failure(key, "remote transcript exceeds its declared bound", true);

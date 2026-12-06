@@ -125,19 +125,20 @@ fn legacy_capacity_and_other_passthrough_decisions_are_not_retried() {
 
 #[test]
 fn disabled_waiting_keeps_legacy_passthrough_and_emits_no_request() {
-    for may_wait in [false, true] {
+    // Live requests with waiting disabled (zero retries or zero preparation
+    // budget) return legacy pass-through without emitting a retry request.
+    for mut settings in [policy(0), policy(8)] {
+        if settings.retries > 0 {
+            settings.preparation_budget = Duration::ZERO;
+        }
         let (stream, mut peer) = UnixStream::pair().unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         peer.write_all(CAPACITY.as_bytes()).unwrap();
-        let mut settings = policy(8);
-        if may_wait {
-            settings.preparation_budget = Duration::ZERO;
-        }
         let result = read_with_policy(
             reader(stream),
             "must not retry",
             Duration::from_secs(1),
-            may_wait,
+            true,
             settings,
             None,
             &|| true,
@@ -145,6 +146,22 @@ fn disabled_waiting_keeps_legacy_passthrough_and_emits_no_request() {
         assert!(matches!(result, Ok(Live::PassThrough)));
         assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0);
     }
+    // Names-only observations (`live_requested = false`) reject `rustc-decision`
+    // replies, including capacity hints, and never emit a follow-up request.
+    let (stream, mut peer) = UnixStream::pair().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    peer.write_all(CAPACITY.as_bytes()).unwrap();
+    let result = read_with_policy(
+        reader(stream),
+        "must not retry",
+        Duration::from_secs(1),
+        false,
+        policy(8),
+        None,
+        &|| true,
+    );
+    assert!(result.is_err());
+    assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0);
 }
 
 #[test]

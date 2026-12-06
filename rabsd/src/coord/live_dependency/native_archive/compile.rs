@@ -13,6 +13,7 @@ use rabs_key::native_compile::{
     DOMAIN_NATIVE_COMPILE_TOOLCHAIN, NativeCompileInputMetadata, NativeCompilePlan,
     native_compile_key,
 };
+use rabs_key::native_header_closure::{HeaderRead, NativeHeaderClosure, enforce_closed_view};
 use rabs_protocol::input_evidence::{
     DirectoryEnumeration, NegativeDependency, NegativeDependencySet,
 };
@@ -42,6 +43,7 @@ pub(super) struct CompileInventory {
     directories: Vec<DirectoryGeneration>,
     missing: Vec<String>,
     metadata: Vec<NativeCompileInputMetadata>,
+    pub(super) header_closure: NativeHeaderClosure,
 }
 
 impl CompileInventory {
@@ -171,7 +173,7 @@ fn validate_sources(
                 .ok_or_else(|| error("macro operand missing from prepared plan"))?;
             reject_indirect_tokens(value.as_bytes(), true).map_err(error)?;
         } else if arg.starts_with("-D") || arg.starts_with("-U") {
-            reject_indirect_tokens(arg[2..].as_bytes(), true).map_err(error)?;
+            reject_indirect_tokens(&arg.as_bytes()[2..], true).map_err(error)?;
         }
     }
     // Forced includes and macro-only headers are real translation inputs even
@@ -311,6 +313,7 @@ impl PreparedArchive {
             directories: Vec::new(),
             missing: Vec::new(),
             metadata: Vec::new(),
+            header_closure: NativeHeaderClosure::capture(&[]).expect("empty closure is canonical"),
         };
         let mut generations = Vec::new();
         let mut input_backings = Vec::new();
@@ -425,6 +428,24 @@ impl PreparedArchive {
             }
         }
         validate_sources(&plan, &files)?;
+        let header_reads: Vec<HeaderRead> = inputs
+            .inputs
+            .iter()
+            .map(|input| {
+                let path = input.virtual_path.as_bytes().to_vec();
+                let generated = path.starts_with(b"/__rabs/out/");
+                HeaderRead {
+                    path,
+                    content: input.object.0.clone(),
+                    generated,
+                }
+            })
+            .collect();
+        let header_closure = NativeHeaderClosure::capture(&header_reads)
+            .map_err(|violations| error(format!("noncanonical header closure: {violations:?}")))?;
+        enforce_closed_view(&header_closure, &header_reads)
+            .map_err(|violations| error(format!("closed-view header violation: {violations:?}")))?;
+        inventory.header_closure = header_closure;
         drop(files);
         inventory.verify(&paths, true)?;
         inputs.inputs.sort_by(|left, right| {

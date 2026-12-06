@@ -1,0 +1,2791 @@
+//! Exact final-link caching, pluggable linker profiles, and native wrapper
+//! routing (M5 / bead `remote_compilation_helper-rabs-root-4pidu.7.1`).
+//!
+//! Wires the four M5 foundation modules directly into `CoordLive` and `rabsd`:
+//! - [`rabs_key::linker_profiles`]: content-first Wild / lld / system linker
+//!   detection and preference selection without bespoke linker code;
+//! - [`rabs_key::link_invocation`]: exact ordered input, `@response` file,
+//!   `-T` linker script, and closed `-L`/`-l` negative search-path keying;
+//! - [`rabs_cas::link_bundle`]: atomic output + stdout + stderr bundling and
+//!   byte-identical hit replay (nonzero exits never bundle);
+//! - [`rabs_key::native_wrappers`]: `CC`/`CXX`/`AR` wrapper injection plans
+//!   preserving user tool overrides via sidecar variables.
+
+use super::*;
+use rabs_cas::link_bundle::{
+    BundleRefusal, LinkOutput, LinkResultBundle, StockLinkOutcome, equivalent_to_stock,
+};
+use rabs_key::action_key::{action_input_manifest_digest, compute_action_key};
+use rabs_key::canonical::CanonicalEncoder;
+use rabs_key::hit_verification::{
+    descriptor_canonical_bytes, descriptor_digest as compute_descriptor_digest,
+};
+use rabs_key::link_invocation::{
+    DriverStyle, LinkOutputClass, LinkerClosureShareability, LinkerImplicitSearchClosure,
+    NormalizedLinkInvocation, ResolvedLinkerSearchItem, evaluate_linker_implicit_closure,
+    parse_link,
+};
+use rabs_key::linker_profiles::{LinkerFamily, LinkerProfile, detect_profile};
+use rabs_key::native_wrappers::{
+    EnvAssignment, NativeTool, WrapperAction, decide as decide_wrapper, injection_plan,
+    resolve_real_tool,
+};
+use rabs_protocol::descriptor::{ActionClass, ActionDescriptor};
+use rabs_protocol::input_evidence::{INPUT_EVIDENCE_SCHEMA_VERSION, InputFileType, PositiveInput};
+use rabs_sandbox::snapshot_capture::{SealedSourceSnapshot, capture_sealed_source_cancellable};
+use sha2::{Digest as _, Sha256};
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::process::{Command, Stdio};
+
+const MAX_LINK_INPUT_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_LINK_OUTPUT_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_RESPONSE_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_RESPONSE_DEPTH: usize = 8;
+const MAX_EXPANDED_ARGS: usize = 4096;
+const LINK_BUNDLE_TRANSCRIPT_MAGIC: &[u8] = b"rabs-link-bundle-transcript-v1\0";
+const LINKER_BINARY_DOMAIN: &str = "rabs.tool-binary.v1";
+const LINKER_SCRIPT_DOMAIN: &str = "rabs.linker-script.v1";
+const RESPONSE_FILE_DOMAIN: &str = "rabs.response-file.v1";
+const LINK_ALLOWED_PREFIXES: [&str; 4] = [
+    "/__rabs/workspace",
+    "/__rabs/out/cargo",
+    "/__rabs/cargo-home",
+    "/__rabs/toolchain",
+];
+
+/// Environment variables that influence linker behavior (paths like `PWD` and
+/// `HOME` are deliberately excluded, and `LIBRARY_PATH` is canonicalized into
+/// `closure.search_directories` + `negative_dependencies`, so identical links
+/// across fresh worktrees converge onto one `ActionKey`).
+const LINK_RELEVANT_ENV_VARS: [&str; 7] = [
+    "LC_ALL",
+    "SOURCE_DATE_EPOCH",
+    "LDFLAGS",
+    "LD_LIBRARY_PATH",
+    "RUSTFLAGS",
+    "TARGET",
+    "ZERO_AR_DATE",
+];
+
+fn link_error(detail: impl std::fmt::Display) -> String {
+    format!("native-link: {detail}")
+}
+
+/// Build the `CC`/`CXX`/`AR` wrapper injection plan preserving user-selected
+/// tools in sidecar variables (`RCH_REAL_CC`/`CXX`/`AR`).
+#[must_use]
+pub fn native_wrapper_injection_env(
+    user_env: &[(String, String)],
+    wrapper_dir: &str,
+) -> Vec<EnvAssignment> {
+    injection_plan(user_env, wrapper_dir)
+}
+
+/// Resolve the real native tool binary from sidecar environment variables.
+#[must_use]
+pub fn resolve_native_wrapper_tool(tool: NativeTool, env: &[(String, String)]) -> String {
+    resolve_real_tool(tool, env)
+}
+
+/// Decide whether a native wrapper delegates to the daemon or fails open to
+/// the real tool with byte-untouched arguments.
+#[must_use]
+pub fn route_native_wrapper_tool(
+    tool: NativeTool,
+    args: &[String],
+    env: &[(String, String)],
+    daemon_reachable: bool,
+    invocation_understood: bool,
+) -> WrapperAction {
+    decide_wrapper(tool, args, env, daemon_reachable, invocation_understood)
+}
+
+/// Stream-hash an arbitrary file into a `TypedDigest` without loading huge
+/// linker binaries entirely into memory.
+fn hash_file_digest(path: &Path, domain: &'static str) -> Result<TypedDigest, String> {
+    let mut file = std::fs::File::open(path)
+        .map_err(|err| link_error(format!("open {}: {err}", path.display())))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|err| link_error(format!("read {}: {err}", path.display())))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let out: [u8; 32] = hasher.finalize().into();
+    Ok(TypedDigest {
+        algorithm: rabs_protocol::result_identity::DigestAlgorithm::Sha256V1,
+        domain,
+        bytes: out,
+    })
+}
+
+fn is_cc_driver_name(program: &str) -> bool {
+    let base = Path::new(program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(program);
+    matches!(base, "cc" | "c++" | "gcc" | "g++" | "clang" | "clang++")
+        || base.starts_with("gcc-")
+        || base.starts_with("g++-")
+        || base.starts_with("clang-")
+        || base.starts_with("clang++-")
+}
+
+/// Probe a real linker (or compiler driver acting as linker) for its
+/// content-first [`LinkerProfile`] (`Wild`, `Lld`, or `System`).
+///
+/// # Errors
+/// Returns a descriptive error if the binary cannot be hashed or probed.
+pub fn probe_linker_profile(
+    linker_path: &Path,
+    fuse_ld: Option<&str>,
+) -> Result<LinkerProfile, String> {
+    let canonical = std::fs::canonicalize(linker_path)
+        .map_err(|err| link_error(format!("resolve linker {}: {err}", linker_path.display())))?;
+    let binary_digest = hash_file_digest(&canonical, LINKER_BINARY_DOMAIN)?;
+
+    let mut version_line = String::new();
+    if is_cc_driver_name(&canonical.to_string_lossy()) {
+        // Ask the driver for the underlying linker version first so
+        // `-fuse-ld=lld` / `-fuse-ld=wild` classifies accurately.
+        let mut cmd = Command::new(&canonical);
+        if let Some(ld) = fuse_ld {
+            cmd.arg(format!("-fuse-ld={ld}"));
+        }
+        cmd.arg("-Wl,--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Ok(out) = cmd.output() {
+            let text = if !out.stdout.is_empty() {
+                String::from_utf8_lossy(&out.stdout).into_owned()
+            } else {
+                String::from_utf8_lossy(&out.stderr).into_owned()
+            };
+            if let Some(first) = text.lines().find(|line| !line.trim().is_empty()) {
+                version_line = first.trim().to_owned();
+            }
+        }
+    }
+    if version_line.is_empty() {
+        let out = Command::new(&canonical)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|err| {
+                link_error(format!(
+                    "probe --version for {}: {err}",
+                    canonical.display()
+                ))
+            })?;
+        let text = if !out.stdout.is_empty() {
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        } else {
+            String::from_utf8_lossy(&out.stderr).into_owned()
+        };
+        version_line = text
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("unknown-linker")
+            .trim()
+            .to_owned();
+    }
+    if let Some(ld) = fuse_ld {
+        version_line = format!("{version_line} [fuse-ld={ld}]");
+    }
+    Ok(detect_profile(&version_line, binary_digest))
+}
+
+/// Choose the highest-priority pluggable linker from `candidates` using
+/// [`LinkerFamily::PREFERENCE`] (`Wild` > `Lld` > `System`), without bespoke
+/// linker logic.
+#[must_use]
+pub fn select_preferred_linker(candidates: &[PathBuf]) -> Option<(PathBuf, LinkerProfile)> {
+    let mut probed = Vec::new();
+    for candidate in candidates {
+        if let Ok(profile) = probe_linker_profile(candidate, None) {
+            probed.push((candidate.clone(), profile));
+        }
+    }
+    for family in LinkerFamily::PREFERENCE {
+        if let Some(found) = probed.iter().find(|(_, p)| p.family == family) {
+            return Some(found.clone());
+        }
+    }
+    probed.into_iter().next()
+}
+
+/// Tokenize a GNU/LLVM `@response` file preserving single/double quotes and
+/// backslash escapes.
+fn tokenize_response_file(text: &str) -> Result<Vec<String>, String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                } else if ch == '\\' && q == '"' {
+                    if let Some(escaped) = chars.next() {
+                        current.push(escaped);
+                    }
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    in_token = true;
+                }
+                '\\' => {
+                    if let Some(escaped) = chars.next() {
+                        current.push(escaped);
+                        in_token = true;
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                }
+                other => {
+                    current.push(other);
+                    in_token = true;
+                }
+            },
+        }
+    }
+    if quote.is_some() {
+        return Err(link_error("unterminated quote in @response file"));
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    Ok(tokens)
+}
+
+fn canonicalize_under_root(
+    physical: &Path,
+    workspace_root: &Path,
+    canonical_paths: Option<&canonical::CanonicalPaths>,
+) -> Result<(String, Option<PathBuf>), String> {
+    if let Some(paths) = canonical_paths {
+        // When invoked inside a canonical Cargo namespace, paths may already
+        // be `/__rabs/...` virtual paths.
+        if let Some(s) = physical.to_str()
+            && s.starts_with("/__rabs/")
+        {
+            let resolved = paths.physical(physical)?;
+            return Ok((s.to_owned(), Some(resolved)));
+        }
+    }
+    let abs = if physical.is_absolute() {
+        physical.to_path_buf()
+    } else {
+        workspace_root.join(physical)
+    };
+    // Lexical normalization for non-existent paths (e.g. negative search misses)
+    // and real canonicalization for existing files/directories.
+    let resolved = std::fs::canonicalize(&abs).unwrap_or_else(|_| lexical_normalize(&abs));
+    let root_canon =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| lexical_normalize(workspace_root));
+    if let Ok(rel) = resolved.strip_prefix(&root_canon) {
+        let rel_str = rel
+            .to_str()
+            .ok_or_else(|| link_error("non-UTF-8 link input path"))?;
+        let virtual_path = if rel_str.is_empty() {
+            "/__rabs/workspace".to_owned()
+        } else {
+            format!("/__rabs/workspace/{rel_str}")
+        };
+        Ok((virtual_path, Some(resolved)))
+    } else {
+        let outside = resolved
+            .to_str()
+            .ok_or_else(|| link_error("non-UTF-8 host path"))?
+            .to_owned();
+        Ok((outside, Some(resolved)))
+    }
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Request parameters for preparing an exact final-link action.
+#[derive(Debug, Clone)]
+pub struct NativeLinkRequest<'a> {
+    /// Complete argv including `argv[0]` (real linker or cc driver path).
+    pub argv: &'a [String],
+    /// Working directory of the link invocation.
+    pub cwd: &'a str,
+    /// Complete environment variables of the link invocation.
+    pub env: &'a [(String, String)],
+    /// Optional canonical Cargo operation path projection.
+    pub canonical_paths: Option<Arc<canonical::CanonicalPaths>>,
+}
+
+/// Prepared exact final-link action with verified content-addressed inputs,
+/// linker profile, closed search-path closure, and sealed snapshot.
+pub struct PreparedNativeLink {
+    /// Final 12-slot canonical action descriptor (`ActionClass::FinalLink`).
+    pub descriptor: ActionDescriptor,
+    /// Canonical `ActionKey`.
+    pub action_key: TypedDigest,
+    /// Canonical `DescriptorDigest`.
+    pub descriptor_digest: TypedDigest,
+    /// Content-first probed linker profile (`Wild` / `Lld` / `System`).
+    pub linker_profile: LinkerProfile,
+    /// Normalized link invocation from `rabs_key::link_invocation::parse_link`.
+    pub normalized: NormalizedLinkInvocation,
+    /// Closed implicit linker search closure (libraries, scripts, response files,
+    /// search dirs, negative missed paths).
+    pub implicit_closure: LinkerImplicitSearchClosure,
+    /// Original invocation environment (returned to `rabs-wrap` on `Execute`).
+    pub env: Vec<(String, String)>,
+    /// Physical linker binary path (revalidated in `verify_unchanged`).
+    pub physical_linker: PathBuf,
+    /// Linker binary file signature at key time.
+    linker_sig: FileSig,
+    /// Physical output path.
+    pub physical_output: PathBuf,
+    /// Physical output parent directory.
+    pub physical_output_dir: PathBuf,
+    /// Logical output filename (placement-independent basename).
+    pub output_name: String,
+    /// Complete positive input manifest matching `descriptor.action_inputs`.
+    inputs: ActionInputManifest,
+    /// Sealed snapshot of every positive input file for `ActionSubmission`.
+    snapshot: Arc<SealedSourceSnapshot>,
+    /// Snapshot root mappings (`("workspace", "/__rabs/workspace")`).
+    mappings: Vec<(String, String)>,
+    /// Input file generation witnesses revalidated before install.
+    input_generations: Vec<(PathBuf, FileSig)>,
+    /// Negative search paths that MUST remain absent before install.
+    negative_physical_paths: Vec<PathBuf>,
+    /// Staging tempdir holding the sealed snapshot backing tree.
+    _staging: tempfile::TempDir,
+}
+
+impl std::fmt::Debug for PreparedNativeLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedNativeLink")
+            .field("action_key", &digest_key(&self.action_key))
+            .field("linker_family", &self.linker_profile.family)
+            .field("output_class", &self.normalized.output_class)
+            .field("output_name", &self.output_name)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PreparedNativeLink {
+    /// Prepare and validate an exact final-link invocation using
+    /// `rabs_key::linker_profiles` and `rabs_key::link_invocation`.
+    ///
+    /// # Errors
+    /// Returns a human-readable refusal reason if the invocation is not a
+    /// closed, cacheable final link (missing `-o`, compile-only `-c`/`-S`/`-E`,
+    /// uncontrolled `-L` host search directory, missing input/script, etc.).
+    pub fn prepare(req: NativeLinkRequest<'_>) -> Result<Self, String> {
+        let tool = req
+            .argv
+            .first()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| link_error("empty linker argv"))?;
+        let raw_args = &req.argv[1..];
+        if raw_args.is_empty() {
+            return Err(link_error("linker argv has no arguments"));
+        }
+        // Refuse compile-only or preprocess-only cc invocations so they never
+        // alias as links.
+        if raw_args
+            .iter()
+            .any(|a| matches!(a.as_str(), "-c" | "-S" | "-E" | "-M" | "-MM"))
+        {
+            return Err(link_error("invocation is not a link step (-c/-S/-E/-M)"));
+        }
+
+        let workspace_root = if let Some(paths) = &req.canonical_paths {
+            paths.physical(Path::new(req.cwd))?
+        } else {
+            PathBuf::from(req.cwd)
+        };
+        let workspace_canon = std::fs::canonicalize(&workspace_root).map_err(|err| {
+            link_error(format!("resolve cwd {}: {err}", workspace_root.display()))
+        })?;
+
+        let physical_linker = if let Some(paths) = &req.canonical_paths
+            && tool.starts_with("/__rabs/")
+        {
+            paths.physical(Path::new(tool))?
+        } else {
+            resolve_executable(tool, req.env, &workspace_canon)?
+        };
+        let physical_linker = std::fs::canonicalize(&physical_linker).map_err(|err| {
+            link_error(format!(
+                "canonicalize linker {}: {err}",
+                physical_linker.display()
+            ))
+        })?;
+        let linker_sig =
+            FileSig::of(&std::fs::symlink_metadata(&physical_linker).map_err(|err| {
+                link_error(format!("stat linker {}: {err}", physical_linker.display()))
+            })?);
+
+        // 1. Expand `@response` files recursively, recording every response
+        //    file's canonical path & content digest in the implicit closure.
+        let mut closure = LinkerImplicitSearchClosure::default();
+        let mut response_inputs: Vec<(String, PathBuf, FileSig, Vec<u8>)> = Vec::new();
+        let mut expanded = Vec::new();
+        let mut visited_rsp = BTreeSet::new();
+        expand_response_args(
+            raw_args,
+            &workspace_canon,
+            req.canonical_paths.as_deref(),
+            0,
+            &mut visited_rsp,
+            &mut closure.response_files,
+            &mut response_inputs,
+            &mut expanded,
+        )?;
+        // Also refuse compile-only or preprocess-only flags hidden inside `@response` files.
+        if expanded
+            .iter()
+            .any(|a| matches!(a.as_str(), "-c" | "-S" | "-E" | "-M" | "-MM"))
+        {
+            return Err(link_error(
+                "expanded invocation is not a link step (-c/-S/-E/-M)",
+            ));
+        }
+
+        // 2. Detect driver style & optional `-fuse-ld=...`, then probe the
+        //    real linker binary via `rabs_key::linker_profiles::detect_profile`.
+        let style = if is_cc_driver_name(tool) {
+            DriverStyle::CcDriver
+        } else {
+            DriverStyle::DirectLinker
+        };
+        let fuse_ld = expanded
+            .iter()
+            .find_map(|a| a.strip_prefix("-fuse-ld="))
+            .map(str::to_owned);
+        let linker_profile = probe_linker_profile(&physical_linker, fuse_ld.as_deref())?;
+
+        // 3. First pass: normalize driver flags (`-Wl,...`, `-o`, `-T`, `-L`,
+        //    `-l`, two-token flags, positional object/archive files) and
+        //    collect ordered `-L` directories before resolving `-l<name>`.
+        let mut output_arg: Option<String> = None;
+        let mut search_dirs_phys: Vec<(String, PathBuf)> = Vec::new();
+        // Record `(lib_name, static_mode_at_position)` so mixed `-Bstatic -lfoo -Bdynamic -lbar`
+        // resolves each library under the exact linkage mode active at its argv position!
+        let mut named_libs: Vec<(String, bool)> = Vec::new();
+        let mut static_mode = false;
+        let mut parse_tokens: Vec<String> = Vec::new();
+        let mut file_map: BTreeMap<String, (PathBuf, FileSig, ObjectId, Vec<u8>)> = BTreeMap::new();
+        let mut script_map: BTreeMap<String, (PathBuf, FileSig, TypedDigest, Vec<u8>)> =
+            BTreeMap::new();
+
+        // Flatten `-Wl,a,b,c` when invoked via a cc driver.
+        let mut flat_args: Vec<String> = Vec::with_capacity(expanded.len());
+        for arg in &expanded {
+            if style == DriverStyle::CcDriver
+                && let Some(wl) = arg.strip_prefix("-Wl,")
+            {
+                for part in wl.split(',') {
+                    if !part.is_empty() {
+                        flat_args.push(part.to_owned());
+                    }
+                }
+            } else {
+                flat_args.push(arg.clone());
+            }
+        }
+
+        let mut i = 0;
+        while i < flat_args.len() {
+            let arg = flat_args[i].as_str();
+            match arg {
+                "-o" => {
+                    let next = flat_args
+                        .get(i + 1)
+                        .ok_or_else(|| link_error("-o requires an output path"))?;
+                    output_arg = Some(next.clone());
+                    parse_tokens.push("-o".to_owned());
+                    parse_tokens.push(next.clone());
+                    i += 2;
+                }
+                _ if arg.starts_with("-o") && arg.len() > 2 => {
+                    let out = &arg[2..];
+                    output_arg = Some(out.to_owned());
+                    parse_tokens.push("-o".to_owned());
+                    parse_tokens.push(out.to_owned());
+                    i += 1;
+                }
+                "-T" | "--script" => {
+                    let script = flat_args
+                        .get(i + 1)
+                        .ok_or_else(|| link_error("-T/--script requires a script path"))?;
+                    let vpath = register_linker_script(
+                        script,
+                        &workspace_canon,
+                        req.canonical_paths.as_deref(),
+                        &mut script_map,
+                        &mut closure.implicit_linker_scripts,
+                    )?;
+                    parse_tokens.push("-T".to_owned());
+                    parse_tokens.push(vpath);
+                    i += 2;
+                }
+                _ if arg.starts_with("-T") && arg.len() > 2 => {
+                    let vpath = register_linker_script(
+                        &arg[2..],
+                        &workspace_canon,
+                        req.canonical_paths.as_deref(),
+                        &mut script_map,
+                        &mut closure.implicit_linker_scripts,
+                    )?;
+                    parse_tokens.push("-T".to_owned());
+                    parse_tokens.push(vpath);
+                    i += 1;
+                }
+                _ if arg.starts_with("--script=") => {
+                    let vpath = register_linker_script(
+                        &arg["--script=".len()..],
+                        &workspace_canon,
+                        req.canonical_paths.as_deref(),
+                        &mut script_map,
+                        &mut closure.implicit_linker_scripts,
+                    )?;
+                    parse_tokens.push("-T".to_owned());
+                    parse_tokens.push(vpath);
+                    i += 1;
+                }
+                "--version-script" | "--dynamic-list" => {
+                    let script = flat_args
+                        .get(i + 1)
+                        .ok_or_else(|| link_error(format!("{arg} requires a file path")))?;
+                    let vpath = register_linker_script(
+                        script,
+                        &workspace_canon,
+                        req.canonical_paths.as_deref(),
+                        &mut script_map,
+                        &mut closure.implicit_linker_scripts,
+                    )?;
+                    parse_tokens.push(format!("{arg}={vpath}"));
+                    i += 2;
+                }
+                _ if arg.starts_with("--version-script=") => {
+                    let vpath = register_linker_script(
+                        &arg["--version-script=".len()..],
+                        &workspace_canon,
+                        req.canonical_paths.as_deref(),
+                        &mut script_map,
+                        &mut closure.implicit_linker_scripts,
+                    )?;
+                    parse_tokens.push(format!("--version-script={vpath}"));
+                    i += 1;
+                }
+                _ if arg.starts_with("--dynamic-list=") => {
+                    let vpath = register_linker_script(
+                        &arg["--dynamic-list=".len()..],
+                        &workspace_canon,
+                        req.canonical_paths.as_deref(),
+                        &mut script_map,
+                        &mut closure.implicit_linker_scripts,
+                    )?;
+                    parse_tokens.push(format!("--dynamic-list={vpath}"));
+                    i += 1;
+                }
+                "-plugin" | "--plugin" => {
+                    let plugin = flat_args
+                        .get(i + 1)
+                        .ok_or_else(|| link_error(format!("{arg} requires a plugin path")))?;
+                    let (vpath, phys) = canonicalize_under_root(
+                        Path::new(plugin),
+                        &workspace_canon,
+                        req.canonical_paths.as_deref(),
+                    )?;
+                    let phys = phys.ok_or_else(|| link_error("missing physical plugin path"))?;
+                    let (sig, bytes) =
+                        read_stable(&phys, MAX_LINK_INPUT_BYTES).map_err(link_error)?;
+                    let obj = ObjectId(object_id(&bytes)?);
+                    closure.linker_plugins.push((vpath.clone(), obj.clone()));
+                    file_map
+                        .entry(vpath.clone())
+                        .or_insert((phys, sig, obj, bytes));
+                    parse_tokens.push(format!("-plugin={vpath}"));
+                    i += 2;
+                }
+                _ if arg.starts_with("-plugin=") || arg.starts_with("--plugin=") => {
+                    let plugin = arg
+                        .strip_prefix("-plugin=")
+                        .or_else(|| arg.strip_prefix("--plugin="))
+                        .unwrap_or("");
+                    let (vpath, phys) = canonicalize_under_root(
+                        Path::new(plugin),
+                        &workspace_canon,
+                        req.canonical_paths.as_deref(),
+                    )?;
+                    let phys = phys.ok_or_else(|| link_error("missing physical plugin path"))?;
+                    let (sig, bytes) =
+                        read_stable(&phys, MAX_LINK_INPUT_BYTES).map_err(link_error)?;
+                    let obj = ObjectId(object_id(&bytes)?);
+                    closure.linker_plugins.push((vpath.clone(), obj.clone()));
+                    file_map
+                        .entry(vpath.clone())
+                        .or_insert((phys, sig, obj, bytes));
+                    parse_tokens.push(format!("-plugin={vpath}"));
+                    i += 1;
+                }
+                "-Map" => {
+                    return Err(link_error(
+                        "-Map emits an undeclared secondary map output; falling open to local linker",
+                    ));
+                }
+                _ if arg.starts_with("-Map=") || arg.starts_with("--Map=") => {
+                    return Err(link_error(
+                        "-Map emits an undeclared secondary map output; falling open to local linker",
+                    ));
+                }
+                "-L" => {
+                    let dir = flat_args
+                        .get(i + 1)
+                        .ok_or_else(|| link_error("-L requires a directory"))?;
+                    let (vdir, pdir) = register_search_dir(
+                        dir,
+                        &workspace_canon,
+                        req.canonical_paths.as_deref(),
+                        &mut closure.search_directories,
+                        &mut search_dirs_phys,
+                    )?;
+                    let _ = pdir;
+                    parse_tokens.push(format!("-L{vdir}"));
+                    i += 2;
+                }
+                _ if arg.starts_with("-L") && arg.len() > 2 => {
+                    let (vdir, _) = register_search_dir(
+                        &arg[2..],
+                        &workspace_canon,
+                        req.canonical_paths.as_deref(),
+                        &mut closure.search_directories,
+                        &mut search_dirs_phys,
+                    )?;
+                    parse_tokens.push(format!("-L{vdir}"));
+                    i += 1;
+                }
+                "-l" => {
+                    let lib = flat_args
+                        .get(i + 1)
+                        .ok_or_else(|| link_error("-l requires a library name"))?;
+                    named_libs.push((lib.clone(), static_mode));
+                    parse_tokens.push(format!("-l{lib}"));
+                    i += 2;
+                }
+                _ if arg.starts_with("-l") && arg.len() > 2 => {
+                    named_libs.push((arg[2..].to_owned(), static_mode));
+                    parse_tokens.push(arg.to_owned());
+                    i += 1;
+                }
+                "-static" | "-Bstatic" => {
+                    static_mode = true;
+                    parse_tokens.push(arg.to_owned());
+                    i += 1;
+                }
+                "-Bdynamic" => {
+                    static_mode = false;
+                    parse_tokens.push(arg.to_owned());
+                    i += 1;
+                }
+                // Two-token value flags: normalize into one `-flag=val` token
+                // so `parse_link` never mistakes the flag operand for an input file.
+                "-z" | "-m" | "-u" | "-e" | "-soname" | "-h" | "-rpath" | "-rpath-link"
+                | "--entry" | "--dynamic-linker" | "--soname" | "--defsym" | "--wrap" => {
+                    if let Some(val) = flat_args.get(i + 1) {
+                        parse_tokens.push(format!("{arg}={val}"));
+                        i += 2;
+                    } else {
+                        parse_tokens.push(arg.to_owned());
+                        i += 1;
+                    }
+                }
+                _ if arg.starts_with('-') => {
+                    parse_tokens.push(arg.to_owned());
+                    i += 1;
+                }
+                positional => {
+                    let (vpath, phys) = canonicalize_under_root(
+                        Path::new(positional),
+                        &workspace_canon,
+                        req.canonical_paths.as_deref(),
+                    )?;
+                    let phys = phys.ok_or_else(|| link_error("missing physical input path"))?;
+                    if !file_map.contains_key(&vpath) {
+                        let (sig, bytes) =
+                            read_stable(&phys, MAX_LINK_INPUT_BYTES).map_err(link_error)?;
+                        let obj = ObjectId(object_id(&bytes)?);
+                        file_map.insert(vpath.clone(), (phys, sig, obj, bytes));
+                    }
+                    parse_tokens.push(vpath);
+                    i += 1;
+                }
+            }
+        }
+
+        // Also check `LIBRARY_PATH` environment directories in the search closure.
+        if let Some((_, lib_path)) = req.env.iter().find(|(k, _)| k == "LIBRARY_PATH") {
+            for entry in lib_path.split(':').filter(|s| !s.is_empty()) {
+                let _ = register_search_dir(
+                    entry,
+                    &workspace_canon,
+                    req.canonical_paths.as_deref(),
+                    &mut closure.search_directories,
+                    &mut search_dirs_phys,
+                )?;
+            }
+        }
+
+        let output_raw = output_arg
+            .ok_or_else(|| link_error("exact link caching requires explicit -o <output>"))?;
+        let physical_output = if let Some(paths) = &req.canonical_paths
+            && output_raw.starts_with("/__rabs/")
+        {
+            paths.physical(Path::new(&output_raw))?
+        } else {
+            let p = Path::new(&output_raw);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                workspace_canon.join(p)
+            }
+        };
+        let physical_output_dir = physical_output
+            .parent()
+            .ok_or_else(|| link_error("link output has no parent directory"))?
+            .to_path_buf();
+        if !physical_output_dir.is_dir() {
+            return Err(link_error(format!(
+                "link output directory does not exist: {}",
+                physical_output_dir.display()
+            )));
+        }
+        let output_name = physical_output
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| link_error("invalid link output filename"))?
+            .to_owned();
+
+        // 4. Resolve `-l<name>` libraries across ordered `-L` directories,
+        //    capturing BOTH winning library bytes AND exact `earlier_missed_paths`
+        //    for negative search-path invalidation (`L011` / `R123`)!
+        let mut negative_physical_paths = Vec::new();
+        let mut resolved_lib_files: BTreeMap<String, (PathBuf, FileSig, ObjectId, Vec<u8>)> =
+            BTreeMap::new();
+        for (lib_name, is_static) in &named_libs {
+            let candidates = if *is_static {
+                [format!("lib{lib_name}.a"), format!("lib{lib_name}.so")]
+            } else {
+                [format!("lib{lib_name}.so"), format!("lib{lib_name}.a")]
+            };
+            let mut earlier_missed = Vec::new();
+            let mut matched: Option<(String, PathBuf, FileSig, ObjectId, Vec<u8>)> = None;
+            'dirs: for (vdir, pdir) in &search_dirs_phys {
+                for cand in &candidates {
+                    let cand_phys = pdir.join(cand);
+                    let cand_virt = format!("{vdir}/{cand}");
+                    if cand_phys.is_file() {
+                        let (sig, bytes) =
+                            read_stable(&cand_phys, MAX_LINK_INPUT_BYTES).map_err(link_error)?;
+                        let obj = ObjectId(object_id(&bytes)?);
+                        matched = Some((cand_virt, cand_phys, sig, obj, bytes));
+                        break 'dirs;
+                    }
+                    earlier_missed.push(cand_virt);
+                    negative_physical_paths.push(cand_phys);
+                }
+            }
+            if let Some((vpath, phys, sig, obj, bytes)) = matched {
+                closure.resolved_libraries.push(ResolvedLinkerSearchItem {
+                    requested_name: format!("-l{lib_name}"),
+                    selected_virtual_path: vpath.clone(),
+                    object: obj.clone(),
+                    earlier_missed_paths: earlier_missed,
+                });
+                resolved_lib_files
+                    .entry(vpath)
+                    .or_insert((phys, sig, obj, bytes));
+            } else if !earlier_missed.is_empty() {
+                // System library not in `-L` dirs: still record every missed
+                // candidate in `-L` dirs as negative dependencies so adding a
+                // shadowing local library in any `-L` dir forces a cache miss!
+                closure.resolved_libraries.push(ResolvedLinkerSearchItem {
+                    requested_name: format!("-l{lib_name}"),
+                    selected_virtual_path: format!("/__rabs/toolchain/syslib/lib{lib_name}"),
+                    object: ObjectId(compute("rabs.syslib-placeholder.v1", lib_name.as_bytes())),
+                    earlier_missed_paths: earlier_missed,
+                });
+            }
+        }
+
+        // 5. Parse normalized link invocation via `rabs_key::link_invocation::parse_link`.
+        let normalized = parse_link(
+            style,
+            linker_profile.profile_identity(),
+            &parse_tokens,
+            |path| file_map.get(path).map(|(_, _, obj, _)| obj.clone()),
+            |script| script_map.get(script).map(|(_, _, dig, _)| dig.clone()),
+        )
+        .map_err(|err| link_error(format!("parse_link refused: {err:?}")))?;
+
+        // 6. Verify every positional input & implicit closure read lies strictly
+        //    inside the closed RABS view via `evaluate_linker_implicit_closure`!
+        let mut observed_reads: Vec<String> = Vec::new();
+        for item in &closure.resolved_libraries {
+            observed_reads.push(item.selected_virtual_path.clone());
+        }
+        for (path, _) in &closure.implicit_linker_scripts {
+            observed_reads.push(path.clone());
+        }
+        for (path, _) in &closure.linker_plugins {
+            observed_reads.push(path.clone());
+        }
+        for (path, _) in &closure.response_files {
+            observed_reads.push(path.clone());
+        }
+        let (closure_digest, negative_dependencies_digest) = match evaluate_linker_implicit_closure(
+            &closure,
+            &LINK_ALLOWED_PREFIXES,
+            &observed_reads,
+        ) {
+            LinkerClosureShareability::ShareableClosedView {
+                closure_digest,
+                negative_dependencies_digest,
+            } => (closure_digest, negative_dependencies_digest),
+            LinkerClosureShareability::LocalOnlyUncontrolledSearchPath { uncontrolled_paths } => {
+                return Err(link_error(format!(
+                    "uncontrolled linker search path outside closed view: {uncontrolled_paths:?}"
+                )));
+            }
+            LinkerClosureShareability::AbortUndeclaredLinkerRead { path } => {
+                return Err(link_error(format!(
+                    "undeclared linker read outside closed view: {path}"
+                )));
+            }
+        };
+
+        // Also enforce that every positional object/archive input lives inside
+        // the closed view (no uncontrolled `/tmp/elsewhere.o` escaping snapshot).
+        for vpath in file_map.keys() {
+            if !LINK_ALLOWED_PREFIXES
+                .iter()
+                .any(|p| vpath.starts_with(&format!("{p}/")))
+            {
+                return Err(link_error(format!(
+                    "positional link input leaves closed workspace view: {vpath}"
+                )));
+            }
+        }
+
+        // 7. Seal every positive input file (objects, archives, resolved libs,
+        //    linker scripts, response files) into a canonical snapshot +
+        //    `ActionInputManifest` for `ActionSubmission::from_snapshot`.
+        let staging = tempfile::Builder::new()
+            .prefix("rabs-native-link-")
+            .tempdir()
+            .map_err(link_error)?;
+        let mut roots: BTreeMap<String, PathBuf> = BTreeMap::new();
+        let mut inputs = ActionInputManifest {
+            schema_version: INPUT_EVIDENCE_SCHEMA_VERSION,
+            ..Default::default()
+        };
+        let mut input_generations = Vec::new();
+        let mut staged_paths = BTreeSet::new();
+
+        let mut stage_input_file = |vpath: &str,
+                                    phys: &Path,
+                                    read_sig: FileSig,
+                                    obj: &ObjectId,
+                                    bytes: &[u8]|
+         -> Result<(), String> {
+            if !staged_paths.insert(vpath.to_owned()) {
+                return Ok(());
+            }
+            let (root_name, rel) = map_virtual_to_root(vpath)?;
+            let root_dir = roots
+                .entry(root_name.to_owned())
+                .or_insert_with(|| staging.path().join(root_name));
+            let dest = root_dir.join(rel);
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent).map_err(link_error)?;
+            }
+            std::fs::write(&dest, bytes).map_err(link_error)?;
+            let meta = std::fs::symlink_metadata(phys).map_err(link_error)?;
+            if !meta.is_file() || FileSig::of(&meta) != read_sig {
+                return Err(link_error(format!(
+                    "link input changed during preparation: {}",
+                    phys.display()
+                )));
+            }
+            let executable = meta.mode() & 0o111 != 0;
+            std::fs::set_permissions(
+                &dest,
+                std::fs::Permissions::from_mode(if executable { 0o755 } else { 0o644 }),
+            )
+            .map_err(link_error)?;
+            input_generations.push((phys.to_path_buf(), read_sig));
+            inputs.inputs.push(PositiveInput {
+                virtual_path: RawBytes::from(vpath),
+                object: obj.clone(),
+                file_type: InputFileType::Regular,
+                executable,
+                symlink_resolution: Vec::new(),
+            });
+            Ok(())
+        };
+
+        for (vpath, (phys, sig, obj, bytes)) in &file_map {
+            stage_input_file(vpath, phys, *sig, obj, bytes)?;
+        }
+        for (vpath, (phys, sig, obj, bytes)) in &resolved_lib_files {
+            stage_input_file(vpath, phys, *sig, obj, bytes)?;
+        }
+        for (vpath, (phys, sig, _, bytes)) in &script_map {
+            let obj = ObjectId(object_id(bytes)?);
+            stage_input_file(vpath, phys, *sig, &obj, bytes)?;
+        }
+        for (vpath, phys, sig, bytes) in &response_inputs {
+            let obj = ObjectId(object_id(bytes)?);
+            stage_input_file(vpath, phys, *sig, &obj, bytes)?;
+        }
+        if inputs.inputs.is_empty() {
+            return Err(link_error(
+                "link invocation has zero captured positive inputs",
+            ));
+        }
+        inputs
+            .inputs
+            .sort_by(|a, b| a.virtual_path.as_bytes().cmp(b.virtual_path.as_bytes()));
+
+        let action_inputs_digest = action_input_manifest_digest(&inputs)
+            .map_err(|err| link_error(format!("action_input_manifest_digest: {err:?}")))?;
+        let mappings: Vec<(String, String)> = [
+            ("workspace", "/__rabs/workspace"),
+            ("cargo-home", "/__rabs/cargo-home"),
+            ("native-output", "/__rabs/out/cargo"),
+            ("native-headers", "/__rabs/toolchain"),
+        ]
+        .iter()
+        .filter(|(root, _)| roots.contains_key(*root))
+        .map(|(root, visible)| ((*root).to_owned(), (*visible).to_owned()))
+        .collect();
+        let snapshot = Arc::new(
+            capture_sealed_source_cancellable(
+                &roots.into_iter().collect::<Vec<_>>(),
+                false,
+                1,
+                MAX_LINK_INPUT_BYTES,
+                || false,
+            )
+            .map_err(|err| link_error(format!("seal link snapshot: {err:?}")))?,
+        );
+
+        // 8. Build the complete 12-slot `ActionDescriptor` (`ActionClass::FinalLink`).
+        let mut env_enc = CanonicalEncoder::new();
+        for key_name in LINK_RELEVANT_ENV_VARS {
+            if let Some((_, val)) = req.env.iter().find(|(k, _)| k == key_name) {
+                env_enc.str(key_name).str(val);
+            }
+        }
+        let mut out_enc = CanonicalEncoder::new();
+        out_enc
+            .str(&output_name)
+            .u32(match normalized.output_class {
+                LinkOutputClass::Executable => 1,
+                LinkOutputClass::SharedLibrary => 2,
+                LinkOutputClass::PieExecutable => 3,
+                LinkOutputClass::StaticArchive => 4,
+                LinkOutputClass::Relocatable => 5,
+            });
+        let platform_tag = format!(
+            "{}-{}-{:?}",
+            std::env::consts::ARCH,
+            std::env::consts::OS,
+            normalized.output_class
+        );
+        let descriptor = ActionDescriptor {
+            action_class: ActionClass::Link,
+            key_epoch: 1,
+            projection_epoch: 1,
+            normalized_invocation: normalized.invocation_digest(),
+            virtual_working_directory: compute("rabs.link-cwd.v1", b"/__rabs/workspace"),
+            action_inputs: action_inputs_digest,
+            negative_dependencies: negative_dependencies_digest,
+            dependency_inputs: closure_digest,
+            toolchain: linker_profile.profile_identity(),
+            output_platform: compute("rabs.link-platform.v1", platform_tag.as_bytes()),
+            environment: compute("rabs.link-env.v1", &env_enc.finish()),
+            sandbox_semantic_policy: compute(
+                "rabs.link-sandbox.v1",
+                b"closed-view-exact-final-link-v1",
+            ),
+            build_path_semantic_policy: compute(
+                "rabs.link-path-policy.v1",
+                b"canonical-workspace-root-v1",
+            ),
+            execution_semantics: compute(
+                "rabs.link-exec-semantics.v1",
+                b"deterministic-link-bundle-v1",
+            ),
+            output_declarations: compute("rabs.link-outputs.v1", &out_enc.finish()),
+        };
+        let action_key = compute_action_key(&descriptor).final_key;
+        let descriptor_digest = compute_descriptor_digest(&descriptor_canonical_bytes(&descriptor));
+
+        Ok(Self {
+            descriptor,
+            action_key,
+            descriptor_digest,
+            linker_profile,
+            normalized,
+            implicit_closure: closure,
+            env: req.env.to_vec(),
+            physical_linker,
+            linker_sig,
+            physical_output,
+            physical_output_dir,
+            output_name,
+            inputs,
+            snapshot,
+            mappings,
+            input_generations,
+            negative_physical_paths,
+            _staging: staging,
+        })
+    }
+
+    fn expected(&self) -> ExpectedOutputs {
+        ExpectedOutputs::NewExactly(BTreeSet::from([self.output_name.clone()]))
+    }
+
+    fn default_output_mode(&self) -> u32 {
+        match self.normalized.output_class {
+            LinkOutputClass::Executable
+            | LinkOutputClass::PieExecutable
+            | LinkOutputClass::SharedLibrary => 0o755,
+            LinkOutputClass::StaticArchive | LinkOutputClass::Relocatable => 0o644,
+        }
+    }
+
+    /// Re-verify linker binary, every captured input generation, and negative
+    /// search-path witnesses before installing a cached link result.
+    fn verify_unchanged(&self) -> Result<(), String> {
+        let linker_meta = std::fs::symlink_metadata(&self.physical_linker).map_err(|err| {
+            link_error(format!(
+                "stat linker {}: {err}",
+                self.physical_linker.display()
+            ))
+        })?;
+        if !linker_meta.is_file() || FileSig::of(&linker_meta) != self.linker_sig {
+            return Err(link_error(format!(
+                "linker binary changed before install: {}",
+                self.physical_linker.display()
+            )));
+        }
+        for (path, expected_sig) in &self.input_generations {
+            let meta = std::fs::symlink_metadata(path)
+                .map_err(|err| link_error(format!("stat {}: {err}", path.display())))?;
+            if !meta.is_file() || FileSig::of(&meta) != *expected_sig {
+                return Err(link_error(format!(
+                    "link input changed before install: {}",
+                    path.display()
+                )));
+            }
+        }
+        for neg_path in &self.negative_physical_paths {
+            match std::fs::symlink_metadata(neg_path) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_) => {
+                    return Err(link_error(format!(
+                        "negative search-path dependency now exists: {}",
+                        neg_path.display()
+                    )));
+                }
+                Err(err) => {
+                    return Err(link_error(format!(
+                        "stat negative path {}: {err}",
+                        neg_path.display()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn map_virtual_to_root(vpath: &str) -> Result<(&'static str, &str), String> {
+    for (root, prefix) in [
+        ("workspace", "/__rabs/workspace/"),
+        ("cargo-home", "/__rabs/cargo-home/"),
+        ("native-output", "/__rabs/out/cargo/"),
+        ("native-headers", "/__rabs/toolchain/"),
+    ] {
+        if let Some(rel) = vpath.strip_prefix(prefix) {
+            return Ok((root, rel));
+        }
+    }
+    Err(link_error(format!(
+        "virtual path leaves allowed snapshot roots: {vpath}"
+    )))
+}
+
+fn resolve_executable(
+    program: &str,
+    env: &[(String, String)],
+    cwd: &Path,
+) -> Result<PathBuf, String> {
+    let p = Path::new(program);
+    if p.is_absolute() {
+        return Ok(p.to_path_buf());
+    }
+    if program.contains('/') {
+        return Ok(cwd.join(p));
+    }
+    let path_env = env
+        .iter()
+        .find(|(k, _)| k == "PATH")
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("/usr/bin:/bin");
+    for dir in path_env.split(':').filter(|s| !s.is_empty()) {
+        let candidate = Path::new(dir).join(program);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(link_error(format!(
+        "linker executable not found on PATH: {program}"
+    )))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_response_args(
+    args: &[String],
+    workspace_canon: &Path,
+    canonical_paths: Option<&canonical::CanonicalPaths>,
+    depth: usize,
+    visited: &mut BTreeSet<PathBuf>,
+    response_records: &mut Vec<(String, TypedDigest)>,
+    response_inputs: &mut Vec<(String, PathBuf, FileSig, Vec<u8>)>,
+    out: &mut Vec<String>,
+) -> Result<(), String> {
+    if depth > MAX_RESPONSE_DEPTH {
+        return Err(link_error("@response file nesting exceeds depth bound"));
+    }
+    for arg in args {
+        if let Some(rsp_raw) = arg.strip_prefix('@')
+            && !rsp_raw.is_empty()
+        {
+            let (vpath, phys) =
+                canonicalize_under_root(Path::new(rsp_raw), workspace_canon, canonical_paths)?;
+            let phys = phys.ok_or_else(|| link_error("missing physical @response path"))?;
+            let canon = std::fs::canonicalize(&phys)
+                .map_err(|err| link_error(format!("open @response {}: {err}", phys.display())))?;
+            if !visited.insert(canon.clone()) {
+                return Err(link_error(format!(
+                    "cyclic @response file include: {}",
+                    canon.display()
+                )));
+            }
+            let (sig, bytes) = read_stable(&canon, MAX_RESPONSE_FILE_BYTES).map_err(link_error)?;
+            let digest = compute(RESPONSE_FILE_DOMAIN, &bytes);
+            response_records.push((vpath.clone(), digest));
+            let text =
+                std::str::from_utf8(&bytes).map_err(|_| link_error("non-UTF-8 @response file"))?;
+            let nested = tokenize_response_file(text)?;
+            response_inputs.push((vpath, canon.clone(), sig, bytes));
+            expand_response_args(
+                &nested,
+                workspace_canon,
+                canonical_paths,
+                depth + 1,
+                visited,
+                response_records,
+                response_inputs,
+                out,
+            )?;
+            visited.remove(&canon);
+        } else {
+            if out.len() >= MAX_EXPANDED_ARGS {
+                return Err(link_error("expanded linker argv exceeds argument bound"));
+            }
+            out.push(arg.clone());
+        }
+    }
+    Ok(())
+}
+
+fn register_linker_script(
+    raw: &str,
+    workspace_canon: &Path,
+    canonical_paths: Option<&canonical::CanonicalPaths>,
+    script_map: &mut BTreeMap<String, (PathBuf, FileSig, TypedDigest, Vec<u8>)>,
+    implicit_scripts: &mut Vec<(String, TypedDigest)>,
+) -> Result<String, String> {
+    let (vpath, phys) = canonicalize_under_root(Path::new(raw), workspace_canon, canonical_paths)?;
+    let phys = phys.ok_or_else(|| link_error("missing physical linker script path"))?;
+    if !script_map.contains_key(&vpath) {
+        let (sig, bytes) = read_stable(&phys, MAX_RESPONSE_FILE_BYTES).map_err(link_error)?;
+        let digest = compute(LINKER_SCRIPT_DOMAIN, &bytes);
+        implicit_scripts.push((vpath.clone(), digest.clone()));
+        script_map.insert(vpath.clone(), (phys, sig, digest, bytes));
+    }
+    Ok(vpath)
+}
+
+fn register_search_dir(
+    raw: &str,
+    workspace_canon: &Path,
+    canonical_paths: Option<&canonical::CanonicalPaths>,
+    search_dirs: &mut Vec<String>,
+    search_dirs_phys: &mut Vec<(String, PathBuf)>,
+) -> Result<(String, PathBuf), String> {
+    let (vdir, pdir) = canonicalize_under_root(Path::new(raw), workspace_canon, canonical_paths)?;
+    let pdir = pdir.ok_or_else(|| link_error("missing physical search dir"))?;
+    search_dirs.push(vdir.clone());
+    search_dirs_phys.push((vdir.clone(), pdir.clone()));
+    Ok((vdir, pdir))
+}
+
+fn encode_link_bundle_transcript(stdout: &[u8], stderr: &[u8], output_mode: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        LINK_BUNDLE_TRANSCRIPT_MAGIC.len() + 8 + stdout.len() + 8 + stderr.len() + 4,
+    );
+    out.extend_from_slice(LINK_BUNDLE_TRANSCRIPT_MAGIC);
+    out.extend_from_slice(&(stdout.len() as u64).to_le_bytes());
+    out.extend_from_slice(stdout);
+    out.extend_from_slice(&(stderr.len() as u64).to_le_bytes());
+    out.extend_from_slice(stderr);
+    out.extend_from_slice(&output_mode.to_le_bytes());
+    out
+}
+
+const LINK_BUNDLE_TRANSCRIPT_HEADER_BYTES: usize = LINK_BUNDLE_TRANSCRIPT_MAGIC.len() + 8 + 8 + 4;
+
+fn decode_link_bundle_transcript(bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>, u32), String> {
+    let rest = bytes
+        .strip_prefix(LINK_BUNDLE_TRANSCRIPT_MAGIC)
+        .ok_or_else(|| link_error("corrupt link bundle transcript header"))?;
+    if rest.len() < 8 {
+        return Err(link_error("truncated link bundle stdout length"));
+    }
+    let stdout_len = usize::try_from(u64::from_le_bytes(rest[..8].try_into().expect("8 bytes")))
+        .map_err(|_| link_error("overflow in link bundle stdout length"))?;
+    let rest = &rest[8..];
+    let needed_stdout = stdout_len
+        .checked_add(8)
+        .ok_or_else(|| link_error("overflow in link bundle stdout bounds"))?;
+    if rest.len() < needed_stdout {
+        return Err(link_error("truncated link bundle stdout payload"));
+    }
+    let stdout = rest[..stdout_len].to_vec();
+    let rest = &rest[stdout_len..];
+    let stderr_len = usize::try_from(u64::from_le_bytes(rest[..8].try_into().expect("8 bytes")))
+        .map_err(|_| link_error("overflow in link bundle stderr length"))?;
+    let rest = &rest[8..];
+    let needed_stderr = stderr_len
+        .checked_add(4)
+        .ok_or_else(|| link_error("overflow in link bundle stderr bounds"))?;
+    if rest.len() != needed_stderr {
+        return Err(link_error("truncated link bundle stderr/mode payload"));
+    }
+    let stderr = rest[..stderr_len].to_vec();
+    let mode = u32::from_le_bytes(rest[stderr_len..].try_into().expect("4 bytes"));
+    if mode & !0o777 != 0 {
+        return Err(link_error(
+            "invalid special permission bits in link bundle transcript mode",
+        ));
+    }
+    Ok((stdout, stderr, mode))
+}
+
+/// Decision returned by [`LiveDependencyLane::decide_native_link`].
+#[derive(Debug)]
+pub(crate) enum NativeLinkDecision {
+    /// Verified cached link bundle ready to install and replay.
+    Hit(NativeLinkPendingServe),
+    /// Admitted attempt to execute the real linker and capture/commit.
+    Execute(NativeLinkAttempt),
+    /// Identical link action already in flight on the coordinator.
+    InFlight,
+    /// Action declined (unclosed search path, unsupported flags, etc.).
+    PassThrough(String),
+}
+
+/// Admitted exact-link execution attempt bound to `CoordLive`.
+#[derive(Debug)]
+pub(crate) struct NativeLinkAttempt {
+    coord: Arc<CoordLive>,
+    request: Arc<PreparedNativeLink>,
+    serial: u64,
+    authority: Option<AttemptAuthority>,
+    settled: bool,
+}
+
+/// Staged exact-link capture waiting to commit into `LiveCas` after custody ACK.
+#[derive(Debug)]
+pub(crate) struct NativeLinkCapturedAttempt {
+    attempt: NativeLinkAttempt,
+    result: CapturedLocalResult,
+}
+
+/// Verified cached exact-link hit ready to materialize and replay via
+/// [`LinkResultBundle::replay`].
+#[derive(Debug)]
+pub(crate) struct NativeLinkPendingServe {
+    coord: Arc<CoordLive>,
+    request: Arc<PreparedNativeLink>,
+    manifest_key: String,
+    manifest: CanonicalActionResultManifest,
+    transcript_id: TypedDigest,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    output_mode: u32,
+}
+
+impl LiveDependencyLane {
+    /// Decide whether a prepared exact final-link action is a verified CAS hit,
+    /// an admitted miss execution, already in flight, or pass-through.
+    pub(crate) fn decide_native_link(
+        &self,
+        request: Arc<PreparedNativeLink>,
+    ) -> NativeLinkDecision {
+        match self.decide_native_link_inner(request) {
+            Ok(decision) => decision,
+            Err(reason) => NativeLinkDecision::PassThrough(reason),
+        }
+    }
+
+    fn decide_native_link_inner(
+        &self,
+        request: Arc<PreparedNativeLink>,
+    ) -> Result<NativeLinkDecision, String> {
+        request.verify_unchanged()?;
+        let cas = self
+            .coord
+            .live_cas()
+            .ok_or_else(|| link_error("no CAS mounted"))?;
+        let loaded = {
+            let mut store = cas
+                .store()
+                .lock()
+                .map_err(|_| link_error("store poisoned"))?;
+            store
+                .published_manifest_key(&request.action_key)
+                .map_err(|err| link_error(format!("{err:?}")))?
+                .and_then(|manifest_key| {
+                    load_manifest(&mut *store, &manifest_key).and_then(|manifest| {
+                        load_bound_transcript(&mut *store, &manifest).and_then(
+                            |(transcript_id, raw_transcript)| {
+                                decode_link_bundle_transcript(&raw_transcript).ok().map(
+                                    |(stdout, stderr, output_mode)| {
+                                        (
+                                            manifest_key,
+                                            manifest,
+                                            transcript_id,
+                                            stdout,
+                                            stderr,
+                                            output_mode,
+                                        )
+                                    },
+                                )
+                            },
+                        )
+                    })
+                })
+        };
+        if let Some((manifest_key, manifest, transcript_id, stdout, stderr, output_mode)) = loaded
+            && matches!(
+                self.coord.serve_for_subscriber(
+                    &request.action_key,
+                    &request.physical_output_dir,
+                    &request.expected(),
+                    now_micros(),
+                    ServeMode::Preview
+                ),
+                Ok(ServeOutcome::Servable)
+            )
+        {
+            return Ok(NativeLinkDecision::Hit(NativeLinkPendingServe {
+                coord: Arc::clone(&self.coord),
+                request,
+                manifest_key,
+                manifest,
+                transcript_id,
+                stdout,
+                stderr,
+                output_mode,
+            }));
+        }
+
+        let key = request.action_key.clone();
+        if self
+            .coord
+            .submitted_actor(&key)
+            .map_err(|err| link_error(format!("{err:?}")))?
+            .is_some()
+        {
+            return Ok(NativeLinkDecision::InFlight);
+        }
+        let worker = self.local_worker()?;
+        {
+            let mut store = cas
+                .store()
+                .lock()
+                .map_err(|_| link_error("store poisoned"))?;
+            store
+                .upsert_action_entry(&ActionEntryRow {
+                    action_key: key.clone(),
+                    key_epoch: request.descriptor.key_epoch,
+                    projection_epoch: request.descriptor.projection_epoch,
+                })
+                .map_err(|err| link_error(format!("{err:?}")))?;
+        }
+        let submission = ActionSubmission::from_snapshot(
+            request.descriptor.clone(),
+            &request.inputs,
+            Arc::clone(&request.snapshot),
+            &request.mappings,
+        )
+        .map_err(|err| link_error(format!("submit snapshot: {err:?}")))?;
+        if submission.key() != key {
+            return Err(link_error("submission key differs from exact link key"));
+        }
+        let join = JoinRequest {
+            operation: BuildOperationId(u128::from(
+                OPERATION_SERIAL.fetch_add(1, Ordering::Relaxed),
+            )),
+            kind: SubscriberKind::ForegroundAgent,
+            queue_priority: 200,
+            deadline_unix_micros: None,
+            presentation: compute(
+                "rabs.native-link.presentation.v1",
+                request.output_name.as_bytes(),
+            ),
+            requirements: SubscriptionRequirements::unrestricted(),
+        };
+        self.coord
+            .submit_action(submission, join, now_micros(), 0)
+            .map_err(|err| link_error(format!("submit_action: {err:?}")))?;
+        let Some(serial) = self
+            .coord
+            .claim_submitted_dispatch(&key)
+            .map_err(|err| link_error(format!("{err:?}")))?
+        else {
+            return Ok(NativeLinkDecision::InFlight);
+        };
+        let mut attempt = NativeLinkAttempt {
+            coord: Arc::clone(&self.coord),
+            request,
+            serial,
+            authority: None,
+            settled: false,
+        };
+        attempt.authority = Some(
+            self.coord
+                .begin_claimed_dispatch(&key, serial, &worker, LOCAL_LEASE_TTL_MS)
+                .map_err(|err| link_error(format!("{err:?}")))?,
+        );
+        for state in [
+            AttemptState::LeaseAccepted,
+            AttemptState::AwaitingInputs,
+            AttemptState::Materializing,
+            AttemptState::Running,
+        ] {
+            attempt.advance(state)?;
+        }
+        Ok(NativeLinkDecision::Execute(attempt))
+    }
+}
+
+impl NativeLinkAttempt {
+    pub(crate) fn execution_env(&self) -> &[(String, String)] {
+        &self.request.env
+    }
+
+    pub(crate) fn action_key(&self) -> &TypedDigest {
+        &self.request.action_key
+    }
+
+    pub(crate) fn attempt_hex(&self) -> String {
+        self.authority
+            .as_ref()
+            .map(|authority| format!("{:032x}", authority.attempt_id.0))
+            .unwrap_or_default()
+    }
+
+    fn advance(&self, state: AttemptState) -> Result<(), String> {
+        self.coord
+            .advance_started_dispatch(
+                self.action_key(),
+                self.serial,
+                self.authority
+                    .as_ref()
+                    .ok_or_else(|| link_error("attempt not admitted"))?,
+                state,
+            )
+            .map_err(|err| link_error(format!("{err:?}")))
+    }
+
+    fn settle(&mut self) {
+        if self.settled {
+            return;
+        }
+        self.settled = true;
+        let settled = self.authority.as_ref().is_some_and(|authority| {
+            settle_completed_dispatch(&self.coord, self.action_key(), self.serial, authority)
+                .is_ok()
+        });
+        if !settled {
+            self.coord
+                .release_dispatch_claim(self.action_key(), self.serial);
+        }
+    }
+
+    /// Validate the real linker's exit code, outputs, stdout, and stderr
+    /// atomically through [`LinkResultBundle::bundle`], staging all blobs for
+    /// coordinator publication. Non-zero exit codes are NEVER bundled.
+    pub(crate) fn capture(
+        self,
+        report: &CompletionReport,
+    ) -> Result<NativeLinkCapturedAttempt, String> {
+        self.advance(AttemptState::ProcessExited)?;
+        if report.signal.is_some() {
+            return Err(link_error("linker terminated by signal; refusing bundle"));
+        }
+        let exit_code = report
+            .exit_code
+            .ok_or_else(|| link_error("missing linker exit code"))?;
+        if report
+            .stdout
+            .len()
+            .saturating_add(report.stderr.len())
+            .saturating_add(LINK_BUNDLE_TRANSCRIPT_HEADER_BYTES)
+            > MAX_TRANSCRIPT_BYTES
+        {
+            return Err(link_error("linker transcript exceeds capture budget"));
+        }
+
+        // Reject failed links BEFORE touching CAS blobs through `LinkResultBundle::bundle`!
+        if exit_code != 0 {
+            let refusal = LinkResultBundle::bundle(&StockLinkOutcome {
+                outputs: Vec::new(),
+                stdout: report.stdout.clone(),
+                stderr: report.stderr.clone(),
+                exit_code,
+            })
+            .unwrap_err();
+            return Err(link_error(format!(
+                "link failed and will never be cached: {refusal:?}"
+            )));
+        }
+
+        self.request.verify_unchanged()?;
+        self.advance(AttemptState::HarvestingOutputs)?;
+        self.advance(AttemptState::UploadingOutputs)?;
+
+        let cas = self
+            .coord
+            .live_cas()
+            .ok_or_else(|| link_error("no CAS mounted"))?;
+        let capture = output_capture::stage_output(
+            cas,
+            &self.request.physical_output,
+            MAX_LINK_OUTPUT_BYTES,
+        )?;
+        let known = capture.known();
+        known.verify_generation()?;
+        let output_meta = std::fs::symlink_metadata(&self.request.physical_output)
+            .map_err(|err| link_error(format!("stat linked output: {err}")))?;
+        if !output_meta.is_file() || FileSig::of(&output_meta) != known.sig {
+            return Err(link_error(
+                "linked output changed while reading permissions",
+            ));
+        }
+        let output_mode = output_meta.mode() & 0o777;
+
+        // Atomic validation via `rabs_cas::link_bundle::LinkResultBundle::bundle`!
+        let stock = StockLinkOutcome {
+            outputs: vec![LinkOutput {
+                logical_name: self.request.output_name.clone(),
+                digest: known.digest.clone(),
+            }],
+            stdout: report.stdout.clone(),
+            stderr: report.stderr.clone(),
+            exit_code,
+        };
+        let bundle = LinkResultBundle::bundle(&stock).map_err(|refusal: BundleRefusal| {
+            link_error(format!("LinkResultBundle refused capture: {refusal:?}"))
+        })?;
+        let replayed = bundle.replay();
+        if !equivalent_to_stock(&replayed, &stock) {
+            return Err(link_error(
+                "LinkResultBundle replay failed stock equivalence check",
+            ));
+        }
+
+        let authority = self
+            .authority
+            .clone()
+            .ok_or_else(|| link_error("attempt not admitted"))?;
+        let pins = CapturePins::new(Arc::clone(cas), &authority);
+        let mut staged = vec![StagedCaptureObject::Output(Box::new(capture))];
+        let outputs = vec![LogicalOutput {
+            role: OutputRole::Materializable,
+            virtual_path: RawBytes::new(self.request.output_name.as_bytes().to_vec()),
+            object: ObjectId(known.digest.clone()),
+        }];
+        staged.push(StagedCaptureObject::BundleRoot(outputs.clone()));
+
+        let transcript_payload =
+            encode_link_bundle_transcript(&replayed.stdout, &replayed.stderr, output_mode);
+        let transcript = stage_metadata(&mut staged, transcript_payload, ObjectClass::Source)?;
+        let json_bytes = |value: serde_json::Value| serde_json::to_vec(&value).map_err(link_error);
+
+        let evidence_parts = [
+            stage_bytes(
+                &mut staged,
+                json_bytes(serde_json::json!({
+                    "kind": "rabs-native-link-snapshot-v1",
+                    "input_manifest": digest_key(&self.request.descriptor.action_inputs),
+                    "snapshot_sha256": self.request.snapshot.closure_digest().iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                    "mappings": self.request.mappings,
+                }))?,
+            )?,
+            stage_bytes(
+                &mut staged,
+                json_bytes(serde_json::json!({
+                    "kind": "rabs-native-link-inputs-v1",
+                    "linker_family": format!("{:?}", self.request.linker_profile.family),
+                    "linker_version": self.request.linker_profile.version_line,
+                    "linker_profile_identity": digest_key(&self.request.linker_profile.profile_identity()),
+                    "output_class": format!("{:?}", self.request.normalized.output_class),
+                    "response_files": self.request.implicit_closure.response_files.iter().map(|(p, d)| serde_json::json!({"path": p, "digest": digest_key(d)})).collect::<Vec<_>>(),
+                    "linker_scripts": self.request.implicit_closure.implicit_linker_scripts.iter().map(|(p, d)| serde_json::json!({"path": p, "digest": digest_key(d)})).collect::<Vec<_>>(),
+                    "search_directories": self.request.implicit_closure.search_directories,
+                }))?,
+            )?,
+            stage_bytes(
+                &mut staged,
+                json_bytes(serde_json::json!({
+                    "kind": "rabs-native-link-process-v1",
+                    "exit_code": 0,
+                    "stdout_bytes": replayed.stdout.len(),
+                    "stderr_bytes": replayed.stderr.len(),
+                    "output_mode": format!("{output_mode:o}"),
+                    "output": digest_key(&known.digest),
+                    "bundle_transcript": digest_key(&transcript.0),
+                }))?,
+            )?,
+            stage_bytes(
+                &mut staged,
+                json_bytes(serde_json::json!({
+                    "kind": "rabs-native-link-provenance-v1",
+                    "attempt": self.attempt_hex(),
+                    "generation": format!("{:032x}", authority.action_generation.generation_id.0),
+                    "worker": authority.worker_peer_id.0,
+                    "finished_unix_micros": now_micros(),
+                    "rabsd_version": env!("CARGO_PKG_VERSION"),
+                }))?,
+            )?,
+        ];
+
+        self.advance(AttemptState::VerifyingOutputs)?;
+        let declared = outputs
+            .iter()
+            .map(|output| (output.role, output.virtual_path.clone()))
+            .collect::<Vec<_>>();
+        let manifest = CanonicalActionResultManifest {
+            action_key: self.action_key().clone(),
+            canonical_descriptor_digest: self.request.descriptor_digest.clone(),
+            key_epoch: self.request.descriptor.key_epoch,
+            projection_epoch: self.request.descriptor.projection_epoch,
+            result_kind: ResultKind::Success,
+            artifact_bundle_root: None,
+            logical_outputs: outputs,
+            semantic_result_digest: self.request.descriptor_digest.clone(),
+            observable_result_digest: self.request.descriptor_digest.clone(),
+        };
+        let evidence = |manifest_id: &ObjectId| AttemptEvidenceBundle {
+            action_key: self.action_key().clone(),
+            canonical_result_manifest_id: manifest_id.clone(),
+            execution_snapshot_root: evidence_parts[0].clone(),
+            observed_input_report: evidence_parts[1].clone(),
+            raw_process_and_event_evidence: evidence_parts[2].clone(),
+            provenance_receipt: evidence_parts[3].clone(),
+            incremental_snapshot: None,
+        };
+        let stamped = OfferPreparedActionResult::build(
+            authority.clone(),
+            manifest,
+            transcript.clone(),
+            evidence(&transcript),
+            transcript.clone(),
+            transcript.0.clone(),
+            &declared,
+            Vec::new(),
+        )
+        .map_err(|err| link_error(format!("offer build pass 1: {err:?}")))?;
+        let manifest_bytes = encode_manifest_v1(&stamped.manifest);
+        let manifest_id =
+            stage_metadata(&mut staged, manifest_bytes.clone(), ObjectClass::DepInfo)?;
+        let bundle_ev = evidence(&manifest_id);
+        let evidence_id = stage_bytes(
+            &mut staged,
+            json_bytes(serde_json::json!({
+                "kind": "rabs-attempt-evidence-bundle-v1",
+                "action_key": digest_key(&bundle_ev.action_key),
+                "manifest": digest_key(&bundle_ev.canonical_result_manifest_id.0),
+                "snapshot": digest_key(&bundle_ev.execution_snapshot_root.0),
+                "observed_inputs": digest_key(&bundle_ev.observed_input_report.0),
+                "process": digest_key(&bundle_ev.raw_process_and_event_evidence.0),
+                "provenance": digest_key(&bundle_ev.provenance_receipt.0),
+            }))?,
+        )?;
+        let offer = OfferPreparedActionResult::build(
+            authority,
+            stamped.manifest,
+            manifest_id.clone(),
+            evidence(&manifest_id),
+            evidence_id,
+            transcript.0.clone(),
+            &declared,
+            Vec::new(),
+        )
+        .map_err(|err| link_error(format!("offer build pass 2: {err:?}")))?;
+        if encode_manifest_v1(&offer.manifest) != manifest_bytes {
+            return Err(link_error("manifest changed during stamping"));
+        }
+        self.advance(AttemptState::PreparedResultOffered)?;
+        Ok(NativeLinkCapturedAttempt {
+            attempt: self,
+            result: CapturedLocalResult {
+                offer,
+                transcript,
+                manifest_key: digest_key(&manifest_id.0),
+                known: vec![known],
+                pins,
+                staged,
+            },
+        })
+    }
+
+    fn publish_captured(
+        &self,
+        mut captured: CapturedLocalResult,
+    ) -> Result<(CompletionOutcome, Vec<KnownOutput>), String> {
+        let cas = self
+            .coord
+            .live_cas()
+            .ok_or_else(|| link_error("no CAS mounted"))?;
+        captured.store_staged(cas)?;
+        let CapturedLocalResult {
+            offer,
+            transcript,
+            known,
+            pins: _pins,
+            ..
+        } = captured;
+        let outcome = match self
+            .coord
+            .commit_offer(&offer, &self.request.descriptor_digest)
+        {
+            Ok(PublicationOutcome::Committed(_)) => {
+                self.advance(AttemptState::AcceptedAsWinner)?;
+                CompletionOutcome::Committed
+            }
+            Ok(PublicationOutcome::IdempotentEvidenceAppended) => {
+                self.advance(AttemptState::RejectedAsDuplicate)?;
+                CompletionOutcome::Verified
+            }
+            Ok(PublicationOutcome::Quarantined(_)) => {
+                self.advance(AttemptState::RejectedAsDivergent)?;
+                return Ok((CompletionOutcome::Quarantined, known));
+            }
+            Err(reason) => {
+                self.advance(AttemptState::RejectedAsStale)?;
+                return Ok((CompletionOutcome::Refused(reason.to_string()), known));
+            }
+        };
+        let mut store = cas
+            .store()
+            .lock()
+            .map_err(|_| link_error("store poisoned"))?;
+        store
+            .record_decision_receipt(
+                LIVE_TRANSCRIPT_RECEIPT,
+                &digest_key(self.action_key()),
+                0,
+                &digest_key(&transcript.0),
+                "verified exact native link bundle transcript",
+            )
+            .map_err(|err| link_error(format!("{err:?}")))?;
+        Ok((outcome, known))
+    }
+}
+
+impl Drop for NativeLinkAttempt {
+    fn drop(&mut self) {
+        self.settle();
+    }
+}
+
+impl NativeLinkCapturedAttempt {
+    pub(crate) fn attempt_hex(&self) -> String {
+        self.attempt.attempt_hex()
+    }
+
+    pub(crate) fn manifest_key(&self) -> &str {
+        &self.result.manifest_key
+    }
+
+    pub(crate) fn publish(mut self) -> (CompletionOutcome, Vec<KnownOutput>) {
+        let result = self.attempt.publish_captured(self.result);
+        self.attempt.settle();
+        result.unwrap_or_else(|reason| (CompletionOutcome::NotPublished(reason), Vec::new()))
+    }
+}
+
+impl NativeLinkPendingServe {
+    pub(crate) fn action_key(&self) -> &TypedDigest {
+        &self.request.action_key
+    }
+
+    pub(crate) fn manifest_key(&self) -> &str {
+        &self.manifest_key
+    }
+
+    fn verify_transcript(&self) -> Result<(), String> {
+        let cas = self
+            .coord
+            .live_cas()
+            .ok_or_else(|| link_error("no CAS mounted"))?;
+        let mut store = cas
+            .store()
+            .lock()
+            .map_err(|_| link_error("store poisoned"))?;
+        if bound_transcript_id(&mut *store, &self.manifest).as_ref() != Some(&self.transcript_id) {
+            return Err(link_error(
+                "native link bundle transcript unavailable or quarantined",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Materialize the verified linked artifact and replay its atomic
+    /// [`LinkResultBundle`] (`stdout`, `stderr`, executable mode bits).
+    pub(crate) fn install(self) -> InstallResult {
+        if let Err(reason) = self
+            .request
+            .verify_unchanged()
+            .and_then(|()| self.verify_transcript())
+        {
+            return InstallResult::Declined(reason);
+        }
+        match self.coord.serve_cached_result(
+            self.action_key(),
+            &self.manifest_key,
+            &self.request.physical_output_dir,
+            &self.request.expected(),
+            now_micros(),
+            None,
+        ) {
+            Ok(ServeOutcome::Served { files }) => {
+                struct VerifiedLinkReplay {
+                    stdout: Vec<u8>,
+                    stderr: Vec<u8>,
+                    installed: Vec<KnownOutput>,
+                }
+                let verified = (|| -> Result<VerifiedLinkReplay, String> {
+                    if files != vec![self.request.physical_output.clone()] {
+                        return Err(link_error("installed link output set differs"));
+                    }
+                    let committed = committed_output(&self.manifest, &files[0])?;
+                    let mode = if self.output_mode == 0 {
+                        self.request.default_output_mode()
+                    } else {
+                        self.output_mode
+                    };
+                    std::fs::set_permissions(&files[0], std::fs::Permissions::from_mode(mode))
+                        .map_err(|err| link_error(format!("chmod linked output: {err}")))?;
+                    let installed = known_installed_output(&files[0], &committed.object.0)?;
+                    self.verify_transcript()?;
+                    installed.verify_generation()?;
+
+                    // Replay through `rabs_cas::link_bundle::LinkResultBundle` to
+                    // verify atomic stock equivalence before returning to wrapper!
+                    let stock = StockLinkOutcome {
+                        outputs: vec![LinkOutput {
+                            logical_name: self.request.output_name.clone(),
+                            digest: committed.object.0.clone(),
+                        }],
+                        stdout: self.stdout.clone(),
+                        stderr: self.stderr.clone(),
+                        exit_code: 0,
+                    };
+                    let bundle = LinkResultBundle::bundle(&stock).map_err(|refusal| {
+                        link_error(format!("LinkResultBundle replay invalid: {refusal:?}"))
+                    })?;
+                    let replayed = bundle.replay();
+                    if !equivalent_to_stock(&replayed, &stock) {
+                        return Err(link_error(
+                            "replayed link bundle diverged from committed stock",
+                        ));
+                    }
+                    Ok(VerifiedLinkReplay {
+                        stdout: replayed.stdout,
+                        stderr: replayed.stderr,
+                        installed: vec![installed],
+                    })
+                })();
+                match verified {
+                    Ok(replayed) => InstallResult::ServedWithStdout {
+                        stdout: replayed.stdout,
+                        transcript: replayed.stderr,
+                        installed: replayed.installed,
+                    },
+                    Err(reason) => InstallResult::OutputExposedFault(reason),
+                }
+            }
+            Ok(other) => InstallResult::Declined(format!("{other:?}")),
+            Err(reason) => native_archive::native_install_failure_pub(reason),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::janitor::store::mount_and_reconcile;
+    use rabs_cas::publication::OfferRefusal;
+    use rabs_key::native_header_closure::{HeaderRead, NativeHeaderClosure, enforce_closed_view};
+    use rabs_protocol::generation::{AttemptId, ExecutionLeaseId, LeaseRenewalSeq};
+
+    fn boot_live_lane() -> (tempfile::TempDir, Arc<CoordLive>, LiveDependencyLane) {
+        let dir = crate::test_util::private_tempdir();
+        let cas = Arc::new(mount_and_reconcile(dir.path()).expect("mount LiveCas"));
+        let coord = Arc::new(CoordLive::with_cas(cas));
+        coord
+            .acquire_boot_authority("m5-native-link-test")
+            .expect("boot authority");
+        coord.mark_up();
+        let lane = LiveDependencyLane::new(Arc::clone(&coord));
+        (dir, coord, lane)
+    }
+
+    fn run_real_command(program: &str, args: &[&str], cwd: &Path) -> std::process::Output {
+        Command::new(program)
+            .args(args)
+            .current_dir(cwd)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("LC_ALL", "C")
+            .env("SOURCE_DATE_EPOCH", "1700000000")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("spawn native tool")
+    }
+
+    /// Build a real `-sys`-style C fixture (transitive headers `outer.h` -> `inner.h`,
+    /// static library `libcalc.a`, main object `main.o`, linker script `extra.ld`,
+    /// and `@link.rsp` response file) inside `worktree`.
+    fn build_sys_c_worktree(
+        worktree: &Path,
+        inner_val: u32,
+        macro_offset: u32,
+        script_comment: &str,
+        rsp_extra_flag: &str,
+        shadow_override_val: Option<u32>,
+    ) {
+        std::fs::create_dir_all(worktree.join("include/sub")).unwrap();
+        std::fs::create_dir_all(worktree.join("override_libs")).unwrap();
+        std::fs::create_dir_all(worktree.join("libs")).unwrap();
+
+        std::fs::write(
+            worktree.join("include/sub/inner.h"),
+            format!("#define INNER_VALUE {inner_val}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            worktree.join("include/outer.h"),
+            "#include \"sub/inner.h\"\nint calc_value(void);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            worktree.join("calc.c"),
+            "#include \"outer.h\"\nint calc_value(void) { return INNER_VALUE + MACRO_OFFSET; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            worktree.join("main.c"),
+            "#include <stdio.h>\nint calc_value(void);\nint main(void) { printf(\"ans=%d\\n\", calc_value()); return 0; }\n",
+        )
+        .unwrap();
+        // Custom GNU ld INSERT AFTER script adding a deterministic section
+        // comment so editing the linker script changes its content hash!
+        std::fs::write(
+            worktree.join("extra.ld"),
+            format!("/* {script_comment} */\nSECTIONS {{ .rabs_note : {{ LONG(0x12345678); }} }} INSERT AFTER .rodata;\n"),
+        )
+        .unwrap();
+
+        // Compile calc.c -> calc.o and archive into libs/libcalc.a (real cc + ar).
+        let cc_calc = run_real_command(
+            "/usr/bin/cc",
+            &[
+                "-O0",
+                "-g0",
+                "-I",
+                "include",
+                &format!("-DMACRO_OFFSET={macro_offset}"),
+                "-c",
+                "calc.c",
+                "-o",
+                "calc.o",
+            ],
+            worktree,
+        );
+        assert!(
+            cc_calc.status.success(),
+            "cc calc.c failed: {}",
+            String::from_utf8_lossy(&cc_calc.stderr)
+        );
+        let ar_calc = run_real_command(
+            "/usr/bin/ar",
+            &["rcsD", "libs/libcalc.a", "calc.o"],
+            worktree,
+        );
+        assert!(
+            ar_calc.status.success(),
+            "ar libcalc.a failed: {}",
+            String::from_utf8_lossy(&ar_calc.stderr)
+        );
+
+        if let Some(override_val) = shadow_override_val {
+            std::fs::write(
+                worktree.join("override.c"),
+                format!("int calc_value(void) {{ return {override_val}; }}\n"),
+            )
+            .unwrap();
+            let cc_ov = run_real_command(
+                "/usr/bin/cc",
+                &["-O0", "-g0", "-c", "override.c", "-o", "override.o"],
+                worktree,
+            );
+            assert!(cc_ov.status.success());
+            let ar_ov = run_real_command(
+                "/usr/bin/ar",
+                &["rcsD", "override_libs/libcalc.a", "override.o"],
+                worktree,
+            );
+            assert!(ar_ov.status.success());
+        }
+
+        let cc_main = run_real_command(
+            "/usr/bin/cc",
+            &["-O0", "-g0", "-c", "main.c", "-o", "main.o"],
+            worktree,
+        );
+        assert!(
+            cc_main.status.success(),
+            "cc main.c failed: {}",
+            String::from_utf8_lossy(&cc_main.stderr)
+        );
+
+        // Response file referencing `-T extra.ld`, `-L override_libs`, `-L libs`, `-lcalc`.
+        std::fs::write(
+            worktree.join("link.rsp"),
+            format!("-Wl,--build-id=none {rsp_extra_flag} -Wl,-T,extra.ld -L override_libs -L libs -lcalc\n"),
+        )
+        .unwrap();
+    }
+
+    fn execute_or_serve_link(
+        lane: &LiveDependencyLane,
+        worktree: &Path,
+        argv: &[String],
+    ) -> (&'static str, Vec<u8>, Vec<u8>, Vec<u8>) {
+        let env = vec![
+            ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+            ("LC_ALL".to_owned(), "C".to_owned()),
+            ("SOURCE_DATE_EPOCH".to_owned(), "1700000000".to_owned()),
+        ];
+        let prepared = Arc::new(
+            PreparedNativeLink::prepare(NativeLinkRequest {
+                argv,
+                cwd: worktree.to_str().unwrap(),
+                env: &env,
+                canonical_paths: None,
+            })
+            .expect("prepare exact link"),
+        );
+        match lane.decide_native_link(Arc::clone(&prepared)) {
+            NativeLinkDecision::Hit(pending) => match pending.install() {
+                InstallResult::ServedWithStdout {
+                    stdout, transcript, ..
+                } => {
+                    let bytes = std::fs::read(&prepared.physical_output).unwrap();
+                    ("hit", bytes, stdout, transcript)
+                }
+                other => panic!("expected ServedWithStdout on verified link hit, got {other:?}"),
+            },
+            NativeLinkDecision::Execute(attempt) => {
+                let raw_args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
+                let out = run_real_command(&argv[0], &raw_args, worktree);
+                let report = CompletionReport {
+                    exit_code: out.status.code(),
+                    signal: None,
+                    stdout: out.stdout.clone(),
+                    stderr: out.stderr.clone(),
+                };
+                let captured = attempt.capture(&report).expect("capture real link");
+                let (outcome, _) = captured.publish();
+                assert!(
+                    matches!(
+                        outcome,
+                        CompletionOutcome::Committed | CompletionOutcome::Verified
+                    ),
+                    "expected Committed/Verified, got {outcome:?}"
+                );
+                let bytes = std::fs::read(&prepared.physical_output).unwrap();
+                ("execute", bytes, out.stdout, out.stderr)
+            }
+            other => panic!("unexpected native link decision: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn real_sys_compile_archive_and_exact_link_cas_hits_and_all_invalidations() {
+        if !Path::new("/usr/bin/cc").is_file() || !Path::new("/usr/bin/ar").is_file() {
+            return;
+        }
+        let (_cas_dir, _coord, lane) = boot_live_lane();
+        let link_argv = vec![
+            "/usr/bin/cc".to_owned(),
+            "main.o".to_owned(),
+            "@link.rsp".to_owned(),
+            "-o".to_owned(),
+            "app".to_owned(),
+        ];
+
+        // 1. Fresh worktree #1 (cold commit) + fresh worktrees #2 and #3
+        //    (two independent verification samples earning CoordLive's
+        //    `min_samples = 2` trust-ladder eligibility) + fresh worktree #4
+        //    (VERIFIED CAS HIT without running linker!).
+        let wt1 = crate::test_util::private_tempdir();
+        let wt2 = crate::test_util::private_tempdir();
+        let wt3 = crate::test_util::private_tempdir();
+        let wt4 = crate::test_util::private_tempdir();
+        build_sys_c_worktree(wt1.path(), 40, 2, "script-v1", "", None);
+        build_sys_c_worktree(wt2.path(), 40, 2, "script-v1", "", None);
+        build_sys_c_worktree(wt3.path(), 40, 2, "script-v1", "", None);
+        build_sys_c_worktree(wt4.path(), 40, 2, "script-v1", "", None);
+
+        // Also compute stock reference binary directly in wt_stock!
+        let wt_stock = crate::test_util::private_tempdir();
+        build_sys_c_worktree(wt_stock.path(), 40, 2, "script-v1", "", None);
+        let stock_out = run_real_command(
+            "/usr/bin/cc",
+            &["main.o", "@link.rsp", "-o", "app"],
+            wt_stock.path(),
+        );
+        assert!(stock_out.status.success());
+        let stock_bytes = std::fs::read(wt_stock.path().join("app")).unwrap();
+
+        let (d1, bytes1, _, _) = execute_or_serve_link(&lane, wt1.path(), &link_argv);
+        assert_eq!(d1, "execute", "first cold link commits");
+        let (d2, bytes2, _, _) = execute_or_serve_link(&lane, wt2.path(), &link_argv);
+        assert_eq!(
+            d2, "execute",
+            "second independent link records trust-ladder sample 1/2"
+        );
+        let (d3, bytes3, _, _) = execute_or_serve_link(&lane, wt3.path(), &link_argv);
+        assert_eq!(
+            d3, "execute",
+            "third independent link records trust-ladder sample 2/2"
+        );
+        assert_eq!(bytes1, bytes2);
+        assert_eq!(bytes2, bytes3);
+
+        // Fresh worktree #4 at a completely different directory path earns a
+        // VERIFIED CAS HIT with zero linker invocation and byte-identical ELF!
+        let (d4, bytes4, stdout4, stderr4) = execute_or_serve_link(&lane, wt4.path(), &link_argv);
+        assert_eq!(d4, "hit", "fresh worktree #4 must earn verified CAS hit");
+        assert_eq!(
+            bytes4, stock_bytes,
+            "CAS-served ELF must be byte-identical to stock"
+        );
+        assert_eq!(stdout4, stock_out.stdout);
+        assert_eq!(stderr4, stock_out.stderr);
+
+        // Run the CAS-materialized ELF executable directly to verify mode + execution!
+        let run_app = Command::new(wt4.path().join("app")).output().unwrap();
+        assert!(run_app.status.success());
+        assert_eq!(String::from_utf8_lossy(&run_app.stdout).trim(), "ans=42");
+
+        // 2. Transitive header edit (`include/sub/inner.h`: 40 -> 50) ->
+        //    NativeHeaderClosure changes + new libcalc.a -> immediate cache MISS!
+        let wt_hdr = crate::test_util::private_tempdir();
+        build_sys_c_worktree(wt_hdr.path(), 50, 2, "script-v1", "", None);
+        let hdr_v1 = NativeHeaderClosure::capture(&[
+            HeaderRead {
+                path: b"/__rabs/workspace/include/sub/inner.h".to_vec(),
+                content: compute("rabs.hdr.v1", b"#define INNER_VALUE 40\n"),
+                generated: false,
+            },
+            HeaderRead {
+                path: b"/__rabs/workspace/include/outer.h".to_vec(),
+                content: compute("rabs.hdr.v1", b"#include \"sub/inner.h\"\n"),
+                generated: false,
+            },
+        ])
+        .unwrap();
+        let hdr_v2 = NativeHeaderClosure::capture(&[
+            HeaderRead {
+                path: b"/__rabs/workspace/include/sub/inner.h".to_vec(),
+                content: compute("rabs.hdr.v1", b"#define INNER_VALUE 50\n"),
+                generated: false,
+            },
+            HeaderRead {
+                path: b"/__rabs/workspace/include/outer.h".to_vec(),
+                content: compute("rabs.hdr.v1", b"#include \"sub/inner.h\"\n"),
+                generated: false,
+            },
+        ])
+        .unwrap();
+        assert_ne!(hdr_v1.closure_digest(), hdr_v2.closure_digest());
+        assert!(
+            enforce_closed_view(
+                &hdr_v1,
+                &[HeaderRead {
+                    path: b"/__rabs/workspace/include/sub/inner.h".to_vec(),
+                    content: compute("rabs.hdr.v1", b"#define INNER_VALUE 50\n"),
+                    generated: false,
+                }]
+            )
+            .is_err()
+        );
+
+        let (d_hdr, _, _, _) = execute_or_serve_link(&lane, wt_hdr.path(), &link_argv);
+        assert_eq!(d_hdr, "execute", "transitive header edit must miss cache");
+        let run_hdr = Command::new(wt_hdr.path().join("app")).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run_hdr.stdout).trim(), "ans=52");
+
+        // 3. Macro `-D` define edit (MACRO_OFFSET 2 -> 9) -> immediate cache MISS!
+        let wt_macro = crate::test_util::private_tempdir();
+        build_sys_c_worktree(wt_macro.path(), 40, 9, "script-v1", "", None);
+        let (d_macro, _, _, _) = execute_or_serve_link(&lane, wt_macro.path(), &link_argv);
+        assert_eq!(d_macro, "execute", "macro define edit must miss cache");
+        let run_macro = Command::new(wt_macro.path().join("app")).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run_macro.stdout).trim(), "ans=49");
+
+        // 4. Linker script (`extra.ld`) edit -> immediate cache MISS!
+        let wt_script = crate::test_util::private_tempdir();
+        build_sys_c_worktree(wt_script.path(), 40, 2, "script-v2-edited", "", None);
+        let (d_script, _, _, _) = execute_or_serve_link(&lane, wt_script.path(), &link_argv);
+        assert_eq!(d_script, "execute", "linker script edit must miss cache");
+
+        // 5. Response file (`@link.rsp`) edit -> immediate cache MISS!
+        let wt_rsp = crate::test_util::private_tempdir();
+        build_sys_c_worktree(wt_rsp.path(), 40, 2, "script-v1", "-Wl,--as-needed", None);
+        let (d_rsp, _, _, _) = execute_or_serve_link(&lane, wt_rsp.path(), &link_argv);
+        assert_eq!(d_rsp, "execute", "response file edit must miss cache");
+
+        // 6. Negative `-L` search-path invalidation: dropping a shadowing
+        //    `override_libs/libcalc.a` into the earlier `-L override_libs` dir
+        //    causes immediate cache MISS and links the shadowing library (ans=999)!
+        let wt_shadow = crate::test_util::private_tempdir();
+        build_sys_c_worktree(wt_shadow.path(), 40, 2, "script-v1", "", Some(999));
+        let (d_shadow, _, _, _) = execute_or_serve_link(&lane, wt_shadow.path(), &link_argv);
+        assert_eq!(
+            d_shadow, "execute",
+            "shadowing library in earlier -L dir must invalidate negative dep"
+        );
+        let run_shadow = Command::new(wt_shadow.path().join("app")).output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&run_shadow.stdout).trim(),
+            "ans=999"
+        );
+
+        // 7. Linker error replay parity: failing link (missing symbol) is NEVER
+        //    bundled into CAS and refuses cleanly!
+        let wt_fail = crate::test_util::private_tempdir();
+        std::fs::write(
+            wt_fail.path().join("broken.c"),
+            "int missing_symbol(void); int main(void) { return missing_symbol(); }\n",
+        )
+        .unwrap();
+        assert!(
+            run_real_command(
+                "/usr/bin/cc",
+                &["-c", "broken.c", "-o", "broken.o"],
+                wt_fail.path()
+            )
+            .status
+            .success()
+        );
+        let fail_argv = vec![
+            "/usr/bin/cc".to_owned(),
+            "broken.o".to_owned(),
+            "-o".to_owned(),
+            "broken_app".to_owned(),
+        ];
+        let fail_env = vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())];
+        let fail_prep = Arc::new(
+            PreparedNativeLink::prepare(NativeLinkRequest {
+                argv: &fail_argv,
+                cwd: wt_fail.path().to_str().unwrap(),
+                env: &fail_env,
+                canonical_paths: None,
+            })
+            .unwrap(),
+        );
+        let NativeLinkDecision::Execute(fail_attempt) =
+            lane.decide_native_link(Arc::clone(&fail_prep))
+        else {
+            panic!("failing link must be Execute");
+        };
+        let fail_out = run_real_command(
+            "/usr/bin/cc",
+            &["broken.o", "-o", "broken_app"],
+            wt_fail.path(),
+        );
+        assert!(!fail_out.status.success());
+        let cap_err = fail_attempt
+            .capture(&CompletionReport {
+                exit_code: fail_out.status.code(),
+                signal: None,
+                stdout: fail_out.stdout,
+                stderr: fail_out.stderr,
+            })
+            .unwrap_err();
+        assert!(
+            cap_err.contains("LinkFailed"),
+            "failed link must be rejected by LinkResultBundle: {cap_err}"
+        );
+        // Confirm nothing was published for the failed link!
+        assert!(
+            _coord
+                .live_cas()
+                .unwrap()
+                .store()
+                .lock()
+                .unwrap()
+                .published_manifest_key(&fail_prep.action_key)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn pluggable_linker_profiles_wrapper_injection_and_native_child_provenance_gate() {
+        // 1. Pluggable linker preference & real host linker probing (no bespoke linker code).
+        if Path::new("/usr/bin/ld").is_file() {
+            let candidates: Vec<PathBuf> = [
+                "/usr/bin/wild",
+                "/usr/bin/ld.lld",
+                "/usr/bin/ld",
+                "/usr/bin/cc",
+            ]
+            .into_iter()
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .collect();
+            let (chosen_path, chosen_profile) =
+                select_preferred_linker(&candidates).expect("select preferred host linker");
+            assert!(chosen_path.is_file());
+            assert!(!chosen_profile.version_line.is_empty());
+        }
+
+        // 2. Native wrapper env injection preserves user overrides in sidecar vars.
+        let user_env = vec![
+            ("CC".to_owned(), "clang-19".to_owned()),
+            ("AR".to_owned(), "llvm-ar".to_owned()),
+        ];
+        let plan = native_wrapper_injection_env(&user_env, "/opt/rabs/bin");
+        let injected: Vec<(String, String)> = plan
+            .iter()
+            .map(|a| (a.var.to_owned(), a.value.clone()))
+            .collect();
+        assert_eq!(
+            resolve_native_wrapper_tool(NativeTool::Cc, &injected),
+            "clang-19"
+        );
+        assert_eq!(
+            resolve_native_wrapper_tool(NativeTool::Cxx, &injected),
+            "c++"
+        );
+        assert_eq!(
+            resolve_native_wrapper_tool(NativeTool::Ar, &injected),
+            "llvm-ar"
+        );
+        assert!(matches!(
+            route_native_wrapper_tool(
+                NativeTool::Cc,
+                &["-c".into(), "a.c".into()],
+                &injected,
+                true,
+                true
+            ),
+            WrapperAction::Delegate {
+                tool: NativeTool::Cc,
+                ..
+            }
+        ));
+        assert!(matches!(
+            route_native_wrapper_tool(NativeTool::Cc, &["-c".into(), "a.c".into()], &injected, false, true),
+            WrapperAction::FailOpen { ref real_tool, .. } if real_tool == "clang-19"
+        ));
+
+        // 3. Build-script parent-child provenance gate (`native_child_bindings` in meta.sqlite):
+        //    Parent cannot commit until bound native child commits; once child commits,
+        //    parent commits and durable `"native-child"` provenance edge is recorded!
+        let (_cas_dir, coord, lane) = boot_live_lane();
+        if !Path::new("/usr/bin/cc").is_file() {
+            return;
+        }
+        let wt = crate::test_util::private_tempdir();
+        std::fs::write(wt.path().join("child.c"), "int main(void) { return 0; }\n").unwrap();
+        assert!(
+            run_real_command(
+                "/usr/bin/cc",
+                &["-c", "child.c", "-o", "child.o"],
+                wt.path()
+            )
+            .status
+            .success()
+        );
+        let child_argv = vec![
+            "/usr/bin/cc".to_owned(),
+            "child.o".to_owned(),
+            "-o".to_owned(),
+            "child_bin".to_owned(),
+        ];
+        let env = vec![
+            ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+            ("LC_ALL".to_owned(), "C".to_owned()),
+            ("SOURCE_DATE_EPOCH".to_owned(), "1700000000".to_owned()),
+        ];
+        let child_prep = Arc::new(
+            PreparedNativeLink::prepare(NativeLinkRequest {
+                argv: &child_argv,
+                cwd: wt.path().to_str().unwrap(),
+                env: &env,
+                canonical_paths: None,
+            })
+            .unwrap(),
+        );
+
+        // Bind child_prep.action_key to a parent build-script action key BEFORE child commits!
+        let parent_key = compute("rabs.action-key.sha256.v1", b"parent-sys-build-script-v1");
+        coord
+            .bind_native_children(&parent_key, &[child_prep.action_key.clone()])
+            .expect("bind native child to parent build script");
+
+        // Prepare a valid parent offer and confirm `commit_offer` FAILS CLOSED
+        // with `OfferRefusal::NativeChildUnresolved` while child is uncommitted!
+        let cas = coord.live_cas().unwrap();
+        let authority = coord.authority().unwrap();
+        let parent_desc_digest = TypedDigest {
+            algorithm: rabs_protocol::result_identity::DigestAlgorithm::Sha256V1,
+            domain: "rabs.descriptor.sha256.v1",
+            bytes: [0x55; 32],
+        };
+        let parent_gen = {
+            let mut store = cas.store().lock().unwrap();
+            store
+                .upsert_action_entry(&ActionEntryRow {
+                    action_key: parent_key.clone(),
+                    key_epoch: 1,
+                    projection_epoch: 1,
+                })
+                .unwrap();
+            let auth_d = rabs_cas::publication::authority_digest(&authority);
+            store
+                .allocate_bound_generation(&auth_d, &parent_key)
+                .unwrap()
+        };
+        let worker_offer = WorkerSessionOffer {
+            worker_peer_id: PeerId("m5-prov-worker".into()),
+            boot_generation: WorkerBootGeneration(1),
+            incarnation: WorkerIncarnationId(1),
+            reenrollment_proof: None,
+        };
+        let _ = coord.admit_worker_session(&worker_offer).unwrap();
+        let parent_attempt_auth = AttemptAuthority {
+            coordinator: authority,
+            action_key: parent_key.clone(),
+            action_generation: parent_gen,
+            attempt_id: AttemptId(7701),
+            execution_lease_id: ExecutionLeaseId(7702),
+            lease_renewal_seq: LeaseRenewalSeq(0),
+            worker_peer_id: worker_offer.worker_peer_id,
+            worker_boot_generation: worker_offer.boot_generation,
+            worker_incarnation_id: worker_offer.incarnation,
+        };
+        coord
+            .admit_attempt_lease(&parent_attempt_auth, LOCAL_LEASE_TTL_MS)
+            .unwrap();
+        let mut pins = CapturePins::new(Arc::clone(cas), &parent_attempt_auth);
+        let blob_id = put_bytes(cas, b"parent-build-script-stdout", &mut pins).unwrap();
+        let parent_outputs = vec![LogicalOutput {
+            role: OutputRole::Materializable,
+            virtual_path: RawBytes::from("out.txt"),
+            object: blob_id.clone(),
+        }];
+        put_bundle_root(cas, &parent_outputs, &mut pins).unwrap();
+        let declared = vec![(OutputRole::Materializable, RawBytes::from("out.txt"))];
+        let parent_manifest = CanonicalActionResultManifest {
+            action_key: parent_key.clone(),
+            canonical_descriptor_digest: parent_desc_digest.clone(),
+            key_epoch: 1,
+            projection_epoch: 1,
+            result_kind: ResultKind::Success,
+            artifact_bundle_root: None,
+            logical_outputs: parent_outputs,
+            semantic_result_digest: parent_desc_digest.clone(),
+            observable_result_digest: parent_desc_digest.clone(),
+        };
+        let make_ev = |mid: &ObjectId| AttemptEvidenceBundle {
+            action_key: parent_key.clone(),
+            canonical_result_manifest_id: mid.clone(),
+            execution_snapshot_root: blob_id.clone(),
+            observed_input_report: blob_id.clone(),
+            raw_process_and_event_evidence: blob_id.clone(),
+            provenance_receipt: blob_id.clone(),
+            incremental_snapshot: None,
+        };
+        let stamped = OfferPreparedActionResult::build(
+            parent_attempt_auth.clone(),
+            parent_manifest,
+            blob_id.clone(),
+            make_ev(&blob_id),
+            blob_id.clone(),
+            blob_id.0.clone(),
+            &declared,
+            Vec::new(),
+        )
+        .unwrap();
+        let manifest_id =
+            put_bytes(cas, &encode_manifest_v1(&stamped.manifest), &mut pins).unwrap();
+        let ev_id = put_bytes(cas, b"{\"kind\":\"parent-ev\"}", &mut pins).unwrap();
+        let parent_offer = OfferPreparedActionResult::build(
+            parent_attempt_auth,
+            stamped.manifest,
+            manifest_id.clone(),
+            make_ev(&manifest_id),
+            ev_id,
+            blob_id.0,
+            &declared,
+            Vec::new(),
+        )
+        .unwrap();
+
+        let premature = coord
+            .commit_offer(&parent_offer, &parent_desc_digest)
+            .unwrap_err();
+        assert!(
+            matches!(
+                premature,
+                crate::coord::live::CommitRefusal::Offer(
+                    OfferRefusal::NativeChildUnresolved { .. }
+                )
+            ),
+            "parent commit must fail closed while native child is unresolved: {premature:?}"
+        );
+
+        // Now execute & commit the native child link!
+        let (decision, _, _, _) = execute_or_serve_link(&lane, wt.path(), &child_argv);
+        assert_eq!(decision, "execute");
+
+        // Retry parent commit -> now SUCCEEDS and writes durable `"native-child"`
+        // provenance edge in meta.sqlite!
+        let committed = coord
+            .commit_offer(&parent_offer, &parent_desc_digest)
+            .expect("parent commits once native child is resolved");
+        assert!(matches!(committed, PublicationOutcome::Committed(_)));
+        let edges = cas
+            .store()
+            .lock()
+            .unwrap()
+            .list_native_child_bindings(&digest_key(&parent_key))
+            .unwrap();
+        assert_eq!(
+            edges,
+            vec![(digest_key(&child_prep.action_key), "satisfied".to_owned())]
+        );
+    }
+
+    #[test]
+    fn uncontrolled_host_search_path_fails_closed_to_local_passthrough() {
+        if !Path::new("/usr/bin/cc").is_file() {
+            return;
+        }
+        let wt = crate::test_util::private_tempdir();
+        std::fs::write(wt.path().join("a.c"), "int main(void) { return 0; }\n").unwrap();
+        assert!(
+            run_real_command("/usr/bin/cc", &["-c", "a.c", "-o", "a.o"], wt.path())
+                .status
+                .success()
+        );
+        let argv = vec![
+            "/usr/bin/cc".to_owned(),
+            "a.o".to_owned(),
+            "-L".to_owned(),
+            "/var/tmp".to_owned(),
+            "-o".to_owned(),
+            "app".to_owned(),
+        ];
+        let env = vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())];
+        let err = PreparedNativeLink::prepare(NativeLinkRequest {
+            argv: &argv,
+            cwd: wt.path().to_str().unwrap(),
+            env: &env,
+            canonical_paths: None,
+        })
+        .unwrap_err();
+        assert!(
+            err.contains("uncontrolled linker search path"),
+            "host search dir outside closed view must fail closed: {err}"
+        );
+    }
+
+    #[test]
+    fn version_script_content_mixed_static_dynamic_map_refusal_and_transcript_bounds() {
+        if !Path::new("/usr/bin/cc").is_file() {
+            return;
+        }
+        let wt = crate::test_util::private_tempdir();
+        std::fs::create_dir_all(wt.path().join("libs")).unwrap();
+        std::fs::write(wt.path().join("a.c"), "int main(void) { return 0; }\n").unwrap();
+        assert!(
+            run_real_command("/usr/bin/cc", &["-c", "a.c", "-o", "a.o"], wt.path())
+                .status
+                .success()
+        );
+        std::fs::write(wt.path().join("libs/libfoo.a"), b"!<arch>\nfoo-static").unwrap();
+        std::fs::write(wt.path().join("libs/libfoo.so"), b"\x7fELFfoo-dyn").unwrap();
+        std::fs::write(wt.path().join("libs/libbar.a"), b"!<arch>\nbar-static").unwrap();
+        std::fs::write(wt.path().join("libs/libbar.so"), b"\x7fELFbar-dyn").unwrap();
+        std::fs::write(
+            wt.path().join("exports.map"),
+            "{ global: main; local: *; };\n",
+        )
+        .unwrap();
+        let env = vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())];
+
+        // 1. Mixed `-Wl,-Bstatic -lfoo -Wl,-Bdynamic -lbar` resolves libfoo.a and libbar.so!
+        let mixed_argv = vec![
+            "/usr/bin/cc".to_owned(),
+            "a.o".to_owned(),
+            "-Wl,--version-script=exports.map".to_owned(),
+            "-L".to_owned(),
+            "libs".to_owned(),
+            "-Wl,-Bstatic".to_owned(),
+            "-lfoo".to_owned(),
+            "-Wl,-Bdynamic".to_owned(),
+            "-lbar".to_owned(),
+            "-o".to_owned(),
+            "app".to_owned(),
+        ];
+        let p1 = PreparedNativeLink::prepare(NativeLinkRequest {
+            argv: &mixed_argv,
+            cwd: wt.path().to_str().unwrap(),
+            env: &env,
+            canonical_paths: None,
+        })
+        .expect("prepare mixed link");
+        assert_eq!(
+            p1.implicit_closure.resolved_libraries[0].selected_virtual_path,
+            "/__rabs/workspace/libs/libfoo.a"
+        );
+        assert_eq!(
+            p1.implicit_closure.resolved_libraries[1].selected_virtual_path,
+            "/__rabs/workspace/libs/libbar.so"
+        );
+
+        // 2. Editing `--version-script` content changes the action key immediately!
+        std::fs::write(
+            wt.path().join("exports.map"),
+            "{ global: main; global: extra; local: *; };\n",
+        )
+        .unwrap();
+        let p2 = PreparedNativeLink::prepare(NativeLinkRequest {
+            argv: &mixed_argv,
+            cwd: wt.path().to_str().unwrap(),
+            env: &env,
+            canonical_paths: None,
+        })
+        .expect("prepare edited version-script link");
+        assert_ne!(
+            p1.action_key, p2.action_key,
+            "editing --version-script content must invalidate link action key"
+        );
+
+        // 3. `-Map` refuses cleanly so secondary outputs are never silently dropped.
+        let map_argv = vec![
+            "/usr/bin/cc".to_owned(),
+            "a.o".to_owned(),
+            "-Wl,-Map=out.map".to_owned(),
+            "-o".to_owned(),
+            "app".to_owned(),
+        ];
+        let map_err = PreparedNativeLink::prepare(NativeLinkRequest {
+            argv: &map_argv,
+            cwd: wt.path().to_str().unwrap(),
+            env: &env,
+            canonical_paths: None,
+        })
+        .unwrap_err();
+        assert!(
+            map_err.contains("-Map"),
+            "expected -Map refusal, got {map_err}"
+        );
+
+        // 4. Transcript decoder rejects overflowed lengths without panicking.
+        let mut hostile = Vec::from(LINK_BUNDLE_TRANSCRIPT_MAGIC);
+        hostile.extend_from_slice(&u64::MAX.to_le_bytes());
+        assert!(decode_link_bundle_transcript(&hostile).is_err());
+
+        let roundtrip = encode_link_bundle_transcript(b"hello-out", b"hello-err", 0o755);
+        assert_eq!(
+            decode_link_bundle_transcript(&roundtrip).unwrap(),
+            (b"hello-out".to_vec(), b"hello-err".to_vec(), 0o755)
+        );
+    }
+}

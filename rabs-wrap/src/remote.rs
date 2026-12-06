@@ -204,6 +204,7 @@ pub(super) fn completion(line: &str, key: &str, install_deadline: Instant) -> Li
         .map_or_else(
             || Live::FailClosed("malformed remote compiler transcript".into()),
             |stderr| Live::Served {
+                stdout: Vec::new(),
                 stderr,
                 install_deadline,
             },

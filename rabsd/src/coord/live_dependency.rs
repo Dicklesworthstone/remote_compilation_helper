@@ -78,6 +78,7 @@ use std::sync::{Arc, Mutex};
 
 pub mod canonical;
 pub(crate) mod native_archive;
+pub mod native_link;
 pub mod remote;
 pub(crate) use remote::QualifiedImmutableDependencyLeaf;
 
@@ -449,7 +450,8 @@ fn remember_committed_installation(
     result: &InstallResult,
     remote: Option<&remote::RemoteValidation>,
 ) -> Result<(), String> {
-    if let InstallResult::Served { installed, .. } = result
+    if let InstallResult::Served { installed, .. }
+    | InstallResult::ServedWithStdout { installed, .. } = result
         && let Some(paths) = &request.canonical_paths
     {
         paths.remember_committed_outputs(
@@ -509,6 +511,16 @@ pub enum InstallResult {
         /// Exact stderr bytes for this subscriber's out-dir.
         transcript: Vec<u8>,
         /// Installed outputs (dep-info excluded: it is derived).
+        installed: Vec<KnownOutput>,
+    },
+    /// Every declared output is installed and verified; replay BOTH stdout and
+    /// stderr byte-identically and skip the tool (used by exact final links).
+    ServedWithStdout {
+        /// Exact stdout bytes for this subscriber.
+        stdout: Vec<u8>,
+        /// Exact stderr bytes for this subscriber.
+        transcript: Vec<u8>,
+        /// Installed outputs.
         installed: Vec<KnownOutput>,
     },
     /// A gate changed between preview and install; nothing was written.
@@ -1032,7 +1044,26 @@ fn put_small_metadata(
             .object_locations(&id)
             .map_err(|error| format!("metadata locations: {error:?}"))?;
         if locations.is_empty() {
-            pending.push((id, bytes.as_slice()));
+            // Pack validation (`validate_pack_ranges`) intentionally prohibits
+            // zero-length pack members (`PackError::EmptyMember`), and storing
+            // empty blobs raw also prevents a shared empty transcript from
+            // pinning unrelated action backing packs during GC.
+            if bytes.is_empty() {
+                put_if_absent(
+                    cas.layout(),
+                    &mut *store,
+                    &id,
+                    &mut bytes.as_slice(),
+                    PutLimits {
+                        max_logical_bytes: Some(0),
+                        expected_size: Some(0),
+                    },
+                    DurabilityPolicy::FULL,
+                )
+                .map_err(|error| format!("put empty small metadata: {error:?}"))?;
+            } else {
+                pending.push((id, bytes.as_slice()));
+            }
             continue;
         }
         // The reader chooses among all nonquarantined copies. Only when all

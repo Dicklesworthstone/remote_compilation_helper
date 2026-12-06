@@ -482,6 +482,7 @@ const LIVE_CLASS_RECEIPT: &str = "rabs-live-action-class-v1";
 const LIVE_DEPENDENCY_CLASS: &str = "rustc-dependency-compile";
 const LIVE_NATIVE_ARCHIVE_CLASS: &str = "native-archive-closed-v2";
 const LIVE_NATIVE_COMPILE_CLASS: &str = "native-compile-closed-v1";
+const LIVE_NATIVE_LINK_CLASS: &str = "native-link-closed-v1";
 // V2 qualifies the selected, independently isolated compiler action even when
 // other units in its Cargo operation can execute project code. Earlier graph-
 // restricted class receipts do not enroll these revised descriptor profiles.
@@ -640,6 +641,11 @@ fn record_descriptor_class(
         LIVE_NATIVE_ARCHIVE_CLASS
     } else if rabs_key::native_compile::is_native_compile_descriptor(descriptor) {
         LIVE_NATIVE_COMPILE_CLASS
+    } else if descriptor.action_class == rabs_protocol::descriptor::ActionClass::Link
+        && descriptor.normalized_invocation.domain
+            == rabs_key::link_invocation::DOMAIN_LINK_INVOCATION
+    {
+        LIVE_NATIVE_LINK_CLASS
     } else if descriptor.action_class
         == rabs_protocol::descriptor::ActionClass::RustcDependencyCompile
     {
@@ -675,6 +681,9 @@ fn recorded_action_risk(
             }
             [SqlValue::Text(class)] if class == LIVE_NATIVE_COMPILE_CLASS => {
                 Ok(ActionClassRisk::ClosedNativeCompile)
+            }
+            [SqlValue::Text(class)] if class == LIVE_NATIVE_LINK_CLASS => {
+                Ok(ActionClassRisk::ClosedNativeLink)
             }
             [SqlValue::Text(class)] if class == LIVE_WORKSPACE_RLIB_CLASS => {
                 Ok(ActionClassRisk::ClosedWorkspaceRlib)
@@ -1136,12 +1145,14 @@ impl ActionSubmission {
                     rabs_protocol::descriptor::ActionClass::NativeArchive
                         | rabs_protocol::descriptor::ActionClass::NativeCompileC
                         | rabs_protocol::descriptor::ActionClass::NativeCompileCxx
+                        | rabs_protocol::descriptor::ActionClass::Link
                 ) && matches!(visible.as_str(), "/__rabs/cargo-home" | "/__rabs/out/cargo"));
             let canonical_root = canonical_root
                 || (matches!(
                     descriptor.action_class,
                     rabs_protocol::descriptor::ActionClass::NativeCompileC
                         | rabs_protocol::descriptor::ActionClass::NativeCompileCxx
+                        | rabs_protocol::descriptor::ActionClass::Link
                 ) && visible == "/__rabs/toolchain");
             if !canonical_root
                 || !source_component(root)
@@ -4617,6 +4628,43 @@ impl CoordLive {
     /// [`CommitDurabilityProfile::RequireDurableClosure`] the engine
     /// refuses any offer whose closure is not already durably located, so
     /// an incomplete upload can never become a committed pointer.
+    /// Bind native child compile/archive action keys to a parent build-script
+    /// action key in `meta.sqlite` (`native_child_bindings`, L008). Once bound,
+    /// [`Self::commit_offer`] durably refuses committing `parent_action_key`
+    /// until every bound child has a committed publication, and records durable
+    /// `"native-child"` provenance edges on resolution.
+    ///
+    /// # Errors
+    /// Returns a human-readable error if no CAS store or coordinator authority
+    /// is active, or if the metadata store fails.
+    pub fn bind_native_children(
+        &self,
+        parent_action_key: &TypedDigest,
+        child_action_keys: &[TypedDigest],
+    ) -> Result<(), String> {
+        let cas = self
+            .cas
+            .as_ref()
+            .ok_or_else(|| "no CAS store mounted".to_owned())?;
+        if self.authority().is_none() {
+            return Err("coordinator holds no active authority".to_owned());
+        }
+        let seq = self.next_seq();
+        let mut store = cas
+            .store()
+            .lock()
+            .map_err(|_| "CAS store lock poisoned".to_owned())?;
+        rabs_cas::native_children::bind_native_children(
+            &mut *store,
+            parent_action_key,
+            child_action_keys,
+            seq,
+        )
+        .map_err(|err| format!("bind_native_children: {err}"))
+    }
+
+    /// Commit one prepared worker/local action offer through the authoritative
+    /// publication state machine (`process_offer_resolving`).
     ///
     /// # Errors
     /// A typed [`CommitRefusal`]. Refusals do not publish this offer;

@@ -81,6 +81,9 @@ where
         (InvocationKind::NativeCxx, true) => {
             "{\"kind\":\"native-request\",\"native_protocol\":1,\"tool\":\"cxx\",\"argv\":["
         }
+        (InvocationKind::NativeLink, true) => {
+            "{\"kind\":\"native-request\",\"native_protocol\":1,\"tool\":\"link\",\"argv\":["
+        }
         (_, false) => "{\"kind\":\"consult\",\"argv\":[",
     });
     for (index, arg) in args.iter().enumerate() {
@@ -128,7 +131,13 @@ where
         (InvocationKind::Rustc, true) => {
             "],\"wait_for_inflight\":true,\"remote_protocol\":1,\"metadata_protocol\":1}"
         }
-        (InvocationKind::NativeArchive | InvocationKind::NativeC | InvocationKind::NativeCxx, true) => "],\"wait_for_inflight\":true}",
+        (
+            InvocationKind::NativeArchive
+            | InvocationKind::NativeC
+            | InvocationKind::NativeCxx
+            | InvocationKind::NativeLink,
+            true,
+        ) => "],\"wait_for_inflight\":true}",
         (_, false) => "]}",
     };
     push(&mut frame, end)?;
@@ -285,5 +294,36 @@ mod tests {
         );
         args[0].push('x');
         assert!(prepare(InvocationKind::NativeArchive, &args, "/", empty).is_none());
+    }
+
+    #[test]
+    fn native_link_frame_encodes_tool_link_and_arguments() {
+        let args = [
+            "/usr/bin/ld.lld",
+            "-o",
+            "target/app",
+            "main.o",
+            "-T",
+            "layout.ld",
+        ]
+        .map(str::to_owned);
+        let env = || [("PATH".into(), "/usr/bin:/bin".into())].into_iter();
+        let request = prepare(InvocationKind::NativeLink, &args, "/work", env).unwrap();
+        assert!(request.live);
+        let frame = reply_json::parse(&request.text).unwrap();
+        assert_eq!(
+            frame.get("kind").and_then(reply_json::Value::as_str),
+            Some("native-request")
+        );
+        assert_eq!(
+            frame.get("tool").and_then(reply_json::Value::as_str),
+            Some("link")
+        );
+        assert_eq!(
+            frame
+                .get("wait_for_inflight")
+                .and_then(reply_json::Value::as_bool),
+            Some(true)
+        );
     }
 }

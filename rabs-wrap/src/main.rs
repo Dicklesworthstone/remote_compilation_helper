@@ -60,6 +60,7 @@ enum InvocationKind {
     NativeArchive,
     NativeC,
     NativeCxx,
+    NativeLink,
 }
 
 struct Invocation {
@@ -69,7 +70,8 @@ struct Invocation {
 }
 
 /// The canonical driver installs this same authenticated executable as
-/// `rabs-ar`, `rabs-cc`, or `rabs-cxx` and supplies the captured native program.
+/// `rabs-ar`/`rch-ar`, `rabs-cc`/`rch-cc`, `rabs-cxx`/`rch-cxx`, or
+/// `rabs-ld`/`rabs-link`/`rch-ld` and supplies the captured native program.
 /// Explicit modes preserve the original tool's argv for standalone launchers.
 fn invocation(
     mut argv: impl Iterator<Item = OsString>,
@@ -77,9 +79,10 @@ fn invocation(
 ) -> Option<Invocation> {
     let executable = argv.next()?;
     let implicit = match Path::new(&executable).file_name().and_then(OsStr::to_str) {
-        Some("rabs-ar") => Some(InvocationKind::NativeArchive),
-        Some("rabs-cc") => Some(InvocationKind::NativeC),
-        Some("rabs-cxx") => Some(InvocationKind::NativeCxx),
+        Some("rabs-ar" | "rch-ar") => Some(InvocationKind::NativeArchive),
+        Some("rabs-cc" | "rch-cc") => Some(InvocationKind::NativeC),
+        Some("rabs-cxx" | "rch-cxx") => Some(InvocationKind::NativeCxx),
+        Some("rabs-ld" | "rabs-link" | "rch-ld") => Some(InvocationKind::NativeLink),
         _ => None,
     };
     let (kind, program) = if let Some(kind) = implicit {
@@ -90,6 +93,7 @@ fn invocation(
             Some("--native-ar") => (InvocationKind::NativeArchive, argv.next()?),
             Some("--native-cc") => (InvocationKind::NativeC, argv.next()?),
             Some("--native-cxx") => (InvocationKind::NativeCxx, argv.next()?),
+            Some("--native-link") => (InvocationKind::NativeLink, argv.next()?),
             _ => (InvocationKind::Rustc, first),
         }
     };
@@ -403,7 +407,10 @@ fn socket_path() -> String {
 /// Probes never consult: they are sub-millisecond cargo internals.
 fn is_probe(kind: InvocationKind, args: &[OsString]) -> bool {
     if kind != InvocationKind::Rustc {
-        return matches!(args, [option] if matches!(option.to_str(), Some("--version" | "-V" | "--help" | "-h")));
+        return matches!(
+            args,
+            [option] if matches!(option.to_str(), Some("--version" | "-v" | "-V" | "--help" | "-h"))
+        );
     }
     args.iter().any(|a| a == "-vV" || a == "-V")
         || args
@@ -737,9 +744,10 @@ const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
 enum Live {
     /// Run the real compiler as if RABS were absent.
     PassThrough,
-    /// Every declared output is installed and verified: replay stderr and
-    /// exit 0 WITHOUT running the compiler.
+    /// Every declared output is installed and verified: replay stdout/stderr and
+    /// exit 0 WITHOUT running the compiler or linker.
     Served {
+        stdout: Vec<u8>,
         stderr: Vec<u8>,
         /// Installation includes final transcript delivery. A terminal reply
         /// cannot replace the original deadline with a fresh output budget.
@@ -859,6 +867,13 @@ fn accepted_install_reply(line: &str, install_deadline: Instant) -> Live {
                 .and_then(reply_json::Value::as_bool)
                 == Some(true) =>
         {
+            let stdout = match answer.get("stdout_hex") {
+                None => Vec::new(),
+                Some(raw) => match raw.as_str().and_then(hex_decode) {
+                    Some(bytes) => bytes,
+                    None => return Live::FailClosed("malformed served stdout transcript".into()),
+                },
+            };
             answer
                 .get("stderr_hex")
                 .and_then(reply_json::Value::as_str)
@@ -866,6 +881,7 @@ fn accepted_install_reply(line: &str, install_deadline: Instant) -> Live {
                 .map_or_else(
                     || Live::FailClosed("malformed served transcript".into()),
                     |stderr| Live::Served {
+                        stdout,
                         stderr,
                         install_deadline,
                     },
@@ -1369,6 +1385,7 @@ fn exec_compiler(
 /// Overflowed, abandoned or unacknowledged captures are never published.
 /// Cache-population failure preserves compiler status; incomplete IO delivery
 /// refuses an otherwise successful result. Nonzero compiler exits/signals win.
+#[allow(clippy::too_many_arguments)]
 fn run_attempt(
     kind: InvocationKind,
     real_rustc: &OsStr,
@@ -1475,15 +1492,17 @@ fn main() {
     }
     supervision::run_if_guard();
     let Some(invocation) = invocation(std::env::args_os(), |kind| {
-        std::env::var_os(match kind {
-            InvocationKind::NativeArchive => "RABS_REAL_AR",
-            InvocationKind::NativeC => "RABS_REAL_CC",
-            InvocationKind::NativeCxx => "RABS_REAL_CXX",
+        let (primary, sidecar) = match kind {
+            InvocationKind::NativeArchive => ("RABS_REAL_AR", "RCH_REAL_AR"),
+            InvocationKind::NativeC => ("RABS_REAL_CC", "RCH_REAL_CC"),
+            InvocationKind::NativeCxx => ("RABS_REAL_CXX", "RCH_REAL_CXX"),
+            InvocationKind::NativeLink => ("RABS_REAL_LD", "RCH_REAL_LD"),
             InvocationKind::Rustc => unreachable!("rustc supplies its program in argv"),
-        })
+        };
+        std::env::var_os(primary).or_else(|| std::env::var_os(sidecar))
     }) else {
         eprintln!(
-            "rabs-wrap: usage: rabs-wrap <real-rustc> <args…> or rabs-wrap --native-ar|--native-cc|--native-cxx <real-tool> <args…>; native entrypoints require their RABS_REAL_AR/CC/CXX program"
+            "rabs-wrap: usage: rabs-wrap <real-rustc> <args…> or rabs-wrap --native-ar|--native-cc|--native-cxx|--native-link <real-tool> <args…>; native entrypoints require their RABS_REAL_AR/CC/CXX/LD (or RCH_REAL_*) program"
         );
         std::process::exit(2);
     };
@@ -1578,15 +1597,24 @@ fn run_wrapper_inner(
         match decision {
             Live::PassThrough => {}
             Live::Served {
+                stdout,
                 stderr,
                 install_deadline,
             } => {
                 panic_fence.forbid_retry();
                 // The daemon installed and verified every declared output;
-                // this is the compiler's exact transcript for this out-dir.
-                // The final transcript can back up just like early metadata.
-                // Preserve the original install budget and caller identity;
-                // partial delivery is terminal and never runs another compiler.
+                // this is the tool's exact transcript for this out-dir.
+                // Both stdout and stderr replay byte-identically under the
+                // original install budget; partial delivery is terminal and
+                // never runs another compiler or linker.
+                if !stdout.is_empty()
+                    && metadata::deliver_transcript(io::stdout(), stdout, install_deadline, &|| {
+                        caller_still_owned(Some(owner))
+                    })
+                    .is_err()
+                {
+                    std::process::exit(1);
+                }
                 if metadata::deliver_transcript(io::stderr(), stderr, install_deadline, &|| {
                     caller_still_owned(Some(owner))
                 })
@@ -2362,6 +2390,58 @@ mod tests {
                     .to_vec()
             )
         );
+    }
+
+    #[test]
+    fn native_link_and_rch_named_entrypoints_preserve_arguments_and_replay_stdout() {
+        let link_args = ["-o", "app", "main.o", "-T", "layout.ld"]
+            .map(OsString::from)
+            .to_vec();
+        let explicit = invocation(
+            ["rabs-wrap", "--native-link", "/usr/bin/cc"]
+                .into_iter()
+                .map(OsString::from)
+                .chain(link_args.clone()),
+            |_| panic!("explicit --native-link does not consult env"),
+        )
+        .unwrap();
+        assert_eq!(explicit.kind, InvocationKind::NativeLink);
+        assert_eq!(explicit.program, OsStr::new("/usr/bin/cc"));
+        assert_eq!(explicit.args, link_args);
+
+        for (exe, expected_kind) in [
+            ("/opt/rch/bin/rabs-ld", InvocationKind::NativeLink),
+            ("/opt/rch/bin/rabs-link", InvocationKind::NativeLink),
+            ("/opt/rch/bin/rch-ld", InvocationKind::NativeLink),
+            ("/opt/rch/bin/rch-cc", InvocationKind::NativeC),
+            ("/opt/rch/bin/rch-cxx", InvocationKind::NativeCxx),
+            ("/opt/rch/bin/rch-ar", InvocationKind::NativeArchive),
+        ] {
+            let parsed = invocation([exe.into(), "-o".into(), "out".into()].into_iter(), |k| {
+                assert_eq!(k, expected_kind);
+                Some("/usr/bin/real-tool".into())
+            })
+            .unwrap();
+            assert_eq!(parsed.kind, expected_kind);
+            assert_eq!(parsed.program, OsStr::new("/usr/bin/real-tool"));
+        }
+
+        for flag in ["--version", "-v", "-V", "--help", "-h"] {
+            assert!(is_probe(InvocationKind::NativeLink, &[flag.into()]));
+        }
+        assert!(!is_probe(InvocationKind::NativeLink, &link_args));
+
+        let served_with_stdout = accepted_install_reply(
+            r#"{"kind":"rustc-decision","decision":"served","compiler_skip_authorized":true,"stdout_hex":"6f75740a","stderr_hex":"7761726e0a"}"#,
+        );
+        assert!(matches!(
+            served_with_stdout,
+            Live::Served { stdout, stderr, .. } if stdout == b"out\n" && stderr == b"warn\n"
+        ));
+        let malformed_stdout = accepted_install_reply(
+            r#"{"kind":"rustc-decision","decision":"served","compiler_skip_authorized":true,"stdout_hex":"zz","stderr_hex":""}"#,
+        );
+        assert!(matches!(malformed_stdout, Live::FailClosed(_)));
     }
 
     #[test]

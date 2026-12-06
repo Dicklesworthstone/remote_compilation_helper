@@ -90,7 +90,7 @@ enum Event {
 pub(super) async fn install(
     permit: Permit,
     live: Arc<LiveEdge>,
-    pending: Box<PendingResult>,
+    pending: PendingResult,
     metadata: Option<Identity>,
     stream: &mut EdgeStream,
 ) -> Option<String> {

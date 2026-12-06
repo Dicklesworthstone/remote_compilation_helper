@@ -29,7 +29,10 @@ pub(super) fn supported(reply: &reply_json::Value) -> bool {
 fn wait_budget(kind: InvocationKind, value: Option<&str>) -> Duration {
     let default = match kind {
         InvocationKind::Rustc => DEFAULT_WAIT_MS,
-        InvocationKind::NativeArchive | InvocationKind::NativeC | InvocationKind::NativeCxx => NATIVE_WAIT_MS,
+        InvocationKind::NativeArchive
+        | InvocationKind::NativeC
+        | InvocationKind::NativeCxx
+        | InvocationKind::NativeLink => NATIVE_WAIT_MS,
     };
     Duration::from_millis(
         value

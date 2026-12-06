@@ -21,6 +21,7 @@ const CLASS_RECEIPT: &str = "rabs-live-action-class-v1";
 const DEPENDENCY_CLASS: &str = "rustc-dependency-compile";
 const NATIVE_ARCHIVE_CLASS: &str = "native-archive-closed-v2";
 const NATIVE_COMPILE_CLASS: &str = "native-compile-closed-v1";
+const NATIVE_LINK_CLASS: &str = "native-link-closed-v1";
 const WORKSPACE_RLIB_CLASS: &str = "rustc-workspace-closed-rlib-v2";
 const WORKSPACE_METADATA_CLASS: &str = "rustc-workspace-closed-metadata-v2";
 const WORKSPACE_GENERATED_RLIB_CLASS: &str = "rustc-workspace-generated-rlib-v1";
@@ -123,6 +124,7 @@ pub(super) fn refusal(
             [SqlValue::Text(class)] if class == DEPENDENCY_CLASS => DEPENDENCY_CLASS,
             [SqlValue::Text(class)] if class == NATIVE_ARCHIVE_CLASS => NATIVE_ARCHIVE_CLASS,
             [SqlValue::Text(class)] if class == NATIVE_COMPILE_CLASS => NATIVE_COMPILE_CLASS,
+            [SqlValue::Text(class)] if class == NATIVE_LINK_CLASS => NATIVE_LINK_CLASS,
             [SqlValue::Text(class)] if class == WORKSPACE_RLIB_CLASS => WORKSPACE_RLIB_CLASS,
             [SqlValue::Text(class)] if class == WORKSPACE_METADATA_CLASS => {
                 WORKSPACE_METADATA_CLASS
@@ -709,6 +711,7 @@ mod tests {
         for (class, risk) in [
             (NATIVE_ARCHIVE_CLASS, ActionClassRisk::ClosedNativeArchive),
             (NATIVE_COMPILE_CLASS, ActionClassRisk::ClosedNativeCompile),
+            (NATIVE_LINK_CLASS, ActionClassRisk::ClosedNativeLink),
             (
                 WORKSPACE_GENERATED_RLIB_CLASS,
                 ActionClassRisk::GeneratedWorkspaceRlib,

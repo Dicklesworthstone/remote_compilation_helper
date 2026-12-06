@@ -1002,14 +1002,25 @@ impl NativeAttempt {
             )?,
             stage_bytes(
                 &mut staged,
-                json_bytes(serde_json::json!({
-                    "kind":self.request.evidence_kind("inputs"),
-                    "tool":self.request.plan.tool,
-                    "inputs":self.request.inputs.inputs.iter().map(|input| serde_json::json!({
-                        "path":input.virtual_path.escaped(), "object":digest_key(&input.object.0),
-                    })).collect::<Vec<_>>(),
-                    "runtime":digest_key(&self.request.runtime),
-                }))?,
+                json_bytes({
+                    let mut obj = serde_json::json!({
+                        "kind":self.request.evidence_kind("inputs"),
+                        "tool":self.request.plan.tool,
+                        "inputs":self.request.inputs.inputs.iter().map(|input| serde_json::json!({
+                            "path":input.virtual_path.escaped(), "object":digest_key(&input.object.0),
+                        })).collect::<Vec<_>>(),
+                        "runtime":digest_key(&self.request.runtime),
+                    });
+                    if let Some(compile) = &self.request.compile {
+                        obj["header_closure"] =
+                            serde_json::json!(digest_key(&compile.header_closure.closure_digest()));
+                        obj["header_closure_record"] =
+                            serde_json::json!(digest_key(&compile.header_closure.record_digest()));
+                        obj["header_count"] =
+                            serde_json::json!(compile.header_closure.entries().len());
+                    }
+                    obj
+                })?,
             )?,
             stage_bytes(&mut staged, json_bytes(process_evidence)?)?,
             stage_bytes(
@@ -1251,6 +1262,10 @@ impl NativePendingServe {
             Err(reason) => native_install_failure(reason),
         }
     }
+}
+
+pub(super) fn native_install_failure_pub(reason: ServeError) -> InstallResult {
+    native_install_failure(reason)
 }
 
 /// Native quick append cannot be retried once any cached archive is visible.

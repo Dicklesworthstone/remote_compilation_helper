@@ -44,6 +44,10 @@ use crate::coord::live_dependency::native_archive::{
     NativeAttempt, NativeCapturedAttempt, NativeDecision, NativePendingServe, NativePreparer,
     PreparationResult,
 };
+use crate::coord::live_dependency::native_link::{
+    NativeLinkAttempt, NativeLinkCapturedAttempt, NativeLinkDecision, NativeLinkPendingServe,
+    NativeLinkRequest, PreparedNativeLink,
+};
 use crate::coord::live_dependency::remote::{
     PendingRemote, PendingSharedRemote, RemoteDependencies, SharedRemoteExecutions,
 };
@@ -241,7 +245,7 @@ pub(super) enum Decided {
     /// Write this reply, then install only if the subscriber accepts.
     Hit {
         reply: String,
-        pending: Box<PendingResult>,
+        pending: PendingResult,
         metadata: bool,
     },
     /// Offer private worker execution, then obtain fresh install consent.
@@ -262,8 +266,9 @@ pub(super) enum Decided {
 /// Both admitted classes retain the same transport custody and publication
 /// lifecycle. A new native frame cannot introduce another completion protocol.
 pub(super) enum CompletionAttempt {
-    Rustc(LocalAttempt),
-    Native(NativeAttempt),
+    Rustc(Box<LocalAttempt>),
+    Native(Box<NativeAttempt>),
+    NativeLink(Box<NativeLinkAttempt>),
 }
 
 impl CompletionAttempt {
@@ -271,12 +276,14 @@ impl CompletionAttempt {
         match self {
             Self::Rustc(attempt) => attempt.action_key(),
             Self::Native(attempt) => attempt.action_key(),
+            Self::NativeLink(attempt) => attempt.action_key(),
         }
     }
     pub(super) fn attempt_hex(&self) -> String {
         match self {
             Self::Rustc(attempt) => attempt.attempt_hex(),
             Self::Native(attempt) => attempt.attempt_hex(),
+            Self::NativeLink(attempt) => attempt.attempt_hex(),
         }
     }
     #[cfg(test)]
@@ -284,12 +291,20 @@ impl CompletionAttempt {
         match self {
             Self::Rustc(attempt) => attempt.execution_env(),
             Self::Native(attempt) => attempt.execution_env(),
+            Self::NativeLink(attempt) => attempt.execution_env(),
         }
     }
     fn capture(self, report: &CompletionReport) -> Result<CapturedAttempt, String> {
         match self {
-            Self::Rustc(attempt) => attempt.capture(report).map(CapturedAttempt::Rustc),
-            Self::Native(attempt) => attempt.capture(report).map(CapturedAttempt::Native),
+            Self::Rustc(attempt) => attempt
+                .capture(report)
+                .map(|c| CapturedAttempt::Rustc(Box::new(c))),
+            Self::Native(attempt) => attempt
+                .capture(report)
+                .map(|c| CapturedAttempt::Native(Box::new(c))),
+            Self::NativeLink(attempt) => attempt
+                .capture(report)
+                .map(|c| CapturedAttempt::NativeLink(Box::new(c))),
         }
     }
     #[cfg(test)]
@@ -305,8 +320,9 @@ impl CompletionAttempt {
 }
 
 enum CapturedAttempt {
-    Rustc(CapturedLocalAttempt),
-    Native(NativeCapturedAttempt),
+    Rustc(Box<CapturedLocalAttempt>),
+    Native(Box<NativeCapturedAttempt>),
+    NativeLink(Box<NativeLinkCapturedAttempt>),
 }
 
 impl CapturedAttempt {
@@ -314,25 +330,29 @@ impl CapturedAttempt {
         match self {
             Self::Rustc(attempt) => attempt.attempt_hex(),
             Self::Native(attempt) => attempt.attempt_hex(),
+            Self::NativeLink(attempt) => attempt.attempt_hex(),
         }
     }
     fn manifest_key(&self) -> &str {
         match self {
             Self::Rustc(attempt) => attempt.manifest_key(),
             Self::Native(attempt) => attempt.manifest_key(),
+            Self::NativeLink(attempt) => attempt.manifest_key(),
         }
     }
     fn publish(self) -> (CompletionOutcome, Vec<KnownOutput>) {
         match self {
             Self::Rustc(attempt) => attempt.publish(),
             Self::Native(attempt) => attempt.publish(),
+            Self::NativeLink(attempt) => attempt.publish(),
         }
     }
 }
 
 pub(super) enum PendingResult {
-    Rustc(PendingServe),
-    Native(NativePendingServe),
+    Rustc(Box<PendingServe>),
+    Native(Box<NativePendingServe>),
+    NativeLink(Box<NativeLinkPendingServe>),
 }
 
 impl PendingResult {
@@ -340,18 +360,21 @@ impl PendingResult {
         match self {
             Self::Rustc(pending) => pending.action_key(),
             Self::Native(pending) => pending.action_key(),
+            Self::NativeLink(pending) => pending.action_key(),
         }
     }
     pub(super) fn manifest_key(&self) -> &str {
         match self {
             Self::Rustc(pending) => pending.manifest_key(),
             Self::Native(pending) => pending.manifest_key(),
+            Self::NativeLink(pending) => pending.manifest_key(),
         }
     }
     fn install(self) -> InstallResult {
         match self {
             Self::Rustc(pending) => pending.install(),
             Self::Native(pending) => pending.install(),
+            Self::NativeLink(pending) => pending.install(),
         }
     }
     fn install_with_metadata(
@@ -360,8 +383,8 @@ impl PendingResult {
     ) -> InstallResult {
         match self {
             Self::Rustc(pending) => pending.install_with_metadata(callback),
-            Self::Native(_) => {
-                InstallResult::Declined("native archives have no metadata prefix".into())
+            Self::Native(_) | Self::NativeLink(_) => {
+                InstallResult::Declined("native actions have no metadata prefix".into())
             }
         }
     }
@@ -1113,15 +1136,66 @@ fn decide_native(live: &LiveEdge, request: &Value) -> Decided {
         Some("ar") => "native-ar",
         Some("cc") => "native-c",
         Some("cxx") => "native-cxx",
+        Some("link") => "native-link",
         _ => return refuse("unsupported native tool"),
-    };
-    let Some(paths) = &live.canonical else {
-        return refuse("native action needs a prepared Cargo operation");
     };
     let Some(parsed) = parse_request(request) else {
         return refuse("malformed native request");
     };
     let may_wait = request.get("wait_for_inflight").and_then(Value::as_bool) == Some(true);
+    if tool == Some("link") {
+        let prepared = match PreparedNativeLink::prepare(NativeLinkRequest {
+            argv: &parsed.argv,
+            cwd: &parsed.cwd,
+            env: &parsed.env,
+            canonical_paths: live.canonical.clone(),
+        }) {
+            Ok(p) => Arc::new(p),
+            Err(reason) => return refuse(&reason),
+        };
+        let key = digest_key(&prepared.action_key);
+        return match live.lane.decide_native_link(prepared) {
+            NativeLinkDecision::Hit(pending) => {
+                log("hit", &[("crate", unit), ("key", &key)]);
+                Decided::Hit {
+                    reply: json!({"kind":"rustc-decision", "decision":"hit", "action_key":key,
+                        "capture_protocol":1, "compiler_skip_authorized":false})
+                    .to_string(),
+                    pending: PendingResult::NativeLink(Box::new(pending)),
+                    metadata: false,
+                }
+            }
+            NativeLinkDecision::Execute(attempt) => {
+                log("execute", &[("crate", unit), ("key", &key)]);
+                let reply = json!({"kind":"rustc-decision", "decision":"execute", "action_key":key,
+                    "attempt":attempt.attempt_hex(), "env":attempt.execution_env(),
+                    "capture_protocol":1, "compiler_skip_authorized":false})
+                .to_string();
+                Decided::Execute {
+                    reply,
+                    attempt: Box::new(CompletionAttempt::NativeLink(Box::new(attempt))),
+                }
+            }
+            NativeLinkDecision::InFlight if may_wait => Decided::Reply(
+                json!({
+                    "kind":"rustc-decision", "decision":"wait", "action_key":key, "reason":"in-flight",
+                    "compiler_skip_authorized":false, "materialization_started":false,
+                })
+                .to_string(),
+            ),
+            NativeLinkDecision::InFlight => refuse("native link is already in flight"),
+            NativeLinkDecision::PassThrough(reason) => {
+                log(
+                    "pass-through",
+                    &[("crate", unit), ("key", &key), ("reason", &reason)],
+                );
+                refuse(&reason)
+            }
+        };
+    }
+    let Some(paths) = &live.canonical else {
+        return refuse("native action needs a prepared Cargo operation");
+    };
     let preparation = if tool == Some("ar") {
         if paths.native_archive_tool().is_none() {
             return refuse("native archiver was not selected by the operation");
@@ -1175,7 +1249,7 @@ fn decide_native(live: &LiveEdge, request: &Value) -> Decided {
                 reply: json!({"kind":"rustc-decision", "decision":"hit", "action_key":key,
                     "capture_protocol":1, "compiler_skip_authorized":false})
                 .to_string(),
-                pending: Box::new(PendingResult::Native(pending)),
+                pending: PendingResult::Native(Box::new(pending)),
                 metadata: false,
             }
         }
@@ -1186,7 +1260,7 @@ fn decide_native(live: &LiveEdge, request: &Value) -> Decided {
                 "compiler_skip_authorized":false}).to_string();
             Decided::Execute {
                 reply,
-                attempt: Box::new(CompletionAttempt::Native(attempt)),
+                attempt: Box::new(CompletionAttempt::Native(Box::new(attempt))),
             }
         }
         NativeDecision::InFlight if may_wait => Decided::Reply(
@@ -1229,7 +1303,7 @@ fn decision_reply(
             }
             Decided::Hit {
                 reply: reply.to_string(),
-                pending: Box::new(PendingResult::Rustc(pending)),
+                pending: PendingResult::Rustc(Box::new(pending)),
                 metadata,
             }
         }
@@ -1275,7 +1349,7 @@ fn decision_reply(
             .to_string();
             Decided::Execute {
                 reply,
-                attempt: Box::new(CompletionAttempt::Rustc(attempt)),
+                attempt: Box::new(CompletionAttempt::Rustc(Box::new(attempt))),
             }
         }
         LiveDecision::InFlight if wait_for_inflight => {
@@ -1313,14 +1387,14 @@ fn decision_reply(
 /// the compiler; every other answer is given after the synchronous install
 /// returned, so no writer remains behind it. Metadata exposure additionally
 /// prohibits fallback even when the writer has returned.
-pub(super) fn install(live: &LiveEdge, pending: Box<PendingResult>) -> String {
+pub(super) fn install(live: &LiveEdge, pending: PendingResult) -> String {
     let key_text = digest_key(pending.action_key());
     installed_reply(live, &key_text, pending.install())
 }
 
 pub(super) fn install_with_metadata(
     live: &LiveEdge,
-    pending: Box<PendingResult>,
+    pending: PendingResult,
     callback: impl FnMut(&[u8]) -> Result<(), String>,
 ) -> String {
     let key_text = digest_key(pending.action_key());
@@ -1343,6 +1417,25 @@ fn installed_reply(live: &LiveEdge, key_text: &str, result: InstallResult) -> St
                 "compiler_skip_authorized": true,
             })
             .to_string()
+        }
+        InstallResult::ServedWithStdout {
+            stdout,
+            transcript,
+            installed,
+        } => {
+            for output in installed {
+                live.facts.remember(&output.path, output.sig, output.digest);
+            }
+            log("served", &[("key", key_text)]);
+            let mut reply = json!({
+                "kind": "rustc-decision", "decision": "served",
+                "action_key": key_text, "stderr_hex": hex(&transcript),
+                "compiler_skip_authorized": true,
+            });
+            if !stdout.is_empty() {
+                reply["stdout_hex"] = json!(hex(&stdout));
+            }
+            reply.to_string()
         }
         InstallResult::Declined(reason) | InstallResult::Fault(reason) => {
             log("serve-failed", &[("key", key_text), ("reason", &reason)]);
@@ -1602,6 +1695,104 @@ mod completion_capture_tests {
         assert_eq!(reply["output_exposed"], true);
         assert_eq!(reply["compiler_skip_authorized"], false);
         assert!(reply.get("metadata_exposed").is_none());
+    }
+
+    #[test]
+    fn native_link_request_cold_commit_verify_and_warm_hit_replays_stdout_and_stderr() {
+        use crate::janitor::store::mount_and_reconcile;
+        use std::process::{Command, Stdio};
+
+        if !Path::new("/usr/bin/cc").is_file() {
+            return;
+        }
+        let cas_dir = crate::test_util::private_tempdir();
+        let cas = Arc::new(mount_and_reconcile(cas_dir.path()).expect("mount cas"));
+        let coord = Arc::new(crate::coord::live::CoordLive::with_cas(cas));
+        coord.acquire_boot_authority("m5-uds-link-test").unwrap();
+        coord.mark_up();
+        let live = LiveEdge::new(LiveDependencyLane::new(coord));
+
+        let make_wt = || {
+            let wt = crate::test_util::private_tempdir();
+            std::fs::write(
+                wt.path().join("hello.c"),
+                "#include <stdio.h>\nint main(void) { puts(\"m5-uds-ok\"); return 0; }\n",
+            )
+            .unwrap();
+            let cc = Command::new("/usr/bin/cc")
+                .args(["-O0", "-g0", "-c", "hello.c", "-o", "hello.o"])
+                .current_dir(wt.path())
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("LC_ALL", "C")
+                .env("SOURCE_DATE_EPOCH", "1700000000")
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert!(cc.status.success());
+            wt
+        };
+
+        let link_frame = |wt: &Path| {
+            json!({
+                "kind": "native-request",
+                "native_protocol": 1,
+                "tool": "link",
+                "argv": ["/usr/bin/cc", "-Wl,--build-id=none", "hello.o", "-o", "hello_bin"],
+                "cwd": wt.to_str().unwrap(),
+                "env": [
+                    ["PATH", "/usr/bin:/bin"],
+                    ["LC_ALL", "C"],
+                    ["SOURCE_DATE_EPOCH", "1700000000"]
+                ],
+                "wait_for_inflight": true,
+            })
+        };
+
+        // Run #1 (cold commit) + Runs #2 and #3 (2 independent verification
+        // samples satisfying LIVE_SAMPLING_POLICY min_samples=2) in fresh worktrees.
+        for _ in 0..3 {
+            let wt = make_wt();
+            let Decided::Execute { attempt, .. } = decide(&live, &link_frame(wt.path())) else {
+                panic!("expected Execute for cold/verify link");
+            };
+            let out = Command::new("/usr/bin/cc")
+                .args(["-Wl,--build-id=none", "hello.o", "-o", "hello_bin"])
+                .current_dir(wt.path())
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("LC_ALL", "C")
+                .env("SOURCE_DATE_EPOCH", "1700000000")
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            let (outcome, _) = attempt.complete(&CompletionReport {
+                exit_code: Some(0),
+                signal: None,
+                stdout: b"linker-stdout-line\n".to_vec(),
+                stderr: b"linker-warning-line\n".to_vec(),
+            });
+            assert!(matches!(
+                outcome,
+                CompletionOutcome::Committed | CompletionOutcome::Verified
+            ));
+        }
+
+        // Run #4 in a 4th fresh worktree earns a verified CAS HIT with stdout_hex + stderr_hex!
+        let wt4 = make_wt();
+        let Decided::Hit { pending, .. } = decide(&live, &link_frame(wt4.path())) else {
+            panic!("expected Hit in 4th fresh worktree");
+        };
+        let reply: Value = serde_json::from_str(&install(&live, pending)).unwrap();
+        assert_eq!(reply["decision"], "served");
+        assert_eq!(reply["compiler_skip_authorized"], true);
+        assert_eq!(reply["stdout_hex"], hex(b"linker-stdout-line\n"));
+        assert_eq!(reply["stderr_hex"], hex(b"linker-warning-line\n"));
+
+        let run = Command::new(wt4.path().join("hello_bin")).output().unwrap();
+        assert!(run.status.success());
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "m5-uds-ok");
     }
 
     #[test]

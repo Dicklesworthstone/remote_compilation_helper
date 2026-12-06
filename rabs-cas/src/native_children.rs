@@ -120,6 +120,19 @@ pub fn enforce_native_children_resolved(
     Ok(())
 }
 
+fn intern_known_domain(domain: &str) -> &'static str {
+    match domain {
+        "rabs.action-key.sha256.v1" => "rabs.action-key.sha256.v1",
+        "rabs.descriptor.sha256.v1" => "rabs.descriptor.sha256.v1",
+        "rabs.manifest.sha256.v1" => "rabs.manifest.sha256.v1",
+        "rabs.object.sha256.v1" => "rabs.object.sha256.v1",
+        "rabs.link-invocation.v1" => "rabs.link-invocation.v1",
+        "rabs.native-compile.v1" => "rabs.native-compile.v1",
+        "rabs.native-archive.v1" => "rabs.native-archive.v1",
+        other => other.to_owned().leak(),
+    }
+}
+
 fn parse_digest_key(key: &str) -> Result<TypedDigest, NativeChildError> {
     let (domain, hex) = key.split_once(':').ok_or_else(|| {
         NativeChildError::Store(StoreError::Corruption(format!("digest key {key:?}")))
@@ -129,7 +142,7 @@ fn parse_digest_key(key: &str) -> Result<TypedDigest, NativeChildError> {
     })?;
     Ok(TypedDigest {
         algorithm: rabs_protocol::result_identity::DigestAlgorithm::Sha256V1,
-        domain: domain.to_owned().leak() as &'static str,
+        domain: intern_known_domain(domain),
         bytes: bytes
             .try_into()
             .map_err(|_| NativeChildError::Store(StoreError::Corruption("digest length".into())))?,
