@@ -27,15 +27,16 @@ resets after a cooldown to test whether the worker recovered.
 
 **Half-open**
 - Limited probe requests test recovery.
-- Success closes the circuit; any failure reopens it.
+- Two successes in a row close the circuit; a failure reopens it, unless it
+  was transient.
 
 ## State Transitions (Defaults)
 
 ```
-CLOSED --(3 failures OR >=50% error rate in 60s)--> OPEN
-OPEN   --(cooldown 30s elapsed)------------------> HALF-OPEN
-HALF   --(2 consecutive successes)--------------> CLOSED
-HALF   --(any failure)--------------------------> OPEN
+CLOSED --(3 failures in a row, OR >=50% of the last 10 results once 5+ are in)--> OPEN
+OPEN   --(cooldown: 30s, doubling on each reopen up to 480s)--------------------> HALF-OPEN
+HALF   --(2 consecutive successes)----------------------------------------------> CLOSED
+HALF   --(a failure that is not transient)--------------------------------------> OPEN
 ```
 
 ## Configuration

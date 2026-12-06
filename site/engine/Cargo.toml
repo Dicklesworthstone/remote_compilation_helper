@@ -1,0 +1,72 @@
+# The RCH code the website runs in the reader's browser.
+#
+# Every export runs RCH's own source compiled to WebAssembly, unchanged:
+# rch-common files through `#[path]` modules, and the pure RABS crates as
+# `path =` dependencies. Nothing here re-implements RCH; src/ adds only a JSON
+# boundary for the page. This crate is its own workspace so the RCH workspace
+# neither builds nor sees it.
+#
+# Each feature is one wasm package (engine/build.sh builds them one at a time,
+# never together): the classifier stays small, and a page loads only the
+# package its figure needs.
+[package]
+name = "rch-site-engine"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[features]
+default = ["classifier"]
+# classifier.wasm: rch-common/src/patterns.rs (+ ssh_utils.rs).
+classifier = ["dep:tracing", "dep:anyhow", "dep:shell-escape", "dep:shellexpand", "dep:shell-words"]
+# hook.wasm: the classifier plus rch-common/src/protocol.rs (its own package: the reply's JSON
+# parsing and rewriting would nearly double the classifier).
+hook = ["classifier"]
+# catalog.wasm: rch-common/src/errors/ and the incident registry behind `rch error explain`.
+catalog = ["dep:regex", "dep:blake3"]
+# rabs.wasm: rabs-key's live dependency planner and action key, rabs-cas's object identity.
+rabs = ["dep:rabs-key", "dep:rabs-protocol", "dep:sha2", "dep:blake3"]
+# storm.wasm: rch-common/src/storm_control.rs, the deterministic multi-agent storm and its invariants.
+storm = ["dep:uuid"]
+
+[dependencies]
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+schemars = "1.2.2"
+# Must match the installed wasm-bindgen CLI exactly.
+wasm-bindgen = "=0.2.128"
+
+# classifier. ssh_utils.rs uses these; versions as rch-common pins them.
+tracing = { version = "0.1.44", optional = true }
+anyhow = { version = "1.0.101", optional = true }
+shell-escape = { version = "0.1.5", optional = true }
+shellexpand = { version = "3.1.1", optional = true }
+# patterns.rs calls shell_words::split; the version rch pins.
+shell-words = { version = "1.1.0", optional = true }
+
+# catalog. redaction.rs (reached through incident.rs) uses these; versions as the workspace pins them.
+regex = { version = "1.12.3", optional = true }
+blake3 = { version = "1.8.7", optional = true }
+
+# rabs. The crates themselves, as the RCH workspace builds them.
+rabs-key = { path = "../../rabs-key", optional = true }
+rabs-protocol = { path = "../../rabs-protocol", optional = true }
+# rabs-cas/src/digest_set.rs (the CAS object identity) hashes with these.
+sha2 = { version = "0.11.0", default-features = false, optional = true }
+
+# storm. job_identity.rs mints wrapper ids with Uuid::new_v4 (the simulator then replaces them with
+# deterministic ones); `js` lets it draw randomness from the browser's crypto.getRandomValues.
+uuid = { version = "1.26.1", features = ["v4", "serde", "js"], optional = true }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

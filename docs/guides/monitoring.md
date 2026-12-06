@@ -164,14 +164,13 @@ exit 0
 
 ### Prometheus Integration
 
-RCH can expose metrics for Prometheus (if enabled):
+The daemon serves Prometheus metrics on loopback, at
+`http://127.0.0.1:9100/metrics` by default. Choose the port when starting it,
+or pass `0` to turn the endpoint off:
 
-```toml
-# ~/.config/rch/config.toml
-[metrics]
-enabled = true
-endpoint = "0.0.0.0:9090"
-path = "/metrics"
+```bash
+rchd --metrics-port 9100   # the default
+rchd --metrics-port 0      # no HTTP metrics or health endpoints
 ```
 
 Available metrics:
@@ -208,15 +207,6 @@ Behavior:
   RCH logs `otlp.exporter.build_failed` and continues with Prometheus only.
 - Histogram bucket boundaries match the Prometheus definitions
   (hook hot-path buckets stay sub-millisecond).
-
-### StatsD/DataDog
-
-```toml
-# ~/.config/rch/config.toml
-[metrics]
-statsd_endpoint = "127.0.0.1:8125"
-statsd_prefix = "rch"
-```
 
 ### Custom Metrics Script
 

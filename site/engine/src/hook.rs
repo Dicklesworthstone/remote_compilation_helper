@@ -1,0 +1,121 @@
+//! hook.wasm: the reply Claude Code receives from `rch hook` for one PreToolUse event.
+//!
+//! The package also carries `classify` and `keywords` (it is the classifier plus this module), so a
+//! page that shows both loads one file. `protocol` is rch-common/src/protocol.rs, the PreToolUse wire
+//! types, included unchanged by lib.rs.
+
+use crate::patterns;
+use crate::protocol::{HookInput, HookOutput};
+use wasm_bindgen::prelude::wasm_bindgen;
+
+#[derive(serde::Serialize)]
+struct HookReply<'a> {
+    /// Exactly what `rch hook` writes to stdout: one JSON line, or "" (allow unchanged).
+    stdout: String,
+    /// "allow" (stdout empty), "rewrite" (command replaced and approved) or
+    /// "rewrite-ask" (command replaced; the user's permission rules still decide).
+    outcome: &'static str,
+    /// Lines the hook writes to stderr when `[output] visibility` is summary or verbose.
+    stderr: Vec<String>,
+    /// Why, in one phrase.
+    reason: String,
+    /// The classifier's verdict the decision rests on (null for non-Bash tools and unparseable input).
+    classification: Option<&'a patterns::Classification>,
+}
+
+/// What `rch hook` answers Claude Code for one PreToolUse event, with RCH's default configuration.
+///
+/// `input` is the event exactly as Claude Code sends it on stdin, e.g.
+/// `{"tool_name":"Bash","tool_input":{"command":"cargo test","timeout":600000}}`.
+/// `confidence_threshold` is `[compilation] confidence_threshold` (the page passes the default the
+/// site reads from rch-common/src/types.rs).
+///
+/// The wire types, their constructors and `to_hook_json` are rch-common/src/protocol.rs; the verdict
+/// is `classify_command`. The steps between them are the default-config path of `run_hook` and
+/// `process_hook` in rch/src/hook.rs, followed line for line (site/src/facts.ts stops the build if
+/// those lines change): empty, unparseable and non-Bash input falls open; a non-compilation command
+/// is allowed, with a note when its shell structure declined a build; a confidence below the
+/// threshold stays local; otherwise the build is delegated to `rch exec --`, keeping a compound
+/// command's prefix and leaving that prefix to the user's permission rules.
+#[wasm_bindgen]
+pub fn hook(input: &str, confidence_threshold: f64) -> String {
+    let input = input.trim();
+    let mut stderr = Vec::new();
+    if input.is_empty() {
+        return reply(input, HookOutput::allow(), stderr, "no input".to_owned(), None);
+    }
+    let parsed: HookInput = match serde_json::from_str(input) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            let reason = format!("unparseable hook input ({error}); falling open");
+            return reply(input, HookOutput::allow(), stderr, reason, None);
+        }
+    };
+    if parsed.tool_name != "Bash" {
+        let reason = format!("{} is not the Bash tool", parsed.tool_name);
+        return reply(input, HookOutput::allow(), stderr, reason, None);
+    }
+    let command = &parsed.tool_input.command;
+    // The hook classifies the trimmed command (rch/src/cache.rs, classify_hook_command).
+    let classification = patterns::classify_command(command.trim());
+
+    if !classification.is_compilation {
+        if let Some(structure_reason) = patterns::declined_compilation_due_to_structure(command) {
+            stderr.push(format!("[RCH] local ({structure_reason})"));
+        }
+        let reason = classification.reason.to_string();
+        return reply(input, HookOutput::allow(), stderr, reason, Some(&classification));
+    }
+    if classification.confidence < confidence_threshold {
+        stderr.push("[RCH] local (confidence below threshold)".to_owned());
+        let reason = "confidence below threshold".to_owned();
+        return reply(input, HookOutput::allow(), stderr, reason, Some(&classification));
+    }
+
+    let modified_command = if let (Some(prefix), Some(extracted)) =
+        (&classification.command_prefix, &classification.extracted_command)
+    {
+        for segment in patterns::compound_local_compilation_segments(command) {
+            stderr.push(format!("[RCH] local (compound segment not offloadable: '{segment}')"));
+        }
+        format!("{}rch exec -- {}", prefix, extracted)
+    } else {
+        format!("rch exec -- {}", command)
+    };
+    let output = if classification.command_prefix.is_some() {
+        HookOutput::rewrite_with_permission_check(modified_command)
+    } else {
+        HookOutput::allow_with_modified_command(modified_command)
+    };
+    let reason = format!("delegated to rch exec ({})", classification.reason);
+    reply(input, output, stderr, reason, Some(&classification))
+}
+
+/// Serialize one hook decision the way `run_hook` writes it, plus the page's annotations.
+fn reply(
+    input: &str,
+    output: HookOutput,
+    stderr: Vec<String>,
+    reason: String,
+    classification: Option<&patterns::Classification>,
+) -> String {
+    let (stdout, outcome) = match &output {
+        HookOutput::Allow(_) => (String::new(), "allow"),
+        HookOutput::Deny(_) => (output.to_hook_json(None).unwrap_or_default(), "deny"),
+        HookOutput::AllowWithModifiedCommand(modified) => {
+            // run_hook carries the original tool_input through so `timeout` and
+            // `run_in_background` survive the rewrite.
+            let original = serde_json::from_str::<serde_json::Value>(input)
+                .ok()
+                .and_then(|mut raw| raw.get_mut("tool_input").map(serde_json::Value::take));
+            let outcome = if modified.hook_specific_output.permission_decision.is_some() {
+                "rewrite"
+            } else {
+                "rewrite-ask"
+            };
+            (output.to_hook_json(original.as_ref()).unwrap_or_default(), outcome)
+        }
+    };
+    serde_json::to_string(&HookReply { stdout, outcome, stderr, reason, classification })
+        .unwrap_or_else(|_| String::from("null"))
+}
