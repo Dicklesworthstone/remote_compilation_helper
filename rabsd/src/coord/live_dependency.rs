@@ -906,7 +906,12 @@ impl CapturedLocalResult {
                 }
             }
         }
-        put_small_metadata(cas, &small_metadata, &mut self.pins)
+        put_small_metadata(cas, &small_metadata, &mut self.pins)?;
+        if let Some(snapshot) = &self.offer.evidence.incremental_snapshot {
+            let mut store = cas.store().lock().map_err(|_| "store lock poisoned")?;
+            self.pins.protect(&mut *store, &snapshot.0)?;
+        }
+        Ok(())
     }
 }
 
@@ -2315,11 +2320,18 @@ mod installed_output_tests {
         let cas = Arc::new(mount_and_reconcile(directory.path()).unwrap());
         let authority = rabs_cas::test_support::sample_offer().authority;
         let mut pins = CapturePins::new(Arc::clone(&cas), &authority);
-        let common = Vec::new();
+        let common = b"shared small compiler metadata\n".to_vec();
+        let empty = Vec::new();
         let first = b"first small manifest".to_vec();
         let second = b"second small manifest".to_vec();
-        put_small_metadata(&cas, &[common.clone(), first.clone()], &mut pins).unwrap();
+        put_small_metadata(
+            &cas,
+            &[empty.clone(), common.clone(), first.clone()],
+            &mut pins,
+        )
+        .unwrap();
         let common_id = object_id(&common).unwrap();
+        let empty_id = object_id(&empty).unwrap();
         let original = cas
             .store()
             .lock()
@@ -2328,9 +2340,24 @@ mod installed_output_tests {
             .unwrap();
         assert_eq!(original.len(), 1);
         assert_eq!(original[0].1, rabs_cas::pack::PACK_PROFILE_V1);
-        put_small_metadata(&cas, &[common.clone(), second.clone()], &mut pins).unwrap();
+        // Zero-length blobs are stored raw (never packed, honoring PackError::EmptyMember).
+        let empty_locations = cas
+            .store()
+            .lock()
+            .unwrap()
+            .object_locations(&empty_id)
+            .unwrap();
+        assert_eq!(empty_locations.len(), 1);
+        assert_eq!(empty_locations[0].1, rabs_cas::blob_store::RAW_PROFILE_V1);
+        put_small_metadata(
+            &cas,
+            &[empty.clone(), common.clone(), second.clone()],
+            &mut pins,
+        )
+        .unwrap();
         let mut store = cas.store().lock().unwrap();
         assert_eq!(store.object_locations(&common_id).unwrap(), original);
+        assert_eq!(store.object_locations(&empty_id).unwrap(), empty_locations);
         let new_locations = store
             .object_locations(&object_id(&second).unwrap())
             .unwrap();
@@ -2344,9 +2371,9 @@ mod installed_output_tests {
             .count();
         assert_eq!(
             pack_members, 2,
-            "shared transcript must not accumulate backing packs"
+            "shared metadata must not accumulate backing packs"
         );
-        for bytes in [&common, &first, &second] {
+        for bytes in [&empty, &common, &first, &second] {
             assert_eq!(
                 read_live_object(&mut *store, &object_id(bytes).unwrap(), bytes.len() as u64)
                     .unwrap(),

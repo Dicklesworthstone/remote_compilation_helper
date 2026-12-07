@@ -124,19 +124,37 @@ impl WireCompatibilityClass {
     }
 
     fn matches(&self, wanted: &IncrementalCompatibilityClass) -> Result<(), MismatchDimension> {
+        let mismatch_bytes = |expected: [u8; 32]| {
+            let mut inverted = expected;
+            inverted[0] ^= 0xff;
+            inverted
+        };
+        let toolchain_domain = if self.toolchain_domain == wanted.toolchain.domain {
+            wanted.toolchain.domain
+        } else {
+            "__rabs_domain_mismatch__"
+        };
+        let output_platform_domain = if self.output_platform_domain == wanted.output_platform.domain
+        {
+            wanted.output_platform.domain
+        } else {
+            "__rabs_domain_mismatch__"
+        };
         let reconstructed = IncrementalCompatibilityClass {
             toolchain: TypedDigest {
                 algorithm: DigestAlgorithm::Sha256V1,
-                domain: intern_compat_domain(&self.toolchain_domain),
-                bytes: decode_hex_32(&self.toolchain_hex).unwrap_or([0xff; 32]),
+                domain: toolchain_domain,
+                bytes: decode_hex_32(&self.toolchain_hex)
+                    .unwrap_or_else(|| mismatch_bytes(wanted.toolchain.bytes)),
             },
             target: self.target.clone(),
             profile: self.profile.clone(),
             projection_epoch: self.projection_epoch,
             output_platform: TypedDigest {
                 algorithm: DigestAlgorithm::Sha256V1,
-                domain: intern_compat_domain(&self.output_platform_domain),
-                bytes: decode_hex_32(&self.output_platform_hex).unwrap_or([0xff; 32]),
+                domain: output_platform_domain,
+                bytes: decode_hex_32(&self.output_platform_hex)
+                    .unwrap_or_else(|| mismatch_bytes(wanted.output_platform.bytes)),
             },
             isolation_class: self.isolation_class.clone(),
         };
@@ -144,18 +162,6 @@ impl WireCompatibilityClass {
             SnapshotSelection::Selectable => Ok(()),
             SnapshotSelection::Refused(dim) => Err(dim),
         }
-    }
-}
-
-fn intern_compat_domain(domain: &str) -> &'static str {
-    match domain {
-        "rabs.toolchain.sha256.v1" => "rabs.toolchain.sha256.v1",
-        "rabs.output-platform.sha256.v1" => "rabs.output-platform.sha256.v1",
-        "rabs.object.sha256.v1" => "rabs.object.sha256.v1",
-        "rabs.tool-binary.v1" => "rabs.tool-binary.v1",
-        "rabs.incremental-toolchain.v1" => "rabs.incremental-toolchain.v1",
-        "rabs.incremental-platform.v1" => "rabs.incremental-platform.v1",
-        _ => "rabs.unknown-compat-domain.v1",
     }
 }
 
@@ -230,6 +236,8 @@ pub struct RetainedIncrementalSnapshot {
     pub logical_bytes: u64,
     /// Unique chunk object digests referenced by this snapshot.
     pub chunk_digests: Vec<TypedDigest>,
+    /// Exact byte lengths of unique chunks keyed by `digest_key(&chunk_id)`.
+    pub chunk_sizes: BTreeMap<String, u64>,
     /// FastCDC dedup profile manifest for telemetry & sequential-edit accounting.
     pub fastcdc_manifest: FastCdcSnapshotManifest,
     /// Optional sealed `SnapshotLineage` generation.
@@ -563,7 +571,7 @@ impl IncrementalSnapshotCoordinator {
         let mut newly_stored_chunk_bytes = 0_u64;
         let mut deduped_chunk_bytes = 0_u64;
         let mut chunk_count = 0_usize;
-        let mut unique_chunks: BTreeMap<String, TypedDigest> = BTreeMap::new();
+        let mut unique_chunks: BTreeMap<String, (TypedDigest, u64)> = BTreeMap::new();
         let mut fastcdc_sample = Vec::new();
 
         for (rel_path, full_path) in collected_files {
@@ -630,7 +638,7 @@ impl IncrementalSnapshotCoordinator {
                     }
                     unique_chunks
                         .entry(chunk_key)
-                        .or_insert_with(|| chunk_id.clone());
+                        .or_insert_with(|| (chunk_id.clone(), slice.len() as u64));
                     chunk_refs.push(ChunkObjectRef {
                         offset: span.offset as u64,
                         length: span.length as u64,
@@ -668,7 +676,12 @@ impl IncrementalSnapshotCoordinator {
         }
         let manifest_digest = cas_object_id(&manifest_bytes)?;
         let pin_id = self.coord.allocate_pin_id();
-        let chunk_digests: Vec<TypedDigest> = unique_chunks.into_values().collect();
+        let mut chunk_digests = Vec::with_capacity(unique_chunks.len());
+        let mut chunk_sizes = BTreeMap::new();
+        for (key, (digest, len)) in unique_chunks {
+            chunk_digests.push(digest);
+            chunk_sizes.insert(key, len);
+        }
         let unique_chunk_count = chunk_digests.len();
 
         {
@@ -745,6 +758,7 @@ impl IncrementalSnapshotCoordinator {
             pin_id,
             logical_bytes: total_logical_bytes,
             chunk_digests,
+            chunk_sizes,
             fastcdc_manifest: fastcdc_manifest.clone(),
             lineage: bound_lineage,
         };
@@ -781,7 +795,10 @@ impl IncrementalSnapshotCoordinator {
         let wanted_tag = compat_class_tag(&req.wanted_class);
         let mut candidates = Vec::new();
         let mut refused_dimensions = Vec::new();
-        for rec in self.retained.values() {
+        for id in self.insertion_order.iter().rev() {
+            let Some(rec) = self.retained.get(&id.0) else {
+                continue;
+            };
             match select_snapshot(&rec.compatibility, &req.wanted_class) {
                 SnapshotSelection::Selectable => {
                     candidates.push(CandidateSnapshot {
@@ -821,12 +838,18 @@ impl IncrementalSnapshotCoordinator {
                 };
                 let missing_transfer_bytes =
                     self.estimate_missing_transfer_bytes(record, &req.locally_present_chunks);
+                let effective_generations =
+                    if distance == 0 && record.source_state != req.target_state {
+                        1_u64
+                    } else {
+                        u64::from(distance)
+                    };
                 let roi_input = SnapshotTransferRoiInput {
                     missing_transfer_bytes,
                     network_bytes_per_ms: req.network_bytes_per_ms,
                     restore_and_clone_ms: req.cost_history.materialize_ms,
                     predicted_cold_compile_ms: req.cost_history.full_build_ms,
-                    predicted_warm_compile_ms: u64::from(distance)
+                    predicted_warm_compile_ms: effective_generations
                         .saturating_mul(req.cost_history.per_generation_ms),
                 };
                 match evaluate_snapshot_transfer_roi(&roi_input) {
@@ -1058,7 +1081,7 @@ impl IncrementalSnapshotCoordinator {
                             IncrementalSnapshotError::Io(format!("read reflink: {err}"))
                         })?;
                         let cloned_digest = cas_object_id(&cloned)?;
-                        if cloned_digest.bytes == expected_whole {
+                        if cloned.len() == expected_len && cloned_digest.bytes == expected_whole {
                             did_reflink = true;
                             reflinked_files += 1;
                         } else {
@@ -1148,34 +1171,51 @@ impl IncrementalSnapshotCoordinator {
             total_bytes = total_bytes.saturating_add(entry.size);
         }
 
-        // Publish atomically into `destination`.
-        if destination.exists() {
-            let backup = staging.path().join("replaced-previous");
-            fs::rename(destination, &backup).map_err(|err| {
-                IncrementalSnapshotError::Io(format!(
-                    "rotate previous destination {}: {err}",
-                    destination.display()
-                ))
-            })?;
-            if let Err(err) = fs::rename(&staging_root, destination) {
-                let _ = fs::rename(&backup, destination);
-                return Err(IncrementalSnapshotError::Io(format!(
-                    "publish restored incremental tree {}: {err}",
-                    destination.display()
-                )));
+        // Publish atomically into `destination` without following symlinks or
+        // replacing non-directory files.
+        match fs::symlink_metadata(destination) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(IncrementalSnapshotError::UnsafeTree(format!(
+                        "restore destination must be a real directory or absent: {}",
+                        destination.display()
+                    )));
+                }
+                let backup = staging.path().join("replaced-previous");
+                fs::rename(destination, &backup).map_err(|err| {
+                    IncrementalSnapshotError::Io(format!(
+                        "rotate previous destination {}: {err}",
+                        destination.display()
+                    ))
+                })?;
+                if let Err(err) = fs::rename(&staging_root, destination) {
+                    let _ = fs::rename(&backup, destination);
+                    return Err(IncrementalSnapshotError::Io(format!(
+                        "publish restored incremental tree {}: {err}",
+                        destination.display()
+                    )));
+                }
             }
-        } else {
-            let sibling_stage = dest_parent.join(format!(
-                ".rabs-incr-pub-{}-{}",
-                std::process::id(),
-                NEXT_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed)
-            ));
-            fs::rename(&staging_root, &sibling_stage)
-                .map_err(|err| IncrementalSnapshotError::Io(format!("stage sibling dir: {err}")))?;
-            if let Err(err) = publish_new_directory(&sibling_stage, destination) {
-                let _ = fs::remove_dir_all(&sibling_stage);
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let sibling_stage = dest_parent.join(format!(
+                    ".rabs-incr-pub-{}-{}",
+                    std::process::id(),
+                    NEXT_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed)
+                ));
+                fs::rename(&staging_root, &sibling_stage).map_err(|err| {
+                    IncrementalSnapshotError::Io(format!("stage sibling dir: {err}"))
+                })?;
+                if let Err(err) = publish_new_directory(&sibling_stage, destination) {
+                    let _ = fs::remove_dir_all(&sibling_stage);
+                    return Err(IncrementalSnapshotError::Io(format!(
+                        "publish_new_directory {}: {err}",
+                        destination.display()
+                    )));
+                }
+            }
+            Err(err) => {
                 return Err(IncrementalSnapshotError::Io(format!(
-                    "publish_new_directory {}: {err}",
+                    "lstat restore destination {}: {err}",
                     destination.display()
                 )));
             }
@@ -1273,6 +1313,7 @@ impl IncrementalSnapshotCoordinator {
             return Ok(());
         };
         self.insertion_order.retain(|item| *item != id);
+        self.rebuild_ancestry();
         let cas = self
             .coord
             .live_cas()
@@ -1290,27 +1331,27 @@ impl IncrementalSnapshotCoordinator {
         Ok(())
     }
 
+    fn rebuild_ancestry(&mut self) {
+        let mut rebuilt = AncestryIndex::new(self.max_retained);
+        for id in &self.insertion_order {
+            if let Some(rec) = self.retained.get(&id.0) {
+                rebuilt.record(rec.source_state, rec.snapshot_id);
+            }
+        }
+        self.ancestry = rebuilt;
+    }
+
     fn estimate_missing_transfer_bytes(
         &self,
         record: &RetainedIncrementalSnapshot,
         locally_present: &BTreeSet<String>,
     ) -> u64 {
-        if record.chunk_digests.is_empty() {
-            return 0;
-        }
-        let missing_chunks = record
-            .chunk_digests
-            .iter()
-            .filter(|d| !locally_present.contains(&digest_key(d)))
-            .count() as u64;
-        if missing_chunks == 0 {
-            return 0;
-        }
-        let total = record.chunk_digests.len() as u64;
         record
-            .logical_bytes
-            .saturating_mul(missing_chunks)
-            .div_ceil(total)
+            .chunk_sizes
+            .iter()
+            .filter(|(key, _)| !locally_present.contains(*key))
+            .map(|(_, len)| *len)
+            .fold(0_u64, u64::saturating_add)
     }
 
     fn commit_distance(&self, from: CommitId, ancestor: CommitId) -> Option<u32> {
@@ -1905,6 +1946,174 @@ mod tests {
         );
     }
 
+    #[test]
+    fn custom_domains_dangling_symlink_refusal_and_i4_evidence_invariance() {
+        use rabs_cas::publication::{OfferPreparedActionResult, OfferRefusal};
+        use rabs_cas::test_support::{sample_evidence, sample_offer};
+        use rabs_protocol::result_identity::encode_manifest_v1;
+
+        let (_cas_dir, coord) = boot_coord();
+        let mut mgr = IncrementalSnapshotCoordinator::new(Arc::clone(&coord), 4);
+        mgr.record_commit(CommitId(1), &[]);
+
+        // 1. Custom compatibility domains outside any static allowlist must match
+        //    identically AND refuse domain mismatches cleanly.
+        let custom_class = IncrementalCompatibilityClass {
+            toolchain: TypedDigest {
+                algorithm: DigestAlgorithm::Sha256V1,
+                domain: "rabs.custom-toolchain-contract.v9",
+                bytes: [0xaa; 32],
+            },
+            target: "x86_64-unknown-linux-gnu".to_owned(),
+            profile: "dev".to_owned(),
+            projection_epoch: 7,
+            output_platform: TypedDigest {
+                algorithm: DigestAlgorithm::Sha256V1,
+                domain: "rabs.custom-platform-contract.v9",
+                bytes: [0xbb; 32],
+            },
+            isolation_class: "linux-bwrap-v2".to_owned(),
+        };
+        let mut wrong_domain_class = custom_class.clone();
+        wrong_domain_class.toolchain.domain = "rabs.other-toolchain-contract.v9";
+
+        let src = crate::test_util::private_tempdir();
+        fs::write(src.path().join("dep-graph.bin"), pseudo_bytes(80 * 1024, 5)).unwrap();
+        let cap = mgr
+            .capture_quiescent_snapshot(
+                src.path(),
+                custom_class.clone(),
+                SourceState {
+                    commit: CommitId(1),
+                    dirty_digest: None,
+                },
+                None,
+            )
+            .expect("capture custom domain snapshot");
+
+        let dest_root = crate::test_util::private_tempdir();
+        let restored_dir = dest_root.path().join("custom-ok");
+        mgr.restore_private_writable_clone(cap.snapshot_id, &custom_class, &restored_dir, None)
+            .expect("custom domain class must round-trip cleanly");
+        assert_eq!(
+            mgr.restore_private_writable_clone(
+                cap.snapshot_id,
+                &wrong_domain_class,
+                &dest_root.path().join("wrong-domain"),
+                None,
+            ),
+            Err(IncrementalSnapshotError::IncompatibleClass(
+                MismatchDimension::Toolchain
+            ))
+        );
+
+        // 2. Dangling symlink at destination MUST fail closed (never follow/overwrite).
+        let dangling = dest_root.path().join("dangling-dest");
+        std::os::unix::fs::symlink(dest_root.path().join("does-not-exist"), &dangling).unwrap();
+        assert!(matches!(
+            mgr.restore_private_writable_clone(cap.snapshot_id, &custom_class, &dangling, None),
+            Err(IncrementalSnapshotError::UnsafeTree(_))
+        ));
+
+        // 3. Invariant I4: attaching an incremental snapshot manifest to
+        //    `AttemptEvidenceBundle.incremental_snapshot` MUST NOT alter
+        //    `ActionKey` or `CanonicalActionResultManifest`, and an unstored
+        //    snapshot MUST be refused by publication closure verification.
+        let base = sample_offer();
+        let declared: Vec<_> = base
+            .manifest
+            .logical_outputs
+            .iter()
+            .map(|o| (o.role, o.virtual_path.clone()))
+            .collect();
+        let ev_without = sample_evidence(&base.manifest_id);
+        let mut ev_with = sample_evidence(&base.manifest_id);
+        ev_with.incremental_snapshot = Some(cap.manifest_object_id.clone());
+
+        let offer_without = OfferPreparedActionResult::build(
+            base.authority.clone(),
+            base.manifest.clone(),
+            base.manifest_id.clone(),
+            ev_without,
+            base.evidence_id.clone(),
+            base.canonical_observations.clone(),
+            &declared,
+            Vec::new(),
+        )
+        .expect("offer without incremental snapshot");
+        let offer_with = OfferPreparedActionResult::build(
+            base.authority.clone(),
+            base.manifest.clone(),
+            base.manifest_id.clone(),
+            ev_with,
+            base.evidence_id.clone(),
+            base.canonical_observations.clone(),
+            &declared,
+            Vec::new(),
+        )
+        .expect("offer with incremental snapshot");
+
+        assert_eq!(
+            offer_without.manifest.action_key, offer_with.manifest.action_key,
+            "I4: incremental snapshot must never change ActionKey"
+        );
+        assert_eq!(
+            encode_manifest_v1(&offer_without.manifest),
+            encode_manifest_v1(&offer_with.manifest),
+            "I4: incremental snapshot must never change CanonicalActionResultManifest"
+        );
+        assert_eq!(
+            offer_with.evidence.incremental_snapshot,
+            Some(cap.manifest_object_id.clone())
+        );
+
+        // Closure check: captured snapshot manifest is durably located in CAS,
+        // and an offer citing a missing snapshot digest MUST fail closed.
+        let cas = coord.live_cas().unwrap();
+        {
+            let store = cas.store().lock().unwrap();
+            assert!(
+                store
+                    .object_durably_located(&cap.manifest_object_id.0)
+                    .unwrap(),
+                "captured snapshot manifest must be durably located in CAS"
+            );
+        }
+        let missing_snap = ObjectId(TypedDigest {
+            algorithm: DigestAlgorithm::Sha256V1,
+            domain: "rabs.object.sha256.v1",
+            bytes: [0xde; 32],
+        });
+        let mut ev_missing = sample_evidence(&base.manifest_id);
+        ev_missing.incremental_snapshot = Some(missing_snap);
+        let offer_missing = OfferPreparedActionResult::build(
+            base.authority,
+            base.manifest,
+            base.manifest_id,
+            ev_missing,
+            base.evidence_id,
+            base.canonical_observations,
+            &declared,
+            Vec::new(),
+        )
+        .unwrap();
+        let err = coord
+            .commit_offer(
+                &offer_missing,
+                &offer_missing.manifest.canonical_descriptor_digest,
+            )
+            .expect_err("offer with missing snapshot object must fail closed");
+        assert!(
+            matches!(
+                err,
+                OfferRefusal::IncompleteObjectClosure { .. }
+                    | OfferRefusal::UnknownLease
+                    | OfferRefusal::DescriptorMismatch
+            ),
+            "unexpected refusal variant: {err:?}"
+        );
+    }
+
     fn write_ping_pong_workspace(root: &Path, branch_tag: u32, tweak: u32) {
         fs::create_dir_all(root.join("crates/core_gen/src")).unwrap();
         fs::create_dir_all(root.join("crates/app/src")).unwrap();
@@ -1925,19 +2134,31 @@ mod tests {
         )
         .unwrap();
 
-        // Generate 24 independent modules in `core_gen` so rustc builds a
-        // real multi-CGU incremental query graph (`dep-graph.bin` + `query-cache.bin`).
+        // Generate 24 independent modules in `core_gen`:
+        // - `m0..m15` diverge between branch A and branch B (modeling two
+        //   real parallel feature branches that touch many modules);
+        // - `m16..m23` are shared unchanged across both branches;
+        // - each incremental `tweak` modifies ONLY `m0::calc_0` (1 function).
+        // Using `write_if_changed` preserves mtimes on unchanged files just
+        // like `git checkout` / a real developer edit.
+        let write_if_changed = |path: PathBuf, content: &str| {
+            if fs::read_to_string(&path).ok().as_deref() != Some(content) {
+                fs::write(path, content).unwrap();
+            }
+        };
         let mut core_lib = String::new();
         for m in 0..24_u32 {
             core_lib.push_str(&format!("pub mod m{m};\n"));
             let mut body = String::new();
-            for f in 0..25_u32 {
+            let branch_salt = if m < 16 { branch_tag } else { 0 };
+            for f in 0..32_u32 {
                 let salt = if m == 0 && f == 0 {
-                    branch_tag.wrapping_mul(1000).wrapping_add(tweak)
-                } else if m == 1 && f == 0 {
-                    branch_tag
+                    branch_salt.wrapping_mul(1000).wrapping_add(tweak)
                 } else {
-                    m * 31 + f
+                    branch_salt
+                        .wrapping_mul(97)
+                        .wrapping_add(m * 31)
+                        .wrapping_add(f)
                 };
                 body.push_str(&format!(
                     "#[inline(never)] pub fn calc_{f}<const N: usize>(x: [u64; N]) -> u64 {{\n\
@@ -1946,67 +2167,71 @@ mod tests {
                      acc\n}}\n"
                 ));
             }
-            fs::write(root.join(format!("crates/core_gen/src/m{m}.rs")), body).unwrap();
+            write_if_changed(root.join(format!("crates/core_gen/src/m{m}.rs")), &body);
         }
         core_lib.push_str("pub fn total() -> u64 {\n    let mut s = 0u64;\n");
         for m in 0..24_u32 {
             core_lib.push_str(&format!(
                 "    s = s.wrapping_add(m{m}::calc_0([1, 2, 3, 4]));\n\
                  s = s.wrapping_add(m{m}::calc_1([5, 6, 7, 8]));\n\
-                 s = s.wrapping_add(m{m}::calc_2([9, 10, 11, 12]));\n"
+                 s = s.wrapping_add(m{m}::calc_2([9, 10, 11, 12]));\n\
+                 s = s.wrapping_add(m{m}::calc_3([13, 14, 15, 16]));\n"
             ));
         }
         core_lib.push_str("    s\n}\n");
-        fs::write(root.join("crates/core_gen/src/lib.rs"), core_lib).unwrap();
-        fs::write(
+        write_if_changed(root.join("crates/core_gen/src/lib.rs"), &core_lib);
+        write_if_changed(
             root.join("crates/app/src/main.rs"),
-            format!(
+            &format!(
                 "fn main() {{ println!(\"branch={branch_tag} tweak={tweak} sum={{}}\", core_gen::total()); }}\n"
             ),
-        )
-        .unwrap();
+        );
     }
 
-    fn run_cargo_check(
-        ws: &Path,
-        target_dir: &Path,
-        incr_dir: Option<&Path>,
-    ) -> (u64, TypedDigest) {
+    fn run_cargo_mode(subcmd: &str, ws: &Path, target_dir: &Path) -> (u64, TypedDigest) {
         let started = Instant::now();
-        let mut cmd = Command::new("cargo");
-        cmd.args(["check", "--offline", "--quiet"])
+        let out = Command::new("cargo")
+            .args([subcmd, "--offline", "--quiet"])
             .current_dir(ws)
             .env("CARGO_TARGET_DIR", target_dir)
             .env("CARGO_INCREMENTAL", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if let Some(incr) = incr_dir {
-            cmd.env("RUSTFLAGS", format!("-C incremental={}", incr.display()));
-        }
-        let out = cmd.output().expect("spawn cargo check");
+            .stderr(Stdio::piped())
+            .output()
+            .expect("spawn cargo");
         assert!(
             out.status.success(),
-            "cargo check failed: {}",
+            "cargo {subcmd} failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        // Hash produced libcore_gen rmeta so we verify cross-worker bit-for-bit parity.
+        // Hash produced libcore_gen artifact (.rmeta for check, .rlib or .rmeta for build)
+        // so we verify cross-worker bit-for-bit parity.
         let deps = target_dir.join("debug/deps");
-        let mut rmeta_bytes = Vec::new();
-        for entry in fs::read_dir(&deps).unwrap() {
-            let path = entry.unwrap().path();
-            if path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("libcore_gen-") && n.ends_with(".rmeta"))
-            {
-                rmeta_bytes = fs::read(path).unwrap();
-                break;
-            }
-        }
-        assert!(!rmeta_bytes.is_empty(), "expected libcore_gen rmeta output");
-        (elapsed_ms, cas_object_id(&rmeta_bytes).unwrap())
+        let preferred_ext = if subcmd == "build" { ".rlib" } else { ".rmeta" };
+        let mut candidates: Vec<PathBuf> = fs::read_dir(&deps)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    n.starts_with("libcore_gen-")
+                        && (n.ends_with(preferred_ext) || n.ends_with(".rmeta"))
+                })
+            })
+            .collect();
+        candidates.sort();
+        let artifact_path = candidates
+            .iter()
+            .find(|p| p.to_str().is_some_and(|s| s.ends_with(preferred_ext)))
+            .or_else(|| candidates.first())
+            .expect("expected libcore_gen artifact output");
+        let artifact_bytes = fs::read(artifact_path).unwrap();
+        assert!(
+            !artifact_bytes.is_empty(),
+            "expected non-empty libcore_gen artifact"
+        );
+        (elapsed_ms, cas_object_id(&artifact_bytes).unwrap())
     }
 
     #[test]
@@ -2027,141 +2252,175 @@ mod tests {
         let class_a = compat(1, "dev");
         let class_b_diff = compat(2, "dev");
 
-        // 1. Capture quiescent incremental snapshots for branch-a and branch-b.
-        let ws_a = crate::test_util::private_tempdir();
-        let target_a = crate::test_util::private_tempdir();
-        write_ping_pong_workspace(ws_a.path(), 10, 0);
-        let (cold_a_ms, rmeta_a_stock) = run_cargo_check(ws_a.path(), target_a.path(), None);
-        let cap_a = mgr
-            .capture_quiescent_snapshot(
-                &target_a.path().join("debug/incremental"),
-                class_a.clone(),
-                SourceState {
-                    commit: CommitId(10),
-                    dirty_digest: None,
-                },
+        // RABS executes every worker at a single canonical workspace path
+        // (`/__rabs/workspace` in production); reuse one canonical workspace
+        // root across independent fresh worker `target/` directories so Cargo's
+        // SourceId / `-C metadata` matches across workers exactly as in RABS.
+        let canonical_ws = crate::test_util::private_tempdir();
+
+        for subcmd in ["check", "build"] {
+            let class_mode = compat(if subcmd == "check" { 1 } else { 3 }, "dev");
+
+            // 1. Capture quiescent incremental snapshots for branch-a and branch-b
+            //    from completely separate fresh target directories (worker A1 & A2).
+            let target_a = crate::test_util::private_tempdir();
+            write_ping_pong_workspace(canonical_ws.path(), 10, 0);
+            let (cold_a_ms, rmeta_a_stock) =
+                run_cargo_mode(subcmd, canonical_ws.path(), target_a.path());
+            let cap_a = mgr
+                .capture_quiescent_snapshot(
+                    &target_a.path().join("debug/incremental"),
+                    class_mode.clone(),
+                    SourceState {
+                        commit: CommitId(10),
+                        dirty_digest: None,
+                    },
+                    None,
+                )
+                .expect("capture branch-a incremental snapshot");
+
+            let target_b = crate::test_util::private_tempdir();
+            write_ping_pong_workspace(canonical_ws.path(), 20, 0);
+            let (cold_b_ms, _) = run_cargo_mode(subcmd, canonical_ws.path(), target_b.path());
+            let cap_b = mgr
+                .capture_quiescent_snapshot(
+                    &target_b.path().join("debug/incremental"),
+                    class_mode.clone(),
+                    SourceState {
+                        commit: CommitId(20),
+                        dirty_digest: None,
+                    },
+                    None,
+                )
+                .expect("capture branch-b incremental snapshot");
+
+            let switches = [(20_u64, 1_u32), (10, 1), (20, 2), (10, 2)];
+
+            // 2a. Stock Cargo sharing ONE `target/` across branch ping-pong.
+            let target_stock = crate::test_util::private_tempdir();
+            write_ping_pong_workspace(canonical_ws.path(), 10, 0);
+            let _ = run_cargo_mode(subcmd, canonical_ws.path(), target_stock.path());
+            let mut stock_switch_ms = 0_u64;
+            for (branch, tweak) in switches {
+                write_ping_pong_workspace(canonical_ws.path(), branch as u32, tweak);
+                let (ms, _) = run_cargo_mode(subcmd, canonical_ws.path(), target_stock.path());
+                stock_switch_ms = stock_switch_ms.saturating_add(ms);
+            }
+
+            // 2b. Exact-artifact RABS (no incremental snapshot warm-start):
+            //     every edited switch misses exact-key cache on the edited crate
+            //     and builds in a fresh target dir.
+            let mut exact_rabs_switch_ms = 0_u64;
+            for (branch, tweak) in switches {
+                let target_exact = crate::test_util::private_tempdir();
+                write_ping_pong_workspace(canonical_ws.path(), branch as u32, tweak);
+                let (ms, _) = run_cargo_mode(subcmd, canonical_ws.path(), target_exact.path());
+                exact_rabs_switch_ms = exact_rabs_switch_ms.saturating_add(ms);
+            }
+
+            // 2c. Portable chunked incremental snapshot RABS: restore nearest
+            //     compatible branch snapshot from CAS into a fresh private
+            //     writable `target/debug/incremental` dir before each switch.
+            let mut snap_compile_ms = 0_u64;
+            let mut snap_restore_ms = 0_u64;
+            let mut total_restored_bytes = 0_u64;
+            for (branch_id, tweak) in switches {
+                let target_snap = crate::test_util::private_tempdir();
+                write_ping_pong_workspace(canonical_ws.path(), branch_id as u32, tweak);
+                let decision = mgr.select_warm_start(&WarmStartRequest {
+                    wants_incremental: true,
+                    require_shared_serving: false,
+                    target_state: SourceState {
+                        commit: CommitId(branch_id),
+                        dirty_digest: Some(u64::from(tweak)),
+                    },
+                    wanted_class: class_mode.clone(),
+                    cost_history: CostHistory {
+                        full_build_ms: cold_a_ms.max(cold_b_ms).max(1000),
+                        materialize_ms: 20,
+                        per_generation_ms: 50,
+                    },
+                    network_bytes_per_ms: 100_000,
+                    locally_present_chunks: BTreeSet::new(),
+                });
+                let WarmStartDecision::WarmStart { snapshot_id, .. } = decision else {
+                    panic!(
+                        "expected compatible warm start for branch {branch_id}, got {decision:?}"
+                    );
+                };
+                let t_restore = Instant::now();
+                let incr_dest = target_snap.path().join("debug/incremental");
+                let restored = mgr
+                    .restore_private_writable_clone(snapshot_id, &class_mode, &incr_dest, None)
+                    .expect("restore branch snapshot");
+                snap_restore_ms = snap_restore_ms
+                    .saturating_add(u64::try_from(t_restore.elapsed().as_millis()).unwrap_or(0));
+                total_restored_bytes = total_restored_bytes.saturating_add(restored.logical_bytes);
+                let (ms, _) = run_cargo_mode(subcmd, canonical_ws.path(), target_snap.path());
+                snap_compile_ms = snap_compile_ms.saturating_add(ms);
+            }
+
+            // 3. Cross-worker portability parity: restore branch-a snapshot on a
+            //    completely fresh target dir and verify byte-identical rmeta!
+            let target_worker_b = crate::test_util::private_tempdir();
+            write_ping_pong_workspace(canonical_ws.path(), 10, 0);
+            mgr.restore_private_writable_clone(
+                cap_a.snapshot_id,
+                &class_mode,
+                &target_worker_b.path().join("debug/incremental"),
                 None,
             )
-            .expect("capture branch-a incremental snapshot");
+            .expect("restore on worker B");
+            let (worker_b_ms, rmeta_a_worker_b) =
+                run_cargo_mode(subcmd, canonical_ws.path(), target_worker_b.path());
 
-        let ws_b = crate::test_util::private_tempdir();
-        let target_b = crate::test_util::private_tempdir();
-        write_ping_pong_workspace(ws_b.path(), 20, 0);
-        let (cold_b_ms, _) = run_cargo_check(ws_b.path(), target_b.path(), None);
-        let cap_b = mgr
-            .capture_quiescent_snapshot(
-                &target_b.path().join("debug/incremental"),
-                class_a.clone(),
-                SourceState {
-                    commit: CommitId(20),
-                    dirty_digest: None,
-                },
-                None,
-            )
-            .expect("capture branch-b incremental snapshot");
-
-        // 2. Paired Branch Ping-Pong: Stock Cargo sharing one target/ (A -> B -> A -> B)
-        //    vs Portable Incremental Snapshot restore in fresh target dirs (A -> B -> A -> B).
-        let ws_stock = crate::test_util::private_tempdir();
-        let target_stock = crate::test_util::private_tempdir();
-        write_ping_pong_workspace(ws_stock.path(), 10, 0);
-        let _ = run_cargo_check(ws_stock.path(), target_stock.path(), None);
-        let mut stock_switch_ms = 0_u64;
-        for (branch, tweak) in [(20, 1), (10, 1), (20, 2), (10, 2)] {
-            write_ping_pong_workspace(ws_stock.path(), branch, tweak);
-            let (ms, _) = run_cargo_check(ws_stock.path(), target_stock.path(), None);
-            stock_switch_ms = stock_switch_ms.saturating_add(ms);
+            let snap_total_ms = snap_compile_ms.saturating_add(snap_restore_ms);
+            let report_vs_stock = IncrementalSnapshotCoordinator::evaluate_ping_pong_benchmark(
+                stock_switch_ms,
+                snap_total_ms,
+                &rmeta_a_stock,
+                &rmeta_a_worker_b,
+                &class_a,
+                &class_b_diff,
+            );
+            let report_vs_exact = IncrementalSnapshotCoordinator::evaluate_ping_pong_benchmark(
+                exact_rabs_switch_ms,
+                snap_total_ms,
+                &rmeta_a_stock,
+                &rmeta_a_worker_b,
+                &class_a,
+                &class_b_diff,
+            );
+            assert!(
+                report_vs_stock.cross_worker_portability_verified,
+                "same compatibility class on fresh target dir must yield byte-identical rmeta for cargo {subcmd}"
+            );
+            assert!(
+                report_vs_stock.cross_class_refusal_verified,
+                "cross-class reuse must be refused"
+            );
+            eprintln!(
+                "M13_BENCHMARK mode={subcmd} cold_a_ms={cold_a_ms} cold_b_ms={cold_b_ms} \
+                 stock_4switch_ms={stock_switch_ms} exact_rabs_4switch_ms={exact_rabs_switch_ms} \
+                 snap_restore_ms={snap_restore_ms} snap_compile_ms={snap_compile_ms} \
+                 snap_total_ms={snap_total_ms} worker_b_ms={worker_b_ms} \
+                 speedup_vs_stock_permille={} meets_3x_stock={} \
+                 speedup_vs_exact_permille={} meets_3x_exact={} \
+                 cap_a_logical={} cap_a_new={} cap_a_dedup={} \
+                 cap_b_logical={} cap_b_new={} cap_b_dedup={} \
+                 fastcdc_dedup_permille={} restored_bytes={total_restored_bytes}",
+                report_vs_stock.speedup_permille,
+                report_vs_stock.meets_three_x_target,
+                report_vs_exact.speedup_permille,
+                report_vs_exact.meets_three_x_target,
+                cap_a.logical_bytes,
+                cap_a.newly_stored_chunk_bytes,
+                cap_a.deduped_chunk_bytes,
+                cap_b.logical_bytes,
+                cap_b.newly_stored_chunk_bytes,
+                cap_b.deduped_chunk_bytes,
+                mgr.retained_dedup_permille(),
+            );
         }
-
-        // Portable snapshot ping-pong: restore nearest compatible branch snapshot
-        // into a private writable incremental directory before each branch edit!
-        let mut snap_switch_ms = 0_u64;
-        let mut snap_restore_ms = 0_u64;
-        let mut total_restored_bytes = 0_u64;
-        for (branch_id, tweak) in [(20_u64, 1), (10, 1), (20, 2), (10, 2)] {
-            let ws_snap = crate::test_util::private_tempdir();
-            let target_snap = crate::test_util::private_tempdir();
-            write_ping_pong_workspace(ws_snap.path(), branch_id as u32, tweak);
-            let decision = mgr.select_warm_start(&WarmStartRequest {
-                wants_incremental: true,
-                require_shared_serving: false,
-                target_state: SourceState {
-                    commit: CommitId(branch_id),
-                    dirty_digest: Some(u64::from(tweak)),
-                },
-                wanted_class: class_a.clone(),
-                cost_history: CostHistory {
-                    full_build_ms: cold_a_ms.max(cold_b_ms).max(1000),
-                    materialize_ms: 20,
-                    per_generation_ms: 50,
-                },
-                network_bytes_per_ms: 100_000,
-                locally_present_chunks: BTreeSet::new(),
-            });
-            let WarmStartDecision::WarmStart { snapshot_id, .. } = decision else {
-                panic!("expected compatible warm start for branch {branch_id}, got {decision:?}");
-            };
-            let t_restore = Instant::now();
-            let incr_dest = target_snap.path().join("debug/incremental");
-            let restored = mgr
-                .restore_private_writable_clone(snapshot_id, &class_a, &incr_dest, None)
-                .expect("restore branch snapshot");
-            snap_restore_ms = snap_restore_ms
-                .saturating_add(u64::try_from(t_restore.elapsed().as_millis()).unwrap_or(0));
-            total_restored_bytes = total_restored_bytes.saturating_add(restored.logical_bytes);
-            let (ms, _) = run_cargo_check(ws_snap.path(), target_snap.path(), None);
-            snap_switch_ms = snap_switch_ms.saturating_add(ms);
-        }
-
-        // 3. Cross-worker portability parity: restore branch-a snapshot on a fresh
-        //    independent worktree at a different path and verify byte-identical rmeta!
-        let ws_worker_b = crate::test_util::private_tempdir();
-        let target_worker_b = crate::test_util::private_tempdir();
-        write_ping_pong_workspace(ws_worker_b.path(), 10, 0);
-        mgr.restore_private_writable_clone(
-            cap_a.snapshot_id,
-            &class_a,
-            &target_worker_b.path().join("debug/incremental"),
-            None,
-        )
-        .expect("restore on worker B");
-        let (worker_b_ms, rmeta_a_worker_b) =
-            run_cargo_check(ws_worker_b.path(), target_worker_b.path(), None);
-
-        let report = IncrementalSnapshotCoordinator::evaluate_ping_pong_benchmark(
-            stock_switch_ms,
-            snap_switch_ms + snap_restore_ms,
-            &rmeta_a_stock,
-            &rmeta_a_worker_b,
-            &class_a,
-            &class_b_diff,
-        );
-        assert!(
-            report.cross_worker_portability_verified,
-            "same compatibility class across fresh target must yield byte-identical rmeta"
-        );
-        assert!(
-            report.cross_class_refusal_verified,
-            "cross-class reuse must be refused"
-        );
-        eprintln!(
-            "M13_BENCHMARK cold_a_ms={cold_a_ms} cold_b_ms={cold_b_ms} \
-             stock_4switch_ms={stock_switch_ms} snap_restore_ms={snap_restore_ms} \
-             snap_compile_ms={snap_switch_ms} snap_total_ms={} worker_b_ms={worker_b_ms} \
-             speedup_permille={} meets_3x={} \
-             cap_a_logical={} cap_a_new={} cap_a_dedup={} \
-             cap_b_logical={} cap_b_new={} cap_b_dedup={} \
-             fastcdc_dedup_permille={} restored_bytes={total_restored_bytes}",
-            snap_switch_ms + snap_restore_ms,
-            report.speedup_permille,
-            report.meets_three_x_target,
-            cap_a.logical_bytes,
-            cap_a.newly_stored_chunk_bytes,
-            cap_a.deduped_chunk_bytes,
-            cap_b.logical_bytes,
-            cap_b.newly_stored_chunk_bytes,
-            cap_b.deduped_chunk_bytes,
-            mgr.retained_dedup_permille(),
-        );
     }
 }
