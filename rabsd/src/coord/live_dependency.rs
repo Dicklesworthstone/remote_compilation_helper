@@ -909,6 +909,12 @@ impl CapturedLocalResult {
         put_small_metadata(cas, &small_metadata, &mut self.pins)?;
         if let Some(snapshot) = &self.offer.evidence.incremental_snapshot {
             let mut store = cas.store().lock().map_err(|_| "store lock poisoned")?;
+            let durable = store
+                .object_durably_located(&snapshot.0)
+                .map_err(|error| format!("check incremental snapshot: {error:?}"))?;
+            if !durable {
+                return Err("incremental snapshot manifest is not durably located in CAS".into());
+            }
             self.pins.protect(&mut *store, &snapshot.0)?;
         }
         Ok(())

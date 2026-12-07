@@ -1397,12 +1397,38 @@ pub fn export_portable_incremental_bundle(
 ) -> io::Result<PortableIncrementalChunkBundle> {
     use std::os::unix::fs::MetadataExt;
 
+    fn open_nofollow_opts(opts: &mut OpenOptions) -> io::Result<&mut OpenOptions> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let flags =
+                i32::try_from((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits())
+                    .map_err(io::Error::other)?;
+            Ok(opts.custom_flags(flags))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(opts)
+        }
+    }
+
     fn read_quiescent_file(path: &Path) -> io::Result<Vec<u8>> {
-        let mut file = File::open(path)?;
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        let mut file = open_nofollow_opts(&mut opts)?.open(path)?;
         let before = file.metadata()?;
         if !before.is_file() {
             return Err(invalid(
                 "non-regular file refused in worker incremental dir",
+            ));
+        }
+        let lstat_now = fs::symlink_metadata(path)?;
+        if lstat_now.file_type().is_symlink()
+            || lstat_now.dev() != before.dev()
+            || lstat_now.ino() != before.ino()
+        {
+            return Err(invalid(
+                "worker incremental file replaced during quiescent export",
             ));
         }
         if before.len() > MAX_PORTABLE_INCREMENTAL_FILE_BYTES {
@@ -1416,7 +1442,14 @@ pub fn export_portable_incremental_bundle(
             before.mtime_nsec(),
         );
         let mut bytes = Vec::with_capacity(usize::try_from(before.len()).unwrap_or(0));
-        file.read_to_end(&mut bytes)?;
+        Read::by_ref(&mut file)
+            .take(MAX_PORTABLE_INCREMENTAL_FILE_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_PORTABLE_INCREMENTAL_FILE_BYTES {
+            return Err(invalid(
+                "worker incremental file grew beyond max byte bound",
+            ));
+        }
         let after = file.metadata()?;
         let sig_after = (
             after.dev(),
@@ -1454,7 +1487,26 @@ pub fn export_portable_incremental_bundle(
                 walk(root, &path, out)?;
             } else if meta.is_file() {
                 if name_str.ends_with(".lock") {
-                    let lock_file = OpenOptions::new().read(true).write(true).open(&path)?;
+                    let mut rw = OpenOptions::new();
+                    rw.read(true).write(true);
+                    let lock_file = match open_nofollow_opts(&mut rw)?.open(&path) {
+                        Ok(f) => f,
+                        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                            let mut ro = OpenOptions::new();
+                            ro.read(true);
+                            open_nofollow_opts(&mut ro)?.open(&path)?
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    let lock_meta = lock_file.metadata()?;
+                    if !lock_meta.is_file()
+                        || lock_meta.dev() != meta.dev()
+                        || lock_meta.ino() != meta.ino()
+                    {
+                        return Err(invalid(
+                            "rustc lock replaced during worker quiescence probe",
+                        ));
+                    }
                     if lock_file.try_lock().is_err() {
                         return Err(invalid("actively locked rustc incremental session refused"));
                     }
@@ -1554,6 +1606,11 @@ pub fn import_portable_incremental_bundle(
 ) -> io::Result<usize> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
+    if bundle.profile_version != rabs_cas::chunking::PROFILE_V1.profile_version {
+        return Err(invalid(
+            "unsupported chunking profile version in portable incremental bundle",
+        ));
+    }
     if let rabs_protocol::incremental_snapshot::SnapshotSelection::Refused(dim) =
         rabs_protocol::incremental_snapshot::select_snapshot(&bundle.compatibility, wanted)
     {

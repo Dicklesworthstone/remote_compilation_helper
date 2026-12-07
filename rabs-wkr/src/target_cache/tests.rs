@@ -3657,11 +3657,23 @@ fn portable_incremental_bundle_roundtrip_compat_refusal_and_quiescence() {
         .collect();
     fs::write(sess.join("query-cache.bin"), &payload).unwrap();
     fs::write(sess.join("dep-graph.bin"), &payload[..64 * 1024]).unwrap();
+    // Read-only unlocked `.lock` file must be treated as quiescent and skipped cleanly.
+    let ro_lock = src.path().join("crate_x-001/s-001.lock");
+    fs::write(&ro_lock, b"").unwrap();
+    fs::set_permissions(&ro_lock, fs::Permissions::from_mode(0o444)).unwrap();
 
     let c1 = class(1, "dev");
     let bundle = export_portable_incremental_bundle(src.path(), c1.clone()).unwrap();
     assert_eq!(bundle.files.len(), 2);
     assert!(!bundle.chunk_blobs.is_empty());
+
+    // Unsupported chunking profile version MUST fail closed without creating destination.
+    let mut bad_ver_bundle = bundle.clone();
+    bad_ver_bundle.profile_version = 999;
+    let dst_bad_ver = private_directory("rabs-wkr-portable-badver-").unwrap();
+    let dst_bad_ver_path = dst_bad_ver.path().join("incremental");
+    assert!(import_portable_incremental_bundle(&bad_ver_bundle, &c1, &dst_bad_ver_path).is_err());
+    assert!(!dst_bad_ver_path.exists());
 
     // Exact compatibility class restores private writable files byte-identically (I33: nlink=1).
     let dst_parent = private_directory("rabs-wkr-portable-dst-").unwrap();

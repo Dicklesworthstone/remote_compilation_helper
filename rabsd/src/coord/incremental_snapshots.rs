@@ -70,7 +70,7 @@ use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -555,7 +555,7 @@ impl IncrementalSnapshotCoordinator {
                 incremental_dir.display()
             ))
         })?;
-        if !root_meta.is_dir() {
+        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
             return Err(IncrementalSnapshotError::UnsafeTree(format!(
                 "incremental root is not a real directory: {}",
                 incremental_dir.display()
@@ -731,22 +731,33 @@ impl IncrementalSnapshotCoordinator {
         let file_count = manifest.entries.len();
 
         // Enforce bounded retention: evict & unpin oldest retained snapshot if
-        // at capacity, or if re-recording an identical SourceState.
-        let replaced_ids: Vec<SnapshotId> = self
-            .retained
-            .values()
-            .filter(|r| r.source_state == source_state && r.compatibility == compatibility)
-            .map(|r| r.snapshot_id)
-            .collect();
-        for old_id in replaced_ids {
-            self.release_and_remove_snapshot(old_id)?;
-        }
-        while self.retained.len() >= self.max_retained {
-            if let Some(oldest) = self.insertion_order.first().copied() {
-                self.release_and_remove_snapshot(oldest)?;
-            } else {
-                break;
+        // at capacity, or if re-recording an identical SourceState. If any
+        // eviction fails after `pin_id` was created above, roll back `pin_id`
+        // so CAS never leaks an orphaned pin.
+        let evict_result: Result<(), IncrementalSnapshotError> = (|| {
+            let replaced_ids: Vec<SnapshotId> = self
+                .retained
+                .values()
+                .filter(|r| r.source_state == source_state && r.compatibility == compatibility)
+                .map(|r| r.snapshot_id)
+                .collect();
+            for old_id in replaced_ids {
+                self.release_and_remove_snapshot(old_id)?;
             }
+            while self.retained.len() >= self.max_retained {
+                if let Some(oldest) = self.insertion_order.first().copied() {
+                    self.release_and_remove_snapshot(oldest)?;
+                } else {
+                    break;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(err) = evict_result {
+            if let Ok(mut store) = cas.store().lock() {
+                let _ = store.release_pin(pin_id, INCREMENTAL_PIN_OWNER);
+            }
+            return Err(err);
         }
 
         let record = RetainedIncrementalSnapshot {
@@ -966,6 +977,17 @@ impl IncrementalSnapshotCoordinator {
                 manifest.kind
             )));
         }
+        if manifest.chunking_profile_version != self.chunking_profile.profile_version {
+            return Err(IncrementalSnapshotError::Cas(format!(
+                "unsupported chunking profile version {} (expected {})",
+                manifest.chunking_profile_version, self.chunking_profile.profile_version
+            )));
+        }
+        if manifest.entries.len() > MAX_INCREMENTAL_FILES {
+            return Err(IncrementalSnapshotError::UnsafeTree(format!(
+                "snapshot manifest exceeds max file count {MAX_INCREMENTAL_FILES}"
+            )));
+        }
         manifest
             .compatibility
             .matches(wanted_class)
@@ -1009,15 +1031,35 @@ impl IncrementalSnapshotCoordinator {
                     entry.mode, entry.rel_path
                 )));
             }
+            if entry.size > MAX_INCREMENTAL_FILE_BYTES {
+                return Err(IncrementalSnapshotError::UnsafeTree(format!(
+                    "snapshot entry {} exceeds max file bytes {MAX_INCREMENTAL_FILE_BYTES}",
+                    entry.rel_path
+                )));
+            }
+            total_bytes = total_bytes.checked_add(entry.size).ok_or_else(|| {
+                IncrementalSnapshotError::UnsafeTree("restore byte count overflow".into())
+            })?;
+            if total_bytes > MAX_INCREMENTAL_TOTAL_BYTES {
+                return Err(IncrementalSnapshotError::UnsafeTree(format!(
+                    "snapshot restore exceeds max total bytes {MAX_INCREMENTAL_TOTAL_BYTES}"
+                )));
+            }
 
-            let spans: Vec<ChunkSpan> = entry
-                .chunks
-                .iter()
-                .map(|c| ChunkSpan {
-                    offset: usize::try_from(c.offset).unwrap_or(usize::MAX),
-                    length: usize::try_from(c.length).unwrap_or(usize::MAX),
-                })
-                .collect();
+            let mut spans = Vec::with_capacity(entry.chunks.len());
+            for c in &entry.chunks {
+                let offset = usize::try_from(c.offset).map_err(|_| {
+                    IncrementalSnapshotError::UnsafeTree(
+                        "chunk offset exceeds address space".into(),
+                    )
+                })?;
+                let length = usize::try_from(c.length).map_err(|_| {
+                    IncrementalSnapshotError::UnsafeTree(
+                        "chunk length exceeds address space".into(),
+                    )
+                })?;
+                spans.push(ChunkSpan { offset, length });
+            }
             let expected_len = usize::try_from(entry.size).map_err(|_| {
                 IncrementalSnapshotError::UnsafeTree("file size exceeds address space".into())
             })?;
@@ -1077,9 +1119,12 @@ impl IncrementalSnapshotCoordinator {
                             IncrementalSnapshotError::Io(format!("rewind reflink: {err}"))
                         })?;
                         let mut cloned = Vec::with_capacity(expected_len);
-                        out_file.read_to_end(&mut cloned).map_err(|err| {
-                            IncrementalSnapshotError::Io(format!("read reflink: {err}"))
-                        })?;
+                        Read::by_ref(&mut out_file)
+                            .take(MAX_INCREMENTAL_FILE_BYTES.saturating_add(1))
+                            .read_to_end(&mut cloned)
+                            .map_err(|err| {
+                                IncrementalSnapshotError::Io(format!("read reflink: {err}"))
+                            })?;
                         let cloned_digest = cas_object_id(&cloned)?;
                         if cloned.len() == expected_len && cloned_digest.bytes == expected_whole {
                             did_reflink = true;
@@ -1168,7 +1213,12 @@ impl IncrementalSnapshotCoordinator {
                     entry.rel_path
                 )));
             }
-            total_bytes = total_bytes.saturating_add(entry.size);
+        }
+        if total_bytes != manifest.total_logical_bytes {
+            return Err(IncrementalSnapshotError::Cas(format!(
+                "manifest total_logical_bytes mismatch: header={} actual={total_bytes}",
+                manifest.total_logical_bytes
+            )));
         }
 
         // Publish atomically into `destination` without following symlinks or
@@ -1195,6 +1245,14 @@ impl IncrementalSnapshotCoordinator {
                         destination.display()
                     )));
                 }
+                File::open(dest_parent)
+                    .and_then(|dir| dir.sync_all())
+                    .map_err(|err| {
+                        IncrementalSnapshotError::Io(format!(
+                            "fsync restore parent {}: {err}",
+                            dest_parent.display()
+                        ))
+                    })?;
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 let sibling_stage = dest_parent.join(format!(
@@ -1309,11 +1367,9 @@ impl IncrementalSnapshotCoordinator {
         &mut self,
         id: SnapshotId,
     ) -> Result<(), IncrementalSnapshotError> {
-        let Some(rec) = self.retained.remove(&id.0) else {
+        let Some(pin_id) = self.retained.get(&id.0).map(|rec| rec.pin_id) else {
             return Ok(());
         };
-        self.insertion_order.retain(|item| *item != id);
-        self.rebuild_ancestry();
         let cas = self
             .coord
             .live_cas()
@@ -1321,13 +1377,18 @@ impl IncrementalSnapshotCoordinator {
                 IncrementalSnapshotError::CoordinatorUnavailable("no CAS mounted".into())
             })?
             .clone();
-        let mut store = cas
-            .store()
-            .lock()
-            .map_err(|_| IncrementalSnapshotError::Cas("CAS store lock poisoned".into()))?;
-        store
-            .release_pin(rec.pin_id, INCREMENTAL_PIN_OWNER)
-            .map_err(|err| IncrementalSnapshotError::Cas(format!("release_pin: {err:?}")))?;
+        {
+            let mut store = cas
+                .store()
+                .lock()
+                .map_err(|_| IncrementalSnapshotError::Cas("CAS store lock poisoned".into()))?;
+            store
+                .release_pin(pin_id, INCREMENTAL_PIN_OWNER)
+                .map_err(|err| IncrementalSnapshotError::Cas(format!("release_pin: {err:?}")))?;
+        }
+        self.retained.remove(&id.0);
+        self.insertion_order.retain(|item| *item != id);
+        self.rebuild_ancestry();
         Ok(())
     }
 
@@ -1417,17 +1478,54 @@ fn scan_quiescent_tree(
             if name_str.ends_with(".lock") {
                 // Probe non-blocking exclusive flock: an active rustc holds
                 // this lock until quiescence. Unlocked ephemeral `.lock` files
-                // are skipped (rustc recreates them on demand).
-                let lock_file = OpenOptions::new()
+                // are skipped (rustc recreates them on demand). Open with
+                // `O_NOFOLLOW` so a concurrent symlink swap fails closed, and
+                // fall back to read-only open when a lock file is 0o444 (Unix
+                // `flock(2)` succeeds on read-only descriptors).
+                let nofollow_nonblock = i32::try_from(
+                    (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits(),
+                )
+                .map_err(|_| {
+                    IncrementalSnapshotError::Io("invalid O_NOFOLLOW|O_NONBLOCK bitmask".into())
+                })?;
+                let lock_file = match OpenOptions::new()
                     .read(true)
                     .write(true)
+                    .custom_flags(nofollow_nonblock)
                     .open(&path)
-                    .map_err(|err| {
-                        IncrementalSnapshotError::NotQuiescent(format!(
+                {
+                    Ok(file) => file,
+                    Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                        OpenOptions::new()
+                            .read(true)
+                            .custom_flags(nofollow_nonblock)
+                            .open(&path)
+                            .map_err(|err2| {
+                                IncrementalSnapshotError::NotQuiescent(format!(
+                                    "cannot probe rustc lock {}: {err2}",
+                                    path.display()
+                                ))
+                            })?
+                    }
+                    Err(err) => {
+                        return Err(IncrementalSnapshotError::NotQuiescent(format!(
                             "cannot probe rustc lock {}: {err}",
                             path.display()
-                        ))
-                    })?;
+                        )));
+                    }
+                };
+                let lock_meta = lock_file.metadata().map_err(|err| {
+                    IncrementalSnapshotError::Io(format!("fstat lock {}: {err}", path.display()))
+                })?;
+                if !lock_meta.is_file()
+                    || lock_meta.dev() != meta.dev()
+                    || lock_meta.ino() != meta.ino()
+                {
+                    return Err(IncrementalSnapshotError::NotQuiescent(format!(
+                        "rustc lock replaced during quiescence probe: {}",
+                        path.display()
+                    )));
+                }
                 if lock_file.try_lock().is_err() {
                     return Err(IncrementalSnapshotError::NotQuiescent(format!(
                         "rustc incremental lock is actively held: {}",
@@ -1473,14 +1571,42 @@ fn scan_quiescent_tree(
 }
 
 fn read_quiescent_regular_file(path: &Path) -> Result<(u32, Vec<u8>), IncrementalSnapshotError> {
-    let mut file = File::open(path)
-        .map_err(|err| IncrementalSnapshotError::Io(format!("open {}: {err}", path.display())))?;
+    let nofollow_nonblock =
+        i32::try_from((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits())
+            .map_err(|_| {
+                IncrementalSnapshotError::Io("invalid O_NOFOLLOW|O_NONBLOCK bitmask".into())
+            })?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(nofollow_nonblock)
+        .open(path)
+        .map_err(|err| {
+            if err.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+                IncrementalSnapshotError::UnsafeTree(format!(
+                    "symlink refused while opening incremental file: {}",
+                    path.display()
+                ))
+            } else {
+                IncrementalSnapshotError::Io(format!("open {}: {err}", path.display()))
+            }
+        })?;
     let before = file
         .metadata()
         .map_err(|err| IncrementalSnapshotError::Io(format!("fstat {}: {err}", path.display())))?;
     if !before.is_file() {
         return Err(IncrementalSnapshotError::UnsafeTree(format!(
             "not a regular file: {}",
+            path.display()
+        )));
+    }
+    let lstat_now = fs::symlink_metadata(path)
+        .map_err(|err| IncrementalSnapshotError::Io(format!("lstat {}: {err}", path.display())))?;
+    if lstat_now.file_type().is_symlink()
+        || lstat_now.dev() != before.dev()
+        || lstat_now.ino() != before.ino()
+    {
+        return Err(IncrementalSnapshotError::NotQuiescent(format!(
+            "incremental file replaced during capture: {}",
             path.display()
         )));
     }
@@ -1493,12 +1619,21 @@ fn read_quiescent_regular_file(path: &Path) -> Result<(u32, Vec<u8>), Incrementa
     }
     let sig_before = FileSig::of(&before);
     let mut bytes = Vec::with_capacity(usize::try_from(before.len()).unwrap_or(0));
-    file.read_to_end(&mut bytes)
+    Read::by_ref(&mut file)
+        .take(MAX_INCREMENTAL_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
         .map_err(|err| IncrementalSnapshotError::Io(format!("read {}: {err}", path.display())))?;
+    if bytes.len() as u64 > MAX_INCREMENTAL_FILE_BYTES {
+        return Err(IncrementalSnapshotError::UnsafeTree(format!(
+            "incremental file {} grew beyond max bytes {}",
+            path.display(),
+            MAX_INCREMENTAL_FILE_BYTES
+        )));
+    }
     let after = file.metadata().map_err(|err| {
         IncrementalSnapshotError::Io(format!("fstat after read {}: {err}", path.display()))
     })?;
-    if FileSig::of(&after) != sig_before {
+    if FileSig::of(&after) != sig_before || bytes.len() as u64 != before.len() {
         return Err(IncrementalSnapshotError::NotQuiescent(format!(
             "incremental file mutated during capture: {}",
             path.display()
@@ -1627,8 +1762,10 @@ mod tests {
         let big_cache = pseudo_bytes(512 * 1024, 42);
         fs::write(session.join("query-cache.bin"), &big_cache).unwrap();
         fs::write(session.join("dep-graph.bin"), pseudo_bytes(128 * 1024, 99)).unwrap();
-        // Unlocked 0-byte rustc .lock file is quiescent and skipped safely.
-        fs::write(src1.path().join("crate_a-1234/s-001-abc.lock"), b"").unwrap();
+        // Unlocked 0-byte rustc .lock file (including read-only 0o444) is quiescent and skipped safely.
+        let ro_lock = src1.path().join("crate_a-1234/s-001-abc.lock");
+        fs::write(&ro_lock, b"").unwrap();
+        fs::set_permissions(&ro_lock, fs::Permissions::from_mode(0o444)).unwrap();
         // Empty 0-byte stamp file restores cleanly.
         fs::write(session.join("empty.stamp"), b"").unwrap();
 
@@ -1698,6 +1835,15 @@ mod tests {
             fs::read(dest2.join("crate_a-1234/s-001-abc/query-cache.bin")).unwrap(),
             big_cache,
             "mutating one private restore must never mutate CAS"
+        );
+        // Restoring over an existing real directory atomically replaces stale files.
+        fs::write(dest2.join("stale-leftover.bin"), b"stale").unwrap();
+        mgr.restore_private_writable_clone(cap2.snapshot_id, &class, &dest2, None)
+            .expect("restore over existing directory");
+        assert!(!dest2.join("stale-leftover.bin").exists());
+        assert_eq!(
+            fs::read(dest2.join("crate_a-1234/s-001-abc/query-cache.bin")).unwrap(),
+            edited_cache
         );
 
         // Non-quiescent refusals: `-working` dir and actively locked `.lock` file!
@@ -2018,6 +2164,78 @@ mod tests {
             mgr.restore_private_writable_clone(cap.snapshot_id, &custom_class, &dangling, None),
             Err(IncrementalSnapshotError::UnsafeTree(_))
         ));
+
+        // 2b. Forged CAS manifests with wrong profile version or wrong total_logical_bytes
+        //     MUST fail closed before touching destination.
+        let store_forged_manifest = |mgr: &mut IncrementalSnapshotCoordinator,
+                                     forged: &PortableIncrementalSnapshotManifest|
+         -> SnapshotId {
+            let bytes = serde_json::to_vec(forged).unwrap();
+            let digest = cas_object_id(&bytes).unwrap();
+            let cas = coord.live_cas().unwrap();
+            {
+                let mut store = cas.store().lock().unwrap();
+                put_if_absent(
+                    cas.layout(),
+                    &mut *store,
+                    &digest,
+                    &mut bytes.as_slice(),
+                    PutLimits {
+                        max_logical_bytes: Some(bytes.len() as u64),
+                        expected_size: Some(bytes.len() as u64),
+                    },
+                    DurabilityPolicy::FULL,
+                )
+                .unwrap();
+            }
+            let forged_id = SnapshotId(NEXT_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed));
+            let mut rec = mgr.retained.get(&cap.snapshot_id.0).unwrap().clone();
+            rec.snapshot_id = forged_id;
+            rec.manifest_object_id = ObjectId(digest);
+            mgr.retained.insert(forged_id.0, rec);
+            forged_id
+        };
+        let orig_manifest_bytes = {
+            let cas = coord.live_cas().unwrap();
+            let mut store = cas.store().lock().unwrap();
+            read_live_object(
+                &mut *store,
+                &cap.manifest_object_id.0,
+                MAX_SNAPSHOT_MANIFEST_BYTES,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let orig_manifest: PortableIncrementalSnapshotManifest =
+            serde_json::from_slice(&orig_manifest_bytes).unwrap();
+
+        let mut bad_prof = orig_manifest.clone();
+        bad_prof.chunking_profile_version = 999;
+        let bad_prof_id = store_forged_manifest(&mut mgr, &bad_prof);
+        assert!(matches!(
+            mgr.restore_private_writable_clone(
+                bad_prof_id,
+                &custom_class,
+                &dest_root.path().join("bad-prof-ver"),
+                None,
+            ),
+            Err(IncrementalSnapshotError::Cas(msg)) if msg.contains("chunking profile version")
+        ));
+
+        let mut bad_total = orig_manifest;
+        bad_total.total_logical_bytes = bad_total.total_logical_bytes.saturating_add(1);
+        let bad_total_id = store_forged_manifest(&mut mgr, &bad_total);
+        assert!(matches!(
+            mgr.restore_private_writable_clone(
+                bad_total_id,
+                &custom_class,
+                &dest_root.path().join("bad-total"),
+                None,
+            ),
+            Err(IncrementalSnapshotError::Cas(msg)) if msg.contains("total_logical_bytes")
+        ));
+        mgr.retained.remove(&bad_prof_id.0);
+        mgr.retained.remove(&bad_total_id.0);
 
         // 3. Invariant I4: attaching an incremental snapshot manifest to
         //    `AttemptEvidenceBundle.incremental_snapshot` MUST NOT alter
