@@ -932,8 +932,99 @@ fn require_edge_owner(stream: &UnixStream, expected_uid: u32) -> io::Result<()> 
     Ok(())
 }
 
+/// Establish a bounded socket connection without spawning an OS thread on Linux.
+/// Spawning a thread per compiler invocation under the 25ms connect budget
+/// suffers scheduler timeouts on busy build hosts; non-blocking AF_UNIX connect
+/// completes directly on the calling thread in microseconds while preserving
+/// exact deadline, backlog retry, peer-UID, and caller-ownership enforcement.
+#[cfg(target_os = "linux")]
+fn connect_owned(
+    socket: &str,
+    timeout: Duration,
+    owned: &impl Fn() -> bool,
+) -> io::Result<UnixStream> {
+    use nix::errno::Errno;
+    use nix::sys::socket::{
+        AddressFamily, SockFlag, SockType, UnixAddr, connect, getpeername, getsockopt,
+        socket as raw_socket, sockopt,
+    };
+    use std::os::fd::AsRawFd;
+
+    if !owned() {
+        return Err(io::Error::other("original compiler caller disappeared"));
+    }
+    let addr = UnixAddr::new(Path::new(socket)).map_err(io::Error::from)?;
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| io::Error::other("RABS connect deadline overflow"))?;
+    let owner_uid = nix::unistd::geteuid().as_raw();
+    loop {
+        if !owned() {
+            return Err(io::Error::other("original compiler caller disappeared"));
+        }
+        let Some(remaining) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "RABS connect deadline",
+            ));
+        };
+        let fd = raw_socket(
+            AddressFamily::Unix,
+            SockType::Stream,
+            SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC,
+            None,
+        )
+        .map_err(io::Error::from)?;
+        match connect(fd.as_raw_fd(), &addr) {
+            Ok(()) => {
+                let stream = UnixStream::from(fd);
+                stream.set_nonblocking(false)?;
+                require_edge_owner(&stream, owner_uid)?;
+                return Ok(stream);
+            }
+            Err(Errno::EAGAIN | Errno::EINTR) => {
+                std::thread::sleep(remaining.min(Duration::from_millis(2)));
+            }
+            Err(Errno::EINPROGRESS) => loop {
+                if !owned() {
+                    return Err(io::Error::other("original compiler caller disappeared"));
+                }
+                let Some(left) = deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|remaining| !remaining.is_zero())
+                else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "RABS connect deadline",
+                    ));
+                };
+                match getpeername::<UnixAddr>(fd.as_raw_fd()) {
+                    Ok(_) => {
+                        let stream = UnixStream::from(fd);
+                        stream.set_nonblocking(false)?;
+                        require_edge_owner(&stream, owner_uid)?;
+                        return Ok(stream);
+                    }
+                    Err(Errno::ENOTCONN) => {
+                        match getsockopt(&fd, sockopt::SocketError).map_err(io::Error::from)? {
+                            0 => std::thread::sleep(left.min(Duration::from_millis(2))),
+                            code => return Err(io::Error::from_raw_os_error(code)),
+                        }
+                    }
+                    Err(error) => return Err(io::Error::from(error)),
+                }
+            },
+            Err(error) => return Err(io::Error::from(error)),
+        }
+    }
+}
+
 /// Establish a bounded socket connection. The helper thread has no authority
 /// to send protocol frames or accept an installation.
+#[cfg(not(target_os = "linux"))]
 fn connect_owned(
     socket: &str,
     timeout: Duration,

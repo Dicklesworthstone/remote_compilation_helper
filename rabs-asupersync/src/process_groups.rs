@@ -672,7 +672,50 @@ fn members_from_proc_at(pgid: u32, proc_root: &std::path::Path) -> io::Result<Ve
             continue; // not a pid directory
         };
         let process_dir = entry.path();
-        let stat = match std::fs::read(process_dir.join("stat")) {
+        let stat_path = process_dir.join("stat");
+        let stat = match std::fs::read(&stat_path) {
+            Ok(stat) if stat.is_empty() => {
+                // On Linux procfs, a task exiting between open("/proc/<pid>/stat")
+                // and read() can yield 0 bytes instead of ENOENT/ESRCH. Retry
+                // briefly; only a vanished PID directory proves the exit race.
+                // An empty stat file for a still-visible PID remains an error.
+                let mut resolved = None;
+                for _ in 0..3 {
+                    std::thread::yield_now();
+                    match std::fs::read(&stat_path) {
+                        Ok(retry) if !retry.is_empty() => {
+                            resolved = Some(retry);
+                            break;
+                        }
+                        Ok(_) => {
+                            if matches!(
+                                std::fs::symlink_metadata(&process_dir),
+                                Err(error) if error.kind() == io::ErrorKind::NotFound
+                            ) {
+                                break;
+                            }
+                        }
+                        Err(error) if process_disappeared(&process_dir, &error) => break,
+                        Err(error) => {
+                            return Err(io::Error::new(
+                                error.kind(),
+                                format!("cannot census process {pid}: {error}"),
+                            ));
+                        }
+                    }
+                }
+                match resolved {
+                    Some(retry) => retry,
+                    None if matches!(
+                        std::fs::symlink_metadata(&process_dir),
+                        Err(error) if error.kind() == io::ErrorKind::NotFound
+                    ) =>
+                    {
+                        continue;
+                    }
+                    None => Vec::new(),
+                }
+            }
             Ok(stat) => stat,
             Err(error) => {
                 // Only a vanished PID directory proves the ordinary exit
@@ -1515,6 +1558,12 @@ mod tests {
             io::ErrorKind::NotFound
         );
         std::fs::write(pid.join("stat"), b"123 (compiler) S 1 broken").unwrap();
+        assert_eq!(
+            members_from_proc_at(123, root.path()).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        // A still-visible PID with an empty stat file is NOT a proven exit race.
+        std::fs::write(pid.join("stat"), b"").unwrap();
         assert_eq!(
             members_from_proc_at(123, root.path()).unwrap_err().kind(),
             io::ErrorKind::InvalidData
