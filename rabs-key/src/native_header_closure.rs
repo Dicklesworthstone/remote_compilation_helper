@@ -189,24 +189,23 @@ pub fn enforce_closed_view(
     declared: &NativeHeaderClosure,
     observed: &[HeaderRead],
 ) -> Result<(), Vec<ClosureViolation>> {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     let index: HashMap<&[u8], &HeaderEntry> = declared
         .entries()
         .iter()
         .map(|e| (e.path.as_slice(), e))
         .collect();
     let mut violations = Vec::new();
-    let mut seen_undeclared: Option<Vec<u8>> = None;
+    let mut seen_undeclared: HashSet<&[u8]> = HashSet::new();
     for r in observed {
         match index.get(r.path.as_slice()) {
             None => {
-                // Report each distinct undeclared path once.
-                if seen_undeclared.as_deref() != Some(r.path.as_slice()) {
+                // Report each distinct undeclared path once (even when non-adjacent).
+                if seen_undeclared.insert(r.path.as_slice()) {
                     violations.push(ClosureViolation {
                         reason_code: VIOLATED_UNDECLARED_READ,
                         subject: String::from_utf8_lossy(&r.path).into_owned(),
                     });
-                    seen_undeclared = Some(r.path.clone());
                 }
             }
             Some(entry) => {
@@ -349,12 +348,16 @@ mod tests {
         assert_eq!(errs[0].reason_code, VIOLATED_UNDECLARED_READ);
         assert_eq!(errs[1].reason_code, VIOLATED_CONTENT_MISMATCH);
 
-        // Duplicate undeclared reads report once per distinct path.
+        // Duplicate undeclared reads report once per distinct path, even when
+        // interleaved with other undeclared paths.
         let duped = vec![
             h(b"/data/projects/acme/sneaky.h", 5, false),
+            h(b"/data/projects/acme/other.h", 6, false),
             h(b"/data/projects/acme/sneaky.h", 5, false),
         ];
         let errs = enforce_closed_view(&declared, &duped).expect_err("violations");
-        assert_eq!(errs.len(), 1);
+        assert_eq!(errs.len(), 2);
+        assert_eq!(errs[0].subject, "/data/projects/acme/sneaky.h");
+        assert_eq!(errs[1].subject, "/data/projects/acme/other.h");
     }
 }

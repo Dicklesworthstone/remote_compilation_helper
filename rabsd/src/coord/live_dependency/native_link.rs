@@ -102,11 +102,25 @@ pub fn route_native_wrapper_tool(
     decide_wrapper(tool, args, env, daemon_reachable, invocation_understood)
 }
 
-/// Stream-hash an arbitrary file into a `TypedDigest` without loading huge
-/// linker binaries entirely into memory.
-fn hash_file_digest(path: &Path, domain: &'static str) -> Result<TypedDigest, String> {
+/// Stream-hash an arbitrary file into a `(FileSig, TypedDigest)` from the SAME
+/// open file descriptor (zero TOCTOU between stat and hash) without loading
+/// huge linker binaries entirely into memory.
+fn hash_file_digest_with_sig(
+    path: &Path,
+    domain: &'static str,
+) -> Result<(FileSig, TypedDigest), String> {
     let mut file = std::fs::File::open(path)
         .map_err(|err| link_error(format!("open {}: {err}", path.display())))?;
+    let meta = file
+        .metadata()
+        .map_err(|err| link_error(format!("fstat {}: {err}", path.display())))?;
+    if !meta.is_file() {
+        return Err(link_error(format!(
+            "expected regular file: {}",
+            path.display()
+        )));
+    }
+    let sig = FileSig::of(&meta);
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -118,12 +132,24 @@ fn hash_file_digest(path: &Path, domain: &'static str) -> Result<TypedDigest, St
         }
         hasher.update(&buf[..n]);
     }
+    let after = file
+        .metadata()
+        .map_err(|err| link_error(format!("fstat {}: {err}", path.display())))?;
+    if FileSig::of(&after) != sig {
+        return Err(link_error(format!(
+            "file changed while hashing: {}",
+            path.display()
+        )));
+    }
     let out: [u8; 32] = hasher.finalize().into();
-    Ok(TypedDigest {
-        algorithm: rabs_protocol::result_identity::DigestAlgorithm::Sha256V1,
-        domain,
-        bytes: out,
-    })
+    Ok((
+        sig,
+        TypedDigest {
+            algorithm: rabs_protocol::result_identity::DigestAlgorithm::Sha256V1,
+            domain,
+            bytes: out,
+        },
+    ))
 }
 
 fn is_cc_driver_name(program: &str) -> bool {
@@ -136,30 +162,128 @@ fn is_cc_driver_name(program: &str) -> bool {
         || base.starts_with("g++-")
         || base.starts_with("clang-")
         || base.starts_with("clang++-")
+        || base.ends_with("-cc")
+        || base.ends_with("-c++")
+        || base.ends_with("-gcc")
+        || base.ends_with("-g++")
+        || base.ends_with("-clang")
+        || base.ends_with("-clang++")
 }
 
-/// Probe a real linker (or compiler driver acting as linker) for its
-/// content-first [`LinkerProfile`] (`Wild`, `Lld`, or `System`).
-///
-/// # Errors
-/// Returns a descriptive error if the binary cannot be hashed or probed.
-pub fn probe_linker_profile(
+/// Returns `true` if a positional path names a raw source or assembly file
+/// that would trigger preprocessing/compilation inside a `cc` driver link
+/// command (bypassing native header closure capture).
+fn is_compilable_source_path(path: &str) -> bool {
+    let ext = Path::new(path).extension().and_then(|e| e.to_str());
+    matches!(
+        ext,
+        Some(
+            "c" | "cc"
+                | "cpp"
+                | "cxx"
+                | "c++"
+                | "cp"
+                | "C"
+                | "i"
+                | "ii"
+                | "s"
+                | "S"
+                | "sx"
+                | "m"
+                | "mm"
+                | "mi"
+                | "mii"
+                | "rs"
+        )
+    )
+}
+
+struct ProbedLinker {
+    profile: LinkerProfile,
+    driver_sig: FileSig,
+    underlying_linker: Option<(PathBuf, FileSig)>,
+}
+
+fn probe_linker_profile_with_env(
     linker_path: &Path,
     fuse_ld: Option<&str>,
-) -> Result<LinkerProfile, String> {
+    path_env: Option<&str>,
+) -> Result<ProbedLinker, String> {
     let canonical = std::fs::canonicalize(linker_path)
         .map_err(|err| link_error(format!("resolve linker {}: {err}", linker_path.display())))?;
-    let binary_digest = hash_file_digest(&canonical, LINKER_BINARY_DOMAIN)?;
+    let (driver_sig, driver_digest) = hash_file_digest_with_sig(&canonical, LINKER_BINARY_DOMAIN)?;
+    let probe_path = path_env.unwrap_or("/usr/bin:/bin");
 
     let mut version_line = String::new();
+    let mut underlying_linker: Option<(PathBuf, FileSig)> = None;
+    let mut binary_digest = driver_digest.clone();
+
     if is_cc_driver_name(&canonical.to_string_lossy()) {
-        // Ask the driver for the underlying linker version first so
-        // `-fuse-ld=lld` / `-fuse-ld=wild` classifies accurately.
+        // Resolve the actual underlying linker binary (`ld` / `ld.lld` / `ld.wild`)
+        // under the invocation's own `PATH` so upgrading the underlying linker
+        // invalidates cached links even when `/usr/bin/cc` itself did not change.
+        let ld_prog = match fuse_ld {
+            Some(ld) if ld.starts_with('/') => ld.to_owned(),
+            Some(ld) => format!("ld.{ld}"),
+            None => "ld".to_owned(),
+        };
+        let resolved_ld = if ld_prog.starts_with('/') {
+            let p = PathBuf::from(&ld_prog);
+            p.is_file().then_some(p)
+        } else {
+            Command::new(&canonical)
+                .arg(format!("-print-prog-name={ld_prog}"))
+                .env_clear()
+                .env("PATH", probe_path)
+                .env("LC_ALL", "C")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .and_then(|out| {
+                    let line = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                    if line.is_empty() {
+                        return None;
+                    }
+                    let candidate = PathBuf::from(&line);
+                    if candidate.is_absolute() && candidate.is_file() {
+                        Some(candidate)
+                    } else {
+                        probe_path
+                            .split(':')
+                            .filter(|d| !d.is_empty())
+                            .map(|d| Path::new(d).join(&line))
+                            .find(|p| p.is_file())
+                    }
+                })
+        };
+        if let Some(ld_path) = resolved_ld
+            && let Ok(ld_canon) = std::fs::canonicalize(&ld_path)
+            && ld_canon != canonical
+            && let Ok((ld_sig, ld_digest)) =
+                hash_file_digest_with_sig(&ld_canon, LINKER_BINARY_DOMAIN)
+        {
+            let mut enc = CanonicalEncoder::new();
+            enc.str(driver_digest.domain)
+                .bytes(&driver_digest.bytes)
+                .str(ld_digest.domain)
+                .bytes(&ld_digest.bytes);
+            binary_digest = compute(LINKER_BINARY_DOMAIN, &enc.finish());
+            underlying_linker = Some((ld_canon, ld_sig));
+        }
+
+        // Ask the driver for the underlying linker version under the caller's
+        // `PATH` so `-fuse-ld=lld` / `-fuse-ld=wild` classifies accurately.
         let mut cmd = Command::new(&canonical);
         if let Some(ld) = fuse_ld {
             cmd.arg(format!("-fuse-ld={ld}"));
         }
         cmd.arg("-Wl,--version")
+            .env_clear()
+            .env("PATH", probe_path)
+            .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -177,6 +301,9 @@ pub fn probe_linker_profile(
     if version_line.is_empty() {
         let out = Command::new(&canonical)
             .arg("--version")
+            .env_clear()
+            .env("PATH", probe_path)
+            .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -202,7 +329,24 @@ pub fn probe_linker_profile(
     if let Some(ld) = fuse_ld {
         version_line = format!("{version_line} [fuse-ld={ld}]");
     }
-    Ok(detect_profile(&version_line, binary_digest))
+    Ok(ProbedLinker {
+        profile: detect_profile(&version_line, binary_digest),
+        driver_sig,
+        underlying_linker,
+    })
+}
+
+/// Probe a real linker (or compiler driver acting as linker) for its
+/// content-first [`LinkerProfile`] (`Wild`, `Lld`, or `System`).
+///
+/// # Errors
+/// Returns a descriptive error if the binary cannot be hashed or probed.
+pub fn probe_linker_profile(
+    linker_path: &Path,
+    fuse_ld: Option<&str>,
+) -> Result<LinkerProfile, String> {
+    let path_env = std::env::var("PATH").ok();
+    probe_linker_profile_with_env(linker_path, fuse_ld, path_env.as_deref()).map(|p| p.profile)
 }
 
 /// Choose the highest-priority pluggable linker from `candidates` using
@@ -285,12 +429,17 @@ fn canonicalize_under_root(
 ) -> Result<(String, Option<PathBuf>), String> {
     if let Some(paths) = canonical_paths {
         // When invoked inside a canonical Cargo namespace, paths may already
-        // be `/__rabs/...` virtual paths.
+        // be `/__rabs/...` virtual paths. Lexically normalize first so `..`
+        // cannot smuggle past prefix checks or fragment cache keys.
         if let Some(s) = physical.to_str()
             && s.starts_with("/__rabs/")
         {
-            let resolved = paths.physical(physical)?;
-            return Ok((s.to_owned(), Some(resolved)));
+            let norm = lexical_normalize(physical);
+            let norm_str = norm
+                .to_str()
+                .ok_or_else(|| link_error("non-UTF-8 canonical link path"))?;
+            let resolved = paths.physical(&norm)?;
+            return Ok((norm_str.to_owned(), Some(resolved)));
         }
     }
     let abs = if physical.is_absolute() {
@@ -372,6 +521,9 @@ pub struct PreparedNativeLink {
     pub physical_linker: PathBuf,
     /// Linker binary file signature at key time.
     linker_sig: FileSig,
+    /// Optional resolved underlying linker binary (`ld`/`ld.lld`/`ld.wild`)
+    /// when invoked through a compiler driver (`cc`/`clang`/`gcc`).
+    underlying_linker: Option<(PathBuf, FileSig)>,
     /// Physical output path.
     pub physical_output: PathBuf,
     /// Physical output parent directory.
@@ -452,10 +604,6 @@ impl PreparedNativeLink {
                 physical_linker.display()
             ))
         })?;
-        let linker_sig =
-            FileSig::of(&std::fs::symlink_metadata(&physical_linker).map_err(|err| {
-                link_error(format!("stat linker {}: {err}", physical_linker.display()))
-            })?);
 
         // 1. Expand `@response` files recursively, recording every response
         //    file's canonical path & content digest in the implicit closure.
@@ -484,7 +632,8 @@ impl PreparedNativeLink {
         }
 
         // 2. Detect driver style & optional `-fuse-ld=...`, then probe the
-        //    real linker binary via `rabs_key::linker_profiles::detect_profile`.
+        //    real linker binary (and underlying `ld`/`lld`/`wild` for CC drivers)
+        //    using the invocation's own `PATH` with zero TOCTOU between stat & hash.
         let style = if is_cc_driver_name(tool) {
             DriverStyle::CcDriver
         } else {
@@ -494,11 +643,19 @@ impl PreparedNativeLink {
             .iter()
             .find_map(|a| a.strip_prefix("-fuse-ld="))
             .map(str::to_owned);
-        let linker_profile = probe_linker_profile(&physical_linker, fuse_ld.as_deref())?;
+        let path_env = req
+            .env
+            .iter()
+            .find(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.as_str());
+        let probed = probe_linker_profile_with_env(&physical_linker, fuse_ld.as_deref(), path_env)?;
+        let linker_profile = probed.profile;
+        let linker_sig = probed.driver_sig;
+        let underlying_linker = probed.underlying_linker;
 
-        // 3. First pass: normalize driver flags (`-Wl,...`, `-o`, `-T`, `-L`,
-        //    `-l`, two-token flags, positional object/archive files) and
-        //    collect ordered `-L` directories before resolving `-l<name>`.
+        // 3. First pass: normalize driver flags (`-Wl,...`, `-Xlinker`, `-o`,
+        //    `-T`, `-L`, `-l`, two-token flags, positional object/archive files)
+        //    and collect ordered `-L` directories before resolving `-l<name>`.
         let mut output_arg: Option<String> = None;
         let mut search_dirs_phys: Vec<(String, PathBuf)> = Vec::new();
         // Record `(lib_name, static_mode_at_position)` so mixed `-Bstatic -lfoo -Bdynamic -lbar`
@@ -510,9 +667,11 @@ impl PreparedNativeLink {
         let mut script_map: BTreeMap<String, (PathBuf, FileSig, TypedDigest, Vec<u8>)> =
             BTreeMap::new();
 
-        // Flatten `-Wl,a,b,c` when invoked via a cc driver.
+        // Flatten `-Wl,a,b,c` and `-Xlinker <arg>` when invoked via a cc driver.
         let mut flat_args: Vec<String> = Vec::with_capacity(expanded.len());
-        for arg in &expanded {
+        let mut exp_i = 0;
+        while exp_i < expanded.len() {
+            let arg = expanded[exp_i].as_str();
             if style == DriverStyle::CcDriver
                 && let Some(wl) = arg.strip_prefix("-Wl,")
             {
@@ -521,8 +680,16 @@ impl PreparedNativeLink {
                         flat_args.push(part.to_owned());
                     }
                 }
+                exp_i += 1;
+            } else if style == DriverStyle::CcDriver && arg == "-Xlinker" {
+                let next = expanded
+                    .get(exp_i + 1)
+                    .ok_or_else(|| link_error("-Xlinker requires a following argument"))?;
+                flat_args.push(next.clone());
+                exp_i += 2;
             } else {
-                flat_args.push(arg.clone());
+                flat_args.push(arg.to_owned());
+                exp_i += 1;
             }
         }
 
@@ -662,15 +829,37 @@ impl PreparedNativeLink {
                     parse_tokens.push(format!("-plugin={vpath}"));
                     i += 1;
                 }
-                "-Map" => {
-                    return Err(link_error(
-                        "-Map emits an undeclared secondary map output; falling open to local linker",
-                    ));
+                "-Map" | "--dependency-file" | "--reproduce" | "-save-temps" | "-gsplit-dwarf"
+                | "-MF" | "-MD" | "-MMD" => {
+                    return Err(link_error(format!(
+                        "{arg} emits an undeclared secondary output; falling open to local linker"
+                    )));
                 }
-                _ if arg.starts_with("-Map=") || arg.starts_with("--Map=") => {
-                    return Err(link_error(
-                        "-Map emits an undeclared secondary map output; falling open to local linker",
-                    ));
+                _ if arg.starts_with("-Map=")
+                    || arg.starts_with("--Map=")
+                    || arg.starts_with("--dependency-file=")
+                    || arg.starts_with("--reproduce=")
+                    || arg.starts_with("-save-temps=") =>
+                {
+                    return Err(link_error(format!(
+                        "{arg} emits an undeclared secondary output; falling open to local linker"
+                    )));
+                }
+                "--sysroot" | "-isysroot" | "-B" | "-specs" | "--specs" => {
+                    return Err(link_error(format!(
+                        "{arg} alters uncontrolled linker search/spec roots; falling open to local linker"
+                    )));
+                }
+                _ if arg.starts_with("--sysroot=")
+                    || arg.starts_with("-isysroot=")
+                    || arg.starts_with("-B/")
+                    || arg.starts_with("-B.")
+                    || arg.starts_with("-specs=")
+                    || arg.starts_with("--specs=") =>
+                {
+                    return Err(link_error(format!(
+                        "{arg} alters uncontrolled linker search/spec roots; falling open to local linker"
+                    )));
                 }
                 "-L" => {
                     let dir = flat_args
@@ -711,12 +900,12 @@ impl PreparedNativeLink {
                     parse_tokens.push(arg.to_owned());
                     i += 1;
                 }
-                "-static" | "-Bstatic" => {
+                "-static" | "-Bstatic" | "-dn" | "-non_shared" => {
                     static_mode = true;
                     parse_tokens.push(arg.to_owned());
                     i += 1;
                 }
-                "-Bdynamic" => {
+                "-Bdynamic" | "-dy" | "-call_shared" => {
                     static_mode = false;
                     parse_tokens.push(arg.to_owned());
                     i += 1;
@@ -724,7 +913,8 @@ impl PreparedNativeLink {
                 // Two-token value flags: normalize into one `-flag=val` token
                 // so `parse_link` never mistakes the flag operand for an input file.
                 "-z" | "-m" | "-u" | "-e" | "-soname" | "-h" | "-rpath" | "-rpath-link"
-                | "--entry" | "--dynamic-linker" | "--soname" | "--defsym" | "--wrap" => {
+                | "--entry" | "--dynamic-linker" | "--soname" | "--defsym" | "--wrap"
+                | "-target" | "--target" | "-arch" => {
                     if let Some(val) = flat_args.get(i + 1) {
                         parse_tokens.push(format!("{arg}={val}"));
                         i += 2;
@@ -738,6 +928,11 @@ impl PreparedNativeLink {
                     i += 1;
                 }
                 positional => {
+                    if is_compilable_source_path(positional) {
+                        return Err(link_error(format!(
+                            "compile+link hybrid source input ({positional}) requires header closure; falling open to local driver"
+                        )));
+                    }
                     let (vpath, phys) = canonicalize_under_root(
                         Path::new(positional),
                         &workspace_canon,
@@ -807,10 +1002,18 @@ impl PreparedNativeLink {
         let mut resolved_lib_files: BTreeMap<String, (PathBuf, FileSig, ObjectId, Vec<u8>)> =
             BTreeMap::new();
         for (lib_name, is_static) in &named_libs {
-            let candidates = if *is_static {
-                [format!("lib{lib_name}.a"), format!("lib{lib_name}.so")]
+            // GNU ld / lld exact-filename syntax `-l:filename` probes the exact
+            // filename in each `-L` dir; `-Bstatic`/`-static` probes `.a` ONLY
+            // (never falling back to `.so` in an earlier directory!).
+            let candidates: Vec<String> = if let Some(exact) = lib_name.strip_prefix(':') {
+                if exact.is_empty() || exact.contains('/') {
+                    return Err(link_error(format!("unsupported -l:{exact} specifier")));
+                }
+                vec![exact.to_owned()]
+            } else if *is_static {
+                vec![format!("lib{lib_name}.a")]
             } else {
-                [format!("lib{lib_name}.so"), format!("lib{lib_name}.a")]
+                vec![format!("lib{lib_name}.so"), format!("lib{lib_name}.a")]
             };
             let mut earlier_missed = Vec::new();
             let mut matched: Option<(String, PathBuf, FileSig, ObjectId, Vec<u8>)> = None;
@@ -1076,6 +1279,7 @@ impl PreparedNativeLink {
             env: req.env.to_vec(),
             physical_linker,
             linker_sig,
+            underlying_linker,
             physical_output,
             physical_output_dir,
             output_name,
@@ -1089,7 +1293,9 @@ impl PreparedNativeLink {
     }
 
     fn expected(&self) -> ExpectedOutputs {
-        ExpectedOutputs::NewExactly(BTreeSet::from([self.output_name.clone()]))
+        // Final linkers atomically replace `-o <output>` on incremental rebuilds
+        // (unlike `ar rcs`, which mutates an existing archive in-place).
+        ExpectedOutputs::Exactly(BTreeSet::from([self.output_name.clone()]))
     }
 
     fn default_output_mode(&self) -> u32 {
@@ -1101,8 +1307,9 @@ impl PreparedNativeLink {
         }
     }
 
-    /// Re-verify linker binary, every captured input generation, and negative
-    /// search-path witnesses before installing a cached link result.
+    /// Re-verify linker binary (and underlying `ld`/`lld`/`wild` for CC drivers),
+    /// every captured input generation, and negative search-path witnesses before
+    /// installing a cached link result.
     fn verify_unchanged(&self) -> Result<(), String> {
         let linker_meta = std::fs::symlink_metadata(&self.physical_linker).map_err(|err| {
             link_error(format!(
@@ -1115,6 +1322,20 @@ impl PreparedNativeLink {
                 "linker binary changed before install: {}",
                 self.physical_linker.display()
             )));
+        }
+        if let Some((ld_path, expected_ld_sig)) = &self.underlying_linker {
+            let ld_meta = std::fs::symlink_metadata(ld_path).map_err(|err| {
+                link_error(format!(
+                    "stat underlying linker {}: {err}",
+                    ld_path.display()
+                ))
+            })?;
+            if !ld_meta.is_file() || FileSig::of(&ld_meta) != *expected_ld_sig {
+                return Err(link_error(format!(
+                    "underlying linker binary changed before install: {}",
+                    ld_path.display()
+                )));
+            }
         }
         for (path, expected_sig) in &self.input_generations {
             let meta = std::fs::symlink_metadata(path)
@@ -1398,57 +1619,59 @@ impl LiveDependencyLane {
             .coord
             .live_cas()
             .ok_or_else(|| link_error("no CAS mounted"))?;
-        let loaded = {
-            let mut store = cas
-                .store()
-                .lock()
-                .map_err(|_| link_error("store poisoned"))?;
-            store
-                .published_manifest_key(&request.action_key)
-                .map_err(|err| link_error(format!("{err:?}")))?
-                .and_then(|manifest_key| {
-                    load_manifest(&mut *store, &manifest_key).and_then(|manifest| {
-                        load_bound_transcript(&mut *store, &manifest).and_then(
-                            |(transcript_id, raw_transcript)| {
-                                decode_link_bundle_transcript(&raw_transcript).ok().map(
-                                    |(stdout, stderr, output_mode)| {
-                                        (
-                                            manifest_key,
-                                            manifest,
-                                            transcript_id,
-                                            stdout,
-                                            stderr,
-                                            output_mode,
-                                        )
-                                    },
-                                )
-                            },
-                        )
+        if matches!(
+            self.coord.serve_for_subscriber(
+                &request.action_key,
+                &request.physical_output_dir,
+                &request.expected(),
+                now_micros(),
+                ServeMode::Preview
+            ),
+            Ok(ServeOutcome::Servable)
+        ) {
+            let loaded = {
+                let mut store = cas
+                    .store()
+                    .lock()
+                    .map_err(|_| link_error("store poisoned"))?;
+                store
+                    .published_manifest_key(&request.action_key)
+                    .map_err(|err| link_error(format!("{err:?}")))?
+                    .and_then(|manifest_key| {
+                        load_manifest(&mut *store, &manifest_key).and_then(|manifest| {
+                            load_bound_transcript(&mut *store, &manifest).and_then(
+                                |(transcript_id, raw_transcript)| {
+                                    decode_link_bundle_transcript(&raw_transcript).ok().map(
+                                        |(stdout, stderr, output_mode)| {
+                                            (
+                                                manifest_key,
+                                                manifest,
+                                                transcript_id,
+                                                stdout,
+                                                stderr,
+                                                output_mode,
+                                            )
+                                        },
+                                    )
+                                },
+                            )
+                        })
                     })
-                })
-        };
-        if let Some((manifest_key, manifest, transcript_id, stdout, stderr, output_mode)) = loaded
-            && matches!(
-                self.coord.serve_for_subscriber(
-                    &request.action_key,
-                    &request.physical_output_dir,
-                    &request.expected(),
-                    now_micros(),
-                    ServeMode::Preview
-                ),
-                Ok(ServeOutcome::Servable)
-            )
-        {
-            return Ok(NativeLinkDecision::Hit(NativeLinkPendingServe {
-                coord: Arc::clone(&self.coord),
-                request,
-                manifest_key,
-                manifest,
-                transcript_id,
-                stdout,
-                stderr,
-                output_mode,
-            }));
+            };
+            if let Some((manifest_key, manifest, transcript_id, stdout, stderr, output_mode)) =
+                loaded
+            {
+                return Ok(NativeLinkDecision::Hit(NativeLinkPendingServe {
+                    coord: Arc::clone(&self.coord),
+                    request,
+                    manifest_key,
+                    manifest,
+                    transcript_id,
+                    stdout,
+                    stderr,
+                    output_mode,
+                }));
+            }
         }
 
         let key = request.action_key.clone();
@@ -1840,19 +2063,21 @@ impl NativeLinkAttempt {
                 return Ok((CompletionOutcome::Refused(reason.to_string()), known));
             }
         };
-        let mut store = cas
-            .store()
-            .lock()
-            .map_err(|_| link_error("store poisoned"))?;
-        store
-            .record_decision_receipt(
-                LIVE_TRANSCRIPT_RECEIPT,
-                &digest_key(self.action_key()),
-                0,
-                &digest_key(&transcript.0),
-                "verified exact native link bundle transcript",
-            )
-            .map_err(|err| link_error(format!("{err:?}")))?;
+        if outcome == CompletionOutcome::Committed {
+            let mut store = cas
+                .store()
+                .lock()
+                .map_err(|_| link_error("store poisoned"))?;
+            store
+                .record_decision_receipt(
+                    LIVE_TRANSCRIPT_RECEIPT,
+                    &digest_key(self.action_key()),
+                    0,
+                    &digest_key(&transcript.0),
+                    "verified exact native link bundle transcript",
+                )
+                .map_err(|err| link_error(format!("{err:?}")))?;
+        }
         Ok((outcome, known))
     }
 }
@@ -2787,5 +3012,155 @@ mod tests {
             decode_link_bundle_transcript(&roundtrip).unwrap(),
             (b"hello-out".to_vec(), b"hello-err".to_vec(), 0o755)
         );
+        let suid = encode_link_bundle_transcript(b"", b"", 0o4755);
+        assert!(
+            decode_link_bundle_transcript(&suid).is_err(),
+            "special permission bits must be refused"
+        );
+    }
+
+    #[test]
+    fn strict_bstatic_exact_colon_lib_xlinker_source_refusal_and_incremental_overwrite_hit() {
+        if !Path::new("/usr/bin/cc").is_file() || !Path::new("/usr/bin/ar").is_file() {
+            return;
+        }
+        let wt = crate::test_util::private_tempdir();
+        std::fs::create_dir_all(wt.path().join("dir1")).unwrap();
+        std::fs::create_dir_all(wt.path().join("dir2")).unwrap();
+        std::fs::write(wt.path().join("a.o"), b"\x7fELFobject").unwrap();
+        std::fs::write(wt.path().join("main.c"), "int main(void){return 0;}\n").unwrap();
+        // dir1 has ONLY libfoo.so; dir2 has libfoo.a + custom_exact.a.
+        std::fs::write(wt.path().join("dir1/libfoo.so"), b"\x7fELFshared-dir1").unwrap();
+        std::fs::write(wt.path().join("dir2/libfoo.a"), b"!<arch>\nstatic-dir2").unwrap();
+        std::fs::write(
+            wt.path().join("dir2/custom_exact.a"),
+            b"!<arch>\nexact-file",
+        )
+        .unwrap();
+        std::fs::write(wt.path().join("custom.ld"), "/* script v1 */\n").unwrap();
+        let env = vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())];
+
+        // 1. Strict `-Bstatic` must NOT match `dir1/libfoo.so`; it must keep
+        //    searching into `dir2/libfoo.a` and record `dir1/libfoo.a` as missed!
+        //    And `-l:custom_exact.a` must resolve the exact filename in `dir2`.
+        //    And `-Xlinker -T -Xlinker custom.ld` must unwrap and hash `custom.ld`.
+        let argv = vec![
+            "/usr/bin/cc".to_owned(),
+            "a.o".to_owned(),
+            "-Xlinker".to_owned(),
+            "-T".to_owned(),
+            "-Xlinker".to_owned(),
+            "custom.ld".to_owned(),
+            "-L".to_owned(),
+            "dir1".to_owned(),
+            "-L".to_owned(),
+            "dir2".to_owned(),
+            "-Wl,-Bstatic".to_owned(),
+            "-lfoo".to_owned(),
+            "-Wl,-Bdynamic".to_owned(),
+            "-l:custom_exact.a".to_owned(),
+            "-o".to_owned(),
+            "app".to_owned(),
+        ];
+        let p1 = PreparedNativeLink::prepare(NativeLinkRequest {
+            argv: &argv,
+            cwd: wt.path().to_str().unwrap(),
+            env: &env,
+            canonical_paths: None,
+        })
+        .expect("prepare strict bstatic + -l: + -Xlinker");
+        assert_eq!(
+            p1.implicit_closure.resolved_libraries[0].selected_virtual_path,
+            "/__rabs/workspace/dir2/libfoo.a"
+        );
+        assert_eq!(
+            p1.implicit_closure.resolved_libraries[0].earlier_missed_paths,
+            vec!["/__rabs/workspace/dir1/libfoo.a".to_owned()]
+        );
+        assert_eq!(
+            p1.implicit_closure.resolved_libraries[1].selected_virtual_path,
+            "/__rabs/workspace/dir2/custom_exact.a"
+        );
+        assert_eq!(
+            p1.implicit_closure.implicit_linker_scripts.len(),
+            1,
+            "-Xlinker -T -Xlinker custom.ld must capture linker script"
+        );
+
+        // Editing the `-Xlinker`-passed script invalidates the key.
+        std::fs::write(wt.path().join("custom.ld"), "/* script v2 */\n").unwrap();
+        let p2 = PreparedNativeLink::prepare(NativeLinkRequest {
+            argv: &argv,
+            cwd: wt.path().to_str().unwrap(),
+            env: &env,
+            canonical_paths: None,
+        })
+        .expect("re-prepare after script edit");
+        assert_ne!(p1.action_key, p2.action_key);
+
+        // 2. Raw C/C++/asm source files in a link invocation must fail open.
+        for bad_argv in [
+            vec![
+                "/usr/bin/cc".to_owned(),
+                "main.c".to_owned(),
+                "-o".to_owned(),
+                "app".to_owned(),
+            ],
+            vec![
+                "/usr/bin/cc".to_owned(),
+                "a.o".to_owned(),
+                "-Wl,--dependency-file=link.d".to_owned(),
+                "-o".to_owned(),
+                "app".to_owned(),
+            ],
+            vec![
+                "/usr/bin/cc".to_owned(),
+                "a.o".to_owned(),
+                "--sysroot=/tmp".to_owned(),
+                "-o".to_owned(),
+                "app".to_owned(),
+            ],
+        ] {
+            assert!(
+                PreparedNativeLink::prepare(NativeLinkRequest {
+                    argv: &bad_argv,
+                    cwd: wt.path().to_str().unwrap(),
+                    env: &env,
+                    canonical_paths: None,
+                })
+                .is_err(),
+                "must refuse unsafe link argv: {bad_argv:?}"
+            );
+        }
+
+        // 3. Incremental rebuild overwrite: a qualified exact-link HIT must
+        //    atomically replace a pre-existing stale `-o app` binary on disk!
+        let (_cas_dir, _coord, lane) = boot_live_lane();
+        let link_argv = vec![
+            "/usr/bin/cc".to_owned(),
+            "main.o".to_owned(),
+            "@link.rsp".to_owned(),
+            "-o".to_owned(),
+            "app".to_owned(),
+        ];
+        for _ in 0..3 {
+            let wt_q = crate::test_util::private_tempdir();
+            build_sys_c_worktree(wt_q.path(), 40, 2, "script-v1", "", None);
+            let (d, _, _, _) = execute_or_serve_link(&lane, wt_q.path(), &link_argv);
+            assert_eq!(d, "execute");
+        }
+        let wt_inc = crate::test_util::private_tempdir();
+        build_sys_c_worktree(wt_inc.path(), 40, 2, "script-v1", "", None);
+        // Plant an existing stale binary at `-o app` before asking for a hit!
+        std::fs::write(wt_inc.path().join("app"), b"stale-previous-binary").unwrap();
+        let (decision, bytes, _, _) = execute_or_serve_link(&lane, wt_inc.path(), &link_argv);
+        assert_eq!(
+            decision, "hit",
+            "incremental rebuild with pre-existing -o app must earn verified CAS hit"
+        );
+        assert_ne!(bytes, b"stale-previous-binary");
+        let run = Command::new(wt_inc.path().join("app")).output().unwrap();
+        assert!(run.status.success());
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "ans=42");
     }
 }
