@@ -5221,9 +5221,20 @@ impl CoordLive {
         (u128::from(self.boot_nonce) << 64) | u128::from(low)
     }
 
+    /// Coordinator-internal pin id allocator for auxiliary CAS lifecycles
+    /// (e.g. portable chunked incremental snapshot pins).
+    pub(crate) fn allocate_pin_id(&self) -> u128 {
+        self.next_pin_id()
+    }
+
     /// Allocate the next causal sequence.
     fn next_seq(&self) -> u64 {
         self.next_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Coordinator-internal sequence allocator for GC and retention passes.
+    pub(crate) fn allocate_seq(&self) -> u64 {
+        self.next_seq()
     }
 
     /// This process's own monotonic time domain. The origin never changes

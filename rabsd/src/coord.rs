@@ -28,6 +28,7 @@ pub mod target_lease;
 pub mod delivery_ack;
 pub mod delivery_archive;
 pub mod delivery_recovery;
+pub mod incremental_snapshots;
 pub mod live;
 pub mod live_dependency;
 pub(crate) mod native_archives;

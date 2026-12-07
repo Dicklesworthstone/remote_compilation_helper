@@ -1536,6 +1536,7 @@ impl LiveDependencyLane {
             authority: None,
             request,
             remote_validation,
+            incremental_snapshot: None,
             retry_ready: false,
             settled: false,
         };
@@ -1571,6 +1572,10 @@ struct ExecutionAttempt {
     authority: Option<AttemptAuthority>,
     request: LiveDependencyRequest,
     remote_validation: Option<remote::RemoteValidation>,
+    /// Optional auxiliary portable incremental snapshot manifest stored in CAS
+    /// (invariant I4: attempt evidence only, never part of `ActionKey` or
+    /// `CanonicalActionResultManifest`).
+    incremental_snapshot: Option<ObjectId>,
     /// The retained authority names a finished, durably fenced attempt. Its
     /// generation/dispatch claim survive until a Retry is admitted or settled.
     retry_ready: bool,
@@ -1619,6 +1624,14 @@ impl LocalAttempt {
     #[must_use]
     pub fn action_key(&self) -> &TypedDigest {
         self.0.action_key()
+    }
+
+    /// Attach an already-captured quiescent portable incremental snapshot
+    /// manifest (`ObjectId` durably located in CAS) as auxiliary attempt
+    /// evidence (invariant I4: never affects `ActionKey` or canonical result
+    /// manifest identity).
+    pub fn attach_incremental_snapshot(&mut self, snapshot_manifest: ObjectId) {
+        self.0.incremental_snapshot = Some(snapshot_manifest);
     }
 
     /// Complete a local execution without a transport handoff.
@@ -1989,7 +2002,7 @@ impl ExecutionAttempt {
             observed_input_report: evidence_parts[1].clone(),
             raw_process_and_event_evidence: evidence_parts[2].clone(),
             provenance_receipt: evidence_parts[3].clone(),
-            incremental_snapshot: None,
+            incremental_snapshot: self.incremental_snapshot.clone(),
         };
         // Two passes: stamping fixes the manifest bytes, whose content id
         // the evidence bundle and the offer must then name.
@@ -2007,7 +2020,7 @@ impl ExecutionAttempt {
         let manifest_bytes = encode_manifest_v1(&stamped.manifest);
         let evidence_bytes = |manifest_id: &ObjectId| -> Result<Vec<u8>, String> {
             let bundle = evidence(manifest_id);
-            serde_json::to_vec(&serde_json::json!({
+            let mut value = serde_json::json!({
                 "kind": "rabs-attempt-evidence-bundle-v1",
                 "action_key": digest_key(&bundle.action_key),
                 "manifest": digest_key(&bundle.canonical_result_manifest_id.0),
@@ -2015,8 +2028,11 @@ impl ExecutionAttempt {
                 "observed_inputs": digest_key(&bundle.observed_input_report.0),
                 "process": digest_key(&bundle.raw_process_and_event_evidence.0),
                 "provenance": digest_key(&bundle.provenance_receipt.0),
-            }))
-            .map_err(|error| error.to_string())
+            });
+            if let Some(snapshot) = &bundle.incremental_snapshot {
+                value["incremental_snapshot"] = serde_json::json!(digest_key(&snapshot.0));
+            }
+            serde_json::to_vec(&value).map_err(|error| error.to_string())
         };
         let manifest_id =
             stage_metadata(&mut staged, manifest_bytes.clone(), ObjectClass::DepInfo)?;

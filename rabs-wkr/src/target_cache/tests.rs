@@ -3626,3 +3626,64 @@ fn live_warm_attempts_own_independent_source_inodes_and_publication_checks() {
     assert_eq!(state.reserved_bytes, 0);
     assert_eq!(state.reservations, 0);
 }
+
+#[test]
+fn portable_incremental_bundle_roundtrip_compat_refusal_and_quiescence() {
+    use rabs_protocol::incremental_snapshot::IncrementalCompatibilityClass;
+    use rabs_protocol::result_identity::{DigestAlgorithm, TypedDigest};
+
+    let class = |tc_tag: u8, profile: &str| IncrementalCompatibilityClass {
+        toolchain: TypedDigest {
+            algorithm: DigestAlgorithm::Sha256V1,
+            domain: "rabs.incremental-toolchain.v1",
+            bytes: [tc_tag; 32],
+        },
+        target: "x86_64-unknown-linux-gnu".to_owned(),
+        profile: profile.to_owned(),
+        projection_epoch: 1,
+        output_platform: TypedDigest {
+            algorithm: DigestAlgorithm::Sha256V1,
+            domain: "rabs.incremental-platform.v1",
+            bytes: [0x22; 32],
+        },
+        isolation_class: "linux-bwrap-v1".to_owned(),
+    };
+
+    let src = private_directory("rabs-wkr-portable-src-").unwrap();
+    let sess = src.path().join("crate_x-001/s-001");
+    fs::create_dir_all(&sess).unwrap();
+    let payload: Vec<u8> = (0..(192 * 1024))
+        .map(|i| ((i * 37 + 11) % 251) as u8)
+        .collect();
+    fs::write(sess.join("query-cache.bin"), &payload).unwrap();
+    fs::write(sess.join("dep-graph.bin"), &payload[..64 * 1024]).unwrap();
+
+    let c1 = class(1, "dev");
+    let bundle = export_portable_incremental_bundle(src.path(), c1.clone()).unwrap();
+    assert_eq!(bundle.files.len(), 2);
+    assert!(!bundle.chunk_blobs.is_empty());
+
+    // Exact compatibility class restores private writable files byte-identically.
+    let dst_parent = private_directory("rabs-wkr-portable-dst-").unwrap();
+    let dst = dst_parent.path().join("incremental");
+    let count = import_portable_incremental_bundle(&bundle, &c1, &dst).unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(
+        fs::read(dst.join("crate_x-001/s-001/query-cache.bin")).unwrap(),
+        payload
+    );
+
+    // Cross-toolchain and cross-profile import MUST fail closed.
+    let dst_bad_tc = dst_parent.path().join("bad-tc");
+    assert!(import_portable_incremental_bundle(&bundle, &class(2, "dev"), &dst_bad_tc).is_err());
+    assert!(!dst_bad_tc.exists());
+    let dst_bad_prof = dst_parent.path().join("bad-prof");
+    assert!(
+        import_portable_incremental_bundle(&bundle, &class(1, "release"), &dst_bad_prof).is_err()
+    );
+    assert!(!dst_bad_prof.exists());
+
+    // Non-quiescent `-working` session refuses export.
+    fs::create_dir_all(src.path().join("crate_x-001/s-002-working")).unwrap();
+    assert!(export_portable_incremental_bundle(src.path(), c1).is_err());
+}

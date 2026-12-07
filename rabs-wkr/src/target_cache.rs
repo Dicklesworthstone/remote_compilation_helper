@@ -1354,6 +1354,215 @@ fn hash_copy(
     Ok(hash.finalize().into())
 }
 
+/// One file's portable content-defined chunk references exported by a worker
+/// from a quiescent private incremental subtree (`M13` / `P003`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortableIncrementalFileEntry {
+    /// Normalized relative path inside the incremental directory.
+    pub rel_path: String,
+    /// Whole-file SHA-256 content digest.
+    pub whole_file_sha256: [u8; 32],
+    /// Logical byte length.
+    pub logical_len: usize,
+    /// Ordered `(offset, length, chunk_sha256)` references tiling `0..logical_len`.
+    pub chunks: Vec<(usize, usize, [u8; 32])>,
+}
+
+/// Portable chunked incremental bundle exchanged between `rabs-wkr` and
+/// coordinator CAS under exact P001 compatibility fencing (`M13`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortableIncrementalChunkBundle {
+    /// Chunking profile version used to cut chunks (`rabs_cas::chunking::PROFILE_V1`).
+    pub profile_version: u32,
+    /// Exact 6-dimension compatibility class (P001).
+    pub compatibility: rabs_protocol::incremental_snapshot::IncrementalCompatibilityClass,
+    /// Sorted file entries.
+    pub files: Vec<PortableIncrementalFileEntry>,
+    /// Content-addressed chunk payloads keyed by SHA-256 (deduplicated across files).
+    pub chunk_blobs: BTreeMap<[u8; 32], Vec<u8>>,
+}
+
+/// Export a quiescent private incremental directory on a worker into a
+/// content-defined chunked [`PortableIncrementalChunkBundle`] using
+/// [`rabs_cas::chunking::PROFILE_V1`]. Refuses active `*-working` directories,
+/// symlinks, and non-regular files.
+pub fn export_portable_incremental_bundle(
+    incremental_dir: &Path,
+    compatibility: rabs_protocol::incremental_snapshot::IncrementalCompatibilityClass,
+) -> io::Result<PortableIncrementalChunkBundle> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> io::Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                return Err(invalid("non-UTF-8 entry in worker incremental dir"));
+            };
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() {
+                return Err(invalid("symlink refused in worker incremental dir"));
+            }
+            if meta.is_dir() {
+                if name_str.ends_with("-working") {
+                    return Err(invalid(
+                        "non-quiescent rustc -working session directory refused",
+                    ));
+                }
+                walk(root, &path, out)?;
+            } else if meta.is_file() {
+                if name_str.ends_with(".lock") {
+                    let lock_file = OpenOptions::new().read(true).write(true).open(&path)?;
+                    if lock_file.try_lock().is_err() {
+                        return Err(invalid("actively locked rustc incremental session refused"));
+                    }
+                    let _ = lock_file.unlock();
+                    continue;
+                }
+                let rel = path
+                    .strip_prefix(root)
+                    .map_err(|_| invalid("path escaped incremental root"))?
+                    .to_str()
+                    .ok_or_else(|| invalid("non-UTF-8 relative incremental path"))?
+                    .to_owned();
+                out.push((rel, path));
+            } else {
+                return Err(invalid(
+                    "non-regular file refused in worker incremental dir",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    let mut discovered = Vec::new();
+    walk(incremental_dir, incremental_dir, &mut discovered)?;
+    discovered.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut files = Vec::with_capacity(discovered.len());
+    let mut chunk_blobs: BTreeMap<[u8; 32], Vec<u8>> = BTreeMap::new();
+    for (rel_path, full_path) in discovered {
+        let bytes = fs::read(&full_path)?;
+        let whole_file_sha256: [u8; 32] = Sha256::digest(&bytes).into();
+        let manifest = rabs_cas::chunking::chunk(&bytes, &rabs_cas::chunking::PROFILE_V1);
+        rabs_cas::chunking::validate_coverage(&manifest, bytes.len()).map_err(invalid)?;
+        let mut chunks = Vec::with_capacity(manifest.spans.len());
+        for span in manifest.spans {
+            let slice = &bytes[span.offset..span.offset + span.length];
+            let chunk_sha256: [u8; 32] = Sha256::digest(slice).into();
+            chunk_blobs
+                .entry(chunk_sha256)
+                .or_insert_with(|| slice.to_vec());
+            chunks.push((span.offset, span.length, chunk_sha256));
+        }
+        files.push(PortableIncrementalFileEntry {
+            rel_path,
+            whole_file_sha256,
+            logical_len: bytes.len(),
+            chunks,
+        });
+    }
+    Ok(PortableIncrementalChunkBundle {
+        profile_version: rabs_cas::chunking::PROFILE_V1.profile_version,
+        compatibility,
+        files,
+        chunk_blobs,
+    })
+}
+
+/// Import a [`PortableIncrementalChunkBundle`] into a fresh private writable
+/// directory on a worker after enforcing exact P001 compatibility equality via
+/// [`rabs_protocol::incremental_snapshot::select_snapshot`] and validating
+/// chunk coverage + whole-file SHA-256 digests (invariant I33: private files
+/// only, never writable hardlinks).
+pub fn import_portable_incremental_bundle(
+    bundle: &PortableIncrementalChunkBundle,
+    wanted: &rabs_protocol::incremental_snapshot::IncrementalCompatibilityClass,
+    destination: &Path,
+) -> io::Result<usize> {
+    if let rabs_protocol::incremental_snapshot::SnapshotSelection::Refused(dim) =
+        rabs_protocol::incremental_snapshot::select_snapshot(&bundle.compatibility, wanted)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("incompatible incremental snapshot class: {dim:?}"),
+        ));
+    }
+    if destination.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "portable incremental import destination must be fresh",
+        ));
+    }
+    let parent = destination
+        .parent()
+        .ok_or_else(|| invalid("import destination requires a parent directory"))?;
+    fs::create_dir_all(parent)?;
+    let staging = tempfile::Builder::new()
+        .prefix(".rabs-wkr-incr-")
+        .tempdir_in(parent)?;
+    let tree = staging.path().join("tree");
+    fs::create_dir(&tree)?;
+
+    for entry in &bundle.files {
+        if entry.rel_path.is_empty()
+            || entry.rel_path.starts_with('/')
+            || Path::new(&entry.rel_path)
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(invalid(
+                "unsafe relative path in portable incremental bundle",
+            ));
+        }
+        let spans: Vec<rabs_cas::chunking::ChunkSpan> = entry
+            .chunks
+            .iter()
+            .map(|&(offset, length, _)| rabs_cas::chunking::ChunkSpan { offset, length })
+            .collect();
+        rabs_cas::chunking::validate_coverage(
+            &rabs_cas::chunking::ChunkManifest {
+                profile_version: bundle.profile_version,
+                spans,
+            },
+            entry.logical_len,
+        )
+        .map_err(invalid)?;
+
+        let mut buf = Vec::with_capacity(entry.logical_len);
+        for &(_, length, chunk_sha) in &entry.chunks {
+            let chunk_bytes = bundle
+                .chunk_blobs
+                .get(&chunk_sha)
+                .ok_or_else(|| invalid("missing chunk blob in portable incremental bundle"))?;
+            if chunk_bytes.len() != length {
+                return Err(invalid(
+                    "chunk length mismatch in portable incremental bundle",
+                ));
+            }
+            let actual_chunk: [u8; 32] = Sha256::digest(chunk_bytes).into();
+            if actual_chunk != chunk_sha {
+                return Err(invalid(
+                    "chunk SHA-256 mismatch in portable incremental bundle",
+                ));
+            }
+            buf.extend_from_slice(chunk_bytes);
+        }
+        let actual_whole: [u8; 32] = Sha256::digest(&buf).into();
+        if actual_whole != entry.whole_file_sha256 {
+            return Err(invalid(
+                "whole-file SHA-256 mismatch in portable incremental bundle",
+            ));
+        }
+        let out_path = tree.join(&entry.rel_path);
+        if let Some(p) = out_path.parent() {
+            fs::create_dir_all(p)?;
+        }
+        fs::write(&out_path, &buf)?;
+    }
+    fs::rename(&tree, destination)?;
+    Ok(bundle.files.len())
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
 
