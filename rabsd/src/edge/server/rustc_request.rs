@@ -905,52 +905,33 @@ pub(super) fn decide(live: &LiveEdge, request: &Value) -> Decided {
                 }
                 _ => workspace_dependency_cache::plan_mixed_workspace_library(&plan),
             };
-            let candidate = match candidate {
-                Ok(candidate) => candidate,
-                Err(_) => continue,
-            };
-            if let Err(err) = paths.require_committed_dependency_library(&candidate, policy) {
-                eprintln!("[DIAG-COMMITTED] unit={unit} policy={policy:?} stage=require_committed_dependency_library err={err}");
+            let Ok(candidate) = candidate else { continue };
+            if paths
+                .require_committed_dependency_library(&candidate, policy)
+                .is_err()
+            {
                 continue;
             }
-            let committed = match live
-                .lane
-                .committed_inputs(paths, Arc::clone(&dependencies), policy)
-            {
-                Ok(committed) => committed,
-                Err(err) => {
-                    eprintln!(
-                        "[DIAG-COMMITTED] unit={unit} policy={policy:?} stage=committed_inputs err={err} dirs={:?}",
-                        key_directories
-                    );
-                    continue;
-                }
+            let Ok(committed) =
+                live.lane
+                    .committed_inputs(paths, Arc::clone(&dependencies), policy)
+            else {
+                continue;
             };
-            if let Err(err) = workspace_dependency_cache::remote_committed_dependency_shape(
+            if workspace_dependency_cache::remote_committed_dependency_shape(
                 &candidate,
                 policy,
                 &key_directories,
                 committed.dependencies(),
                 rabs_sandbox::layout::TOOLCHAIN,
-            ) {
-                eprintln!("[DIAG-COMMITTED] unit={unit} policy={policy:?} stage=shape err={err}");
+            )
+            .is_err()
+            {
                 continue;
             }
             plan = candidate;
             committed_workspace_inputs = Some(committed);
             break;
-        }
-        if plan.source_kind
-            == rabs_key::live_dependency::DependencySourceKind::WorkspaceExecutionOnly
-        {
-            eprintln!(
-                "[DIAG-COMMITTED] unit={unit} STAYED WorkspaceExecutionOnly crate_types={:?} emit={:?} passthrough={:?} externs={:?} dirs={:?}",
-                plan.invocation.crate_types,
-                plan.invocation.emit,
-                plan.invocation.passthrough,
-                plan.externs,
-                key_directories
-            );
         }
     }
     if !workspace_requested

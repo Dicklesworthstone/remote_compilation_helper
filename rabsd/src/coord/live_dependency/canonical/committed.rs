@@ -631,6 +631,29 @@ fn empty_metadata_observation(
     Ok(empty)
 }
 
+/// Cargo 1.100+ (PR #16262) backdates a freshly emitted `.rmeta` file's
+/// `mtime` to `invoked.timestamp` after `cargo check` completes a unit, which
+/// also advances `ctime` on the same private inode without changing its bytes,
+/// size, or link count. Only `OutputRole::ProvisionalMetadata` outputs may
+/// accept this post-install timestamp adjustment; `.rlib` archives, inode
+/// replacements, forward `mtime` advances, hard-link aliases, and post-capture
+/// changes remain strictly rejected.
+fn matches_installed_generation(
+    path: &Path,
+    role: OutputRole,
+    installed: FileSig,
+    observed: FileSig,
+) -> Result<bool, String> {
+    if installed == observed {
+        return Ok(true);
+    }
+    if role != OutputRole::ProvisionalMetadata || !installed.matches_backdated_metadata(observed) {
+        return Ok(false);
+    }
+    let metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+    Ok(metadata.is_file() && metadata.nlink() == 1 && FileSig::of(&metadata) == observed)
+}
+
 impl CanonicalPaths {
     /// Recheck every registered producer and terminal completion, including
     /// Cargo Fresh outputs and builds that do not retain a private target.
@@ -774,7 +797,14 @@ impl CanonicalPaths {
             let witness = registered.get(path).ok_or_else(|| {
                 CannotRetain("committed target export changed its original output path".into())
             })?;
-            if witness.generation != *generation {
+            if !matches_installed_generation(
+                path,
+                witness.dependency.role,
+                witness.generation,
+                *generation,
+            )
+            .map_err(CannotRetain)?
+            {
                 return Err(CannotRetain(
                     "committed target export lost its installed generation".into(),
                 ));
@@ -786,7 +816,14 @@ impl CanonicalPaths {
             let witness = terminals.current.get(path).ok_or_else(|| {
                 CannotRetain("terminal target export changed its original output path".into())
             })?;
-            if witness.generation != *generation {
+            if !matches_installed_generation(
+                path,
+                OutputRole::ProvisionalMetadata,
+                witness.generation,
+                *generation,
+            )
+            .map_err(CannotRetain)?
+            {
                 return Err(CannotRetain(
                     "terminal target export lost its installed generation".into(),
                 ));
@@ -1070,7 +1107,12 @@ impl CanonicalPaths {
                     .get(&path)
                     .ok_or("retained Rust candidate has no committed installation witness")?;
                 if witness.authority != authority
-                    || witness.generation != generation
+                    || !matches_installed_generation(
+                        &path,
+                        witness.dependency.role,
+                        witness.generation,
+                        generation,
+                    )?
                     || witness.dependency.object.0 != digest
                     || self.physical(Path::new(&witness.dependency.path))? != path
                 {
@@ -4098,5 +4140,207 @@ mod tests {
         );
         let metadata = known_installed_output(&path, &object_id(METADATA).unwrap()).unwrap();
         assert!(register(&paths, &fixture, &offer, &[metadata]).is_err());
+    }
+
+    #[test]
+    fn cargo_backdated_rmeta_keeps_committed_witness_while_refusing_forward_rlib_alias_and_replacement()
+     {
+        use std::fs::{File, FileTimes};
+        use std::time::Duration;
+
+        let set_mtime = |path: &Path, target: std::time::SystemTime| {
+            File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(FileTimes::new().set_modified(target))
+                .unwrap();
+        };
+
+        // 1. Producer .rmeta backdated by Cargo (PR #16262) on the same unaliased inode:
+        // admitted by both capture_committed_inputs and export_committed_outputs, while
+        // post-capture verify_original still requires exact FileSig equality.
+        let fixture = WorkspaceLineageFixture::new();
+        let offer = fixture.commit_metadata_leaf(
+            91,
+            &[(
+                "libupstream.rmeta",
+                OutputRole::ProvisionalMetadata,
+                METADATA,
+            )],
+        );
+        let original = paths();
+        let installed = install_bytes(&original, &offer, "libupstream.rmeta", METADATA);
+        let rmeta_path = installed.path.clone();
+        let installed_mtime = std::fs::symlink_metadata(&rmeta_path)
+            .unwrap()
+            .modified()
+            .unwrap();
+        register(&original, &fixture, &offer, &[installed]).unwrap();
+        set_mtime(
+            &rmeta_path,
+            installed_mtime
+                .checked_sub(Duration::from_secs(120))
+                .unwrap(),
+        );
+        let inputs = original
+            .capture_committed_inputs(
+                &fixture.coord,
+                observed(&original, false),
+                CommittedDependencyPolicy::WorkspaceMetadata,
+            )
+            .unwrap();
+        inputs.verify_original().unwrap();
+        let seeds = original
+            .export_committed_outputs(&fixture.coord, &|| false)
+            .unwrap();
+        assert_eq!(seeds.outputs.len(), 1);
+
+        // Further mtime shift AFTER capture must invalidate the retained consumer proof.
+        set_mtime(
+            &rmeta_path,
+            installed_mtime
+                .checked_sub(Duration::from_secs(180))
+                .unwrap(),
+        );
+        assert!(inputs.verify_original().is_err());
+
+        // 2. Forward mtime advance on .rmeta must be refused.
+        set_mtime(
+            &rmeta_path,
+            installed_mtime
+                .checked_add(Duration::from_secs(60))
+                .unwrap(),
+        );
+        assert!(
+            original
+                .capture_committed_inputs(
+                    &fixture.coord,
+                    observed(&original, false),
+                    CommittedDependencyPolicy::WorkspaceMetadata,
+                )
+                .is_err()
+        );
+        assert!(matches!(
+            original.export_committed_outputs(&fixture.coord, &|| false),
+            Err(CommittedOutputExportError::CannotRetain(_))
+        ));
+
+        // 3. Hard-link alias + backdated mtime (nlink > 1) must be refused.
+        set_mtime(
+            &rmeta_path,
+            installed_mtime
+                .checked_sub(Duration::from_secs(120))
+                .unwrap(),
+        );
+        let alias = original._owner.path().join("rmeta-hardlink-alias");
+        std::fs::hard_link(&rmeta_path, &alias).unwrap();
+        assert!(
+            original
+                .capture_committed_inputs(
+                    &fixture.coord,
+                    observed(&original, false),
+                    CommittedDependencyPolicy::WorkspaceMetadata,
+                )
+                .is_err()
+        );
+        assert!(matches!(
+            original.export_committed_outputs(&fixture.coord, &|| false),
+            Err(CommittedOutputExportError::CannotRetain(_))
+        ));
+        std::fs::remove_file(&alias).unwrap();
+
+        // 4. Replaced inode with identical bytes and backdated mtime must be refused.
+        let replacement = rmeta_path.with_file_name("replacement.tmp");
+        std::fs::write(&replacement, METADATA).unwrap();
+        set_mtime(
+            &replacement,
+            installed_mtime
+                .checked_sub(Duration::from_secs(120))
+                .unwrap(),
+        );
+        std::fs::rename(&replacement, &rmeta_path).unwrap();
+        assert!(
+            original
+                .capture_committed_inputs(
+                    &fixture.coord,
+                    observed(&original, false),
+                    CommittedDependencyPolicy::WorkspaceMetadata,
+                )
+                .is_err()
+        );
+
+        // 5. Terminal .rmeta backdated on the same unaliased inode exports cleanly.
+        let terminal_offer = terminal_offer(&fixture, 92, TerminalCompletionPolicy::Leaf, b"");
+        let terminal_paths = paths();
+        let terminal_installed =
+            install_bytes(&terminal_paths, &terminal_offer, "libupstream.rmeta", b"");
+        let terminal_path = terminal_installed.path.clone();
+        let terminal_mtime = std::fs::symlink_metadata(&terminal_path)
+            .unwrap()
+            .modified()
+            .unwrap();
+        register_terminal(
+            &terminal_paths,
+            &fixture,
+            &terminal_offer,
+            &[terminal_installed],
+            TerminalCompletionPolicy::Leaf,
+        )
+        .unwrap();
+        set_mtime(
+            &terminal_path,
+            terminal_mtime.checked_sub(Duration::from_secs(90)).unwrap(),
+        );
+        let terminal_seeds = terminal_paths
+            .export_committed_outputs(&fixture.coord, &|| false)
+            .unwrap();
+        assert_eq!(terminal_seeds.terminal_completions.len(), 1);
+
+        // 6. Backdated .rlib (Materializable) must remain strictly refused.
+        let archive_offer = fixture.commit_leaf(
+            93,
+            &[
+                (
+                    "libupstream.rmeta",
+                    OutputRole::ProvisionalMetadata,
+                    METADATA,
+                ),
+                ("libupstream.rlib", OutputRole::Materializable, ARCHIVE),
+            ],
+        );
+        let archive_paths = paths();
+        let archive_installed = [
+            install_bytes(
+                &archive_paths,
+                &archive_offer,
+                "libupstream.rmeta",
+                METADATA,
+            ),
+            install_bytes(&archive_paths, &archive_offer, "libupstream.rlib", ARCHIVE),
+        ];
+        let rlib_path = archive_installed[1].path.clone();
+        let rlib_mtime = std::fs::symlink_metadata(&rlib_path)
+            .unwrap()
+            .modified()
+            .unwrap();
+        register(&archive_paths, &fixture, &archive_offer, &archive_installed).unwrap();
+        set_mtime(
+            &rlib_path,
+            rlib_mtime.checked_sub(Duration::from_secs(90)).unwrap(),
+        );
+        assert!(
+            archive_paths
+                .capture_committed_inputs(
+                    &fixture.coord,
+                    observed(&archive_paths, true),
+                    CommittedDependencyPolicy::WorkspaceRlib,
+                )
+                .is_err()
+        );
+        assert!(matches!(
+            archive_paths.export_committed_outputs(&fixture.coord, &|| false),
+            Err(CommittedOutputExportError::CannotRetain(_))
+        ));
     }
 }

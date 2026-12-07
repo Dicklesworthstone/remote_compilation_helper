@@ -117,7 +117,10 @@ mod tests {
             vec!["--test", "--sysroot", "/toolchain"],
             vec!["--test", "--remap-path-prefix", "--sysroot=/alternate"],
         ] {
-            assert_eq!(rejection(&invocation("/toolchain/bin/rustc", &options)), None);
+            assert_eq!(
+                rejection(&invocation("/toolchain/bin/rustc", &options)),
+                None
+            );
         }
     }
 

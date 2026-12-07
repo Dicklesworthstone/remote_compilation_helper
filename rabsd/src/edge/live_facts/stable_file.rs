@@ -45,6 +45,24 @@ impl FileSig {
     pub const fn size(&self) -> u64 {
         self.size
     }
+
+    /// Whether `observed` is the same inode and byte length with `mtime`
+    /// shifted backward (or unchanged) and `ctime` non-decreasing.
+    ///
+    /// Cargo 1.100+ (PR #16262) backdates a freshly emitted `.rmeta` file's
+    /// `mtime` to `invoked.timestamp` after `cargo check` finishes a unit,
+    /// advancing `ctime` on the same private inode without replacing it or
+    /// changing its bytes. Callers must still verify `OutputRole::ProvisionalMetadata`,
+    /// `nlink == 1`, exact SHA-256 digest, and strict `FileSig` equality after
+    /// capture.
+    #[must_use]
+    pub const fn matches_backdated_metadata(self, observed: Self) -> bool {
+        self.dev == observed.dev
+            && self.ino == observed.ino
+            && self.size == observed.size
+            && observed.mtime_ns <= self.mtime_ns
+            && observed.ctime_ns >= self.ctime_ns
+    }
 }
 
 pub(super) fn lstat_regular(path: &Path) -> io::Result<FileSig> {
