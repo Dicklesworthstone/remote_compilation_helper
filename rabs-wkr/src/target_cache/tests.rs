@@ -3663,15 +3663,26 @@ fn portable_incremental_bundle_roundtrip_compat_refusal_and_quiescence() {
     assert_eq!(bundle.files.len(), 2);
     assert!(!bundle.chunk_blobs.is_empty());
 
-    // Exact compatibility class restores private writable files byte-identically.
+    // Exact compatibility class restores private writable files byte-identically (I33: nlink=1).
     let dst_parent = private_directory("rabs-wkr-portable-dst-").unwrap();
     let dst = dst_parent.path().join("incremental");
     let count = import_portable_incremental_bundle(&bundle, &c1, &dst).unwrap();
     assert_eq!(count, 2);
-    assert_eq!(
-        fs::read(dst.join("crate_x-001/s-001/query-cache.bin")).unwrap(),
-        payload
-    );
+    let restored_file = dst.join("crate_x-001/s-001/query-cache.bin");
+    assert_eq!(fs::read(&restored_file).unwrap(), payload);
+    assert_eq!(fs::symlink_metadata(&restored_file).unwrap().nlink(), 1);
+
+    // Duplicate rel_path inside a bundle MUST fail closed.
+    let mut dup_bundle = bundle.clone();
+    dup_bundle.files.push(bundle.files[0].clone());
+    let dst_dup = dst_parent.path().join("dup-path");
+    assert!(import_portable_incremental_bundle(&dup_bundle, &c1, &dst_dup).is_err());
+    assert!(!dst_dup.exists());
+
+    // Dangling symlink at destination MUST fail closed (never overwrite/follow).
+    let dst_symlink = dst_parent.path().join("dangling-link");
+    std::os::unix::fs::symlink(dst_parent.path().join("nonexistent"), &dst_symlink).unwrap();
+    assert!(import_portable_incremental_bundle(&bundle, &c1, &dst_symlink).is_err());
 
     // Cross-toolchain and cross-profile import MUST fail closed.
     let dst_bad_tc = dst_parent.path().join("bad-tc");
@@ -3682,6 +3693,23 @@ fn portable_incremental_bundle_roundtrip_compat_refusal_and_quiescence() {
         import_portable_incremental_bundle(&bundle, &class(1, "release"), &dst_bad_prof).is_err()
     );
     assert!(!dst_bad_prof.exists());
+
+    // Active `.lock` and `.tmp` files refuse export.
+    let tmp_dir = private_directory("rabs-wkr-portable-tmp-").unwrap();
+    fs::write(tmp_dir.path().join("partial.tmp"), b"in-progress").unwrap();
+    assert!(export_portable_incremental_bundle(tmp_dir.path(), c1.clone()).is_err());
+
+    let lock_dir = private_directory("rabs-wkr-portable-lock-").unwrap();
+    let lock_holder = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(lock_dir.path().join("s-001.lock"))
+        .unwrap();
+    lock_holder.try_lock().unwrap();
+    assert!(export_portable_incremental_bundle(lock_dir.path(), c1.clone()).is_err());
+    let _ = lock_holder.unlock();
 
     // Non-quiescent `-working` session refuses export.
     fs::create_dir_all(src.path().join("crate_x-001/s-002-working")).unwrap();

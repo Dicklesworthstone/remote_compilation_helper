@@ -18,7 +18,7 @@ use rabs_sandbox::canonical_namespace::{CanonicalNamespaceSpec, HostIsolationSup
 use rabs_sandbox::cargo_home::CargoHomeProjection;
 use rabs_sandbox::source_transfer::{MAX_SOURCE_BYTES, SourceManifest};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -1382,14 +1382,57 @@ pub struct PortableIncrementalChunkBundle {
     pub chunk_blobs: BTreeMap<[u8; 32], Vec<u8>>,
 }
 
+const MAX_PORTABLE_INCREMENTAL_FILES: usize = 16_384;
+const MAX_PORTABLE_INCREMENTAL_FILE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_PORTABLE_INCREMENTAL_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 /// Export a quiescent private incremental directory on a worker into a
 /// content-defined chunked [`PortableIncrementalChunkBundle`] using
 /// [`rabs_cas::chunking::PROFILE_V1`]. Refuses active `*-working` directories,
-/// symlinks, and non-regular files.
+/// actively held `*.lock` files, `*.tmp`/`*.part` staging files, symlinks,
+/// non-regular files, and files that mutate while being read.
 pub fn export_portable_incremental_bundle(
     incremental_dir: &Path,
     compatibility: rabs_protocol::incremental_snapshot::IncrementalCompatibilityClass,
 ) -> io::Result<PortableIncrementalChunkBundle> {
+    use std::os::unix::fs::MetadataExt;
+
+    fn read_quiescent_file(path: &Path) -> io::Result<Vec<u8>> {
+        let mut file = File::open(path)?;
+        let before = file.metadata()?;
+        if !before.is_file() {
+            return Err(invalid(
+                "non-regular file refused in worker incremental dir",
+            ));
+        }
+        if before.len() > MAX_PORTABLE_INCREMENTAL_FILE_BYTES {
+            return Err(invalid("worker incremental file exceeds max byte bound"));
+        }
+        let sig_before = (
+            before.dev(),
+            before.ino(),
+            before.len(),
+            before.mtime(),
+            before.mtime_nsec(),
+        );
+        let mut bytes = Vec::with_capacity(usize::try_from(before.len()).unwrap_or(0));
+        file.read_to_end(&mut bytes)?;
+        let after = file.metadata()?;
+        let sig_after = (
+            after.dev(),
+            after.ino(),
+            after.len(),
+            after.mtime(),
+            after.mtime_nsec(),
+        );
+        if sig_before != sig_after || bytes.len() as u64 != before.len() {
+            return Err(invalid(
+                "worker incremental file mutated during quiescent export",
+            ));
+        }
+        Ok(bytes)
+    }
+
     fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> io::Result<()> {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
@@ -1418,12 +1461,29 @@ pub fn export_portable_incremental_bundle(
                     let _ = lock_file.unlock();
                     continue;
                 }
+                if name_str.ends_with(".tmp") || name_str.ends_with(".part") {
+                    return Err(invalid(
+                        "temporary staging file refused in worker incremental dir",
+                    ));
+                }
+                if out.len() >= MAX_PORTABLE_INCREMENTAL_FILES {
+                    return Err(invalid("worker incremental dir exceeds max file count"));
+                }
                 let rel = path
                     .strip_prefix(root)
                     .map_err(|_| invalid("path escaped incremental root"))?
                     .to_str()
                     .ok_or_else(|| invalid("non-UTF-8 relative incremental path"))?
                     .to_owned();
+                if rel.is_empty()
+                    || rel.starts_with('/')
+                    || rel.contains('\0')
+                    || Path::new(&rel)
+                        .components()
+                        .any(|c| !matches!(c, std::path::Component::Normal(_)))
+                {
+                    return Err(invalid("unsafe relative path in worker incremental dir"));
+                }
                 out.push((rel, path));
             } else {
                 return Err(invalid(
@@ -1434,14 +1494,27 @@ pub fn export_portable_incremental_bundle(
         Ok(())
     }
 
+    let root_meta = fs::symlink_metadata(incremental_dir)?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(invalid(
+            "worker incremental export root must be a real directory",
+        ));
+    }
     let mut discovered = Vec::new();
     walk(incremental_dir, incremental_dir, &mut discovered)?;
     discovered.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut files = Vec::with_capacity(discovered.len());
     let mut chunk_blobs: BTreeMap<[u8; 32], Vec<u8>> = BTreeMap::new();
+    let mut total_bytes = 0_u64;
     for (rel_path, full_path) in discovered {
-        let bytes = fs::read(&full_path)?;
+        let bytes = read_quiescent_file(&full_path)?;
+        total_bytes = total_bytes
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| invalid("worker incremental export byte overflow"))?;
+        if total_bytes > MAX_PORTABLE_INCREMENTAL_TOTAL_BYTES {
+            return Err(invalid("worker incremental export exceeds max total bytes"));
+        }
         let whole_file_sha256: [u8; 32] = Sha256::digest(&bytes).into();
         let manifest = rabs_cas::chunking::chunk(&bytes, &rabs_cas::chunking::PROFILE_V1);
         rabs_cas::chunking::validate_coverage(&manifest, bytes.len()).map_err(invalid)?;
@@ -1479,6 +1552,8 @@ pub fn import_portable_incremental_bundle(
     wanted: &rabs_protocol::incremental_snapshot::IncrementalCompatibilityClass,
     destination: &Path,
 ) -> io::Result<usize> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
     if let rabs_protocol::incremental_snapshot::SnapshotSelection::Refused(dim) =
         rabs_protocol::incremental_snapshot::select_snapshot(&bundle.compatibility, wanted)
     {
@@ -1487,11 +1562,20 @@ pub fn import_portable_incremental_bundle(
             format!("incompatible incremental snapshot class: {dim:?}"),
         ));
     }
-    if destination.exists() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "portable incremental import destination must be fresh",
+    if !destination.is_absolute() {
+        return Err(invalid(
+            "portable incremental import destination must be absolute",
         ));
+    }
+    match fs::symlink_metadata(destination) {
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "portable incremental import destination must be fresh",
+            ));
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
     }
     let parent = destination
         .parent()
@@ -1503,9 +1587,17 @@ pub fn import_portable_incremental_bundle(
     let tree = staging.path().join("tree");
     fs::create_dir(&tree)?;
 
+    let mut seen_paths = BTreeSet::new();
+    let mut total_bytes = 0_u64;
+    if bundle.files.len() > MAX_PORTABLE_INCREMENTAL_FILES {
+        return Err(invalid(
+            "portable incremental bundle exceeds max file count",
+        ));
+    }
     for entry in &bundle.files {
         if entry.rel_path.is_empty()
             || entry.rel_path.starts_with('/')
+            || entry.rel_path.contains('\0')
             || Path::new(&entry.rel_path)
                 .components()
                 .any(|c| !matches!(c, std::path::Component::Normal(_)))
@@ -1513,6 +1605,19 @@ pub fn import_portable_incremental_bundle(
             return Err(invalid(
                 "unsafe relative path in portable incremental bundle",
             ));
+        }
+        if !seen_paths.insert(entry.rel_path.as_str()) {
+            return Err(invalid(
+                "duplicate file path in portable incremental bundle",
+            ));
+        }
+        total_bytes = total_bytes
+            .checked_add(entry.logical_len as u64)
+            .ok_or_else(|| invalid("portable incremental bundle byte overflow"))?;
+        if entry.logical_len as u64 > MAX_PORTABLE_INCREMENTAL_FILE_BYTES
+            || total_bytes > MAX_PORTABLE_INCREMENTAL_TOTAL_BYTES
+        {
+            return Err(invalid("portable incremental bundle exceeds size bound"));
         }
         let spans: Vec<rabs_cas::chunking::ChunkSpan> = entry
             .chunks
@@ -1557,9 +1662,35 @@ pub fn import_portable_incremental_bundle(
         if let Some(p) = out_path.parent() {
             fs::create_dir_all(p)?;
         }
-        fs::write(&out_path, &buf)?;
+        let mut out_file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&out_path)?;
+        out_file.write_all(&buf)?;
+        drop(out_file);
+        fs::set_permissions(&out_path, fs::Permissions::from_mode(0o600))?;
+        let out_meta = fs::symlink_metadata(&out_path)?;
+        if !out_meta.is_file() || out_meta.nlink() != 1 {
+            return Err(invalid(
+                "I33 violation: imported incremental file must be private nlink=1",
+            ));
+        }
     }
-    fs::rename(&tree, destination)?;
+    let sibling_stage = parent.join(format!(
+        ".rabs-wkr-incr-pub-{}-{}",
+        std::process::id(),
+        staging
+            .path()
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("stage")
+    ));
+    fs::rename(&tree, &sibling_stage)?;
+    if let Err(err) = rabs_cas::materialization::publish_new_directory(&sibling_stage, destination)
+    {
+        let _ = fs::remove_dir_all(&sibling_stage);
+        return Err(err);
+    }
     Ok(bundle.files.len())
 }
 
