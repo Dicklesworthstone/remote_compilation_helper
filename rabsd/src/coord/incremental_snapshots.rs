@@ -1948,9 +1948,10 @@ mod tests {
 
     #[test]
     fn custom_domains_dangling_symlink_refusal_and_i4_evidence_invariance() {
+        use crate::coord::live::CommitRefusal;
+        use rabs_cas::manifest_codec::encode_manifest_v1;
         use rabs_cas::publication::{OfferPreparedActionResult, OfferRefusal};
         use rabs_cas::test_support::{sample_evidence, sample_offer};
-        use rabs_protocol::result_identity::encode_manifest_v1;
 
         let (_cas_dir, coord) = boot_coord();
         let mut mgr = IncrementalSnapshotCoordinator::new(Arc::clone(&coord), 4);
@@ -2106,9 +2107,11 @@ mod tests {
         assert!(
             matches!(
                 err,
-                OfferRefusal::IncompleteObjectClosure { .. }
-                    | OfferRefusal::UnknownLease
-                    | OfferRefusal::DescriptorMismatch
+                CommitRefusal::Offer(
+                    OfferRefusal::IncompleteObjectClosure { .. }
+                        | OfferRefusal::UnknownLease
+                        | OfferRefusal::DescriptorMismatch
+                )
             ),
             "unexpected refusal variant: {err:?}"
         );
