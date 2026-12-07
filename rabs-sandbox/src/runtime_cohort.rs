@@ -1143,8 +1143,18 @@ mod linux {
                     WaitId::Pid(Pid::from_child(&owner.child)),
                     WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
                 ) {
-                    Ok(Some(_)) if stdout_eof && stderr_eof => return Ok(()),
-                    Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                    Ok(Some(_)) => {
+                        if !stdout_eof {
+                            stdout_eof = read_probe_lane(&mut stdout, &mut output)?;
+                        }
+                        if !stderr_eof {
+                            stderr_eof = read_probe_lane(&mut stderr, &mut errors)?;
+                        }
+                        if stdout_eof && stderr_eof {
+                            return Ok(());
+                        }
+                    }
+                    Ok(None) | Err(rustix::io::Errno::INTR) => {}
                     Err(error) => {
                         // An external reaper can invalidate numeric signal
                         // ownership. Refuse and close our nonblocking pipes.
@@ -1176,8 +1186,11 @@ mod linux {
         })
     }
 
-    fn capture_probe(command: &mut Command, budget: Duration) -> io::Result<Output> {
-        let started = Instant::now();
+    fn verified_gnu_timeout(budget: Duration) -> io::Result<&'static str> {
+        static VERIFIED_WATCHDOG: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+        if let Some(&cached) = VERIFIED_WATCHDOG.get() {
+            return Ok(cached);
+        }
         let watchdog = if Path::new("/usr/bin/gnutimeout").try_exists()? {
             "/usr/bin/gnutimeout"
         } else {
@@ -1200,6 +1213,13 @@ mod linux {
                 "ELF runtime probes require GNU Coreutils timeout (gnutimeout or timeout)",
             ));
         }
+        let _ = VERIFIED_WATCHDOG.set(watchdog);
+        Ok(watchdog)
+    }
+
+    fn capture_probe(command: &mut Command, budget: Duration) -> io::Result<Output> {
+        let started = Instant::now();
+        let watchdog = verified_gnu_timeout(budget)?;
         let remaining = budget.saturating_sub(started.elapsed());
         if remaining.is_zero() {
             return Err(io::Error::new(
@@ -1225,7 +1245,19 @@ mod linux {
         if let Some(directory) = command.get_current_dir() {
             watched.current_dir(directory);
         }
-        capture_probe_process(&mut watched, remaining)
+        let output = capture_probe_process(&mut watched, remaining)?;
+        // If GNU timeout itself won the deadline race by a sub-millisecond
+        // margin and killed the child right at `remaining`, surface the exact
+        // `TimedOut` error instead of returning `Ok(Output { status: 124|137 })`.
+        if matches!(output.status.code(), Some(124 | 137))
+            && started.elapsed() >= budget.saturating_sub(Duration::from_millis(100))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "ELF loader probe exceeded its deadline",
+            ));
+        }
+        Ok(output)
     }
 
     fn ldd_bash_interpreter(program: &Path) -> io::Result<Option<&'static str>> {

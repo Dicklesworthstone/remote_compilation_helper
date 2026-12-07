@@ -13029,3 +13029,191 @@ pub fn configured_lint(project_marker: u32) -> u32 { project_marker }
     assert!(output.contains("clippy::disallowed_names"), "{output}");
     assert_lint_run(&events, "cold");
 }
+
+/// Narrowly admitted `CargoWholeCommandBounded` result caching (Plan §159 / M9):
+/// proves positive cross-worktree hit (zero Cargo/rustc execution + exact
+/// replayed diagnostics), source-edit invalidation miss + refresh, and strict
+/// execution-only refusal for unclosed build scripts and non-check commands.
+#[test]
+#[ignore = "requires real bubblewrap namespaces, native toolchain and RABS_CANONICAL_TEST_WRAPPER"]
+fn canonical_whole_command_bounded_cache_hit_source_edit_miss_and_unclosed_refusal() {
+    let (owner, mut profile) = native_fixture();
+    let first = owner.path().join("source-a");
+    let second = owner.path().join("source-b");
+    let initial_lib = concat!(
+        "#[warn(dead_code)]\n",
+        "fn wcc_warning_marker_v1() -> u32 { 1 }\n",
+        "pub fn answer() -> u32 { canonical_dep::answer() }\n",
+    );
+    write(&first, "src/lib.rs", initial_lib);
+    write(&second, "src/lib.rs", initial_lib);
+
+    profile["command"] = json!("check");
+    profile["selection"] = json!({"lib": true});
+    profile["whole_command_cache"] = json!({
+        "runtime_epoch": "native-wcc-v1",
+        "max_output_bytes": 134_217_728,
+        "max_entries": 8,
+    });
+
+    // 1. Cold miss on `source-a`: executes Cargo check and publishes verified CAS result.
+    let (code, events1, out1) = run(owner.path(), 1100, &profile);
+    assert_eq!(code, 0, "cold whole-command check failed: {out1}");
+    assert!(
+        out1.contains("wcc_warning_marker_v1"),
+        "expected compiler diagnostic in cold output: {out1}"
+    );
+    let started1 = events1
+        .iter()
+        .find(|e| e["kind"] == "canonical-compilation-started")
+        .expect("missing started event on miss");
+    assert_eq!(started1["whole_command_cache"], "miss", "{events1:?}");
+    assert_eq!(
+        started1["action_class"], "cargo-whole-command-bounded",
+        "{events1:?}"
+    );
+    assert_eq!(started1["cargo_executed"], true, "{events1:?}");
+    let key1 = started1["whole_command_action_key"]
+        .as_str()
+        .expect("missing action key")
+        .to_owned();
+    let pub1 = events1
+        .iter()
+        .find(|e| e["kind"] == "canonical-whole-command-cache-published")
+        .expect("expected whole-command publish event");
+    assert_eq!(pub1["action_key"], key1);
+    assert!(
+        pub1["output_files"].as_u64().unwrap_or(0) > 0,
+        "published result must capture verified target outputs: {pub1:?}"
+    );
+
+    // 2. Positive cache hit on relocated `source-b` (identical source bytes):
+    //    ZERO Cargo/rustc execution and exact diagnostic replay!
+    profile["source_root"] = json!(&second);
+    let (code, events2, out2) = run(owner.path(), 1101, &profile);
+    assert_eq!(code, 0, "whole-command cache hit failed: {out2}");
+    assert!(
+        out2.contains("wcc_warning_marker_v1"),
+        "cache hit must replay exact compiler warning: {out2}"
+    );
+    let started2 = events2
+        .iter()
+        .find(|e| e["kind"] == "canonical-compilation-started")
+        .expect("missing started event on hit");
+    assert_eq!(started2["whole_command_cache"], "hit", "{events2:?}");
+    assert_eq!(started2["cargo_executed"], false, "{events2:?}");
+    assert_eq!(started2["whole_command_action_key"], key1);
+    let hit2 = events2
+        .iter()
+        .find(|e| e["kind"] == "canonical-whole-command-cache-hit")
+        .expect("expected whole-command hit event");
+    assert_eq!(hit2["action_key"], key1);
+    assert_eq!(hit2["cargo_executed"], false);
+    assert!(
+        decisions(&events2, "execute").is_empty() && decisions(&events2, "hit").is_empty(),
+        "whole-command hit must not invoke rustc wrapper: {events2:?}"
+    );
+
+    // 3. Source-edit invalidation miss -> fresh check -> new key -> subsequent hit.
+    let edited_lib = concat!(
+        "#[warn(dead_code)]\n",
+        "fn wcc_warning_marker_v2() -> u32 { 2 }\n",
+        "pub fn answer() -> u32 { canonical_dep::answer() + 1 }\n",
+    );
+    write(&second, "src/lib.rs", edited_lib);
+    let (code, events3, out3) = run(owner.path(), 1102, &profile);
+    assert_eq!(code, 0, "edited source check failed: {out3}");
+    assert!(out3.contains("wcc_warning_marker_v2"), "{out3}");
+    assert!(!out3.contains("wcc_warning_marker_v1"), "{out3}");
+    let started3 = events3
+        .iter()
+        .find(|e| e["kind"] == "canonical-compilation-started")
+        .expect("missing started event on edited miss");
+    assert_eq!(started3["whole_command_cache"], "miss", "{events3:?}");
+    assert_eq!(started3["cargo_executed"], true, "{events3:?}");
+    let key2 = started3["whole_command_action_key"]
+        .as_str()
+        .expect("missing edited key")
+        .to_owned();
+    assert_ne!(key1, key2, "source edit must change whole-command key");
+    assert!(
+        events3
+            .iter()
+            .any(|e| e["kind"] == "canonical-whole-command-cache-published"
+                && e["action_key"] == key2),
+        "edited check must publish new result: {events3:?}"
+    );
+
+    let (code, events4, out4) = run(owner.path(), 1103, &profile);
+    assert_eq!(code, 0, "{out4}");
+    assert!(out4.contains("wcc_warning_marker_v2"), "{out4}");
+    let hit4 = events4
+        .iter()
+        .find(|e| e["kind"] == "canonical-whole-command-cache-hit")
+        .expect("expected cache hit after source edit");
+    assert_eq!(hit4["action_key"], key2);
+    assert_eq!(hit4["cargo_executed"], false);
+
+    // 4. Unclosed side-effect refusal: active build script stays strictly execution-only!
+    write(
+        &second,
+        "optional-build/build.rs",
+        r#"fn main() {
+    println!("cargo::warning=WCC_UNCLOSED_BUILD_SCRIPT_RAN");
+    println!("cargo::rerun-if-changed=build.rs");
+}
+"#,
+    );
+    profile["selection"] = json!({"lib": true, "features": ["optional_build"]});
+    for number in [1104, 1105] {
+        let (code, events, out) = run(owner.path(), number, &profile);
+        assert_eq!(code, 0, "build-script check failed: {out}");
+        assert!(
+            out.contains("WCC_UNCLOSED_BUILD_SCRIPT_RAN"),
+            "refused build-script command must execute every time: {out}"
+        );
+        let started = events
+            .iter()
+            .find(|e| e["kind"] == "canonical-compilation-started")
+            .expect("missing started event");
+        assert_eq!(started["whole_command_cache"], "refused", "{events:?}");
+        assert_eq!(
+            started["whole_command_cache_refusal"], "unclosed_project_executors",
+            "{events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(
+                e["kind"].as_str(),
+                Some(
+                    "canonical-whole-command-cache-hit" | "canonical-whole-command-cache-published"
+                )
+            )),
+            "unclosed build script must never hit or publish whole-command cache: {events:?}"
+        );
+    }
+
+    // 5. Non-metadata-check command (`build`) stays strictly execution-only!
+    profile["command"] = json!("build");
+    profile["selection"] = json!({"lib": true});
+    let (code, events_build, out_build) = run(owner.path(), 1106, &profile);
+    assert_eq!(code, 0, "build with wcc enabled failed: {out_build}");
+    let started_build = events_build
+        .iter()
+        .find(|e| e["kind"] == "canonical-compilation-started")
+        .expect("missing started event on build");
+    assert_eq!(
+        started_build["whole_command_cache"], "refused",
+        "{events_build:?}"
+    );
+    assert_eq!(
+        started_build["whole_command_cache_refusal"], "command_not_closed_metadata_check",
+        "{events_build:?}"
+    );
+    assert!(
+        !events_build.iter().any(|e| matches!(
+            e["kind"].as_str(),
+            Some("canonical-whole-command-cache-hit" | "canonical-whole-command-cache-published")
+        )),
+        "cargo build must never hit or publish whole-command cache: {events_build:?}"
+    );
+}

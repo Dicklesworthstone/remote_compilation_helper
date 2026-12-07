@@ -20,6 +20,7 @@ pub mod remote_service;
 pub(crate) mod remote_toolchains;
 pub mod service;
 mod target_state;
+mod whole_command_cache;
 pub(crate) use target_state::RestoredTargetProvenance;
 
 use super::live::{CoordLive, cluster_id};
@@ -67,7 +68,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::{
     DirBuilderExt, FileExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
@@ -79,6 +80,10 @@ use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use target_state::{TargetCacheConfig, TargetState};
+use whole_command_cache::{
+    MAX_WHOLE_COMMAND_TRANSCRIPT_BYTES, WholeCommandAdmission, WholeCommandCacheConfig,
+    WholeCommandContext,
+};
 
 const PROFILE_VERSION: &str = "canonical-compile-local-v1";
 const CARGO: &str = "/__rabs/toolchain/bin/cargo";
@@ -207,6 +212,11 @@ struct Profile {
     /// Private Cargo freshness across invocations. The operator must advance
     /// the epoch when host tools/libraries visible through /usr change.
     target_cache: Option<TargetCacheConfig>,
+    /// Narrowly admitted `CargoWholeCommandBounded` result cache for closed
+    /// read-only metadata/check commands with verified output closure and zero
+    /// unclosed side effects. Unclosed commands stay strictly execution-only.
+    #[serde(default)]
+    whole_command_cache: Option<WholeCommandCacheConfig>,
 }
 
 fn project_environment<'de, D>(deserializer: D) -> Result<BTreeMap<String, String>, D::Error>
@@ -389,6 +399,7 @@ pub(super) struct SharedRuntime {
     root_sequence: Arc<AtomicU64>,
     jobs_per_root: u32,
     target_cache_lock: Arc<Mutex<()>>,
+    whole_command_cache_lock: Arc<Mutex<()>>,
     toolchains: ToolchainPool,
     build_identity: String,
     release_mode: ReleaseAuthorizationMode,
@@ -430,7 +441,7 @@ fn acquire_target_cache_lock<'a>(
 
 fn next_root_tick(sequence: &AtomicU64) -> io::Result<u64> {
     sequence
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
             value.checked_add(1)
         })
         .map(|previous| previous + 1)
@@ -550,6 +561,7 @@ impl SharedRuntime {
             root_sequence: Arc::new(AtomicU64::new(0)),
             jobs_per_root,
             target_cache_lock: Arc::new(Mutex::new(())),
+            whole_command_cache_lock: Arc::new(Mutex::new(())),
             toolchains,
             build_identity,
             release_mode,
@@ -944,6 +956,40 @@ impl<'a> OperationOutput<'a> {
         }
     }
 
+    fn replay_bytes(&mut self, out_bytes: &[u8], err_bytes: &[u8]) -> io::Result<()> {
+        let bytes = (out_bytes.len() as u64)
+            .checked_add(err_bytes.len() as u64)
+            .ok_or_else(|| invalid("canonical diagnostic length overflow"))?;
+        self.reserve(bytes)?;
+        match self {
+            Self::Inherit { stdout, stderr } => {
+                stdout.write_all(out_bytes)?;
+                stderr.write_all(err_bytes)?;
+                stdout.flush()?;
+                stderr.flush()
+            }
+            Self::Captured { stdout, stderr, .. } => {
+                stdout.write_all(out_bytes)?;
+                stderr.write_all(err_bytes)?;
+                stdout.flush()?;
+                stderr.flush()
+            }
+        }
+    }
+
+    fn cargo_output_capturing(&self, directory: PathBuf, max_bytes: u64) -> CargoOutput {
+        let maximum = match self {
+            Self::Inherit { .. } => max_bytes,
+            Self::Captured {
+                maximum,
+                used,
+                cargo_maximum,
+                ..
+            } => max_bytes.min((*cargo_maximum).min(maximum.saturating_sub(*used))),
+        };
+        CargoOutput::Capture { directory, maximum }
+    }
+
     fn cargo_output(&self, directory: PathBuf, inherit_stdin: bool) -> io::Result<CargoOutput> {
         Ok(match self {
             Self::Inherit { .. } => CargoOutput::Inherit { inherit_stdin },
@@ -1006,6 +1052,9 @@ impl Profile {
             "timeout_seconds must be between 1 and 7200",
         )?;
         if let Some(cache) = &self.target_cache {
+            cache.validate()?;
+        }
+        if let Some(cache) = &self.whole_command_cache {
             cache.validate()?;
         }
         self.compilation_args()?;
@@ -2212,7 +2261,48 @@ fn run_operation_owned(
             (real.into(), program.clone()),
         ]);
     }
-    let mut private_target_state = if profile.target_cache.is_some() {
+    let wrapper_sha256: Option<[u8; 32]> =
+        if profile.target_cache.is_some() || profile.whole_command_cache.is_some() {
+            let (_, wrapper_bytes) = read_stable(&control.join("rabs-wrap"), 128 * 1024 * 1024)?;
+            Some(Sha256::digest(&wrapper_bytes).into())
+        } else {
+            None
+        };
+    let whole_command_admission = if let Some(wc_config) = &profile.whole_command_cache {
+        Some(whole_command_cache::evaluate_admission(
+            &WholeCommandContext {
+                command: profile.command,
+                request: &request,
+                full_source: source.manifest().digest(),
+                projection: cargo_projection.as_ref(),
+                spec: &spec,
+                support: &support,
+                program: profile.program(),
+                args: &compilation_args,
+                build_identity: &build_identity,
+                wrapper: wrapper_sha256.expect("wrapper digest computed for whole_command_cache"),
+                closed_dependency_execution: graph.requires_closed_dependency_execution(),
+                contains_doctests: graph.contains_doctests(),
+                inherits_stdin: profile.inherits_stdin()?,
+                has_captured_stdin: captured_stdin.is_some(),
+                has_native_tools: native_archive.is_some() || !native_compilers.is_empty(),
+                authenticated_edge_pin,
+            },
+            wc_config,
+        )?)
+    } else {
+        None
+    };
+    let whole_command_admitted = matches!(
+        whole_command_admission,
+        Some(WholeCommandAdmission::Admitted { .. })
+    );
+    if whole_command_admitted {
+        // Keep `target_root` empty on an admitted whole-command miss so the
+        // captured output tree contains only this exact command's outputs.
+        target_reuse_enabled = false;
+    }
+    let mut private_target_state = if target_reuse_enabled && profile.target_cache.is_some() {
         "cold"
     } else {
         "disabled"
@@ -2225,7 +2315,6 @@ fn run_operation_owned(
                 .map(|runtime| acquire_target_cache_lock(&runtime.target_cache_lock, &cancelled))
                 .transpose()?;
             preparation.checkpoint()?;
-            let (_, wrapper) = read_stable(&control.join("rabs-wrap"), 128 * 1024 * 1024)?;
             let key = TargetReuseContext {
                 request: &request,
                 workspace: workspace_manifest,
@@ -2236,7 +2325,7 @@ fn run_operation_owned(
                 program: profile.program(),
                 args: &compilation_args,
                 build_identity: &build_identity,
-                wrapper: Sha256::digest(&wrapper).into(),
+                wrapper: wrapper_sha256.expect("wrapper digest computed for target_cache"),
                 closed_dependency_execution: graph.requires_closed_dependency_execution(),
                 authenticated_edge_pin,
             }
@@ -2287,7 +2376,7 @@ fn run_operation_owned(
     // receives only the completely selected target's retained inode capability.
     let paths = retain_paths(vec![
         ("/__rabs/workspace".into(), workspace),
-        ("/__rabs/cargo-home".into(), cargo_root),
+        ("/__rabs/cargo-home".into(), cargo_root.clone()),
         ("/__rabs/toolchain".into(), toolchain),
         (TARGET.into(), target_root.clone()),
         ("/__rabs/home".into(), home_root.clone()),
@@ -2340,6 +2429,111 @@ fn run_operation_owned(
                     .with_release_authorization(build_identity, release_mode),
             )
         }
+    };
+    let workspace_library_cache = match &shared {
+        Some(runtime) => runtime.remote_workers_configured(),
+        None => RemoteDependencies::canonical_environment_configured()?,
+    };
+    let cache_scope = if workspace_library_cache {
+        "external-dependency-and-remote-workspace-library-cache"
+    } else {
+        "external-dependency-metadata-and-worker-rlib"
+    };
+    if let Some(WholeCommandAdmission::Admitted {
+        ref action_key_hex,
+        max_output_bytes,
+        ..
+    }) = whole_command_admission
+    {
+        let hit = {
+            let _wc_guard = shared
+                .as_ref()
+                .map(|runtime| {
+                    acquire_target_cache_lock(&runtime.whole_command_cache_lock, &cancelled)
+                })
+                .transpose()?;
+            preparation.checkpoint()?;
+            whole_command_cache::lookup_verified_hit(
+                &state_root,
+                &coord,
+                action_key_hex,
+                max_output_bytes,
+                None,
+            )?
+        };
+        if let Some(hit) = hit {
+            preparation.checkpoint()?;
+            if let Some(retained) = &retained_toolchain {
+                retained.image().verify_retained_generation(cancelled)?;
+            }
+            paths.verify_captured_toolchain(&cancelled)?;
+            output.event(json!({
+                "kind":"canonical-compilation-started",
+                "version":PROFILE_VERSION,
+                "command":profile.command.as_str(),
+                "namespace":"canonical",
+                "cache_scope":cache_scope,
+                "private_target_state":private_target_state,
+                "restored_committed_outputs":0,
+                "test_execution":false,
+                "test_result_cache":false,
+                "run_execution":false,
+                "benchmark_execution":false,
+                "program_result_cache":false,
+                "benchmark_result_cache":false,
+                "lint_execution":false,
+                "lint_result_cache":false,
+                "workspace_cache":workspace_library_cache,
+                "workspace_library_cache":workspace_library_cache,
+                "workspace_binary_cache":false,
+                "whole_command_cache":"hit",
+                "action_class":"cargo-whole-command-bounded",
+                "whole_command_action_key":hit.action_key_hex,
+                "cargo_executed":false,
+                "source_sha256":request["source_manifest"]["manifest_sha256"],
+                "selected_units":graph.units,
+                "selected_packages":graph.packages,
+                "selected_roots":graph.roots,
+                "shared_coordinator":shared.is_some()
+            }))?;
+            output.replay_bytes(&hit.stdout, &hit.stderr)?;
+            output.event(json!({
+                "kind":"canonical-whole-command-cache-hit",
+                "version":PROFILE_VERSION,
+                "action_class":"cargo-whole-command-bounded",
+                "action_key":hit.action_key_hex,
+                "manifest_object":hit.manifest_object_hex,
+                "cargo_executed":false,
+                "output_files":hit.output_file_count,
+                "output_bytes":hit.total_output_bytes,
+                "stdout_bytes":hit.stdout.len(),
+                "stderr_bytes":hit.stderr.len()
+            }))?;
+            let clean_receipt = ShutdownReceipt {
+                subsystems: Vec::new(),
+                boot_ms: 0,
+                shutdown_ms: 0,
+                recovered_from_unclean: false,
+                leaked_obligations: 0,
+            };
+            output.line(&clean_receipt.to_json_line())?;
+            return Ok(OperationOutcome {
+                termination: ChildTermination::Exited(0),
+                retained_target: None,
+                provenance: OperationProvenance {
+                    _source: source,
+                    paths,
+                    coord,
+                },
+            });
+        }
+    }
+    let cargo_home_baseline = if whole_command_admitted {
+        Some(whole_command_cache::snapshot_cargo_home_entries(
+            &cargo_root,
+        )?)
+    } else {
+        None
     };
     // The edge must drain before target capture, but current producer standing
     // must still be checked after that potentially lengthy copy. Give the
@@ -2414,18 +2608,8 @@ fn run_operation_owned(
         }
         None => 0,
     };
-    let workspace_library_cache = match &shared {
-        Some(runtime) => runtime.remote_workers_configured(),
-        None => RemoteDependencies::canonical_environment_configured()?,
-    };
-    let cache_scope = if workspace_library_cache {
-        "external-dependency-and-remote-workspace-library-cache"
-    } else {
-        "external-dependency-metadata-and-worker-rlib"
-    };
     preparation.checkpoint()?;
-    output.event(
-        json!({"kind":"canonical-compilation-started", "version":PROFILE_VERSION,
+    let mut started_event = json!({"kind":"canonical-compilation-started", "version":PROFILE_VERSION,
         "command":profile.command.as_str(), "namespace":"canonical",
         "cache_scope":cache_scope,
         "private_target_state":private_target_state,
@@ -2442,12 +2626,38 @@ fn run_operation_owned(
         "workspace_binary_cache":false,
         "source_sha256":request["source_manifest"]["manifest_sha256"],
         "selected_units":graph.units, "selected_packages":graph.packages,
-        "selected_roots":graph.roots, "shared_coordinator":shared.is_some()}),
-    )?;
-    let cargo_output = output.cargo_output(
-        owner.path().join("compilation-drain"),
-        profile.inherits_stdin()?,
-    )?;
+        "selected_roots":graph.roots, "shared_coordinator":shared.is_some()});
+    if let Some(admission) = &whole_command_admission {
+        match admission {
+            WholeCommandAdmission::Admitted { action_key_hex, .. } => {
+                started_event["whole_command_cache"] = json!("miss");
+                started_event["action_class"] = json!("cargo-whole-command-bounded");
+                started_event["whole_command_action_key"] = json!(action_key_hex);
+                started_event["cargo_executed"] = json!(true);
+            }
+            WholeCommandAdmission::Refused {
+                reason_code,
+                detail,
+            } => {
+                started_event["whole_command_cache"] = json!("refused");
+                started_event["whole_command_cache_refusal"] = json!(reason_code);
+                started_event["whole_command_cache_detail"] = json!(detail);
+                started_event["cargo_executed"] = json!(true);
+            }
+        }
+    }
+    output.event(started_event)?;
+    let cargo_output = if whole_command_admitted {
+        output.cargo_output_capturing(
+            owner.path().join("compilation-drain"),
+            MAX_WHOLE_COMMAND_TRANSCRIPT_BYTES,
+        )
+    } else {
+        output.cargo_output(
+            owner.path().join("compilation-drain"),
+            profile.inherits_stdin()?,
+        )?
+    };
     let streamed = matches!(&cargo_output, CargoOutput::Stream { .. });
     let result = execute_controlled(
         &spec,
@@ -2577,6 +2787,73 @@ fn run_operation_owned(
         // The rename's fsync can block too. Producer checks use the original
         // registered identities, not the now-moved target's physical paths.
         paths.verify_completed_producers(&coord, &cancelled)?;
+        if compiled.status.success()
+            && let Some(WholeCommandAdmission::Admitted {
+                ref action_key_hex,
+                max_output_bytes,
+                max_entries,
+                ..
+            }) = whole_command_admission
+            && let Some(baseline) = &cargo_home_baseline
+        {
+            let mut stdout_bytes = Vec::new();
+            compiled
+                .stdout
+                .reader()?
+                .take(MAX_WHOLE_COMMAND_TRANSCRIPT_BYTES.saturating_add(1))
+                .read_to_end(&mut stdout_bytes)?;
+            let mut stderr_bytes = Vec::new();
+            compiled
+                .stderr
+                .reader()?
+                .take(MAX_WHOLE_COMMAND_TRANSCRIPT_BYTES.saturating_add(1))
+                .read_to_end(&mut stderr_bytes)?;
+            let publish_outcome = {
+                let _wc_guard = shared
+                    .as_ref()
+                    .map(|runtime| {
+                        acquire_target_cache_lock(&runtime.whole_command_cache_lock, &cancelled)
+                    })
+                    .transpose()?;
+                preparation.checkpoint()?;
+                whole_command_cache::publish_verified_result(
+                    &state_root,
+                    &coord,
+                    action_key_hex,
+                    max_output_bytes,
+                    max_entries,
+                    &target_root,
+                    &cargo_root,
+                    baseline,
+                    &stdout_bytes,
+                    &stderr_bytes,
+                )
+            };
+            match publish_outcome {
+                Ok(published) => {
+                    output.event(json!({
+                        "kind":"canonical-whole-command-cache-published",
+                        "version":PROFILE_VERSION,
+                        "action_class":"cargo-whole-command-bounded",
+                        "action_key":published.action_key_hex,
+                        "manifest_object":published.manifest_object_hex,
+                        "output_files":published.output_file_count,
+                        "output_bytes":published.total_output_bytes,
+                        "stdout_bytes":published.stdout_bytes,
+                        "stderr_bytes":published.stderr_bytes
+                    }))?;
+                }
+                Err(reason) => {
+                    output.event(json!({
+                        "kind":"canonical-whole-command-cache-refused",
+                        "version":PROFILE_VERSION,
+                        "action_class":"cargo-whole-command-bounded",
+                        "action_key":action_key_hex,
+                        "reason":reason
+                    }))?;
+                }
+            }
+        }
         Ok((compiled, delivered))
     })();
     let coordinator_shutdown = standalone_coordinator

@@ -130,6 +130,7 @@ impl RemoteOperationSettings {
             timeout_seconds: self.timeout_seconds,
             env: self.env.clone(),
             target_cache: None,
+            whole_command_cache: None,
         }
     }
 }
@@ -526,6 +527,7 @@ mod tests {
             "toolchain_backing",
             "remote_workers",
             "target_cache",
+            "whole_command_cache",
             "authenticated_edge_pin",
             "program",
             "args",
