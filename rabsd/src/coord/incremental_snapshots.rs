@@ -1950,8 +1950,11 @@ mod tests {
     fn custom_domains_dangling_symlink_refusal_and_i4_evidence_invariance() {
         use crate::coord::live::CommitRefusal;
         use rabs_cas::manifest_codec::encode_manifest_v1;
-        use rabs_cas::publication::{OfferPreparedActionResult, OfferRefusal};
-        use rabs_cas::test_support::{sample_evidence, sample_offer};
+        use rabs_cas::publication::{OfferPreparedActionResult, OfferRefusal, PublicationOutcome};
+        use rabs_cas::test_support::{
+            install_admission_world, install_offer_closure, offer_under, sample_evidence,
+            sample_expected_descriptor,
+        };
 
         let (_cas_dir, coord) = boot_coord();
         let mut mgr = IncrementalSnapshotCoordinator::new(Arc::clone(&coord), 4);
@@ -2018,9 +2021,11 @@ mod tests {
 
         // 3. Invariant I4: attaching an incremental snapshot manifest to
         //    `AttemptEvidenceBundle.incremental_snapshot` MUST NOT alter
-        //    `ActionKey` or `CanonicalActionResultManifest`, and an unstored
-        //    snapshot MUST be refused by publication closure verification.
-        let base = sample_offer();
+        //    `ActionKey` or `CanonicalActionResultManifest`, an unstored
+        //    snapshot MUST be refused with `IncompleteObjectClosure`, and a
+        //    real captured snapshot MUST commit cleanly under the active authority!
+        let held = coord.authority().expect("active boot authority");
+        let base = offer_under(&held);
         let declared: Vec<_> = base
             .manifest
             .logical_outputs
@@ -2068,25 +2073,27 @@ mod tests {
             Some(cap.manifest_object_id.clone())
         );
 
-        // Closure check: captured snapshot manifest is durably located in CAS,
-        // and an offer citing a missing snapshot digest MUST fail closed.
         let cas = coord.live_cas().unwrap();
         {
-            let store = cas.store().lock().unwrap();
+            let mut store = cas.store().lock().unwrap();
             assert!(
                 store
                     .object_durably_located(&cap.manifest_object_id.0)
                     .unwrap(),
                 "captured snapshot manifest must be durably located in CAS"
             );
+            install_admission_world(&mut *store, &held);
+            install_offer_closure(&mut *store, &offer_without);
         }
+
+        // Missing snapshot object MUST fail closed with IncompleteObjectClosure!
         let missing_snap = ObjectId(TypedDigest {
             algorithm: DigestAlgorithm::Sha256V1,
             domain: "rabs.object.sha256.v1",
             bytes: [0xde; 32],
         });
         let mut ev_missing = sample_evidence(&base.manifest_id);
-        ev_missing.incremental_snapshot = Some(missing_snap);
+        ev_missing.incremental_snapshot = Some(missing_snap.clone());
         let offer_missing = OfferPreparedActionResult::build(
             base.authority,
             base.manifest,
@@ -2099,22 +2106,25 @@ mod tests {
         )
         .unwrap();
         let err = coord
-            .commit_offer(
-                &offer_missing,
-                &offer_missing.manifest.canonical_descriptor_digest,
-            )
+            .commit_offer(&offer_missing, &sample_expected_descriptor())
             .expect_err("offer with missing snapshot object must fail closed");
-        assert!(
-            matches!(
-                err,
-                CommitRefusal::Offer(
-                    OfferRefusal::IncompleteObjectClosure { .. }
-                        | OfferRefusal::UnknownLease
-                        | OfferRefusal::DescriptorMismatch
-                )
-            ),
-            "unexpected refusal variant: {err:?}"
+        assert_eq!(
+            err,
+            CommitRefusal::Offer(OfferRefusal::IncompleteObjectClosure {
+                missing: digest_key(&missing_snap.0),
+            })
         );
+
+        // Real durably-captured incremental snapshot commits cleanly with identical manifest ID!
+        let outcome = coord
+            .commit_offer(&offer_with, &sample_expected_descriptor())
+            .expect("offer referencing durably captured incremental snapshot must commit");
+        match outcome {
+            PublicationOutcome::Committed(rec) => {
+                assert_eq!(rec.canonical_result_manifest_id, offer_without.manifest_id);
+            }
+            other => panic!("expected Committed outcome, got {other:?}"),
+        }
     }
 
     fn write_ping_pong_workspace(root: &Path, branch_tag: u32, tweak: u32) {
@@ -2191,6 +2201,20 @@ mod tests {
         );
     }
 
+    fn find_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                find_files_recursive(&path, out);
+            } else if path.is_file() {
+                out.push(path);
+            }
+        }
+    }
+
     fn run_cargo_mode(subcmd: &str, ws: &Path, target_dir: &Path) -> (u64, TypedDigest) {
         let started = Instant::now();
         let out = Command::new("cargo")
@@ -2198,6 +2222,11 @@ mod tests {
             .current_dir(ws)
             .env("CARGO_TARGET_DIR", target_dir)
             .env("CARGO_INCREMENTAL", "1")
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -2209,26 +2238,31 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        // Hash produced libcore_gen artifact (.rmeta for check, .rlib or .rmeta for build)
-        // so we verify cross-worker bit-for-bit parity.
-        let deps = target_dir.join("debug/deps");
-        let preferred_ext = if subcmd == "build" { ".rlib" } else { ".rmeta" };
-        let mut candidates: Vec<PathBuf> = fs::read_dir(&deps)
-            .unwrap()
-            .filter_map(|e| e.ok().map(|e| e.path()))
+        // Hash produced libcore_gen `.rmeta` (supports both classic
+        // `debug/deps/` and Cargo 1.100+ `debug/build/<crate>/<unit>/out/`
+        // layouts; falls back to `.rlib` if `.rmeta` is absent) so we verify
+        // cross-worker bit-for-bit parity.
+        let mut all_files = Vec::new();
+        find_files_recursive(&target_dir.join("debug"), &mut all_files);
+        let mut candidates: Vec<PathBuf> = all_files
+            .into_iter()
             .filter(|p| {
                 p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                    n.starts_with("libcore_gen-")
-                        && (n.ends_with(preferred_ext) || n.ends_with(".rmeta"))
+                    n.starts_with("libcore_gen-") && (n.ends_with(".rmeta") || n.ends_with(".rlib"))
                 })
             })
             .collect();
         candidates.sort();
         let artifact_path = candidates
             .iter()
-            .find(|p| p.to_str().is_some_and(|s| s.ends_with(preferred_ext)))
+            .find(|p| p.to_str().is_some_and(|s| s.ends_with(".rmeta")))
             .or_else(|| candidates.first())
-            .expect("expected libcore_gen artifact output");
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected libcore_gen artifact under {}",
+                    target_dir.join("debug").display()
+                )
+            });
         let artifact_bytes = fs::read(artifact_path).unwrap();
         assert!(
             !artifact_bytes.is_empty(),
@@ -2409,16 +2443,20 @@ mod tests {
                  snap_total_ms={snap_total_ms} worker_b_ms={worker_b_ms} \
                  speedup_vs_stock_permille={} meets_3x_stock={} \
                  speedup_vs_exact_permille={} meets_3x_exact={} \
-                 cap_a_logical={} cap_a_new={} cap_a_dedup={} \
-                 cap_b_logical={} cap_b_new={} cap_b_dedup={} \
+                 cap_a_files={} cap_a_chunks={} cap_a_logical={} cap_a_new={} cap_a_dedup={} \
+                 cap_b_files={} cap_b_chunks={} cap_b_logical={} cap_b_new={} cap_b_dedup={} \
                  fastcdc_dedup_permille={} restored_bytes={total_restored_bytes}",
                 report_vs_stock.speedup_permille,
                 report_vs_stock.meets_three_x_target,
                 report_vs_exact.speedup_permille,
                 report_vs_exact.meets_three_x_target,
+                cap_a.file_count,
+                cap_a.chunk_count,
                 cap_a.logical_bytes,
                 cap_a.newly_stored_chunk_bytes,
                 cap_a.deduped_chunk_bytes,
+                cap_b.file_count,
+                cap_b.chunk_count,
                 cap_b.logical_bytes,
                 cap_b.newly_stored_chunk_bytes,
                 cap_b.deduped_chunk_bytes,
