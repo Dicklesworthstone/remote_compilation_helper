@@ -5808,7 +5808,25 @@ fn assert_closed_workspace_leaf_evidence(root: &Path, key: &str, executions: usi
         rabsd::janitor::store::mount_and_reconcile(&root.join("state/canonical-compile-v1/cas"))
             .unwrap();
     let mut store = cas.store().lock().unwrap();
-    assert!(store.published_manifest_key_str(key).unwrap().is_some());
+    let published = store.published_manifest_key_str(key).unwrap();
+    if published.is_none() {
+        let all_published = store
+            .query(
+                "SELECT action_key, result_kind FROM action_publications ORDER BY action_key",
+                &[],
+            )
+            .unwrap();
+        let receipts = store
+            .query(
+                "SELECT kind, subject, decision FROM decision_receipts ORDER BY subject, kind, seq",
+                &[],
+            )
+            .unwrap();
+        panic!(
+            "expected published manifest for key={key} class={class} executions={executions}; \
+             action_publications={all_published:?}; decision_receipts={receipts:?}"
+        );
+    }
     assert!(store.has_serving_state_key(key).unwrap());
     assert!(store.has_evidence_key(key).unwrap());
     assert_eq!(
@@ -13080,7 +13098,9 @@ fn canonical_whole_command_bounded_cache_hit_source_edit_miss_and_unclosed_refus
     let pub1 = events1
         .iter()
         .find(|e| e["kind"] == "canonical-whole-command-cache-published")
-        .expect("expected whole-command publish event");
+        .unwrap_or_else(|| {
+            panic!("expected whole-command publish event; events={events1:?}\nout={out1}")
+        });
     assert_eq!(pub1["action_key"], key1);
     assert!(
         pub1["output_files"].as_u64().unwrap_or(0) > 0,

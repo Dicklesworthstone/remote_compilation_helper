@@ -199,8 +199,15 @@ pub type ToolchainCloner = fn(&File, &File, &Path) -> bool;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 // A disappearing waiter must not leave admitted preparation without a bound.
-// This is the service's deadline, independent of each caller's shorter wait.
+// Floor at WARMUP_TIMEOUT so a shorter caller wait does not truncate shared
+// preparation, while honoring an explicit longer caller timeout up to a finite
+// service ceiling.
 const WARMUP_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_WARMUP_TIMEOUT: Duration = Duration::from_secs(1800);
+
+fn warmup_budget(timeout: Duration) -> Duration {
+    timeout.clamp(WARMUP_TIMEOUT, MAX_WARMUP_TIMEOUT)
+}
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
@@ -414,6 +421,7 @@ impl ToolchainPool {
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or_else(|| invalid("toolchain acquisition deadline overflow"))?;
+        let warmup_timeout = warmup_budget(timeout);
         loop {
             self.checkpoint(deadline, &cancelled)?;
             self.parent.verify()?;
@@ -431,7 +439,7 @@ impl ToolchainPool {
                 })?;
                 cache
                     .poll(source.to_path_buf(), move |stopped| {
-                        let deadline = Instant::now() + WARMUP_TIMEOUT;
+                        let deadline = Instant::now() + warmup_timeout;
                         let cancelled =
                             || stopped.load(Ordering::Acquire) || Instant::now() >= deadline;
                         if cancelled() {
@@ -1553,5 +1561,18 @@ mod tests {
         assert_eq!(finish(&mut cache, "another").generation, 3);
         assert!(Arc::ptr_eq(&current, &finish(&mut cache, "compiler")));
         assert_eq!(cache.entries.len(), 2);
+    }
+
+    #[test]
+    fn warmup_budget_clamps_short_and_excessive_caller_timeouts() {
+        assert_eq!(warmup_budget(Duration::ZERO), WARMUP_TIMEOUT);
+        assert_eq!(warmup_budget(Duration::from_secs(5)), WARMUP_TIMEOUT);
+        assert_eq!(warmup_budget(WARMUP_TIMEOUT), WARMUP_TIMEOUT);
+        assert_eq!(
+            warmup_budget(Duration::from_secs(600)),
+            Duration::from_secs(600)
+        );
+        assert_eq!(warmup_budget(MAX_WARMUP_TIMEOUT), MAX_WARMUP_TIMEOUT);
+        assert_eq!(warmup_budget(Duration::from_secs(7200)), MAX_WARMUP_TIMEOUT);
     }
 }

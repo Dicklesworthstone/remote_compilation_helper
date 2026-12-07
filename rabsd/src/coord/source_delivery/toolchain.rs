@@ -317,9 +317,10 @@ impl ToolchainUpload {
                 let next = offset + page.len();
                 let encoded = EncodedWorkerFrame::new(&frame)?;
                 let bytes = encoded.encoded_len();
+                let max_window =
+                    (MAX_TOOLCHAIN_FILE_PAGE_BYTES + 1).min(pipeline::MAX_IN_FLIGHT_BYTES);
                 require(
-                    bytes <= MAX_TOOLCHAIN_FILE_PAGE_BYTES + 1
-                        && bytes <= pipeline::MAX_IN_FLIGHT_BYTES,
+                    bytes <= max_window,
                     "toolchain file manifest exceeds its encoded byte window",
                 )?;
                 if pending_bytes > pipeline::MAX_IN_FLIGHT_BYTES - bytes {

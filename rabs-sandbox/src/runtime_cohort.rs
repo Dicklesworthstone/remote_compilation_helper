@@ -1245,12 +1245,15 @@ mod linux {
         if let Some(directory) = command.get_current_dir() {
             watched.current_dir(directory);
         }
+        let probe_started = Instant::now();
         let output = capture_probe_process(&mut watched, remaining)?;
         // If GNU timeout itself won the deadline race by a sub-millisecond
         // margin and killed the child right at `remaining`, surface the exact
         // `TimedOut` error instead of returning `Ok(Output { status: 124|137 })`.
+        let min_timeout_elapsed =
+            remaining.saturating_sub(Duration::from_millis(50).min(remaining / 4));
         if matches!(output.status.code(), Some(124 | 137))
-            && started.elapsed() >= budget.saturating_sub(Duration::from_millis(100))
+            && probe_started.elapsed() >= min_timeout_elapsed
         {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,

@@ -583,13 +583,17 @@ fn report_session_result(stream: &mut UnixStream, result: io::Result<()>) -> io:
         {
             // Only the owner can produce this acknowledgment, after join.
             // A partial write, crash or unresolved cleanup cannot produce it.
-            wire::send(
+            // Preserve ClientDrained as the session outcome even when the
+            // receipt succeeds or the peer already closed its read end, so
+            // Session::join still emits canonical-service-session-error.
+            let _ = wire::send(
                 stream,
                 Kind::Cancelled,
                 &[],
                 Instant::now() + HANDSHAKE_BUDGET,
                 &AtomicBool::new(false),
-            )
+            );
+            Err(error)
         }
         Err(error) => {
             failed(stream, &error.to_string());
@@ -1655,7 +1659,31 @@ mod tests {
             finished.load(Ordering::Acquire),
             "client returned before the operation joined"
         );
-        relay.join().unwrap().unwrap();
+        let drained = relay.join().unwrap().unwrap_err();
+        assert!(
+            drained
+                .get_ref()
+                .is_some_and(|inner| inner.is::<ClientDrained>()),
+            "expected ClientDrained session outcome, got: {drained}"
+        );
+
+        let (client, mut server) = UnixStream::pair().unwrap();
+        wire::configure(&server).unwrap();
+        drop(client);
+        let broken = report_session_result(
+            &mut server,
+            Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                ClientDrained,
+            )),
+        )
+        .unwrap_err();
+        assert!(
+            broken
+                .get_ref()
+                .is_some_and(|inner| inner.is::<ClientDrained>()),
+            "abrupt disconnect must still report ClientDrained, got: {broken}"
+        );
 
         let (mut client, _unresponsive_server) = UnixStream::pair().unwrap();
         wire::configure(&client).unwrap();

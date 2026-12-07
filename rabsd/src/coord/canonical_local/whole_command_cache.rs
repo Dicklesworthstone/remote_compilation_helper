@@ -37,10 +37,10 @@ use rabs_sandbox::cargo_home::CargoHomeProjection;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -277,6 +277,12 @@ pub(super) fn evaluate_admission(
             ),
         });
     }
+    if has_unclosed_output_flag(ctx.args) {
+        return Ok(WholeCommandAdmission::Refused {
+            reason_code: "unclosed_output_flag",
+            detail: "arguments redirecting Cargo outputs (--target-dir, --build-dir, --artifact-dir, --out-dir, --timings) remain execution-only".to_owned(),
+        });
+    }
 
     // 3. Refuse any unclosed project executors (build scripts, proc macros) or doctests.
     if ctx.closed_dependency_execution {
@@ -349,6 +355,43 @@ pub(super) fn evaluate_admission(
             });
         }
     }
+    if !ctx
+        .spec
+        .rw_binds
+        .iter()
+        .any(|bind| bind.visible == Path::new(TARGET))
+    {
+        return Ok(WholeCommandAdmission::Refused {
+            reason_code: "missing_canonical_target_bind",
+            detail: format!("required canonical target bind {TARGET} is absent"),
+        });
+    }
+    let mut target_dir_entries = ctx
+        .spec
+        .env
+        .iter()
+        .filter(|(key, _)| key == "CARGO_TARGET_DIR");
+    let has_exact_target_dir = target_dir_entries.clone().next().is_some()
+        && target_dir_entries.all(|(_, value)| value == TARGET);
+    if !has_exact_target_dir {
+        return Ok(WholeCommandAdmission::Refused {
+            reason_code: "unclosed_target_dir_env",
+            detail: format!("CARGO_TARGET_DIR must equal {TARGET}"),
+        });
+    }
+    if ctx.spec.env.iter().any(|(key, _)| {
+        matches!(
+            key.as_str(),
+            "CARGO_BUILD_TARGET_DIR" | "CARGO_BUILD_BUILD_DIR" | "CARGO_ARTIFACT_DIR"
+        )
+    }) {
+        return Ok(WholeCommandAdmission::Refused {
+            reason_code: "unclosed_output_env",
+            detail:
+                "environment variables redirecting Cargo output directories remain execution-only"
+                    .to_owned(),
+        });
+    }
 
     let Some(toolchain) = super::super::worker_delivery::toolchain_identity(ctx.request)? else {
         return Ok(WholeCommandAdmission::Refused {
@@ -411,51 +454,152 @@ pub(super) fn evaluate_admission(
     })
 }
 
-/// Snapshot existing entries inside `cargo_root` before Cargo runs so we can
-/// detect any unexpected side effect outside Cargo's lock/breaker metadata.
-pub(super) fn snapshot_cargo_home_entries(cargo_root: &Path) -> io::Result<BTreeSet<String>> {
-    let mut entries = BTreeSet::new();
-    for entry in fs::read_dir(cargo_root)? {
-        let entry = entry?;
-        if let Some(name) = entry.file_name().to_str() {
-            entries.insert(name.to_owned());
-        }
-    }
-    Ok(entries)
+const MAX_CARGO_HOME_BASELINE_ENTRIES: usize = 65_536;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CargoHomeEntryMeta {
+    Dir {
+        dev: u64,
+        ino: u64,
+    },
+    File {
+        len: u64,
+        mode: u32,
+        dev: u64,
+        ino: u64,
+        mtime: i64,
+        mtime_nsec: i64,
+        ctime: i64,
+        ctime_nsec: i64,
+    },
 }
 
-/// Verify that Cargo did not create any unexpected side-effect files or
-/// symlinks inside `cargo_root`. Only benign Cargo lock/breaker files
-/// (`.package-cache`, `.package-cache-mutate`, `.rabs-breaker`) may appear.
-fn verify_cargo_home_side_effects(
-    cargo_root: &Path,
-    baseline: &BTreeSet<String>,
+/// Recursive pre-execution baseline of `cargo_root` used to verify that Cargo
+/// neither mutated/deleted any projected file nor created any side effect
+/// outside Cargo's benign top-level lock/cache/breaker files.
+#[derive(Debug)]
+pub(super) struct CargoHomeBaseline {
+    entries: BTreeMap<String, CargoHomeEntryMeta>,
+}
+
+fn is_benign_top_level_cargo_home_file(rel_path: &str) -> bool {
+    matches!(
+        rel_path,
+        ".package-cache"
+            | ".package-cache-mutate"
+            | ".global-cache"
+            | ".global-cache-wal"
+            | ".global-cache-shm"
+            | ".global-cache-journal"
+            | "CACHEDIR.TAG"
+            | ".rabs-breaker"
+            | ".rabs-breaker.lock"
+    )
+}
+
+fn walk_cargo_home_tree(
+    root: &Path,
+    dir: &Path,
+    out: &mut BTreeMap<String, CargoHomeEntryMeta>,
+    allow_benign_skip: bool,
 ) -> Result<(), String> {
-    let entries = fs::read_dir(cargo_root).map_err(|err| format!("read cargo_home: {err}"))?;
+    let entries = fs::read_dir(dir).map_err(|err| format!("read cargo_home: {err}"))?;
     for entry in entries {
         let entry = entry.map_err(|err| format!("cargo_home entry: {err}"))?;
-        let name = entry
-            .file_name()
+        let path = entry.path();
+        let rel = path
+            .strip_prefix(root)
+            .map_err(|_| "cargo_home entry escaped root".to_owned())?
             .to_str()
-            .ok_or_else(|| "non-UTF-8 file created inside cargo_home".to_owned())?
+            .ok_or_else(|| "non-UTF-8 file inside cargo_home".to_owned())?
             .to_owned();
-        if baseline.contains(&name) {
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|err| format!("lstat cargo_home entry {rel}: {err}"))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("symlink refused inside cargo_home: '{rel}'"));
+        }
+        if allow_benign_skip && is_benign_top_level_cargo_home_file(&rel) {
+            if !meta.is_file() {
+                return Err(format!(
+                    "unexpected non-regular benign cargo_home entry '{rel}'"
+                ));
+            }
             continue;
         }
-        let meta = fs::symlink_metadata(entry.path())
-            .map_err(|err| format!("lstat cargo_home entry {name}: {err}"))?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
+        if out.len() >= MAX_CARGO_HOME_BASELINE_ENTRIES {
             return Err(format!(
-                "unexpected non-regular side effect '{name}' created in cargo_home"
+                "cargo_home exceeds entry verification bound ({MAX_CARGO_HOME_BASELINE_ENTRIES})"
             ));
         }
-        let allowed_new = matches!(
-            name.as_str(),
-            ".package-cache" | ".package-cache-mutate" | ".rabs-breaker"
-        );
-        if !allowed_new {
+        if meta.is_dir() {
+            out.insert(
+                rel,
+                CargoHomeEntryMeta::Dir {
+                    dev: meta.dev(),
+                    ino: meta.ino(),
+                },
+            );
+            walk_cargo_home_tree(root, &path, out, false)?;
+        } else if meta.is_file() {
+            out.insert(
+                rel,
+                CargoHomeEntryMeta::File {
+                    len: meta.len(),
+                    mode: meta.mode(),
+                    dev: meta.dev(),
+                    ino: meta.ino(),
+                    mtime: meta.mtime(),
+                    mtime_nsec: meta.mtime_nsec(),
+                    ctime: meta.ctime(),
+                    ctime_nsec: meta.ctime_nsec(),
+                },
+            );
+        } else {
             return Err(format!(
-                "unexpected side-effect file '{name}' created in cargo_home"
+                "unexpected non-regular side effect '{rel}' inside cargo_home"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Snapshot existing entries inside `cargo_root` recursively before Cargo runs
+/// so we can detect any unexpected creation, deletion, or mutation outside
+/// Cargo's top-level lock/breaker metadata.
+pub(super) fn snapshot_cargo_home_entries(cargo_root: &Path) -> io::Result<CargoHomeBaseline> {
+    let mut entries = BTreeMap::new();
+    walk_cargo_home_tree(cargo_root, cargo_root, &mut entries, true).map_err(io::Error::other)?;
+    Ok(CargoHomeBaseline { entries })
+}
+
+/// Verify recursively that Cargo did not create, delete, or mutate any entry
+/// inside `cargo_root` outside benign top-level regular lock/breaker files
+/// (`.package-cache`, `.package-cache-mutate`, `.rabs-breaker`).
+fn verify_cargo_home_side_effects(
+    cargo_root: &Path,
+    baseline: &CargoHomeBaseline,
+) -> Result<(), String> {
+    let mut after = BTreeMap::new();
+    walk_cargo_home_tree(cargo_root, cargo_root, &mut after, true)?;
+    for (rel, after_meta) in &after {
+        match baseline.entries.get(rel) {
+            None => {
+                return Err(format!(
+                    "unexpected side-effect entry '{rel}' created in cargo_home"
+                ));
+            }
+            Some(before_meta) if before_meta != after_meta => {
+                return Err(format!(
+                    "existing cargo_home entry '{rel}' was mutated during command execution"
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    for rel in baseline.entries.keys() {
+        if !after.contains_key(rel) {
+            return Err(format!(
+                "existing cargo_home entry '{rel}' was removed during command execution"
             ));
         }
     }
@@ -472,12 +616,19 @@ pub(super) fn lookup_verified_hit(
     max_output_bytes: u64,
     materialize_into: Option<&Path>,
 ) -> io::Result<Option<WholeCommandCacheHit>> {
+    if !is_valid_sha256_hex(action_key_hex) {
+        return Ok(None);
+    }
     let Some(cas) = coord.live_cas() else {
         return Ok(None);
     };
     let cache_dir = state_root.join(WHOLE_COMMAND_CACHE_DIR);
     match fs::symlink_metadata(&cache_dir) {
-        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {
+            if private_directory(&cache_dir).is_err() {
+                return Ok(None);
+            }
+        }
         Ok(_) => return Ok(None),
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
@@ -522,6 +673,7 @@ pub(super) fn lookup_verified_hit(
         || manifest.stderr_len > MAX_WHOLE_COMMAND_TRANSCRIPT_BYTES
         || manifest.output_files.len() > MAX_WHOLE_COMMAND_FILES
         || manifest.total_output_bytes > max_output_bytes
+        || manifest.total_output_bytes != index.total_output_bytes
     {
         return Ok(None);
     }
@@ -556,18 +708,19 @@ pub(super) fn lookup_verified_hit(
             return Ok(None);
         }
 
-        let mut seen_paths = BTreeSet::new();
+        let mut prev_path: Option<&str> = None;
         let mut verified_total = 0_u64;
         let mut verified_digests: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         let mut verified_sizes: BTreeMap<String, u64> = BTreeMap::new();
         for file in &manifest.output_files {
             if !is_safe_relative_path(&file.rel_path)
-                || !seen_paths.insert(file.rel_path.as_str())
+                || prev_path.is_some_and(|prev| prev >= file.rel_path.as_str())
                 || file.mode & !0o777 != 0
                 || file.size > MAX_WHOLE_COMMAND_SINGLE_FILE_BYTES
             {
                 return Ok(None);
             }
+            prev_path = Some(file.rel_path.as_str());
             let Some(next_total) = verified_total.checked_add(file.size) else {
                 return Ok(None);
             };
@@ -631,10 +784,13 @@ pub(super) fn publish_verified_result(
     max_entries: usize,
     target_root: &Path,
     cargo_root: &Path,
-    cargo_home_baseline: &BTreeSet<String>,
+    cargo_home_baseline: &CargoHomeBaseline,
     stdout_bytes: &[u8],
     stderr_bytes: &[u8],
 ) -> Result<PublishedWholeCommandResult, String> {
+    if !is_valid_sha256_hex(action_key_hex) {
+        return Err("invalid whole-command action key".to_owned());
+    }
     verify_cargo_home_side_effects(cargo_root, cargo_home_baseline)?;
     if stdout_bytes.len() as u64 > MAX_WHOLE_COMMAND_TRANSCRIPT_BYTES
         || stderr_bytes.len() as u64 > MAX_WHOLE_COMMAND_TRANSCRIPT_BYTES
@@ -738,7 +894,7 @@ pub(super) fn publish_verified_result(
             .map_err(|err| format!("pin whole-command result: {err:?}"))?;
     }
 
-    let publish_index = (|| -> Result<(), String> {
+    let publish_index = (|| -> Result<(PathBuf, Option<u128>), String> {
         let cache_dir = state_root.join(WHOLE_COMMAND_CACHE_DIR);
         match fs::symlink_metadata(&cache_dir) {
             Ok(_) => private_directory(&cache_dir).map_err(|err| err.to_string())?,
@@ -754,8 +910,6 @@ pub(super) fn publish_verified_result(
             .and_then(|(_, raw)| serde_json::from_slice::<WholeCommandIndexEntry>(&raw).ok())
             .map(|old| old.pin_id);
 
-        evict_excess_entries(&cache_dir, cas, action_key_hex, max_entries)?;
-
         let stored_unix_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
@@ -770,22 +924,28 @@ pub(super) fn publish_verified_result(
         let index_bytes = serde_json::to_vec(&index_entry)
             .map_err(|err| format!("serialize whole-command index: {err}"))?;
         write_atomic_private_file(&cache_dir, &index_path, &index_bytes)?;
-
-        if let Some(old_pin_id) = replaced_pin
-            && old_pin_id != pin_id
-            && let Ok(mut store) = cas.store().lock()
-        {
-            let _ = store.release_pin(old_pin_id, WHOLE_COMMAND_PIN_OWNER);
-        }
-        Ok(())
+        Ok((cache_dir, replaced_pin))
     })();
 
-    if let Err(err) = publish_index {
-        if let Ok(mut store) = cas.store().lock() {
-            let _ = store.release_pin(pin_id, WHOLE_COMMAND_PIN_OWNER);
+    let (cache_dir, replaced_pin) = match publish_index {
+        Ok(committed) => committed,
+        Err(err) => {
+            if let Ok(mut store) = cas.store().lock() {
+                let _ = store.release_pin(pin_id, WHOLE_COMMAND_PIN_OWNER);
+            }
+            return Err(err);
         }
-        return Err(err);
+    };
+
+    // Index entry is durably committed on disk referencing `pin_id`; release
+    // any superseded pin and evict excess oldest entries as post-commit cleanup.
+    if let Some(old_pin_id) = replaced_pin
+        && old_pin_id != pin_id
+        && let Ok(mut store) = cas.store().lock()
+    {
+        let _ = store.release_pin(old_pin_id, WHOLE_COMMAND_PIN_OWNER);
     }
+    let _ = evict_excess_entries(&cache_dir, cas, action_key_hex, max_entries);
 
     Ok(PublishedWholeCommandResult {
         action_key_hex: action_key_hex.to_owned(),
@@ -825,14 +985,17 @@ fn evict_excess_entries(
     existing.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     let evict_count = existing.len() - limit;
     for (_, _, path, pin) in existing.into_iter().take(evict_count) {
-        if let Some(pin_id) = pin {
-            let mut store = cas
-                .store()
-                .lock()
-                .map_err(|_| "CAS store lock poisoned".to_owned())?;
+        let removed = match fs::remove_file(&path) {
+            Ok(()) => true,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        };
+        if removed
+            && let Some(pin_id) = pin
+            && let Ok(mut store) = cas.store().lock()
+        {
             let _ = store.release_pin(pin_id, WHOLE_COMMAND_PIN_OWNER);
         }
-        let _ = fs::remove_file(&path);
     }
     Ok(())
 }
@@ -930,7 +1093,10 @@ fn materialize_private_outputs(
             .ok_or_else(|| io::Error::other("missing verified whole-command output payload"))?;
         let out_path = tree.join(&entry.rel_path);
         if let Some(dir) = out_path.parent() {
-            fs::create_dir_all(dir)?;
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(dir)?;
         }
         let mut file = OpenOptions::new()
             .create_new(true)
@@ -947,11 +1113,24 @@ fn materialize_private_outputs(
         }
     }
 
-    let backup = staging.path().join("previous");
-    fs::rename(destination, &backup)?;
-    if let Err(err) = fs::rename(&tree, destination) {
-        let _ = fs::rename(&backup, destination);
-        return Err(err);
+    match fs::symlink_metadata(destination) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(invalid(
+                    "materialization destination must be an ordinary directory",
+                ));
+            }
+            let backup = staging.path().join("previous");
+            fs::rename(destination, &backup)?;
+            if let Err(err) = fs::rename(&tree, destination) {
+                let _ = fs::rename(&backup, destination);
+                return Err(err);
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            fs::rename(&tree, destination)?;
+        }
+        Err(err) => return Err(err),
     }
     File::open(parent)?.sync_all()?;
     Ok(())
@@ -1020,9 +1199,29 @@ fn cas_object_id(bytes: &[u8]) -> Result<TypedDigest, String> {
         .map_err(|err| format!("digest_set: {err:?}"))
 }
 
+fn has_unclosed_output_flag(args: &[String]) -> bool {
+    for arg in args.iter().take_while(|a| a.as_str() != "--") {
+        let opt = arg.split_once('=').map_or(arg.as_str(), |(k, _)| k);
+        if matches!(
+            opt,
+            "--target-dir" | "--build-dir" | "--artifact-dir" | "--out-dir" | "--timings"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_valid_sha256_hex(hex_str: &str) -> bool {
+    hex_str.len() == 64
+        && hex_str
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn typed_object_digest(hex_str: &str) -> Result<TypedDigest, String> {
-    if hex_str.len() != 64 {
-        return Err("expected 64-char hex digest".to_owned());
+    if !is_valid_sha256_hex(hex_str) {
+        return Err("expected 64-char lowercase hex digest".to_owned());
     }
     let mut bytes = [0u8; 32];
     for (idx, slot) in bytes.iter_mut().enumerate() {
@@ -1067,6 +1266,8 @@ mod tests {
             unit: "cargo".into(),
             backing: out,
         });
+        plan.extra_env
+            .push(("CARGO_TARGET_DIR".into(), TARGET.into()));
         let mut spec = plan.to_spec().unwrap();
         super::super::make_read_only(&mut spec, "/__rabs/workspace").unwrap();
         super::super::make_read_only(&mut spec, "/__rabs/home").unwrap();
@@ -1327,6 +1528,56 @@ mod tests {
                 ..
             }
         ));
+
+        // 7. Output-redirecting flags (`--target-dir`, `--timings`) and altered CARGO_TARGET_DIR MUST refuse!
+        for flag in ["--target-dir=/tmp/escape", "--timings"] {
+            let mut flag_args = args.clone();
+            flag_args.push(flag.to_owned());
+            assert!(matches!(
+                evaluate_admission(
+                    &make_ctx(
+                        CompilationCommand::Check,
+                        &req,
+                        &flag_args,
+                        &spec,
+                        &support,
+                        false,
+                        false,
+                        false
+                    ),
+                    &cfg
+                )
+                .unwrap(),
+                WholeCommandAdmission::Refused {
+                    reason_code: "unclosed_output_flag",
+                    ..
+                }
+            ));
+        }
+        let mut bad_env_spec = spec.clone();
+        bad_env_spec
+            .env
+            .push(("CARGO_TARGET_DIR".into(), "/tmp/other".into()));
+        assert!(matches!(
+            evaluate_admission(
+                &make_ctx(
+                    CompilationCommand::Check,
+                    &req,
+                    &args,
+                    &bad_env_spec,
+                    &support,
+                    false,
+                    false,
+                    false
+                ),
+                &cfg
+            )
+            .unwrap(),
+            WholeCommandAdmission::Refused {
+                reason_code: "unclosed_target_dir_env",
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -1345,9 +1596,21 @@ mod tests {
         )
         .unwrap();
         let cargo_home = crate::test_util::private_tempdir();
+        fs::create_dir_all(cargo_home.path().join("nested")).unwrap();
+        fs::write(
+            cargo_home.path().join("config.toml"),
+            b"[net]\noffline = true\n",
+        )
+        .unwrap();
         let baseline = snapshot_cargo_home_entries(cargo_home.path()).unwrap();
-        // Benign `.package-cache` file is permitted.
+        // Benign top-level Cargo lock/cache files are permitted.
         fs::write(cargo_home.path().join(".package-cache"), b"").unwrap();
+        fs::write(cargo_home.path().join(".global-cache"), b"sqlite").unwrap();
+        fs::write(
+            cargo_home.path().join("CACHEDIR.TAG"),
+            b"Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
 
         let key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let pub_rec = publish_verified_result(
@@ -1355,7 +1618,7 @@ mod tests {
             &coord,
             key,
             64 * 1024 * 1024,
-            4,
+            2,
             target.path(),
             cargo_home.path(),
             &baseline,
@@ -1365,33 +1628,36 @@ mod tests {
         .expect("publish verified check result");
         assert_eq!(pub_rec.output_file_count, 1);
 
-        // Verified cache hit replays exact stdout/stderr and privately materializes nlink=1 files.
-        let restore = crate::test_util::private_tempdir();
-        let hit = lookup_verified_hit(
-            state.path(),
-            &coord,
-            key,
-            64 * 1024 * 1024,
-            Some(restore.path()),
-        )
-        .unwrap()
-        .expect("expected verified cache hit");
-        assert_eq!(hit.stdout, b"stdout-json\n");
-        assert_eq!(hit.stderr, b"warning: unused\n");
-        assert_eq!(hit.output_file_count, 1);
-        let mat = restore.path().join("debug/deps/libfoo.rmeta");
-        assert_eq!(fs::read(&mat).unwrap(), b"rmeta-bytes");
-        assert_eq!(fs::symlink_metadata(&mat).unwrap().nlink(), 1);
+        // Verified cache hit replays exact stdout/stderr and privately materializes nlink=1 files
+        // into both an existing directory and a brand-new non-existent directory.
+        let restore_existing = crate::test_util::private_tempdir();
+        let restore_fresh_parent = crate::test_util::private_tempdir();
+        let restore_fresh = restore_fresh_parent.path().join("fresh-target");
+        for dest in [restore_existing.path(), restore_fresh.as_path()] {
+            let hit = lookup_verified_hit(state.path(), &coord, key, 64 * 1024 * 1024, Some(dest))
+                .unwrap()
+                .expect("expected verified cache hit");
+            assert_eq!(hit.stdout, b"stdout-json\n");
+            assert_eq!(hit.stderr, b"warning: unused\n");
+            assert_eq!(hit.output_file_count, 1);
+            let mat = dest.join("debug/deps/libfoo.rmeta");
+            assert_eq!(fs::read(&mat).unwrap(), b"rmeta-bytes");
+            assert_eq!(fs::symlink_metadata(&mat).unwrap().nlink(), 1);
+        }
 
-        // Unexpected side-effect file in cargo_home refuses publication!
-        fs::write(cargo_home.path().join("rogue-side-effect.txt"), b"leak").unwrap();
+        // Invalid path-traversal key fails closed cleanly.
+        assert!(
+            lookup_verified_hit(state.path(), &coord, "../escape", 64 * 1024 * 1024, None)
+                .unwrap()
+                .is_none()
+        );
         assert!(
             publish_verified_result(
                 state.path(),
                 &coord,
-                key,
+                "../escape",
                 64 * 1024 * 1024,
-                4,
+                2,
                 target.path(),
                 cargo_home.path(),
                 &baseline,
@@ -1400,7 +1666,94 @@ mod tests {
             )
             .is_err()
         );
-        fs::remove_file(cargo_home.path().join("rogue-side-effect.txt")).unwrap();
+
+        // Unexpected top-level or nested side-effect file in cargo_home refuses publication!
+        for rogue in [
+            cargo_home.path().join("rogue-side-effect.txt"),
+            cargo_home.path().join("nested/hidden-side-effect.txt"),
+        ] {
+            fs::write(&rogue, b"leak").unwrap();
+            assert!(
+                publish_verified_result(
+                    state.path(),
+                    &coord,
+                    key,
+                    64 * 1024 * 1024,
+                    2,
+                    target.path(),
+                    cargo_home.path(),
+                    &baseline,
+                    b"",
+                    b"",
+                )
+                .is_err()
+            );
+            fs::remove_file(&rogue).unwrap();
+        }
+
+        // Mutating an existing file in cargo_home refuses publication!
+        let original_cfg = fs::read(cargo_home.path().join("config.toml")).unwrap();
+        fs::write(cargo_home.path().join("config.toml"), b"# mutated!\n").unwrap();
+        assert!(
+            publish_verified_result(
+                state.path(),
+                &coord,
+                key,
+                64 * 1024 * 1024,
+                2,
+                target.path(),
+                cargo_home.path(),
+                &baseline,
+                b"",
+                b"",
+            )
+            .is_err()
+        );
+        fs::write(cargo_home.path().join("config.toml"), original_cfg).unwrap();
+        let baseline_after_restore = snapshot_cargo_home_entries(cargo_home.path()).unwrap();
+
+        // Eviction respects `max_entries = 2` (publishing 3 distinct keys leaves at most 2).
+        let key_b = "1111111111111111111111111111111111111111111111111111111111111111";
+        let key_c = "2222222222222222222222222222222222222222222222222222222222222222";
+        for next_key in [key_b, key_c] {
+            publish_verified_result(
+                state.path(),
+                &coord,
+                next_key,
+                64 * 1024 * 1024,
+                2,
+                target.path(),
+                cargo_home.path(),
+                &baseline_after_restore,
+                b"ok\n",
+                b"",
+            )
+            .expect("publish entry for eviction test");
+        }
+        let remaining_indices = fs::read_dir(state.path().join(WHOLE_COMMAND_CACHE_DIR))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".json"))
+            .count();
+        assert!(
+            remaining_indices <= 2,
+            "eviction must bound index count to max_entries=2, found {remaining_indices}"
+        );
+
+        // Corrupting a cached index entry fails closed to Ok(None) rather than panicking or serving.
+        fs::write(
+            state
+                .path()
+                .join(WHOLE_COMMAND_CACHE_DIR)
+                .join(format!("{key_c}.json")),
+            b"{not-valid-json",
+        )
+        .unwrap();
+        assert!(
+            lookup_verified_hit(state.path(), &coord, key_c, 64 * 1024 * 1024, None)
+                .unwrap()
+                .is_none()
+        );
 
         // Symlink inside target output tree refuses publication!
         std::os::unix::fs::symlink(
@@ -1414,10 +1767,10 @@ mod tests {
                 &coord,
                 key,
                 64 * 1024 * 1024,
-                4,
+                2,
                 target.path(),
                 cargo_home.path(),
-                &baseline,
+                &baseline_after_restore,
                 b"",
                 b"",
             )

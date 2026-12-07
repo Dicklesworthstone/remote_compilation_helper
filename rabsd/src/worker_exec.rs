@@ -1876,11 +1876,11 @@ pub fn run_atp_object_fetch(args: &[String]) -> i32 {
     };
     let wire_bytes = receipt.stats.bulk_wire_bytes_received;
     let payload_bytes = receipt.stats.bulk_payload_bytes_received;
-    let overhead_bps = if payload_bytes > 0 {
-        (wire_bytes.saturating_sub(payload_bytes) * 10_000) / payload_bytes
-    } else {
-        0
-    };
+    let overhead_bps = wire_bytes
+        .saturating_sub(payload_bytes)
+        .saturating_mul(10_000)
+        .checked_div(payload_bytes)
+        .unwrap_or(0);
     println!(
         "{}",
         json!({
@@ -2241,7 +2241,7 @@ pub fn run_cross_edge_coord_serve(args: &[String]) -> i32 {
     coord.shutdown();
     let drain_deadline = Instant::now() + Duration::from_millis(200);
     while active_sessions.load(Ordering::Acquire) > 0 && Instant::now() < drain_deadline {
-        let _ = block_on_top_level(
+        block_on_top_level(
             &runtime,
             asupersync::time::sleep(runtime_transport_now(), Duration::from_millis(10)),
         );
