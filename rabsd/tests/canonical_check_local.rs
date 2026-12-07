@@ -6924,6 +6924,9 @@ fn mixed_workspace_dag_replay(command: &str) {
             } else {
                 "rustc-workspace-committed-mixed-metadata-v2"
             };
+            for line in output.lines().filter(|line| line.contains("[DIAG-COMMITTED]")) {
+                eprintln!("{line}");
+            }
             assert_closed_workspace_leaf_evidence(
                 root,
                 &actual[*name],
@@ -6941,6 +6944,9 @@ fn mixed_workspace_dag_replay(command: &str) {
                     }),
                     "the cached terminal metadata was not installed: {output}"
                 );
+            }
+            for line in output.lines().filter(|line| line.contains("[DIAG-COMMITTED]")) {
+                eprintln!("{line}");
             }
             assert_closed_workspace_leaf_evidence(
                 root,
@@ -7262,6 +7268,9 @@ fn warm_committed_metadata_replay(mixed: bool, include_consumer: bool) {
                 (true, _) => "rustc-workspace-committed-mixed-metadata-v2",
                 (false, _) => "rustc-workspace-committed-metadata-v2",
             };
+            for line in output.lines().filter(|line| line.contains("[DIAG-COMMITTED]")) {
+                eprintln!("{line}");
+            }
             assert_closed_workspace_leaf_evidence(
                 root,
                 &keys[*name],
@@ -7308,6 +7317,9 @@ fn warm_committed_metadata_replay(mixed: bool, include_consumer: bool) {
                         .any(|event| { event["decision"] == "served" && event["key"] == terminal }),
                     "the earned terminal metadata hit was not installed: {output}"
                 );
+            }
+            for line in output.lines().filter(|line| line.contains("[DIAG-COMMITTED]")) {
+                eprintln!("{line}");
             }
             assert_closed_workspace_leaf_evidence(
                 root,
@@ -7672,6 +7684,9 @@ fn immutable_workspace_dag_replay(command: &str) {
             "the control must actually publish both ordinary local dependency metadata results: {output}"
         );
         for key in stock_local.values() {
+            for line in output.lines().filter(|line| line.contains("[DIAG-COMMITTED]")) {
+                eprintln!("{line}");
+            }
             assert_closed_workspace_leaf_evidence(root, key, 1, "rustc-dependency-compile");
             assert_no_immutable_leaf_qualification(root, key);
         }
@@ -7787,6 +7802,9 @@ fn immutable_workspace_dag_replay(command: &str) {
                 (_, "build") => "rustc-workspace-committed-dag-rlib-v2",
                 _ => "rustc-workspace-committed-dag-metadata-v2",
             };
+            for line in output.lines().filter(|line| line.contains("[DIAG-COMMITTED]")) {
+                eprintln!("{line}");
+            }
             assert_closed_workspace_leaf_evidence(
                 root,
                 &actual[*name],
@@ -7805,6 +7823,9 @@ fn immutable_workspace_dag_replay(command: &str) {
                     }),
                     "the cached terminal metadata was not installed: {output}"
                 );
+            }
+            for line in output.lines().filter(|line| line.contains("[DIAG-COMMITTED]")) {
+                eprintln!("{line}");
             }
             assert_closed_workspace_leaf_evidence(
                 root,
@@ -7901,6 +7922,9 @@ fn canonical_workspace_immutable_dependency_dag_refuses_cache_authority_from_a_l
                 "{output}"
             );
             let leaf = &offered[IMMUTABLE_WORKSPACE_DAG_NAMES[0]];
+            for line in output.lines().filter(|line| line.contains("[DIAG-COMMITTED]")) {
+                eprintln!("{line}");
+            }
             assert_closed_workspace_leaf_evidence(
                 root,
                 leaf,
@@ -8050,6 +8074,9 @@ fn workspace_committed_archive_dag_replay(fixture: WorkspaceDagFixture) {
                 }),
                 "a qualifying DAG sample did not execute on the worker: {output}"
             );
+            for line in output.lines().filter(|line| line.contains("[DIAG-COMMITTED]")) {
+                eprintln!("{line}");
+            }
             assert_closed_workspace_leaf_evidence(
                 root,
                 &offered[*name],
@@ -8118,6 +8145,9 @@ fn workspace_committed_archive_dag_replay(fixture: WorkspaceDagFixture) {
                     .any(|event| { event["decision"] == "served" && event["key"] == keys[*name] }),
                 "{output}"
             );
+            for line in output.lines().filter(|line| line.contains("[DIAG-COMMITTED]")) {
+                eprintln!("{line}");
+            }
             assert_closed_workspace_leaf_evidence(
                 root,
                 &keys[*name],
@@ -8361,6 +8391,9 @@ fn workspace_executor_dag_replay(command: &str) {
             keys = Some(actual.clone());
         }
         for (index, name) in WORKSPACE_DAG_NAMES.iter().enumerate() {
+            for line in output.lines().filter(|line| line.contains("[DIAG-COMMITTED]")) {
+                eprintln!("{line}");
+            }
             assert_closed_workspace_leaf_evidence(
                 root,
                 &actual[*name],
@@ -8616,6 +8649,9 @@ fn workspace_committed_metadata_dag_replay(fixture: WorkspaceDagFixture) {
                     "the cached metadata was not installed: {output}"
                 );
             }
+            for line in output.lines().filter(|line| line.contains("[DIAG-COMMITTED]")) {
+                eprintln!("{line}");
+            }
             assert_closed_workspace_leaf_evidence(
                 root,
                 &keys[*name],
@@ -8822,6 +8858,9 @@ fn workspace_dag_refuses_cache_authority_from_a_local_fallback_producer(
                         && event["key"] == offered[*name]),
                 "the independent pure leaf did not complete: {output}"
             );
+            for line in output.lines().filter(|line| line.contains("[DIAG-COMMITTED]")) {
+                eprintln!("{line}");
+            }
             assert_closed_workspace_leaf_evidence(
                 root,
                 &offered[*name],
@@ -9285,6 +9324,9 @@ fn canonical_cargo_workspace_leaf_metadata_earns_hits_and_typechecks_a_fresh_con
                     "the cached {name} metadata was not installed: {output}"
                 );
             }
+            for line in output.lines().filter(|line| line.contains("[DIAG-COMMITTED]")) {
+                eprintln!("{line}");
+            }
             assert_closed_workspace_leaf_evidence(
                 root,
                 &keys[name],
@@ -9646,6 +9688,9 @@ fn canonical_cargo_check_replays_propagated_native_workspace_metadata() {
                 "rustc-workspace-propagated-native-dag-metadata-v1",
             ),
         ] {
+            for line in output.lines().filter(|line| line.contains("[DIAG-COMMITTED]")) {
+                eprintln!("{line}");
+            }
             assert_closed_workspace_leaf_evidence(
                 owner.path(),
                 &keys[name],
@@ -9862,6 +9907,9 @@ fn canonical_cargo_build_replays_propagated_native_workspace_archives() {
                 "rustc-workspace-propagated-native-dag-rlib-v1",
             ),
         ] {
+            for line in output.lines().filter(|line| line.contains("[DIAG-COMMITTED]")) {
+                eprintln!("{line}");
+            }
             assert_closed_workspace_leaf_evidence(
                 owner.path(),
                 &keys[name],
@@ -10805,6 +10853,9 @@ fn canonical_terminal_metadata_leaves_earn_hits_without_running_programs_or_harn
                     "cached terminal files were not installed: {output}"
                 );
             }
+            for line in output.lines().filter(|line| line.contains("[DIAG-COMMITTED]")) {
+                eprintln!("{line}");
+            }
             assert_closed_workspace_leaf_evidence(
                 root,
                 &key,
@@ -11246,7 +11297,10 @@ fn generated_terminal_metadata_replay(committed: bool, native: bool) {
                         "{output}"
                     );
                 }
-                assert_closed_workspace_leaf_evidence(
+                for line in output.lines().filter(|line| line.contains("[DIAG-COMMITTED]")) {
+                eprintln!("{line}");
+            }
+            assert_closed_workspace_leaf_evidence(
                     root,
                     key,
                     if number <= 3 {
@@ -11822,7 +11876,10 @@ fn canonical_cargo_check_offloads_binary_example_and_test_harness_metadata_witho
                     );
                     let count = published_attempts.entry(key.clone()).or_default();
                     *count += 1;
-                    assert_closed_workspace_leaf_evidence(owner.path(), key, *count, &class);
+                    for line in output.lines().filter(|line| line.contains("[DIAG-COMMITTED]")) {
+                eprintln!("{line}");
+            }
+            assert_closed_workspace_leaf_evidence(owner.path(), key, *count, &class);
                     workspace_keys.insert(key.clone());
                 } else {
                     // Earlier empty terminal outputs may be visible candidates
@@ -12331,6 +12388,9 @@ fn generated_immutable_dependency_replay(command: &str, generated: GeneratedDepe
                 (_, "build", false) => "rustc-workspace-committed-dag-rlib-v2",
                 _ => "rustc-workspace-committed-dag-metadata-v2",
             };
+            for line in output.lines().filter(|line| line.contains("[DIAG-COMMITTED]")) {
+                eprintln!("{line}");
+            }
             assert_closed_workspace_leaf_evidence(root, &actual[*name], samples, class);
         }
         assert_qualified_immutable_leaf(root, &actual["canonical_leaf"], command);
