@@ -23,6 +23,7 @@ use crate::disk_pressure::{
 use crate::metrics::{
     self,
     latency::{DecisionTimer, DecisionType},
+    selection_reason_label,
 };
 use crate::ui::workers::{debug_routing_enabled, log_routing_decision};
 use crate::workers::{
@@ -4327,26 +4328,6 @@ fn normalize_priority(priority: u32, min_priority: u32, max_priority: u32) -> f6
     }
 }
 
-fn selection_reason_label(reason: &SelectionReason) -> &'static str {
-    match reason {
-        SelectionReason::Success => "success",
-        SelectionReason::NoWorkersConfigured => "no_workers_configured",
-        SelectionReason::AllWorkersUnreachable => "all_workers_unreachable",
-        SelectionReason::AllCircuitsOpen => "all_circuits_open",
-        SelectionReason::AllWorkersBusy => "all_workers_busy",
-        SelectionReason::NoWorkersPassedHealth => "no_workers_passed_health",
-        SelectionReason::AllWorkersFailedPreflight => "all_workers_failed_preflight",
-        SelectionReason::SourceTopologyIncompatible => "source_topology_incompatible",
-        SelectionReason::AllWorkersFailedConvergence => "all_workers_failed_convergence",
-        SelectionReason::NoAdmissibleWorkers(_) => "no_admissible_workers",
-        SelectionReason::NoMatchingWorkers => "no_matching_workers",
-        SelectionReason::NoWorkersWithRuntime(_) => "no_workers_with_runtime",
-        SelectionReason::SelectionError(_) => "selection_error",
-        SelectionReason::AffinityPinned => "affinity_pinned",
-        SelectionReason::AffinityFallback => "affinity_fallback",
-    }
-}
-
 fn worker_status_label(status: WorkerStatus) -> &'static str {
     match status {
         WorkerStatus::Healthy => "healthy",
@@ -4543,7 +4524,7 @@ fn record_selection_metrics(reason: &SelectionReason, duration: Duration) {
     );
     record_no_worker_outcome(got_worker);
     if !got_worker {
-        metrics::inc_local_fallback_reason(selection_reason_label(reason));
+        metrics::inc_local_fallback_for_selection(reason);
         // Remediation observability (bead 14.5): a non-success selection means
         // the command falls back to local — record the admission decision by
         // its normalized reason so dashboards can track fallback pressure.
@@ -5766,6 +5747,81 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
             record_selection_metrics(&SelectionReason::AllWorkersBusy, Duration::from_millis(1));
         }
         assert_eq!(busy(), before);
+    }
+
+    /// Every `SelectionReason`; adding a variant fails to compile here until
+    /// it is listed.
+    fn every_selection_reason() -> Vec<SelectionReason> {
+        let reasons = vec![
+            SelectionReason::Success,
+            SelectionReason::NoWorkersConfigured,
+            SelectionReason::AllWorkersUnreachable,
+            SelectionReason::AllCircuitsOpen,
+            SelectionReason::AllWorkersBusy,
+            SelectionReason::NoWorkersPassedHealth,
+            SelectionReason::AllWorkersFailedPreflight,
+            SelectionReason::SourceTopologyIncompatible,
+            SelectionReason::AllWorkersFailedConvergence,
+            SelectionReason::NoAdmissibleWorkers("disk_headroom".to_string()),
+            SelectionReason::NoMatchingWorkers,
+            SelectionReason::NoWorkersWithRuntime("bun".to_string()),
+            SelectionReason::SelectionError("probe failed".to_string()),
+            SelectionReason::AffinityPinned,
+            SelectionReason::AffinityFallback,
+        ];
+        for reason in &reasons {
+            match reason {
+                SelectionReason::Success
+                | SelectionReason::NoWorkersConfigured
+                | SelectionReason::AllWorkersUnreachable
+                | SelectionReason::AllCircuitsOpen
+                | SelectionReason::AllWorkersBusy
+                | SelectionReason::NoWorkersPassedHealth
+                | SelectionReason::AllWorkersFailedPreflight
+                | SelectionReason::SourceTopologyIncompatible
+                | SelectionReason::AllWorkersFailedConvergence
+                | SelectionReason::NoAdmissibleWorkers(_)
+                | SelectionReason::NoMatchingWorkers
+                | SelectionReason::NoWorkersWithRuntime(_)
+                | SelectionReason::SelectionError(_)
+                | SelectionReason::AffinityPinned
+                | SelectionReason::AffinityFallback => {}
+            }
+        }
+        reasons
+    }
+
+    /// bd-yh7eh: rch_local_fallback_reason_total filed no_workers_passed_health,
+    /// source_topology_incompatible and no_admissible_workers under "other".
+    #[test]
+    fn every_no_worker_selection_is_counted_under_its_own_reason() {
+        let _guard = test_guard!();
+        let counted = |label: &str| {
+            crate::metrics::LOCAL_FALLBACK_REASON_TOTAL
+                .with_label_values(&[label])
+                .get()
+        };
+        let mut labels = std::collections::HashSet::new();
+        for reason in every_selection_reason() {
+            let label = selection_reason_label(&reason);
+            assert_ne!(label, "other", "{reason:?}");
+            assert!(labels.insert(label), "{label} names two selection reasons");
+            let got_worker = matches!(
+                reason,
+                SelectionReason::Success
+                    | SelectionReason::AffinityPinned
+                    | SelectionReason::AffinityFallback
+            );
+            if got_worker || reason == SelectionReason::AllWorkersBusy {
+                continue;
+            }
+            let before = counted(label);
+            record_selection_metrics(&reason, Duration::from_millis(1));
+            assert!(
+                counted(label) >= before + 1.0,
+                "{reason:?} was not counted as reason=\"{label}\""
+            );
+        }
     }
 
     #[tokio::test]

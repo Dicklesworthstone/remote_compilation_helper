@@ -281,10 +281,24 @@ on the wire, not their uncompressed size, so nothing measures a ratio and the
 
 Command classification happens in the hook, so the daemon has no per-tier
 classification metrics: commands the hook rejects never reach it. For the
-same reason there is no `decision_type="non_compilation"` latency. For each
-command the hook does send, its classification time is recorded in
-`rch_decision_latency_seconds{decision_type="compilation"}`, and the daemon's
-own worker selection time in `decision_type="worker_selection"`.
+same reason there is no `decision_type="non_compilation"` latency.
+`rch exec` classifies the command again before asking for a worker and sends
+that time with the request; it is recorded in
+`rch_decision_latency_seconds{decision_type="compilation"}`, once per
+command, and the daemon's own worker selection time in
+`decision_type="worker_selection"`. An `rch exec --job` is not classified and
+sends no time, and neither does a retry on another worker. Older `rch`
+clients sent a 0 with every request instead of a measurement; the daemon
+ignores a 0.
+
+The `reason` label of `rch_local_fallback_reason_total` is the selection
+reason that left a build without a worker: `no_workers_configured`,
+`all_workers_unreachable`, `all_circuits_open`, `no_workers_passed_health`,
+`all_workers_failed_preflight`, `source_topology_incompatible`,
+`all_workers_failed_convergence`, `no_admissible_workers`,
+`no_matching_workers`, `no_workers_with_runtime` or `selection_error`; or
+`queue_timeout` for a queued build whose wait ran out. Busy workers are not
+counted: the build queues.
 
 ### OpenTelemetry (OTLP) Export
 

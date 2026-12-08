@@ -399,7 +399,21 @@ enum SelectionQueryIntent {
     Preview,
 }
 
+/// A measured classification time as the `classification_us` a selection
+/// reports: microseconds rounded up, so a measurement is never 0. Releases
+/// before bd-bjk4l sent `classification_us=0` with every selection without
+/// measuring anything, and rchd skips a 0 for that reason.
+pub(crate) fn reported_classification_us(elapsed: Duration) -> u64 {
+    u64::try_from(elapsed.as_nanos().div_ceil(1_000))
+        .unwrap_or(u64::MAX)
+        .max(1)
+}
+
 /// Query the daemon for a worker (reserves slots and opens a durable build).
+///
+/// `classification_duration_us` is the time spent classifying this command,
+/// which rchd records as its compilation decision latency; `None` when no
+/// classification preceded this request (it is then not sent).
 #[allow(clippy::too_many_arguments)] // Command routing query wires many independent fields.
 pub(crate) async fn query_daemon(
     socket_path: &str,
@@ -410,7 +424,7 @@ pub(crate) async fn query_daemon(
     toolchain: Option<&ToolchainInfo>,
     required_runtime: RequiredRuntime,
     command_priority: CommandPriority,
-    classification_duration_us: u64,
+    classification_duration_us: Option<u64>,
     hook_pid: Option<u32>,
     local_wrapper_id: Option<&str>,
     wait_for_worker: bool,
@@ -456,7 +470,7 @@ pub(crate) async fn query_daemon_cold(
     toolchain: Option<&ToolchainInfo>,
     required_runtime: RequiredRuntime,
     command_priority: CommandPriority,
-    classification_duration_us: u64,
+    classification_duration_us: Option<u64>,
     hook_pid: Option<u32>,
     local_wrapper_id: Option<&str>,
     wait_for_worker: bool,
@@ -514,7 +528,7 @@ pub(crate) async fn query_daemon_dry_run(
         toolchain,
         required_runtime,
         CommandPriority::Normal,
-        0,
+        None,
         None,
         None,
         false,
@@ -572,7 +586,7 @@ async fn query_daemon_with_mode(
     toolchain: Option<&ToolchainInfo>,
     required_runtime: RequiredRuntime,
     command_priority: CommandPriority,
-    classification_duration_us: u64,
+    classification_duration_us: Option<u64>,
     hook_pid: Option<u32>,
     local_wrapper_id: Option<&str>,
     wait_for_worker: bool,
@@ -674,11 +688,11 @@ async fn query_daemon_with_mode(
         urlencoding_encode(&command_priority.to_string())
     ));
 
-    // Add classification duration for AGENTS.md compliance tracking
-    query.push_str(&format!(
-        "&classification_us={}",
-        classification_duration_us
-    ));
+    // Classification time for AGENTS.md compliance tracking. Every rchd
+    // treats the parameter as optional, so leaving it out records nothing.
+    if let Some(classification_us) = classification_duration_us {
+        query.push_str(&format!("&classification_us={classification_us}"));
+    }
 
     if let Some(pid) = hook_pid {
         query.push_str(&format!("&hook_pid={}", pid));
@@ -1499,7 +1513,7 @@ mod bounded_ipc_tests {
                     None,
                     RequiredRuntime::None,
                     CommandPriority::Normal,
-                    0,
+                    None,
                     None,
                     wrapper,
                     false,
@@ -1524,7 +1538,7 @@ mod bounded_ipc_tests {
                     None,
                     RequiredRuntime::None,
                     CommandPriority::Normal,
-                    0,
+                    None,
                     None,
                     Some("warm-capability-wrapper"),
                     false,
@@ -1610,7 +1624,7 @@ mod bounded_ipc_tests {
                     toolchain.as_ref(),
                     runtime,
                     CommandPriority::Normal,
-                    0,
+                    None,
                     None,
                     Some("unresolved-test-wrapper"),
                     wait,
@@ -2235,7 +2249,7 @@ mod bounded_ipc_tests {
                         None,
                         RequiredRuntime::None,
                         CommandPriority::Normal,
-                        0,
+                        None,
                         None,
                         Some("isolated-topology-wrapper"),
                         false,
@@ -2285,7 +2299,7 @@ mod bounded_ipc_tests {
                 None,
                 RequiredRuntime::None,
                 CommandPriority::Normal,
-                0,
+                None,
                 None,
                 None,
                 false,
@@ -2305,6 +2319,17 @@ mod bounded_ipc_tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn reported_classification_us_rounds_up_and_is_never_zero() {
+        // rchd skips classification_us=0, which older clients sent unmeasured.
+        assert_eq!(reported_classification_us(Duration::ZERO), 1);
+        assert_eq!(reported_classification_us(Duration::from_nanos(1)), 1);
+        assert_eq!(reported_classification_us(Duration::from_nanos(1_000)), 1);
+        assert_eq!(reported_classification_us(Duration::from_nanos(1_001)), 2);
+        assert_eq!(reported_classification_us(Duration::from_millis(6)), 6_000);
+        assert_eq!(reported_classification_us(Duration::MAX), u64::MAX);
     }
 
     #[tokio::test]
@@ -2352,7 +2377,7 @@ mod bounded_ipc_tests {
                 None,
                 RequiredRuntime::None,
                 CommandPriority::Normal,
-                0,
+                None,
                 None,
                 Some("topology-wrapper"),
                 false,

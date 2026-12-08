@@ -164,7 +164,7 @@ pub(crate) async fn query_daemon(
     _toolchain: Option<&ToolchainInfo>,
     _required_runtime: RequiredRuntime,
     _command_priority: CommandPriority,
-    _classification_duration_us: u64,
+    _classification_duration_us: Option<u64>,
     _hook_pid: Option<u32>,
     _local_wrapper_id: Option<&str>,
     _wait_for_worker: bool,

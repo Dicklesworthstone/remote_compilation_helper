@@ -3161,35 +3161,11 @@ async fn handle_select_worker_mode(
         request.project, request.estimated_cores
     );
 
-    // Record classification latency from hook if provided (AGENTS.md compliance)
-    if let Some(classification_us) = request.classification_duration_us {
-        // Convert microseconds to seconds for the histogram
-        let duration_secs = classification_us as f64 / 1_000_000.0;
-        metrics::DECISION_LATENCY
-            .with_label_values(&["compilation"])
-            .observe(duration_secs);
-
-        // Check for budget violations (compilation budget is 5ms = 0.005s)
-        let duration_ms = classification_us as f64 / 1000.0;
-        if duration_ms > 5.0 {
-            metrics::DECISION_BUDGET_VIOLATIONS
-                .with_label_values(&["compilation"])
-                .inc();
-            warn!(
-                "Classification latency budget violation: {:.3}ms (budget: 5ms)",
-                duration_ms
-            );
-        }
-
-        if duration_ms > 10.0 {
-            metrics::DECISION_PANIC_THRESHOLD_VIOLATIONS
-                .with_label_values(&["compilation"])
-                .inc();
-            tracing::error!(
-                "Classification latency exceeded panic threshold: {:.3}ms (threshold: 10ms)",
-                duration_ms
-            );
-        }
+    // The client's classification time, as the compilation decision latency
+    // (AGENTS.md budget). A resumed waiter continues a selection that already
+    // reported it.
+    if !resume_queued {
+        metrics::latency::record_reported_classification(request.classification_duration_us);
     }
 
     // Mock support: RCH_MOCK_CIRCUIT_OPEN simulates all circuits open
@@ -3734,7 +3710,7 @@ async fn handle_select_worker_mode(
             ctx.history.update_queue_estimates();
             if !cfg!(test) {
                 metrics::set_build_queue_depth(ctx.history.queue_depth());
-                metrics::inc_local_fallback_reason("queue_timeout");
+                metrics::inc_local_fallback_queue_timeout();
             }
             ctx.events.emit(
                 "build_queue_removed",

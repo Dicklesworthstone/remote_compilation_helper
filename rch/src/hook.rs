@@ -2095,7 +2095,7 @@ async fn try_retry_on_bigger_worker(
                 toolchain,
                 required_runtime,
                 command_priority,
-                0,
+                None, // the first selection reported the classification time
                 Some(std::process::id()),
                 Some(&wrapper_id),
                 false, // do not block waiting on one specific worker during a retry
@@ -5266,14 +5266,25 @@ pub async fn run_exec(
     {
         exit_invalid_job_results(&command, exec_start.elapsed().as_millis() as u64, &error);
     }
-    let classification = if job {
-        Classification::compilation(
+    // rchd records the classification time sent with this command's admission
+    // as its compilation decision latency (bd-bjk4l). A job skips
+    // classification and sends none; so does a clean-overlay fmt check, which
+    // classifies as a non-compilation command.
+    let (classification, classification_us) = if job {
+        let classification = Classification::compilation(
             CompilationKind::Job,
             1.0,
             "explicit `rch exec --job` admission",
-        )
+        );
+        (classification, None)
     } else {
-        classify_command(&command)
+        let classify_start = Instant::now();
+        let classification = classify_command(&command);
+        let elapsed = classify_start.elapsed();
+        let classification_us = classification
+            .is_compilation
+            .then(|| reported_classification_us(elapsed));
+        (classification, classification_us)
     };
     let clean_overlay_fmt_check =
         is_isolated_source_cargo_fmt_check(clean_overlay, source_content_receipt, &command_parts);
@@ -5581,7 +5592,7 @@ pub async fn run_exec(
         toolchain.as_ref(),
         required_runtime,
         command_priority,
-        0, // classification duration not relevant here
+        classification_us,
         Some(std::process::id()),
         Some(&wrapper_id),
         wait_for_worker,
@@ -5640,6 +5651,9 @@ pub async fn run_exec(
                         "remote build admission could not be verified open before the wait expired; inspect `rch daemon admission status --json` for maintenance ownership, recovery deadline, or durable ownership failure"
                     );
                 }
+                // Every dispatched selection that fails is unconfirmed and
+                // returned above, so the failed one was never sent: this
+                // request reports the classification time.
                 match query_daemon(
                     &config.general.socket_path,
                     &selection_project,
@@ -5649,7 +5663,7 @@ pub async fn run_exec(
                     toolchain.as_ref(),
                     required_runtime,
                     command_priority,
-                    0,
+                    classification_us,
                     Some(std::process::id()),
                     Some(&wrapper_id),
                     wait_for_worker,
@@ -5767,6 +5781,8 @@ pub async fn run_exec(
         {
             break;
         }
+        // The refused request carried the classification time; asking again
+        // is not another classification.
         response = match query_daemon(
             &config.general.socket_path,
             &selection_project,
@@ -5776,7 +5792,7 @@ pub async fn run_exec(
             toolchain.as_ref(),
             required_runtime,
             command_priority,
-            0,
+            None,
             Some(std::process::id()),
             Some(&wrapper_id),
             wait_for_worker,
@@ -6228,7 +6244,7 @@ pub async fn run_exec(
                         toolchain.as_ref(),
                         required_runtime,
                         command_priority,
-                        0,
+                        None, // the first selection reported the classification time
                         Some(std::process::id()),
                         Some(&wrapper_id),
                         wait_for_worker,
@@ -7359,6 +7375,7 @@ pub(crate) use daemon_ipc::{
 };
 use daemon_ipc::{
     disable_worker_for_fault, queue_when_busy_enabled, record_build, release_worker_with_fault,
+    reported_classification_us,
 };
 
 // Command-string parsing utilities (tokenization + cargo flag/env analyzers +

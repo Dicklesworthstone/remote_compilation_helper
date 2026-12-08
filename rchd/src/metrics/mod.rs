@@ -11,8 +11,8 @@
 //!
 //! Command classification happens in the hook, per invocation; commands it
 //! rejects never reach the daemon, so rchd exports no per-tier classification
-//! counts. It records the hook-reported classification time of each
-//! intercepted command in `rch_decision_latency_seconds{decision_type="compilation"}`.
+//! counts. It records the classification time `rch exec` reports with a
+//! command's selection in `rch_decision_latency_seconds{decision_type="compilation"}`.
 
 // Allow dead code for metric helpers that are part of the public API but not yet used
 // These will be used as the metrics integration is completed
@@ -28,7 +28,9 @@ use lazy_static::lazy_static;
 use prometheus::{
     CounterVec, Encoder, GaugeVec, HistogramOpts, HistogramVec, Opts, Registry, TextEncoder,
 };
-use rch_common::{CircuitEventCounts, CommandTimingBreakdown, ReleaseTransferCounts};
+use rch_common::{
+    CircuitEventCounts, CommandTimingBreakdown, ReleaseTransferCounts, SelectionReason,
+};
 use std::time::{Duration, Instant};
 
 lazy_static! {
@@ -291,11 +293,12 @@ lazy_static! {
         &["service", "error_kind"]
     ).expect("Failed to create RELIABILITY_ERRORS_TOTAL metric");
 
-    /// Local fallback reasons observed from selection outcomes.
+    /// Selections that found no worker, by selection reason, and queued
+    /// builds that timed out (`queue_timeout`).
     pub static ref LOCAL_FALLBACK_REASON_TOTAL: CounterVec = CounterVec::new(
         Opts::new(
             "rch_local_fallback_reason_total",
-            "Local fallback reasons grouped by normalized reason label"
+            "Selections that found no worker, by selection reason, and queued builds that timed out"
         ),
         &["reason"]
     ).expect("Failed to create LOCAL_FALLBACK_REASON_TOTAL metric");
@@ -636,24 +639,26 @@ fn normalize_reliability_error_kind_label(error_kind: &str) -> &'static str {
     }
 }
 
-fn normalize_fallback_reason_label(reason: &str) -> &'static str {
+/// The label of a selection reason, one per `SelectionReason` variant (the
+/// payload of a parameterized reason is not part of it, so the label set stays
+/// bounded). A new variant cannot compile without one.
+pub(crate) fn selection_reason_label(reason: &SelectionReason) -> &'static str {
     match reason {
-        "no_workers_configured" => "no_workers_configured",
-        "all_workers_unreachable" => "all_workers_unreachable",
-        "all_circuits_open" => "all_circuits_open",
-        "all_workers_busy" => "all_workers_busy",
-        "all_workers_failed_preflight" => "all_workers_failed_preflight",
-        "all_workers_failed_convergence" => "all_workers_failed_convergence",
-        "no_matching_workers" => "no_matching_workers",
-        "no_workers_with_runtime" => "no_workers_with_runtime",
-        "selection_error" => "selection_error",
-        "daemon_unavailable" => "daemon_unavailable",
-        "dependency_preflight" => "dependency_preflight",
-        "remote_pipeline_failed" => "remote_pipeline_failed",
-        "confidence_below_threshold" => "confidence_below_threshold",
-        "force_local" => "force_local",
-        "allowlist_blocked" => "allowlist_blocked",
-        _ => "other",
+        SelectionReason::Success => "success",
+        SelectionReason::NoWorkersConfigured => "no_workers_configured",
+        SelectionReason::AllWorkersUnreachable => "all_workers_unreachable",
+        SelectionReason::AllCircuitsOpen => "all_circuits_open",
+        SelectionReason::AllWorkersBusy => "all_workers_busy",
+        SelectionReason::NoWorkersPassedHealth => "no_workers_passed_health",
+        SelectionReason::AllWorkersFailedPreflight => "all_workers_failed_preflight",
+        SelectionReason::SourceTopologyIncompatible => "source_topology_incompatible",
+        SelectionReason::AllWorkersFailedConvergence => "all_workers_failed_convergence",
+        SelectionReason::NoAdmissibleWorkers(_) => "no_admissible_workers",
+        SelectionReason::NoMatchingWorkers => "no_matching_workers",
+        SelectionReason::NoWorkersWithRuntime(_) => "no_workers_with_runtime",
+        SelectionReason::SelectionError(_) => "selection_error",
+        SelectionReason::AffinityPinned => "affinity_pinned",
+        SelectionReason::AffinityFallback => "affinity_fallback",
     }
 }
 
@@ -679,10 +684,18 @@ pub fn inc_reliability_error(service: &str, error_kind: &str) {
         .inc();
 }
 
-/// Increment a normalized local fallback reason counter.
-pub fn inc_local_fallback_reason(reason: &str) {
+/// Count a selection that left its build without a worker, labelled by its
+/// selection reason.
+pub fn inc_local_fallback_for_selection(reason: &SelectionReason) {
     LOCAL_FALLBACK_REASON_TOTAL
-        .with_label_values(&[normalize_fallback_reason_label(reason)])
+        .with_label_values(&[selection_reason_label(reason)])
+        .inc();
+}
+
+/// Count a queued build whose wait for a worker timed out.
+pub fn inc_local_fallback_queue_timeout() {
+    LOCAL_FALLBACK_REASON_TOTAL
+        .with_label_values(&["queue_timeout"])
         .inc();
 }
 
@@ -1020,21 +1033,29 @@ mod tests {
         let errors_before = RELIABILITY_ERRORS_TOTAL
             .with_label_values(&["other", "other"])
             .get();
-        let fallback_before = LOCAL_FALLBACK_REASON_TOTAL
-            .with_label_values(&["other"])
-            .get();
 
+        // Local fallback reasons are typed (selection reason or queue
+        // timeout), so no free-form string can reach that counter.
         inc_reliability_error("custom_service_name", "custom_error_kind");
-        inc_local_fallback_reason("custom_fallback_reason");
 
         let errors_after = RELIABILITY_ERRORS_TOTAL
             .with_label_values(&["other", "other"])
             .get();
-        let fallback_after = LOCAL_FALLBACK_REASON_TOTAL
-            .with_label_values(&["other"])
-            .get();
 
         assert!(errors_after > errors_before);
-        assert!(fallback_after > fallback_before);
+    }
+
+    /// bd-yh7eh: a queued build whose wait ran out was counted as "other".
+    #[test]
+    fn queue_timeouts_are_counted_under_their_own_reason() {
+        let _guard = test_guard!();
+        let counted = || {
+            LOCAL_FALLBACK_REASON_TOTAL
+                .with_label_values(&["queue_timeout"])
+                .get()
+        };
+        let before = counted();
+        inc_local_fallback_queue_timeout();
+        assert!(counted() >= before + 1.0);
     }
 }

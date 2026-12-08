@@ -127,6 +127,34 @@ fn unix_now_ms() -> u64 {
 /// The duration of the decision.
 pub fn record_decision_latency(decision_type: DecisionType, start: Instant) -> Duration {
     let duration = start.elapsed();
+    record_decision_duration(decision_type, duration);
+    duration
+}
+
+/// The classification time a selection request reports in microseconds, as
+/// a duration to record.
+///
+/// Every `rch` before bd-bjk4l sent `classification_us=0` with each
+/// selection in place of a measurement. Current clients send none when they
+/// did not classify and round a measurement up to at least 1µs, so a 0 is
+/// never a measurement and is skipped like a missing value.
+fn reported_classification_duration(classification_us: Option<u64>) -> Option<Duration> {
+    classification_us
+        .filter(|micros| *micros > 0)
+        .map(Duration::from_micros)
+}
+
+/// Record the classification time a client measured before asking for a
+/// worker (`classification_us` on a selection) as the `compilation` decision
+/// latency. A request without one records nothing.
+pub fn record_reported_classification(classification_us: Option<u64>) {
+    if let Some(duration) = reported_classification_duration(classification_us) {
+        record_decision_duration(DecisionType::Compilation, duration);
+    }
+}
+
+/// Record a decision that took `duration` and check budget compliance.
+fn record_decision_duration(decision_type: DecisionType, duration: Duration) {
     let duration_secs = duration.as_secs_f64();
     let duration_ms = duration_secs * 1000.0;
 
@@ -171,8 +199,6 @@ pub fn record_decision_latency(decision_type: DecisionType, start: Instant) -> D
             );
         }
     }
-
-    duration
 }
 
 /// A RAII guard for timing decisions.
@@ -274,6 +300,24 @@ mod tests {
         let _elapsed = timer.stop();
 
         assert_eq!(histogram.get_sample_count(), before + 1);
+    }
+
+    /// bd-bjk4l: every `rch exec` before the fix sent `classification_us=0`
+    /// in place of a measurement, and rchd recorded each as an instant
+    /// compilation decision.
+    #[test]
+    fn reported_classification_records_only_measurements() {
+        let _guard = test_guard!();
+        assert_eq!(reported_classification_duration(None), None);
+        assert_eq!(reported_classification_duration(Some(0)), None);
+        assert_eq!(
+            reported_classification_duration(Some(1)),
+            Some(Duration::from_micros(1))
+        );
+        assert_eq!(
+            reported_classification_duration(Some(6_200)),
+            Some(Duration::from_micros(6_200))
+        );
     }
 
     #[test]
