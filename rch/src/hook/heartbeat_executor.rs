@@ -47,6 +47,8 @@ mod tests {
         publication_beats: Arc<AtomicUsize>,
         stop: Arc<AtomicBool>,
         worker: Option<thread::JoinHandle<anyhow::Result<()>>>,
+        // Last: removed only after `Drop` has joined the peer thread.
+        _sockets: tempfile::TempDir,
     }
 
     impl Daemon {
@@ -56,7 +58,10 @@ mod tests {
                 .tempdir()
                 .unwrap()
                 .keep();
-            let socket = root.join("heartbeat.sock");
+            // Publication artifacts stay under `root`; only the socket needs
+            // a path short enough for `sun_path`.
+            let sockets = rch_common::testing::short_socket_dir();
+            let socket = sockets.path().join("heartbeat.sock");
             let listener = UnixListener::bind(&socket).unwrap();
             listener.set_nonblocking(true).unwrap();
             let stop = Arc::new(AtomicBool::new(false));
@@ -116,6 +121,7 @@ mod tests {
                 publication_beats,
                 stop,
                 worker: Some(worker),
+                _sockets: sockets,
             }
         }
 

@@ -1456,8 +1456,8 @@ mod bounded_ipc_tests {
 
     #[tokio::test]
     async fn warm_capability_distinguishes_minimum_headroom_from_cold_retry() {
-        let directory = tempfile::tempdir().unwrap().keep();
-        let path = directory.join("warm-capability.sock");
+        let directory = rch_common::testing::short_socket_dir();
+        let path = directory.path().join("warm-capability.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let body = serde_json::to_string(&SelectionResponse {
             worker: None,
@@ -1582,7 +1582,7 @@ mod bounded_ipc_tests {
 
     #[tokio::test]
     async fn unresolved_rust_and_zig_queries_never_connect_or_create_a_queue_owner() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = rch_common::testing::short_socket_dir();
         let path = directory.path().join("selection.sock");
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -1683,7 +1683,7 @@ mod bounded_ipc_tests {
 
     #[tokio::test]
     async fn resolved_rust_identity_reaches_the_real_diagnostic_request_unchanged() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = rch_common::testing::short_socket_dir();
         let path = directory.path().join("diagnostic.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let info = ToolchainInfo::new("nightly", Some("2026-08-31".into()), "selected override");
@@ -1737,7 +1737,7 @@ mod bounded_ipc_tests {
 
     #[tokio::test]
     async fn admission_preview_uses_dedicated_non_owning_route_and_validates_response() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = rch_common::testing::short_socket_dir();
         let path = directory.path().join("admission-preview.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let request = rch_common::admission_preview::PreviewRequest {
@@ -1796,9 +1796,9 @@ mod bounded_ipc_tests {
         expected_request: &'static str,
         admission: bool,
     ) -> anyhow::Result<bool> {
-        // Keep the fixture for diagnosis; do not mutate the test runner's env.
-        let root = tempfile::tempdir().unwrap().keep();
-        let path = root.join("ipc.sock");
+        // Do not mutate the test runner's env.
+        let root = rch_common::testing::short_socket_dir();
+        let path = root.path().join("ipc.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let server = async {
             let (stream, _) = listener.accept().await.unwrap();
@@ -1872,7 +1872,7 @@ mod bounded_ipc_tests {
             "not_retained",
             "header_only",
         ] {
-            let directory = tempfile::tempdir().unwrap();
+            let directory = rch_common::testing::short_socket_dir();
             let path = directory.path().join("worker-health.sock");
             let listener = tokio::net::UnixListener::bind(&path).unwrap();
             let mut body = valid.clone();
@@ -1972,8 +1972,8 @@ mod bounded_ipc_tests {
     async fn release_ack_slower_than_ordinary_daemon_io_still_succeeds() {
         // A daemon stalled by host load acks after the 5s ordinary IO budget;
         // the finished build must not be failed closed for it.
-        let root = tempfile::tempdir().unwrap().keep();
-        let path = root.join("ipc.sock");
+        let root = rch_common::testing::short_socket_dir();
+        let path = root.path().join("ipc.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let server = async {
             let (stream, _) = listener.accept().await.unwrap();
@@ -2014,8 +2014,8 @@ mod bounded_ipc_tests {
             (true, false, true, false),
             (true, false, false, true),
         ] {
-            let root = tempfile::tempdir().unwrap().keep();
-            let path = root.join("ipc.sock");
+            let root = rch_common::testing::short_socket_dir();
+            let path = root.path().join("ipc.sock");
             let listener = tokio::net::UnixListener::bind(&path).unwrap();
             let server = async {
                 let (stream, _) = listener.accept().await.unwrap();
@@ -2099,8 +2099,8 @@ mod bounded_ipc_tests {
             (Some(42), Some(164 * gib)),
             (None, Some(2 * gib)),
         ] {
-            let root = tempfile::tempdir().unwrap().keep();
-            let path = root.join("ipc.sock");
+            let root = rch_common::testing::short_socket_dir();
+            let path = root.path().join("ipc.sock");
             let listener = tokio::net::UnixListener::bind(&path).unwrap();
             let server = async {
                 let (stream, _) = listener.accept().await.unwrap();
@@ -2150,8 +2150,8 @@ mod bounded_ipc_tests {
     #[tokio::test]
     async fn failed_disk_release_rejects_contradictory_growth_before_connecting() {
         let gib = rch_common::BuildDiskBudget::GIB;
-        let root = tempfile::tempdir().unwrap().keep();
-        let path = root.join("not-connected.sock");
+        let root = rch_common::testing::short_socket_dir();
+        let path = root.path().join("not-connected.sock");
         let worker = WorkerId::new("growth-worker");
         for case in 0..8 {
             let mut exit_code = Some(137);
@@ -2194,7 +2194,7 @@ mod bounded_ipc_tests {
 
     #[tokio::test]
     async fn isolated_source_selection_is_explicit_for_admission_cold_retry_and_preview() {
-        let root = tempfile::tempdir().unwrap();
+        let root = rch_common::testing::short_socket_dir();
         let path = root.path().join("isolated-topology.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let topology = rch_common::SourceTopology {
@@ -2309,7 +2309,7 @@ mod bounded_ipc_tests {
 
     #[tokio::test]
     async fn source_topology_selection_and_release_carry_the_exact_mapping() {
-        let root = tempfile::tempdir().unwrap();
+        let root = rch_common::testing::short_socket_dir();
         let path = root.path().join("topology.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let topology = rch_common::SourceTopology {

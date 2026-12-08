@@ -69,6 +69,41 @@ pub use log::{
     init_global_test_logging,
 };
 
+/// A private directory for Unix-socket fixtures, short enough for `sun_path`.
+///
+/// `sockaddr_un::sun_path` holds 108 bytes on Linux (104 on macOS), including
+/// the terminating NUL. RCH runs remote commands with
+/// `TMPDIR=<remote project root>/.rch-tmp`, and a clean-overlay root is
+/// `<remote_base>/<project>/paired-<32 hex>`, so `TMPDIR` alone is 70-90
+/// bytes on a worker. A socket placed under `tempfile::tempdir()` there fails
+/// to bind with "path must be shorter than SUN_LEN" before the test exercises
+/// anything. Production keeps that `TMPDIR`; only socket fixtures move.
+///
+/// The directory is created directly under `/tmp` with a unique name and mode
+/// 0700. The returned guard removes exactly that directory when dropped.
+#[cfg(unix)]
+#[track_caller]
+pub fn short_socket_dir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = std::path::Path::new("/tmp");
+    let root = if root.is_dir() {
+        root.to_path_buf()
+    } else {
+        std::env::temp_dir()
+    };
+    tempfile::Builder::new()
+        .prefix("rch-sock-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(&root)
+        .unwrap_or_else(|error| {
+            panic!(
+                "create a private socket directory in {}: {error}",
+                root.display()
+            )
+        })
+}
+
 /// Pin worker-side protocol tests to the explicitly selected or sibling build.
 ///
 /// Cargo places test executables under either `deps` or the per-unit

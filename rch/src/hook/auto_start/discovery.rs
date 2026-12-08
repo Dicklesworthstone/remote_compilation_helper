@@ -493,7 +493,7 @@ mod tests {
 
     #[tokio::test]
     async fn reuses_alternate_daemon_without_launch_or_cooldown_write() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = rch_common::testing::short_socket_dir();
         let requested = temp.path().join("login.sock");
         let alternate = temp.path().join("service.sock");
         let state = temp.path().join("state");
@@ -515,7 +515,7 @@ mod tests {
 
     #[tokio::test]
     async fn healthy_requested_endpoint_wins_before_alternates() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = rch_common::testing::short_socket_dir();
         let requested = temp.path().join("requested.sock");
         let alternate = temp.path().join("alternate.sock");
         let _requested_server = healthy(&requested);
@@ -537,7 +537,7 @@ mod tests {
 
     #[tokio::test]
     async fn healthy_alternate_is_usable_during_gate_contention_and_cooldown() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = rch_common::testing::short_socket_dir();
         let requested = temp.path().join("missing.sock");
         let alternate = temp.path().join("healthy.sock");
         let state = temp.path().join("state");
@@ -563,7 +563,7 @@ mod tests {
 
     #[tokio::test]
     async fn unhealthy_live_alternate_does_not_authorize_a_second_daemon() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = rch_common::testing::short_socket_dir();
         let requested = temp.path().join("missing.sock");
         let alternate = temp.path().join("unhealthy.sock");
         // A healthy-looking body inside an HTTP error must not count as ready.
@@ -590,7 +590,7 @@ mod tests {
 
     #[tokio::test]
     async fn stale_alternate_allows_one_launch_at_the_requested_endpoint() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = rch_common::testing::short_socket_dir();
         let requested = temp.path().join("new.sock");
         let stale = temp.path().join("stale.sock");
         drop(UnixListener::bind(&stale).unwrap());
@@ -619,7 +619,7 @@ mod tests {
 
     #[tokio::test]
     async fn silent_listener_cannot_extend_the_probe_deadline() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = rch_common::testing::short_socket_dir();
         let socket = temp.path().join("silent.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let _server = HealthServer(tokio::spawn(async move {
@@ -641,7 +641,7 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_contexts_share_one_startup_owner() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = rch_common::testing::short_socket_dir();
         let first = temp.path().join("first.sock");
         let second = temp.path().join("second.sock");
         let state = temp.path().join("state");
@@ -666,7 +666,7 @@ mod tests {
 
     #[tokio::test]
     async fn disabled_and_zero_budget_recovery_have_no_state_or_spawn_side_effects() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = rch_common::testing::short_socket_dir();
         let socket = temp.path().join("missing.sock");
         let state = temp.path().join("state");
         let uid = effective_uid().unwrap();
@@ -687,7 +687,7 @@ mod tests {
 
     #[tokio::test]
     async fn alternate_probe_rejects_non_sockets_symlinks_and_wrong_owners() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = rch_common::testing::short_socket_dir();
         let uid = effective_uid().unwrap();
         let file = temp.path().join("ordinary-file");
         std::fs::write(&file, b"must remain unchanged").unwrap();
@@ -703,7 +703,7 @@ mod tests {
 
     #[tokio::test]
     async fn discovery_state_refuses_symlinks_and_shared_directories() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = rch_common::testing::short_socket_dir();
         let uid = effective_uid().unwrap();
         let shared = temp.path().join("shared");
         std::fs::create_dir(&shared).unwrap();
@@ -725,7 +725,7 @@ mod tests {
 
     #[tokio::test]
     async fn disjoint_contexts_reuse_the_published_endpoint() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = rch_common::testing::short_socket_dir();
         let first = temp.path().join("first.sock");
         let second = temp.path().join("second.sock");
         let state = temp.path().join("state");
@@ -771,7 +771,7 @@ mod tests {
 
     #[tokio::test]
     async fn stale_record_is_a_hint_not_readiness_evidence() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = rch_common::testing::short_socket_dir();
         let stale = temp.path().join("stale.sock");
         drop(UnixListener::bind(&stale).unwrap());
         let requested = temp.path().join("current.sock");
@@ -805,7 +805,7 @@ mod tests {
 
     #[tokio::test]
     async fn unsafe_or_corrupt_record_refuses_recovery_without_a_launch() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = rch_common::testing::short_socket_dir();
         let state = temp.path().join("state");
         let uid = effective_uid().unwrap();
         prepare_state_dir(&state, uid).unwrap();
@@ -850,7 +850,7 @@ mod tests {
 
     #[tokio::test]
     async fn endpoint_record_must_be_a_private_owned_regular_file() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = rch_common::testing::short_socket_dir();
         let state = temp.path().join("state");
         let uid = effective_uid().unwrap();
         prepare_state_dir(&state, uid).unwrap();
@@ -877,7 +877,7 @@ mod tests {
     /// tried, and an unsafe record is skipped instead of failing the check.
     #[tokio::test]
     async fn alternate_sockets_lead_with_the_record_and_skip_the_requested_socket() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = rch_common::testing::short_socket_dir();
         let uid = effective_uid().unwrap();
         let requested = PathBuf::from("/tmp/rch-doctor-requested.sock");
         let candidates = vec![

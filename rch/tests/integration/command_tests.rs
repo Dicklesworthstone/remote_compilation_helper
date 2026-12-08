@@ -1320,8 +1320,9 @@ fn dispatcher_local_build_warning_reaches_status_doctor_and_watch_without_daemon
     }
     // A reachable service with a malformed response must preserve the same
     // warning. These sockets test protocol errors, not a healthy real daemon.
+    let sockets = rch_common::testing::short_socket_dir();
     for (index, body) in ["not-json", "{\"daemon\":"].into_iter().enumerate() {
-        let socket = temp.path().join(format!("invalid-{index}.sock"));
+        let socket = sockets.path().join(format!("invalid-{index}.sock"));
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();

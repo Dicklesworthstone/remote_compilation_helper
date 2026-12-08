@@ -443,8 +443,8 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_build_heartbeat_is_not_acknowledged() {
-        let root = tempfile::tempdir().unwrap().keep();
-        let socket = root.join("heartbeat.sock");
+        let root = rch_common::testing::short_socket_dir();
+        let socket = root.path().join("heartbeat.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
@@ -490,8 +490,8 @@ mod tests {
 
     #[tokio::test]
     async fn known_build_heartbeat_is_acknowledged() {
-        let root = tempfile::tempdir().unwrap().keep();
-        let socket = root.join("heartbeat.sock");
+        let root = rch_common::testing::short_socket_dir();
+        let socket = root.path().join("heartbeat.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
@@ -536,8 +536,8 @@ mod tests {
 
     #[tokio::test]
     async fn mismatched_acknowledgement_is_rejected() {
-        let root = tempfile::tempdir().unwrap().keep();
-        let socket = root.join("heartbeat.sock");
+        let root = rch_common::testing::short_socket_dir();
+        let socket = root.path().join("heartbeat.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
@@ -581,12 +581,12 @@ mod tests {
     async fn slow_durable_publication_does_not_stop_wire_heartbeats() {
         // Exercise the actual shared journal mutex and actual acknowledged
         // Unix-socket heartbeat protocol, without contacting an ambient daemon.
-        let root = tempfile::tempdir().unwrap().keep();
-        let socket = root.join("heartbeat.sock");
+        let root = rch_common::testing::short_socket_dir();
+        let socket = root.path().join("heartbeat.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let worker = WorkerId::new("publication-worker");
         let lease = DurableLeaseWriter {
-            path: root.join("lease.json"),
+            path: root.path().join("lease.json"),
             recovery_ownership: None,
             lease: Arc::new(Mutex::new(DurableJobLease::new(
                 JobIdentity::new_local(),

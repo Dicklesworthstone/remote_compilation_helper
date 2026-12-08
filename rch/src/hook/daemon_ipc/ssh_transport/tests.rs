@@ -109,7 +109,7 @@ impl Fixture {
         F: FnOnce(UnixStream) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = rch_common::testing::short_socket_dir();
         let socket = directory.path().join("lease.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let server = tokio::spawn(async move {

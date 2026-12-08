@@ -120,7 +120,7 @@ fn fleet_drain_with(
 
 #[test]
 fn drain_asks_the_daemon_and_confirms_the_worker_idle() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = rch_common::testing::short_socket_dir();
     let socket = dir.path().join("rchd.sock");
     let requests = serve_daemon(&socket, 0, "none");
 
@@ -143,7 +143,7 @@ fn drain_asks_the_daemon_and_confirms_the_worker_idle() {
 
 #[test]
 fn drain_reports_a_worker_still_busy_at_the_timeout() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = rch_common::testing::short_socket_dir();
     let socket = dir.path().join("rchd.sock");
     let _requests = serve_daemon(&socket, 2, "none");
 
@@ -160,7 +160,7 @@ fn drain_reports_a_worker_still_busy_at_the_timeout() {
 
 #[test]
 fn a_refused_drain_fails_the_command() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = rch_common::testing::short_socket_dir();
     let socket = dir.path().join("rchd.sock");
     let _requests = serve_daemon(&socket, 0, "w2");
 
@@ -179,7 +179,7 @@ fn a_refused_drain_fails_the_command() {
 fn drain_all_with_no_workers_configured_succeeds_without_touching_the_daemon() {
     // Formerly an in-process unit test, which read the host's real
     // workers.toml and drained a live fleet; here the config is confined.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = rch_common::testing::short_socket_dir();
     let socket = dir.path().join("rchd.sock");
     let requests = serve_daemon(&socket, 0, "none");
 

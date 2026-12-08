@@ -1101,7 +1101,7 @@ mod tests {
 
     #[tokio::test]
     async fn pinned_socket_transport_is_bounded_and_sends_the_request_verbatim() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = rch_common::testing::short_socket_dir();
         let socket = directory.path().join("daemon.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let command = "GET /builds/41?local_wrapper_id=rchw-test\n";

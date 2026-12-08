@@ -9213,7 +9213,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn test_wait_for_socket_accepts_live_listener() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = rch_common::testing::short_socket_dir();
         let socket_path = tmp.path().join("live.sock");
         let _listener = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
 

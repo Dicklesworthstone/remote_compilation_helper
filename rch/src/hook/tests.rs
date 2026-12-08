@@ -6280,10 +6280,11 @@ async fn retry_failover_socket_preserves_endpoint_and_admission_constraints() {
         .tempdir()
         .unwrap()
         .keep();
-    let socket = directory.join("selected.sock");
+    let sockets = rch_common::testing::short_socket_dir();
+    let socket = sockets.path().join("selected.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let mut config = rch_common::RchConfig::default();
-    config.general.socket_path = directory.join("wrong.sock").display().to_string();
+    config.general.socket_path = sockets.path().join("wrong.sock").display().to_string();
     let _config_guard = ConfigOverrideGuard::set(config);
     let writer = retry_selection_test_lease(directory.join("lease.json"));
     let previous = writer.snapshot();
@@ -6482,7 +6483,8 @@ async fn topology_retry_sequence_reaches_compatible_worker_and_stops_when_fleet_
         .tempdir()
         .unwrap()
         .keep();
-    let socket = directory.join("budget.sock");
+    let sockets = rch_common::testing::short_socket_dir();
+    let socket = sockets.path().join("budget.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let worker_ids = ["alias-1", "alias-2", "alias-3", "compatible"];
     let status = retry_budget_test_status(&socket, &worker_ids);
@@ -6631,7 +6633,8 @@ async fn topology_retry_sequence_reaches_compatible_worker_and_stops_when_fleet_
 async fn retry_budget_exhaustion_and_receipt_mode_do_not_query_the_daemon() {
     let _guard = test_guard!();
     let directory = tempfile::tempdir().unwrap().keep();
-    let socket = directory.join("no-dispatch.sock");
+    let sockets = rch_common::testing::short_socket_dir();
+    let socket = sockets.path().join("no-dispatch.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let writer = retry_selection_test_lease(directory.join("lease.json"));
     let topology = rch_common::SourceTopology::from_policy(&PathTopologyPolicy::default());
@@ -6670,7 +6673,8 @@ async fn queued_selection_lost_or_malformed_response_never_reaches_recovery() {
         "HTTP/1.0 200 OK\r\n", // Truncated HTTP headers.
     ] {
         let retained = tempfile::tempdir().unwrap().keep();
-        let socket = retained.join("daemon.sock");
+        let sockets = rch_common::testing::short_socket_dir();
+        let socket = sockets.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let resumes_lost_reply = wire_response.is_empty();
         let server = async move {
@@ -6762,7 +6766,7 @@ async fn queued_selection_lost_or_malformed_response_never_reaches_recovery() {
 #[tokio::test]
 async fn queued_selection_preconnect_failure_preserves_recovery() {
     let _guard = test_guard!();
-    let tmp = tempfile::TempDir::new().unwrap();
+    let tmp = rch_common::testing::short_socket_dir();
     let absent = tmp.path().join("missing.sock");
     let refused = tmp.path().join("refused.sock");
     drop(UnixListener::bind(&refused).unwrap());
@@ -8558,8 +8562,8 @@ async fn namespace_preflight_reply_fixture(
     failure: &SourceNamespacePreflightFailure,
     response: Vec<u8>,
 ) -> anyhow::Result<SourceNamespacePreflightCompletion> {
-    let root = tempfile::tempdir().unwrap().keep();
-    let socket = root.join("receipt.sock");
+    let root = rch_common::testing::short_socket_dir();
+    let socket = root.path().join("receipt.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let server = async {
         let (stream, _) = listener.accept().await.unwrap();
@@ -9095,7 +9099,8 @@ async fn namespace_preflight_release_ack_can_report_prior_terminal_cancellation(
         .downcast_ref::<SourceNamespacePreflightFailure>()
         .unwrap();
     let reply = namespace_preflight_completion_reply(&writer.snapshot(), true);
-    let socket = retained.join("daemon.sock");
+    let sockets = rch_common::testing::short_socket_dir();
+    let socket = sockets.path().join("daemon.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let server = async {
         for expected in ["POST /release-worker?", "GET /builds/41?"] {
@@ -9238,11 +9243,12 @@ async fn namespace_preflight_receipts_fail_closed_without_recording_an_outcome()
         assert_eq!(writer.snapshot(), before, "{invalid}");
         assert_eq!(std::fs::read(&writer.path).unwrap(), bytes, "{invalid}");
     }
+    let sockets = rch_common::testing::short_socket_dir();
     let error = confirm_source_namespace_preflight_release(
         &writer,
         failure,
         true,
-        retained.join("missing.sock").to_str().unwrap(),
+        sockets.path().join("missing.sock").to_str().unwrap(),
     )
     .await
     .unwrap_err();
@@ -9667,8 +9673,8 @@ async fn completed_remote_run_release_carries_its_transfer_counts() {
     let failed = Err(anyhow::anyhow!("SSH command timed out after 20s"));
     let worker = WorkerId::new("transfer-worker");
     for (result, reported) in [(&completed, true), (&failed, false)] {
-        let root = tempfile::tempdir().unwrap().keep();
-        let socket = root.join("daemon.sock");
+        let root = rch_common::testing::short_socket_dir();
+        let socket = root.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let server = async {
             let (stream, _) = listener.accept().await.unwrap();
@@ -13904,8 +13910,9 @@ async fn registered_preflight_rejection_sends_heartbeat_and_stops_guard() {
     let _lock = test_lock().lock().await;
     let _guard = test_guard!();
     let (temp_dir, policy) = topology_tempdir();
-    let retained = temp_dir._dir.keep();
-    let socket = retained.join("heartbeat.sock");
+    let _retained = temp_dir._dir.keep();
+    let sockets = rch_common::testing::short_socket_dir();
+    let socket = sockets.path().join("heartbeat.sock");
     let listener = UnixListener::bind(&socket).expect("bind heartbeat receiver");
     let socket_path = socket.to_string_lossy().into_owned();
     let (received_tx, mut received_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -19461,7 +19468,8 @@ async fn a_finished_restart_admission_wait_hands_the_lease_back_to_admission() {
     // the lease must not stay labelled "restart_admission_wait" (2.1.20 css
     // rollout: 16 queued wrappers kept that phase).
     let retained = tempfile::tempdir().unwrap().keep();
-    let socket = retained.join("rchd.sock");
+    let sockets = rch_common::testing::short_socket_dir();
+    let socket = sockets.path().join("rchd.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let server = tokio::spawn(async move {
         for closed in [true, false] {
@@ -19506,7 +19514,8 @@ async fn a_finished_restart_admission_wait_hands_the_lease_back_to_admission() {
 #[tokio::test]
 async fn restart_admission_wait_publication_failure_prevents_the_first_probe() {
     let retained = tempfile::tempdir().unwrap().keep();
-    let socket = retained.join("rchd.sock");
+    let sockets = rch_common::testing::short_socket_dir();
+    let socket = sockets.path().join("rchd.sock");
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
     let lease_dir = retained.join("leases");
@@ -19540,7 +19549,8 @@ async fn restart_admission_wait_publication_failure_prevents_the_first_probe() {
 #[tokio::test]
 async fn restart_admission_open_probe_cannot_bypass_a_failed_durable_phase_handoff() {
     let retained = tempfile::tempdir().unwrap().keep();
-    let socket = retained.join("rchd.sock");
+    let sockets = rch_common::testing::short_socket_dir();
+    let socket = sockets.path().join("rchd.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let lease_dir = retained.join("leases");
     std::fs::create_dir(&lease_dir).unwrap();
@@ -19584,7 +19594,8 @@ async fn restart_admission_open_probe_cannot_bypass_a_failed_durable_phase_hando
 #[tokio::test]
 async fn an_interrupted_restart_admission_probe_keeps_only_preadmission_wait_ownership() {
     let retained = tempfile::tempdir().unwrap().keep();
-    let socket = retained.join("rchd.sock");
+    let sockets = rch_common::testing::short_socket_dir();
+    let socket = sockets.path().join("rchd.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let lease = queued_selection_test_lease(retained.join("lease.json"));
     let waiting_lease = lease.clone();

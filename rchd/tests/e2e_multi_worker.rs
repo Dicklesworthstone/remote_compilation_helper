@@ -67,7 +67,7 @@ fn setup_daemon_with_workers(
     harness: &TestHarness,
     workers: &WorkersFixture,
 ) -> HarnessResult<PathBuf> {
-    let socket_path = harness.test_dir().join("rch.sock");
+    let socket_path = harness.socket_path("rch.sock");
     let daemon_config = DaemonConfigFixture::minimal(&socket_path);
     harness.create_daemon_config(&daemon_config.to_toml())?;
     harness.create_workers_config(&workers.to_toml())?;

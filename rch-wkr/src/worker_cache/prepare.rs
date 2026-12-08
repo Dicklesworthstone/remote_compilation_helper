@@ -1480,7 +1480,7 @@ mod tests {
     #[test]
     fn cache_prepare_preserves_existing_wrapper_choices_and_empty_disable() {
         let current = std::env::current_exe().unwrap();
-        let directory = tempfile::tempdir().unwrap();
+        let directory = rch_common::testing::short_socket_dir();
         let alias = directory.path().join("wrapper-alias");
         symlink(&current, &alias).unwrap();
         let mut env = Environment::new();
@@ -1500,7 +1500,7 @@ mod tests {
 
     #[test]
     fn cache_prepare_attaches_only_to_private_authenticated_live_daemon() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = rch_common::testing::short_socket_dir();
         let socket = directory.path().join("ready.sock");
         let expected = json!({"listen":"127.0.0.1:1234", "worker_id":"one", "worker_spki_sha256":"a".repeat(64),
             "remote_protocol":1,"dependency_context":"dependency-exec-v8"});
@@ -1530,7 +1530,7 @@ mod tests {
 
     #[test]
     fn cache_prepare_remote_mismatch_and_disabled_lane_cannot_attach() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = rch_common::testing::short_socket_dir();
         let socket = directory.path().join("mismatch.sock");
         let server = reply_server(
             private_listener(&socket),
@@ -1557,7 +1557,7 @@ mod tests {
 
     #[test]
     fn cache_prepare_only_connect_refusal_is_stale_evidence() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = rch_common::testing::short_socket_dir();
         let stale = directory.path().join("stale.sock");
         drop(private_listener(&stale));
         assert!(matches!(
@@ -1577,7 +1577,7 @@ mod tests {
 
     #[test]
     fn cache_prepare_endpoint_aliases_and_lifetime_descriptions_share_one_lock() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = rch_common::testing::short_socket_dir();
         let sockets = directory.path().join("sockets");
         std::fs::create_dir(&sockets).unwrap();
         let alias = directory.path().join("socket-alias");
@@ -1613,7 +1613,7 @@ mod tests {
 
     #[test]
     fn cache_prepare_replaced_lock_path_is_never_spawn_authority() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = rch_common::testing::short_socket_dir();
         let owner = StartupLock::new(
             &directory.path().join("state"),
             &directory.path().join("rabs.sock"),
@@ -1652,7 +1652,7 @@ mod tests {
 
     #[test]
     fn cache_prepare_receipt_binds_socket_lock_and_live_owner_without_removing_endpoint() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = rch_common::testing::short_socket_dir();
         let socket = directory.path().join("rabs.sock");
         let mut lock = StartupLock::new(&directory.path().join("state"), &socket).unwrap();
         assert!(lock.acquire(&socket, deadline()).unwrap());

@@ -392,7 +392,7 @@ fn test_daemon_status_error_to_stderr() {
 fn test_daemon_status_stale_socket_exits_nonzero() {
     require_binary!();
 
-    let isolated = tempfile::tempdir().expect("isolated daemon status configuration");
+    let isolated = rch_common::testing::short_socket_dir();
     let socket = isolated.path().join("stale.sock");
     // Binding then dropping the listener leaves the socket file behind with
     // nothing accepting on it.
@@ -472,7 +472,7 @@ fn test_daemon_reload_without_daemon_exits_nonzero() {
 fn test_daemon_reload_stale_socket_exits_nonzero() {
     require_binary!();
 
-    let isolated = tempfile::tempdir().expect("isolated daemon reload configuration");
+    let isolated = rch_common::testing::short_socket_dir();
     let socket = isolated.path().join("stale.sock");
     drop(std::os::unix::net::UnixListener::bind(&socket).expect("bind stale socket"));
     let output = Command::new(rch_binary()) // ubs:ignore — trusted test binary from Cargo or RCH_BINARY.
@@ -503,7 +503,7 @@ fn test_daemon_reload_stale_socket_exits_nonzero() {
 fn reload_against_scripted_daemon(body: &'static str) -> (std::process::Output, String) {
     use std::io::Read;
 
-    let isolated = tempfile::tempdir().expect("isolated daemon reload configuration");
+    let isolated = rch_common::testing::short_socket_dir();
     let socket = isolated.path().join("rchd.sock");
     let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind scripted daemon");
     let (sent, received) = std::sync::mpsc::channel();
