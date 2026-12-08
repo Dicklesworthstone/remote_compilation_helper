@@ -899,9 +899,13 @@ mod tests {
         ));
         let query = discovery.scope_query(&inventory, &graph).unwrap().unwrap();
         assert!(query.contains("2>&1"));
+        // join_exec_command quotes every `=` word; env still reads the
+        // literal operand as an assignment.
         assert!(
-            query
-                .contains("env MODE=debug ninja -C build -f build.ninja -t query app app.o bundle")
+            query.contains(
+                "env 'MODE=debug' ninja -C build -f build.ninja -t query app app.o bundle"
+            ),
+            "{query}"
         );
         let reply = scope_reply(concat!(
             "app:\n  input: link\n    app.o\n  outputs:\n    bundle\n",
@@ -974,12 +978,23 @@ mod tests {
             let discovery = BuildSystemOutputDiscovery::for_command(Some(kind), command).unwrap();
             assert!(discovery.selection_query().is_none());
         }
-        let oversized = format!("ninja {}", "a".repeat(MAX_SCOPE_QUERY_BYTES));
+        // The largest literal command the classifier parses (64 KiB) still
+        // gets its inventory, but no oversized selection probe. One byte more
+        // is not a literal command, so it keeps the established policy.
+        let oversized = format!("ninja {}", "a".repeat(MAX_SCOPE_QUERY_BYTES - 6));
+        assert_eq!(oversized.len(), 65_536);
         let discovery =
             BuildSystemOutputDiscovery::for_command(Some(CompilationKind::Ninja), &oversized)
                 .unwrap();
         assert!(discovery.selection_query().is_none());
         assert!(discovery.query().contains("-t targets all"));
+        assert!(
+            BuildSystemOutputDiscovery::for_command(
+                Some(CompilationKind::Ninja),
+                &format!("{oversized}a"),
+            )
+            .is_none()
+        );
     }
 
     #[test]

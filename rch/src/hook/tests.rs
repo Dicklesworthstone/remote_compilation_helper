@@ -2989,7 +2989,25 @@ async fn clean_overlay_nested_pins_invalidate_warm_archives_and_cargo_artifacts(
     assert_ne!(first.overlay_fingerprint(), second.overlay_fingerprint());
     assert_ne!(first.execution_receipt(), second.execution_receipt());
 
-    let retained = tempfile::tempdir().unwrap().keep();
+    // The archive cache bypasses itself (by design, d7d5f595) below any
+    // ancestor owned by another non-root uid or group/world-writable without
+    // the sticky bit. rch's per-job TMPDIR on fleet hosts sits below both
+    // (/data owned by ubuntu on root logins, /data/tmp/rch 0775), so host the
+    // cache fixture under the root-owned sticky /tmp. It lives on tmpfs there:
+    // keep it only when the test fails.
+    struct RetainOnFailure(Option<tempfile::TempDir>);
+    impl Drop for RetainOnFailure {
+        fn drop(&mut self) {
+            if let Some(directory) = self.0.take().filter(|_| std::thread::panicking()) {
+                eprintln!(
+                    "nested-pin warm Cargo fixtures retained at {}",
+                    directory.keep().display()
+                );
+            }
+        }
+    }
+    let fixture = RetainOnFailure(Some(tempfile::tempdir_in("/tmp").unwrap()));
+    let retained = fixture.0.as_ref().unwrap().path().to_owned();
     // The archive cache refuses group-writable ancestors; a umask-002 host
     // would otherwise create this fixture 0775 and bypass the cache (bd-t19ig).
     std::fs::set_permissions(
@@ -3257,10 +3275,7 @@ async fn clean_overlay_nested_pins_invalidate_warm_archives_and_cargo_artifacts(
         std::fs::read_to_string(leaf.join("src/lib.rs")).unwrap(),
         "compile_error!(\"unselected dirt\");\n"
     );
-    eprintln!(
-        "nested-pin warm Cargo fixtures retained at {}",
-        retained.display()
-    );
+    drop(fixture);
 }
 
 #[cfg(target_os = "linux")]

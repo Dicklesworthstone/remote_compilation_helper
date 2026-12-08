@@ -2146,7 +2146,23 @@ mod tests {
         #[test]
         fn rollback_replaces_a_running_executable_without_terminating_its_process() {
             let fixture = Fixture::new(GOOD_BACKUP);
-            std::fs::copy(which::which("sleep").unwrap(), &fixture.destination).unwrap();
+            // The worker must execute the installed inode itself. Ubuntu
+            // 26.04's `sleep` is the uutils multi-call binary, which exits 1
+            // when its executable is named `rch-wkr`; GNU's copy is
+            // `gnusleep` there. Use the first sleep that runs as installed.
+            let runs_as_installed = |candidate: &str| {
+                which::which(candidate).is_ok_and(|path| {
+                    std::fs::copy(path, &fixture.destination).is_ok()
+                        && Command::new(&fixture.destination)
+                            .arg("0")
+                            .status()
+                            .is_ok_and(|status| status.success())
+                })
+            };
+            if !["gnusleep", "sleep"].into_iter().any(runs_as_installed) {
+                eprintln!("skipped: no sleep executable here runs under another file name");
+                return;
+            }
             let mut helper = RunningHelper(
                 Command::new(&fixture.destination)
                     .arg("30")
@@ -2156,10 +2172,8 @@ mod tests {
             assert!(helper.0.try_wait().unwrap().is_none());
             let output = fixture.run(true, None);
             assert!(output.status.success(), "{output:?}");
-            assert!(
-                helper.0.try_wait().unwrap().is_none(),
-                "active worker was stopped"
-            );
+            let status = helper.0.try_wait().unwrap();
+            assert!(status.is_none(), "active worker was stopped: {status:?}");
             assert_eq!(
                 std::fs::read(&fixture.destination).unwrap(),
                 fixture.source_bytes
