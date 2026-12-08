@@ -213,7 +213,7 @@ pub(crate) async fn release_worker(
     _build_id: Option<u64>,
     _exit_code: Option<i32>,
     _duration_ms: Option<u64>,
-    _bytes_transferred: Option<u64>,
+    _transfer: Option<rch_common::ReleaseTransferCounts>,
     _timing: Option<&CommandTimingBreakdown>,
     _local_wrapper_id: Option<&str>,
 ) -> anyhow::Result<()> {

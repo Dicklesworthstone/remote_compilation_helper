@@ -8,6 +8,7 @@
 //! the parent's re-exported `parse_selection_response`; the timeout helpers
 //! and `urlencoding_encode` stay `pub(super)` for the test suite.
 use super::*;
+use rch_common::ReleaseTransferCounts;
 use serde::Deserialize;
 
 #[path = "daemon_ipc/ssh_transport.rs"]
@@ -856,7 +857,7 @@ pub(crate) async fn release_worker(
     build_id: Option<u64>,
     exit_code: Option<i32>,
     duration_ms: Option<u64>,
-    bytes_transferred: Option<u64>,
+    transfer: Option<ReleaseTransferCounts>,
     timing: Option<&CommandTimingBreakdown>,
     local_wrapper_id: Option<&str>,
 ) -> anyhow::Result<()> {
@@ -867,7 +868,7 @@ pub(crate) async fn release_worker(
         build_id,
         exit_code,
         duration_ms,
-        bytes_transferred,
+        transfer,
         timing,
         local_wrapper_id,
         ReleaseFaults::default(),
@@ -902,7 +903,8 @@ pub(crate) struct ReleaseFaults<'a> {
 /// whether the failure blamed the worker (`worker_fault`, see
 /// `remote_failure_is_worker_fault`). The daemon then records no cache warmth
 /// for it. Confirmed disk exhaustion also enters temporary bypass until the
-/// recovery service measures headroom. Older daemons ignore unknown parameters.
+/// recovery service measures headroom. `transfer` is what the run uploaded and
+/// downloaded (bd-50j5k). Older daemons ignore unknown parameters.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn release_worker_with_fault(
     socket_path: &str,
@@ -911,7 +913,7 @@ pub(crate) async fn release_worker_with_fault(
     build_id: Option<u64>,
     exit_code: Option<i32>,
     duration_ms: Option<u64>,
-    bytes_transferred: Option<u64>,
+    transfer: Option<ReleaseTransferCounts>,
     timing: Option<&CommandTimingBreakdown>,
     local_wrapper_id: Option<&str>,
     faults: ReleaseFaults<'_>,
@@ -966,8 +968,18 @@ pub(crate) async fn release_worker_with_fault(
     if let Some(duration_ms) = duration_ms {
         request.push_str(&format!("&duration_ms={}", duration_ms));
     }
-    if let Some(bytes_transferred) = bytes_transferred {
-        request.push_str(&format!("&bytes_transferred={}", bytes_transferred));
+    if let Some(transfer) = transfer {
+        // Older daemons record only the undirected `bytes_transferred` in the
+        // build, and ignore the directional counts that feed
+        // rch_transfer_bytes_total and rch_transfer_files_total (bd-50j5k).
+        request.push_str(&format!(
+            "&bytes_transferred={}&upload_bytes={}&upload_files={}&download_bytes={}&download_files={}",
+            transfer.total_bytes(),
+            transfer.upload_bytes,
+            transfer.upload_files,
+            transfer.download_bytes,
+            transfer.download_files,
+        ));
     }
     if let Some(peak) = faults.disk_peak_output_bytes {
         request.push_str(&format!("&disk_peak_output_bytes={peak}"));

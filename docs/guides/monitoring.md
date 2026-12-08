@@ -248,6 +248,8 @@ Metrics most useful for dashboards and alerts:
 | `rch_build_queue_depth` | | Builds waiting for a worker |
 | `rch_build_duration_seconds` | `location` (`remote`) | Duration histogram of the remote builds `rch_builds_total` counts as `success` or `failure`, taken when the build is released |
 | `rch_transfer_duration_seconds` | `direction` (`upload`, `download`) | Source upload and artifact download time of each completed remote build, as the hook reports it in the release |
+| `rch_transfer_bytes_total` | `direction` (`upload`, `download`) | Bytes each completed remote run moved on the wire, as the hook reports them in the release: the source upload, and the artifacts and declared result directories it downloaded |
+| `rch_transfer_files_total` | `direction` (`upload`, `download`) | Files those transfers moved, reported the same way |
 | `rch_worker_status` | `worker`, `status` (always `current`) | 1 healthy, 2 degraded or draining, 0 otherwise |
 | `rch_worker_slots_total`, `rch_worker_slots_available` | `worker` | Slots per worker |
 | `rch_worker_latency_ms` | `worker` | Health-check latency histogram |
@@ -256,7 +258,8 @@ Metrics most useful for dashboards and alerts:
 | `rch_circuit_failures_total` | `worker` | Failures recorded against the worker's circuit |
 | `rch_circuit_trips_total` | `worker` | Times the circuit opened |
 | `rch_circuit_recoveries_total` | `worker` | Times the circuit closed again |
-| `rch_decision_latency_seconds` | `decision_type` | Decision latency histogram |
+| `rch_decision_latency_seconds` | `decision_type` (`compilation`, `worker_selection`) | Decision latency histogram |
+| `rch_decision_budget_violations_total` | `decision_type` | Decisions slower than their budget (5ms compilation, 10ms worker selection) |
 | `rch_local_fallback_reason_total` | `reason` | Selections that found no worker (and queue timeouts), by reason |
 | `rch_daemon_info` | `version` | Always 1; a scrape proves the daemon is up |
 | `rch_daemon_uptime_seconds` | | Seconds since the daemon started, set at each scrape |
@@ -267,16 +270,21 @@ counters count every failure and transition, whichever part of the daemon
 caused it (health probes, command failures, recovery, admin actions). The
 daemon adds them up when it is scraped.
 
-Three transfer families stay empty or at 0: `rch_transfer_bytes_total`,
-`rch_transfer_files_total` and `rch_transfer_compression_ratio`. The hook
-counts the bytes and files it transfers but sends neither to the daemon, and
-nothing measures a compression ratio. The Transfer Throughput panel therefore
-shows nothing, and the `RchPoorCompression` rule cannot fire.
+The transfer byte and file counters grow when a remote build is released, by
+everything that build moved, so their rate comes in steps. Byte counts are
+what went over the wire, compressed by rsync. Releases from older `rch`
+clients carry no counts and add nothing; the daemon accepts them as before.
+
+`rch_transfer_compression_ratio` stays empty: the hook reports only the bytes
+on the wire, not their uncompressed size, so nothing measures a ratio and the
+`RchPoorCompression` rule cannot fire.
 
 Command classification happens in the hook, so the daemon has no per-tier
-classification metrics: commands the hook rejects never reach it. For each
+classification metrics: commands the hook rejects never reach it. For the
+same reason there is no `decision_type="non_compilation"` latency. For each
 command the hook does send, its classification time is recorded in
-`rch_decision_latency_seconds{decision_type="compilation"}`.
+`rch_decision_latency_seconds{decision_type="compilation"}`, and the daemon's
+own worker selection time in `decision_type="worker_selection"`.
 
 ### OpenTelemetry (OTLP) Export
 
@@ -471,15 +479,19 @@ Import the provided Grafana dashboard from `docs/observability/grafana-dashboard
 
 Key panels included:
 1. **Overview** - Healthy workers, active builds, queue depth, slot utilization
-2. **Build Metrics** - Throughput by result, duration percentiles
+2. **Build Metrics** - Throughput by result and of selections that found no worker, duration percentiles
 3. **Worker Metrics** - Slots per worker, health check latency, status
-4. **Decision Latency (SLA Critical)** - P95/P99 for non-compilation (<1ms) and compilation (<5ms)
+4. **Decision Latency (SLA Critical)** - P95/P99 for worker selection (<10ms) and compilation (<5ms)
 5. **Circuit Breaker** - State per worker, trip/recovery events
 6. **Transfer Metrics** - Upload/download throughput and duration
 7. **API Metrics** - Request rate by endpoint, active connections
 
-The Transfer Throughput panel stays empty, because the daemon receives no
-transfer byte counts ([Prometheus Integration](#prometheus-integration)).
+The Build Throughput panel's "No Worker (local fallback)" series is
+`rch_local_fallback_reason_total`: selections that found no worker, and
+queued builds that timed out. Local runs the hook decides without asking the
+daemon, such as when the daemon is unreachable, are not in it. The daemon
+has no latency for non-compilation commands, which the hook decides alone
+([Prometheus Integration](#prometheus-integration)).
 
 ### Prometheus AlertManager Rules
 
@@ -504,7 +516,8 @@ Alert groups:
 - **rch-slot-utilization** - Capacity planning alerts
 
 `RchPoorCompression` reads `rch_transfer_compression_ratio`, which nothing
-measures yet, so it never fires.
+measures yet, so it never fires. There is no rule for the 1ms
+non-compilation budget, because the daemon never sees those decisions.
 
 ### Terminal Dashboard
 

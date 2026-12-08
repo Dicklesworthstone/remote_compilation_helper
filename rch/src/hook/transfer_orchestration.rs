@@ -45,7 +45,7 @@ use super::formatting::{cache_hit, detect_target_label, emit_job_banner, render_
 use super::progress_reporting::{
     BuildHeartbeatLoop, BuildHeartbeatSnapshot, mark_heartbeat_progress,
 };
-use super::remote_result::RemoteExecutionResult;
+use super::remote_result::{RemoteExecutionResult, transfer_counts};
 use super::repo_updater::maybe_sync_repo_set_with_repo_updater;
 use super::source_fidelity::{
     PreparedSourceContentRoot, attach_coalesced_source_roots, attach_prepared_attestation,
@@ -3068,6 +3068,7 @@ async fn execute_remote_compilation_inner(
                 sync_up: Some(Duration::from_millis(sync_result.duration_ms)),
                 ..Default::default()
             },
+            transfer: transfer_counts(&sync_result, None, &[]),
             result_dirs: Vec::new(),
             disk_roots: mutable_source_authority_roots,
             disk_peak_output_bytes: None,
@@ -4989,6 +4990,7 @@ async fn execute_remote_compilation_inner(
         stderr: stderr_capture,
         duration_ms: result.duration_ms,
         timing,
+        transfer: transfer_counts(&sync_result, artifacts_result.as_ref(), &exec_dir_stats),
         result_dirs: exec_dir_stats,
         disk_roots,
         disk_peak_output_bytes,

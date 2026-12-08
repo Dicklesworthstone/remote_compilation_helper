@@ -319,14 +319,14 @@ pub use types::{
     CompilationTimingBreakdown, DashboardConfig, DoctorConfig, DoctorWebhookEndpoint,
     DoctorWebhookFormat, DoctorWebhooksConfig, EnvironmentConfig, ExecutionConfig, FairnessConfig,
     FleetConfig, GeneralConfig, MetricsAggregator, OS_TAG_PREFIX, OutputConfig, OutputVisibility,
-    PathTopologyConfig, RchConfig, ReleaseRequest, RemoteBuildJobs, RequiredRuntime, RetryConfig,
-    SELECTION_RESPONSE_PROTOCOL_VERSION, SavedTimeStats, SelectedWorker, SelectionConfig,
-    SelectionDiagnostics, SelectionReason, SelectionRequest, SelectionResponse, SelectionStrategy,
-    SelectionWeightConfig, SelfHealingConfig, SelfHealingLogLevel, SelfTestConfig,
-    SelfTestFailureAction, SelfTestWorkers, SourceTopology, SourceTopologyMismatch, TransferConfig,
-    WorkerCapabilities, WorkerConfig, WorkerId, WorkerSelectionDiagnostic,
-    WorkerSelectionDiagnosticDecision, WorkerStatus, declared_os, default_socket_path, os_tag,
-    validate_remote_base, x86_64_microarch_level_from_flags,
+    PathTopologyConfig, RchConfig, ReleaseRequest, ReleaseTransferCounts, RemoteBuildJobs,
+    RequiredRuntime, RetryConfig, SELECTION_RESPONSE_PROTOCOL_VERSION, SavedTimeStats,
+    SelectedWorker, SelectionConfig, SelectionDiagnostics, SelectionReason, SelectionRequest,
+    SelectionResponse, SelectionStrategy, SelectionWeightConfig, SelfHealingConfig,
+    SelfHealingLogLevel, SelfTestConfig, SelfTestFailureAction, SelfTestWorkers, SourceTopology,
+    SourceTopologyMismatch, TransferConfig, WorkerCapabilities, WorkerConfig, WorkerId,
+    WorkerSelectionDiagnostic, WorkerSelectionDiagnosticDecision, WorkerStatus, declared_os,
+    default_socket_path, os_tag, validate_remote_base, x86_64_microarch_level_from_flags,
 };
 
 // Testing module re-exports

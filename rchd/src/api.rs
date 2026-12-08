@@ -1855,6 +1855,7 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
         let mut exit_code = None;
         let mut duration_ms = None;
         let mut bytes_transferred = None;
+        let mut transfer: Option<rch_common::ReleaseTransferCounts> = None;
         let mut disk_peak_output_bytes = None;
         let mut disk_peak_growth_bytes = None;
         let mut disk_observation = None;
@@ -1884,6 +1885,20 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
                 }
                 "duration_ms" => duration_ms = value.parse().ok(),
                 "bytes_transferred" => bytes_transferred = value.parse().ok(),
+                "upload_bytes" | "upload_files" | "download_bytes" | "download_files" => {
+                    // These only feed metrics: like `bytes_transferred`, a
+                    // malformed count is dropped rather than failing the
+                    // release that returns the build's slots (bd-50j5k).
+                    if let Ok(count) = value.parse::<u64>() {
+                        let counts = transfer.get_or_insert_with(Default::default);
+                        match key {
+                            "upload_bytes" => counts.upload_bytes = count,
+                            "upload_files" => counts.upload_files = count,
+                            "download_bytes" => counts.download_bytes = count,
+                            _ => counts.download_files = count,
+                        }
+                    }
+                }
                 "disk_peak_output_bytes" => {
                     anyhow::ensure!(
                         disk_peak_output_bytes.is_none(),
@@ -1963,6 +1978,7 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
             exit_code,
             duration_ms,
             bytes_transferred,
+            transfer,
             disk_peak_output_bytes,
             disk_peak_growth_bytes,
             disk_observation,
@@ -5041,6 +5057,11 @@ async fn handle_release_worker_from(
         if let Some(timing) = rec.timing.as_ref() {
             metrics::observe_transfer_timing(timing);
         }
+        // Counted once, here, where the build first becomes terminal: a
+        // retried release of it returned above.
+        if let Some(transfer) = request.transfer.as_ref() {
+            metrics::record_transfer_counts(transfer);
+        }
         ctx.events.emit(
             if remote_command_started {
                 "build_completed"
@@ -7149,6 +7170,7 @@ mod tests {
 
         let release = |owner: &str| ReleaseRequest {
             worker_source_topology_mismatch: None,
+            transfer: None,
             disk_peak_output_bytes: None,
             disk_peak_growth_bytes: None,
             disk_observation: None,
@@ -7262,6 +7284,7 @@ mod tests {
     fn disk_contention_release(build_id: u64) -> ReleaseRequest {
         ReleaseRequest {
             worker_source_topology_mismatch: None,
+            transfer: None,
             disk_peak_output_bytes: None,
             disk_peak_growth_bytes: None,
             disk_observation: None,
@@ -11837,6 +11860,7 @@ mod tests {
             &ctx,
             ReleaseRequest {
                 worker_source_topology_mismatch: None,
+                transfer: None,
                 local_wrapper_id: Some("rchw-daemon-correlation".to_string()),
                 disk_peak_output_bytes: None,
                 disk_peak_growth_bytes: None,
@@ -16401,6 +16425,7 @@ mod tests {
     fn disk_fault_release_request(build_id: u64) -> ReleaseRequest {
         ReleaseRequest {
             worker_source_topology_mismatch: None,
+            transfer: None,
             disk_peak_output_bytes: None,
             disk_peak_growth_bytes: None,
             disk_observation: None,
@@ -16804,6 +16829,7 @@ mod tests {
 
         let request = ReleaseRequest {
             worker_source_topology_mismatch: None,
+            transfer: None,
             local_wrapper_id: None,
             worker_id: WorkerId::new("worker1"),
             slots: 4,
@@ -16979,6 +17005,7 @@ mod tests {
         other_pid.pid += 1;
         let release = |worker_id: &str, local_wrapper_id: Option<&str>| ReleaseRequest {
             worker_source_topology_mismatch: None,
+            transfer: None,
             local_wrapper_id: local_wrapper_id.map(str::to_owned),
             worker_id: WorkerId::new(worker_id),
             slots: 4,
@@ -17060,6 +17087,7 @@ mod tests {
 
         let request = ReleaseRequest {
             worker_source_topology_mismatch: None,
+            transfer: None,
             local_wrapper_id: None,
             worker_id: WorkerId::new("worker1"),
             slots: 4,
@@ -17130,6 +17158,7 @@ mod tests {
         let mut events = ctx.events.subscribe();
         let release = ReleaseRequest {
             worker_source_topology_mismatch: None,
+            transfer: None,
             local_wrapper_id: Some(wrapper.into()),
             worker_id: WorkerId::new("worker1"),
             slots: 2,
@@ -17306,6 +17335,7 @@ mod tests {
                 .await;
             let release = ReleaseRequest {
                 worker_source_topology_mismatch: None,
+                transfer: None,
                 local_wrapper_id: None,
                 worker_id: original.id.clone(),
                 disk_peak_output_bytes: None,
@@ -17376,6 +17406,7 @@ mod tests {
 
         let request = ReleaseRequest {
             worker_source_topology_mismatch: None,
+            transfer: None,
             local_wrapper_id: None,
             worker_id: WorkerId::new("worker1"),
             slots: 0,
@@ -17421,6 +17452,7 @@ mod tests {
 
         let release = || ReleaseRequest {
             worker_source_topology_mismatch: None,
+            transfer: None,
             disk_peak_output_bytes: None,
             disk_peak_growth_bytes: None,
             disk_observation: None,
@@ -17474,6 +17506,7 @@ mod tests {
                     &ctx,
                     ReleaseRequest {
                         worker_source_topology_mismatch: None,
+                        transfer: None,
                         local_wrapper_id: None,
                         disk_peak_output_bytes: None,
                         disk_peak_growth_bytes: None,
@@ -17518,6 +17551,7 @@ mod tests {
             &ctx,
             ReleaseRequest {
                 worker_source_topology_mismatch: None,
+                transfer: None,
                 local_wrapper_id: None,
                 worker_id: WorkerId::new("worker1"),
                 slots: 4,
@@ -17571,6 +17605,7 @@ mod tests {
         };
         let release = |build_id| ReleaseRequest {
             worker_source_topology_mismatch: None,
+            transfer: None,
             disk_peak_output_bytes: None,
             disk_peak_growth_bytes: None,
             disk_observation: None,
@@ -17692,6 +17727,7 @@ mod tests {
 
         let request = ReleaseRequest {
             worker_source_topology_mismatch: None,
+            transfer: None,
             local_wrapper_id: None,
             worker_id: WorkerId::new("worker1"),
             slots: 4,
@@ -17781,6 +17817,7 @@ mod tests {
             &ctx,
             ReleaseRequest {
                 worker_source_topology_mismatch: None,
+                transfer: None,
                 local_wrapper_id: None,
                 worker_id: WorkerId::new("worker1"),
                 slots: 2,
@@ -17818,6 +17855,85 @@ mod tests {
             assert!(histogram.get_sample_count() > count);
             assert!(histogram.get_sample_sum() >= sum + seconds);
         }
+    }
+
+    /// bd-50j5k: rch_transfer_bytes_total and rch_transfer_files_total stayed
+    /// 0, because no release told rchd what the hook moved. The hook's release
+    /// now carries each build's upload and download bytes and files.
+    #[tokio::test]
+    async fn test_release_records_directional_transfer_counts_once() {
+        let _guard = test_guard!();
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("worker1", 8)).await;
+        let ctx = make_test_context(pool.clone());
+        let build_id = ctx
+            .history
+            .start_active_build(
+                "transfer-metrics-project".to_string(),
+                "worker1".to_string(),
+                "cargo build".to_string(),
+                12345,
+                2,
+                rch_common::BuildLocation::Remote,
+            )
+            .id;
+        assert!(
+            pool.get(&WorkerId::new("worker1"))
+                .await
+                .unwrap()
+                .reserve_slots(2)
+                .await
+        );
+        ctx.history
+            .record_build_heartbeat(rch_common::BuildHeartbeatRequest {
+                build_id,
+                worker_id: WorkerId::new("worker1"),
+                hook_pid: None,
+                local_wrapper_id: None,
+                remote_pgid_file: None,
+                phase: rch_common::BuildHeartbeatPhase::Execute,
+                detail: None,
+                progress_counter: Some(1),
+                progress_percent: None,
+            })
+            .expect("heartbeat accepted");
+        let ApiRequest::ReleaseWorker(request) = parse_request(&format!(
+            "POST /release-worker?worker=worker1&slots=2&build_id={build_id}&exit_code=0\
+             &bytes_transferred=7340032&upload_bytes=5242880&upload_files=120\
+             &download_bytes=2097152&download_files=3"
+        ))
+        .unwrap() else {
+            panic!("release request expected");
+        };
+
+        // No other test records these series, so the deltas are exact.
+        let counts = |direction: &str| {
+            (
+                metrics::TRANSFER_BYTES_TOTAL
+                    .with_label_values(&[direction])
+                    .get(),
+                metrics::TRANSFER_FILES_TOTAL
+                    .with_label_values(&[direction])
+                    .get(),
+            )
+        };
+        let (upload, download) = (counts("upload"), counts("download"));
+        handle_release_worker(&ctx, (*request).clone())
+            .await
+            .unwrap();
+        // A retried release of the finished build adds nothing.
+        handle_release_worker(&ctx, *request).await.unwrap();
+        assert!(ctx.history.has_terminal_build(build_id));
+        assert_eq!(
+            counts("upload"),
+            (upload.0 + 5_242_880.0, upload.1 + 120.0),
+            "upload bytes and files"
+        );
+        assert_eq!(
+            counts("download"),
+            (download.0 + 2_097_152.0, download.1 + 3.0),
+            "download bytes and files"
+        );
     }
 
     /// bd-ejd3e: rch_daemon_connections_active stayed 0 however many clients
@@ -18503,6 +18619,7 @@ mod tests {
             &ctx,
             ReleaseRequest {
                 worker_source_topology_mismatch: None,
+                transfer: None,
                 local_wrapper_id: None,
                 worker_id: WorkerId::new("disk-worker"),
                 disk_peak_output_bytes: None,

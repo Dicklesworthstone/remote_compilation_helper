@@ -258,6 +258,7 @@
       },
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 6 },
       "id": 10,
+      "description": "Successful and Failed: remote builds released per minute. No Worker (local fallback): worker selections that found no worker, and queued builds that timed out (rch_local_fallback_reason_total); the hook then runs the command locally, or refuses it when remote execution is required. Fallbacks the hook decides without asking rchd, such as an unreachable daemon, are not counted.",
       "options": {
         "legend": { "calcs": ["mean", "max"], "displayMode": "table", "placement": "bottom" },
         "tooltip": { "mode": "multi", "sort": "desc" }
@@ -272,8 +273,8 @@
           "legendFormat": "Failed"
         },
         {
-          "expr": "sum(rate(rch_builds_total{result=\"local\"}[5m])) * 60",
-          "legendFormat": "Local Fallback"
+          "expr": "sum(rate(rch_local_fallback_reason_total[5m])) * 60",
+          "legendFormat": "No Worker (local fallback)"
         }
       ],
       "title": "Build Throughput (per minute)",
@@ -442,7 +443,7 @@
     },
     {
       "datasource": "${DS_PROMETHEUS}",
-      "description": "Non-compilation commands must complete in < 1ms (95th percentile)",
+      "description": "rchd's worker selection must complete in < 10ms (95th percentile). Non-compilation commands are decided in the hook and never reach rchd, so it has no latency for them.",
       "fieldConfig": {
         "defaults": {
           "color": { "mode": "palette-classic" },
@@ -459,7 +460,7 @@
           },
           "thresholds": {
             "mode": "absolute",
-            "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 0.001 }]
+            "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 0.01 }]
           },
           "unit": "s"
         }
@@ -472,15 +473,15 @@
       },
       "targets": [
         {
-          "expr": "histogram_quantile(0.95, sum(rate(rch_decision_latency_seconds_bucket{decision_type=\"non_compilation\"}[5m])) by (le))",
-          "legendFormat": "Non-compilation P95"
+          "expr": "histogram_quantile(0.95, sum(rate(rch_decision_latency_seconds_bucket{decision_type=\"worker_selection\"}[5m])) by (le))",
+          "legendFormat": "Worker selection P95"
         },
         {
-          "expr": "histogram_quantile(0.99, sum(rate(rch_decision_latency_seconds_bucket{decision_type=\"non_compilation\"}[5m])) by (le))",
-          "legendFormat": "Non-compilation P99"
+          "expr": "histogram_quantile(0.99, sum(rate(rch_decision_latency_seconds_bucket{decision_type=\"worker_selection\"}[5m])) by (le))",
+          "legendFormat": "Worker selection P99"
         }
       ],
-      "title": "Non-Compilation Decision Latency (Budget: 1ms)",
+      "title": "Worker Selection Decision Latency (Budget: 10ms)",
       "type": "timeseries"
     },
     {
@@ -553,8 +554,8 @@
       },
       "targets": [
         {
-          "expr": "increase(rch_decision_budget_violations_total{decision_type=\"non_compilation\"}[1h])",
-          "legendFormat": "Non-compilation violations"
+          "expr": "increase(rch_decision_budget_violations_total{decision_type=\"worker_selection\"}[1h])",
+          "legendFormat": "Worker selection violations"
         },
         {
           "expr": "increase(rch_decision_budget_violations_total{decision_type=\"compilation\"}[1h])",
@@ -657,7 +658,7 @@
     },
     {
       "datasource": "${DS_PROMETHEUS}",
-      "description": "Empty: the rch hook counts the bytes it transfers but does not send them to rchd.",
+      "description": "Source upload and artifact/result download bytes per second, as the rch hook reports them when it releases each remote build. These are bytes on the wire (rsync compresses), counted when the build finishes; builds released by older rch clients add nothing.",
       "fieldConfig": {
         "defaults": {
           "color": { "mode": "palette-classic" },

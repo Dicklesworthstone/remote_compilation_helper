@@ -1113,6 +1113,38 @@ pub struct SelectionDiagnostics {
     pub workers: Vec<WorkerSelectionDiagnostic>,
 }
 
+/// Bytes and files one remote build moved, by direction, as the hook reports
+/// them when it releases the build (bd-50j5k).
+///
+/// Bytes are what each transfer reported moving on the wire (rsync compresses
+/// them); the hook has no uncompressed size, so these give no compression
+/// ratio. On the release request they travel as the `upload_bytes`,
+/// `upload_files`, `download_bytes` and `download_files` query parameters,
+/// which older daemons ignore.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseTransferCounts {
+    /// Source bytes uploaded to the worker.
+    #[serde(default)]
+    pub upload_bytes: u64,
+    /// Source files uploaded to the worker.
+    #[serde(default)]
+    pub upload_files: u64,
+    /// Artifact and result-directory bytes downloaded from the worker.
+    #[serde(default)]
+    pub download_bytes: u64,
+    /// Artifact and result-directory files downloaded from the worker.
+    #[serde(default)]
+    pub download_files: u64,
+}
+
+impl ReleaseTransferCounts {
+    /// Upload and download bytes together: the undirected
+    /// [`ReleaseRequest::bytes_transferred`] older daemons record.
+    pub fn total_bytes(&self) -> u64 {
+        self.upload_bytes.saturating_add(self.download_bytes)
+    }
+}
+
 /// Request to release reserved worker slots.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReleaseRequest {
@@ -1137,6 +1169,10 @@ pub struct ReleaseRequest {
     /// Optional bytes transferred during the pipeline (upload + artifact download).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bytes_transferred: Option<u64>,
+    /// The same transfer by direction, with file counts (bd-50j5k). Releases
+    /// from older clients carry none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer: Option<ReleaseTransferCounts>,
     /// Peak allocated output bytes, including the preexisting output pool.
     /// Only a confirmed worker receipt may supply this measurement.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -547,6 +547,14 @@ fn source_topology_preflight_failure<'a>(
         .filter(|failure| &failure.worker_id == worker_id)
 }
 
+/// What a completed remote run uploaded and downloaded, for its release
+/// (bd-50j5k). A failed run returns no counts, so its release reports none.
+fn remote_release_transfer(
+    result: &anyhow::Result<remote_result::RemoteExecutionResult>,
+) -> Option<rch_common::ReleaseTransferCounts> {
+    result.as_ref().ok().map(|result| result.transfer)
+}
+
 /// Keep failure evidence tied to the selected worker and the transfer's
 /// direction. An unresolved source/execution owner still takes precedence:
 /// its reservation cannot be completed merely because disk exhaustion was
@@ -6112,7 +6120,7 @@ pub async fn run_exec(
                 Some(remote_build_id),
                 Some(release_exit_code),
                 None,
-                None,
+                remote_release_transfer(&result),
                 release_timing.as_ref(),
                 Some(&wrapper_id),
                 release_faults,
@@ -7808,7 +7816,7 @@ async fn handle_selection_response(
         response.build_id,
         Some(release_exit_code),
         None,
-        None,
+        remote_release_transfer(&result),
         release_timing.as_ref(),
         None,
         release_faults,

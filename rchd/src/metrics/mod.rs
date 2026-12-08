@@ -3,8 +3,8 @@
 //! This module provides comprehensive observability metrics including:
 //! - Worker metrics (status, slots, latency)
 //! - Build metrics (total, active, duration)
-//! - Transfer metrics (duration; bytes, files and compression ratio are not
-//!   reported to the daemon yet)
+//! - Transfer metrics (duration, bytes and files; nothing measures a
+//!   compression ratio)
 //! - Circuit breaker metrics (state, failures, trips, recoveries)
 //! - Decision latency metrics (CRITICAL for AGENTS.md compliance)
 //! - OpenTelemetry tracing support (optional)
@@ -28,7 +28,7 @@ use lazy_static::lazy_static;
 use prometheus::{
     CounterVec, Encoder, GaugeVec, HistogramOpts, HistogramVec, Opts, Registry, TextEncoder,
 };
-use rch_common::{CircuitEventCounts, CommandTimingBreakdown};
+use rch_common::{CircuitEventCounts, CommandTimingBreakdown, ReleaseTransferCounts};
 use std::time::{Duration, Instant};
 
 lazy_static! {
@@ -136,26 +136,28 @@ lazy_static! {
     // =========================================================================
     // Transfer Metrics
     //
-    // The hook counts transfer bytes and files, but no daemon request carries
-    // them (its release sends no `bytes_transferred`), and nothing measures a
-    // compression ratio, so those three families stay empty. The release does
-    // carry each build's upload and download durations.
+    // The hook's release of each remote build carries what it uploaded and
+    // downloaded: durations, bytes and files (bd-50j5k). Its bytes are those
+    // moved on the wire, with no uncompressed size, so nothing measures a
+    // compression ratio and that family stays empty.
     // =========================================================================
 
-    /// Total bytes transferred by direction (not reported to the daemon yet).
+    /// Bytes the hook's releases report moving on the wire, by direction.
     pub static ref TRANSFER_BYTES_TOTAL: CounterVec = CounterVec::new(
         Opts::new(
             "rch_transfer_bytes_total",
-            "Bytes transferred; the hook does not report them to rchd yet, so this stays 0"
+            "Bytes completed remote builds moved on the wire (source upload; artifact and \
+             result download), as the hook reports them at release"
         ),
         &["direction"]
     ).expect("Failed to create TRANSFER_BYTES_TOTAL metric");
 
-    /// Total files transferred by direction (not reported to the daemon yet).
+    /// Files the hook's releases report moving, by direction.
     pub static ref TRANSFER_FILES_TOTAL: CounterVec = CounterVec::new(
         Opts::new(
             "rch_transfer_files_total",
-            "Files transferred; the hook does not report them to rchd yet, so this stays empty"
+            "Files completed remote builds moved (source upload; artifact and result download), \
+             as the hook reports them at release"
         ),
         &["direction"]
     ).expect("Failed to create TRANSFER_FILES_TOTAL metric");
@@ -171,11 +173,13 @@ lazy_static! {
         &["direction"]
     ).expect("Failed to create TRANSFER_DURATION metric");
 
-    /// Compression effectiveness ratio (not measured yet).
+    /// Compression effectiveness ratio (not measured: the hook reports only
+    /// the bytes on the wire, not their uncompressed size).
     pub static ref TRANSFER_COMPRESSION_RATIO: prometheus::Histogram = prometheus::Histogram::with_opts(
         HistogramOpts::new(
             "rch_transfer_compression_ratio",
-            "Compression effectiveness ratio; nothing measures it yet, so this stays empty"
+            "Compression effectiveness ratio; the hook reports no uncompressed size to compare \
+             with the bytes on the wire, so nothing measures it and this stays empty"
         )
         .buckets(vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0])
     ).expect("Failed to create TRANSFER_COMPRESSION_RATIO metric");
@@ -323,9 +327,14 @@ pub fn register_metrics() -> Result<()> {
     REGISTRY.register(Box::new(BUILD_DURATION.clone()))?;
     REGISTRY.register(Box::new(BUILD_QUEUE_DEPTH.clone()))?;
 
-    // Transfer metrics
+    // Transfer metrics. Both directions start at 0, so the first release's
+    // counts show up in rate() and increase() rather than as the first sample.
     REGISTRY.register(Box::new(TRANSFER_BYTES_TOTAL.clone()))?;
     REGISTRY.register(Box::new(TRANSFER_FILES_TOTAL.clone()))?;
+    for direction in ["upload", "download"] {
+        let _ = TRANSFER_BYTES_TOTAL.with_label_values(&[direction]);
+        let _ = TRANSFER_FILES_TOTAL.with_label_values(&[direction]);
+    }
     REGISTRY.register(Box::new(TRANSFER_DURATION.clone()))?;
     REGISTRY.register(Box::new(TRANSFER_COMPRESSION_RATIO.clone()))?;
 
@@ -508,6 +517,15 @@ pub fn observe_transfer_timing(timing: &CommandTimingBreakdown) {
     if let Some(download) = timing.sync_down {
         observe_transfer_duration("download", download.as_secs_f64());
     }
+}
+
+/// Add the bytes and files a completed build's release reported to the
+/// upload and download counters.
+pub fn record_transfer_counts(transfer: &ReleaseTransferCounts) {
+    inc_transfer_bytes("upload", transfer.upload_bytes);
+    inc_transfer_files("upload", transfer.upload_files);
+    inc_transfer_bytes("download", transfer.download_bytes);
+    inc_transfer_files("download", transfer.download_files);
 }
 
 // ============================================================================
@@ -914,13 +932,16 @@ mod tests {
 
         info!("INPUT: Recording transfer events");
 
-        inc_transfer_bytes("upload", 1_000_000);
-        inc_transfer_files("upload", 50);
-        observe_transfer_duration("upload", 2.5);
+        // Releases in other tests add to the real upload and download series
+        // (bd-50j5k), so this exact check uses a label of its own.
+        let direction = "helper-test";
+        inc_transfer_bytes(direction, 1_000_000);
+        inc_transfer_files(direction, 50);
+        observe_transfer_duration(direction, 2.5);
         observe_compression_ratio(0.65);
 
-        let bytes = TRANSFER_BYTES_TOTAL.with_label_values(&["upload"]).get();
-        let files = TRANSFER_FILES_TOTAL.with_label_values(&["upload"]).get();
+        let bytes = TRANSFER_BYTES_TOTAL.with_label_values(&[direction]).get();
+        let files = TRANSFER_FILES_TOTAL.with_label_values(&[direction]).get();
 
         assert_eq!(bytes, 1_000_000.0);
         assert_eq!(files, 50.0);

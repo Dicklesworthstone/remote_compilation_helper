@@ -8354,6 +8354,7 @@ fn runtime_recovery_reporting_only_uses_observed_direct_or_cargo_wrapped_sigill(
             stderr: stderr.to_owned(),
             duration_ms: 1,
             timing: CommandTimingBreakdown::default(),
+            transfer: Default::default(),
             result_dirs: Vec::new(),
             disk_roots: Vec::new(),
             disk_peak_output_bytes: None,
@@ -9609,6 +9610,7 @@ fn source_upload_disk_release_never_infers_worker_pressure_from_untyped_transfer
             stderr: "No space left on device".into(),
             duration_ms: 10,
             timing: Default::default(),
+            transfer: Default::default(),
             result_dirs: Vec::new(),
             disk_roots: vec!["/build-volume/target".into()],
             disk_peak_output_bytes: None,
@@ -9620,6 +9622,93 @@ fn source_upload_disk_release_never_infers_worker_pressure_from_untyped_transfer
         assert_eq!(faults.worker_fault, exit_code != 0);
         assert_eq!(faults.worker_disk_full, exit_code != 0);
         assert_eq!(faults.worker_disk_roots, ["/build-volume/target"]);
+    }
+}
+
+/// bd-50j5k: both remote release paths sent no transfer counts, so rchd's
+/// rch_transfer_bytes_total and rch_transfer_files_total stayed 0. A completed
+/// run's source upload, artifact download and result-directory download now
+/// reach the release request; a failed run still reports none.
+#[tokio::test]
+async fn completed_remote_run_release_carries_its_transfer_counts() {
+    let _guard = test_guard!();
+    let upload = SyncResult {
+        bytes_transferred: 5_242_880,
+        files_transferred: 120,
+        duration_ms: 900,
+    };
+    let artifacts = SyncResult {
+        bytes_transferred: 2_000_000,
+        files_transferred: 2,
+        duration_ms: 300,
+    };
+    let result_dir = remote_result::ExecResultDirStat {
+        path: "results".into(),
+        remote_source: "/remote/app/results".into(),
+        local_destination: "/local/app/results".into(),
+        files: 1,
+        bytes: 97_152,
+        status: "ok".into(),
+    };
+    let completed = Ok(remote_result::RemoteExecutionResult {
+        deadline_triggered: false,
+        exit_code: 0,
+        stderr: String::new(),
+        duration_ms: 10,
+        timing: Default::default(),
+        transfer: remote_result::transfer_counts(&upload, Some(&artifacts), &[result_dir]),
+        result_dirs: Vec::new(),
+        disk_roots: Vec::new(),
+        disk_peak_output_bytes: None,
+        disk_observation: None,
+        cargo_stdout: None,
+        source_sync: None,
+    });
+    let failed = Err(anyhow::anyhow!("SSH command timed out after 20s"));
+    let worker = WorkerId::new("transfer-worker");
+    for (result, reported) in [(&completed, true), (&failed, false)] {
+        let root = tempfile::tempdir().unwrap().keep();
+        let socket = root.join("daemon.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut request = String::new();
+            TokioBufReader::new(reader)
+                .read_line(&mut request)
+                .await
+                .unwrap();
+            writer.write_all(b"HTTP/1.1 200 OK\r\n").await.unwrap();
+            request
+        };
+        let client = release_worker_with_fault(
+            socket.to_str().unwrap(),
+            &worker,
+            2,
+            Some(42),
+            Some(0),
+            None,
+            remote_release_transfer(result),
+            None,
+            Some("transfer-owner"),
+            daemon_ipc::ReleaseFaults::default(),
+        );
+        let (released, request) = timeout(Duration::from_secs(5), async {
+            tokio::join!(client, server)
+        })
+        .await
+        .expect("release fixture must terminate");
+        released.unwrap();
+        // Upload: 5 MiB in 120 files. Download: 2 artifacts and 1 result
+        // file, 2 MiB in all. Older daemons read only the 7 MiB total.
+        let counts = "&bytes_transferred=7340032&upload_bytes=5242880&upload_files=120\
+                      &download_bytes=2097152&download_files=3";
+        assert_eq!(request.contains(counts), reported, "{request}");
+        if !reported {
+            for key in ["bytes_transferred=", "upload_", "download_"] {
+                assert!(!request.contains(key), "{request}");
+            }
+        }
     }
 }
 
@@ -9661,6 +9750,7 @@ fn live_checkout_refusal_reaches_the_release_only_from_the_source_sync() {
         stderr: refusal.into(),
         duration_ms: 10,
         timing: Default::default(),
+        transfer: Default::default(),
         result_dirs: Vec::new(),
         disk_roots: Vec::new(),
         disk_peak_output_bytes: None,
