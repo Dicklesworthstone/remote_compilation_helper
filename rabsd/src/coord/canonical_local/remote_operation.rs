@@ -1293,12 +1293,13 @@ mod tests {
         };
         let name = "libcached.rlib";
         let bytes = b"closed archive publication";
-        let offer = lineage.commit_leaf(81, &[(name, OutputRole::Archive, bytes)]);
+        // An .rlib publishes as Materializable: validate_immutable_library_manifest rejects any other role for it.
+        let offer = lineage.commit_leaf(81, &[(name, OutputRole::Materializable, bytes)]);
         let object = &offer
             .manifest
             .logical_outputs
             .iter()
-            .find(|output| output.role == OutputRole::Archive)
+            .find(|output| output.role == OutputRole::Materializable)
             .unwrap()
             .object
             .0;
