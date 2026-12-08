@@ -628,6 +628,9 @@ mod tests {
     /// a real worker has: one tmp base per daemon, not one shared with
     /// strangers. It sits beside the fixture's `projects/` so the tmp-base
     /// pass scans only this test's own tree.
+    ///
+    /// The sweep's snapshot capture locates rch-wkr itself, so pin it to the
+    /// worker built from this tree, never the host's installed release.
     fn run_sweep(cmd: &str, fixture_root: &std::path::Path) -> std::process::Output {
         let private_tmp = fixture_root.join("tmp");
         std::fs::create_dir_all(&private_tmp).expect("create private TMPDIR");
@@ -635,6 +638,7 @@ mod tests {
             .arg("-c")
             .arg(cmd)
             .env("TMPDIR", &private_tmp)
+            .env("RCH_WKR_BIN", rch_common::testing::worker_binary())
             .output()
             .expect("run sweep script under sh")
     }

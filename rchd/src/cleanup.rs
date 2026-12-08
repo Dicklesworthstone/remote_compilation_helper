@@ -1163,6 +1163,9 @@ mod tests {
                 .args(["--exact", test, "--nocapture"])
                 .env(ROOT, &root)
                 .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+                // The cancellation payload locates rch-wkr itself; without
+                // this it falls back to the host's installed worker.
+                .env("RCH_WKR_BIN", rch_common::testing::worker_binary())
                 .kill_on_drop(true)
                 .output(),
         )

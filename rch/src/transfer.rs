@@ -25067,6 +25067,7 @@ fn main() {
             .arg(remote_build_watchdog_script())
             .arg(pgf.to_str().unwrap())
             .arg("head -c 1048576 /dev/zero >&2; sleep 60")
+            .env("RCH_WKR_BIN", native_control_worker_for_test())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
@@ -25499,6 +25500,7 @@ fn main() {
             .arg("trap '' TERM; sleep 15 & printf '%s\\n' \"$!\" > \"$1\"; wait")
             .arg("rch-descendant")
             .arg(&descendant_file)
+            .env("RCH_WKR_BIN", native_control_worker_for_test())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -25521,6 +25523,7 @@ fn main() {
             ))
             .arg("rch-cancel")
             .arg(&pgf)
+            .env("RCH_WKR_BIN", native_control_worker_for_test())
             .output()
             .unwrap();
         let cancelled = output.status.success();
@@ -25528,6 +25531,7 @@ fn main() {
             let _ = Command::new("sh") // ubs:ignore — bounded cleanup of this test's owned group
                 .arg("-c")
                 .arg(remote_timeout_kill_script(pgf.to_str().unwrap(), 42))
+                .env("RCH_WKR_BIN", native_control_worker_for_test())
                 .status();
         }
         let status = child.wait().unwrap();
@@ -25575,6 +25579,7 @@ fn main() {
             .arg("sh")
             .arg("-c")
             .arg("echo job-done")
+            .env("RCH_WKR_BIN", native_control_worker_for_test())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
@@ -25605,6 +25610,7 @@ fn main() {
                 "{}\nrch_pgid={pgid}; rch_group_state",
                 rch_common::REMOTE_PROCESS_IDENTITY_SCRIPT
             ))
+            .env("RCH_WKR_BIN", native_control_worker_for_test())
             .status()
             .unwrap();
         assert!(

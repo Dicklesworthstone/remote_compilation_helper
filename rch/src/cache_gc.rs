@@ -457,12 +457,10 @@ printf 'RCH_STAGING_GC_V1 %s\n' "$verdict"
         .arg(witness)
         .arg(entry.min_age.as_nanos().to_string())
         .stdin(std::process::Stdio::null());
-    // The worker integration suite compiles this exact dispatcher module and
-    // exercises its witness/claim protocol against the freshly built worker.
+    // Tests exercise the witness/claim protocol against the freshly built
+    // worker, never the host's installed one (see tests::candidate_worker).
     #[cfg(test)]
-    if let Some(worker) = option_env!("CARGO_BIN_EXE_rch-wkr") {
-        command.env("RCH_WKR_BIN", worker);
-    }
+    command.env("RCH_WKR_BIN", tests::candidate_worker());
     let output = match command.output() {
         Ok(output) if output.status.success() => output,
         _ => return "unavailable".into(),
@@ -617,6 +615,16 @@ fn observe_tree(
 mod tests {
     use super::*;
     use std::time::{Duration, SystemTime};
+
+    /// The rch-wkr these tests drive: Cargo's own build of it when this module
+    /// is compiled into rch-wkr's `staging_gc` suite, otherwise the build that
+    /// `worker_binary` finds beside this test binary (or an explicit
+    /// `RCH_WKR_BIN`). A missing build fails loudly; the generated scripts
+    /// would otherwise fall back to the host's installed, older worker.
+    pub(super) fn candidate_worker() -> PathBuf {
+        option_env!("CARGO_BIN_EXE_rch-wkr")
+            .map_or_else(rch_common::testing::worker_binary, PathBuf::from)
+    }
 
     fn tree(path: &str, size_bytes: u64, age_secs: u64) -> StagingTree {
         StagingTree {
@@ -1087,10 +1095,8 @@ mod tests {
             .arg("apply")
             .arg(witness)
             .arg("0")
-            .arg(&other);
-        if let Some(worker) = option_env!("CARGO_BIN_EXE_rch-wkr") {
-            command.env("RCH_WKR_BIN", worker);
-        }
+            .arg(&other)
+            .env("RCH_WKR_BIN", candidate_worker());
         let result = command.output().unwrap();
         assert!(result.status.success(), "{result:?}");
         assert_eq!(result.stdout, b"changed\n");
