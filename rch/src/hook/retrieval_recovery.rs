@@ -12645,7 +12645,11 @@ func TestValue(t *testing.T) {{
         session.recipe.project_root = project_root;
         session.writer = retained_writer;
         // Reproduce a persisted recipe from before the reserved exclusion.
+        // Publication replays the durable recipe first and refuses metadata
+        // that exists only in memory (aa4fa6d8), so persist it as a real
+        // pre-exclusion journal would be.
         session.recipe.phases[0].patterns = vec!["*".into(), "build/**".into()];
+        session.persist().unwrap();
         let stage = session.stage(0);
         std::fs::create_dir_all(&stage).unwrap();
         std::fs::write(
@@ -12988,7 +12992,9 @@ func TestValue(t *testing.T) {{
     #[cfg(unix)]
     #[tokio::test]
     async fn default_cargo_delivery_requires_every_output_before_publication_and_recovery() {
-        let identity = format!("default-cargo-{}", uuid::Uuid::new_v4().simple());
+        // Durable source identities are lowercase hex and '-' only
+        // (validate_source_identity); a unique one keeps this stage private.
+        let identity = uuid::Uuid::new_v4().simple().to_string();
         let (directory, writer, worker) = preparation_fixture_with_identity(&identity);
         let remote = tempfile::tempdir().unwrap();
         let partial = tempfile::tempdir().unwrap();
@@ -14711,15 +14717,19 @@ func TestValue(t *testing.T) {{
                 remote_project_root: Some(remote),
             })
             .unwrap();
-        let stderr = b"complete compiler diagnostics\n";
-        let stderr_path =
-            retain_cargo_bytes(&session.recipe.wrapper_id, "cargo-stderr", stderr).unwrap();
-        session.recipe.cargo_stderr = Some(RetainedCargoStderr {
-            path: stderr_path,
-            blake3: blake3::hash(stderr).to_hex().to_string(),
-            bytes: stderr.len() as u64,
-            exit_code: 0,
-        });
+        // Production retains Cargo stderr only for the caller-JSON opt-in
+        // (collect_cargo_stderr), and load_recipe refuses it without one.
+        if caller_json {
+            let stderr = b"complete compiler diagnostics\n";
+            let stderr_path =
+                retain_cargo_bytes(&session.recipe.wrapper_id, "cargo-stderr", stderr).unwrap();
+            session.recipe.cargo_stderr = Some(RetainedCargoStderr {
+                path: stderr_path,
+                blake3: blake3::hash(stderr).to_hex().to_string(),
+                bytes: stderr.len() as u64,
+                exit_code: 0,
+            });
+        }
         if !retained_source {
             session.recipe.source_roots.clear();
             session.recipe.pair = None;
@@ -14808,7 +14818,10 @@ func TestValue(t *testing.T) {{
                 *path = destination;
             };
             retain_beside_lease(&mut session.recipe.cargo_stdout.as_mut().unwrap().path);
-            retain_beside_lease(&mut session.recipe.cargo_stderr.as_mut().unwrap().path);
+            assert_eq!(session.recipe.cargo_stderr.is_some(), caller_json);
+            if let Some(stderr) = session.recipe.cargo_stderr.as_mut() {
+                retain_beside_lease(&mut stderr.path);
+            }
             session.persist().unwrap();
             let stage = session.stage(0);
             let marker = stage.parent().unwrap().join(STAGING_OWNERSHIP_MARKER);
@@ -14846,9 +14859,15 @@ func TestValue(t *testing.T) {{
             let publication_path = lease_directory.join(publication["name"].as_str().unwrap());
             let mut evidence_paths = vec![
                 session.recipe.cargo_stdout.as_ref().unwrap().path.clone(),
-                session.recipe.cargo_stderr.as_ref().unwrap().path.clone(),
                 publication_path,
             ];
+            evidence_paths.extend(
+                session
+                    .recipe
+                    .cargo_stderr
+                    .as_ref()
+                    .map(|stderr| stderr.path.clone()),
+            );
             let mut caller_files = Vec::new();
             for relative in phase.published.keys() {
                 let path = phase.local.join(relative);
@@ -14870,7 +14889,7 @@ func TestValue(t *testing.T) {{
                 if caller_json { 4 } else { 2 },
                 "both binaries have their required published/caller copies"
             );
-            assert_eq!(evidence_paths.len(), if caller_json { 4 } else { 3 });
+            assert_eq!(evidence_paths.len(), if caller_json { 4 } else { 2 });
             let manifest = session.recipe.project_root.join("Cargo.toml");
             let manifest_bytes = std::fs::read(&manifest).unwrap();
 

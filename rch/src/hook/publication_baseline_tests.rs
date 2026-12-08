@@ -1573,32 +1573,61 @@ async fn publication_suitability_refuses_protected_native_and_job_parents_before
     if rustix::process::geteuid().as_raw() == 0 && std::env::var_os(CHILD).is_none() {
         // Root bypasses DAC write permissions. Exercise the real filesystem
         // refusal in an isolated unprivileged child, not an injected error.
+        // The child needs a world-writable sticky directory for its cwd,
+        // TMPDIR and state. Some root workers keep /tmp private (vmi1152480:
+        // 0700), so take the first standard one that is actually shared.
+        let shared = ["/tmp", "/var/tmp", "/dev/shm"]
+            .into_iter()
+            .map(Path::new)
+            .find(|path| {
+                std::fs::metadata(path)
+                    .is_ok_and(|metadata| metadata.is_dir() && metadata.mode() & 0o1777 == 0o1777)
+            })
+            .expect(
+                "no world-writable sticky /tmp, /var/tmp or /dev/shm for the unprivileged child",
+            );
         let state = tempfile::Builder::new()
             .disable_cleanup(true)
-            .tempdir_in("/tmp")
+            .tempdir_in(shared)
             .unwrap();
         std::fs::set_permissions(state.path(), std::fs::Permissions::from_mode(0o733)).unwrap();
-        let output = tokio::time::timeout(
-            Duration::from_secs(30),
-            tokio::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "hook::transfer_orchestration::recovery::publication_runtime_tests::baseline_tests::publication_suitability_refuses_protected_native_and_job_parents_before_execution",
-                    "--nocapture",
-                    "--test-threads=1",
-                ])
-                .env(CHILD, "1")
-                .env("TMPDIR", "/tmp")
-                .env("RCH_STATE_HOME", state.path().join("state"))
-                .current_dir("/tmp")
-                .uid(65534)
-                .gid(65534)
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        .expect("bounded unprivileged publication subprocess")
+        // Root workers build below private directories (vmi hosts: /data/tmp
+        // is root:root 0700), so uid 65534 cannot walk to current_exe() and
+        // exec fails with EACCES. Exec the image through an inherited
+        // descriptor instead: the kernel still applies the image's own
+        // execute permission and every filesystem check in the child.
+        let image = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        // dup leaves O_CLOEXEC clear; close it right after spawn so no other
+        // concurrently spawned test process keeps inheriting it.
+        let inherited = rustix::io::dup(&image).unwrap();
+        let child = tokio::process::Command::new(format!(
+            "/proc/self/fd/{}",
+            std::os::fd::AsRawFd::as_raw_fd(&inherited)
+        ))
+        .args([
+            "--exact",
+            "hook::transfer_orchestration::recovery::publication_runtime_tests::baseline_tests::publication_suitability_refuses_protected_native_and_job_parents_before_execution",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CHILD, "1")
+        .env("TMPDIR", shared)
+        .env("RCH_STATE_HOME", state.path().join("state"))
+        .current_dir(shared)
+        .uid(65534)
+        .gid(65534)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
         .unwrap();
+        drop(inherited);
+        drop(image);
+        let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
+            .await
+            .expect("bounded unprivileged publication subprocess")
+            .unwrap();
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         assert!(
             String::from_utf8_lossy(&output.stdout).contains("1 passed"),

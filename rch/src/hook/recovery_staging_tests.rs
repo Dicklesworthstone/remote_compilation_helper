@@ -209,6 +209,18 @@ async fn recover_partial_publication(ram_caller: bool) {
     writer.record_exit(EXIT_ARTIFACT_TRANSFER_FAILED).unwrap();
     let before = std::fs::read(&writer.path).unwrap();
     let phases = serde_json::to_value(&session.recipe.phases).unwrap();
+    let journals = writer.path.parent().unwrap().to_owned();
+    let retained_journals: Vec<(String, Vec<u8>)> = phases
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|phase| phase["publication_journal"]["name"].as_str())
+        .map(|name| (name.to_owned(), std::fs::read(journals.join(name)).unwrap()))
+        .collect();
+    assert!(
+        !retained_journals.is_empty(),
+        "the completed report phase must carry a publication journal"
+    );
     let mut current = TransferConfig {
         retrieval_staging_dir: Some(root.join("full-stage")),
         retrieval_min_free_bytes: u64::MAX,
@@ -229,10 +241,40 @@ async fn recover_partial_publication(ram_caller: bool) {
         recipe: load_recipe(&writer).unwrap(),
         writer: writer.clone(),
     };
-    assert_eq!(
-        serde_json::to_value(&recovered.recipe.phases).unwrap(),
+    // Relocation forks every publication journal into a fresh file before this
+    // attempt can append to it, and keeps the old file as the prior snapshot
+    // (aa4fa6d8). Only that file's name and inode may change: every pattern,
+    // checkpoint, binding and completion fact must be exactly as before.
+    let journal_file_identity = |phases: &mut serde_json::Value| -> Vec<Option<String>> {
         phases
-    );
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .map(|phase| {
+                let journal = phase.get_mut("publication_journal")?.as_object_mut()?;
+                assert!(journal.remove("inode").is_some());
+                journal
+                    .remove("name")
+                    .map(|name| name.as_str().unwrap().to_owned())
+            })
+            .collect()
+    };
+    let mut relocated = serde_json::to_value(&recovered.recipe.phases).unwrap();
+    let mut original = phases.clone();
+    let forked = journal_file_identity(&mut relocated);
+    let prior = journal_file_identity(&mut original);
+    assert_eq!(relocated, original);
+    assert_eq!(forked.len(), prior.len());
+    for (forked, prior) in forked.iter().zip(&prior) {
+        assert_eq!(forked.is_some(), prior.is_some());
+        assert!(
+            forked.is_none() || forked != prior,
+            "journal was not forked"
+        );
+    }
+    for (name, bytes) in &retained_journals {
+        assert_eq!(&std::fs::read(journals.join(name)).unwrap(), bytes);
+    }
     recovered.apply_retrieval_config(&current).unwrap();
     let fresh = recovered.stage(0);
     assert!(!fresh.starts_with(&caller));
