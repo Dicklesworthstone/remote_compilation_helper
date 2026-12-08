@@ -5036,9 +5036,14 @@ printf 'legacy identity escaped its fence\n' > "$marker"
                 "delayed legacy admission crossed its identity fence"
             );
         }
-        let directory = tempfile::tempdir().unwrap();
+        // Owner-only like production (umask 077): the reserve refuses a
+        // group-writable registry, which a plain tempdir is under umask 002.
+        let directory = private_tempdir();
         let registry = directory.path().join("registry");
-        std::fs::create_dir(&registry).unwrap();
+        // Admission shares the provisioned reserve lease (62d085da), so both
+        // admissions below reach the real metadata flock concurrently.
+        // (bd-ntjj7: reserve opens can still briefly refuse each other.)
+        provision_test_recovery_reserve(&registry).await;
         let roots = vec![directory.path().join("source").display().to_string()];
         let (contents, digest) = source_claim_roots(&roots).unwrap();
         let damaged = [
@@ -5059,11 +5064,8 @@ printf 'legacy identity escaped its fence\n' > "$marker"
                 .unwrap();
             }
         }
-        // Admission shares the provisioned reserve lease (62d085da), so both
-        // admissions reach the real metadata flock concurrently. Exactly one
-        // receives this source closure after the failed writes are fenced.
-        // (bd-ntjj7: reserve opens can still briefly refuse each other.)
-        provision_test_recovery_reserve(&registry).await;
+        // Exactly one admission receives this source closure after the
+        // failed writes are fenced.
         let (first, second) = tokio::join!(
             test_source_intent(&registry, &roots, "aa03", "acquire"),
             test_source_intent(&registry, &roots, "aa04", "acquire"),
