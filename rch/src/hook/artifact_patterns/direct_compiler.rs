@@ -144,7 +144,7 @@ pub(crate) fn native_output_contract(
         }
         rch_common::CompilationKind::Rustc if posix_defaults => {
             let selection = rustc_output_selection(command)?;
-            if selection.explicit_target {
+            if !selection.supported_output_target() {
                 return None;
             }
             NativeOutputContract::from_paths(selection.explicit_paths()?)
@@ -521,11 +521,47 @@ struct RustcOutputSelection {
     emissions: BTreeMap<String, Option<String>>,
     explicit_crate_name: Option<String>,
     extra_filename: String,
-    explicit_target: bool,
+    explicit_target: Option<String>,
     query_arguments: Vec<String>,
 }
 
 impl RustcOutputSelection {
+    /// These built-in GNU/musl Linux targets have the same output-file
+    /// contract as a native POSIX invocation. Their actual crate filenames
+    /// still come from the selected compiler, including crate attributes and
+    /// extra-filename settings. Built-in names take precedence over custom
+    /// specifications in RUST_TARGET_PATH.
+    ///
+    /// Keep exact target names: a Linux-looking custom JSON specification can
+    /// select a different linker or emit import-library sidecars. Windows,
+    /// other platforms and unknown targets retain their previous policy.
+    fn supported_output_target(&self) -> bool {
+        self.explicit_target.as_deref().is_none_or(|target| {
+            matches!(
+                target,
+                "aarch64-unknown-linux-gnu"
+                    | "aarch64-unknown-linux-musl"
+                    | "armv7-unknown-linux-gnueabi"
+                    | "armv7-unknown-linux-gnueabihf"
+                    | "armv7-unknown-linux-musleabi"
+                    | "armv7-unknown-linux-musleabihf"
+                    | "i686-unknown-linux-gnu"
+                    | "i686-unknown-linux-musl"
+                    | "loongarch64-unknown-linux-gnu"
+                    | "loongarch64-unknown-linux-musl"
+                    | "powerpc64le-unknown-linux-gnu"
+                    | "powerpc64le-unknown-linux-musl"
+                    | "riscv64gc-unknown-linux-gnu"
+                    | "riscv64gc-unknown-linux-musl"
+                    | "s390x-unknown-linux-gnu"
+                    | "s390x-unknown-linux-musl"
+                    | "x86_64-unknown-linux-gnu"
+                    | "x86_64-unknown-linux-gnux32"
+                    | "x86_64-unknown-linux-musl"
+            )
+        })
+    }
+
     fn explicit_paths(&self) -> Option<Vec<String>> {
         let unnamed = self
             .emissions
@@ -561,9 +597,10 @@ pub(in crate::hook) struct RustcOutputDiscovery {
 impl RustcOutputDiscovery {
     pub(in crate::hook) fn for_command(command: &str) -> Option<Self> {
         let selection = rustc_output_selection(command)?;
-        if selection.explicit_paths().is_some() || selection.explicit_target {
-            // Cross targets can add import libraries and other linker sidecars
-            // absent from that query; a POSIX worker is not a POSIX target.
+        if selection.explicit_paths().is_some() || !selection.supported_output_target() {
+            // Named paths have their own contract. Other targets can add
+            // import libraries and linker sidecars absent from this query;
+            // a POSIX worker alone does not prove the target's output layout.
             return None;
         }
         if let Some(output) = &selection.output {
@@ -737,7 +774,7 @@ fn rustc_output_selection(command: &str) -> Option<RustcOutputSelection> {
     let mut output_dir: Option<String> = None;
     let mut explicit_crate_name: Option<String> = None;
     let mut extra_filename = String::new();
-    let mut explicit_target = false;
+    let mut explicit_target = None;
     let mut emits = BTreeMap::new();
     let mut sources = 0;
     while let Some(arg) = iter.next() {
@@ -788,10 +825,14 @@ fn rustc_output_selection(command: &str) -> Option<RustcOutputSelection> {
                 return None;
             }
         } else if arg == "--target" {
-            iter.next()?;
-            explicit_target = true;
-        } else if arg.starts_with("--target=") {
-            explicit_target = true;
+            let target = iter.next()?;
+            if target.is_empty() || explicit_target.replace(target.to_owned()).is_some() {
+                return None;
+            }
+        } else if let Some(target) = arg.strip_prefix("--target=") {
+            if target.is_empty() || explicit_target.replace(target.to_owned()).is_some() {
+                return None;
+            }
         } else if arg == "-C" || arg == "--codegen" {
             let value = iter.next()?;
             if !named_output_codegen(value) {
@@ -2362,6 +2403,169 @@ mod tests {
     }
 
     #[test]
+    fn rustc_explicit_linux_targets_keep_worker_names_and_every_emission() {
+        for target in [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-musl",
+            "armv7-unknown-linux-gnueabihf",
+            "riscv64gc-unknown-linux-musl",
+        ] {
+            for option in [format!("--target {target}"), format!("--target={target}")] {
+                let command = format!(
+                    "env RUST_BACKTRACE=1 rustc +nightly main.rs {option} --crate-type=rlib \
+                     --emit=link,metadata,dep-info --out-dir 'cross products' -Cextra-filename=-v2"
+                );
+                let discovery = RustcOutputDiscovery::for_command(&command).unwrap();
+                let query = shell_words::split(discovery.query()).unwrap();
+                assert_eq!(
+                    &query[..4],
+                    ["env", "RUST_BACKTRACE=1", "rustc", "+nightly"]
+                );
+                assert!(
+                    query
+                        .iter()
+                        .any(|word| word == &format!("--target={target}"))
+                        || query
+                            .windows(2)
+                            .any(|pair| pair[0] == "--target" && pair[1] == target),
+                    "the worker must query the selected target: {query:?}"
+                );
+                assert!(query.iter().any(|word| word == "--print=file-names"));
+                assert!(query.iter().any(|word| word == "--print=crate-name"));
+                assert!(query.iter().any(|word| word == "--emit=link"));
+                assert!(!query.iter().any(|word| word == "--out-dir"));
+                let contract = discovery
+                    .resolve(b"libattribute_name-v2.rlib\nattribute_name\n")
+                    .unwrap();
+                assert_eq!(
+                    contract.required_files,
+                    BTreeSet::from([
+                        PathBuf::from("cross products/libattribute_name-v2.rlib"),
+                        PathBuf::from("cross products/libattribute_name-v2.rmeta"),
+                        PathBuf::from("cross products/attribute_name-v2.d"),
+                    ]),
+                    "source basename main must not replace compiler-selected names"
+                );
+            }
+        }
+
+        // Some musl targets discard an unsupported cdylib crate type. Use
+        // the selected compiler's actual response instead of requiring an
+        // invented .so simply because it appeared in --crate-type.
+        let discovery = RustcOutputDiscovery::for_command(
+            "rustc main.rs --target=armv7-unknown-linux-musleabihf \
+             --crate-type=rlib,cdylib --out-dir products",
+        )
+        .unwrap();
+        assert_eq!(
+            discovery
+                .resolve(b"libattribute_name.rlib\nattribute_name\n")
+                .unwrap()
+                .required_files,
+            BTreeSet::from([PathBuf::from("products/libattribute_name.rlib")])
+        );
+    }
+
+    #[test]
+    fn rustc_explicit_linux_target_contract_rejects_partial_and_stale_delivery() {
+        let command = "rustc main.rs --target=x86_64-unknown-linux-gnu --crate-type=rlib \
+                       --emit 'link=./products/app[1].rlib,metadata=products/app.rmeta,dep-info=products/app.d'";
+        let contract = native_output_contract(
+            Some(rch_common::CompilationKind::Rustc),
+            command,
+            NativeOutputPlatform::Posix,
+        )
+        .unwrap();
+        assert!(RustcOutputDiscovery::for_command(command).is_none());
+        assert_eq!(
+            contract.required_files,
+            BTreeSet::from([
+                PathBuf::from("products/app[1].rlib"),
+                PathBuf::from("products/app.rmeta"),
+                PathBuf::from("products/app.d"),
+            ])
+        );
+        assert!(
+            contract
+                .patterns()
+                .unwrap()
+                .contains(&"products/app[[]1[]].rlib".to_owned())
+        );
+        let restored: NativeOutputContract =
+            serde_json::from_slice(&serde_json::to_vec(&contract).unwrap()).unwrap();
+        assert_eq!(restored, contract);
+        let owner = tempfile::tempdir().unwrap();
+        let caller = owner.path().join("caller");
+        let stage = owner.path().join("stage");
+        std::fs::create_dir_all(caller.join("products")).unwrap();
+        std::fs::create_dir_all(stage.join("products")).unwrap();
+        for path in &contract.required_files {
+            std::fs::write(caller.join(path), b"stale caller output").unwrap();
+        }
+        assert!(restored.verify_staged(&stage).is_err());
+        for (index, path) in contract.required_files.iter().enumerate() {
+            std::fs::write(stage.join(path), b"fresh selected output").unwrap();
+            assert_eq!(
+                restored.verify_staged(&stage).is_ok(),
+                index + 1 == contract.required_files.len(),
+                "every requested sidecar must arrive in the owned stage"
+            );
+        }
+        for path in &contract.required_files {
+            assert_eq!(
+                std::fs::read(caller.join(path)).unwrap(),
+                b"stale caller output"
+            );
+        }
+    }
+
+    #[test]
+    fn rustc_explicit_target_contract_refuses_unknown_specs_and_other_platforms() {
+        for target in [
+            "x86_64-pc-windows-gnu",
+            "x86_64-pc-windows-msvc",
+            "aarch64-apple-darwin",
+            "wasm32-unknown-emscripten",
+            "custom.json",
+            "./x86_64-unknown-linux-gnu",
+            "/targets/x86_64-unknown-linux-gnu.json",
+            "x86_64-unknown-linux-gnu.json",
+            "invented-unknown-linux-gnu",
+            "x86_64-unknown-linux-coff",
+            "x86_64-linux-darwin",
+        ] {
+            let command = format!("rustc main.rs --target={target}");
+            assert!(RustcOutputDiscovery::for_command(&command).is_none());
+            let named = format!("{command} -o products/requested");
+            assert!(
+                native_output_contract(
+                    Some(rch_common::CompilationKind::Rustc),
+                    &named,
+                    NativeOutputPlatform::Posix,
+                )
+                .is_none(),
+                "unknown sidecars must not acquire a complete contract: {target}"
+            );
+            assert_eq!(
+                rustc_patterns(&named).unwrap(),
+                vec!["products/requested"],
+                "unknown targets retain their prior explicit selection policy"
+            );
+        }
+        for options in [
+            "--target=",
+            "--target ''",
+            "--target x86_64-unknown-linux-gnu --target x86_64-pc-windows-gnu",
+            "--target=x86_64-pc-windows-gnu --target=x86_64-unknown-linux-gnu",
+            "--target=x86_64-unknown-linux-gnu --target=x86_64-unknown-linux-gnu",
+        ] {
+            let command = format!("rustc main.rs {options} -o products/requested");
+            assert!(rustc_output_selection(&command).is_none(), "{command}");
+            assert!(RustcOutputDiscovery::for_command(&command).is_none());
+        }
+    }
+
+    #[test]
     fn rustc_output_discovery_preserves_literal_wrappers_and_declines_ambiguous_names() {
         for command in [
             "rustc main.rs",
@@ -2411,7 +2615,7 @@ mod tests {
             "rustc main.rs --out-dir /outside",
             "rustc main.rs --target=x86_64-pc-windows-gnu",
             "rustc main.rs --target custom.json",
-            "rustc main.rs --target x86_64-unknown-linux-gnu",
+            "rustc main.rs --target invented-unknown-linux-gnu",
             "rustc @response",
             "rustc main.rs -g",
             "rustc main.rs -Csave-temps",
@@ -2578,6 +2782,158 @@ mod tests {
                 assert!(!output.stdout.is_empty(), "stdout-only assembly was lost");
             } else {
                 assert!(output.stdout.is_empty(), "compiler stdout was changed");
+            }
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[tokio::test]
+    async fn real_rustc_explicit_linux_target_delivers_exact_files_and_runnable_binary() {
+        use std::time::Duration;
+        use tokio::process::Command;
+
+        fn files(root: &Path, directory: &Path, found: &mut BTreeSet<PathBuf>) {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    files(root, &path, found);
+                } else if path != root.join("main.rs") {
+                    found.insert(path.strip_prefix(root).unwrap().to_owned());
+                }
+            }
+        }
+
+        let mut version = Command::new("rustc");
+        version.arg("-vV");
+        let version = rch_common::ssh::capture_control_output(
+            &mut version,
+            None,
+            8192,
+            8192,
+            tokio::time::Instant::now() + Duration::from_secs(20),
+        )
+        .await
+        .expect("read the selected compiler's native target");
+        assert!(version.status.success(), "{version:?}");
+        let version_text = std::str::from_utf8(&version.stdout).unwrap();
+        let target = version_text
+            .lines()
+            .find_map(|line| line.strip_prefix("host: "))
+            .expect("rustc host target");
+        assert!(
+            rustc_output_selection(&format!("rustc main.rs --target={target}"))
+                .unwrap()
+                .supported_output_target(),
+            "fixture requires one of the supported native Linux toolchains: {target}"
+        );
+
+        let owner = tempfile::tempdir().unwrap();
+        let specifications = owner.path().join("custom-targets");
+        std::fs::create_dir(&specifications).unwrap();
+        std::fs::write(
+            specifications.join(format!("{target}.json")),
+            b"not a valid custom target specification",
+        )
+        .unwrap();
+        let cases = [
+            format!(
+                "rustc main.rs --target {target} --emit=link,metadata,dep-info \
+                 --out-dir 'cross products' -Cextra-filename=-explicit"
+            ),
+            format!(
+                "rustc --crate-name attribute_name main.rs --target={target} --crate-type=rlib \
+                 --emit=link,metadata,dep-info -o 'cross products/output.stage.rlib' --out-dir ignored"
+            ),
+            format!(
+                "rustc main.rs --target={target} --crate-type=rlib \
+                 --emit 'link=cross products/named[1].rlib,metadata=cross products/named.rmeta,dep-info=cross products/named.d'"
+            ),
+            format!(
+                "rustc main.rs --target {target} --crate-type=rlib,cdylib --out-dir 'cross products'"
+            ),
+        ];
+        for (index, command) in cases.iter().enumerate() {
+            let root = owner.path().join(index.to_string());
+            std::fs::create_dir(&root).unwrap();
+            let source = "#![crate_name = \"attribute_name\"]\npub fn value() -> u32 { 37 }\nfn main() { println!(\"{}\", value()); }\n";
+            std::fs::write(root.join("main.rs"), source).unwrap();
+            let contract = if let Some(discovery) = RustcOutputDiscovery::for_command(command) {
+                let mut query = Command::new("sh");
+                query
+                    .args(["-c", discovery.query()])
+                    .env("RUST_TARGET_PATH", &specifications)
+                    .current_dir(&root);
+                let observed = rch_common::ssh::capture_control_output(
+                    &mut query,
+                    None,
+                    8192,
+                    64 * 1024,
+                    tokio::time::Instant::now() + Duration::from_secs(20),
+                )
+                .await
+                .expect("query explicit-target output names without executing the build");
+                assert!(observed.status.success(), "{command}: {observed:?}");
+                discovery.resolve(&observed.stdout).unwrap()
+            } else {
+                native_output_contract(
+                    Some(rch_common::CompilationKind::Rustc),
+                    command,
+                    NativeOutputPlatform::Posix,
+                )
+                .expect("explicit names retain the complete target-specific contract")
+            };
+            assert_eq!(
+                std::fs::read_dir(&root)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .collect::<Vec<_>>(),
+                [root.join("main.rs")],
+                "output-name discovery must not emit files or create output directories"
+            );
+            assert!(contract.verify_staged(&root).is_err());
+            for output in &contract.required_files {
+                std::fs::create_dir_all(root.join(output).parent().unwrap()).unwrap();
+            }
+            let mut compiler = Command::new("sh");
+            compiler
+                .args(["-c", command])
+                .env("RUST_TARGET_PATH", &specifications)
+                .current_dir(&root);
+            let output = rch_common::ssh::capture_control_output(
+                &mut compiler,
+                None,
+                1024 * 1024,
+                64 * 1024,
+                tokio::time::Instant::now() + Duration::from_secs(30),
+            )
+            .await
+            .expect("compile the bounded explicit-target fixture");
+            assert!(output.status.success(), "{command}: {output:?}");
+            let mut emitted = BTreeSet::new();
+            files(&root, &root, &mut emitted);
+            assert_eq!(contract.required_files, emitted, "{command}");
+            contract.verify_staged(&root).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(root.join("main.rs")).unwrap(),
+                source
+            );
+            if index == 0 {
+                let mut executable =
+                    Command::new(root.join("cross products/attribute_name-explicit"));
+                let output = rch_common::ssh::capture_control_output(
+                    &mut executable,
+                    None,
+                    1024,
+                    8192,
+                    tokio::time::Instant::now() + Duration::from_secs(10),
+                )
+                .await
+                .expect("run the selected explicit-target executable");
+                assert!(output.status.success());
+                assert_eq!(output.stdout, b"37\n");
             }
         }
     }

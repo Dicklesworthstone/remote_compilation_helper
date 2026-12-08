@@ -22,12 +22,13 @@
 use super::{CoordLive, TARGET, create_private, private_directory};
 use crate::coord::live::read_live_object;
 use crate::coord::live_dependency::canonical::WholeCommandProducers;
+use crate::janitor::store::LiveCas;
 use rabs_action::cargo_command_eligibility::{
     BaseEligibility, CargoCommandFamily, EnforcementOutcome, ExpandedCargoInvocation, enforce,
 };
 use rabs_cas::blob_store::{BlobStoreLayout, DurabilityPolicy, PutLimits, put_if_absent};
 use rabs_cas::digest_set::{DigestRequest, digest_set};
-use rabs_cas::metadata_store::RabsMetadataStore;
+use rabs_cas::metadata_store::{RabsMetadataStore, SqlValue, digest_key};
 use rabs_protocol::class_policy::{NetworkPolicy, SecretPolicy, policy_for};
 use rabs_protocol::descriptor::ActionClass;
 use rabs_protocol::raw_bytes::encode_hex;
@@ -38,7 +39,7 @@ use rabs_sandbox::cargo_home::CargoHomeProjection;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -609,16 +610,91 @@ fn verify_cargo_home_side_effects(
     Ok(())
 }
 
+fn lookup_checkpoint(cancelled: &impl Fn() -> bool) -> io::Result<()> {
+    if cancelled() {
+        Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "whole-command cache verification cancelled",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// Each object holds the shared metadata lock only through its own verified
+/// read. Waiting for another CAS user remains cancellable; malformed or
+/// quarantined objects and a poisoned store still cause an ordinary miss.
+fn read_verified_cache_object(
+    cas: &LiveCas,
+    digest: &TypedDigest,
+    maximum: u64,
+    cancelled: &impl Fn() -> bool,
+) -> io::Result<Option<Vec<u8>>> {
+    let bytes = {
+        let mut store = match super::acquire_target_cache_lock(cas.store(), cancelled) {
+            Ok(store) => store,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
+            Err(_) => {
+                lookup_checkpoint(cancelled)?;
+                return Ok(None);
+            }
+        };
+        read_live_object(&mut *store, digest, maximum)
+            .ok()
+            .flatten()
+    };
+    // Drop the lock before checking the next stage or retaining any payload.
+    lookup_checkpoint(cancelled)?;
+    Ok(bytes)
+}
+
+/// Re-establish one common disposition point after releasing the CAS lock
+/// between payloads. Earlier byte verification cannot override a quarantine
+/// or the loss of every usable replica during the rest of the scan.
+fn verified_cache_objects_available(
+    cas: &LiveCas,
+    objects: &BTreeSet<String>,
+    cancelled: &impl Fn() -> bool,
+) -> io::Result<bool> {
+    let mut store = match super::acquire_target_cache_lock(cas.store(), cancelled) {
+        Ok(store) => store,
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
+        Err(_) => {
+            lookup_checkpoint(cancelled)?;
+            return Ok(false);
+        }
+    };
+    for object in objects {
+        lookup_checkpoint(cancelled)?;
+        match store.query(
+            "SELECT 1 FROM object_locations WHERE object_key = ?1 AND quarantined = 0 \
+             AND NOT EXISTS (SELECT 1 FROM quarantines \
+             WHERE scope = 'logical-object' AND subject = ?1) LIMIT 1",
+            &[SqlValue::Text(object.clone())],
+        ) {
+            Ok(rows) if !rows.is_empty() => {}
+            _ => return Ok(false),
+        }
+    }
+    drop(store);
+    lookup_checkpoint(cancelled)?;
+    Ok(true)
+}
+
 /// Look up and cryptographically verify a cached `CargoWholeCommandBounded`
 /// result in `LiveCas`. Any missing, quarantined, corrupted, or out-of-bounds
 /// object fails closed and returns `Ok(None)` so Cargo executes fresh.
+/// Cancellation returns `Interrupted`, including while waiting for the CAS
+/// mutex and between verified objects, so it cannot become a fresh execution.
 pub(super) fn lookup_verified_hit(
     state_root: &Path,
     coord: &CoordLive,
     action_key_hex: &str,
     max_output_bytes: u64,
     materialize_into: Option<&Path>,
+    cancelled: &impl Fn() -> bool,
 ) -> io::Result<Option<WholeCommandCacheHit>> {
+    lookup_checkpoint(cancelled)?;
     if !is_valid_sha256_hex(action_key_hex) {
         return Ok(None);
     }
@@ -652,18 +728,14 @@ pub(super) fn lookup_verified_hit(
         return Ok(None);
     };
 
-    let manifest_bytes = {
-        let Ok(mut store) = cas.store().lock() else {
-            return Ok(None);
-        };
-        match read_live_object(
-            &mut *store,
-            &manifest_digest,
-            MAX_WHOLE_COMMAND_MANIFEST_BYTES,
-        ) {
-            Ok(Some(bytes)) => bytes,
-            _ => return Ok(None),
-        }
+    let Some(manifest_bytes) = read_verified_cache_object(
+        cas,
+        &manifest_digest,
+        MAX_WHOLE_COMMAND_MANIFEST_BYTES,
+        cancelled,
+    )?
+    else {
+        return Ok(None);
     };
     let Ok(manifest) = serde_json::from_slice::<WholeCommandResultManifest>(&manifest_bytes) else {
         return Ok(None);
@@ -687,87 +759,93 @@ pub(super) fn lookup_verified_hit(
     let Ok(stderr_digest) = typed_object_digest(&manifest.stderr_object_hex) else {
         return Ok(None);
     };
+    let mut verified_objects = BTreeSet::from([
+        digest_key(&manifest_digest),
+        digest_key(&stdout_digest),
+        digest_key(&stderr_digest),
+    ]);
 
-    let (stdout, stderr, output_payloads) = {
-        let Ok(mut store) = cas.store().lock() else {
-            return Ok(None);
-        };
-        let Some(stdout) = read_live_object(&mut *store, &stdout_digest, manifest.stdout_len)
-            .ok()
-            .flatten()
-        else {
-            return Ok(None);
-        };
-        if stdout.len() as u64 != manifest.stdout_len {
-            return Ok(None);
-        }
-        let Some(stderr) = read_live_object(&mut *store, &stderr_digest, manifest.stderr_len)
-            .ok()
-            .flatten()
-        else {
-            return Ok(None);
-        };
-        if stderr.len() as u64 != manifest.stderr_len {
-            return Ok(None);
-        }
-
-        let mut prev_path: Option<&str> = None;
-        let mut verified_total = 0_u64;
-        let mut verified_digests: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-        let mut verified_sizes: BTreeMap<String, u64> = BTreeMap::new();
-        for file in &manifest.output_files {
-            if !is_safe_relative_path(&file.rel_path)
-                || prev_path.is_some_and(|prev| prev >= file.rel_path.as_str())
-                || file.mode & !0o777 != 0
-                || file.size > MAX_WHOLE_COMMAND_SINGLE_FILE_BYTES
-            {
-                return Ok(None);
-            }
-            prev_path = Some(file.rel_path.as_str());
-            let Some(next_total) = verified_total.checked_add(file.size) else {
-                return Ok(None);
-            };
-            if next_total > max_output_bytes {
-                return Ok(None);
-            }
-            verified_total = next_total;
-
-            if let Some(&known_size) = verified_sizes.get(&file.object_hex) {
-                if known_size != file.size {
-                    return Ok(None);
-                }
-                continue;
-            }
-            let Ok(digest) = typed_object_digest(&file.object_hex) else {
-                return Ok(None);
-            };
-            let Some(bytes) = read_live_object(&mut *store, &digest, file.size)
-                .ok()
-                .flatten()
-            else {
-                return Ok(None);
-            };
-            if bytes.len() as u64 != file.size {
-                return Ok(None);
-            }
-            verified_sizes.insert(file.object_hex.clone(), file.size);
-            if materialize_into.is_some() {
-                verified_digests.insert(file.object_hex.clone(), bytes);
-            }
-        }
-        if verified_total != manifest.total_output_bytes {
-            return Ok(None);
-        }
-        (stdout, stderr, verified_digests)
+    let Some(stdout) =
+        read_verified_cache_object(cas, &stdout_digest, manifest.stdout_len, cancelled)?
+    else {
+        return Ok(None);
     };
+    if stdout.len() as u64 != manifest.stdout_len {
+        return Ok(None);
+    }
+    let Some(stderr) =
+        read_verified_cache_object(cas, &stderr_digest, manifest.stderr_len, cancelled)?
+    else {
+        return Ok(None);
+    };
+    if stderr.len() as u64 != manifest.stderr_len {
+        return Ok(None);
+    }
+
+    let mut prev_path: Option<&str> = None;
+    let mut verified_total = 0_u64;
+    let mut output_payloads: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut verified_sizes: BTreeMap<String, u64> = BTreeMap::new();
+    for file in &manifest.output_files {
+        lookup_checkpoint(cancelled)?;
+        if !is_safe_relative_path(&file.rel_path)
+            || prev_path.is_some_and(|prev| prev >= file.rel_path.as_str())
+            || file.mode & !0o777 != 0
+            || file.size > MAX_WHOLE_COMMAND_SINGLE_FILE_BYTES
+        {
+            return Ok(None);
+        }
+        prev_path = Some(file.rel_path.as_str());
+        let Some(next_total) = verified_total.checked_add(file.size) else {
+            return Ok(None);
+        };
+        if next_total > max_output_bytes {
+            return Ok(None);
+        }
+        verified_total = next_total;
+
+        if let Some(&known_size) = verified_sizes.get(&file.object_hex) {
+            if known_size != file.size {
+                return Ok(None);
+            }
+            continue;
+        }
+        let Ok(digest) = typed_object_digest(&file.object_hex) else {
+            return Ok(None);
+        };
+        let Some(bytes) = read_verified_cache_object(cas, &digest, file.size, cancelled)? else {
+            return Ok(None);
+        };
+        if bytes.len() as u64 != file.size {
+            return Ok(None);
+        }
+        verified_objects.insert(digest_key(&digest));
+        verified_sizes.insert(file.object_hex.clone(), file.size);
+        if materialize_into.is_some() {
+            output_payloads.insert(file.object_hex.clone(), bytes);
+        }
+    }
+    if verified_total != manifest.total_output_bytes {
+        return Ok(None);
+    }
 
     // Valid object bytes can outlive the standing of their producer.
     // Consult durable lineage after releasing the blob-store lock.
+    lookup_checkpoint(cancelled)?;
     if manifest.producers.verify(coord).is_err() {
         return Ok(None);
     }
+    if !verified_cache_objects_available(cas, &verified_objects, cancelled)? {
+        return Ok(None);
+    }
+    lookup_checkpoint(cancelled)?;
     if let Some(destination) = materialize_into {
-        materialize_private_outputs(destination, &manifest.output_files, &output_payloads)?;
+        materialize_private_outputs(
+            destination,
+            &manifest.output_files,
+            &output_payloads,
+            cancelled,
+        )?;
     }
 
     Ok(Some(WholeCommandCacheHit {
@@ -1088,7 +1166,9 @@ fn materialize_private_outputs(
     destination: &Path,
     files: &[WholeCommandOutputFile],
     payloads: &BTreeMap<String, Vec<u8>>,
+    cancelled: &impl Fn() -> bool,
 ) -> io::Result<()> {
+    lookup_checkpoint(cancelled)?;
     let parent = destination
         .parent()
         .ok_or_else(|| invalid("materialization destination requires parent"))?;
@@ -1100,6 +1180,7 @@ fn materialize_private_outputs(
     create_private(&tree)?;
 
     for entry in files {
+        lookup_checkpoint(cancelled)?;
         let bytes = payloads
             .get(&entry.object_hex)
             .ok_or_else(|| io::Error::other("missing verified whole-command output payload"))?;
@@ -1125,6 +1206,9 @@ fn materialize_private_outputs(
         }
     }
 
+    // Once the replacement starts, finish or roll it back as one operation.
+    // Cancellation must not strand the previous target under its backup name.
+    lookup_checkpoint(cancelled)?;
     match fs::symlink_metadata(destination) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -1642,11 +1726,210 @@ mod tests {
             b"",
         )
         .unwrap();
-        let lookup =
-            || lookup_verified_hit(fixture.root.path(), &fixture.coord, &key, 1024, None).unwrap();
+        let lookup = || {
+            lookup_verified_hit(
+                fixture.root.path(),
+                &fixture.coord,
+                &key,
+                1024,
+                None,
+                &|| false,
+            )
+            .unwrap()
+        };
         assert_eq!(lookup().unwrap().stdout, b"successful check");
         fixture.quarantine(&offer.manifest.action_key);
         assert!(lookup().is_none());
+    }
+
+    fn published_small_cache() -> (
+        tempfile::TempDir,
+        Arc<CoordLive>,
+        PublishedWholeCommandResult,
+    ) {
+        let state = crate::test_util::private_tempdir();
+        let cas = Arc::new(mount_and_reconcile(&state.path().join("cas")).unwrap());
+        let coord = Arc::new(CoordLive::with_cas(cas));
+        coord.acquire_boot_authority("wcc-cancellation").unwrap();
+        coord.mark_up();
+        let target = crate::test_util::private_tempdir();
+        fs::write(target.path().join("libsmall.rmeta"), b"small metadata").unwrap();
+        let cargo_home = crate::test_util::private_tempdir();
+        let baseline = snapshot_cargo_home_entries(cargo_home.path()).unwrap();
+        let published = publish_verified_result(
+            state.path(),
+            &coord,
+            &"b".repeat(64),
+            1024,
+            1,
+            target.path(),
+            cargo_home.path(),
+            &baseline,
+            WholeCommandProducers::default(),
+            b"successful check\n",
+            b"check diagnostic\n",
+        )
+        .unwrap();
+        (state, coord, published)
+    }
+
+    #[test]
+    fn cancelled_lookup_leaves_contended_cas_without_losing_the_cache_entry() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let (state, coord, published) = published_small_cache();
+        let cas = coord.live_cas().unwrap();
+        let held = cas.store().lock().unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (polled, observe_poll) = std::sync::mpsc::channel();
+        let (completed, observe_completion) = std::sync::mpsc::channel();
+        let waiter = {
+            let coord = Arc::clone(&coord);
+            let cancelled = Arc::clone(&cancelled);
+            let state_root = state.path().to_owned();
+            let key = published.action_key_hex.clone();
+            std::thread::spawn(move || {
+                let result = lookup_verified_hit(&state_root, &coord, &key, 1024, None, &|| {
+                    let _ = polled.send(());
+                    cancelled.load(Ordering::Acquire)
+                });
+                let _ = completed.send(result);
+            })
+        };
+        // The entry checkpoint and first lock attempt precede the retry poll.
+        let retried = (0..3).try_for_each(|_| observe_poll.recv_timeout(Duration::from_secs(2)));
+        cancelled.store(true, Ordering::Release);
+        let result = observe_completion.recv_timeout(Duration::from_secs(2));
+        // Release and join even on a regression so a failed test cannot strand
+        // a worker behind the CAS lock it is intentionally holding.
+        drop(held);
+        waiter.join().unwrap();
+        retried.expect("lookup must reach the contended CAS lock");
+        assert_eq!(
+            result
+                .expect("cancelled lookup must finish while the CAS remains locked")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+
+        let destination = crate::test_util::private_tempdir();
+        let hit = lookup_verified_hit(
+            state.path(),
+            &coord,
+            &published.action_key_hex,
+            1024,
+            Some(destination.path()),
+            &|| false,
+        )
+        .unwrap()
+        .expect("cancellation must leave the persisted result reusable");
+        assert_eq!(hit.stdout, b"successful check\n");
+        assert_eq!(hit.stderr, b"check diagnostic\n");
+        assert_eq!(
+            fs::read(destination.path().join("libsmall.rmeta")).unwrap(),
+            b"small metadata"
+        );
+    }
+
+    #[test]
+    fn final_disposition_gate_rejects_objects_revoked_after_byte_verification() {
+        use rabs_cas::metadata_store::QuarantineScope;
+
+        // Every object role participates in the common final disposition gate.
+        for revoked_index in 0..4 {
+            for logical_quarantine in [false, true] {
+                let (_state, coord, published) = published_small_cache();
+                let cas = coord.live_cas().unwrap();
+                let manifest_digest = typed_object_digest(&published.manifest_object_hex).unwrap();
+                let manifest_bytes = read_verified_cache_object(
+                    cas,
+                    &manifest_digest,
+                    MAX_WHOLE_COMMAND_MANIFEST_BYTES,
+                    &|| false,
+                )
+                .unwrap()
+                .unwrap();
+                let manifest: WholeCommandResultManifest =
+                    serde_json::from_slice(&manifest_bytes).unwrap();
+                let digests = [
+                    manifest_digest,
+                    typed_object_digest(&manifest.stdout_object_hex).unwrap(),
+                    typed_object_digest(&manifest.stderr_object_hex).unwrap(),
+                    typed_object_digest(&manifest.output_files[0].object_hex).unwrap(),
+                ];
+                let objects = digests.iter().map(digest_key).collect();
+                let verified: Vec<Vec<u8>> = digests
+                    .iter()
+                    .map(|digest| {
+                        read_verified_cache_object(
+                            cas,
+                            digest,
+                            MAX_WHOLE_COMMAND_MANIFEST_BYTES,
+                            &|| false,
+                        )
+                        .unwrap()
+                        .unwrap()
+                    })
+                    .collect();
+                assert!(verified_cache_objects_available(cas, &objects, &|| false).unwrap());
+                let revoked = &digests[revoked_index];
+                {
+                    let mut store = cas.store().lock().unwrap();
+                    if logical_quarantine {
+                        store
+                            .add_quarantine(
+                                QuarantineScope::LogicalObject,
+                                &digest_key(revoked),
+                                "revoked after byte verification",
+                            )
+                            .unwrap();
+                    } else {
+                        let locations = store.object_locations(revoked).unwrap();
+                        assert!(!locations.is_empty());
+                        for (path, _, _) in locations {
+                            store
+                                .set_location_quarantined(revoked, &path, true)
+                                .unwrap();
+                        }
+                    }
+                }
+                assert_eq!(cas_object_id(&verified[revoked_index]).unwrap(), *revoked);
+                assert!(
+                    !verified_cache_objects_available(cas, &objects, &|| false).unwrap(),
+                    "already verified bytes must not override a later disposition change"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cancelled_materialization_preserves_existing_target_after_staging() {
+        let parent = crate::test_util::private_tempdir();
+        let destination = parent.path().join("target");
+        fs::create_dir(&destination).unwrap();
+        fs::write(destination.join("old.rmeta"), b"previous metadata").unwrap();
+        let bytes = b"new metadata".to_vec();
+        let object_hex = encode_hex(&cas_object_id(&bytes).unwrap().bytes);
+        let files = vec![WholeCommandOutputFile {
+            rel_path: "fresh.rmeta".to_owned(),
+            mode: 0o600,
+            size: bytes.len() as u64,
+            object_hex: object_hex.clone(),
+        }];
+        let payloads = BTreeMap::from([(object_hex, bytes)]);
+        let result = materialize_private_outputs(&destination, &files, &payloads, &|| {
+            fs::read_dir(parent.path())
+                .unwrap()
+                .any(|entry| entry.unwrap().path().join("tree/fresh.rmeta").is_file())
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(
+            fs::read(destination.join("old.rmeta")).unwrap(),
+            b"previous metadata"
+        );
+        assert!(!destination.join("fresh.rmeta").exists());
     }
 
     #[test]
@@ -1704,9 +1987,16 @@ mod tests {
         let restore_fresh_parent = crate::test_util::private_tempdir();
         let restore_fresh = restore_fresh_parent.path().join("fresh-target");
         for dest in [restore_existing.path(), restore_fresh.as_path()] {
-            let hit = lookup_verified_hit(state.path(), &coord, key, 64 * 1024 * 1024, Some(dest))
-                .unwrap()
-                .expect("expected verified cache hit");
+            let hit = lookup_verified_hit(
+                state.path(),
+                &coord,
+                key,
+                64 * 1024 * 1024,
+                Some(dest),
+                &|| false,
+            )
+            .unwrap()
+            .expect("expected verified cache hit");
             assert_eq!(hit.stdout, b"stdout-json\n");
             assert_eq!(hit.stderr, b"warning: unused\n");
             assert_eq!(hit.output_file_count, 1);
@@ -1717,9 +2007,16 @@ mod tests {
 
         // Invalid path-traversal key fails closed cleanly.
         assert!(
-            lookup_verified_hit(state.path(), &coord, "../escape", 64 * 1024 * 1024, None)
-                .unwrap()
-                .is_none()
+            lookup_verified_hit(
+                state.path(),
+                &coord,
+                "../escape",
+                64 * 1024 * 1024,
+                None,
+                &|| false
+            )
+            .unwrap()
+            .is_none()
         );
         assert!(
             publish_verified_result(
@@ -1824,9 +2121,11 @@ mod tests {
         )
         .unwrap();
         assert!(
-            lookup_verified_hit(state.path(), &coord, key_c, 64 * 1024 * 1024, None)
-                .unwrap()
-                .is_none()
+            lookup_verified_hit(state.path(), &coord, key_c, 64 * 1024 * 1024, None, &|| {
+                false
+            })
+            .unwrap()
+            .is_none()
         );
 
         // Symlink inside target output tree refuses publication!

@@ -410,10 +410,10 @@ pub(super) struct SharedRuntime {
 /// Cache restoration and capture can copy gigabytes. A cancelled root must
 /// leave the queue promptly even while another root owns that I/O, and must
 /// recheck its interest after acquiring the lock before touching cache state.
-fn acquire_target_cache_lock<'a>(
-    lock: &'a Mutex<()>,
+fn acquire_target_cache_lock<'a, T>(
+    lock: &'a Mutex<T>,
     stopped: &impl Fn() -> bool,
-) -> io::Result<MutexGuard<'a, ()>> {
+) -> io::Result<MutexGuard<'a, T>> {
     loop {
         if stopped() {
             return Err(io::Error::new(
@@ -2481,6 +2481,7 @@ fn run_operation_owned(
                 action_key_hex,
                 max_output_bytes,
                 None,
+                &cancelled,
             )?
         };
         if let Some(hit) = hit {

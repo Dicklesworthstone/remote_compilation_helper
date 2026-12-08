@@ -11,6 +11,8 @@
 //! - [`rabs_key::native_wrappers`]: `CC`/`CXX`/`AR` wrapper injection plans
 //!   preserving user tool overrides via sidecar variables.
 
+mod script_inputs;
+
 use super::*;
 use rabs_cas::link_bundle::{
     BundleRefusal, LinkOutput, LinkResultBundle, StockLinkOutcome, equivalent_to_stock,
@@ -667,6 +669,7 @@ impl PreparedNativeLink {
         let mut file_map: BTreeMap<String, (PathBuf, FileSig, ObjectId, Vec<u8>)> = BTreeMap::new();
         let mut script_map: BTreeMap<String, (PathBuf, FileSig, TypedDigest, Vec<u8>)> =
             BTreeMap::new();
+        let mut script_roots = Vec::new();
 
         // Flatten `-Wl,a,b,c` and `-Xlinker <arg>` when invoked via a cc driver.
         let mut flat_args: Vec<String> = Vec::with_capacity(expanded.len());
@@ -725,6 +728,11 @@ impl PreparedNativeLink {
                         &mut script_map,
                         &mut closure.implicit_linker_scripts,
                     )?;
+                    script_roots.push(LinkerScriptRoot {
+                        path: vpath.clone(),
+                        input_directory: None,
+                        include_directories: Some(search_dirs_phys.len()),
+                    });
                     parse_tokens.push("-T".to_owned());
                     parse_tokens.push(vpath);
                     i += 2;
@@ -737,6 +745,11 @@ impl PreparedNativeLink {
                         &mut script_map,
                         &mut closure.implicit_linker_scripts,
                     )?;
+                    script_roots.push(LinkerScriptRoot {
+                        path: vpath.clone(),
+                        input_directory: None,
+                        include_directories: Some(search_dirs_phys.len()),
+                    });
                     parse_tokens.push("-T".to_owned());
                     parse_tokens.push(vpath);
                     i += 1;
@@ -749,6 +762,11 @@ impl PreparedNativeLink {
                         &mut script_map,
                         &mut closure.implicit_linker_scripts,
                     )?;
+                    script_roots.push(LinkerScriptRoot {
+                        path: vpath.clone(),
+                        input_directory: None,
+                        include_directories: Some(search_dirs_phys.len()),
+                    });
                     parse_tokens.push("-T".to_owned());
                     parse_tokens.push(vpath);
                     i += 1;
@@ -862,10 +880,11 @@ impl PreparedNativeLink {
                         "{arg} alters uncontrolled linker search/spec roots; falling open to local linker"
                     )));
                 }
-                "-L" => {
+                "-L" | "--library-path" => {
                     let dir = flat_args
                         .get(i + 1)
-                        .ok_or_else(|| link_error("-L requires a directory"))?;
+                        .filter(|directory| !directory.is_empty())
+                        .ok_or_else(|| link_error("library path requires a directory"))?;
                     let (vdir, pdir) = register_search_dir(
                         dir,
                         &workspace_canon,
@@ -876,6 +895,21 @@ impl PreparedNativeLink {
                     let _ = pdir;
                     parse_tokens.push(format!("-L{vdir}"));
                     i += 2;
+                }
+                _ if arg.starts_with("--library-path=") => {
+                    let directory = &arg["--library-path=".len()..];
+                    if directory.is_empty() {
+                        return Err(link_error("library path requires a directory"));
+                    }
+                    let (vdir, _) = register_search_dir(
+                        directory,
+                        &workspace_canon,
+                        req.canonical_paths.as_deref(),
+                        &mut closure.search_directories,
+                        &mut search_dirs_phys,
+                    )?;
+                    parse_tokens.push(format!("-L{vdir}"));
+                    i += 1;
                 }
                 _ if arg.starts_with("-L") && arg.len() > 2 => {
                     let (vdir, _) = register_search_dir(
@@ -888,13 +922,47 @@ impl PreparedNativeLink {
                     parse_tokens.push(format!("-L{vdir}"));
                     i += 1;
                 }
-                "-l" => {
+                "-l" | "--library" => {
                     let lib = flat_args
                         .get(i + 1)
-                        .ok_or_else(|| link_error("-l requires a library name"))?;
+                        .filter(|library| !library.is_empty())
+                        .ok_or_else(|| link_error("library option requires a name"))?;
                     named_libs.push((lib.clone(), static_mode));
                     parse_tokens.push(format!("-l{lib}"));
                     i += 2;
+                }
+                _ if arg.starts_with("--library=") => {
+                    let library = &arg["--library=".len()..];
+                    if library.is_empty() {
+                        return Err(link_error("library option requires a name"));
+                    }
+                    named_libs.push((library.to_owned(), static_mode));
+                    parse_tokens.push(format!("-l{library}"));
+                    i += 1;
+                }
+                "-library" | "-library-path" => {
+                    return Err(link_error(
+                        "use the complete --library/--library-path option spelling",
+                    ));
+                }
+                _ if arg.starts_with("-library=") || arg.starts_with("-library-path=") => {
+                    return Err(link_error(
+                        "use the complete --library/--library-path option spelling",
+                    ));
+                }
+                _ if arg.starts_with('-') && {
+                    let name = arg.strip_prefix("--").unwrap_or(&arg[1..]);
+                    let name = name.split('=').next().unwrap_or("");
+                    let matches = ["library", "library-path"]
+                        .iter()
+                        .filter(|option| option.starts_with(name) && **option != name)
+                        .count();
+                    matches > 0
+                } =>
+                {
+                    return Err(link_error(
+                        "abbreviated library options require their complete spelling",
+                    ));
                 }
                 _ if arg.starts_with("-l") && arg.len() > 2 => {
                     named_libs.push((arg[2..].to_owned(), static_mode));
@@ -970,8 +1038,25 @@ impl PreparedNativeLink {
                     if !file_map.contains_key(&vpath) {
                         let (sig, bytes) =
                             read_stable(&phys, MAX_LINK_INPUT_BYTES).map_err(link_error)?;
+                        reject_thin_archive(&bytes)?;
                         let obj = ObjectId(object_id(&bytes)?);
                         file_map.insert(vpath.clone(), (phys, sig, obj, bytes));
+                    }
+                    if script_input_candidate(&file_map[&vpath].3) {
+                        let parent = Path::new(positional).parent().unwrap_or(Path::new(""));
+                        let (directory, backing) = canonicalize_under_root(
+                            parent,
+                            &workspace_canon,
+                            req.canonical_paths.as_deref(),
+                        )?;
+                        script_roots.push(LinkerScriptRoot {
+                            path: vpath.clone(),
+                            include_directories: None,
+                            input_directory: Some((
+                                directory,
+                                backing.ok_or_else(|| link_error("missing script directory"))?,
+                            )),
+                        });
                     }
                     parse_tokens.push(vpath);
                     i += 1;
@@ -1052,6 +1137,7 @@ impl PreparedNativeLink {
                     if cand_phys.is_file() {
                         let (sig, bytes) =
                             read_stable(&cand_phys, MAX_LINK_INPUT_BYTES).map_err(link_error)?;
+                        reject_thin_archive(&bytes)?;
                         let obj = ObjectId(object_id(&bytes)?);
                         matched = Some((cand_virt, cand_phys, sig, obj, bytes));
                         break 'dirs;
@@ -1061,6 +1147,24 @@ impl PreparedNativeLink {
                 }
             }
             if let Some((vpath, phys, sig, obj, bytes)) = matched {
+                if script_input_candidate(&bytes) {
+                    script_roots.push(LinkerScriptRoot {
+                        path: vpath.clone(),
+                        include_directories: None,
+                        input_directory: Some((
+                            Path::new(&vpath)
+                                .parent()
+                                .and_then(Path::to_str)
+                                .ok_or_else(|| link_error("library script has no directory"))?
+                                .to_owned(),
+                            phys.parent()
+                                .ok_or_else(|| {
+                                    link_error("library script has no backing directory")
+                                })?
+                                .to_path_buf(),
+                        )),
+                    });
+                }
                 closure.resolved_libraries.push(ResolvedLinkerSearchItem {
                     requested_name: format!("-l{lib_name}"),
                     selected_virtual_path: vpath.clone(),
@@ -1081,6 +1185,32 @@ impl PreparedNativeLink {
                 )));
             }
         }
+
+        // Deferred script inputs see every -L directory. INCLUDE in explicit
+        // -T scripts sees only the prefix retained at that command position;
+        // implicit input scripts are parsed later and see the complete set.
+        LinkerScriptCapture {
+            workspace: &workspace_canon,
+            cwd: if req.canonical_paths.is_some() {
+                req.cwd
+            } else {
+                "/__rabs/workspace"
+            },
+            canonical_paths: req.canonical_paths.as_deref(),
+            search_directories: &search_dirs_phys,
+            gnu_ld: linker_profile.version_line.starts_with("GNU ld "),
+            files: &mut file_map,
+            library_files: &resolved_lib_files,
+            scripts: &mut script_map,
+            closure: &mut closure,
+            negative_paths: &mut negative_physical_paths,
+            active: BTreeSet::new(),
+            completed: BTreeSet::new(),
+            dependencies: 0,
+            probes: 0,
+            captured_bytes: 0,
+        }
+        .capture(&script_roots)?;
 
         // 5. Parse normalized link invocation via `rabs_key::link_invocation::parse_link`.
         let normalized = parse_link(
@@ -1494,6 +1624,319 @@ fn expand_response_args(
         }
     }
     Ok(())
+}
+
+type CapturedLinkFile = (PathBuf, FileSig, ObjectId, Vec<u8>);
+type CapturedLinkScript = (PathBuf, FileSig, TypedDigest, Vec<u8>);
+
+#[derive(Clone)]
+struct LinkerScriptRoot {
+    path: String,
+    // GNU ld uses an implicit input script's directory for INPUT/GROUP,
+    // including commands inside INCLUDE fragments. An explicit -T script
+    // starts those searches at cwd instead. INCLUDE itself always starts at cwd.
+    input_directory: Option<(String, PathBuf)>,
+    // Explicit scripts are parsed while ld scans options, so INCLUDE cannot
+    // see later -L directories. Input scripts are parsed after that scan.
+    include_directories: Option<usize>,
+}
+
+struct ResolvedScriptFile {
+    path: String,
+    physical: PathBuf,
+    signature: FileSig,
+    object: ObjectId,
+    bytes: Vec<u8>,
+    missed: Vec<String>,
+}
+
+fn script_input_candidate(bytes: &[u8]) -> bool {
+    !bytes.starts_with(b"\x7fELF")
+        && !bytes.starts_with(b"!<arch>\n")
+        && !bytes.starts_with(b"!<thin>\n")
+}
+
+fn reject_thin_archive(bytes: &[u8]) -> Result<(), String> {
+    if bytes.starts_with(b"!<thin>\n") {
+        return Err(link_error(
+            "thin archive retains uncaptured external members; falling open to local linker",
+        ));
+    }
+    Ok(())
+}
+
+struct LinkerScriptCapture<'a> {
+    workspace: &'a Path,
+    cwd: &'a str,
+    canonical_paths: Option<&'a canonical::CanonicalPaths>,
+    search_directories: &'a [(String, PathBuf)],
+    gnu_ld: bool,
+    files: &'a mut BTreeMap<String, CapturedLinkFile>,
+    library_files: &'a BTreeMap<String, CapturedLinkFile>,
+    scripts: &'a mut BTreeMap<String, CapturedLinkScript>,
+    closure: &'a mut LinkerImplicitSearchClosure,
+    negative_paths: &'a mut Vec<PathBuf>,
+    active: BTreeSet<String>,
+    completed: BTreeSet<(String, Option<String>, Option<usize>)>,
+    dependencies: usize,
+    probes: usize,
+    captured_bytes: u64,
+}
+
+impl LinkerScriptCapture<'_> {
+    fn capture(&mut self, roots: &[LinkerScriptRoot]) -> Result<(), String> {
+        for (_, _, _, bytes) in self.scripts.values() {
+            self.captured_bytes = self
+                .captured_bytes
+                .checked_add(bytes.len() as u64)
+                .filter(|total| *total <= MAX_LINK_INPUT_BYTES)
+                .ok_or_else(|| link_error("linker-script roots exceed byte bound"))?;
+        }
+        for root in roots {
+            if !self.scripts.contains_key(&root.path) {
+                let (physical, signature, _, bytes) = self
+                    .files
+                    .get(&root.path)
+                    .or_else(|| self.library_files.get(&root.path))
+                    .ok_or_else(|| link_error("implicit script has no captured input"))?;
+                if bytes.len() as u64 > MAX_RESPONSE_FILE_BYTES {
+                    return Err(link_error("implicit linker script exceeds byte bound"));
+                }
+                self.captured_bytes = self
+                    .captured_bytes
+                    .checked_add(bytes.len() as u64)
+                    .filter(|total| *total <= MAX_LINK_INPUT_BYTES)
+                    .ok_or_else(|| link_error("linker-script roots exceed byte bound"))?;
+                let digest = compute(LINKER_SCRIPT_DOMAIN, bytes);
+                self.closure
+                    .implicit_linker_scripts
+                    .push((root.path.clone(), digest.clone()));
+                self.scripts.insert(
+                    root.path.clone(),
+                    (physical.clone(), *signature, digest, bytes.clone()),
+                );
+            }
+            self.visit(root, 0)?;
+        }
+        Ok(())
+    }
+
+    fn visit(&mut self, root: &LinkerScriptRoot, depth: usize) -> Result<(), String> {
+        if depth > MAX_RESPONSE_DEPTH {
+            return Err(link_error("linker-script dependency nesting exceeds bound"));
+        }
+        let context = (
+            root.path.clone(),
+            root.input_directory.as_ref().map(|(path, _)| path.clone()),
+            root.include_directories,
+        );
+        if self.completed.contains(&context) {
+            return Ok(());
+        }
+        if !self.active.insert(root.path.clone()) {
+            return Err(link_error(format!(
+                "cyclic linker-script dependency: {}",
+                root.path
+            )));
+        }
+        let script = self
+            .scripts
+            .get(&root.path)
+            .ok_or_else(|| link_error("script dependency lost captured bytes"))?;
+        let dependencies = script_inputs::dependencies(&script.3).map_err(link_error)?;
+        if !dependencies.is_empty() && !self.gnu_ld {
+            return Err(link_error(
+                "local linker-script dependency capture requires GNU ld",
+            ));
+        }
+        for dependency in dependencies {
+            self.dependencies += 1;
+            if self.dependencies > MAX_EXPANDED_ARGS {
+                return Err(link_error("linker-script dependency count exceeds bound"));
+            }
+            if dependency.kind == script_inputs::DependencyKind::Startup
+                && root.input_directory.is_some()
+            {
+                return Err(link_error(
+                    "STARTUP in an implicit script has unsupported input ordering",
+                ));
+            }
+            let ResolvedScriptFile {
+                path,
+                physical,
+                signature,
+                object,
+                bytes,
+                missed,
+            } = self.resolve(root, &dependency)?;
+            for previous in [self.files.get(&path), self.library_files.get(&path)]
+                .into_iter()
+                .flatten()
+            {
+                if previous.1 != signature || previous.2 != object {
+                    return Err(link_error("script dependency changed during capture"));
+                }
+            }
+            let script_digest = compute(LINKER_SCRIPT_DOMAIN, &bytes);
+            if let Some(previous) = self.scripts.get(&path)
+                && (previous.1 != signature || previous.2 != script_digest)
+            {
+                return Err(link_error("included script changed during capture"));
+            }
+            self.closure
+                .resolved_libraries
+                .push(ResolvedLinkerSearchItem {
+                    requested_name: format!(
+                        "script:{:?}:{}:{}",
+                        dependency.kind, root.path, dependency.path
+                    ),
+                    selected_virtual_path: path.clone(),
+                    object: object.clone(),
+                    earlier_missed_paths: missed,
+                });
+            let is_include = dependency.kind == script_inputs::DependencyKind::Include;
+            let nested_script = is_include || script_input_candidate(&bytes);
+            if nested_script && !self.scripts.contains_key(&path) {
+                if bytes.len() as u64 > MAX_RESPONSE_FILE_BYTES {
+                    return Err(link_error("included linker script exceeds byte bound"));
+                }
+                self.closure
+                    .implicit_linker_scripts
+                    .push((path.clone(), script_digest.clone()));
+                self.scripts.insert(
+                    path.clone(),
+                    (physical.clone(), signature, script_digest, bytes.clone()),
+                );
+            }
+            if !is_include {
+                self.files
+                    .entry(path.clone())
+                    .or_insert_with(|| (physical.clone(), signature, object, bytes));
+            }
+            if nested_script {
+                let input_directory = if is_include {
+                    root.input_directory.clone()
+                } else {
+                    Some((
+                        Path::new(&path)
+                            .parent()
+                            .and_then(Path::to_str)
+                            .ok_or_else(|| link_error("nested input script has no directory"))?
+                            .to_owned(),
+                        physical
+                            .parent()
+                            .ok_or_else(|| {
+                                link_error("nested input script has no backing directory")
+                            })?
+                            .to_path_buf(),
+                    ))
+                };
+                self.visit(
+                    &LinkerScriptRoot {
+                        path,
+                        input_directory,
+                        include_directories: if is_include {
+                            root.include_directories
+                        } else {
+                            None
+                        },
+                    },
+                    depth + 1,
+                )?;
+            }
+        }
+        self.active.remove(&root.path);
+        self.completed.insert(context);
+        Ok(())
+    }
+
+    fn resolve(
+        &mut self,
+        root: &LinkerScriptRoot,
+        dependency: &script_inputs::Dependency,
+    ) -> Result<ResolvedScriptFile, String> {
+        let mut directories = Vec::new();
+        if dependency.kind != script_inputs::DependencyKind::Include
+            && let Some(directory) = &root.input_directory
+        {
+            directories.push(directory.clone());
+        }
+        directories.push((self.cwd.to_owned(), self.workspace.to_path_buf()));
+        let search_limit = if dependency.kind == script_inputs::DependencyKind::Include {
+            root.include_directories
+                .unwrap_or(self.search_directories.len())
+        } else {
+            self.search_directories.len()
+        };
+        directories.extend_from_slice(&self.search_directories[..search_limit]);
+        let mut seen = BTreeSet::new();
+        let mut missed = Vec::new();
+        for (directory, backing) in directories {
+            let visible = lexical_normalize(&Path::new(&directory).join(&dependency.path));
+            let physical = lexical_normalize(&backing.join(&dependency.path));
+            let visible = visible
+                .to_str()
+                .ok_or_else(|| link_error("non-UTF-8 linker-script dependency"))?
+                .to_owned();
+            if !seen.insert(visible.clone()) {
+                continue;
+            }
+            self.probes += 1;
+            if self.probes > MAX_EXPANDED_ARGS * 4 {
+                return Err(link_error("linker-script lookup count exceeds bound"));
+            }
+            if !LINK_ALLOWED_PREFIXES
+                .iter()
+                .any(|prefix| visible.starts_with(&format!("{prefix}/")))
+            {
+                return Err(link_error("linker-script dependency leaves captured roots"));
+            }
+            if let Some(paths) = self.canonical_paths
+                && paths.physical(Path::new(&visible))? != physical
+            {
+                return Err(link_error(
+                    "linker-script dependency differs from retained mount",
+                ));
+            }
+            let metadata = match std::fs::symlink_metadata(&physical) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    missed.push(visible);
+                    self.negative_paths.push(physical);
+                    continue;
+                }
+                Err(error) => return Err(link_error(error)),
+            };
+            if !metadata.is_file()
+                || std::fs::canonicalize(&physical).map_err(link_error)? != physical
+            {
+                return Err(link_error(
+                    "script dependency must be an ordinary file without symlinks",
+                ));
+            }
+            let (signature, bytes) =
+                read_stable(&physical, MAX_LINK_INPUT_BYTES).map_err(link_error)?;
+            reject_thin_archive(&bytes)?;
+            self.captured_bytes = self
+                .captured_bytes
+                .checked_add(bytes.len() as u64)
+                .filter(|total| *total <= MAX_LINK_INPUT_BYTES)
+                .ok_or_else(|| link_error("linker-script closure exceeds byte bound"))?;
+            let object = ObjectId(object_id(&bytes)?);
+            return Ok(ResolvedScriptFile {
+                path: visible,
+                physical,
+                signature,
+                object,
+                bytes,
+                missed,
+            });
+        }
+        Err(link_error(format!(
+            "unresolved linker-script dependency {:?} from {}",
+            dependency.path, root.path
+        )))
+    }
 }
 
 fn register_linker_script(
@@ -2438,6 +2881,451 @@ mod tests {
                 ("execute", bytes, out.stdout, out.stderr)
             }
             other => panic!("unexpected native link decision: {other:?}"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn real_linker_script_closure_serves_and_invalidates_nested_inputs() {
+        let (_cas_dir, _coord, lane) = boot_live_lane();
+        let wt = crate::test_util::private_tempdir();
+        for directory in ["scripts", "earlier", "later", "libs"] {
+            std::fs::create_dir(wt.path().join(directory)).unwrap();
+        }
+        build_script_fixture_input(wt.path());
+        build_script_fixture_archive(wt.path(), "libs/libscript.a", 7);
+        std::fs::write(wt.path().join("scripts/root.ld"), "INCLUDE manifest.ld\n").unwrap();
+        std::fs::write(wt.path().join("later/manifest.ld"), "INCLUDE nested.ld\n").unwrap();
+        std::fs::write(wt.path().join("libs/nested.ld"), "GROUP(libscript.a)\n").unwrap();
+        let argv: Vec<String> = [
+            "/usr/bin/ld",
+            "-r",
+            "--build-id=none",
+            "input.o",
+            "--library-path=earlier",
+            "--library-path",
+            "later",
+            "-L",
+            "libs",
+            "-T",
+            "scripts/root.ld",
+            "-o",
+            "combined.o",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let env = vec![
+            ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+            ("LC_ALL".to_owned(), "C".to_owned()),
+            ("SOURCE_DATE_EPOCH".to_owned(), "1700000000".to_owned()),
+        ];
+        let prepare = || {
+            PreparedNativeLink::prepare(NativeLinkRequest {
+                argv: &argv,
+                cwd: wt.path().to_str().unwrap(),
+                env: &env,
+                canonical_paths: None,
+            })
+        };
+        let late_include: Vec<String> = [
+            "/usr/bin/ld",
+            "-r",
+            "input.o",
+            "-T",
+            "scripts/root.ld",
+            "-L",
+            "earlier",
+            "-L",
+            "later",
+            "-L",
+            "libs",
+            "-o",
+            "combined.o",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let refusal = PreparedNativeLink::prepare(NativeLinkRequest {
+            argv: &late_include,
+            cwd: wt.path().to_str().unwrap(),
+            env: &env,
+            canonical_paths: None,
+        })
+        .unwrap_err();
+        assert!(
+            refusal.contains("unresolved linker-script dependency"),
+            "{refusal}"
+        );
+        let late_args: Vec<&str> = late_include[1..].iter().map(String::as_str).collect();
+        assert!(
+            !run_real_command(&late_include[0], &late_args, wt.path())
+                .status
+                .success()
+        );
+        let original = prepare().unwrap();
+        let included = original
+            .implicit_closure
+            .resolved_libraries
+            .iter()
+            .find(|item| item.selected_virtual_path == "/__rabs/workspace/later/manifest.ld")
+            .unwrap();
+        assert_eq!(
+            included.earlier_missed_paths,
+            [
+                "/__rabs/workspace/manifest.ld",
+                "/__rabs/workspace/earlier/manifest.ld",
+            ]
+        );
+        assert!(original.inputs.inputs.iter().any(|input| {
+            input.virtual_path.as_bytes() == b"/__rabs/workspace/libs/libscript.a"
+        }));
+        let args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
+        let stock = run_real_command(&argv[0], &args, wt.path());
+        assert!(
+            stock.status.success(),
+            "{}",
+            String::from_utf8_lossy(&stock.stderr)
+        );
+        let expected = std::fs::read(wt.path().join("combined.o")).unwrap();
+        for _ in 0..3 {
+            let (decision, bytes, stdout, stderr) = execute_or_serve_link(&lane, wt.path(), &argv);
+            assert_eq!(decision, "execute");
+            assert_eq!(bytes, expected);
+            assert_eq!(stdout, stock.stdout);
+            assert_eq!(stderr, stock.stderr);
+        }
+        std::fs::write(wt.path().join("combined.o"), b"stale output").unwrap();
+        let (decision, bytes, stdout, stderr) = execute_or_serve_link(&lane, wt.path(), &argv);
+        assert_eq!(decision, "hit");
+        assert_eq!(bytes, expected);
+        assert_eq!(stdout, stock.stdout);
+        assert_eq!(stderr, stock.stderr);
+
+        build_script_fixture_archive(wt.path(), "libs/libscript.a", 11);
+        let changed_library = prepare().unwrap();
+        assert_ne!(original.action_key, changed_library.action_key);
+        assert!(original.verify_unchanged().is_err());
+        let (decision, changed_bytes, _, _) = execute_or_serve_link(&lane, wt.path(), &argv);
+        assert_eq!(decision, "execute");
+        assert_ne!(changed_bytes, expected);
+
+        std::fs::write(
+            wt.path().join("libs/nested.ld"),
+            "GROUP(libscript.a) /* changed */\n",
+        )
+        .unwrap();
+        let changed_script = prepare().unwrap();
+        assert_ne!(changed_library.action_key, changed_script.action_key);
+        assert!(changed_library.verify_unchanged().is_err());
+        std::fs::copy(
+            wt.path().join("later/manifest.ld"),
+            wt.path().join("earlier/manifest.ld"),
+        )
+        .unwrap();
+        assert!(changed_script.verify_unchanged().is_err());
+        let shadowed = prepare().unwrap();
+        assert_ne!(changed_script.action_key, shadowed.action_key);
+        assert!(
+            shadowed
+                .implicit_closure
+                .resolved_libraries
+                .iter()
+                .any(|item| {
+                    item.selected_virtual_path == "/__rabs/workspace/earlier/manifest.ld"
+                })
+        );
+        let (decision, bytes, _, _) = execute_or_serve_link(&lane, wt.path(), &argv);
+        assert_eq!(decision, "execute");
+        assert_eq!(bytes, changed_bytes);
+
+        std::fs::write(
+            wt.path().join("earlier/manifest.ld"),
+            "INCLUDE manifest.ld\n",
+        )
+        .unwrap();
+        assert!(
+            prepare()
+                .unwrap_err()
+                .contains("cyclic linker-script dependency")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn real_implicit_script_inputs_keep_their_origin_through_includes() {
+        let wt = crate::test_util::private_tempdir();
+        std::fs::create_dir(wt.path().join("scripts")).unwrap();
+        build_script_fixture_input(wt.path());
+        build_script_fixture_archive(wt.path(), "libchoice.a", 7);
+        build_script_fixture_archive(wt.path(), "scripts/libchoice.a", 11);
+        std::fs::write(wt.path().join("scripts/root.ld"), "INCLUDE common.ld\n").unwrap();
+        std::fs::write(wt.path().join("common.ld"), "INPUT(libchoice.a)\n").unwrap();
+        // INCLUDE must not consult the including script's directory.
+        std::fs::write(
+            wt.path().join("scripts/common.ld"),
+            "INPUT(must-not-open.o)\n",
+        )
+        .unwrap();
+        std::fs::write(wt.path().join("scripts/libalias.a"), "GROUP(libchoice.a)\n").unwrap();
+        let explicit: Vec<String> = [
+            "/usr/bin/ld",
+            "-r",
+            "--build-id=none",
+            "input.o",
+            "-T",
+            "scripts/root.ld",
+            "-o",
+            "combined.o",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let implicit: Vec<String> = [
+            "/usr/bin/ld",
+            "-r",
+            "--build-id=none",
+            "input.o",
+            "scripts/root.ld",
+            "-o",
+            "combined.o",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let alias: Vec<String> = [
+            "/usr/bin/ld",
+            "-r",
+            "--build-id=none",
+            "input.o",
+            "--library-path=scripts",
+            "--library",
+            "alias",
+            "-o",
+            "combined.o",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let alias_split: Vec<String> = [
+            "/usr/bin/ld",
+            "-r",
+            "--build-id=none",
+            "input.o",
+            "--library-path",
+            "scripts",
+            "--library=alias",
+            "-o",
+            "combined.o",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let env = vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())];
+        for option in [
+            "--library-p=scripts",
+            "-library-p=scripts",
+            "-library-path=scripts",
+            "-library=alias",
+            "-lib=alias",
+            "-lib",
+        ] {
+            let argv: Vec<String> = ["/usr/bin/ld", "-r", "input.o", option, "-o", "combined.o"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            let refusal = PreparedNativeLink::prepare(NativeLinkRequest {
+                argv: &argv,
+                cwd: wt.path().to_str().unwrap(),
+                env: &env,
+                canonical_paths: None,
+            })
+            .unwrap_err();
+            assert!(refusal.contains("spelling"), "{refusal}");
+        }
+        let prepare = |argv: &[String]| {
+            PreparedNativeLink::prepare(NativeLinkRequest {
+                argv,
+                cwd: wt.path().to_str().unwrap(),
+                env: &env,
+                canonical_paths: None,
+            })
+            .unwrap()
+        };
+        let run = |argv: &[String]| {
+            let args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
+            let result = run_real_command(&argv[0], &args, wt.path());
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            std::fs::read(wt.path().join("combined.o")).unwrap()
+        };
+        let explicit_before = prepare(&explicit);
+        let implicit_before = prepare(&implicit);
+        let alias_before = prepare(&alias);
+        assert_eq!(prepare(&alias_split).action_key, alias_before.action_key);
+        assert!(
+            explicit_before
+                .inputs
+                .inputs
+                .iter()
+                .any(|input| { input.virtual_path.as_bytes() == b"/__rabs/workspace/libchoice.a" })
+        );
+        for captured in [&implicit_before, &alias_before] {
+            assert!(captured.inputs.inputs.iter().any(|input| {
+                input.virtual_path.as_bytes() == b"/__rabs/workspace/scripts/libchoice.a"
+            }));
+            assert!(!captured.inputs.inputs.iter().any(|input| {
+                input.virtual_path.as_bytes() == b"/__rabs/workspace/scripts/common.ld"
+            }));
+        }
+        let explicit_bytes = run(&explicit);
+        let implicit_bytes = run(&implicit);
+        assert_ne!(explicit_bytes, implicit_bytes);
+        assert_eq!(run(&alias), implicit_bytes);
+        assert_eq!(run(&alias_split), implicit_bytes);
+        build_script_fixture_archive(wt.path(), "scripts/libchoice.a", 19);
+        assert_eq!(prepare(&explicit).action_key, explicit_before.action_key);
+        assert_ne!(prepare(&implicit).action_key, implicit_before.action_key);
+        assert_ne!(prepare(&alias).action_key, alias_before.action_key);
+        assert_ne!(prepare(&alias_split).action_key, alias_before.action_key);
+        assert!(implicit_before.verify_unchanged().is_err());
+        assert!(alias_before.verify_unchanged().is_err());
+        assert_ne!(run(&implicit), implicit_bytes);
+        assert_eq!(run(&explicit), explicit_bytes);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn build_script_fixture_input(worktree: &Path) {
+        std::fs::write(
+            worktree.join("input.c"),
+            "int library_value(void); int value(void) { return library_value(); }\n",
+        )
+        .unwrap();
+        let result = run_real_command(
+            "/usr/bin/cc",
+            &["-O0", "-g0", "-c", "input.c", "-o", "input.o"],
+            worktree,
+        );
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn build_script_fixture_archive(worktree: &Path, path: &str, value: u32) {
+        std::fs::write(
+            worktree.join("library.c"),
+            format!("int library_value(void) {{ return {value}; }}\n"),
+        )
+        .unwrap();
+        let compiled = run_real_command(
+            "/usr/bin/cc",
+            &["-O0", "-g0", "-c", "library.c", "-o", "library.o"],
+            worktree,
+        );
+        assert!(
+            compiled.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let archived = run_real_command("/usr/bin/ar", &["rcsD", path, "library.o"], worktree);
+        assert!(
+            archived.status.success(),
+            "{}",
+            String::from_utf8_lossy(&archived.stderr)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn real_thin_archive_member_mutations_cannot_enter_link_cache() {
+        let wt = crate::test_util::private_tempdir();
+        build_script_fixture_input(wt.path());
+        build_script_fixture_archive(wt.path(), "ordinary.a", 7);
+        let archived = run_real_command(
+            "/usr/bin/ar",
+            &["crsDT", "libthin.a", "library.o"],
+            wt.path(),
+        );
+        assert!(
+            archived.status.success(),
+            "{}",
+            String::from_utf8_lossy(&archived.stderr)
+        );
+        std::fs::write(wt.path().join("thin.ld"), "INPUT(libthin.a)\n").unwrap();
+        let direct: Vec<String> = [
+            "/usr/bin/ld",
+            "-r",
+            "input.o",
+            "libthin.a",
+            "-o",
+            "combined.o",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let run = || {
+            let args: Vec<&str> = direct[1..].iter().map(String::as_str).collect();
+            let output = run_real_command(&direct[0], &args, wt.path());
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            std::fs::read(wt.path().join("combined.o")).unwrap()
+        };
+        let before = run();
+        let archive_bytes = std::fs::read(wt.path().join("libthin.a")).unwrap();
+        build_script_fixture_archive(wt.path(), "ordinary.a", 11);
+        assert_eq!(
+            std::fs::read(wt.path().join("libthin.a")).unwrap(),
+            archive_bytes
+        );
+        assert_ne!(
+            run(),
+            before,
+            "unchanged thin bytes can link different external member bytes"
+        );
+        let named: Vec<String> = [
+            "/usr/bin/ld",
+            "-r",
+            "input.o",
+            "-L",
+            ".",
+            "-lthin",
+            "-o",
+            "combined.o",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let scripted: Vec<String> = [
+            "/usr/bin/ld",
+            "-r",
+            "input.o",
+            "-T",
+            "thin.ld",
+            "-o",
+            "combined.o",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let env = vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())];
+        for argv in [direct, named, scripted] {
+            let refusal = PreparedNativeLink::prepare(NativeLinkRequest {
+                argv: &argv,
+                cwd: wt.path().to_str().unwrap(),
+                env: &env,
+                canonical_paths: None,
+            })
+            .unwrap_err();
+            assert!(refusal.contains("thin archive"), "{refusal}");
         }
     }
 
