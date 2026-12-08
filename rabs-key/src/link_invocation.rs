@@ -4,15 +4,14 @@
 //! Link actions key on EXACTLY what the linker consumes:
 //!
 //! - the linker's content identity (F007-style, never a path
-//!   spelling) plus its driver style — a cc-driver invocation
-//!   (`cc -o out a.o -lz`) and a direct-linker invocation
-//!   (`ld.lld -o out a.o -lz`) are parsed to one normalized model;
-//! - ORDERED object/archive/shared-library inputs by content identity
-//!   (link order is semantics — F009's rule applied at parse level);
-//! - linker scripts (`-T script`) and `@response` files by CONTENT
-//!   (the F005 machinery), never by filename;
-//! - flags in normalized order; output class from the flag shape
-//!   (shared/pie/static/relocatable/executable);
+//!   spelling) plus its driver style — a cc driver can add implicit
+//!   inputs and options that a direct-linker invocation does not;
+//! - ORDERED object/archive/shared-library inputs by canonical path and content
+//!   identity (link order is semantics — F009's rule applied at parse level);
+//! - linker scripts (`-T script`) by canonical path and content; response
+//!   expansion and closure are supplied by the F005 machinery before parsing;
+//! - flags interleaved with inputs in their original order; output class from
+//!   the flag shape (shared/pie/static/relocatable/executable);
 //! - environment, target/platform, and sysroot/runtime objects enter
 //!   via the F006/F008/F007 slots — this parser fills the invocation
 //!   and inputs slots.
@@ -22,11 +21,12 @@ use rabs_protocol::result_identity::{ObjectId, TypedDigest};
 use crate::canonical::CanonicalEncoder;
 use crate::typed_digest::compute;
 
-/// Digest domain for the link invocation.
-pub const DOMAIN_LINK_INVOCATION: &str = "rabs.link-invocation.v1";
+/// Digest domain for the link invocation. V2 preserves the positions of flags
+/// relative to inputs; V1's separate lists aliased distinct archive/group modes.
+pub const DOMAIN_LINK_INVOCATION: &str = "rabs.link-invocation.v2";
 
-/// The driver style the argv arrived in (normalized away — both
-/// styles produce one model; the style rides for diagnostics only).
+/// The driver style the argv arrived in. Driver defaults are semantic, so this
+/// participates in the key even when the caller supplies the same tool digest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(missing_docs)]
 pub enum DriverStyle {
@@ -48,48 +48,65 @@ pub enum LinkOutputClass {
 /// One ordered link input, content-identified.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkInput {
-    /// An object/archive/dylib file's content identity.
-    File(ObjectId),
+    /// An object/archive/dylib file's path and content identity. The caller
+    /// canonicalizes paths before parsing; this parser cannot assume aliases
+    /// or different filenames are indistinguishable to linker diagnostics.
+    File {
+        /// Canonical path visible to the linker.
+        path: String,
+        /// Exact consumed file content.
+        object: ObjectId,
+    },
     /// A named library resolved later (`-lz`): keys by the request;
     /// the RESOLVED artifact enters via F009 dependency inputs.
     NamedLibrary(String),
-    /// A linker script by CONTENT digest (never filename).
-    LinkerScript(TypedDigest),
+    /// A linker script's visible path and content digest.
+    LinkerScript {
+        /// Canonical script path visible to the linker.
+        path: String,
+        /// Exact consumed script content.
+        digest: TypedDigest,
+    },
+}
+
+/// One ordered invocation item. Stateful flags such as `--whole-archive`,
+/// `--as-needed` and group delimiters apply to the inputs that follow them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkArgument {
+    /// An input identified by content or a named-library request.
+    Input(LinkInput),
+    /// An option, including diagnostic options whose output is replayed.
+    Flag(String),
 }
 
 /// The normalized link invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NormalizedLinkInvocation {
-    /// Driver style (diagnostic; not keyed).
+    /// Driver style, including its implicit-input semantics.
     pub style: DriverStyle,
     /// Linker content identity (from the F007 toolchain contract).
     pub linker_identity: TypedDigest,
     /// Output class.
     pub output_class: LinkOutputClass,
-    /// Ordered inputs.
-    pub inputs: Vec<LinkInput>,
-    /// Normalized semantic flags in order.
-    pub flags: Vec<String>,
+    /// Inputs and flags in their original relative order.
+    pub arguments: Vec<LinkArgument>,
 }
 
 /// Parse failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkParseError {
+    /// An option that consumes a value has no nonempty operand.
+    MissingOptionValue(String),
     /// A file input could not be content-identified.
     UnidentifiableInput(String),
     /// A linker script could not be read/identified.
     UnidentifiableScript(String),
 }
 
-/// Flags that are output-path/diagnostic plumbing, not link semantics.
-fn is_plumbing(flag: &str) -> bool {
-    flag == "-o" || flag.starts_with("--error-limit") || flag == "-v" || flag == "--version"
-}
-
 /// Parse a link argv (either driver style) with content lookups.
 ///
 /// # Errors
-/// [`LinkParseError`] on any unidentifiable file/script.
+/// [`LinkParseError`] on a missing output operand or any unidentifiable file/script.
 pub fn parse_link(
     style: DriverStyle,
     linker_identity: TypedDigest,
@@ -97,8 +114,7 @@ pub fn parse_link(
     identify_file: impl Fn(&str) -> Option<ObjectId>,
     identify_script: impl Fn(&str) -> Option<TypedDigest>,
 ) -> Result<NormalizedLinkInvocation, LinkParseError> {
-    let mut inputs = Vec::new();
-    let mut flags = Vec::new();
+    let mut arguments = Vec::new();
     let mut output_class = LinkOutputClass::Executable;
     let mut iter = argv.iter().peekable();
     while let Some(arg) = iter.next() {
@@ -106,41 +122,52 @@ pub fn parse_link(
         match a {
             "-shared" => {
                 output_class = LinkOutputClass::SharedLibrary;
-                flags.push(a.to_owned());
+                arguments.push(LinkArgument::Flag(a.to_owned()));
             }
             "-pie" => {
                 output_class = LinkOutputClass::PieExecutable;
-                flags.push(a.to_owned());
+                arguments.push(LinkArgument::Flag(a.to_owned()));
             }
             "-r" | "--relocatable" => {
                 output_class = LinkOutputClass::Relocatable;
-                flags.push(a.to_owned());
+                arguments.push(LinkArgument::Flag(a.to_owned()));
             }
             "-static" => {
                 output_class = LinkOutputClass::StaticArchive;
-                flags.push(a.to_owned());
+                arguments.push(LinkArgument::Flag(a.to_owned()));
             }
             "-o" => {
-                let _ = iter.next(); // output path: placement, not key
+                // The live execution contract binds placement separately.
+                // Never erase an invalid option into a valid cacheable link.
+                let _ = iter
+                    .next()
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| LinkParseError::MissingOptionValue(a.to_owned()))?;
             }
             "-T" => {
                 let script = iter.next().map(String::as_str).unwrap_or("");
                 let digest = identify_script(script)
                     .ok_or_else(|| LinkParseError::UnidentifiableScript(script.to_owned()))?;
-                inputs.push(LinkInput::LinkerScript(digest));
+                arguments.push(LinkArgument::Input(LinkInput::LinkerScript {
+                    path: script.to_owned(),
+                    digest,
+                }));
             }
             _ if a.starts_with("-l") => {
-                inputs.push(LinkInput::NamedLibrary(a[2..].to_owned()));
+                arguments.push(LinkArgument::Input(LinkInput::NamedLibrary(
+                    a[2..].to_owned(),
+                )));
             }
             _ if a.starts_with('-') => {
-                if !is_plumbing(a) {
-                    flags.push(a.to_owned());
-                }
+                arguments.push(LinkArgument::Flag(a.to_owned()));
             }
             _ => {
                 let object = identify_file(a)
                     .ok_or_else(|| LinkParseError::UnidentifiableInput(a.to_owned()))?;
-                inputs.push(LinkInput::File(object));
+                arguments.push(LinkArgument::Input(LinkInput::File {
+                    path: a.to_owned(),
+                    object,
+                }));
             }
         }
     }
@@ -148,19 +175,21 @@ pub fn parse_link(
         style,
         linker_identity,
         output_class,
-        inputs,
-        flags,
+        arguments,
     })
 }
 
 impl NormalizedLinkInvocation {
-    /// The keyed digest (style excluded — one semantic model for both
-    /// driver spellings).
+    /// The keyed digest, preserving every flag/input boundary.
     #[must_use]
     pub fn invocation_digest(&self) -> TypedDigest {
         let mut enc = CanonicalEncoder::new();
         enc.str(self.linker_identity.domain)
             .bytes(&self.linker_identity.bytes);
+        enc.u32(match self.style {
+            DriverStyle::CcDriver => 1,
+            DriverStyle::DirectLinker => 2,
+        });
         enc.u32(match self.output_class {
             LinkOutputClass::Executable => 1,
             LinkOutputClass::SharedLibrary => 2,
@@ -168,23 +197,25 @@ impl NormalizedLinkInvocation {
             LinkOutputClass::StaticArchive => 4,
             LinkOutputClass::Relocatable => 5,
         });
-        enc.u64(self.inputs.len() as u64);
-        for input in &self.inputs {
-            match input {
-                LinkInput::File(object) => {
-                    enc.u32(1).str(object.0.domain).bytes(&object.0.bytes);
+        enc.u64(self.arguments.len() as u64);
+        for argument in &self.arguments {
+            match argument {
+                LinkArgument::Input(LinkInput::File { path, object }) => {
+                    enc.u32(1)
+                        .str(path)
+                        .str(object.0.domain)
+                        .bytes(&object.0.bytes);
                 }
-                LinkInput::NamedLibrary(name) => {
+                LinkArgument::Input(LinkInput::NamedLibrary(name)) => {
                     enc.u32(2).str(name);
                 }
-                LinkInput::LinkerScript(digest) => {
-                    enc.u32(3).str(digest.domain).bytes(&digest.bytes);
+                LinkArgument::Input(LinkInput::LinkerScript { path, digest }) => {
+                    enc.u32(3).str(path).str(digest.domain).bytes(&digest.bytes);
+                }
+                LinkArgument::Flag(flag) => {
+                    enc.u32(4).str(flag);
                 }
             }
-        }
-        enc.u64(self.flags.len() as u64);
-        for flag in &self.flags {
-            enc.str(flag);
         }
         compute(DOMAIN_LINK_INVOCATION, &enc.finish())
     }
@@ -384,7 +415,7 @@ mod tests {
     }
 
     fn identify_script(path: &str) -> Option<TypedDigest> {
-        (path == "layout.ld").then(|| d("rabs.linker-script.v1", 3))
+        matches!(path, "layout.ld" | "other/layout.ld").then(|| d("rabs.linker-script.v1", 3))
     }
 
     fn args(list: &[&str]) -> Vec<String> {
@@ -392,9 +423,9 @@ mod tests {
     }
 
     #[test]
-    fn cc_driver_and_direct_linker_styles_key_identically() {
-        // THE acceptance: the same semantic link through cc-driver and
-        // direct-linker argv shapes (lld/Wild/system all reduce here).
+    fn driver_style_keys_but_output_placement_is_external() {
+        // A driver may add startup objects and defaults even when presented
+        // with the same explicit arguments. Do not infer equivalence to ld.
         let via_cc = parse_link(
             DriverStyle::CcDriver,
             d("rabs.tool-binary.v1", 9),
@@ -411,8 +442,9 @@ mod tests {
             identify_script,
         )
         .unwrap();
-        assert_eq!(via_cc.invocation_digest(), via_direct.invocation_digest());
-        // The output PATH is placement and never keys.
+        assert_ne!(via_cc.invocation_digest(), via_direct.invocation_digest());
+        // This invocation model leaves output placement to the live execution
+        // contract, which also binds the caller's original argv and cwd.
         let elsewhere = parse_link(
             DriverStyle::CcDriver,
             d("rabs.tool-binary.v1", 9),
@@ -429,6 +461,88 @@ mod tests {
         )
         .unwrap();
         assert_eq!(via_cc.invocation_digest(), elsewhere.invocation_digest());
+        let moved_output = parse_link(
+            DriverStyle::CcDriver,
+            d("rabs.tool-binary.v1", 9),
+            &args(&["main.o", "libdep.rlib", "-lz", "--gc-sections", "-o", "app"]),
+            identify_file,
+            identify_script,
+        )
+        .unwrap();
+        assert_eq!(via_cc.invocation_digest(), moved_output.invocation_digest());
+    }
+
+    #[test]
+    fn stateful_flags_keep_their_input_boundaries() {
+        let cases: &[(&[&str], &[&str])] = &[
+            (
+                &[
+                    "main.o",
+                    "--whole-archive",
+                    "libdep.rlib",
+                    "--no-whole-archive",
+                ],
+                &[
+                    "main.o",
+                    "--whole-archive",
+                    "--no-whole-archive",
+                    "libdep.rlib",
+                ],
+            ),
+            (
+                &["--start-group", "main.o", "libdep.rlib", "--end-group"],
+                &["main.o", "--start-group", "--end-group", "libdep.rlib"],
+            ),
+            (
+                &["--as-needed", "main.o", "--no-as-needed", "-lz"],
+                &["main.o", "--as-needed", "-lz", "--no-as-needed"],
+            ),
+            (
+                &["-Bstatic", "-lz", "-Bdynamic", "-lz"],
+                &["-Bstatic", "-Bdynamic", "-lz", "-lz"],
+            ),
+        ];
+        for (left, right) in cases {
+            let left = parse_link(
+                DriverStyle::DirectLinker,
+                d("rabs.tool-binary.v1", 9),
+                &args(left),
+                identify_file,
+                identify_script,
+            )
+            .unwrap();
+            let right = parse_link(
+                DriverStyle::DirectLinker,
+                d("rabs.tool-binary.v1", 9),
+                &args(right),
+                identify_file,
+                identify_script,
+            )
+            .unwrap();
+            assert_ne!(left.invocation_digest(), right.invocation_digest());
+        }
+    }
+
+    #[test]
+    fn diagnostic_options_change_the_replayed_result_key() {
+        let digest = |flags: &[&str]| {
+            let mut invocation = args(&["main.o"]);
+            invocation.extend(args(flags));
+            parse_link(
+                DriverStyle::DirectLinker,
+                d("rabs.tool-binary.v1", 9),
+                &invocation,
+                identify_file,
+                identify_script,
+            )
+            .unwrap()
+            .invocation_digest()
+        };
+        let baseline = digest(&[]);
+        for flag in ["-v", "--version", "--error-limit=1", "--error-limit=2"] {
+            assert_ne!(baseline, digest(&[flag]), "lost diagnostic option {flag}");
+        }
+        assert_ne!(digest(&["--error-limit=1"]), digest(&["--error-limit=2"]));
     }
 
     #[test]
@@ -473,7 +587,10 @@ mod tests {
             identify_script,
         )
         .unwrap();
-        assert!(matches!(scripted.inputs[0], LinkInput::LinkerScript(_)));
+        assert!(matches!(
+            scripted.arguments[0],
+            LinkArgument::Input(LinkInput::LinkerScript { .. })
+        ));
         // An unidentifiable object/script is a typed hard error.
         assert_eq!(
             parse_link(
@@ -498,7 +615,7 @@ mod tests {
     }
 
     #[test]
-    fn linker_identity_keys_and_path_spelling_of_inputs_does_not() {
+    fn linker_identity_and_visible_input_path_both_key() {
         let lld = parse_link(
             DriverStyle::DirectLinker,
             d("rabs.tool-binary.v1", 9),
@@ -516,7 +633,7 @@ mod tests {
         )
         .unwrap();
         assert_ne!(lld.invocation_digest(), wild.invocation_digest());
-        // Input path spelling never keys — content identity does.
+        // Equal bytes with different visible paths can change diagnostics.
         let spelled = parse_link(
             DriverStyle::DirectLinker,
             d("rabs.tool-binary.v1", 9),
@@ -525,7 +642,39 @@ mod tests {
             identify_script,
         )
         .unwrap();
-        assert_eq!(lld.invocation_digest(), spelled.invocation_digest());
+        assert_ne!(lld.invocation_digest(), spelled.invocation_digest());
+    }
+
+    #[test]
+    fn script_path_is_preserved_even_when_content_is_identical() {
+        let parse = |path: &str| {
+            parse_link(
+                DriverStyle::DirectLinker,
+                d("rabs.tool-binary.v1", 9),
+                &args(&["-T", path, "main.o"]),
+                identify_file,
+                identify_script,
+            )
+            .unwrap()
+            .invocation_digest()
+        };
+        assert_ne!(parse("layout.ld"), parse("other/layout.ld"));
+    }
+
+    #[test]
+    fn malformed_output_option_cannot_alias_a_valid_link() {
+        for argv in [args(&["main.o", "-o"]), args(&["main.o", "-o", ""])] {
+            assert_eq!(
+                parse_link(
+                    DriverStyle::DirectLinker,
+                    d("rabs.tool-binary.v1", 9),
+                    &argv,
+                    identify_file,
+                    identify_script,
+                ),
+                Err(LinkParseError::MissingOptionValue("-o".to_owned()))
+            );
+        }
     }
 
     #[test]

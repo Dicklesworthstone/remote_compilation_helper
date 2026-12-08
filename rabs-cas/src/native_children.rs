@@ -127,6 +127,7 @@ fn intern_known_domain(domain: &str) -> &'static str {
         "rabs.manifest.sha256.v1" => "rabs.manifest.sha256.v1",
         "rabs.object.sha256.v1" => "rabs.object.sha256.v1",
         "rabs.link-invocation.v1" => "rabs.link-invocation.v1",
+        "rabs.link-invocation.v2" => "rabs.link-invocation.v2",
         "rabs.native-compile.v1" => "rabs.native-compile.v1",
         "rabs.native-archive.v1" => "rabs.native-archive.v1",
         other => other.to_owned().leak(),
@@ -183,6 +184,21 @@ mod tests {
 
     fn key(tag: u8) -> TypedDigest {
         digest_of("rabs.action-key.sha256.v1", tag)
+    }
+
+    #[test]
+    fn link_invocation_epochs_remain_distinct_after_durable_key_roundtrip() {
+        let old = digest_of("rabs.link-invocation.v1", 7);
+        let current = digest_of("rabs.link-invocation.v2", 7);
+        let old_key = digest_key(&old);
+        let current_key = digest_key(&current);
+        assert_ne!(old_key, current_key);
+        assert_eq!(parse_digest_key(&old_key).unwrap(), old);
+        assert_eq!(parse_digest_key(&current_key).unwrap(), current);
+        assert_ne!(
+            parse_digest_key(&old_key).unwrap(),
+            parse_digest_key(&current_key).unwrap()
+        );
     }
 
     fn fixture() -> SqlMetadataStore<RusqliteEngine> {
