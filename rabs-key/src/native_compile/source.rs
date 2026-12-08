@@ -10,6 +10,80 @@ fn error(detail: impl std::fmt::Debug) -> NativeCompileRefusal {
     NativeCompileRefusal::Facts(format!("source admission: {detail:?}"))
 }
 
+fn attribute_spelling(name: &str) -> &str {
+    name.strip_prefix("__")
+        .and_then(|name| name.strip_suffix("__"))
+        .unwrap_or(name)
+}
+
+fn attribute_macro_name(name: &str) -> bool {
+    matches!(name, "__attribute" | "__attribute__")
+        || matches!(
+            attribute_spelling(name),
+            "always_inline"
+                | "artificial"
+                | "cold"
+                | "const"
+                | "flatten"
+                | "hot"
+                | "leaf"
+                | "malloc"
+                | "may_alias"
+                | "noinline"
+                | "noreturn"
+                | "nothrow"
+                | "packed"
+                | "pure"
+                | "returns_nonnull"
+                | "transparent_union"
+                | "unused"
+                | "used"
+                | "warn_unused_result"
+                | "weak"
+                | "aligned"
+                | "constructor"
+                | "destructor"
+                | "alloc_align"
+                | "format_arg"
+                | "vector_size"
+                | "alloc_size"
+                | "nonnull"
+                | "visibility"
+                | "format"
+                | "deprecated"
+                | "printf"
+                | "scanf"
+                | "strftime"
+                | "strfmon"
+                | "gnu_printf"
+                | "gnu_scanf"
+        )
+}
+
+/// A recognized literal attribute must survive preprocessing unchanged. Check
+/// every retained header and command-line definition, not just the file that
+/// uses it, so another input cannot redefine its name or an operand keyword.
+pub(super) fn ordinary_macro_definition(definition: &str) -> bool {
+    let name_end = definition
+        .find(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+        .unwrap_or(definition.len());
+    if name_end == 0
+        || definition.as_bytes()[0].is_ascii_digit()
+        || attribute_macro_name(&definition[..name_end])
+    {
+        return false;
+    }
+    let Some(parameters) = definition[name_end..].strip_prefix('(') else {
+        return true;
+    };
+    let Some((parameters, _)) = parameters.split_once(')') else {
+        return false;
+    };
+    !parameters
+        .split(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+        .any(attribute_macro_name)
+}
+
 /// Reject tokens with unobserved filesystem, clock, or compiler-extension inputs.
 ///
 /// Set `attribute_tokens` for source and macro operands, including command-line
@@ -274,6 +348,217 @@ fn lexical_views(mut clean: Vec<u8>) -> Result<(Vec<u8>, Vec<u8>), NativeCompile
     Ok((clean, tokens))
 }
 
+/// GNU attributes common to ordinary C/C++ headers do not add compiler inputs.
+/// Admit their complete literal spelling before the generic extension-token
+/// check. An incomplete or macro-parameterized group cannot establish that
+/// fact and stays outside the profile; the original bytes are never rewritten.
+fn mask_ordinary_attributes(clean: &[u8], tokens: &mut [u8]) -> Result<(), NativeCompileRefusal> {
+    struct Attribute<'a> {
+        source: &'a [u8],
+        position: usize,
+    }
+
+    impl<'a> Attribute<'a> {
+        fn space(&mut self) {
+            while self
+                .source
+                .get(self.position)
+                .is_some_and(u8::is_ascii_whitespace)
+            {
+                self.position += 1;
+            }
+        }
+
+        fn take(&mut self, byte: u8) -> bool {
+            self.space();
+            if self.source.get(self.position) == Some(&byte) {
+                self.position += 1;
+                true
+            } else {
+                false
+            }
+        }
+
+        fn require(&mut self, byte: u8) -> Result<(), NativeCompileRefusal> {
+            if self.take(byte) {
+                Ok(())
+            } else {
+                Err(error("GNU attribute needs a complete literal group"))
+            }
+        }
+
+        fn word(&mut self) -> Result<&'a str, NativeCompileRefusal> {
+            self.space();
+            let start = self.position;
+            while self
+                .source
+                .get(self.position)
+                .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+            {
+                self.position += 1;
+            }
+            if self.position == start || self.source[start].is_ascii_digit() {
+                return Err(error("GNU attribute needs a literal name"));
+            }
+            let word = std::str::from_utf8(&self.source[start..self.position]).map_err(error)?;
+            Ok(attribute_spelling(word))
+        }
+
+        fn number(&mut self) -> Result<(), NativeCompileRefusal> {
+            self.space();
+            let start = self.position;
+            while self
+                .source
+                .get(self.position)
+                .is_some_and(u8::is_ascii_digit)
+            {
+                self.position += 1;
+            }
+            if self.position == start || self.position - start > 10 {
+                return Err(error("GNU attribute needs a bounded literal integer"));
+            }
+            Ok(())
+        }
+
+        fn string(&mut self) -> Result<&'a [u8], NativeCompileRefusal> {
+            self.require(b'"')?;
+            let start = self.position;
+            while let Some(byte) = self.source.get(self.position) {
+                if *byte == b'"' {
+                    let value = &self.source[start..self.position];
+                    self.position += 1;
+                    return Ok(value);
+                }
+                if !byte.is_ascii() || byte.is_ascii_control() || *byte == b'\\' {
+                    break;
+                }
+                self.position += 1;
+            }
+            Err(error("GNU attribute needs an ordinary literal string"))
+        }
+
+        fn attribute(&mut self) -> Result<(), NativeCompileRefusal> {
+            match self.word()? {
+                "always_inline" | "artificial" | "cold" | "const" | "flatten" | "hot" | "leaf"
+                | "malloc" | "may_alias" | "noinline" | "noreturn" | "nothrow" | "packed"
+                | "pure" | "returns_nonnull" | "transparent_union" | "unused" | "used"
+                | "warn_unused_result" | "weak" => {}
+                "aligned" | "constructor" | "destructor" => {
+                    if self.take(b'(') {
+                        self.number()?;
+                        self.require(b')')?;
+                    }
+                }
+                "alloc_align" | "format_arg" | "vector_size" => {
+                    self.require(b'(')?;
+                    self.number()?;
+                    self.require(b')')?;
+                }
+                "alloc_size" => {
+                    self.require(b'(')?;
+                    self.number()?;
+                    if self.take(b',') {
+                        self.number()?;
+                    }
+                    self.require(b')')?;
+                }
+                "nonnull" => {
+                    if self.take(b'(') {
+                        self.number()?;
+                        let mut arguments = 1;
+                        while self.take(b',') {
+                            if arguments >= 32 {
+                                return Err(error("GNU attribute argument count exceeds bound"));
+                            }
+                            self.number()?;
+                            arguments += 1;
+                        }
+                        self.require(b')')?;
+                    }
+                }
+                "visibility" => {
+                    self.require(b'(')?;
+                    if !matches!(
+                        self.string()?,
+                        b"default" | b"hidden" | b"protected" | b"internal"
+                    ) {
+                        return Err(error("unsupported GNU visibility attribute"));
+                    }
+                    self.require(b')')?;
+                }
+                "format" => {
+                    self.require(b'(')?;
+                    if !matches!(
+                        self.word()?,
+                        "printf" | "scanf" | "strftime" | "strfmon" | "gnu_printf" | "gnu_scanf"
+                    ) {
+                        return Err(error("unsupported GNU format attribute"));
+                    }
+                    self.require(b',')?;
+                    self.number()?;
+                    self.require(b',')?;
+                    self.number()?;
+                    self.require(b')')?;
+                }
+                "deprecated" => {
+                    if self.take(b'(') {
+                        self.string()?;
+                        self.require(b')')?;
+                    }
+                }
+                _ => {
+                    return Err(error(
+                        "GNU attribute is outside the ordinary object profile",
+                    ));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let mut index = 0;
+    while index < tokens.len() {
+        if !tokens[index].is_ascii_alphanumeric() && tokens[index] != b'_' {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while tokens
+            .get(index)
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+        {
+            index += 1;
+        }
+        if !matches!(&tokens[start..index], b"__attribute__" | b"__attribute") {
+            continue;
+        }
+        let mut group = Attribute {
+            source: clean,
+            position: index,
+        };
+        group.require(b'(')?;
+        group.require(b'(')?;
+        if !group.take(b')') {
+            let mut attributes = 0;
+            loop {
+                if attributes >= 64 {
+                    return Err(error("GNU attribute count exceeds bound"));
+                }
+                group.attribute()?;
+                attributes += 1;
+                if group.take(b')') {
+                    break;
+                }
+                group.require(b',')?;
+            }
+        }
+        group.require(b')')?;
+        tokens[start..group.position].fill(b' ');
+        index = group.position;
+    }
+    Ok(())
+}
+
 /// Validate one source/header and return every literal relative include name.
 ///
 /// Includes in inactive preprocessor branches are deliberately returned too.
@@ -286,7 +571,8 @@ fn lexical_views(mut clean: Vec<u8>) -> Result<(Vec<u8>, Vec<u8>), NativeCompile
 /// Refuses dynamic or escaping includes, unsupported directives, ambiguous
 /// token construction, and syntax capable of unobserved reads or time inputs.
 pub fn literal_includes(bytes: &[u8]) -> Result<Vec<String>, NativeCompileRefusal> {
-    let (clean, tokens) = lexical_views(logical_source(bytes)?)?;
+    let (clean, mut tokens) = lexical_views(logical_source(bytes)?)?;
+    mask_ordinary_attributes(&clean, &mut tokens)?;
     reject_indirect_tokens(&tokens, true)?;
     let text = std::str::from_utf8(&clean).map_err(error)?;
     let mut includes = Vec::new();
@@ -331,6 +617,11 @@ pub fn literal_includes(bytes: &[u8]) -> Result<Vec<String>, NativeCompileRefusa
                 }
                 includes.push(header.to_owned());
             }
+            "define" if !ordinary_macro_definition(rest) => {
+                return Err(error(
+                    "macro substitution can change a literal GNU attribute",
+                ));
+            }
             "" | "define" | "undef" | "if" | "ifdef" | "ifndef" | "elif" | "else" | "endif"
             | "error" | "warning" => {}
             _ => {
@@ -366,6 +657,139 @@ mod tests {
             literal_includes(b"int values[2] = {1,2}; int value(int i) { return values[i]; }\n")
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn ordinary_gnu_attributes_keep_literal_header_and_macro_closure() {
+        let source = br#"#include "types.h"
+#define API __attribute__((visibility("default")))
+#define NOINLINE __attribute__((__noinline__))
+#define PACKED __attribute__((__packed__, __aligned__(8)))
+#define PRINTF __attribute__((format(__printf__, 1, 2)))
+#define PURE __attribute__ ((const, nothrow, warn_unused_result))
+#define DEPRECATED __attribute__((deprecated("use the new API")))
+struct PACKED record { char tag; int value; };
+API NOINLINE int answer(void) { return 42; }
+PRINTF int print_message(const char *, ...);
+PURE int read_value(void);
+void *allocate(unsigned long) __attribute__((malloc, alloc_size(1), returns_nonnull));
+void *allocate_aligned(unsigned long, unsigned long)
+    __attribute__((alloc_size(1, 2), alloc_align(2)));
+int consume(const char *, const char *) __attribute__((nonnull(1, 2)));
+char *localize(const char *) __attribute__((format_arg(1)));
+typedef int vector __attribute__((vector_size(16), may_alias));
+static int unused_value __attribute__((unused));
+int old_api(void) DEPRECATED;
+void initialize(void) __attribute__((constructor(101)));
+void finalize(void) __attribute__((destructor));
+int optional(void) __attribute__((weak));
+int empty(void) __attribute__(());
+int alternative(void) __attribute((__cold__, __noreturn__));
+int joined(void) __attri\
+bute__ (( /* literal group */ __hot__, aligned(16) ));
+const char *ordinary_literal = "__attribute__((target(unknown)))";
+/* __attribute__((target("arch=native"))) */
+"#;
+        assert_eq!(literal_includes(source).unwrap(), vec!["types.h"]);
+        let crlf = std::str::from_utf8(source).unwrap().replace('\n', "\r\n");
+        assert_eq!(literal_includes(crlf.as_bytes()).unwrap(), vec!["types.h"]);
+        for visibility in ["default", "hidden", "protected", "internal"] {
+            let source =
+                format!("int answer(void) __attribute__((__visibility__(\"{visibility}\")));");
+            assert!(literal_includes(source.as_bytes()).is_ok(), "{source}");
+        }
+    }
+
+    #[test]
+    fn gnu_attribute_admission_refuses_unclosed_groups_and_nonliteral_operands() {
+        for source in [
+            "#define ATTR __attribute__\n",
+            "#define ATTR(name) __attribute__((name))\n",
+            "#define ALIGN(n) __attribute__((aligned(n)))\n",
+            "int value __attribute__((aligned(sizeof(int))));",
+            "int value __attribute__((aligned(1 << 4)));",
+            "int value __attribute__((aligned(99999999999)));",
+            "int value __attribute__((unused()));",
+            "int value __attribute__((packed,));",
+            "int value __attribute__((packed);",
+            "int value __attribute__(packed);",
+            "int value __attribute__((visibility(\"hid\" \"den\")));",
+            "int value __attribute__((visibility(\"h\\x69dden\")));",
+            "int value __attribute__((visibility(\"unknown\")));",
+            "int value __attribute__((section(\".custom\")));",
+            "int value __attribute__((alias(\"other\")));",
+            "int value __attribute__((ifunc(\"resolver\")));",
+            "int value __attribute__((target(\"arch=native\")));",
+            "int value __attribute__((unused, target(\"arch=native\")));",
+            "int value __attribute__((deprecated(__TIMESTAMP__)));",
+            "int value __attribute__((format(custom, 1, 2)));",
+            "int value __attribute__((format(printf, 1, INDEX)));",
+            "int value __attribute__((nonnull(1, POSITION)));",
+            "int value __attribute__((alloc_size(1, 2, 3)));",
+            "int value __attribute__((vector_size(16), unknown));",
+            "int value __attribute__((unused)); __asm__(\".incbin secret\");",
+            "#define TYPE __attribute__((unused))\n#include HEADER\n",
+        ] {
+            assert!(
+                literal_includes(source.as_bytes()).is_err(),
+                "admitted {source}"
+            );
+        }
+        let attributes = format!(
+            "int value __attribute__(({}));",
+            vec!["unused"; 65].join(",")
+        );
+        assert!(literal_includes(attributes.as_bytes()).is_err());
+        let arguments = format!(
+            "int value __attribute__((nonnull({})));",
+            vec!["1"; 33].join(",")
+        );
+        assert!(literal_includes(arguments.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn macro_definitions_cannot_change_admitted_attribute_names_or_operands() {
+        for definition in [
+            "unused external_source_symbol(language=\"Swift\")",
+            "__aligned__ unknown",
+            "visibility unknown",
+            "printf custom",
+            "__printf__ custom",
+            "__attribute__ (())",
+            "__attribute(x) x",
+            "ATTR(unused) __attribute__((unused))",
+            "ATTR(first, __visibility__, ...) first",
+            "ATTR(printf) __attribute__((format(printf, 1, 2)))",
+            " unused=external_source_symbol",
+            "/**/unused=external_source_symbol",
+        ] {
+            assert!(
+                !ordinary_macro_definition(definition),
+                "admitted {definition}"
+            );
+            let source = format!("#define {definition}\n");
+            assert!(
+                literal_includes(source.as_bytes()).is_err(),
+                "admitted {source}"
+            );
+        }
+        for definition in [
+            "API __attribute__((visibility(\"hidden\")))",
+            "PACKED __attribute__((packed))",
+            "VALUE 42",
+            "ADD(a, b) ((a) + (b))",
+            "__always_inline inline __attribute__((__always_inline__))",
+        ] {
+            assert!(
+                ordinary_macro_definition(definition),
+                "refused {definition}"
+            );
+            let source = format!("#define {definition}\n");
+            assert!(
+                literal_includes(source.as_bytes()).is_ok(),
+                "refused {source}"
+            );
+        }
     }
 
     #[test]

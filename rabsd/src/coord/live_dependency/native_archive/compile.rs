@@ -726,6 +726,14 @@ mod tests {
         let sdk = std::env::var_os("RABS_NATIVE_TEST_TOOLCHAIN")
             .expect("set RABS_NATIVE_TEST_TOOLCHAIN to an ordinary captured-style Clang SDK");
         let fixture = InventoryFixture::with_sdk(Path::new(&sdk));
+        fixture.write(
+            SOURCE,
+            b"#include <value.h>\n\
+                #define API __attribute__((visibility(\"default\")))\n\
+                struct __attribute__((packed)) record { char tag; int value; };\n\
+                _Static_assert(sizeof(struct record) == 5, \"packed record\");\n\
+                API __attribute__((noinline, const)) int answer(void) { return VALUE; }\n",
+        );
         let cas: Arc<LiveCas> =
             Arc::new(mount_and_reconcile(&fixture.owner.path().join("cas")).unwrap());
         let coord = Arc::new(CoordLive::with_cas(Arc::clone(&cas)));
@@ -892,6 +900,47 @@ mod tests {
             "a newly winning header changed the listing"
         );
         assert_ne!(empty_root.key.action_key, fixture.prepared().key.action_key);
+    }
+
+    #[test]
+    fn native_compile_literal_attributes_capture_exact_headers_and_reject_macro_substitution() {
+        let fixture = InventoryFixture::new();
+        fixture.write(
+            SOURCE,
+            b"#include <value.h>\nAPI NOINLINE int answer(void) { return VALUE; }\n",
+        );
+        let header = "/__rabs/workspace/include/value.h";
+        let original = b"#define API __attribute__((visibility(\"default\")))\n\
+            #define NOINLINE __attribute__((__noinline__))\n#define VALUE 42\n";
+        fixture.write(header, original);
+        let first = fixture.prepared();
+        assert!(first.inputs.inputs.iter().any(|input| {
+            input.virtual_path.as_bytes() == header.as_bytes()
+                && input.object == ObjectId(object_id(original).unwrap())
+        }));
+        fixture.write(
+            header,
+            b"#define API __attribute__((visibility(\"hidden\")))\n\
+                #define NOINLINE __attribute__((__noinline__))\n#define VALUE 42\n",
+        );
+        assert!(first.verify(true).is_err());
+        let hidden = fixture.prepared();
+        assert_ne!(first.key.action_key, hidden.key.action_key);
+
+        // A separately retained header must not alter the meaning of a group
+        // whose apparent spelling passed in the primary translation unit.
+        fixture.write(
+            SOURCE,
+            b"#include <value.h>\n__attribute__((unused)) int answer(void) { return 42; }\n",
+        );
+        for source in [
+            b"#define unused external_source_symbol(language=\"Swift\")\n".as_slice(),
+            b"#define API __attribute__((target(\"arch=native\")))\n",
+            b"#define ATTR(unused) __attribute__((unused))\n",
+        ] {
+            fixture.write(header, source);
+            assert!(fixture.prepare(fixture.plan()).is_err());
+        }
     }
 
     #[test]

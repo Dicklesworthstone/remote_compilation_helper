@@ -42,7 +42,7 @@ pub const DOMAIN_NATIVE_COMPILE_TOOLCHAIN: &str = "rabs.native-compile.captured-
 /// signed nanosecond file mtimes, conservatively covering captured SDK variants.
 pub const DOMAIN_NATIVE_COMPILE_METADATA: &str = "rabs.native-compile.input-metadata.v2";
 /// Versioned admission and independently verified execution policy.
-pub const NATIVE_COMPILE_PROFILE: &str = "canonical-native-compile-v5: captured SDK C/C++ compiler; \
+pub const NATIVE_COMPILE_PROFILE: &str = "canonical-native-compile-v6: captured SDK C/C++ compiler; \
     one source and one initially absent ordinary ELF object; fixed Linux ELF target selection; \
     exact ordered argv and complete \
     presented environment; SDK-only tool search and observed closed canonical loader roots; \
@@ -53,7 +53,9 @@ pub const NATIVE_COMPILE_PROFILE: &str = "canonical-native-compile-v5: captured 
     membership and absent roots; preserve copied input mtimes but refuse __TIMESTAMP__, \
     include-presence builtins, macro includes, token pasting, escaped identifiers, non-once \
     pragmas, target-specific attributes and inline assembly; analyze standard phase-2 line \
-    splices and ordinary escaped literals without rewriting retained source bytes; bounded \
+    splices, ordinary escaped literals and complete literal GNU layout/function attributes \
+    without rewriting retained source bytes; attribute names and operands cannot be \
+    substituted by source or command-line macros; bounded \
     literal-include source profile; ordinary embedded DWARF debug information with complete \
     retained input modes and signed nanosecond file mtimes; no split debug outputs, plugins, response files, \
     PCH, modules, LTO, auxiliary \
@@ -449,6 +451,7 @@ fn simple_flag(flag: &str) -> bool {
 
 fn macro_argument(value: &str) -> bool {
     !value.is_empty()
+        && source::ordinary_macro_definition(value.split_once('=').map_or(value, |(name, _)| name))
         && !value.bytes().any(|byte| byte < 32 || byte == 127)
         && !value.contains(['#', '\\'])
         && !value.contains("??")
@@ -2066,6 +2069,48 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn command_line_macros_cannot_substitute_literal_attribute_names() {
+        for definition in [
+            "unused=external_source_symbol",
+            "__aligned__=unknown",
+            "visibility=unknown",
+            "__printf__=custom",
+            "ATTR(unused)=unused",
+            "ATTR(first,format)=first",
+            " unused=external_source_symbol",
+            "/**/unused=external_source_symbol",
+        ] {
+            for joined in [false, true] {
+                let mut command = args();
+                if joined {
+                    command.push(format!("-D{definition}"));
+                } else {
+                    command.extend(["-D".into(), definition.into()]);
+                }
+                assert!(
+                    plan_native_compile(NativeCompileRequest {
+                        argv: &command,
+                        cwd: CWD,
+                        env: &env(),
+                    })
+                    .is_err(),
+                    "admitted attribute substitution {definition}"
+                );
+            }
+        }
+        let mut command = args();
+        command.extend(["-DANSWER=42".into(), "-DADD(a,b)=((a)+(b))".into()]);
+        assert!(
+            plan_native_compile(NativeCompileRequest {
+                argv: &command,
+                cwd: CWD,
+                env: &env(),
+            })
+            .is_ok()
+        );
     }
 
     #[test]
