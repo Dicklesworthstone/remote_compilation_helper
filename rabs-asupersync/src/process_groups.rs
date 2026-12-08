@@ -817,11 +817,21 @@ fn group_member_from_stat(pid: i32, pgid: u32, stat: &str) -> io::Result<Option<
     }
     let state = char::from(state.as_bytes()[0]);
     let parent = fields.next().ok_or_else(malformed)?;
-    let member_pgrp = fields
+    let member_pgrp_raw = fields
         .next()
         .ok_or_else(malformed)?
-        .parse::<u32>()
+        .parse::<i32>()
         .map_err(|_| malformed())?;
+    let member_pgrp = match u32::try_from(member_pgrp_raw) {
+        Ok(value) => value,
+        // Linux fs/proc/array.c:do_task_stat() initializes pgid = -1 and leaves
+        // it at -1 when `!pid_alive(task)` during final exit/reap teardown
+        // (state X/x/Z). Such an unhashed dead task cannot belong to any owned
+        // live group (pgid >= 2). Any other negative pgrp or -1 on a live state
+        // remains malformed.
+        Err(_) if member_pgrp_raw == -1 && matches!(state, 'X' | 'x' | 'Z') => return Ok(None),
+        Err(_) => return Err(malformed()),
+    };
     if member_pgrp != pgid {
         return Ok(None);
     }
@@ -1520,12 +1530,26 @@ mod tests {
             "123 (rustc) S 456",
             "123 (rustc) S 456 invalid 0",
             "123 (rustc S 456 123 0",
+            "123 (rustc) S 0 -1 -1 0 -1",
+            "123 (rustc) X 0 -2 -1 0 -1",
         ] {
             assert_eq!(
                 group_member_from_stat(123, 123, invalid)
                     .unwrap_err()
                     .kind(),
                 io::ErrorKind::InvalidData
+            );
+        }
+        // Linux fs/proc/array.c:do_task_stat() emits pgid = -1 when !pid_alive(task)
+        // during final exit/reap teardown (state X/x/Z).
+        for dead in [
+            "891413 (rustc) X 0 -1 -1 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0",
+            "891413 (rustc) Z 0 -1 -1 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0",
+        ] {
+            assert!(
+                group_member_from_stat(891413, 123, dead)
+                    .expect("valid kernel dead-task stat")
+                    .is_none()
             );
         }
         // Preserve existing treatment of an unparseable parent and terminal
