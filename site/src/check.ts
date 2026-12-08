@@ -1,9 +1,17 @@
 /**
  * Checks the built site in out/: every internal link and asset resolves, every in-page anchor exists, every page has
- * its share card, and search indexed the docs. Exits nonzero with the list of problems.
+ * its share card and each card is as new as its design, and search indexed the docs. Exits nonzero with the list of
+ * problems.
  */
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { brotliDecompressSync } from "node:zlib";
+import * as F from "./facts";
+import type { Answer } from "./figures/classifier";
+// The rest load engine/pkg/, which facts.ts has just checked is built.
+const { classify, initSync } = await import("../engine/pkg/classifier.js");
+const { cards } = await import("./cards");
+const { cardDigest, recordFile } = await import("./card-record");
 
 const out = resolve(import.meta.dir, "../out");
 const problems: string[] = [];
@@ -35,15 +43,26 @@ function jpegSize(b: Uint8Array) {
 }
 
 function exists(path: string) {
-  const p = join(out, decodeURIComponent(path));
+  let p: string;
+  try {
+    p = join(out, decodeURIComponent(path));
+  } catch {
+    return false;
+  }
   if (!existsSync(p)) return false;
   return statSync(p).isDirectory() ? existsSync(join(p, "index.html")) : true;
+}
+/** The page an address names, as `pages` keys it: `/docs/x`, `/docs/x/` and `/docs/x/index.html` are all `/docs/x/`. */
+function pageKey(path: string) {
+  const bare = path.replace(/index\.html$/, "");
+  if (bare.endsWith("/")) return bare;
+  return statSync(join(out, decodeURIComponent(bare))).isDirectory() ? `${bare}/` : bare;
 }
 
 /** Where link previews are fetched from: the site, or the preview host a build was made for (layout.ts `host`). */
 const site = process.env.SITE_ORIGIN?.replace(/\/$/, "") || "https://rch-tool.com";
 /** build.ts's content hash, which a share card's `?v=` must carry so that a new card never hides behind a cached one. */
-const contentHash = (data: Uint8Array) => Bun.hash(data).toString(16).padStart(16, "0").slice(0, 10);
+const contentHash = (data: Uint8Array) => new Bun.CryptoHasher("sha256").update(data).digest("hex").slice(0, 10);
 const meta = (html: string, key: string) => html.match(new RegExp(`<meta (?:property|name)="${key}" content="([^"]*)"`))?.[1];
 
 /**
@@ -73,7 +92,7 @@ function shareCard(page: string, html: string) {
     const { pathname, searchParams } = new URL(url);
     if (!pathname.endsWith(suffix) || (suffix === ".jpg" && pathname.endsWith("-x.jpg"))) problems.push(`${page}: ${key} should be the ${suffix === ".jpg" ? "1200 × 630" : "1200 × 600"} card, not ${pathname}`);
     if (!exists(pathname)) {
-      problems.push(`${page}: share card missing (${pathname}); run \`bun run stills\``);
+      problems.push(`${page}: share card missing (${pathname}); run \`bun run stills cards\``);
       continue;
     }
     const bytes = readFileSync(join(out, pathname));
@@ -91,20 +110,35 @@ function shareCard(page: string, html: string) {
   if (page !== "/404.html" && ogUrl !== `${site}${page}`) problems.push(`${page}: og:url is ${ogUrl ?? "missing"}, not ${site}${page}`);
 }
 
+/** One address a page links or loads: it resolves, its `?v=` is its file's hash, and its anchor is on the page it names. */
+function reference(page: string, raw: string) {
+  if (/^(https?:|mailto:|data:)/.test(raw)) return;
+  const [pathPart, hash] = raw.split("#") as [string, string | undefined];
+  const path = (pathPart || page).split("?")[0]!;
+  if (!exists(path)) {
+    problems.push(`${page}: broken link ${raw}`);
+    return;
+  }
+  // worker.js lets browsers keep a `?v=` file for a year only when this hash matches, so a stale one loses its caching.
+  const v = new URLSearchParams(pathPart.split("?")[1] ?? "").get("v");
+  if (v && v !== contentHash(readFileSync(join(out, path)))) problems.push(`${page}: ${raw} ?v= is not the hash of ${path}`);
+  if (hash) {
+    const set = ids.get(pageKey(path));
+    if (set && !set.has(decodeURIComponent(hash))) problems.push(`${page}: missing anchor ${raw}`);
+  }
+}
+
+// The fonts' preloads help only when they name the address the stylesheet asks for, `?v=` and all.
+const fontsInCss = new Set([...readFileSync(join(out, "site.css"), "utf8").matchAll(/url\(\s*["']?(\/fonts\/[^"')]+)["']?\s*\)/g)].map((m) => m[1]!));
+
 for (const [page, html] of pages) {
-  for (const m of html.matchAll(/\s(?:href|src)="([^"]+)"/g)) {
-    const raw = m[1]!.replaceAll("&amp;", "&");
-    if (/^(https?:|mailto:|data:)/.test(raw)) continue;
-    const [pathPart, hash] = raw.split("#") as [string, string | undefined];
-    const path = (pathPart || page).split("?")[0]!;
-    if (!exists(path)) {
-      problems.push(`${page}: broken link ${raw}`);
-      continue;
-    }
-    if (hash) {
-      const set = ids.get(path);
-      if (set && !set.has(decodeURIComponent(hash))) problems.push(`${page}: missing anchor ${raw}`);
-    }
+  for (const m of html.matchAll(/\s(?:href|src)="([^"]+)"/g)) reference(page, m[1]!.replaceAll("&amp;", "&"));
+  // Each candidate of a srcset (`<source>`, `<img>`, a preload's imagesrcset) is an address followed by its descriptor.
+  for (const m of html.matchAll(/\s(?:srcset|imagesrcset)="([^"]+)"/g))
+    for (const candidate of m[1]!.replaceAll("&amp;", "&").split(/,\s+/)) reference(page, candidate.trim().split(/\s+/)[0]!);
+  for (const m of html.matchAll(/<link\b[^>]*\bas="font"[^>]*>/g)) {
+    const href = m[0].match(/\shref="([^"]+)"/)?.[1]?.replaceAll("&amp;", "&");
+    if (!href || !fontsInCss.has(href)) problems.push(`${page}: font preload ${href} is not an address site.css uses (${[...fontsInCss].join(", ")})`);
   }
   shareCard(page, html);
   const canonical = html.match(/<link rel="canonical" href="([^"]+)"/)?.[1];
@@ -112,6 +146,29 @@ for (const [page, html] of pages) {
     if (canonical || !html.includes('<meta name="robots" content="noindex">')) problems.push(`${page}: should be noindex, with no canonical address`);
   } else if (canonical !== `https://rch-tool.com${page}`) problems.push(`${page}: canonical address is ${canonical ?? "missing"}`);
   if (!/<h1[\s>]/.test(html)) problems.push(`${page}: no h1`);
+}
+
+// worker.js sends a file's brotli copy in its place, so each copy must be exactly that file.
+for (const file of readdirSync(out, { recursive: true, encoding: "utf8" }))
+  if (file.endsWith(".br")) {
+    const original = join(out, file.slice(0, -3));
+    if (!existsSync(original) || !Buffer.from(brotliDecompressSync(readFileSync(join(out, file)))).equals(readFileSync(original))) problems.push(`${file} is not ${file.slice(0, -3)}, compressed`);
+  }
+
+// stills.ts records the design each card was photographed from; one whose design has changed since needs a new picture.
+{
+  initSync({ module: readFileSync(join(F.engine.dir, "classifier_bg.wasm")) });
+  const ask = (cmd: string) => JSON.parse(classify(cmd)) as Answer;
+  let record: Record<string, string> = {};
+  try {
+    record = JSON.parse(readFileSync(recordFile, "utf8")) as Record<string, string>;
+  } catch {}
+  const all = cards(ask);
+  const stale = all.filter((k) => record[k.id] !== cardDigest(k)).map((k) => k.id);
+  if (stale.length)
+    problems.push(
+      `share cards are stale (${stale.join(" ")}): their design changed after they were photographed; run \`bun run stills ${stale.length === all.length ? "cards" : stale.join(" ")}\`, then \`bun run build\``,
+    );
 }
 
 if (!existsSync(join(out, "pagefind/pagefind.js"))) problems.push("search index missing (pagefind did not run)");

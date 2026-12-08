@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 import { initSync as initCatalog } from "../engine/pkg/catalog.js";
 import { initSync as initHook } from "../engine/pkg/hook.js";
 import { initSync as initRabs } from "../engine/pkg/rabs.js";
-import { initSync as initStorm } from "../engine/pkg/storm.js";
+import { initSync as initStorm, storm } from "../engine/pkg/storm.js";
 import { DOCS } from "./docs";
 import * as F from "./facts";
 import { escape } from "./layout";
@@ -15,16 +15,28 @@ import { rewrite, type Answer } from "./figures/classifier";
 import * as XH from "./figures/exchange";
 import { render as renderPlan } from "./figures/rabs-plan";
 import { PLAN, PLAN_FIRST, plan, planDisagrees, WHY, WHY_FIRST, whyDisagrees, whyMiss, type PlanPreset, type WhyPreset } from "./figures/rabs-sample";
-import { COMPONENT, render as renderWhy } from "./figures/rabs-why";
+import { COMPONENT, render as renderWhy, timingLine as whyTiming } from "./figures/rabs-why";
 import { warmth } from "./figures/selection";
 import * as SR from "./figures/storm-run";
 import { copy, icon, range, seg, toggle, type Icon } from "./parts";
 
 export type Ask = (cmd: string) => Answer;
 const c = (s: string) => `<code>${escape(s)}</code>`;
+const word = F.numberWord;
+/** A wait in seconds as the copy says it: whole minutes as minutes. */
+export const duration = (s: number) => (s % 60 === 0 ? `${s / 60} minute${s === 60 ? "" : "s"}` : `${s} seconds`);
+
+/**
+ * The line a live figure writes under its answer once it has run in the reader's browser. Its room is there from the
+ * first paint: the same words with the widest numbers the line prints lie under it, invisible, so nothing moves when the
+ * figure starts. Numbers are monospaced: three characters cover 1.0–999 µs, four 0.01–99.9 ms. Counts are in Inter,
+ * whose widest digit is 4: 4,444 is the widest count up to 5,000 runs, 2,000 the widest up to the catalog's 2,000.
+ * Without scripts the line never comes, and no room is held.
+ */
+const timeLine = (widest: string) => `<p class="rx-time"><span class="hold" aria-hidden="true" data-needs-js>${widest}</span><span data-time></span></p>`;
 
 /* ---------- 01 The incident on record ---------- */
-/** The storm on record in shim.rs, beside the cap every local fallback has run under since. */
+/** The storm on record in shim.rs, beside the cap the cargo shim has put on every local build it runs since. */
 export function incident() {
   const S = F.recordedStorm;
   const grid = (n: number, cls: string, said: string) =>
@@ -36,7 +48,7 @@ ${grid(S.rustc, "hot", `${S.rustc} rustc processes at once, against ${S.threads}
 <dl class="inc-stats"><div><dt>each linker</dt><dd>~${S.linkerGb} GB</dd></div><div><dt>of linkers</dt><dd>${S.linkersGb} GB</dd></div><div><dt>disk busy, for hours</dt><dd>${S.diskPct}%</dd></div></dl>
 <div class="mem" role="img" aria-label="${S.linkersGb} GB of linkers overran RAM and swap"><span class="cap">RAM + swap</span><span class="over">${S.linkersGb} GB of linkers</span></div></div>
 <div class="inc-to" aria-hidden="true"><span>rch shim</span></div>
-<div class="inc-side after"><p class="inc-h"><span class="micro">Every local fallback now</span><code>CARGO_BUILD_JOBS=${S.capJobs}</code></p>
+<div class="inc-side after"><p class="inc-h"><span class="micro">Every local build through the shim</span><code>CARGO_BUILD_JOBS=${S.capJobs}</code></p>
 <p class="inc-big"><b class="num">${S.capJobs}</b><span>jobs at most, the shim’s default cap</span></p>
 ${grid(S.capJobs, "ok", `At most ${S.capJobs} jobs at once on the same ${S.threads}-thread host`)}
 <p class="inc-note">${copy(`\`CARGO_BUILD_JOBS\` outranks every Cargo config file, so a committed \`jobs = -1\` can’t lift it. \`RCH_LOCAL_MAX_JOBS\` sets the cap, and a \`CARGO_BUILD_JOBS\` you export yourself still wins.`)}</p></div></div>`;
@@ -53,14 +65,22 @@ function stormEngine() {
   if (wrong.length) throw new Error(`diagrams: the storm figure no longer matches storm_control (${wrong.join("; ")}); update src/figures/storm-run.ts`);
   stormReady = true;
 }
-/** Controls that scripts turn on: until then they show the first storm's settings and do nothing. */
-const inert = (html: string) => html.replaceAll("<input ", "<input disabled ").replaceAll("<button ", "<button disabled ");
+/** storm_control's own defaults (`StormConfig::new`): what the engine runs with when a request sets none. */
+export function stormDefaults(): SR.Run["config"] {
+  stormEngine();
+  const r = JSON.parse(storm(JSON.stringify({ workers: [], jobs: [] })));
+  if (r.error || !r.config) throw new Error(`diagrams: storm_control gave no default config (${r.error ?? "none"})`);
+  return r.config;
+}
+/** Controls that scripts turn on: until then they show the figure's first state and do nothing. */
+export const inert = (html: string) => html.replaceAll("<input ", "<input disabled ").replaceAll("<button ", "<button disabled ");
 
 /** The storm figure: presets, the dials, and the first storm as storm_control simulates and checks it. */
 export function stormRun() {
   stormEngine();
   const first = SR.PRESETS.find((p) => p.id === SR.FIRST)!;
   const s = first.setup;
+  const r = SR.run(s);
   const [a, w, sl, q] = [SR.LIMITS.agents, SR.LIMITS.workers, SR.LIMITS.slots, SR.LIMITS.queue];
   const picks = SR.PRESETS.map(
     (p) => `<button type="button" class="rx-pick" data-preset="${p.id}" aria-pressed="${p.id === SR.FIRST}" disabled><b>${escape(p.label)}</b><small>${escape(p.sub)}</small></button>`,
@@ -74,7 +94,7 @@ export function stormRun() {
   const states = inert(seg("ss-bolt", "bolt’s state", (Object.entries(SR.STATE) as [string, string][]), s.bolt));
   return `<div class="rx ss"><div class="rx-picks" data-needs-js><p class="micro rx-g" id="ss-g"><i aria-hidden="true"></i>A storm</p><div class="rx-list" role="group" aria-labelledby="ss-g">${picks}</div>
 <p class="micro rx-g" id="ss-own"><i aria-hidden="true"></i>Or set your own</p><div class="ss-dials" role="group" aria-labelledby="ss-own">${dials}<div class="ss-state"><p class="ss-dial-l" aria-hidden="true">bolt is</p>${states}</div>${inert(toggle("ss-strict", "Every 4th agent strict", s.strict))}</div></div>
-<div class="rx-main"><div class="ss-out" data-out>${SR.render(SR.run(s), s, first)}</div><p class="rx-time" data-time></p></div><p class="sr" role="status" data-status></p></div>`;
+<div class="rx-main"><div class="ss-out" data-out>${SR.render(r, s, first)}</div>${timeLine(SR.timingHold)}</div><p class="sr" role="status" data-status></p></div>`;
 }
 
 /* ---------- 02 The exchange with Claude Code ---------- */
@@ -100,7 +120,7 @@ export function exchange() {
         .join("")}</div>`,
   ).join("");
   return `<div class="rx xh"><div class="rx-picks" data-needs-js>${groups}</div>
-<div class="rx-main"><div class="xh-top" data-verdict>${XH.verdict(first.command, r, first.why)}</div><div class="xh-io"><div class="xh-side" data-in data-outcome="${r.outcome}">${XH.stdin(first.command, first.extra)}</div><div class="xh-pipe" aria-hidden="true"><span>rch hook</span></div><div class="xh-side" data-reply>${XH.stdout(first.command, r)}</div></div><p class="rx-time" data-time></p></div><p class="sr" role="status" data-status></p></div>`;
+<div class="rx-main"><div class="xh-top" data-verdict>${XH.verdict(first.command, r, first.why)}</div><div class="xh-io"><div class="xh-side" data-in data-outcome="${r.outcome}">${XH.stdin(first.command, first.extra)}</div><div class="xh-pipe" aria-hidden="true"><span>rch hook</span></div><div class="xh-side" data-reply>${XH.stdout(first.command, r)}</div></div>${timeLine(XH.timingLine("000", "4,444"))}</div><p class="sr" role="status" data-status></p></div>`;
 }
 
 /* ---------- 01 Where each command goes ---------- */
@@ -192,8 +212,8 @@ export function instruments() {
     `<figure class="inst reveal"><figcaption><div><p class="micro">${eyebrow}</p><h4>${title}</h4></div><p class="inst-read"><b class="num">${read[0]}</b><span>${read[1]}</span></p></figcaption><div class="inst-body">${body}</div><p class="inst-note">${copy(note)}</p></figure>`;
   return `<div class="instruments">
 ${card("Cache warmth", "Recent builds win ties", [`${warmth(0).toFixed(1)}→${warmth(24).toFixed(1)}`, "first hour to a day"], warmthChart(), "A worker that built this project within the hour has a warm target directory, so cargo reuses what it compiled.")}
-${card("Circuit breaker", "Flaky workers sit out", [`${C.failures}`, "failures in a row"], circuitDiagram(), "A worker that keeps failing is skipped, then earns its way back through one probe build.")}
-${card("Queue", `Wait up to ${F.queue.timeout / 60} minutes`, [`${F.queue.timeout} s`, "longest wait for a slot"], queueTimeline(), "With every slot taken, a build waits for the fleet instead of landing on your cores.")}
+${card("Circuit breaker", "Flaky workers sit out", [`${C.failures}`, "failures in a row"], circuitDiagram(), `A worker that keeps failing is skipped, then earns its way back with ${word(C.successes)} ${C.successes === 1 ? "success" : "successes in a row"} while half-open.`)}
+${card("Queue", `Wait up to ${duration(F.queue.timeout)}`, [`${F.queue.timeout} s`, "longest wait for a slot"], queueTimeline(), "With every slot taken, a build waits for the fleet instead of landing on your cores.")}
 ${card("Disk", "Slots shrink as disks fill", [`${F.disk.perSlotGb} GB`, `per build, over a ${F.disk.floorGb} GB floor`], diskSlots(), "A worker with 60 GB free. One with critically low disk takes nothing new.")}
 </div>`;
 }
@@ -256,12 +276,12 @@ export function catalog() {
         .map((p) => `<button type="button" class="rx-pick" data-preset="${p.code}" aria-pressed="${p.code === EC.FIRST}" disabled><b>${escape(p.label)}</b><small>${p.code}</small></button>`)
         .join("")}</div>`,
   ).join("");
-  const search = `<div class="ec-find" data-needs-js><label class="ec-search">${icon("search")}<span class="sr">Search the catalog</span><input type="text" inputmode="search" enterkeyhint="search" data-search role="combobox" aria-expanded="false" aria-controls="ec-list" aria-autocomplete="list" aria-describedby="ec-hint" placeholder="Search ${all.length} codes: E104, timeout, rsync…" autocomplete="off" autocapitalize="off" spellcheck="false" disabled></label><ul class="ec-list" id="ec-list" role="listbox" aria-label="Matching codes" data-list hidden></ul><p class="sr" id="ec-hint">Type a code, a name or a word. Up and down arrows move through the matches; Enter shows one.</p></div>`;
+  const search = `<div class="ec-find" data-needs-js><label class="ec-search">${icon("search")}<span class="sr">Search the catalog</span><input type="text" inputmode="search" enterkeyhint="search" data-search role="combobox" aria-expanded="false" aria-controls="ec-list" aria-autocomplete="list" aria-describedby="ec-hint" placeholder="Search ${all.length} codes: E104, timeout, rsync…" autocomplete="off" autocapitalize="off" spellcheck="false" disabled></label><div class="ec-list" data-list hidden><ul id="ec-list" role="listbox" aria-label="Matching codes"></ul><p class="ec-more" data-more hidden></p></div><p class="sr" id="ec-hint">Type a code, a name or a word. Up and down arrows move through the matches; Enter shows one.</p></div>`;
   const map = EC.overview(all, EC.FIRST).replaceAll("<button ", "<button disabled ");
   const mode = seg("ec-mode", "Output", [["text", "Text"], ["json", "JSON"]], "text").replaceAll("<button ", "<button disabled ");
   return `<div class="rx ec" data-api="${escape(F.apiVersion)}" data-docs="${escape(JSON.stringify(docs))}"><div class="rx-picks" data-needs-js>${groups}</div>
 <div class="rx-main">${search}<div class="ec-overview"><p class="ec-read" data-readout>${EC.readout(all, all.length, "", "")}</p><div class="ec-map" data-map role="group" aria-label="All ${all.length} codes by category. Arrow keys move between codes.">${map}</div>${EC.legend(all)}</div>
-<div class="ec-detail"><div class="ec-cardwrap" data-card>${EC.card(first.explanation!, docs)}</div><div class="ec-term"><div class="ec-bar"><span class="micro">Terminal</span><span data-needs-js>${mode}</span></div><div data-term>${EC.terminal(first, "text", F.apiVersion, 0)}</div></div></div><p class="rx-time" data-time></p></div><p class="sr" role="status" data-status></p></div>`;
+<div class="ec-detail"><div class="ec-cardwrap" data-card>${EC.card(first.explanation!, docs)}</div><div class="ec-term"><div class="ec-bar"><span class="micro">Terminal</span><span data-needs-js>${mode}</span></div><div data-term>${EC.terminal(first, "text", F.apiVersion, 0)}</div></div></div>${timeLine(EC.timingLine("000", "2,000"))}</div><p class="sr" role="status" data-status></p></div>`;
 }
 
 /* ---------- 06 Three ways in ---------- */
@@ -290,8 +310,9 @@ export function features() {
     ["Not just builds", "Fuzzers, shards, benchmarks", "`rch exec --job` runs any workload on the fleet; declared result folders come back whatever the exit code.", "rch exec --job --result-dir crashes -- ./fuzz.sh"],
     ["Verified tools", "Only workers that have it", "`--require-tool clang` admits only workers whose probe for it passed; `--require-toolchain bun@1.3.2` matches the exact version a worker reports.", "rch exec --job --require-tool clang -- ./fuzz.sh"],
   ];
+  // A command too long for its card wraps between words, never inside a flag: `--` / `release` would read as `-- release`.
   return `<ul class="bento">${cards
-    .map(([eye, h, t, cmd]) => `<li class="reveal"><div class="b-art"><span class="prompt" aria-hidden="true">$</span><code>${escape(cmd)}</code></div><div class="b-copy"><p class="micro">${escape(eye)}</p><h4>${escape(h)}</h4><p>${copy(t)}</p></div></li>`)
+    .map(([eye, h, t, cmd]) => `<li class="reveal"><div class="b-art"><span class="prompt" aria-hidden="true">$</span><code>${escape(cmd).replace(/\S*-\S*/g, (w) => `<span class="nowrap">${w}</span>`)}</code></div><div class="b-copy"><p class="micro">${escape(eye)}</p><h4>${escape(h)}</h4><p>${copy(t)}</p></div></li>`)
     .join("")}</ul>`;
 }
 
@@ -307,7 +328,7 @@ ${node("dec", `Local median under ${G.minLocalMs / 1000} s?`, "from this machine
 ${node("dec", `Workers under ${G.speedup}× faster?`, "for this project and command kind", "run here")}
 ${node("go", "Otherwise", "the build goes to the fleet")}
 </ol>
-<div class="g-facts"><p><b>Measured, not guessed.</b> ${copy(`Each side is timed once per project and command kind, and again after ${G.resampleDays} days.`)}</p><p><b>Bounded at home.</b> ${copy(`At most \`local_slots\` local builds at once, and only with ${G.minFreeMemoryPct}% of memory free.`)}</p><p><b>Made for fast desks.</b> On a dispatcher quicker than its workers, small checks stay where they finish first.</p></div></div>`;
+<div class="g-facts"><p><b>Timed on both sides.</b> ${copy(`Each side is timed once per project and command kind, and again after ${G.resampleDays} days.`)}</p><p><b>Bounded at home.</b> ${copy(`At most \`local_slots\` local builds at once, and only with ${G.minFreeMemoryPct}% of memory free.`)}</p><p><b>Made for fast desks.</b> On a dispatcher quicker than its workers, small checks stay where they finish first.</p></div></div>`;
 }
 
 /* ---------- 08 rch init ---------- */
@@ -329,8 +350,6 @@ export function needs() {
 }
 
 /* ---------- 08 RABS ---------- */
-const WORDS = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"];
-export const word = (x: number) => WORDS[x] ?? String(x);
 const thousands = (x: number) => x.toLocaleString("en-US");
 /** 0.0001 as 10⁻⁴, for the SPRT parameters, which are exact powers of ten. */
 function power(x: number) {
@@ -359,7 +378,7 @@ export function rabsWhy() {
   const group = (id: string, label: string, ps: WhyPreset[]) =>
     `<p class="micro rx-g is-${id}" id="rw-g-${id}"><i aria-hidden="true"></i>${label}</p><div class="rx-list" role="group" aria-labelledby="rw-g-${id}">${ps.map((p) => pick(p, WHY_FIRST)).join("")}</div>`;
   return `<div class="rx rw"><div class="rx-picks" data-needs-js>${group("hit", "Still a hit", WHY.filter((p) => !p.expect.length))}${group("miss", "A miss, and why", WHY.filter((p) => p.expect.length))}</div>
-<div class="rx-main"><div class="rw-out" data-out>${renderWhy(first, whyMiss(first))}</div><p class="rx-time" data-time></p></div><p class="sr" role="status" data-status></p></div>`;
+<div class="rx-main"><div class="rw-out" data-out>${renderWhy(first, whyMiss(first))}</div>${timeLine(whyTiming("0.00"))}</div><p class="sr" role="status" data-status></p></div>`;
 }
 
 /** Would RABS take this compile: the presets, and the first plan as RABS makes it. */
@@ -384,17 +403,17 @@ export function rabsPath() {
   // Each station's line in each state; a state it has no line for leaves it off the path.
   const stations: { id: string; name: string; does: string; line: Record<string, string> }[] = [
     { id: "cargo", name: "Cargo", does: "Plans the build and starts each rustc through `RUSTC_WRAPPER`.", line: { cold: "starts rustc", verify: "starts rustc", hit: "starts rustc", down: "starts rustc" } },
-    { id: "wrap", name: "rabs-wrap", does: `Asks the daemon, with a p95 budget of ${R.wrapBudgetMs} ms, or steps aside.`, line: { cold: "asks", verify: "asks", hit: "waits for the install", down: "runs rustc itself" } },
+    { id: "wrap", name: "rabs-wrap", does: "Asks the daemon, or steps aside.", line: { cold: "asks", verify: "asks", hit: "waits for the install", down: "runs rustc itself" } },
     { id: "rabsd", name: "rabsd", does: "Builds the action key and looks it up.", line: { cold: "nothing yet", verify: "committed, not trusted", hit: "trusted" } },
     { id: "rustc", name: "rustc", does: "The real compiler.", line: { cold: "compiles", verify: "compiles again", down: "compiles" } },
-    { id: "cas", name: "Store", does: "Results kept by content digest.", line: { cold: "stores and commits", verify: "compares the bytes", hit: "installs the outputs" } },
+    { id: "cas", name: "Store", does: "Results kept by content digest.", line: { cold: "stores the outputs", verify: "holds the committed result", hit: "installs the outputs" } },
   ];
   const text: [id: string, h: string, p: string, out: string][] = [
     ["cold", "Nothing under this key yet", "The wrapper asks rabsd, which has no result for the key, so the real rustc runs. Its outputs and messages are digested, stored by content and committed under the key. Nothing is served yet.", "rustc ran · result committed"],
     [
       "verify",
       "Committed, not yet trusted",
-      `The next ${word(k)} times the key comes up, rustc still runs as an independent attempt, and the digests of its outputs and messages are compared with the committed result. ${k === 2 ? "Both" : `All ${word(k)}`} must match. One mismatch quarantines the whole class, every dependency compile, not just this key.`,
+      `The next ${word(k)} times the key comes up, rustc still runs as an independent attempt, and the digests of its outputs and messages are compared with the committed result. ${k === 2 ? "Both" : `All ${word(k)}`} must match. One mismatch stops serving for the whole class, every dependency compile, not just this key.`,
       "rustc ran · bytes compared",
     ],
     ["hit", "Trusted: served", `With ${word(k)} independent matches, the call can be served. rustc doesn’t run: the stored outputs are installed where Cargo expects them, and the wrapper replays rustc’s own messages. Each new comparison allows at most ${R.fixedLimit} replays before another is needed.`, "rustc skipped · same files, same messages"],
@@ -481,8 +500,8 @@ export function rabsKey() {
 export function rabsRoles() {
   const R = F.rabs;
   const roles: [h: string, who: string, ic: Icon, t: string, extra?: string][] = [
-    ["Edge", "rabs-wrap and rabsd, beside Cargo", "terminal", `Answers the wrapper inside its ${R.wrapBudgetMs} ms budget. Before a hit is accepted, any doubt sends the call to the real rustc.`],
-    ["Coordinator", "one for the fleet", "hub", "Runs a key once when several builds ask for it at the same moment, holds the leases, and is the only role that commits a result."],
+    ["Edge", "rabs-wrap and rabsd, beside Cargo", "terminal", "Answers the wrapper within its deadline. Before a hit is accepted, any doubt sends the call to the real rustc."],
+    ["Coordinator", "the only committer", "hub", "Runs a key once when several builds ask for it at the same moment, holds the leases, and is the only role that commits a result."],
     [
       "Worker",
       "rabs-wkr",

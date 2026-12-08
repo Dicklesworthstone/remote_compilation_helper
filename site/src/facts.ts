@@ -3,7 +3,7 @@
  *
  * Each reader fails the build when its source changes shape, so the site can't silently drift from the code.
  */
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 export const repoRoot = resolve(import.meta.dir, "../..");
@@ -12,6 +12,24 @@ const read = (path: string) => readFileSync(join(repoRoot, path), "utf8");
 function fail(what: string): never {
   throw new Error(`facts: ${what}. The source changed shape; update site/src/facts.ts to match.`);
 }
+/** The first line git wrote to stderr when the last query failed. */
+let gitError = "";
+/** A git query in the repository, with dates a format asks for in local time given in UTC; "" when git fails. */
+function git(...args: string[]) {
+  let p: ReturnType<typeof Bun.spawnSync>;
+  try {
+    p = Bun.spawnSync(["git", "-C", repoRoot, ...args], { stdout: "pipe", stderr: "pipe", env: { ...process.env, TZ: "UTC" } });
+  } catch {
+    throw new Error("facts: git is not installed (or not on PATH); the build reads RCH's release tags and the engine's provenance from the repository's history");
+  }
+  if (p.exitCode === 0) return p.stdout!.toString().trim();
+  gitError = p.stderr!.toString().trim().split("\n")[0] ?? "";
+  return "";
+}
+
+const NUMBER_WORDS = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty"];
+/** A count as the copy spells it: a word from zero to twenty, digits above. */
+export const numberWord = (n: number) => NUMBER_WORDS[n] ?? String(n);
 
 /** The body of the first `{ ... }` or `[ ... ]` block after `start`, by bracket depth. */
 function block(text: string, start: string, open = "{", close = "}") {
@@ -69,6 +87,14 @@ function constant(name: string) {
   const m = selection.match(new RegExp(`const ${name}: f64 = ([0-9.]+);`));
   if (!m) fail(`const ${name}`);
   return Number(m[1]);
+}
+/** The signals the balanced score weighs: every `default_weight_*` in types.rs, by its Rust name. */
+export const signals = [...types.matchAll(/fn default_weight_(\w+)\(\) -> f64/g)].map((m) => m[1]!);
+{
+  // The selection figure draws each of these, and the page names them; a new one needs both.
+  const drawn = ["speedscore", "slots", "health", "cache", "network", "priority", "disk"];
+  const unknown = signals.filter((s) => !drawn.includes(s));
+  if (unknown.length || signals.length !== new Set(signals).size) fail(`new selection weights (${unknown.join(", ")}); add them to weights, the selection figure and the page's list of signals`);
 }
 export const weights = {
   speed: weight("speedscore"),
@@ -161,25 +187,34 @@ export const exits = {
 };
 
 /* ---------- The engine's `hook` export follows run_hook/process_hook with the default config ---------- */
-// engine/src/hook.rs compiles protocol.rs and patterns.rs unchanged and follows these lines of rch/src/hook.rs between
-// them. If one changes, engine/src/hook.rs must change with it.
-for (const line of [
-  "let input = input.trim();",
-  'if input.tool_name != "Bash" {',
-  "let classification = crate::cache::classify_hook_command(command, classify_command);",
-  "if let Some(structure_reason) = declined_compilation_due_to_structure(command) {",
-  'HookReporter::new(visibility).summary(&format!("[RCH] local ({structure_reason})"));',
-  "if classification.confidence < confidence_threshold {",
-  'reporter.summary("[RCH] local (confidence below threshold)");',
-  "for segment in rch_common::compound_local_compilation_segments(command) {",
-  `"[RCH] local (compound segment not offloadable: '{segment}')"`,
-  'format!("{}rch exec -- {}", prefix, extracted)',
-  'format!("rch exec -- {}", command)',
-  "HookOutput::rewrite_with_permission_check(modified_command)",
-  "HookOutput::allow_with_modified_command(modified_command)",
-  "output.to_hook_json(original_tool_input.as_ref())",
-])
-  if (!hook.includes(line)) fail(`rch/src/hook.rs no longer contains "${line}" (engine/src/hook.rs follows it)`);
+// engine/src/hook.rs compiles protocol.rs and patterns.rs unchanged and follows the code between them: in rch/src/hook.rs
+// `fast_passthrough_allows` (the shortcut that must answer as the full path does), `run_hook` and `process_hook`, and in
+// rch/src/cache.rs `classify_hook_command` and `classify_cached_inner` (the trim the hook classifies after). Any change
+// to those functions stops the build until someone has checked engine/src/hook.rs against them and recorded their new
+// digest here.
+const HOOK_PATH_DIGEST = "a814dd218fa5f213";
+{
+  /** A top-level fn, from its signature to the closing brace at the start of a line. */
+  const fn = (text: string, file: string, signature: string) => {
+    const at = text.indexOf(`\n${signature}`);
+    const end = at < 0 ? -1 : text.indexOf("\n}\n", at);
+    if (end < 0) fail(`${file} no longer has a top-level "${signature}"`);
+    return text.slice(at + 1, end + 2);
+  };
+  const cache = read("rch/src/cache.rs");
+  const followed = [
+    fn(hook, "rch/src/hook.rs", "fn fast_passthrough_allows(input: &str) -> bool {"),
+    fn(hook, "rch/src/hook.rs", "pub async fn run_hook() -> anyhow::Result<()> {"),
+    fn(hook, "rch/src/hook.rs", "async fn process_hook(input: HookInput) -> HookOutput {"),
+    fn(cache, "rch/src/cache.rs", "pub(crate) fn classify_hook_command<F>(command: &str, classify_fn: F) -> Classification"),
+    fn(cache, "rch/src/cache.rs", "fn classify_cached_inner<F>(command: &str, classify_fn: F, hook_mode: bool) -> Classification"),
+  ].join("\n");
+  const digest = new Bun.CryptoHasher("sha256").update(followed).digest("hex").slice(0, 16);
+  if (digest !== HOOK_PATH_DIGEST)
+    throw new Error(
+      `facts: fast_passthrough_allows, run_hook or process_hook (rch/src/hook.rs) or classify_hook_command or classify_cached_inner (rch/src/cache.rs) changed. Check that site/engine/src/hook.rs still follows them (and rebuild it with \`bun run wasm\` if it changes), then set HOOK_PATH_DIGEST in site/src/facts.ts to "${digest}".`,
+    );
+}
 // The default config the export assumes: enabled, neither force flag, and an allowlist that admits every command base.
 if (!/impl Default for GeneralConfig \{\s*fn default\(\) -> Self \{\s*Self \{\s*enabled: true,[^}]*force_local: false,\s*force_remote: false,/.test(types))
   fail("GeneralConfig's defaults (enabled, force_local, force_remote)");
@@ -236,7 +271,7 @@ if (!types.includes("min_local_time_ms: 2000,")) fail("min_local_time_ms default
 const shim = read("rch/src/commands/shim.rs");
 const storm = shim.match(/(\d+) concurrent rustc on a (\d+)-thread host,\s*\/\/\/ each forking a ~(\d+)GB `rust-lld` — (\d+)GB of linkers, RAM and swap exhausted,\s*\/\/\/ and the box wedged at (\d+)% disk utilization for hours/);
 if (!storm) fail("the shim's recorded storm");
-/** The cap every local fallback now runs under: `CARGO_BUILD_JOBS`, defaulting to `RCH_LOCAL_MAX_JOBS` or this. */
+/** The cap the cargo shim puts on every local build it runs: `CARGO_BUILD_JOBS`, defaulting to `RCH_LOCAL_MAX_JOBS` or this. */
 const caps = [...shim.matchAll(/CARGO_BUILD_JOBS="\$\{\{?RCH_LOCAL_MAX_JOBS:-(\d+)\}\}?"/g)].map((m) => m[1]);
 const capJobs = caps.length && caps.every((c) => c === caps[0]) ? caps : fail("the shim's local job cap (every shim should share one default)");
 export const recordedStorm = {
@@ -300,15 +335,11 @@ export const classifierBench = (() => {
 })();
 
 /* ---------- RABS, the opt-in build cache: rabs-*, rabsd and its qualification notes ---------- */
-const NUMBER_WORDS = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"];
 function counted(word: string) {
   const n = NUMBER_WORDS.indexOf(word.toLowerCase());
   return n >= 0 ? n : Number(word.replaceAll(",", "")) || fail(`a count spelled "${word}"`);
 }
 export const rabs = (() => {
-  const crates = [...block(read("Cargo.toml"), "members = [", "[", "]").matchAll(/"(rabs[\w-]*)"/g)].map((m) => m[1]!);
-  if (crates.length < 8 || !crates.includes("rabsd")) fail("the RABS workspace members");
-
   // The opt-in class-level ladder: comparisons per step, and the floor and replay ceiling at each step.
   const ladder = read("rabs-cas/src/serving_sample_gate/sprt_ladder.rs");
   const steps = (fn: string) => {
@@ -336,10 +367,8 @@ export const rabs = (() => {
   const fixedLimit = Number(live.match(/pub const LIVE_REPLAY_INSTALL_LIMIT: u64 = (\d+);/)?.[1] ?? fail("LIVE_REPLAY_INSTALL_LIMIT"));
 
   const keyDomain = read("rabs-protocol/src/schema_registry.rs").match(/digest domain \\"(rabs\.action-key\.sha256\.v\d+)\\"/)?.[1] ?? fail("the action-key digest domain");
-  const wrapBudgetMs = Number(read("rabs-wrap/src/main.rs").match(/fits the p95 <(\d+)ms budget/)?.[1] ?? fail("rabs-wrap's time budget"));
   const machines = [...read("rabs-action/src/state_machines.rs").matchAll(/^pub enum (\w+State) \{/gm)].map((m) => m[1]!);
   if (machines.length !== 4) fail("rabs-action's four state machines");
-  const nonClaims = [...(read("rabs-protocol/src/trust_domain.rs") + read("rabs-protocol/src/provenance_receipt.rs")).matchAll(/pub const (NO_CLAIM_\w+): &str/g)].map((m) => m[1]!);
   // Every frame a worker can send the coordinator. The page says none of them commits a result.
   const workerFrames = [...block(read("rabs-protocol/src/worker_session.rs"), "pub enum WorkerFrame {").matchAll(/^ {4}([A-Z]\w*)\b/gm)].map((m) => m[1]!);
   if (workerFrames.length < 3 || !workerFrames.includes("PreparedOffer")) fail("rabs-protocol's WorkerFrame variants");
@@ -350,10 +379,6 @@ export const rabs = (() => {
   const notes = read(notesFile).replace(/\s+/g, " ");
   const when = notes.match(/Real Linux qualification on (\w+ \d+, \d{4})/)?.[1] ?? fail("the qualification date");
   const project = notes.match(/A full `(cargo check [^`]+)` run repeated this for all (\w+) eligible registry dependencies/) ?? fail("the qualified command");
-  const times = notes.match(/ordinary RCH took ([\d.]+) and ([\d.]+) seconds, while the warm RABS run took ([\d.]+) seconds/) ?? fail("the measured times");
-  const fill = notes.match(/Cache population and the two verification runs took ([\d.]+), ([\d.]+) and ([\d.]+) seconds/) ?? fail("the population times");
-  // The chapter makes no speed claim for RABS. If the notes ever show it faster, that's news the chapter should carry.
-  if (Number(times[3]) <= Math.max(Number(times[1]), Number(times[2]))) fail("RABS is no longer slower than RCH in the notes; the RABS chapter can now say so");
   // The chapter restates these results in its own words.
   for (const said of [
     `all ${project[2]} registry metadata outputs matched stock bytes`,
@@ -364,34 +389,24 @@ export const rabs = (() => {
   ])
     if (!notes.includes(said)) fail(`the qualification notes no longer say "${said}"`);
   const units = notes.match(/all (\w+) Cargo compiler units reported `fresh=false`/) ?? fail("the compiler units that ran");
-  const jobs = notes.match(/all (\w+) remote jobs had terminal acknowledgements/) ?? fail("the remote jobs acknowledged");
   const scenarios = notes.match(/passed all (\w+) original native Linux scenarios/) ?? fail("the native scenarios");
   const tests = notes.match(/qualification includes ([\d,]+) Rust tests and ([\d,]+) launcher\/adapter tests, zero ignored\/skipped/) ?? fail("the qualification's test counts");
 
   return {
-    crates,
     sprt: { perStep, floors, ceilings, p0: Number(sprt[1]), p1: Number(sprt[2]), alpha: Number(sprt[3]), beta: Number(sprt[4]) },
-    perAction: { comparisons: Number(policy[1]), passPercent: Number(policy[2]!.replaceAll("_", "")) / 100 },
+    perAction: { comparisons: Number(policy[1]) },
     fixedLimit,
     keyDomain,
-    wrapBudgetMs,
     machines,
-    nonClaims,
     workerFrames,
     measured: {
-      file: notesFile,
       when,
       command: project[1]!,
-      deps: project[2]!,
-      /** The same counts as numbers: eligible registry dependencies, compiler units, remote jobs, native scenarios. */
+      /** The counts as numbers: eligible registry dependencies, compiler units, native scenarios, tests. */
       depCount: counted(project[2]!),
       units: counted(units[1]!),
-      jobs: counted(jobs[1]!),
       scenarios: counted(scenarios[1]!),
       tests: { rust: counted(tests[1]!), launcher: counted(tests[2]!) },
-      rch: [Number(times[1]), Number(times[2])],
-      warm: Number(times[3]),
-      fill: [Number(fill[1]), Number(fill[2]), Number(fill[3])],
     },
   };
 })();
@@ -402,8 +417,12 @@ function cargoVersion() {
   if (!m) fail("workspace version");
   return m[1]!;
 }
-/** The latest published release, from GitHub when reachable, else the workspace version with no date. */
+/**
+ * The latest published release: from GitHub when reachable, else the newest local release tag (vX.Y.Z) with the
+ * day it was made, else the workspace version with no date.
+ */
 function release(): { version: string; date?: string } {
+  let why: string;
   try {
     const p = Bun.spawnSync(["gh", "release", "view", "--json", "tagName,publishedAt", "-R", "Dicklesworthstone/remote_compilation_helper"], {
       stdout: "pipe",
@@ -414,19 +433,73 @@ function release(): { version: string; date?: string } {
       const j = JSON.parse(p.stdout.toString()) as { tagName: string; publishedAt: string };
       return { version: j.tagName.replace(/^v/, ""), date: j.publishedAt.slice(0, 10) };
     }
-  } catch {}
+    why = p.stderr.toString().trim().split("\n")[0]?.split(/\.\s/)[0]?.slice(0, 100) || `gh exited ${p.exitCode ?? `on ${p.signalCode}`}`;
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    why = (e as { code?: string }).code === "ENOENT" ? "gh is not installed" : `gh's answer was unusable: ${message.slice(0, 100)}`;
+  }
+  // A release tag, not a pre-release or diagnostic one (v2.0.0-diag.…). Its creation date in UTC (the tagger's date for
+  // an annotated tag, the commit's otherwise) is the day GitHub shows for the release.
+  const tag = git("tag", "--list", "v*", "--sort=-v:refname")
+    .split("\n")
+    .find((t) => /^v\d+\.\d+\.\d+$/.test(t));
+  if (tag) {
+    const date = git("for-each-ref", "--format=%(creatordate:format-local:%Y-%m-%d)", `refs/tags/${tag}`);
+    console.warn(`facts: GitHub's latest release is out of reach (${why}); using the newest local tag, ${tag}${date ? ` of ${date}` : ""}.`);
+    return date ? { version: tag.replace(/^v/, ""), date } : { version: tag.replace(/^v/, "") };
+  }
+  console.warn(`facts: GitHub's latest release is out of reach (${why}) and there is no local release tag (vX.Y.Z); using Cargo.toml's workspace version.`);
   return { version: cargoVersion() };
 }
 export const latest = release();
 
 /* ---------- The engine the page runs ---------- */
 const engineDir = join(repoRoot, "site/engine/pkg");
-export const engine = (() => {
-  const src = join(engineDir, "source.txt");
-  if (!existsSync(join(engineDir, "classifier_bg.wasm")) || !existsSync(src)) fail("the classifier engine is not built; run `bun run wasm`");
-  const [commit, date] = readFileSync(src, "utf8").trim().split(" ");
-  return { dir: engineDir, commit: commit!, date: date! };
+/** The engine's state, which no change to facts.ts can fix: it is not built, or was built from older source. */
+function stale(what: string): never {
+  throw new Error(`facts: ${what}; run \`bun run wasm\``);
+}
+/**
+ * engine/build.sh's digest of the engine's own code: the SHA-256 of `sha256sum`'s listing ("<hex>  <path>" lines) of
+ * site/engine's src/**.rs, Cargo.toml, Cargo.lock and build.rs, in byte order.
+ */
+const engineCode = (() => {
+  const dir = join(repoRoot, "site/engine");
+  const sha = (data: string | Uint8Array) => new Bun.CryptoHasher("sha256").update(data).digest("hex");
+  const files = [
+    ...readdirSync(join(dir, "src"), { recursive: true, encoding: "utf8" })
+      .filter((f) => f.endsWith(".rs") && statSync(join(dir, "src", f)).isFile())
+      .map((f) => `src/${f}`),
+    ...["Cargo.toml", "Cargo.lock", "build.rs"].filter((f) => existsSync(join(dir, f))),
+  ].sort();
+  return sha(files.map((f) => `${sha(readFileSync(join(dir, f)))}  ${f}\n`).join(""));
 })();
+/**
+ * A package's provenance (engine/build.sh writes it): the newest commit that touched the RCH sources it compiles and
+ * that commit's date, then those sources' paths, then the digest of the engine's own code. It is checked against git
+ * and site/engine now, so the page never names a commit whose code the package wasn't built from.
+ */
+function provenance(name: string, file: string, outputs: string[]) {
+  if (![file, ...outputs].every((f) => existsSync(join(engineDir, f)))) stale(`the ${name} engine package is not built`);
+  const [line = "", list = "", code = ""] = readFileSync(join(engineDir, file), "utf8").trim().split("\n");
+  const [built = "", date = ""] = line.split(" ");
+  const sources = list.split(" ").filter(Boolean);
+  if (!/^[0-9a-f]{40}(\+dirty)?$/.test(built) || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !sources.length || !/^[0-9a-f]{64}$/.test(code))
+    stale(`engine/pkg/${file} is not "<commit> <date>", a line of source paths and the engine code's digest`);
+  if (code !== engineCode) stale(`the ${name} engine is stale: site/engine's own code (src/, Cargo.toml, Cargo.lock, build.rs) changed after it was built`);
+  const commit = built.replace(/\+dirty$/, "");
+  const now = git("log", "-1", "--format=%H %cs", "--", ...sources);
+  if (!now) {
+    if (!git("rev-parse", "--git-dir"))
+      throw new Error(`facts: ${repoRoot} is not a git checkout (${gitError}); the engine's provenance is checked against the repository's history, so build from a clone`);
+    throw new Error(`facts: git has no commit for the ${name} package's sources (${sources.join(" ")}); engine/build.sh's sources() should name the files the package compiles`);
+  }
+  if (now !== `${commit} ${date}`)
+    stale(`the ${name} engine is stale: it was built from ${commit.slice(0, 8)} (${date}), but ${sources.join(" ")} are now at ${now.slice(0, 8)} (${now.split(" ")[1]})`);
+  if (built.endsWith("+dirty")) console.warn(`facts: the ${name} engine was built with uncommitted changes to ${sources.join(" ")} (ALLOW_DIRTY=1); the page names ${commit.slice(0, 8)}.`);
+  return { commit, date };
+}
+export const engine = { dir: engineDir, ...provenance("classifier", "source.txt", ["classifier.js", "classifier_bg.wasm"]) };
 
 /**
  * The other packages engine/build.sh makes from the same crate, one per Cargo feature, each fetched only by the
@@ -436,15 +509,7 @@ export const engine = (() => {
 export const ENGINE_PACKAGES = ["hook", "catalog", "rabs", "storm"] as const;
 export type EnginePackage = (typeof ENGINE_PACKAGES)[number];
 export const enginePackages = Object.fromEntries(
-  ENGINE_PACKAGES.map((name) => {
-    const wasm = join(engineDir, `${name}_bg.wasm`);
-    const src = join(engineDir, `${name}.source.txt`);
-    if (!existsSync(wasm) || !existsSync(join(engineDir, `${name}.js`)) || !existsSync(src))
-      fail(`the ${name} engine package is not built; run \`bun run wasm\``);
-    const [commit, date] = readFileSync(src, "utf8").trim().split(" ");
-    if (!/^[0-9a-f]{40}$/.test(commit ?? "") || !/^\d{4}-\d{2}-\d{2}$/.test(date ?? "")) fail(`engine/pkg/${name}.source.txt`);
-    return [name, { wasm, commit: commit!, date: date! }];
-  }),
+  ENGINE_PACKAGES.map((name) => [name, { wasm: join(engineDir, `${name}_bg.wasm`), ...provenance(name, `${name}.source.txt`, [`${name}.js`, `${name}_bg.wasm`]) }]),
 ) as Record<EnginePackage, { wasm: string; commit: string; date: string }>;
 
 /* ---------- The rabs package follows one step of rabsd's live edge ---------- */

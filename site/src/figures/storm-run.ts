@@ -2,9 +2,11 @@
  * A storm through RCH: every agent starts a build at the same instant, put through storm_control's `simulate_storm`
  * and `check_all_invariants` (rch-common/src/storm_control.rs, compiled to WebAssembly as engine/pkg/storm).
  *
- * `simulate_storm` is RCH's own load simulator. It drives the real queue contract and job identity types, and models
- * rchd's worker pool (slots, eligibility, `speed / (1 + recent picks)` fairness, a bounded FIFO queue with a wait
- * limit, fail-open and strict fallback) in virtual time. The five invariants are the checks RCH's storm tests assert.
+ * `simulate_storm` is RCH's own load simulator. It builds its jobs' identities and their queued guidance from rch-common's
+ * real job identity and queue contract types, and models rchd's worker pool (slots, eligibility,
+ * `speed / (1 + recent picks)` fairness, a bounded FIFO queue with a wait limit, fail-open and strict fallback) in
+ * virtual time, with storm_control's own defaults (up to 64 waiting, for up to 30 s each; rchd's are 100 and 5 minutes).
+ * The five invariants are the checks RCH's storm tests assert.
  *
  * The engine returns the event stream without timestamps; `trace` replays it on the simulator's clock. Build time
  * renders the first preset with the same functions, so the figure reads in full before any script runs, and
@@ -83,7 +85,7 @@ export const PRESETS: Preset[] = [
     id: "burst",
     label: "A much bigger burst",
     sub: "80 agents on the same 12 slots",
-    why: "The queue fills to its default limit of 64. The four agents past the limit build locally, so the line never grows without bound.",
+    why: "The queue fills to storm_control’s default limit of 64. The four agents past the limit build locally, so the line never grows without bound.",
     setup: { ...BASE, agents: 80 },
     expect: { failed: [], remote: 76, local: 4, refused: 0 },
   },
@@ -107,7 +109,7 @@ export const PRESETS: Preset[] = [
     id: "strict",
     label: "Strict agents",
     sub: "every 4th must build remotely",
-    why: "A strict job that finds no free slot is refused with RCH-E301 instead of running locally, so nothing falls back.",
+    why: "In storm_control’s model a strict job never waits: one that finds no free slot is refused on the spot, never run locally, so nothing falls back.",
     setup: { ...BASE, agents: 32, strict: true },
     expect: { failed: [], remote: 27, local: 0, refused: 5 },
   },
@@ -299,6 +301,9 @@ export function firstJob(t: Trace) {
 const esc = (s: string) => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 const sec = (ms: number) => `${(ms / 1000).toFixed(ms >= 10_000 && ms % 1000 === 0 ? 0 : 1)} s`;
 const n3 = (x: number) => +x.toFixed(3);
+const plural = (k: number, one: string) => `${k} ${one}${k === 1 ? "" : "s"}`;
+/** Counts of checks, in words as the sentences around them use. */
+const COUNT = ["None", "One", "Two", "Three", "Four", "Five"];
 const slotsOf = (s: Setup) => Object.fromEntries(NAMES.slice(0, s.workers).map((w) => [w, s.slots]));
 
 /** The five checks in the page's words, keyed by the names storm_control gives them. */
@@ -332,17 +337,18 @@ function ticks(end: number) {
 
 function timeline(r: Run, s: Setup, t: Trace, selected: string) {
   const workers = NAMES.slice(0, s.workers);
+  const stateOf = (w: string): Eligibility => (w === "bolt" ? s.bolt : "healthy");
   const span = (a: number, b: number) => `--x:${n3((a / t.end) * 100)};--w:${n3(((b - a) / t.end) * 100)}`;
   const lanes = workers
     .map((w) => {
-      const state: Eligibility = w === "bolt" ? s.bolt : "healthy";
+      const state = stateOf(w);
       const util = r.summary.per_worker_slot_utilization[w] ?? 0;
       const off = state === "temporary_bypass" || state === "admin_disabled";
       const bars = t.jobs
         .filter((j) => j.worker === w && j.start !== undefined && j.end !== undefined)
         .map((j) => `<i class="ss-bar${j.queued !== undefined ? " waited" : ""}${j.id === selected ? " on" : ""}" data-job="${j.id}" style="${span(j.start!, j.end!)};--y:${j.slot}"></i>`)
         .join("");
-      const note = off ? STATE[state].toLowerCase() : state === "degraded" ? `${s.slots} slots · degraded` : `${s.slots} slot${s.slots === 1 ? "" : "s"}`;
+      const note = off ? STATE[state].toLowerCase() : `${plural(s.slots, "slot")}${state === "degraded" ? " · degraded" : ""}`;
       return `<div class="ss-lane ss-w${off ? " off" : ""}" style="--n:${s.slots}"><p class="ss-who"><b>${w}</b><small>${note}</small></p><div class="ss-track">${bars}${off ? `<span class="ss-shut">${STATE[state]} · no work</span>` : ""}</div><p class="ss-val"><b class="num">${Math.round(util * 100)}%</b><small>slots used</small></p></div>`;
     })
     .join("");
@@ -351,7 +357,10 @@ function timeline(r: Run, s: Setup, t: Trace, selected: string) {
   const refused = t.jobs.filter((j) => j.fate === "refused").length;
   const tick = ticks(t.end);
   const axis = tick.at.map((k) => `<span style="--x:${n3(((k * 1000) / t.end) * 100)}">${k} s</span>`).join("");
-  const label = `Timeline over ${sec(t.end)} of virtual time: ${r.summary.remote_successes} builds across ${workers.length} workers, at most ${t.peakQueue} waiting in the queue, ${t.peakLocal ? `${t.peakLocal} at once` : "none"} on your machine${refused ? `, ${refused} strict jobs refused` : ""}.`;
+  // Only healthy and degraded workers can be picked; a bypassed or disabled one isn't counted among those building.
+  const usable = workers.filter((w) => stateOf(w) === "healthy" || stateOf(w) === "degraded").length;
+  const across = usable === workers.length ? plural(usable, "worker") : `${usable} of ${workers.length} workers`;
+  const label = `Timeline over ${sec(t.end)} of virtual time: ${plural(r.summary.remote_successes, "build")} across ${across}, ${t.peakQueue ? `at most ${t.peakQueue} waiting in the queue` : "none waiting in the queue"}, ${t.peakLocal ? `${t.peakLocal} at once` : "none"} on your machine${refused ? `, ${plural(refused, "strict job")} refused` : ""}.`;
   return `<div class="ss-tl" data-play role="group" aria-label="${esc(label)}" style="--g:${n3(((tick.every * 1000) / t.end) * 100)}%">
 <div class="ss-lane ss-q"><p class="ss-who"><b>Queue</b><small>waiting</small></p><div class="ss-track">${area(t.queue, t.end, qTop)}${limit > 0 ? `<span class="ss-limit" style="--l:${n3((limit / qTop) * 96)}%"><span>limit ${limit}</span></span>` : ""}</div><p class="ss-val"><b class="num">${t.peakQueue}</b><small>at peak</small></p></div>
 ${lanes}
@@ -373,7 +382,7 @@ export function inspect(t: Trace, id: string) {
         ["remote_job_id", e.remote_job_id],
         ["queue_depth", e.queue_depth],
         ["duration_ms", e.duration_ms || undefined],
-        ["reason_code", e.reason_code],
+        // Not reason_code: the token storm_control gives a refusal, RCH-E301, names an unrelated error in rch's catalog.
       ];
       const chips = fields
         .filter(([, v]) => v !== undefined && v !== null)
@@ -395,15 +404,15 @@ export function render(r: Run, s: Setup, p?: Preset, selected?: string) {
   const pick = selected && t.jobs.some((j) => j.id === selected) ? selected : firstJob(t);
   const failed = r.invariants.filter((i) => !i.passed);
   const share = S.total_jobs ? S.local_fallbacks / S.total_jobs : 0;
-  const where = [`${S.remote_successes} of ${S.total_jobs} builds ran on the fleet`, S.local_fallbacks ? `${S.local_fallbacks} on your machine` : "none on your machine", S.proof_refusals ? `${S.proof_refusals} strict jobs were refused` : ""].filter(Boolean);
+  const where = [`${S.remote_successes} of ${S.total_jobs} builds ran on the fleet`, S.local_fallbacks ? `${S.local_fallbacks} on your machine` : "none on your machine", S.proof_refusals ? `${S.proof_refusals} strict ${S.proof_refusals === 1 ? "job was" : "jobs were"} refused` : ""].filter(Boolean);
   const what = failed.length
-    ? `${failed.length === 1 ? "One" : failed.length} of five checks ${failed.length === 1 ? "fails" : "fail"}: ${failed.map((f) => `${(CHECKS[f.name] ?? f.name).toLowerCase()}, ${f.violations[0] ?? f.detail}`).join("; ")}.`
+    ? `${COUNT[failed.length]} of the five checks ${failed.length === 1 ? "fails" : "fail"}: ${failed.map((f) => `${(CHECKS[f.name] ?? f.name).toLowerCase()}, ${f.violations[0] ?? f.detail}`).join("; ")}.`
     : `All five checks pass. ${where.join(", ").replace(/, ([^,]*)$/, " and $1")}.`;
   const capFailed = failed.some((f) => f.name === "no_unbounded_local_fallback_storm");
   const tiles: [label: string, value: string, note: string, cls: string][] = [
     ["On the fleet", String(S.remote_successes), `of ${S.total_jobs} agents`, "fleet"],
     ["On your machine", String(S.local_fallbacks), `${(share * 100).toFixed(share > 0 && share < 0.1 ? 1 : 0)}% · cap ${FALLBACK_CAP * 100}%`, S.local_fallbacks ? (capFailed ? "bad" : "warm") : "calm"],
-    ["Strict, refused", String(S.proof_refusals), S.proof_refusals ? "RCH-E301, never local" : "none refused", S.proof_refusals ? "warm" : ""],
+    ["Strict, refused", String(S.proof_refusals), S.proof_refusals ? "refused, never run locally" : "none refused", S.proof_refusals ? "warm" : ""],
     ["p95 queue wait", sec(S.p95_queue_wait_ms), "virtual time", ""],
     ["p95 end to end", sec(S.p95_end_to_end_ms), "wait plus build", ""],
     ["Queue at peak", String(t.peakQueue), `limit ${r.config.max_queue_depth}`, ""],
@@ -414,18 +423,38 @@ export function render(r: Run, s: Setup, p?: Preset, selected?: string) {
       return `<li class="${i.passed ? "pass" : "fail"}"><span class="ss-mark">${i.passed ? "PASS" : "FAIL"}</span><div><p class="ss-name"><b>${esc(CHECKS[i.name] ?? i.name)}</b><code>${esc(i.name)}</code></p><p class="ss-detail">${esc(i.detail)}</p>${extra}</div></li>`;
     })
     .join("");
-  return `<div class="ss-top"><div class="ss-verdict ${failed.length ? "is-fail" : "is-pass"}"><p class="ss-word">${failed.length ? "Fail" : "Pass"}<span>${5 - failed.length} of 5 checks</span></p><p class="ss-what">${esc(what)}</p>${p ? `<p class="ss-why">${esc(p.why)}</p>` : ""}</div>
+  return `<div class="ss-top"><div class="ss-verdict ${failed.length ? "is-fail" : "is-pass"}"><p class="ss-word">${failed.length ? "Fail" : "Pass"}<span>${5 - failed.length} of 5 pass</span></p><p class="ss-what">${esc(what)}</p>${p ? `<p class="ss-why">${esc(p.why)}</p>` : ""}</div>
 <dl class="ss-tiles">${tiles.map(([l, v, note, cls]) => `<div${cls ? ` class="${cls}"` : ""}><dt>${l}</dt><dd><b class="num">${v}</b><small>${esc(note)}</small></dd></div>`).join("")}</dl></div>
 ${timeline(r, s, t, pick)}
 <p class="ss-legend" aria-hidden="true"><span class="l-now">started at once</span><span class="l-wait">waited in the queue</span><span class="l-q">queue depth</span><span class="l-here">builds on your machine</span><span class="l-tip">Pick any build to read its events</span></p>
 <div class="ss-low"><div class="ss-checks"><p class="micro">The five checks · <code>check_all_invariants</code></p><ul>${checks}</ul></div><div class="ss-job" data-job-panel>${inspect(t, pick)}</div></div>`;
 }
 
+/**
+ * A time in milliseconds as the timing line prints it: never wider than the "0.00" the page is built with (timingHold)
+ * for anything under ten seconds, so the line keeps its room.
+ */
+const millis = (ms: number) => (ms < 1 ? ms.toFixed(2) : ms < 99.95 ? ms.toFixed(1) : String(Math.round(ms)));
+
+const timing = (events: string, agents: string, ms: string) =>
+  `${events} events from ${agents} agents, simulated and checked in your browser in <b class="num">${ms} ms</b>.`;
+/** The timing line under the storm. */
+export const timingLine = (r: Run, ms: string) => timing(String(r.events.length), String(r.summary.total_jobs), ms);
+/**
+ * The line at its widest, which the page is built with under it, unseen, to hold its room (diagrams.ts timeLine): a
+ * storm has at most 160 agents and three events each, so three digits of each, in Inter's widest digit.
+ */
+export const timingHold = timing("444", "444", "0.00");
+
 /** One sentence for screen readers. */
 export function said(r: Run, label: string) {
   const failed = r.invariants.filter((i) => !i.passed);
   const S = r.summary;
-  return `${label}: ${failed.length ? `${failed.map((f) => CHECKS[f.name] ?? f.name).join(", ")} fails` : "all five checks pass"}. ${S.remote_successes} of ${S.total_jobs} on the fleet, ${S.local_fallbacks} on your machine${S.proof_refusals ? `, ${S.proof_refusals} refused` : ""}.`;
+  const names = failed.map((f) => `“${CHECKS[f.name] ?? f.name}”`);
+  const checks = failed.length
+    ? `${COUNT[failed.length]!.toLowerCase()} of the five checks ${failed.length === 1 ? "fails" : "fail"}, ${names.join(" and ")}`
+    : "all five checks pass";
+  return `${label}: ${checks}. ${S.remote_successes} of ${S.total_jobs} builds ran on the fleet and ${S.local_fallbacks || "none"} on your machine${S.proof_refusals ? `; ${plural(S.proof_refusals, "strict job")} refused` : ""}.`;
 }
 
 /* ---------- In the page ---------- */
@@ -454,8 +483,7 @@ export default async function mount(root: HTMLElement) {
       r = run(setup);
       n++;
     } while (performance.now() - t0 < 3 && n < 50);
-    const ms = (performance.now() - t0) / n;
-    time.innerHTML = `${r.events.length} events from ${r.summary.total_jobs} agents, simulated and checked in your browser in <b class="num">${ms < 1 ? ms.toFixed(2) : ms.toFixed(1)} ms</b>.`;
+    time.innerHTML = timingLine(r, millis((performance.now() - t0) / n));
     const wrong = preset ? disagrees(preset, r) : "";
     if (wrong) console.warn(`storm-run: ${wrong}`);
     current = { r, t: trace(r, slotsOf(setup)) };
@@ -475,7 +503,7 @@ export default async function mount(root: HTMLElement) {
     const [lo, hi] = LIMITS[name];
     input.value = String(v);
     input.style.setProperty("--p", `${((v - lo) / (hi - lo)) * 100}%`);
-    input.setAttribute("aria-valuetext", name === "queue" ? `${v} may wait` : name === "slots" ? `${v} slots each` : String(v));
+    input.setAttribute("aria-valuetext", name === "queue" ? `${v} may wait` : name === "slots" ? `${plural(v, "slot")} each` : String(v));
     el.querySelector("output")!.textContent = String(v);
   };
   const sync = () => {
@@ -484,7 +512,11 @@ export default async function mount(root: HTMLElement) {
     strict.setAttribute("aria-pressed", String(setup.strict));
     for (const b of presets) b.setAttribute("aria-pressed", String(b.dataset.preset === preset?.id));
   };
+  // A slider's run waits for the next frame; a preset or a toggle in the same frame runs now and cancels it.
+  let queued = 0;
   const change = (next: Partial<Setup>, from?: Preset) => {
+    cancelAnimationFrame(queued);
+    queued = 0;
     preset = from;
     setup = from ? { ...from.setup } : { ...setup, ...next };
     if (from) selected = "";
@@ -522,7 +554,6 @@ export default async function mount(root: HTMLElement) {
       choose(jobs[Math.min(jobs.length - 1, Math.max(0, at + Number(nav.dataset.step)))]!.id, true);
     }
   });
-  let queued = 0;
   for (const [name, el] of dials) {
     const input = el.querySelector("input")!;
     input.addEventListener("input", () => {

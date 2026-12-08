@@ -4,20 +4,24 @@
  */
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import * as catalog from "../engine/pkg/catalog.js";
-import * as classifier from "../engine/pkg/classifier.js";
-import * as hook from "../engine/pkg/hook.js";
-import * as rabs from "../engine/pkg/rabs.js";
-import * as storm from "../engine/pkg/storm.js";
 import { DOCS } from "./docs";
 import * as F from "./facts";
-import * as EC from "./figures/catalog";
-import { rewrite, type Answer } from "./figures/classifier";
-import * as XH from "./figures/exchange";
-import { RULES, render as renderPlan } from "./figures/rabs-plan";
-import * as SR from "./figures/storm-run";
-import { CHECK, PLAN, plan, WHY, whyMiss } from "./figures/rabs-sample";
-import { COMPONENT, render as renderWhy } from "./figures/rabs-why";
+import type { Answer } from "./figures/classifier";
+import type { Setup } from "./figures/storm-run";
+
+// Everything that loads engine/pkg comes after facts.ts, which stops with "run `bun run wasm`" when it isn't built.
+const catalog = await import("../engine/pkg/catalog.js");
+const classifier = await import("../engine/pkg/classifier.js");
+const hook = await import("../engine/pkg/hook.js");
+const rabs = await import("../engine/pkg/rabs.js");
+const storm = await import("../engine/pkg/storm.js");
+const EC = await import("./figures/catalog");
+const { rewrite } = await import("./figures/classifier");
+const XH = await import("./figures/exchange");
+const { RULES, render: renderPlan } = await import("./figures/rabs-plan");
+const SR = await import("./figures/storm-run");
+const { CHECK, PLAN, plan, WHY, whyMiss } = await import("./figures/rabs-sample");
+const { COMPONENT, render: renderWhy } = await import("./figures/rabs-why");
 
 classifier.initSync({ module: readFileSync(`${F.engine.dir}/classifier_bg.wasm`) });
 hook.initSync({ module: readFileSync(F.enginePackages.hook.wasm) });
@@ -53,7 +57,8 @@ describe("hook: what Claude Code receives", () => {
     expect(reply(event("cargo build | xargs echo")).stderr).toEqual(["[RCH] local (piped command)"]);
   });
   test("the page's rewrite model agrees with the real reply", () => {
-    for (const cmd of ["cargo test --workspace", "cd crates/api && cargo clippy -- -D warnings", 'bash -c "cargo check"', "git status", "go build ./cmd/app"]) {
+    // Spaces around a command survive the rewrite, as in the real reply: `rch exec --   cargo build  `.
+    for (const cmd of ["cargo test --workspace", "cd crates/api && cargo clippy -- -D warnings", 'bash -c "cargo check"', "git status", "go build ./cmd/app", "  cargo build  "]) {
       const r = reply(event(cmd));
       const real = r.stdout ? JSON.parse(r.stdout).hookSpecificOutput.updatedInput.command : null;
       expect(real).toBe(rewrite(cmd, (JSON.parse(classifier.classify(cmd)) as Answer).hook, F.confidenceThreshold));
@@ -170,7 +175,7 @@ describe("storm: storm_control's simulation and invariants", () => {
 });
 
 describe("storm: what the storm chapter's figure claims", () => {
-  const slots = (s: SR.Setup) => Object.fromEntries(SR.NAMES.slice(0, s.workers).map((w) => [w, s.slots]));
+  const slots = (s: Setup) => Object.fromEntries(SR.NAMES.slice(0, s.workers).map((w) => [w, s.slots]));
   // Each preset's verdict, failing checks and job counts are printed on the page; storm_control must agree.
   test.each(SR.PRESETS.map((p) => [p.id, p] as const))("preset: %s", (_, p) => {
     const r = SR.run(p.setup);
@@ -182,13 +187,17 @@ describe("storm: what the storm chapter's figure claims", () => {
     for (const i of r.invariants) expect(html).toContain(i.detail.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;"));
   });
   test("the numbers the preset texts quote", () => {
-    const at = (id: string) => SR.run(SR.PRESETS.find((p) => p.id === id)!.setup);
+    const preset = (id: string) => SR.PRESETS.find((p) => p.id === id) ?? fail(`no preset ${id}`);
+    const fail = (what: string): never => {
+      throw new Error(what);
+    };
+    const at = (id: string) => SR.run(preset(id).setup);
     const healthy = at("healthy");
     expect(healthy.summary).toMatchObject({ total_jobs: 24, p95_queue_wait_ms: 1000, p95_end_to_end_ms: 2000 });
     expect(Object.values(healthy.summary.per_worker_slot_utilization)).toEqual([1, 1, 1]);
     expect(healthy.events.filter((e) => e.event === "queued")).toHaveLength(12);
     const burst = at("burst");
-    expect(SR.trace(burst, slots(SR.PRESETS[1]!.setup)).peakQueue).toBe(64);
+    expect(SR.trace(burst, slots(preset("burst").setup)).peakQueue).toBe(64);
     expect(burst.config.max_queue_depth).toBe(64);
     const sick = at("sick");
     expect(sick.summary.per_worker_slot_utilization.bolt).toBe(0);
@@ -211,7 +220,7 @@ describe("storm: what the storm chapter's figure claims", () => {
           for (const queue of [0, 4, 64])
             for (const bolt of ["healthy", "temporary_bypass"] as const)
               for (const strict of [false, true]) {
-                const s: SR.Setup = { agents, workers, slots: sl, queue, bolt, strict };
+                const s: Setup = { agents, workers, slots: sl, queue, bolt, strict };
                 const r = SR.run(s);
                 const t = SR.trace(r, slots(s));
                 storms++;
@@ -289,6 +298,44 @@ describe("hook: what the hook chapter's exchange claims", () => {
   });
   test("insertions are found even where the agent already typed rch exec", () => {
     expect(XH.insertions("rch exec -- ls && cargo build", "rch exec -- ls && rch exec -- cargo build")).toEqual([["rch exec -- ls && ", false], ["rch exec -- ", true], ["cargo build", false]]);
+  });
+  test("the command box reads back any command exactly as JSON wrote it", () => {
+    // Control characters, quotes, backslashes, `\n` and `\u` look-alikes, and a lone surrogate, in every mix.
+    const alphabet = ['"', "\\", "/", "n", "u", "0", "a", "\n", "\t", "\r", "\b", "\f", "\u0001", "\u001f", " ", "\ud800", "é", "`"];
+    let seed = 7;
+    const next = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
+    for (let i = 0; i < 20_000; i++) {
+      let s = "";
+      for (let k = next(10); k >= 0; k--) s += alphabet[next(alphabet.length)];
+      if (XH.fromBox(XH.toBox(s)) !== s) throw new Error(`round trip lost ${JSON.stringify(s)}`);
+    }
+  });
+  test("a paste means what it meant where it was copied from", () => {
+    // A line continuation pasted at the end of the box: the hook gets exactly what was pasted, and rewrites it so.
+    const typed = "cargo build ";
+    const pasted = "\\\n  --release";
+    const box = typed + XH.fromPaste(pasted);
+    expect(box).toBe("cargo build \\\\\\n  --release");
+    expect(XH.fromBox(box)).toBe(typed + pasted);
+    const r = XH.reply(XH.fromBox(box), {}, T);
+    expect(r).toEqual(XH.reply(typed + pasted, {}, T));
+    expect(XH.runs(XH.fromBox(box), r)).toBe("rch exec -- cargo build \\\n  --release");
+    // Pasted between JSON escapes the box already holds: a printf's \n stays a backslash and an n.
+    const at = 'echo \\"hi\\" && '.length;
+    const held = 'echo \\"hi\\" && cargo build';
+    const spliced = held.slice(0, at) + XH.fromPaste('printf "a\\nb" && ') + held.slice(at);
+    expect(XH.fromBox(spliced)).toBe('echo "hi" && printf "a\\nb" && cargo build');
+    // Text copied out of the box is box text already, and goes back as it was.
+    expect(XH.fromPaste("cargo build\\ncargo test", "cargo build\\ncargo test")).toBe("cargo build\\ncargo test");
+  });
+  test("a real newline and a typed backslash-n read differently outside the JSON", () => {
+    const text = (html: string) => html.replace(/<[^>]+>/g, "");
+    const real = XH.verdict("cargo build\ncargo test", XH.reply("cargo build\ncargo test", {}, T), "");
+    const typed = XH.verdict("cargo build\\ncargo test", XH.reply("cargo build\\ncargo test", {}, T), "");
+    expect(real).toContain('<span class="xh-ctl" role="img" aria-label="newline">⏎</span>');
+    expect(text(real)).toContain("cargo build⏎cargo test");
+    expect(typed).not.toContain("xh-ctl");
+    expect(text(typed)).toContain("cargo build\\ncargo test");
   });
   test("the classifier figure's rewrite agrees with the exchange for every preset", () => {
     for (const p of XH.PRESETS) {

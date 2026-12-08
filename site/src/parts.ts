@@ -83,14 +83,12 @@ export function section(o: {
 }
 
 /** The small tag on a figure: whether it runs, and on what. */
-export type Kind = "live" | "real" | "rch" | "rabs" | "example" | "model" | "measured" | "captured" | "source" | "record";
+export type Kind = "live" | "rch" | "rabs" | "example" | "measured" | "captured" | "source" | "record";
 const KIND: Record<Kind, string> = {
   live: "Interactive",
-  real: "Runs the real classifier",
   rch: "Runs RCH’s Rust in your browser",
   rabs: "Runs RABS’s Rust in your browser",
   example: "Worked example",
-  model: "Live model",
   measured: "Measured",
   captured: "Captured from a real run",
   source: "Numbers from RCH’s source",
@@ -109,9 +107,12 @@ export const seg = (name: string, label: string, options: [value: string, text: 
     .map(([v, text]) => `<button type="button" data-v="${v}" aria-pressed="${v === on}">${esc(text)}</button>`)
     .join("")}</div>`;
 
-/** A slider. Its name comes from the visible label; `aria-valuetext` carries the readout, which scripts keep current. */
+/**
+ * A slider. Its name comes from the visible label; `aria-valuetext` carries the readout, which scripts keep current.
+ * `autocomplete="off"` keeps the browser from restoring an old position on Back, under a readout written for this one.
+ */
 export const range = (name: string, label: string, min: number, max: number, step: number, value: number, shown: string, spoken = shown) =>
-  `<div class="range" data-range="${name}"><span><b id="range-${name}">${esc(label)}</b><output aria-hidden="true">${esc(shown)}</output></span><input type="range" aria-labelledby="range-${name}" aria-valuetext="${esc(spoken)}" min="${min}" max="${max}" step="${step}" value="${value}" style="--p:${((value - min) / (max - min)) * 100}%"></div>`;
+  `<div class="range" data-range="${name}"><span><b id="range-${name}">${esc(label)}</b><output aria-hidden="true">${esc(shown)}</output></span><input type="range" autocomplete="off" aria-labelledby="range-${name}" aria-valuetext="${esc(spoken)}" min="${min}" max="${max}" step="${step}" value="${value}" style="--p:${((value - min) / (max - min)) * 100}%"></div>`;
 
 export const toggle = (name: string, label: string, on = false) =>
   `<button type="button" class="toggle" data-toggle="${name}" aria-pressed="${on}"><i aria-hidden="true"></i>${esc(label)}</button>`;
@@ -127,8 +128,9 @@ export function highlight(src: string, lang = "") {
     [/^"(?:[^"\\\n]|\\.)*"/, "tk-s"],
     [/^'[^'\n]*'/, "tk-s"],
     [/^--?[A-Za-z][\w-]*/, "tk-k"],
-    [/^\b\d+(?:\.\d+)?\b/, "tk-n"],
-    [/^\b(?:true|false|null)\b/, "tk-n"],
+    // A number stands alone: the digits in id_ed25519, worker1, x86_64 or 2.1.37 are part of a name or a version.
+    [/^\d+(?:\.\d+)?(?![\w.])/, "tk-n"],
+    [/^(?:true|false|null)\b/, "tk-n"],
   ];
   const comments = lang !== "json";
   let i = 0;
@@ -140,9 +142,15 @@ export function highlight(src: string, lang = "") {
   outer: while (i < src.length) {
     const rest = src.slice(i);
     const atWordStart = i === 0 || /[\s(=[{,:]/.test(src[i - 1]!);
+    // `rest` starts mid-text, so a match can't see the character before it; this is what \b would have checked. A `-`,
+    // `/` or `.` right after a letter or digit is inside a name, a path or a version (rch-worker-1, /data/2024, v2.1);
+    // after a space, as in `= -1`, it isn't.
+    const before = src[i - 1] ?? "";
+    const afterWord = /\w/.test(before) || (/[-/.]/.test(before) && /\w/.test(src[i - 2] ?? ""));
     for (const [re, cls] of rules) {
       if (cls === "tk-c" && (!comments || !atWordStart)) continue;
       if (cls === "tk-k" && !atWordStart) continue;
+      if (cls === "tk-n" && afterWord) continue;
       const m = rest.match(re);
       if (m) {
         flush();
@@ -160,4 +168,4 @@ export function highlight(src: string, lang = "") {
 
 /** A code block with a copy button. `prompt` marks the lines a reader would type. */
 export const code = (src: string, o: { lang?: string; label?: string; prompt?: boolean } = {}) =>
-  `<div class="code${o.prompt ? " prompt" : ""}"><div class="code-bar" data-pagefind-ignore><span class="code-label">${esc(o.label ?? o.lang ?? "")}</span><button type="button" class="copy" data-copy="${esc(src)}" aria-label="Copy${o.label ? `: ${esc(o.label)}` : ""}">${icon("copy")}<span>Copy</span></button></div><pre tabindex="0"><code${o.lang ? ` data-lang="${o.lang}"` : ""}>${highlight(src, o.lang)}</code></pre></div>`;
+  `<div class="code${o.prompt ? " prompt" : ""}"><div class="code-bar" data-pagefind-ignore><span class="code-label">${esc(o.label ?? o.lang ?? "")}</span><button type="button" class="copy" data-copy="${esc(src)}" aria-label="Copy${o.label ? `: ${esc(o.label)}` : ""}">${icon("copy")}<span>Copy</span></button></div><pre tabindex="0"><code${o.lang ? ` data-lang="${esc(o.lang)}"` : ""}>${highlight(src, o.lang)}</code></pre></div>`;

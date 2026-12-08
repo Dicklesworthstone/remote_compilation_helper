@@ -1,8 +1,16 @@
 {
   // The static build in `out/` (`bun run build`), served as Workers static
-  // assets at rch-tool.com. worker.js runs first: it sends www. to the apex
-  // and gives the classifier's WebAssembly its type; everything else goes
-  // straight to the assets.
+  // assets at rch-tool.com. worker.js runs first: it sends http and www. to
+  // https://rch-tool.com in one hop (with HSTS on https), gives the engine's
+  // WebAssembly its type, lets browsers keep `?v=` files a year, gives pages
+  // an ETag and sends the build's brotli files to browsers that take them;
+  // everything else goes straight to the assets.
+  //
+  // Cloudflare currently re-encodes HTML after the Worker and drops its ETag
+  // (a zone feature that rewrites HTML, such as Email Obfuscation or Automatic
+  // HTTPS Rewrites), so the pages' brotli files and ETag only take effect once
+  // that feature is turned off for the zone. Styles, scripts and wasm get the
+  // build's brotli today.
   "name": "rch-tool",
   "main": "worker.js",
   "compatibility_date": "2026-11-01",
@@ -12,6 +20,11 @@
     { "pattern": "rch-tool.com", "custom_domain": true },
     { "pattern": "www.rch-tool.com", "custom_domain": true },
   ],
+  // `wrangler dev` hands the Worker each local request as if addressed to the
+  // first route's host, rch-tool.com, over this protocol (by default the local
+  // one, http). Over http the Worker would answer every local request with
+  // its 308 to the live site; over https it serves out/.
+  "dev": { "upstream_protocol": "https" },
   "assets": {
     "directory": "./out",
     "binding": "ASSETS",

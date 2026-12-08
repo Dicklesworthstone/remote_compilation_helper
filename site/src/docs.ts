@@ -70,15 +70,24 @@ function lastChanged(file: string) {
   return p.stdout.toString().trim() || "unknown";
 }
 
+/** A link's path in the repository, as GitHub reads it: from the root if it starts with "/", else from `from`'s folder. */
+const inRepo = (path: string, from: string) => normalize(path.startsWith("/") ? path.slice(1) : join(dirname(from), path)).replace(/^\.\//, "");
+
 /** Where a relative link in `from` should go on the site, or on GitHub. */
 export function resolveLink(href: string, from: string) {
   if (/^[a-z]+:/i.test(href) || href.startsWith("#") || href.startsWith("//")) return href;
   const [path, hash] = href.split("#") as [string, string | undefined];
   if (!path) return href;
-  const target = normalize(join(dirname(from), path)).replace(/^\.\//, "");
+  const target = inRepo(path, from);
   const doc = DOCS.find((d) => d.file === target);
   if (doc) return `/docs/${doc.slug}/${hash ? `#${hash}` : ""}`;
   return `${blob(target)}${hash ? `#${hash}` : ""}`;
+}
+
+/** Where a relative image in `from` loads from: the file in the repository, as GitHub serves it raw. */
+export function resolveImage(src: string, from: string) {
+  if (/^[a-z]+:/i.test(src) || src.startsWith("//") || !src) return src;
+  return `${repo}/raw/main/${inRepo(src, from)}`;
 }
 
 export function render(doc: Doc): Rendered {
@@ -121,6 +130,12 @@ export function render(doc: Doc): Rendered {
     t.attrSet("href", href);
     if (/^https?:/.test(href)) t.attrSet("rel", "noopener");
     return link(tokens, i, o, e, self);
+  };
+  const image = md.renderer.rules.image!;
+  md.renderer.rules.image = (tokens, i, o, e, self) => {
+    const t = tokens[i]!;
+    t.attrSet("src", resolveImage(String(t.attrGet("src") ?? ""), doc.file));
+    return image(tokens, i, o, e, self);
   };
   const html = md.render(source(doc));
   return { doc, html, toc, date: lastChanged(doc.file) };

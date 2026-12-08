@@ -69,7 +69,7 @@ export const PRESETS: Preset[] = [
     label: "Format, then build",
     command: "cargo fmt && cargo build",
     extra: {},
-    why: "cargo fmt rewrites files in your checkout, so it stays here and rch says so on stderr. The build after it still goes to a worker.",
+    why: "cargo fmt rewrites files in your checkout, so it stays here, and with `RCH_VISIBILITY=summary` rch says so on stderr. The build after it still goes to a worker.",
     expect: { outcome: "rewrite-ask", runs: "cargo fmt && rch exec -- cargo build", stderr: ["[RCH] local (compound segment not offloadable: 'cargo fmt')"] },
   },
   {
@@ -87,7 +87,7 @@ export const PRESETS: Preset[] = [
     label: "Output into jq",
     command: "cargo build --message-format=json | jq .reason",
     extra: {},
-    why: "jq isn’t one of the pagers rch trusts after a build, so the whole line runs as typed, with a one-line note on stderr.",
+    why: "jq isn’t one of the pagers rch trusts after a build, so the whole line runs as typed; with `RCH_VISIBILITY=summary`, rch adds a one-line note on stderr.",
     expect: { outcome: "allow", runs: "cargo build --message-format=json | jq .reason", stderr: ["[RCH] local (piped command)"] },
   },
   {
@@ -179,8 +179,40 @@ export function insertions(before: string, after: string): [string, boolean][] {
 
 /* ---------- Markup ---------- */
 const esc = (s: string) => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+/** Copy with its `backticked` names set as code. */
+const inline = (s: string) => esc(s).replace(/`([^`]+)`/g, "<code>$1</code>");
 /** One JSON value as highlighted HTML; a string's text is escaped the way JSON writes it. */
 const inner = (s: string) => esc(JSON.stringify(s).slice(1, -1));
+
+/*
+ * The command box sits inside the event's JSON string, and reads as one: a newline the agent's command holds is shown
+ * as \n, as it travels on stdin, and `\n`, `\"` or `\\` typed in it stand for what JSON says they do. What JSON
+ * wouldn't accept (a bare quote, a lone backslash) stands for itself, so typing a command as-is works. A paste is a
+ * command, not JSON, so it goes in as JSON writes it (`fromPaste`).
+ */
+const CONTROL = /[\u0000-\u001f]/g;
+/** Control characters, a newline among them, written as JSON escapes; everything else as it is. */
+export const escapeControls = (s: string) => s.replace(CONTROL, (c) => JSON.stringify(c).slice(1, -1));
+const ESCAPES: Record<string, string> = { b: "\b", f: "\f", n: "\n", r: "\r", t: "\t" };
+/** The command the box holds: its JSON escapes read, anything else as typed. */
+export const fromBox = (s: string) => s.replace(/\\(["\\/bfnrt]|u[0-9a-fA-F]{4})/g, (_, e: string) => (e[0] === "u" ? String.fromCharCode(parseInt(e.slice(1), 16)) : (ESCAPES[e] ?? e)));
+/** A command as the box shows it: as JSON writes it. */
+export const toBox = (s: string) => JSON.stringify(s).slice(1, -1);
+/**
+ * What a paste puts in the box: the pasted command as JSON writes it, so a line continuation's backslash or a
+ * `printf "\n"` means what it did. Text copied out of the box itself (`copied`) is box text already, and goes back as is.
+ */
+export const fromPaste = (text: string, copied = "") => (text === copied ? text : toBox(text));
+/**
+ * A command as a shell holds it, for the views outside the JSON: each control character, a newline among them, is a
+ * glyph set apart from the text, so a real newline never reads like a typed `\n`.
+ */
+const CONTROL_NAME: Record<string, [glyph: string, name: string]> = { "\n": ["⏎", "newline"], "\t": ["⇥", "tab"], "\r": ["␍", "carriage return"] };
+const shell = (s: string) =>
+  esc(s).replace(CONTROL, (c) => {
+    const [glyph, name] = CONTROL_NAME[c] ?? [String.fromCharCode(0x2400 + c.charCodeAt(0)), `control character ${c.charCodeAt(0)}`];
+    return `<span class="xh-ctl" role="img" aria-label="${name}">${glyph}</span>`;
+  });
 function scalar(v: unknown) {
   if (typeof v === "string") return `<span class="tk-s">"${inner(v)}"</span>`;
   return `<span class="tk-n">${esc(String(v))}</span>`;
@@ -219,7 +251,7 @@ export function stdin(command: string, extra: Extra) {
       return {
         cls: "read cmd",
         note: "rch reads",
-        value: `<span class="tk-s xh-q">"<textarea rows="1" cols="${Math.max(6, command.length)}" aria-label="The command the agent runs" spellcheck="false" autocomplete="off" autocapitalize="off" disabled>${esc(command)}</textarea>"</span>`,
+        value: `<span class="tk-s xh-q">"<textarea rows="1" cols="${Math.max(6, toBox(command).length)}" aria-label="The command the agent runs" spellcheck="false" autocomplete="off" autocapitalize="off" disabled>${esc(toBox(command))}</textarea>"</span>`,
       };
     if (p.startsWith("tool_input.")) return { cls: "carry", note: "carried over" };
     return p === "tool_input" ? {} : { cls: "quiet" };
@@ -270,13 +302,20 @@ export function verdict(command: string, r: Reply, why: string) {
         : `<code class="xh-chip">stdout empty</code>`;
   const kind = c?.is_compilation ? `<code class="xh-chip kind">${esc(c.kind ?? "")} · ${c.confidence.toFixed(2)}</code>` : "";
   const diff = sent
-    ? `<p class="xh-was"><span aria-hidden="true">−</span><code>${esc(command)}</code><span class="sr">before</span></p><p class="xh-now"><span aria-hidden="true">+</span><code>${insertions(command, after)
-        .map(([t, ins]) => (ins ? `<ins>${esc(t)}</ins>` : esc(t)))
+    ? `<p class="xh-was"><span aria-hidden="true">−</span><code>${shell(command)}</code><span class="sr">before</span></p><p class="xh-now"><span aria-hidden="true">+</span><code>${insertions(command, after)
+        .map(([t, ins]) => (ins ? `<ins>${esc(t)}</ins>` : shell(t)))
         .join("")}</code><span class="sr">after</span></p>`
-    : `<p class="xh-same"><code>${esc(command) || "&nbsp;"}</code><span>as typed</span></p>`;
-  return `<div class="xh-verdict ${sent ? "is-sent" : "is-local"}"><p class="xh-word">${sent ? "Sent to a worker" : "Runs locally"}</p><p class="xh-chips">${decision}${kind}<span class="xh-reason">${esc(r.reason)}</span></p>${why ? `<p class="xh-why">${esc(why)}</p>` : ""}</div>
+    : `<p class="xh-same"><code>${shell(command) || "&nbsp;"}</code><span>as typed</span></p>`;
+  return `<div class="xh-verdict ${sent ? "is-sent" : "is-local"}"><p class="xh-word">${sent ? "Sent to a worker" : "Runs locally"}</p><p class="xh-chips">${decision}${kind}<span class="xh-reason">${esc(r.reason)}</span></p>${why ? `<p class="xh-why">${inline(why)}</p>` : ""}</div>
 <div class="xh-runs"><p class="micro">Claude Code runs</p>${diff}</div>`;
 }
+
+/** The timing line under the answer; the page is built with it at its widest numbers (diagrams.ts timeLine). */
+export const timingLine = (us: string, n: string, unit = "µs") => `Parsed, classified and answered in your browser in <b class="num">${us} ${unit}</b>, the mean of ${n} runs.`;
+
+/** A mean time given in µs, as at most three digits and a unit, so it is never wider than the "000 µs" held for it. */
+const took = (us: number): [string, string] =>
+  us < 9.95 ? [us.toFixed(1), "µs"] : us < 999.5 ? [String(Math.round(us)), "µs"] : [(us / 1000).toFixed(us < 9950 ? 1 : 0), "ms"];
 
 export const said = (r: Reply, command: string) =>
   r.outcome === "allow" ? `Runs locally as typed: ${r.reason}.` : `Sent to a worker${r.outcome === "rewrite-ask" ? ", your permission rules decide" : ", approved"}: ${runs(command, r)}.`;
@@ -313,13 +352,16 @@ export default async function mount(root: HTMLElement) {
     top.innerHTML = verdict(command, r, preset && command === preset.command ? preset.why : "");
     right.innerHTML = stdout(command, r);
     left.dataset.outcome = r.outcome;
-    time.innerHTML = `Parsed, classified and answered in your browser in <b class="num">${us < 10 ? us.toFixed(1) : Math.round(us)} µs</b>, the mean of ${n.toLocaleString("en-US")} runs.`;
+    const [value, unit] = took(us);
+    time.innerHTML = timingLine(value, n.toLocaleString("en-US"), unit);
     for (const b of buttons) b.setAttribute("aria-pressed", String(b.dataset.preset === preset?.id && command === preset?.command));
     clearTimeout(speak);
     speak = setTimeout(() => (status.textContent = said(r, command)), delay);
   };
   // The command is one line that wraps inside the event; browsers without `field-sizing` get its height from script.
   let input!: HTMLTextAreaElement;
+  /** The last text copied or cut out of the box, which a paste puts back as it was. */
+  let copied = "";
   let queued = 0;
   const sized = CSS.supports("field-sizing", "content");
   const fit = () => {
@@ -333,12 +375,31 @@ export default async function mount(root: HTMLElement) {
     input.disabled = false;
     fit();
     input.addEventListener("keydown", (e) => e.key === "Enter" && e.preventDefault());
+    // A paste goes in as JSON writes it (fromPaste). insertText keeps the box's undo history and sends `input`.
+    const keep = () => (copied = input.value.slice(input.selectionStart, input.selectionEnd));
+    input.addEventListener("copy", keep);
+    input.addEventListener("cut", keep);
+    input.addEventListener("paste", (e) => {
+      const text = e.clipboardData?.getData("text/plain");
+      if (!text) return;
+      e.preventDefault();
+      const put = fromPaste(text, copied);
+      if (!document.execCommand("insertText", false, put)) {
+        input.setRangeText(put, input.selectionStart, input.selectionEnd, "end");
+        input.dispatchEvent(new Event("input"));
+      }
+    });
     input.addEventListener("input", () => {
-      if (/[\r\n]/.test(input.value)) input.value = input.value.replace(/[\r\n]+/g, " ");
+      // A dropped newline stays in the command, shown as the \n it is on stdin; the caret stays where it was.
+      if (/[\u0000-\u001f]/.test(input.value)) {
+        const caret = escapeControls(input.value.slice(0, input.selectionEnd)).length;
+        input.value = escapeControls(input.value);
+        input.setSelectionRange(caret, caret);
+      }
       fit();
       queued ||= requestAnimationFrame(() => {
         queued = 0;
-        answer(input.value, 600);
+        answer(fromBox(input.value), 600);
       });
     });
   };
@@ -361,5 +422,5 @@ export default async function mount(root: HTMLElement) {
   for (const b of buttons) b.disabled = false;
   wire();
   if (root.dataset.command !== undefined) load(root.dataset.command, {});
-  else answer(input.value, 0);
+  else answer(fromBox(input.value), 0);
 }

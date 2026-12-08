@@ -95,6 +95,12 @@ export function render(p: WhyPreset, r: Why) {
 <p class="rw-domain">SHA-256 over key epoch ${ck.key_epoch}, the projection epoch, the action class and the ${ck.components.length} component digests, in the <code>${esc(ck.action_key.domain)}</code> domain.</p>`;
 }
 
+/** The timing line under the answer; the page is built with it at its widest numbers (diagrams.ts timeLine). */
+export const timingLine = (ms: string) => `Both keys and the diff computed in your browser in <b class="num">${ms} ms</b>.`;
+
+/** A time in milliseconds, never wider than the "0.00" the page is built with for anything under ten seconds. */
+const millis = (ms: number) => (ms < 1 ? ms.toFixed(2) : ms < 99.95 ? ms.toFixed(1) : String(Math.round(ms)));
+
 /** One sentence for screen readers. */
 export const said = (p: WhyPreset, r: Why) =>
   r.diff?.hit ? `${p.label}: hit. Same action key.` : `${p.label}: miss. ${r.diff?.causes.map((c) => `${c.code}, ${c.explain}`).join("; ")}.`;
@@ -114,8 +120,7 @@ export default async function mount(root: HTMLElement) {
       r = whyMiss(p);
       n++;
     } while (performance.now() - t0 < 4 && n < 200);
-    const ms = (performance.now() - t0) / n;
-    time.innerHTML = `Both keys and the diff computed in your browser in <b class="num">${ms < 1 ? ms.toFixed(2) : ms.toFixed(1)} ms</b>.`;
+    time.innerHTML = timingLine(millis((performance.now() - t0) / n));
     const wrong = whyDisagrees(p, r);
     if (wrong) console.warn(`rabs-why: ${wrong}`);
     return r;

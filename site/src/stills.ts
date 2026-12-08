@@ -3,21 +3,29 @@
  *
  * - the hero's posters, media/hero.webp (desktop) and media/hero-tall.webp (phone): the live scene's frame, which the
  *   page shows until its canvases have drawn, and to readers without scripts;
- * - share cards, `{id}.jpg` at 1200 × 630 for Open Graph and `{id}-x.jpg` at 1200 × 600 for X, in media/share/. The
- *   designs are in cards.ts.
+ * - share cards, `{id}.jpg` at 1200 × 630 for Open Graph and `{id}-x.jpg` at 1200 × 600 for X, in media/share/, with
+ *   a record of the design each was photographed from (cards.json, which the build's check compares). The designs are
+ *   in cards.ts.
  *
- *   bun run build && bun run stills && bun run build
+ * It photographs from out/ (the stylesheets, the fonts and, for the posters, the home page), so the site is written
+ * first; `bun run build` would stop at its check on a card that is missing or older than its design:
  *
- * Arguments narrow the run: `posters`, `cards`, or card ids (`home docs-rabs`). With none, it makes everything.
+ *   bun src/build.ts && bun run stills cards && bun run build
+ *
+ * Arguments narrow the run: `posters`, `cards`, or card ids (`home docs-rabs`). With none, it makes everything,
+ * posters included, and the posters come out a little different on every run.
  */
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { chromium, type Page } from "playwright-core";
-import { classify, initSync } from "../engine/pkg/classifier.js";
-import { CSS, cards, fit, page as cardPage, SIZES, type Card } from "./cards";
+import type { Card } from "./cards";
 import * as F from "./facts";
 import type { Answer } from "./figures/classifier";
-import { POSTERS } from "./home";
+// The rest load engine/pkg/, which facts.ts has just checked is built.
+const { classify, initSync } = await import("../engine/pkg/classifier.js");
+const { CSS, cards, fit, page: cardPage, SIZES } = await import("./cards");
+const { cardDigest, recordFile } = await import("./card-record");
+const { POSTERS } = await import("./home");
 
 const root = resolve(import.meta.dir, "..");
 const out = join(root, "out");
@@ -46,7 +54,14 @@ const server = Bun.serve({
       if (!k) return new Response("No such card", { status: 404 });
       return new Response(cardPage(k, Number(url.searchParams.get("h"))), { headers: { "content-type": "text/html" } });
     }
-    let path = join(out, decodeURIComponent(url.pathname));
+    // A file in out/; a malformed escape or a path that leaves out/ is not found.
+    let path: string;
+    try {
+      path = resolve(out, `.${decodeURIComponent(url.pathname)}`);
+    } catch {
+      return new Response("Not found", { status: 404 });
+    }
+    if (path !== out && !path.startsWith(out + sep)) return new Response("Not found", { status: 404 });
     if (existsSync(path) && statSync(path).isDirectory()) path = join(path, "index.html");
     if (!existsSync(path)) return new Response("Not found", { status: 404 });
     const headers: Record<string, string> = {};
@@ -141,7 +156,12 @@ try {
   }
 
   /* The home card, the docs library and every docs page. */
-  for (const k of wanted)
+  // What each card was photographed from: kept for the cards not shot this run, dropped for cards that no longer exist.
+  const record: Record<string, string> = {};
+  try {
+    for (const [id, digest] of Object.entries(JSON.parse(readFileSync(recordFile, "utf8")) as Record<string, string>)) if (byId.has(id)) record[id] = digest;
+  } catch {}
+  for (const k of wanted) {
     for (const [name, h] of files(k)) {
       const page = await browser.newPage({ viewport: { width: 1200, height: h }, deviceScaleFactor: 1 });
       page.on("pageerror", (e) => console.error(`stills: ${name}: ${e.message}`));
@@ -150,6 +170,9 @@ try {
       await shoot(page, name, h);
       await page.close();
     }
+    record[k.id] = cardDigest(k);
+    writeFileSync(recordFile, `${JSON.stringify(Object.fromEntries(Object.entries(record).sort()), null, 2)}\n`);
+  }
   if (wanted.length) console.log(`stills: ${wanted.length * 2} share cards in media/share/ (${wanted.length} pages × 1200×630 and 1200×600)`);
 } finally {
   await browser.close();

@@ -30,7 +30,8 @@ export default function mount(root: HTMLElement) {
     if (strip && strip.scrollWidth > strip.clientWidth) {
       const t = tabs[at]!.getBoundingClientRect();
       const s = strip.getBoundingClientRect();
-      if (t.left < s.left || t.right > s.right) strip.scrollBy({ left: t.left - s.left - 12, behavior: "smooth" });
+      const calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
+      if (t.left < s.left || t.right > s.right) strip.scrollBy({ left: t.left - s.left - 12, behavior: calm ? "instant" : "smooth" });
     }
   };
   tabs.forEach((t, i) => {

@@ -5,8 +5,8 @@
 //! `simulate_storm` is RCH's deterministic, virtual-time storm: it drives the real queue contract and
 //! job identities, and models rchd's pool (slots, eligibility, `speed / (1 + recent selections)`
 //! fairness, the bounded FIFO queue and its timeout, fail-open and proof fallback) because rchd is a
-//! binary crate. `check_all_invariants` are the five checks that gate both this simulation in CI
-//! and a real daemon's `rch self-test --load` events.
+//! binary crate. `check_all_invariants` are the five checks rch-common's own storm tests hold this
+//! simulation to.
 
 use serde::Deserialize;
 use serde_json::json;

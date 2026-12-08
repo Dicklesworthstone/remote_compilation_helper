@@ -8,6 +8,7 @@ import * as D from "./diagrams";
 import * as F from "./facts";
 import { blob, escape, install } from "./layout";
 import { chapterClose, chapterOpen, code, copy, figure, icon, range, section, seg, toggle, type Chapter } from "./parts";
+import { rewrite } from "./figures/classifier";
 import { FLOOR_GB, fleet, GB_PER_SLOT, pick, row, score, TERMS, type Weights } from "./figures/selection";
 import * as T from "./figures/trace";
 import { detail, patternList, render as renderTree, tally } from "./figures/transfer";
@@ -126,15 +127,24 @@ function fill(s: string) {
 const wrap = (s: string) => `<div class="wrap">${s}</div>`;
 
 /* ---------- 01 The problem ---------- */
+/** rchd's own queue limit (`default_max_queue_depth`), beside which the storm figure's note sets storm_control's. */
+function rchdQueueDepth() {
+  const m = readFileSync(join(F.repoRoot, "rchd/src/config.rs"), "utf8").match(/fn default_max_queue_depth\(\) -> usize \{\s*(\d+)\s*\}/);
+  if (!m) throw new Error("chapters: rchd/src/config.rs no longer has default_max_queue_depth; update the storm figure's note");
+  return Number(m[1]);
+}
+
 function storm(ask: D.Ask) {
   const S = F.recordedStorm;
+  // storm_control's own queue defaults (StormConfig::new), as its engine reports them.
+  const stormQ = D.stormDefaults();
   return (
     chapterOpen(ch("storm")) +
     section({
       id: "record",
       eyebrow: "On record",
       title: `One repository, *${S.rustc} compilers*.`,
-      kicker: `A committed \`jobs = -1\` met a ${S.threads}-thread host. RCH’s cargo shim now caps every local fallback at ${S.capJobs} jobs.`,
+      kicker: `A committed \`jobs = -1\` met a ${S.threads}-thread host. RCH’s cargo shim now caps every local build it runs at ${S.capJobs} jobs.`,
       more: ["Read it in shim.rs", blob("rch/src/commands/shim.rs")],
       body: figure({
         name: "record",
@@ -143,7 +153,7 @@ function storm(ask: D.Ask) {
         className: "record",
         still: true,
         body: D.incident(),
-        note: `From the notes on shim version 3 in [rch/src/commands/shim.rs](${blob("rch/src/commands/shim.rs")}) and its regression test, \`local_fallbacks_cap_parallelism\`. The cap is read from the shim when this site is built.`,
+        note: `From the notes on shim version 3 in [rch/src/commands/shim.rs](${blob("rch/src/commands/shim.rs")}) and its regression test, \`local_fallbacks_cap_parallelism\`. The shim catches the builds that find it first on \`PATH\`, rch’s own local fallbacks included; \`rch shim install\` sets it up, and the installer does so on a dispatcher. The cap is read from the shim when this site is built.`,
       }),
     }) +
     section({
@@ -158,7 +168,7 @@ function storm(ask: D.Ask) {
         kinds: ["rch", "live"],
         className: "storm-run",
         body: D.stormRun(),
-        note: `Runs [\`simulate_storm\`](${blob("rch-common/src/storm_control.rs")}) and \`check_all_invariants\`, compiled to WebAssembly from rch-common (commit ${F.enginePackages.storm.commit.slice(0, 8)}, ${F.enginePackages.storm.date}). The simulation drives RCH’s real queue contract and job ids through storm_control’s model of rchd’s worker pool: slots, eligibility, \`speed / (1 + recent picks)\` fairness and a bounded queue. Every job takes one second of virtual time.`,
+        note: `Runs [\`simulate_storm\`](${blob("rch-common/src/storm_control.rs")}) and \`check_all_invariants\`, compiled to WebAssembly from rch-common (commit ${F.enginePackages.storm.commit.slice(0, 8)}, ${F.enginePackages.storm.date}). Each job carries a real rch-common job id and queue guidance; the worker pool is storm_control’s model of rchd’s: slots, eligibility, \`speed / (1 + recent picks)\` fairness and a bounded queue, with storm_control’s defaults of ${stormQ.max_queue_depth} waiting for up to ${stormQ.queue_timeout_ms / 1000} s (rchd’s are ${rchdQueueDepth()} and ${D.duration(F.queue.timeout)}). Every job takes one second of virtual time.`,
       }),
     }) +
     section({
@@ -179,7 +189,13 @@ const PRESETS: [group: string, cmds: string[]][] = [
 ];
 export const FIRST_COMMAND = "cargo test --workspace";
 
-function hook(first: string) {
+function hook(first: string, ask: D.Ask) {
+  // Each preset sits under what the real classifier does with it; the build stops if one changes sides.
+  for (const [g, cmds] of PRESETS)
+    for (const c of cmds) {
+      const sent = rewrite(c, ask(c).hook, F.confidenceThreshold) !== null;
+      if (sent !== (g === "Builds")) throw new Error(`chapters: the classifier preset "${c}" ${sent ? "now goes to a worker" : "now stays local"}; move it out of "${g}"`);
+    }
   const presets = PRESETS.map(
     ([g, cmds]) =>
       `<div class="presets"><p class="micro">${g}</p><div>${cmds.map((c) => `<button type="button" class="tag mono" data-cmd="${escape(c)}" aria-pressed="${c === FIRST_COMMAND}">${escape(c)}</button>`).join("")}</div></div>`,
@@ -232,7 +248,7 @@ function fleetChapter() {
   const best = pick(scored);
   const termName: Record<string, string> = { speed: "speed", slots: "free slots × load", health: "health", cache: "cache warmth", network: "latency", priority: "priority" };
   const legend = `<ul class="legend">${TERMS.map((t) => `<li class="t-${t}">${termName[t]}</li>`).join("")}<li class="t-disk">free disk</li><li class="lost">penalty</li></ul>`;
-  const formula = `<p class="formula" aria-label="The balanced score formula"><span class="t-speed">${W.speed}·speed</span> + <span class="t-slots">${W.slots}·free·load</span> + <span class="t-health">${W.health}·health</span> + <span class="t-cache">${W.cache}·cache</span> + <span class="t-network">${W.network}·latency</span> + <span class="t-priority">${W.priority}·priority</span><br>× ${W.halfOpen} if the circuit is half-open, × ${1 - W.preV3} on x86 without AVX2, × (1 − pressure and reliability penalties)<br>+ <span class="t-disk">${W.disk}·free disk</span></p>`;
+  const formula = `<p class="formula"><span class="sr">The balanced score: </span><span class="t-speed">${W.speed}·speed</span> + <span class="t-slots">${W.slots}·free·load</span> + <span class="t-health">${W.health}·health</span> + <span class="t-cache">${W.cache}·cache</span> + <span class="t-network">${W.network}·latency</span> + <span class="t-priority">${W.priority}·priority</span><br>× ${W.halfOpen} if the circuit is half-open, × ${1 - W.preV3} on x86 without AVX2, × (1 − pressure and reliability penalties)<br>+ <span class="t-disk">${W.disk}·free disk</span></p>`;
   return (
     chapterOpen(ch("fleet")) +
     wrap(
@@ -371,10 +387,12 @@ function agents() {
   if (problems.length) fail(`the captured output no longer matches RCH (${problems.join("; ")}); capture it again or update src/figures/trace.ts`);
   const drawn: Record<string, string> = { diagnose: T.diagnose(diagnose), capabilities: T.capabilities(capabilities) };
   const tabs = captured.map((c, i) => `<button type="button" role="tab" id="cap-tab-${c.id}" aria-controls="cap-${c.id}" aria-selected="${i === 0}" tabindex="${i === 0 ? 0 : -1}">${escape(c.command.split(" ").slice(0, 3).join(" ").replace(/"$/, ""))}</button>`).join("");
+  // Panels after the first start hidden, as tabs.ts leaves them, so the figure is its final height from the first paint;
+  // home.css shows them all when scripts don't run.
   const panels = captured
     .map(
-      (c) =>
-        `<div role="tabpanel" id="cap-${c.id}" aria-labelledby="cap-tab-${c.id}"><div class="cap-head"><p class="cmd"><span aria-hidden="true">$ </span>${escape(c.command)}</p><p class="why">${copy(c.note)}</p></div>${drawn[c.id] ?? fail(`no drawing for ${c.id}`)}<details class="cap-raw"><summary>The raw JSON, as printed <small>${c.text.split("\n").length} lines, abridged</small></summary><pre tabindex="0"><code>${highlightJson(c.text)}</code></pre></details></div>`,
+      (c, i) =>
+        `<div role="tabpanel" id="cap-${c.id}" aria-labelledby="cap-tab-${c.id}"${i === 0 ? "" : " hidden"}><div class="cap-head"><p class="cmd"><span aria-hidden="true">$ </span>${escape(c.command)}</p><p class="why">${copy(c.note)}</p></div>${drawn[c.id] ?? fail(`no drawing for ${c.id}`)}<details class="cap-raw"><summary>The raw JSON, as printed <small>${c.text.split("\n").length} lines, abridged</small></summary><pre tabindex="0"><code>${highlightJson(c.text)}</code></pre></details></div>`,
     )
     .join("");
   return (
@@ -428,12 +446,15 @@ function numbers() {
   const toolchain = F.bench.toolchain.replace(/^rustc /, "");
   const gains = shown.map((r) => r.stock.ms / r.rch.ms);
   const coldLo = (Math.floor(Math.min(...gains) * 10) / 10).toFixed(1);
-  const coldHi = (Math.round(Math.max(...gains) * 10) / 10).toFixed(1);
+  // Both ends rounded down, so the range never claims more than was measured.
+  const coldHi = (Math.floor(Math.max(...gains) * 10) / 10).toFixed(1);
+  // One number when both ends round to the same tenth: "1.2×", not "1.2–1.2×".
+  const gain = coldLo === coldHi ? coldLo : `${coldLo}–${coldHi}`;
   // Each cell: how well the tool covers that column (yes, part, no, or nothing to mark), and what it does.
   type Cell = [mark: "y" | "p" | "n" | "", text: string];
   const head = ["What runs elsewhere", "Your build files", "Shared cache", "Languages"];
   const compare: [tool: string, cells: Cell[]][] = [
-    ["RCH", [["y", "The whole command: compile, link, run tests"], ["y", "Unchanged: cargo, make, go, bun"], ["y", "Warm targets per project on every worker, plus RABS: a verified, content-addressed rustc cache"], ["", "Rust, C, C++, Go, Bun tests, TypeScript checks, Nix"]]],
+    ["RCH", [["y", "The whole command: compile, link, run tests"], ["y", "Unchanged: cargo, make, go, bun"], ["p", "Warm per-project targets on each worker; opt-in RABS adds a verified rustc cache"], ["", "Rust, C, C++, Go, Bun tests, TypeScript checks, Nix"]]],
     ["sccache", [["p", "Individual compiler calls, cached and optionally distributed; tests run locally"], ["y", "Unchanged; set as a compiler wrapper"], ["y", "Local disk, S3, Redis and others"], ["", "Rust, C, C++, CUDA"]]],
     ["distcc, icecream", [["p", "C and C++ compile steps; linking stays local"], ["y", "Unchanged; set as CC"], ["n", "None"], ["", "C, C++"]]],
     ["Bazel, Buck2 remote execution", [["y", "Any action, tests included"], ["n", "Rewritten as BUILD or BUCK rules"], ["y", "Built in"], ["", "Anything with rules"]]],
@@ -445,7 +466,7 @@ function numbers() {
     .map(([tool, cells]) => `<tr${tool === "RCH" ? ' class="us"' : ""}><th scope="row">${tool}</th>${cells.map(cell).join("")}</tr>`)
     .join("")}</tbody></table></div>`;
   const saved = Math.round(shown.reduce((t, r) => t + r.stock.ms - r.rch.ms, 0) / 1000);
-  const strip = `<dl class="bench-strip"><div class="lead"><dt>faster wall time than building on the server itself</dt><dd class="num">${coldLo}–${coldHi}×</dd></div><div><dt>fleet-sized builds, ${repos.length} repositories</dt><dd class="num">${shown.length}</dd></div><div><dt>of wall time saved across them</dt><dd class="num">${saved} s</dd></div><div class="key"><dt>Legend</dt><dd><span class="stock">On the server</span><span class="rch">Through rch exec</span></dd></div></dl>`;
+  const strip = `<dl class="bench-strip"><div class="lead"><dt>faster wall time than building on the server itself</dt><dd class="num">${gain}×</dd></div><div><dt>fleet-sized builds, ${repos.length} repositories</dt><dd class="num">${shown.length}</dd></div><div><dt>of wall time saved across them</dt><dd class="num">${saved} s</dd></div><div class="key"><dt>Legend</dt><dd><span class="stock">On the server</span><span class="rch">Through rch exec</span></dd></div></dl>`;
   return (
     chapterOpen(ch("numbers")) +
     wrap(
@@ -520,8 +541,8 @@ function rabsChapter() {
     section({
       id: "rabs-trust",
       eyebrow: "Before the first hit",
-      title: `${D.word(k)[0]!.toUpperCase()}${D.word(k).slice(1)} matching runs *before the first hit*.`,
-      kicker: `A result is served only after ${D.word(k)} independent runs have matched it. Every eligible dependency climbed this ladder through RCH on ${M.when}, each round in a fresh target directory.`,
+      title: `${F.numberWord(k)[0]!.toUpperCase()}${F.numberWord(k).slice(1)} matching runs *before the first hit*.`,
+      kicker: `A result is served only after ${F.numberWord(k)} independent runs have matched it. Every eligible dependency climbed this ladder through RCH on ${M.when}, each round in a fresh target directory.`,
       body: `${figure({
         name: "rabs",
         todo: "Pick what RABS already knows about one rustc call.",
@@ -542,12 +563,16 @@ function rabsChapter() {
       id: "rabs-proven",
       eyebrow: "Proven on real builds",
       title: "Proven on *real builds*.",
-      kicker: `Through RCH on ${M.when}, \`${M.command}\` took every eligible dependency up the ${D.word(k + 2)}-round ladder: execute and commit, verify ${k === 2 ? "twice" : `${D.word(k)} times`}, then serve with rustc skipped.`,
+      kicker: `Through RCH on ${M.when}, \`${M.command}\` took every eligible dependency up the ${F.numberWord(k + 2)}-round ladder: execute and commit, verify ${k === 2 ? "twice" : `${F.numberWord(k)} times`}, then serve with rustc skipped.`,
       more: ["The RABS docs", "/docs/rabs/"],
       body: `${D.rabsProven()}${code(
         `# Each Linux worker needs rabs-wrap and rabsd beside rch-wkr or on its PATH.
 RCH_RABS_WORKER_CACHE=1 rch exec -- cargo check   # one command, through RCH
-cargo rabs --rabs-remote check                     # the same route, started from Cargo
+
+# cargo-rabs comes with install.sh --with-rabs (Linux, GNU).
+cargo rabs --rabs-remote check                     # the same route from Cargo, remote only
+
+# These read the RABS store on the machine they run on.
 rch why miss --prior-key A --current-key B --cas-root DIR   # which inputs changed
 rch rabs gc plan                                   # what a cleanup would reclaim`,
         { lang: "bash", label: "Try it on one command" },
@@ -569,14 +594,22 @@ function installChapter() {
     "Start daemon": "`rchd` tracks the fleet",
     "Install Claude Code hook": "the PreToolUse entry",
   };
+  const unsaid = F.initSteps.filter((s) => !(s in about));
+  if (unsaid.length) throw new Error(`chapters: rch init has steps the install chapter doesn't describe (${unsaid.join(", ")}); add them to its list`);
+  const steps = F.numberWord(F.initSteps.length);
+  // The copy button names what it copies; parts.ts would name it after the label.
+  const label = "macOS or Linux";
+  const command = code(install, { lang: "bash", label, prompt: true });
+  const named = command.replace(`aria-label="Copy: ${label}"`, 'aria-label="Copy the install command"');
+  if (named === command) throw new Error("chapters: the install command's copy button is no longer named after its label; rename it in installChapter");
   return (
     chapterOpen(ch("install")) +
-    wrap(`<div class="install-cmd">${code(install, { lang: "bash", label: "macOS or Linux · x86_64 or arm64", prompt: true })}</div>`) +
+    wrap(`<div class="install-cmd">${named}</div>`) +
     section({
       id: "setup",
       eyebrow: "Then",
       title: "Run *rch init*.",
-      kicker: "Eight steps, then an optional test compilation. It asks before adding workers or deploying to them; `rch init --yes` takes the defaults.",
+      kicker: `${steps[0]!.toUpperCase()}${steps.slice(1)} steps, then an optional test compilation. It asks before adding workers or deploying to them; \`rch init --yes\` takes the defaults.`,
       body: `<div class="panel reveal">${D.initTimeline(about)}</div>${code(`rch doctor                            # health check; --fix repairs what it can
 rch status --workers --jobs           # the fleet right now
 rch diagnose "cargo build --release"  # what would happen, and why`, { lang: "bash", label: "Check it" })}`,
@@ -596,8 +629,8 @@ export function body(firstClassifier: string, testConfidence: number, ask: D.Ask
     conf: testConfidence.toFixed(2),
     threshold: String(F.confidenceThreshold),
     secrets: String(F.secretExcludes.length),
-    queue: F.queue.timeout % 60 === 0 ? `${F.queue.timeout / 60} minutes` : `${F.queue.timeout} seconds`,
+    queue: D.duration(F.queue.timeout),
     attempts: String(F.maxRemoteAttempts),
   });
-  return storm(ask) + hook(firstClassifier) + fleetChapter() + trip() + failopen() + agents() + numbers() + rabsChapter() + installChapter();
+  return storm(ask) + hook(firstClassifier, ask) + fleetChapter() + trip() + failopen() + agents() + numbers() + rabsChapter() + installChapter();
 }

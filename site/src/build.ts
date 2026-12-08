@@ -1,13 +1,18 @@
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { classify, initSync } from "../engine/pkg/classifier.js";
-import { cards } from "./cards";
-import { FIRST_COMMAND } from "./chapters";
-import { DOCS, library, missing, page, render as renderDoc } from "./docs";
+import { brotliCompressSync, constants as zlib } from "node:zlib";
 import * as F from "./facts";
-import { render as renderClassifier, type Answer } from "./figures/classifier";
-import { home, homeNav } from "./home";
-import { origin, shell, type Shell } from "./layout";
+import type { Answer } from "./figures/classifier";
+import type { Shell } from "./layout";
+// The rest load engine/pkg/, which facts.ts has just checked is built: a static import of a package that isn't there
+// would stop Bun before facts.ts could say to run `bun run wasm`.
+const { classify, initSync } = await import("../engine/pkg/classifier.js");
+const { cards } = await import("./cards");
+const { FIRST_COMMAND } = await import("./chapters");
+const { DOCS, library, missing, page, render: renderDoc } = await import("./docs");
+const { render: renderClassifier } = await import("./figures/classifier");
+const { home, homeNav } = await import("./home");
+const { origin, shell } = await import("./layout");
 
 const root = resolve(import.meta.dir, "..");
 const out = join(root, "out");
@@ -19,11 +24,40 @@ function emit(path: string, data: string | Uint8Array) {
   mkdirSync(dirname(dest), { recursive: true });
   writeFileSync(dest, data);
 }
-const hash = (data: string | Uint8Array) => Bun.hash(data).toString(16).padStart(16, "0").slice(0, 10);
+// The first ten hex digits of the SHA-256, which worker.js can check before it lets browsers keep a `?v=` file a year.
+const hash = (data: string | Uint8Array) => new Bun.CryptoHasher("sha256").update(data).digest("hex").slice(0, 10);
+
+/* ---------- Fonts ---------- */
+// Kept a year like every `?v=` file, so their addresses carry their content hash too: in site.css and in each page's
+// preloads, which must name the same address for the preloaded file to be the one the stylesheet uses.
+const fonts = new Map<string, Uint8Array>();
+const licenses = new Map<string, Uint8Array>();
+for (const [font, pkg, file] of [
+  ["inter-latin", "inter", "inter-latin-opsz-normal"],
+  ["mono-latin", "jetbrains-mono", "jetbrains-mono-latin-wght-normal"],
+] as const) {
+  const dir = join(root, "node_modules/@fontsource-variable", pkg);
+  fonts.set(`/fonts/${font}.woff2`, readFileSync(join(dir, "files", `${file}.woff2`)));
+  licenses.set(`/fonts/${pkg}-license.txt`, readFileSync(join(dir, "LICENSE")));
+}
+/** Every font address in a stylesheet or page, with its content hash. */
+function versionFonts(text: string) {
+  return text.replace(/\/fonts\/[\w-]+\.woff2(?=[)"'])/g, (path) => {
+    const bytes = fonts.get(path);
+    if (!bytes) throw new Error(`build: ${path} is not a font the build ships`);
+    return `${path}?v=${hash(bytes)}`;
+  });
+}
+/** A static file as the site serves it: stylesheets name the fonts by their versioned addresses. */
+const served = (file: string) => {
+  const data = readFileSync(join(root, "static", file));
+  return file.endsWith(".css") ? versionFonts(data.toString("utf8")) : data;
+};
+
 const versions = new Map<string, string>();
 /** A static file's address, with its content hash so that a deploy never mixes two versions. */
 function asset(file: string) {
-  if (!versions.has(file)) versions.set(file, `${file}?v=${hash(readFileSync(join(root, "static", file)))}`);
+  if (!versions.has(file)) versions.set(file, `${file}?v=${hash(served(file))}`);
   return versions.get(file)!;
 }
 
@@ -64,19 +98,27 @@ for (const file of bundle.outputs) {
 }
 
 /* ---------- Pages ---------- */
-/** A page's share cards: 1200 × 630 for Open Graph and 1200 × 600 for X, made by `bun run stills`. */
+/**
+ * A page's share cards: 1200 × 630 for Open Graph and 1200 × 600 for X, made by `bun run stills cards`. A page always
+ * names its own; one not photographed yet is listed at the end, and the build's check stops on it (stills needs this
+ * build's out/ to photograph from, so this step still writes the site).
+ */
 const cardAlt = new Map(cards(ask).map((k) => [k.id, k.alt]));
+const unshot = new Set<string>();
 function share(id: string): Shell["share"] {
+  const alt = cardAlt.get(id);
+  if (!alt) throw new Error(`build: cards.ts has no share card for "${id}"`);
   const file = (name: string) => {
     const path = `/media/share/${name}.jpg`;
     const disk = join(root, path);
-    return existsSync(disk) ? `${path}?v=${hash(readFileSync(disk))}` : undefined;
+    if (existsSync(disk)) return `${path}?v=${hash(readFileSync(disk))}`;
+    unshot.add(path);
+    return path;
   };
-  const src = file(id);
-  if (!src) return id === "home" ? { src: "/media/share/home.jpg", alt: cardAlt.get("home")! } : share("home");
-  return { src, wide: file(`${id}-x`), alt: cardAlt.get(id) ?? cardAlt.get("home")! };
+  return { src: file(id), wide: file(`${id}-x`), alt };
 }
-const pageOut = (o: Omit<Shell, "version">) => emit(`${o.path}index.html`, shell({ ...o, version: asset }));
+const render = (o: Shell) => versionFonts(shell(o));
+const pageOut = (o: Omit<Shell, "version">) => emit(`${o.path}index.html`, render({ ...o, version: asset }));
 const js = `<script>document.documentElement.classList.add("js")</script>`;
 
 const factsJson = JSON.stringify({ ...F.clientFacts, engine: { ...F.clientFacts.engine, wasm: wasmPath, packages: enginePackages } });
@@ -93,7 +135,7 @@ pageOut({
   path: "/docs/",
   share: share("docs"),
   title: "Docs",
-  description: "Set up RCH workers, SSH and configuration, keep the fleet healthy, look up every command, and see how the RABS cache verifies every hit.",
+  description: "Set up RCH workers, SSH and configuration, keep the fleet healthy, look up every command, and see how the RABS cache verifies results before it serves them.",
   body: library(),
   head: js,
   solid: true,
@@ -112,19 +154,15 @@ for (const doc of DOCS) {
     solid: true,
   });
 }
-emit("404.html", shell({ path: "/404/", share: share("home"), title: "Page not found", body: missing, head: js, solid: true, version: asset }));
+emit("404.html", render({ path: "/404/", share: share("home"), title: "Page not found", body: missing, head: js, solid: true, version: asset }));
+if (unshot.size) console.warn(`build: ${unshot.size} share card${unshot.size === 1 ? "" : "s"} not photographed yet (${[...unshot].join(", ")}); run \`bun run stills cards\`, then \`bun run build\``);
 
 /* ---------- Files ---------- */
 cpSync(join(root, "static"), out, { recursive: true });
-if (existsSync(join(root, "media"))) cpSync(join(root, "media"), join(out, "media"), { recursive: true });
-for (const [font, pkg, file] of [
-  ["inter-latin", "inter", "inter-latin-opsz-normal"],
-  ["mono-latin", "jetbrains-mono", "jetbrains-mono-latin-wght-normal"],
-] as const) {
-  const dir = join(root, "node_modules/@fontsource-variable", pkg);
-  emit(`fonts/${font}.woff2`, readFileSync(join(dir, "files", `${file}.woff2`)));
-  emit(`fonts/${pkg}-license.txt`, readFileSync(join(dir, "LICENSE")));
-}
+for (const file of readdirSync(join(root, "static"))) if (file.endsWith(".css")) emit(file, served(`/${file}`));
+// stills.ts's record of what each card showed (media/share/cards.json) is for check.ts, not the site.
+if (existsSync(join(root, "media"))) cpSync(join(root, "media"), join(out, "media"), { recursive: true, filter: (src) => !src.endsWith(".json") });
+for (const [path, bytes] of [...fonts, ...licenses]) emit(path, bytes);
 emit(
   "sitemap.xml",
   `<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${["/", "/docs/", ...DOCS.map((d) => `/docs/${d.slug}/`)]
@@ -132,6 +170,14 @@ emit(
     .join("")}</urlset>`,
 );
 emit("robots.txt", `User-agent: *\nAllow: /\nSitemap: ${origin}/sitemap.xml\n`);
-// Read by hosts that take a headers file; everything under these paths has a hash in its name.
-emit("_headers", "/assets/*\n  Cache-Control: public, max-age=31536000, immutable\n/fonts/*\n  Cache-Control: public, max-age=31536000, immutable\n");
+// Read by hosts that take a headers file; everything under /assets/ has a hash in its name. Other files (the fonts
+// among them) are kept a year only at a `?v=` address whose digest worker.js has checked.
+emit("_headers", "/assets/*\n  Cache-Control: public, max-age=31536000, immutable\n");
+// Brotli at its highest level, once here: Cloudflare compresses on the fly at a low level (the home page 46 KB and
+// home.css 34 KB on the wire, against 36 KB and 24 KB this way). worker.js sends these to browsers that take br.
+for (const file of readdirSync(out, { recursive: true, encoding: "utf8" }))
+  if (/\.(html|css|js|wasm|svg)$/.test(file)) {
+    const data = readFileSync(join(out, file));
+    emit(`${file}.br`, brotliCompressSync(data, { params: { [zlib.BROTLI_PARAM_QUALITY]: 11, [zlib.BROTLI_PARAM_SIZE_HINT]: data.length } }));
+  }
 console.log(`Built rch-tool.com for RCH v${F.latest.version}: home, ${DOCS.length} docs pages (${words.toLocaleString("en-US")} words), engine ${F.engine.commit.slice(0, 8)}.`);

@@ -82,6 +82,17 @@ export class World {
         a.t = between(a.rand, MODEL.edit) * a.rand();
       } else if (a.id >= n && a.phase !== "off") this.release(a, "off");
     }
+    // Agents switched off may have held slots: the builds waiting take them, first come first served.
+    this.drain();
+  }
+
+  /** Starts queued builds on free slots in the order they arrived, until the queue or the slots run out. */
+  private drain() {
+    while (this.queue.length) {
+      const next = this.agents[this.queue[0]!]!;
+      if (!this.assign(next)) break;
+      this.queue.shift();
+    }
   }
 
   private release(a: Agent, next: Phase) {
@@ -161,11 +172,7 @@ export class World {
           if (a.t <= 0) {
             this.done++;
             this.release(a, "edit");
-            while (this.queue.length) {
-              const next = this.agents[this.queue[0]!]!;
-              if (!this.assign(next)) break;
-              this.queue.shift();
-            }
+            this.drain();
           }
           break;
       }
@@ -286,8 +293,11 @@ export default function mount(root: HTMLElement) {
   };
 
   /**
-   * Hangs each pin from its point. Runs on a resize only: it measures the pins (their text is fixed in width, so the
-   * size holds between resizes) and leaves out any that would cover a more important one, the copy or the edge.
+   * Hangs each pin from its point and leaves out any that would cover a more important one, the copy or the edge. Runs
+   * on a resize only, so it measures each pin as it is then. The hook pin's size holds: it is as wide as its widest
+   * command. A value pin's text changes between resizes (the CPU pin's percentage; "idle" or "2 of 3" on the worker
+   * pin) by a character or two; each hangs from its point by its right end, so that moves only its left edge, a few
+   * pixels.
    */
   const placePins = () => {
     const g = G!;
@@ -306,18 +316,11 @@ export default function mount(root: HTMLElement) {
       el.dataset.place = p.place;
       el.dataset.align = p.align;
       el.style.setProperty("--stem", `${p.stem.toFixed(1)}px`);
-      const across = p.align === "end" ? "calc(-100% + var(--pa))" : p.align === "start" ? "calc(-1 * var(--pa))" : "-50%";
-      const shift =
-        p.place === "above"
-          ? `${across}, calc(-100% - var(--stem))`
-          : p.place === "below"
-            ? `${across}, var(--stem)`
-            : p.place === "right"
-              ? "var(--stem), -50%"
-              : "calc(-100% - var(--stem)), -50%";
+      const across = p.align === "end" ? "calc(-100% + var(--pa))" : "-50%";
+      const shift = p.place === "above" ? `${across}, calc(-100% - var(--stem))` : p.place === "below" ? `${across}, var(--stem)` : "var(--stem), -50%";
       el.style.transform = `translate3d(${p.x.toFixed(1)}px, ${p.y.toFixed(1)}px, 0) translate(${shift})`;
       const [w, h] = [el.offsetWidth, el.offsetHeight];
-      const x = p.place === "right" ? p.x + p.stem : p.place === "left" ? p.x - p.stem - w : p.align === "end" ? p.x - w + pa : p.align === "start" ? p.x - pa : p.x - w / 2;
+      const x = p.place === "right" ? p.x + p.stem : p.align === "end" ? p.x - w + pa : p.x - w / 2;
       const y = p.place === "above" ? p.y - p.stem - h : p.place === "below" ? p.y + p.stem : p.y - h / 2;
       const box = { x, y, w, h };
       const hit = (r: Rect) => box.x < r.x + r.w && r.x < box.x + box.w && box.y < r.y + r.h && r.y < box.y + box.h;
@@ -484,6 +487,15 @@ export default function mount(root: HTMLElement) {
       announce();
     });
   const shownN = root.querySelector<HTMLOutputElement>("[data-range=agents] output");
+  /** The slider's readout, spoken value and fill, from where the slider actually is. */
+  const sync = () => {
+    if (!slider) return;
+    const n = Number(slider.value);
+    if (shownN) shownN.textContent = String(n);
+    slider.setAttribute("aria-valuetext", plural(n, "agent"));
+    const [lo, hi] = [Number(slider.min), Number(slider.max)];
+    slider.style.setProperty("--p", `${((n - lo) / (hi - lo)) * 100}%`);
+  };
   slider?.addEventListener("input", () => {
     const n = Number(slider.value);
     worlds.on.setActive(n);
@@ -493,10 +505,7 @@ export default function mount(root: HTMLElement) {
       worlds.on.run(40);
       worlds.off.run(40);
     }
-    if (shownN) shownN.textContent = String(n);
-    slider.setAttribute("aria-valuetext", plural(n, "agent"));
-    const [lo, hi] = [Number(slider.min), Number(slider.max)];
-    slider.style.setProperty("--p", `${((n - lo) / (hi - lo)) * 100}%`);
+    sync();
     still();
     announce();
   });
@@ -543,4 +552,8 @@ export default function mount(root: HTMLElement) {
   relayout();
   readouts(true);
   schedule();
+  // The model started from the slider's own position (opening, above), which a browser restoring the page can have
+  // moved from the one the page was built with; the readout follows it. Then the console is ready for use.
+  sync();
+  for (const c of root.querySelectorAll<HTMLButtonElement | HTMLInputElement>(".console button, .console input")) c.disabled = false;
 }

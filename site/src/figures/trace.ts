@@ -168,6 +168,10 @@ export function check(diag: Diagnose, caps: Capabilities, read: (path: string) =
     problems.push("placement.rs no longer documents the queue policies as the trace words them");
   if (!/^Compilation command with confidence [\d.]+ >= threshold [\d.]+$/.test(diag.data.decision.reason) || !read("rch/src/commands/status.rs").includes('"Compilation command with confidence {:.2} >= threshold {:.2}"'))
     problems.push("rch diagnose no longer words its decision this way");
+  // The capture's note names the two codes rch keeps for a build of its own (src/data/captured.ts).
+  const hook = read("rch/src/hook.rs");
+  if (!hook.includes("const EXIT_ARTIFACT_TRANSFER_FAILED: i32 = 102;") || !hook.includes("const EXIT_REMOTE_REQUIRED_REFUSED: i32 = 103;"))
+    problems.push("rch/src/hook.rs no longer exits 102 when outputs don't come back and 103 for a refusal worth retrying");
   const main = read("rch/src/main.rs");
   for (const x of caps.data.exit_codes) {
     if (x === CUT) continue;

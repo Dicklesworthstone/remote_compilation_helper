@@ -32,8 +32,8 @@ type Pt = [number, number];
 export interface PinAt {
   x: number;
   y: number;
-  place: "above" | "below" | "left" | "right";
-  align: "start" | "end" | "center";
+  place: "above" | "below" | "right";
+  align: "end" | "center";
   stem: number;
   hide?: boolean;
 }
@@ -392,6 +392,10 @@ export function paintBase(g: CanvasRenderingContext2D, G: Geometry, remote: bool
   const { W, H, s, machine: M, rack, hub, hubR } = G;
   const u = (v: number) => v * s;
   const px = (v: number, min: number) => `${Math.max(min, u(v)).toFixed(2)}px`;
+  // Shadows are measured in the canvas's own pixels, which the transform doesn't reach: scaled by hand, a shadow is the
+  // same size in the page at every pixel density (as halo() does for its glow).
+  const dpr = g.getTransform().a;
+  const shadow = (v: number) => u(v) * dpr;
   g.clearRect(0, 0, W, H);
 
   /* Light: the fleet glows cool when it has work; the machine's heat is drawn per frame. */
@@ -444,8 +448,8 @@ export function paintBase(g: CanvasRenderingContext2D, G: Geometry, remote: bool
   /* Your machine. */
   g.save();
   g.shadowColor = "rgba(0,0,0,0.7)";
-  g.shadowBlur = u(40);
-  g.shadowOffsetY = u(16);
+  g.shadowBlur = shadow(40);
+  g.shadowOffsetY = shadow(16);
   rr(g, M, u(16));
   const body = g.createLinearGradient(0, M.y, 0, M.y + M.h);
   body.addColorStop(0, "rgba(17,24,41,0.97)");
@@ -456,7 +460,7 @@ export function paintBase(g: CanvasRenderingContext2D, G: Geometry, remote: bool
   if (remote) {
     g.save();
     g.shadowColor = "rgba(92,200,255,0.35)";
-    g.shadowBlur = u(26);
+    g.shadowBlur = shadow(26);
     rr(g, M, u(16));
     g.strokeStyle = "rgba(92,200,255,0.32)";
     g.lineWidth = 1;
@@ -519,7 +523,7 @@ export function paintBase(g: CanvasRenderingContext2D, G: Geometry, remote: bool
   g.fillStyle = hg;
   if (remote) {
     g.shadowColor = "rgba(255,181,71,0.7)";
-    g.shadowBlur = u(26);
+    g.shadowBlur = shadow(26);
   }
   g.fill();
   g.restore();

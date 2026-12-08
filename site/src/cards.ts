@@ -114,15 +114,23 @@ function verify() {
     .join("")}</ol>`;
 }
 
+/** Three commands and what the real classifier makes of each: the art, and the alt text that says the same. */
 function migration(ask: (cmd: string) => Answer) {
-  const cmds = ["cargo build --release", "cargo test 2>&1 | tail -20", "cargo fmt"];
-  return `<ol class="k-rw">${cmds
-    .map((cmd) => {
-      const to = rewrite(cmd, ask(cmd).hook, F.confidenceThreshold);
+  const rows = ["cargo build --release", "cargo test 2>&1 | tail -20", "cargo fmt"].map((cmd) => ({ cmd, to: rewrite(cmd, ask(cmd).hook, F.confidenceThreshold) }));
+  const art = `<ol class="k-rw">${rows
+    .map(({ cmd, to }) => {
       const shown = to ? escape(to).replace("rch exec -- ", "<mark>rch exec --</mark> ") : escape(cmd);
       return `<li class="${to ? "sent" : "kept"}"><p class="from"><span><span class="k-ps">$</span>${escape(cmd)}</span><i>${to ? "→ a worker" : "stays here"}</i></p><code>${shown}</code></li>`;
     })
     .join("")}</ol>`;
+  const list = (xs: string[]) => (xs.length < 2 ? xs.join("") : `${xs.slice(0, -1).join(", ")} and ${xs.at(-1)}`);
+  const sent = rows.filter((r) => r.to).map((r) => r.cmd);
+  const kept = rows.filter((r) => !r.to).map((r) => r.cmd);
+  const said = [
+    sent.length ? `${list(sent)} ${sent.length === 1 ? "goes" : "go"} to a worker with rch exec -- in front` : "",
+    kept.length ? `${list(kept)} ${kept.length === 1 ? "stays" : "stay"} here` : "",
+  ].filter(Boolean);
+  return { art, alt: `Commands an agent runs and what Claude Code runs instead: ${said.join("; ")}.` };
 }
 
 function precedence() {
@@ -190,12 +198,12 @@ function errors() {
     .join("")}</ul><p class="k-hint"><span class="k-ps">$</span>${c("rch error explain RCH-E104")}</p></div>`;
 }
 
-/** The chapter's proof, then the four rounds a dependency climbs before rustc is skipped. */
+/** The chapter's proof, then the rounds a dependency climbs before rustc is skipped. */
 function rabsCache() {
   const M = F.rabs.measured;
   const k = F.rabs.perAction.comparisons;
   const rounds: [h: string, served: boolean][] = [["Execute", false], ...Array.from({ length: k }, (_, i): [string, boolean] => [`Verify${k > 1 ? ` ${i + 1}` : ""}`, false]), ["Serve", true]];
-  return `<p class="k-proof"><b>${M.depCount}/${M.depCount}</b><span>registry dependencies served from the cache, metadata byte-identical to stock Cargo’s</span></p><ol class="k-ladder">${rounds
+  return `<p class="k-proof"><b>${M.depCount}/${M.depCount}</b><span>registry dependencies served from the cache, metadata byte-identical to stock Cargo’s</span></p><ol class="k-ladder" style="--n:${rounds.length}">${rounds
     .map(([h, served], i) => `<li class="${served ? "served" : "ran"}"><span class="r-n">${i + 1}</span><b>${h}</b><small>${served ? "rustc skipped" : "rustc runs"}</small></li>`)
     .join("")}</ol>${term("one command", line("RCH_RABS_WORKER_CACHE=1 rch exec -- cargo check", "k-long"))}`;
 }
@@ -324,19 +332,22 @@ export function cards(ask: (cmd: string) => Answer): Card[] {
   const M = F.rabs.measured;
   const k = F.rabs.perAction.comparisons;
   const codes = catalogSplit();
+  const moving = migration(ask);
+  // A step's name in mid-sentence: only its first letter drops, so "Install Claude Code hook" keeps its product name.
+  const mid = (s: string) => `${s[0]!.toLowerCase()}${s.slice(1)}`;
   const art: Record<string, [accent: string, title: string, art: string, alt: string]> = {
-    quickstart: ["--amber", "Quick *start*", quickstart(), `A terminal: the installer, then rch init with its ${F.initSteps.length} steps checked off, from ${F.initSteps[0]!.toLowerCase()} to ${F.initSteps.at(-1)!.toLowerCase()}, then rch doctor.`],
+    quickstart: ["--amber", "Quick *start*", quickstart(), `A terminal: the installer, then rch init with its ${F.initSteps.length} steps checked off, from ${mid(F.initSteps[0]!)} to ${mid(F.initSteps.at(-1)!)}, then rch doctor.`],
     "worker-infrastructure": ["--teal", "What a *worker* is", workerKit(), "Three worker machines and what each needs: Linux over SSH with a key, rsync and zstd, your projects’ toolchains; 8+ cores and NVMe help."],
     ssh: ["--cool", "SSH *setup*", ssh(), "An ~/.ssh/config entry for rch-worker-1, and the link to it from your machine: ssh, rsync and zstd."],
     workers: ["--cool", "Set up *workers*", workersToml(), "A workers.toml entry, and the slots in use on three workers."],
     verify: ["--ok", "Verify it *works*", verify(), "Four checks, each with its command: the hook is installed (rch hook status), the daemon is up (rch daemon status), workers are healthy (rch status --workers), active builds show up (rch status --jobs)."],
-    migration: ["--amber", "Moving to *RCH*", migration(ask), "Commands an agent runs and what Claude Code runs instead: cargo build --release and cargo test go to a worker with rch exec -- in front; cargo fmt stays here."],
+    migration: ["--amber", "Moving to *RCH*", moving.art, moving.alt],
     config: ["--violet", "*Configuration*", precedence(), "Configuration layers from built-in defaults up to command-line flags; the higher layer wins."],
     "circuit-breaker": ["--no", "Circuit *breaker*", circuit(), `The circuit breaker's three states: closed opens after ${C.failures} failures in a row, open waits ${C.cooldown} seconds, half-open closes after ${C.successes} successes or reopens when its probe fails.`],
     monitoring: ["--teal", "*Monitoring*", monitoring(), `${fleet().length} workers with slots in use, health and latency, and what it works with: Prometheus, OpenTelemetry, webhooks, PagerDuty and Grafana.`],
     troubleshooting: ["--heat", "*Troubleshooting*", errors(), `${codes.total} codes, each with what to do next: ${codes.counts.map((x) => `${x.n} ${x.label}`).join(", ")}; rch error explain looks one up.`],
     reference: ["--violet", "The *reference*", reference(), "Sixteen rch subcommands, from exec, diagnose and admit to cache and hook."],
-    rabs: ["--orchid", "RABS through *RCH*", rabsCache(), `${M.depCount} of ${M.depCount} registry dependencies served from the cache, metadata byte-identical to stock Cargo’s. The ${k + 2} rounds before a first hit: execute, verify ${k === 2 ? "twice" : `${k} times`}, then serve with rustc skipped; turned on with RCH_RABS_WORKER_CACHE=1 rch exec -- cargo check.`],
+    rabs: ["--orchid", "RABS through *RCH*", rabsCache(), `${M.depCount} of ${M.depCount} registry dependencies served from the cache, metadata byte-identical to stock Cargo’s. The ${k + 2} rounds to a first hit: execute, verify ${k === 2 ? "twice" : `${k} times`}, then serve with rustc skipped.`],
     "rabs-trust": ["--orchid", "RABS *trust model*", rabsTrust(), `One trusted fleet with one administrator, and who may do what: a worker offers a result, the coordinator commits it, the store writes it once. The ${F.rabs.workerFrames.length} frames a worker can send: ${F.rabs.workerFrames.join(", ")}.`],
     "rabs-sampling": ["--orchid", "Verification *floors*", rabsSampling(), `With RABS_SPRT_SAMPLING=1, the share of deliveries verified drops ${F.rabs.sprt.floors.map((f) => `${f}%`).join(", ")} as clean comparisons accumulate.`],
   };
@@ -572,7 +583,7 @@ background:radial-gradient(620px 480px at 77% 58%,color-mix(in srgb,var(--acc) 2
 .k-proof{display:flex;align-items:center;gap:20px;margin:0 0 22px}
 .k-proof b{flex:none;font:800 78px/.85 var(--sans);letter-spacing:-.045em;background:linear-gradient(180deg,#fff 20%,var(--orchid));-webkit-background-clip:text;background-clip:text;color:transparent}
 .k-proof span{font:500 19px/1.3 var(--sans);color:var(--soft)}
-.k-ladder{margin:0 0 20px;padding:0;list-style:none;display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
+.k-ladder{margin:0 0 20px;padding:0;list-style:none;display:grid;grid-template-columns:repeat(var(--n),1fr);gap:10px}
 .k-ladder li{display:grid;align-content:start;gap:7px;padding:13px 13px 14px;border:1px solid var(--line-2);border-radius:12px;background:#060912}
 .k-ladder .r-n{font:700 15px/1 var(--mono);color:var(--muted)}
 .k-ladder b{font:700 21px/1.05 var(--sans);color:#fff}

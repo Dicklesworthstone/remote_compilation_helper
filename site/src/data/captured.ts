@@ -48,7 +48,7 @@ export const captured = [
   {
     id: "capabilities",
     command: "rch capabilities --json",
-    note: "One call tells an agent the commands, environment variables, output formats and what each exit code means for its next step. These codes are for rch’s own commands; a build run through `rch exec` exits with the build’s status.",
+    note: "One call tells an agent the commands, environment variables and output formats, and what exit codes 0, 1 and 2 mean for its next step: `rch check` answers 0, 1 or 2 for ready, degraded or not ready. A build through `rch exec` exits with the build’s own status, apart from a few codes rch keeps, such as 102 when its outputs didn’t come back and 103 for a refusal worth retrying.",
     lang: "json",
     text: `{
   "data": {
@@ -57,10 +57,8 @@ export const captured = [
         "agent_action": "Continue; stdout contains the requested data in machine mode." },
       { "code": 1, "meaning": "general error or degraded health",
         "agent_action": "Read stderr or the JSON error/remediation fields; do not retry blindly." },
-      { "code": 100, "meaning": "network or SSH failure",
-        "agent_action": "Run \`rch workers probe --all --json\` and inspect RCH-E1xx errors." },
-      { "code": 101, "meaning": "worker error",
-        "agent_action": "Inspect \`rch workers list --json\` and worker capability mismatches." },
+      { "code": 2, "meaning": "usage error or not ready health check",
+        "agent_action": "Correct the command shape, or run \`rch doctor --json\` when this came from \`rch check\`." },
       …
     ],
     "commands": […], "env_vars": […], "output_formats": […], "recommended_commands": […]

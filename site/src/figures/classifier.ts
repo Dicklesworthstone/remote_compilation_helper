@@ -37,8 +37,13 @@ export function rewrite(cmd: string, h: Classification, threshold: number) {
   if (!h.is_compilation || h.confidence < threshold) return null;
   return h.command_prefix !== null && h.extracted_command !== null
     ? `${h.command_prefix}rch exec -- ${h.extracted_command}`
-    : `rch exec -- ${cmd.trim()}`;
+    : `rch exec -- ${cmd}`;
 }
+
+const timing = (micros: string, runs: string, unit = "µs") => `Decided in <b class="num">${micros} ${unit}</b> in your browser, the mean of ${runs} runs, JSON included.`;
+/** A mean time given in µs, as at most three digits and a unit, so it is never wider than the "000 µs" held for it. */
+const took = (us: number): [string, string] =>
+  us < 9.95 ? [us.toFixed(1), "µs"] : us < 999.5 ? [String(Math.round(us)), "µs"] : [(us / 1000).toFixed(us < 9950 ? 1 : 0), "ms"];
 
 /** The verdict panel, as HTML. */
 export function render(cmd: string, a: Answer, threshold: number, micros?: number, runs = 1) {
@@ -57,11 +62,14 @@ export function render(cmd: string, a: Answer, threshold: number, micros?: numbe
         `<li class="${t.decision}"><span class="mark" aria-hidden="true">${t.decision === "pass" ? "✓" : "✕"}</span><b>${t.tier}</b><span class="name">${TIER[t.name] ?? esc(t.name)}</span><span class="why">${esc(t.reason)}</span><span class="sr">${t.decision === "pass" ? "passed" : "rejected"}</span></li>`,
     )
     .join("");
-  const ran = `<div class="ran"><p class="micro">Claude Code runs</p><pre><code>${esc(to ?? (cmd.trim() || " "))}</code></pre></div>`;
-  const time =
-    micros === undefined
-      ? ""
-      : `<p class="timing">Decided in <b class="num">${micros < 10 ? micros.toFixed(1) : Math.round(micros)} µs</b> in your browser, the mean of ${runs.toLocaleString("en-US")} runs, JSON included.</p>`;
+  const ran = `<div class="ran"><p class="micro">Claude Code runs</p><pre><code>${esc(to ?? (cmd || " "))}</code></pre></div>`;
+  // The timing line is written once the classifier runs in the page. Its room is there from the first paint: the same
+  // words with the widest numbers it prints (three digits and a unit, in monospace; 4 is Inter's widest digit for the
+  // count) lie under it, invisible, so the page doesn't move when the figure starts.
+  const [value, unit] = micros === undefined ? ["", ""] : took(micros);
+  const time = `<p class="timing" data-needs-js><span class="hold" aria-hidden="true">${timing("000", "4,444")}</span><span>${
+    micros === undefined ? "" : timing(value, runs.toLocaleString("en-US"), unit)
+  }</span></p>`;
   return `${verdict}${facts}<ol class="tiers" aria-label="Classifier tiers">${tiers}</ol>${ran}${time}`;
 }
 

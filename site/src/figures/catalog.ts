@@ -216,6 +216,13 @@ export function terminal(e: Explained, mode: "text" | "json", apiVersion: string
   return `<p class="ec-cmd"><span aria-hidden="true">$ </span><code>rch error explain ${c.code}${mode === "json" ? " --json" : ""}</code></p><pre class="ec-out ${nsClass(c.namespace)}" tabindex="0" aria-label="${mode === "json" ? "JSON output" : "Text output"}"><code>${body}</code></pre>`;
 }
 
+/** The timing line under the answer; the page is built with it at its widest numbers (diagrams.ts timeLine). */
+export const timingLine = (us: string, n: string, unit = "µs") => `Looked up and printed by RCH’s own explainer in your browser in <b class="num">${us} ${unit}</b>, the mean of ${n} lookups.`;
+
+/** A mean time given in µs, as at most three digits and a unit, so it is never wider than the "000 µs" held for it. */
+const took = (us: number): [string, string] =>
+  us < 9.95 ? [us.toFixed(1), "µs"] : us < 999.5 ? [String(Math.round(us)), "µs"] : [(us / 1000).toFixed(us < 9950 ? 1 : 0), "ms"];
+
 /** One sentence for screen readers. */
 export const said = (c: Code) => `${c.code}, ${c.name}, ${c.category}. ${c.remediation.length} ${c.remediation.length === 1 ? "step" : "steps"}: ${c.remediation.join(" ")}`;
 
@@ -228,7 +235,10 @@ export default async function mount(root: HTMLElement) {
   const docs: Record<string, string> = JSON.parse(frame.dataset.docs ?? "{}");
   const all = catalog();
   const input = $<HTMLInputElement>("[data-search]");
+  // The drop-down: the listbox holds only the matches; the line under it says what's left out, or why there are none.
   const list = $<HTMLElement>("[data-list]");
+  const box = list.querySelector<HTMLElement>("[role=listbox]")!;
+  const more = list.querySelector<HTMLElement>("[data-more]")!;
   const map = $<HTMLElement>("[data-map]");
   const read = $<HTMLElement>("[data-readout]");
   const cardOut = $<HTMLElement>("[data-card]");
@@ -279,7 +289,8 @@ export default async function mount(root: HTMLElement) {
       el.tabIndex = on ? 0 : -1;
     }
     for (const b of presets) b.setAttribute("aria-pressed", String(b.dataset.preset === c.code));
-    time.innerHTML = `Looked up and printed by RCH’s own explainer in your browser in <b class="num">${us < 10 ? us.toFixed(1) : Math.round(us)} µs</b>, the mean of ${n.toLocaleString("en-US")} lookups.`;
+    const [value, unit] = took(us);
+    time.innerHTML = timingLine(value, n.toLocaleString("en-US"), unit);
     const p = presets.length && PRESETS.find((x) => x.code === c.code);
     if (p) {
       const wrong = disagrees(p, e);
@@ -302,7 +313,7 @@ export default async function mount(root: HTMLElement) {
   // Closed by a pick or by Escape, the list stays closed until the reader types again or presses an arrow.
   let shut = false;
   const open = () => document.activeElement === input && query.trim() !== "" && !shut;
-  const option = (i: number) => list.querySelectorAll<HTMLElement>("[role=option]")[i];
+  const option = (i: number) => box.querySelectorAll<HTMLElement>("[role=option]")[i];
   const LIMIT = 60;
   const paintList = () => {
     const isOpen = open();
@@ -313,18 +324,19 @@ export default async function mount(root: HTMLElement) {
       input.removeAttribute("aria-activedescendant");
       return;
     }
-    list.innerHTML = shown.length
-      ? shown
-          .slice(0, LIMIT)
-          .map((c, i) => `<li role="option" id="ec-o-${c.code}" data-code="${c.code}" class="${nsClass(c.namespace)}" aria-selected="${i === active}"><b>${c.code}</b><span>${esc(c.name)}</span><small>${esc(c.category)}</small></li>`)
-          .join("") + (shown.length > LIMIT ? `<li class="ec-more" role="presentation">and ${shown.length - LIMIT} more: add a word to narrow it</li>` : "")
-      : `<li class="ec-more" role="presentation">No code matches. Try a code such as E104, or a word such as timeout.</li>`;
+    box.innerHTML = shown
+      .slice(0, LIMIT)
+      .map((c, i) => `<li role="option" id="ec-o-${c.code}" data-code="${c.code}" class="${nsClass(c.namespace)}" aria-selected="${i === active}"><b>${c.code}</b><span>${esc(c.name)}</span><small>${esc(c.category)}</small></li>`)
+      .join("");
+    box.hidden = !shown.length;
+    more.textContent = !shown.length ? "No code matches. Try a code such as E104, or a word such as timeout." : shown.length > LIMIT ? `and ${shown.length - LIMIT} more: add a word to narrow it` : "";
+    more.hidden = !more.textContent;
   };
   const move = (to: number) => {
     const n = Math.min(shown.length, LIMIT);
     if (!n) return;
     active = (to + n) % n;
-    list.querySelectorAll("[role=option]").forEach((o, i) => o.setAttribute("aria-selected", String(i === active)));
+    box.querySelectorAll("[role=option]").forEach((o, i) => o.setAttribute("aria-selected", String(i === active)));
     const o = option(active)!;
     input.setAttribute("aria-activedescendant", o.id);
     // Keep the active option in view inside the list without scrolling the page.
@@ -400,11 +412,20 @@ export default async function mount(root: HTMLElement) {
   });
   map.addEventListener("pointerleave", (e) => e.pointerType === "mouse" && caption(undefined));
   // Keyboard focus reads the code out; a tap's focus must not touch the page between press and release.
+  // Focus is followed as it arrives, because an element that has lost it no longer matches :focus-visible.
+  let peeking = false;
   map.addEventListener("focusin", (e) => {
     const el = (e.target as HTMLElement).closest<HTMLElement>(".ec-c");
-    if (el?.matches(":focus-visible")) caption(byCode.get(el.dataset.code!));
+    peeking = !!el?.matches(":focus-visible");
+    if (peeking) caption(byCode.get(el!.dataset.code!));
   });
-  map.addEventListener("focusout", (e) => (e.target as HTMLElement).matches(":focus-visible") && caption(undefined));
+  map.addEventListener("focusout", (e) => {
+    // Moving on to another code captions that one; leaving the codes puts the caption back.
+    if (peeking && !(e.relatedTarget as HTMLElement | null)?.closest?.(".ec-c")) {
+      peeking = false;
+      caption(undefined);
+    }
+  });
   const rove = (set: HTMLButtonElement[], from: HTMLButtonElement, key: string, usable: (b: HTMLButtonElement) => boolean) => {
     const pool = set.filter((b) => b === from || usable(b));
     const at = pool.indexOf(from);
@@ -451,7 +472,10 @@ export default async function mount(root: HTMLElement) {
       return;
     }
     if (t.closest("[data-clear]")) {
+      // The caption is rewritten without the button; a keyboard's focus moves on to the search box, not to the page.
+      const keyboard = read.contains(document.activeElement) && document.activeElement!.matches(":focus-visible");
       clear();
+      if (keyboard) input.focus();
       announce(`All ${all.length} codes.`);
       return;
     }

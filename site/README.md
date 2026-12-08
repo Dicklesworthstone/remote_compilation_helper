@@ -14,7 +14,15 @@ bun run wasm        # engine/pkg/: RCH's code as WebAssembly (classifier, hook, 
 bun run dev         # build, then preview at http://127.0.0.1:8787
 ```
 
-`bun run build` writes the static site to `out/`, indexes the docs with Pagefind, and checks every internal link, anchor, asset and share card.
+`bun run build` writes the static site to `out/`, indexes the docs with Pagefind, and checks every internal link, anchor, asset and share card. It stops when the engine in `engine/pkg/` was built from older RCH source, or from older engine code (`engine/src/`, `Cargo.toml`, `Cargo.lock`, `build.rs`), than the checkout now holds (run `bun run wasm`); `bun run wasm` itself refuses RCH sources with uncommitted changes unless `ALLOW_DIRTY=1`.
+
+The share cards in `media/share/` are not in git, so on a fresh clone `bun run build` stops at its check until they are photographed. Then, and after changing a card's design, photograph them between two builds:
+
+```sh
+bun src/build.ts && bun run stills cards && bun run build
+```
+
+Ask for `cards`: a bare `bun run stills` also re-shoots the hero's posters (`media/hero.webp`, `media/hero-tall.webp`, in git), which come out a little different on every run.
 
 ## Tests
 
@@ -23,11 +31,11 @@ bun run dev         # build, then preview at http://127.0.0.1:8787
 
 ## Share cards
 
-`media/share/` holds two cards for the home page and every docs page: `{id}.jpg` at 1200 × 630 for Open Graph and `{id}-x.jpg` at 1200 × 600 for X. The designs are in `src/cards.ts`: one frame, and art for each page drawn from the same facts and classifier as the site (the init steps, the error catalog, the circuit breaker's settings, real rewrites). `bun run stills` photographs them in Chrome from a local build, after `bun run build`; the home card's art is the running hero figure. It stops if a card's art doesn't fit, and the build's check stops if a card is missing or the wrong size.
+`media/share/` holds two cards for the home page and every docs page: `{id}.jpg` at 1200 × 630 for Open Graph and `{id}-x.jpg` at 1200 × 600 for X. The designs are in `src/cards.ts`: one frame, and art for each page drawn from the same facts and classifier as the site (the init steps, the error catalog, the circuit breaker's settings, real rewrites). `bun run stills cards` photographs them in Chrome from the site in `out/` (written by `bun src/build.ts`), and records the design each was photographed from in `media/share/cards.json`. It stops if a card's art doesn't fit; the build's check stops if a card is missing, the wrong size, or older than its design (`bun run stills <id>…` re-photographs just those). That record covers each card's markup and the cards' own CSS in `src/cards.ts`, not `static/site.css` or `static/home.css`, which the card page also loads for a few classes (`.box`, `.prompt`, `.route`, `.node`, the `.tk-*` code tokens and a few figure parts): after changing those rules, re-photograph the cards yourself with `bun run stills cards`. The same script makes the hero's posters (`bun run stills posters`).
 
 ## Publish
 
-`bun run deploy` rebuilds the engine and the site and publishes `out/` to the Cloudflare Worker in `wrangler.jsonc`, which serves rch-tool.com and redirects www to it.
+`bun run deploy` rebuilds the engine and the site and publishes `out/` to the Cloudflare Worker in `wrangler.jsonc`, which serves rch-tool.com. `worker.js` sends http and www.rch-tool.com to https://rch-tool.com with one 308 redirect and adds HSTS (a year, this host only) to https answers. `wrangler dev` serves `out/` locally through the same Worker: wrangler.jsonc's `dev.upstream_protocol` hands it local requests as https, so they are served rather than redirected to the live site.
 
 ## Layout
 

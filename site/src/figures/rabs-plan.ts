@@ -14,7 +14,7 @@ const detail = (code: string, message: string) => message.replace(new RegExp(`^$
 /** What the live dependency class asks of a call (rabs-key/src/live_dependency.rs), and the code each rule refuses with. */
 const LOADER = ["LD_PRELOAD", "LD_AUDIT", "DYLD_INSERT_LIBRARIES"];
 export const RULES: [rule: string, refuses: (code: string, said: string) => boolean][] = [
-  ["Source from Cargo’s registry or git cache", (c) => c === "LIVE_DEP_NOT_DEPENDENCY_SOURCE"],
+  ["Source from Cargo’s registry, git cache or a vendored directory", (c) => c === "LIVE_DEP_NOT_DEPENDENCY_SOURCE"],
   ["A dependency, not a workspace member", (c, s) => c === "LIVE_DEP_REFUSED_ENV" && s === "CARGO_PRIMARY_PACKAGE"],
   ["No loader injection, such as LD_PRELOAD", (c, s) => c === "LIVE_DEP_REFUSED_ENV" && LOADER.includes(s)],
   ["No procedural macros among its inputs", (c) => c === "LIVE_DEP_PROC_MACRO"],

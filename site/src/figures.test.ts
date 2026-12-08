@@ -1,17 +1,21 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { classify, initSync } from "../engine/pkg/classifier.js";
 import { captured } from "./data/captured";
-import { resolveLink, slugify } from "./docs";
+import { resolveImage, resolveLink, slugify } from "./docs";
+import { highlight } from "./parts";
 import * as F from "./facts";
-import { rewrite, type Answer } from "./figures/classifier";
+import type { Answer } from "./figures/classifier";
 import * as T from "./figures/trace";
-import { fleet, headroom, pick, score, usable, warmth, type Weights } from "./figures/selection";
+import { fleet, pick, score, usable, warmth, type Weights } from "./figures/selection";
 import { layout, TALL } from "./figures/scene";
-import { describe as sceneWords, MODEL, opening, World } from "./figures/storm";
-import { HOOK_COMMANDS } from "./home";
+import mountStorm, { MODEL, World } from "./figures/storm";
 import { fate, patternList, tally, tree } from "./figures/transfer";
+
+// Everything that loads engine/pkg comes after facts.ts, which stops with "run `bun run wasm`" when it isn't built.
+const { classify, initSync } = await import("../engine/pkg/classifier.js");
+const { rewrite } = await import("./figures/classifier");
+const { hero, HOOK_COMMANDS } = await import("./home");
 
 const W = F.weights as Weights;
 
@@ -25,19 +29,22 @@ describe("selection: rchd's balanced score", () => {
     for (let h = 0.1; h < 100; h *= 1.3) expect(warmth(h * 1.3)).toBeLessThanOrEqual(warmth(h));
   });
 
-  test("the sum matches the formula term by term", () => {
-    const bolt = fleet().find((w) => w.name === "bolt")!;
-    const s = score(bolt, false, W);
-    const util = bolt.used / usable(bolt);
-    const expected =
-      W.speed * (bolt.speed / 100) +
-      W.slots * (1 - util) * (1 - util * 0.5) +
-      W.health * 1 +
-      W.cache * warmth(bolt.builtHoursAgo!) +
-      W.network * (1 / (1 + bolt.latencyMs / W.latencyHalfLife)) +
-      W.priority +
-      W.disk * headroom(bolt.freeGb, bolt.totalGb);
-    expect(s.total).toBeCloseTo(expected, 12);
+  // Worked by hand from compute_balanced_score (rchd/src/selection.rs), estimate_warmth and DiskSlotPolicy::headroom,
+  // with the default weights in rch-common/src/types.rs: every input is a literal, so a slip in any term, curve or
+  // penalty in selection.ts gives a different number.
+  test("the score is rchd's formula, worked by hand for three workers", () => {
+    expect(W).toMatchObject({ speed: 0.5, slots: 0.4, health: 0.3, cache: 0.2, network: 0.1, priority: 0.5, disk: 0.2, preV3: 0.5, testBoost: 1.5, testFromBuild: 0.4, latencyHalfLife: 200 });
+    const total = (name: string, test: boolean) => score(fleet().find((w) => w.name === name)!, test, W).total;
+    // bolt, a build: speed 74; 4 of 32 slots used; no failures; built 0.3 h ago (warmth 1); 14 ms; 400 of 500 GB free
+    // (past the comfort line of a quarter of the disk, so headroom 1).
+    expect(total("bolt", false)).toBeCloseTo(0.5 * 0.74 + 0.4 * (28 / 32) * (1 - 0.5 * (4 / 32)) + 0.3 * 1 + 0.2 * 1 + 0.1 / (1 + 14 / 200) + 0.5 + 0.2 * 1, 12);
+    // cinder, a test: speed 81; 36 of 48 used; 2% failures; built 3 h ago and never tested, so warmth 0.8, × 0.4 for
+    // a build's warmth on a test, × 1.5 for a test, capped at 1; 22 ms; 600 of 1,000 GB free.
+    expect(total("cinder", true)).toBeCloseTo(0.5 * 0.81 + 0.4 * (12 / 48) * (1 - 0.5 * (36 / 48)) + 0.3 * 0.98 + 0.2 * Math.min(1, 0.8 * 0.4 * 1.5) + 0.1 / (1 + 22 / 200) + 0.5 + 0.2 * 1, 12);
+    // drift, a build on an x86 CPU without AVX2: 60 of 250 GB free leaves ⌊(60 − 10) ÷ 10⌋ = 5 usable slots, none used;
+    // speed 58; 8% failures; never built here; 160 ms. The penalty halves the score before the disk credit is added,
+    // with headroom (60 − 10) ÷ (62.5 − 10), 62.5 GB being a quarter of the disk.
+    expect(total("drift", false)).toBeCloseTo((0.5 * 0.58 + 0.4 * 1 * 1 + 0.3 * 0.92 + 0.2 * 0 + 0.1 / (1 + 160 / 200) + 0.5) * 0.5 + 0.2 * (50 / 52.5), 12);
   });
 
   test("the warm worker wins until its cache goes cold", () => {
@@ -100,7 +107,7 @@ describe("transfer: default_excludes with rsync's rules", () => {
 });
 
 describe("facts: the shim's recorded storm and its cap", () => {
-  test("the cap every local fallback runs under is read from shim.rs, and is far below the storm", () => {
+  test("the cap the shim puts on the local builds it runs is read from shim.rs, and is far below the storm", () => {
     expect(F.recordedStorm.capJobs).toBeGreaterThan(0);
     expect(F.recordedStorm.capJobs).toBeLessThan(F.recordedStorm.rustc);
     expect(readFileSync(join(F.repoRoot, "rch/src/commands/shim.rs"), "utf8")).toContain(`RCH_LOCAL_MAX_JOBS:-${F.recordedStorm.capJobs}`);
@@ -126,14 +133,43 @@ describe("storm: the hero's queueing sketch", () => {
     expect(onSum / 600).toBeLessThan(0.15);
   });
 
-  test("no worker ever holds more builds than it has slots", () => {
-    const on = new World(true, 24);
-    for (let i = 0; i < 3000; i++) {
-      on.step(0.1);
-      const held = on.slots.flat().filter((s) => s !== null);
-      expect(new Set(held).size).toBe(held.length);
-      for (const w of on.slots) expect(w.length).toBe(MODEL.slots);
+  test("no worker runs more builds than it has slots, and no build waits while a slot is free", () => {
+    // Counted from the builds themselves, each in flight naming its worker, after every change to a run that fills the
+    // fleet, switches off the agents after the first one waiting (their slots must go to it at once), then all back on.
+    const w = new World(true, MODEL.agents);
+    const wrong: string[] = [];
+    let atCapacity = 0;
+    let queued = 0;
+    const check = (when: string) => {
+      const flying = w.agents.filter((a) => a.phase === "up" || a.phase === "remote" || a.phase === "down");
+      const perWorker = Array.from({ length: MODEL.workers }, (_, k) => flying.filter((a) => a.slot?.[0] === k).length);
+      if (flying.some((a) => !a.slot)) wrong.push(`${when}: a build in flight holds no slot`);
+      if (new Set(flying.map((a) => String(a.slot))).size !== flying.length) wrong.push(`${when}: two builds share a slot`);
+      if (flying.some((a) => a.slot && w.slots[a.slot[0]]?.[a.slot[1]] !== a.id)) wrong.push(`${when}: the slot table disagrees with a build`);
+      if (w.agents.some((a) => a.slot && !flying.includes(a))) wrong.push(`${when}: a build not in flight still holds a slot`);
+      if (perWorker.some((n) => n > MODEL.slots)) wrong.push(`${when}: a worker runs ${Math.max(...perWorker)} builds on ${MODEL.slots} slots`);
+      const free = MODEL.workers * MODEL.slots - flying.length;
+      if (w.queue.length && free > 0) wrong.push(`${when}: ${w.queue.length} waiting with ${free} slots free`);
+      if (perWorker.some((n) => n === MODEL.slots)) atCapacity++;
+      if (w.queue.length) queued++;
+    };
+    let switched = -1;
+    for (let i = 0; i < 6000; i++) {
+      const first = w.queue[0];
+      if (switched < 0 && i >= 2000 && first !== undefined && w.agents.some((a) => a.slot && a.id > first)) {
+        w.setActive(first + 1);
+        switched = i;
+        check(`switching to ${first + 1} agents at step ${i}`);
+      }
+      if (switched >= 0 && i === switched + 1000) w.setActive(MODEL.agents);
+      w.step(0.1);
+      check(`step ${i}`);
     }
+    expect(wrong.slice(0, 5)).toEqual([]);
+    // Every rule had something to hold: workers ran full, builds queued, and agents left with a build waiting.
+    expect(atCapacity).toBeGreaterThan(1000);
+    expect(queued).toBeGreaterThan(100);
+    expect(switched).toBeGreaterThanOrEqual(2000);
   });
 
   test("the console's waiting count is reachable: none at the default ten agents, some at the most", () => {
@@ -165,12 +201,138 @@ describe("hero: the scene and its pins", () => {
     expect(sent.slice(0, -1).every((s, i) => s === `rch exec -- ${HOOK_COMMANDS[i]}`)).toBe(true);
   });
 
-  test("the page opens on the state the script starts from", () => {
-    const a = opening(10);
-    const b = opening(10);
-    expect(a.on.cpu).toBe(b.on.cpu);
-    expect(a.on.counts()).toEqual(b.on.counts());
-    expect(sceneWords(a.on, true)).toContain(`local CPU demand ${Math.round(a.on.cpu * 100)} percent`);
+  test("the page opens on the state the script starts from: the client's first render rewrites nothing", () => {
+    // The hero as the build renders it.
+    const html = hero(ask);
+    const read = (re: RegExp) => {
+      const m = html.match(re);
+      if (!m) throw new Error(`the hero has no match for ${re}`);
+      return m[1]!.replaceAll("&quot;", '"').replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
+    };
+    const built = {
+      cpu: read(/<b data-n="cpu">([^<]*)</),
+      other: read(/data-n="other">([^<]*)</),
+      here: read(/<b data-n="here">([^<]*)</),
+      fleet: read(/<b data-n="fleet">([^<]*)</),
+      waiting: read(/<b data-n="waiting">([^<]*)</),
+      bar: read(/data-bar="cpu" style="transform:([^"]*)"/),
+      pinCpu: read(/<b data-v="cpu">([^<]*)</),
+      pinWorker: read(/<b data-v="worker">([^<]*)</),
+      label: read(/<canvas class="live" role="img" aria-label="([^"]*)"/),
+      shown: read(/data-range="agents"><span><b[^>]*>[^<]*<\/b><output[^>]*>([^<]*)</),
+      spoken: read(/data-range="agents">.*?aria-valuetext="([^"]*)"/),
+      fill: read(/data-range="agents">.*?style="--p:([^"]*)"/),
+    };
+    const value = read(/data-range="agents">.*?<input[^>]* value="(\d+)"/);
+    // Until the script mounts, the console's controls do nothing, so they are drawn off.
+    const controls = html.slice(html.indexOf('<div class="console"'), html.indexOf('<p class="console-note"'));
+    const tags = [...controls.matchAll(/<(?:button|input)\b[^>]*>/g)].map((m) => m[0]);
+    expect(tags.length).toBe(4);
+    for (const t of tags) expect(t).toContain(" disabled ");
+
+    // The client, mounted on stand-ins for the elements it reads and writes, in a still page: no layout, no motion.
+    interface El {
+      textContent: string;
+      value: string;
+      min: string;
+      max: string;
+      disabled: boolean;
+      attrs: Record<string, string>;
+      dataset: Record<string, string>;
+      style: { props: Record<string, string>; transform: string; cssText: string; setProperty: (k: string, v: string) => void };
+      parentElement: El | null;
+      kids: Map<string, El>;
+      all: Map<string, El[]>;
+    }
+    function el(attrs: Record<string, string> = {}): El {
+      const kids = new Map<string, El>();
+      const all = new Map<string, El[]>();
+      const e = {
+        textContent: "",
+        value: attrs.value ?? "",
+        min: attrs.min ?? "",
+        max: attrs.max ?? "",
+        disabled: true,
+        attrs: { ...attrs } as Record<string, string>,
+        dataset: {} as Record<string, string>,
+        style: { props: {} as Record<string, string>, transform: "", cssText: "", setProperty: (k: string, v: string) => void (e.style.props[k] = v) },
+        parentElement: null as El | null,
+        setAttribute: (k: string, v: string) => void (e.attrs[k] = v),
+        addEventListener: () => {},
+        getContext: () => ({}),
+        getBoundingClientRect: () => ({ width: 0, height: 0, left: 0, top: 0, right: 0, bottom: 0 }),
+        querySelector: (s: string) => kids.get(s) ?? null,
+        querySelectorAll: (s: string) => all.get(s) ?? [],
+        kids,
+        all,
+      };
+      return e;
+    }
+    const withParent = () => {
+      const x = el();
+      x.parentElement = el();
+      return x;
+    };
+    const root = el();
+    root.dataset.mode = "on";
+    const scene = el();
+    const live = el();
+    scene.kids.set("canvas.base", el()).set("canvas.live", live);
+    const slider = el({ value, min: "1", max: String(MODEL.agents) });
+    const shown = el();
+    const pause = el();
+    const out = { cpu: el(), other: el(), here: el(), fleet: el(), waiting: el(), bar: withParent(), pinCpu: withParent(), pinWorker: el() };
+    root.kids
+      .set(".hero-scene", scene)
+      .set("[data-range=agents] input", slider)
+      .set("[data-range=agents] output", shown)
+      .set("[data-pause]", pause)
+      .set("[data-status]", el())
+      .set("[data-n=cpu]", out.cpu)
+      .set("[data-n=other]", out.other)
+      .set("[data-n=here]", out.here)
+      .set("[data-n=fleet]", out.fleet)
+      .set("[data-n=waiting]", out.waiting)
+      .set("[data-bar=cpu]", out.bar)
+      .set("[data-v=cpu]", out.pinCpu)
+      .set("[data-v=worker]", out.pinWorker);
+    root.all.set(".console button, .console input", [slider, pause]);
+    const page = {
+      document: { hidden: true, documentElement: {}, fonts: { check: () => true }, addEventListener: () => {}, querySelector: () => null },
+      getComputedStyle: () => ({ getPropertyValue: () => "" }),
+      matchMedia: () => ({ matches: true, addEventListener: () => {} }),
+      IntersectionObserver: class { observe() {} },
+      ResizeObserver: class { observe() {} },
+      devicePixelRatio: 1,
+      innerWidth: 1440,
+    };
+    const before = Object.fromEntries(Object.keys(page).map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
+    Object.assign(globalThis, page);
+    try {
+      mountStorm(root as unknown as HTMLElement);
+    } finally {
+      for (const [k, d] of Object.entries(before)) {
+        if (d) Object.defineProperty(globalThis, k, d);
+        else delete (globalThis as Record<string, unknown>)[k];
+      }
+    }
+    expect({
+      cpu: out.cpu.textContent,
+      other: out.other.textContent,
+      here: out.here.textContent,
+      fleet: out.fleet.textContent,
+      waiting: out.waiting.textContent,
+      bar: out.bar.style.transform,
+      pinCpu: out.pinCpu.textContent,
+      pinWorker: out.pinWorker.textContent,
+      label: live.attrs["aria-label"],
+      shown: shown.textContent,
+      spoken: slider.attrs["aria-valuetext"],
+      fill: slider.style.props["--p"],
+    }).toEqual(built);
+    // The page draws neither readout hot; the client agrees. And once mounted, the console works.
+    expect([out.bar.parentElement!.dataset.hot, out.pinCpu.parentElement!.dataset.hot]).toEqual(["false", "false"]);
+    expect([slider.disabled, pause.disabled]).toEqual([false, false]);
   });
 
   test("the composition stays inside the room the copy and console leave it", () => {
@@ -253,15 +415,15 @@ describe("agents: the captured output, drawn", () => {
       expect(t).toContain(s);
     expect(t).toContain("The list goes on in the full output");
   });
-  test("the capabilities capture: four exit codes and what each tells an agent", () => {
+  test("the capabilities capture: rch's own exit codes and what each tells an agent", () => {
     const rows = caps.data.exit_codes.filter((x) => x !== T.CUT);
     expect(rows.map((x) => [x.code, x.meaning])).toEqual([
       [0, "success"],
       [1, "general error or degraded health"],
-      [100, "network or SSH failure"],
-      [101, "worker error"],
+      [2, "usage error or not ready health check"],
     ]);
-    const t = text(T.capabilities(caps));
+    // text() leaves a space where a tag was, so a full stop after a closing </code> is joined back up.
+    const t = text(T.capabilities(caps)).replaceAll(" .", ".");
     // Backticked commands are set as code, so the text reads without the backticks.
     for (const x of rows) expect(t).toContain(`${x.code} ${x.meaning} ${x.agent_action.replaceAll("`", "")}`);
     expect(t).toContain("commands env_vars output_formats recommended_commands");
@@ -277,8 +439,19 @@ describe("agents: the captured output, drawn", () => {
     expect(T.check(renamed, moved, read)).toEqual([
       "rchd no longer writes the reason code slots.too_few",
       "placement.rs has no policy token queue_forever",
-      'rch capabilities no longer means "network trouble" by exit 100',
+      'rch capabilities no longer means "network trouble" by exit 2',
     ]);
+  });
+});
+
+describe("code: the highlighter", () => {
+  const numbers = (src: string, lang = "") => [...highlight(src, lang).matchAll(/<span class="tk-n">([^<]*)<\/span>/g)].map((m) => m[1]);
+  test("digits inside a name, a path or a version aren't numbers; one standing alone is", () => {
+    expect(numbers("Host rch-worker-1\n  HostName 203.0.113.10")).toEqual([]);
+    expect(numbers("rch daemon status >/dev/null 2>&1")).toEqual(["2", "1"]);
+    expect(numbers("cat /data/2024/x && ver 2.1.37 id_ed25519 x86_64")).toEqual([]);
+    expect(numbers("retries = -1\nslots = 16\nok = true", "toml")).toEqual(["1", "16", "true"]);
+    expect(numbers('{ "worker": null, "n": 4 }', "json")).toEqual(["null", "4"]);
   });
 });
 
@@ -293,5 +466,12 @@ describe("docs", () => {
     expect(resolveLink("docs/guides/configuration.md#timeouts", "README.md")).toBe("/docs/config/#timeouts");
     expect(resolveLink("LICENSE", "README.md")).toMatch(/github\.com\/.+\/blob\/main\/LICENSE$/);
     expect(resolveLink("#tldr", "README.md")).toBe("#tldr");
+  });
+  test("a link or image starting with / is from the repository root, as on GitHub", () => {
+    expect(resolveLink("/docs/guides/ssh-setup.md#keys", "docs/rabs-trust-model-v1.md")).toBe("/docs/ssh/#keys");
+    expect(resolveLink("/rch/src/hook.rs", "docs/guides/workers.md")).toMatch(/\/blob\/main\/rch\/src\/hook\.rs$/);
+    expect(resolveImage("images/fleet.png", "docs/guides/workers.md")).toMatch(/github\.com\/.+\/raw\/main\/docs\/guides\/images\/fleet\.png$/);
+    expect(resolveImage("/media/fleet.png", "docs/guides/workers.md")).toMatch(/github\.com\/.+\/raw\/main\/media\/fleet\.png$/);
+    expect(resolveImage("https://img.shields.io/badge/x.svg", "README.md")).toBe("https://img.shields.io/badge/x.svg");
   });
 });

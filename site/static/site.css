@@ -62,9 +62,10 @@ html {
   text-size-adjust: 100%;
   scrollbar-color: rgb(140 156 196 / 0.35) transparent;
 }
+/* Past 1920px the type grows with the screen, from the reader's own default size up to 140% of it. */
 @media (min-width: 1921px) {
   html {
-    font-size: min(0.8334vw, 1.4rem);
+    font-size: clamp(100%, 0.8334vw, 140%);
   }
 }
 @media (prefers-reduced-motion: no-preference) {
@@ -129,8 +130,7 @@ a {
   text-decoration: none;
 }
 button,
-input,
-select {
+input {
   font: inherit;
   color: inherit;
 }
@@ -220,6 +220,16 @@ em.g {
   background: rgb(196 212 255 / 0.08);
   color: var(--text);
   white-space: nowrap;
+}
+/* On the narrowest phones a long command may break at its spaces rather than run off the screen. */
+@media (max-width: 379px) {
+  .lede code,
+  .kicker code,
+  .fig-foot code {
+    white-space: normal;
+    box-decoration-break: clone;
+    -webkit-box-decoration-break: clone;
+  }
 }
 .micro {
   font: 600 0.75rem/1.4 var(--mono);
@@ -370,16 +380,32 @@ kbd {
   inset: 0 0 auto;
   padding-top: env(safe-area-inset-top);
   border-bottom: 1px solid transparent;
-  transition:
-    background-color 0.3s,
-    border-color 0.3s;
+  transition: background-color 0.3s;
+}
+/* The rule under the header, drawn over the (always transparent) border: it fades in by opacity, which the compositor
+   runs, where a border-color transition repainted the header every frame. Fading from `transparent` is the same as
+   fading the colour's opacity. z-index -1 paints it where the border was painted: after the header's background,
+   before its content and the progress bar. */
+.top::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: auto 0 -1px;
+  height: 1px;
+  background: var(--line);
+  opacity: 0;
+  transition: opacity 0.3s;
+  pointer-events: none;
 }
 .scrolled .top,
 .solid .top {
   background: rgb(6 9 17 / 0.92);
-  border-color: var(--line);
   backdrop-filter: blur(16px) saturate(1.3);
   -webkit-backdrop-filter: blur(16px) saturate(1.3);
+}
+.scrolled .top::before,
+.solid .top::before {
+  opacity: 1;
 }
 .bar {
   display: grid;
@@ -402,10 +428,29 @@ kbd {
   letter-spacing: -0.02em;
   color: #fff;
 }
-.brand .mark {
+.brand .mark,
+.brand .run {
   width: 2.3rem;
   height: 1.75rem;
+}
+.brand .mark {
   overflow: visible;
+}
+/* While the page scrolls, site.js draws the moving routes on this canvas over the mark (a canvas update doesn't
+   repaint the page); at rest it hides and the SVG shows them at the same offset. It sits on the mark's top-left corner
+   (an absolute box's static position in a flex row) and is a whole number of CSS pixels wide, so rounding its box to
+   the pixel grid can't stretch its pixels. */
+.brand .run {
+  position: absolute;
+  width: round(up, 2.3rem, 1px);
+  pointer-events: none;
+  visibility: hidden;
+}
+.brand.running .run {
+  visibility: visible;
+}
+.brand.running .route {
+  visibility: hidden;
 }
 .mark .box {
   fill: rgb(255 181 71 / 0.1);
@@ -778,6 +823,10 @@ footer.end::before {
 .code .copy[data-done] {
   color: var(--ok);
 }
+/* Copying takes a script; without one the button would do nothing. */
+html:not(.js) .code .copy {
+  display: none;
+}
 
 /* ---------- Search ---------- */
 dialog.palette {
@@ -915,6 +964,13 @@ mark {
 .card:hover {
   border-color: var(--line-3);
   transform: translateY(-2px);
+}
+/* With reduced motion, a hover lights the border and nothing moves. */
+@media (prefers-reduced-motion: reduce) {
+  .btn:hover,
+  .card:hover {
+    transform: none;
+  }
 }
 .card strong {
   font-size: 1.05rem;
@@ -1263,4 +1319,51 @@ table.compare {
 }
 .nowrap {
   white-space: nowrap;
+}
+
+/* ---------- Forced colours ---------- */
+/* High-contrast modes repaint backgrounds and drop shadows, which is how a pressed or selected control shows itself
+   here; there it shows by an outline in the system's highlight colour (the focus ring takes its place while focused). */
+@media (forced-colors: active) {
+  [aria-pressed="true"]:not(:focus-visible),
+  [aria-selected="true"]:not(:focus-visible) {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+}
+
+/* ---------- Print ---------- */
+/* Paper gets the words: no fixed header, menus, rails or copy buttons, and the headline's gradient words (paper drops
+   the background they are cut from) in their chapter's colour. */
+@media print {
+  .top,
+  .skip,
+  .menu,
+  .rail,
+  .onpage,
+  .inline-toc,
+  .code .copy {
+    display: none;
+  }
+  .d1 em.g {
+    background: none;
+    color: var(--chapter);
+  }
+}
+
+/* ---------- Code as typed ---------- */
+/* The `font` shorthand turns ligatures back on, and the body's feature settings turn on `calt` for whatever inherits
+   them, so every rule above that sets the mono face is listed here, last: JetBrains Mono draws `<=`, `->` or `&&` as
+   typed, never as ≤, → or a joined glyph. home.css keeps its own list. */
+.micro,
+.num,
+kbd,
+.kick,
+.end-ver,
+.code-label,
+.code pre,
+.hit small,
+.crumbs {
+  font-variant-ligatures: none;
+  font-feature-settings: "calt" 0, "liga" 0;
 }
