@@ -1942,6 +1942,12 @@ impl WorkerState {
         total.saturating_sub(used)
     }
 
+    /// Free GiB below which this worker refuses an unmeasured `cargo test`,
+    /// using the same reserve floor as slot derating and admission.
+    pub(crate) fn cold_test_admission_free_gib(&self) -> u64 {
+        self.disk_slot_policy.cold_test_admission_free_gib()
+    }
+
     /// Continuous disk-headroom credit using the same floor as slot admission.
     pub async fn disk_headroom(&self) -> f64 {
         let assessment = self.pressure_assessment.read().await;

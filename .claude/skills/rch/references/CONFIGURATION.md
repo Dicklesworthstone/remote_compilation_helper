@@ -240,9 +240,11 @@ timeout_secs = 300                   # cap on a compilation's queue wait; an --j
 
 [cache_cleanup]
 enabled = true
-interval_secs = 3600
+interval_secs = 3600                 # scheduled sweep. An age-only sweep also runs (at most every 5 min
+                                     # per worker) at or below max(min_free_gb, 25, [selection] min_free_gb
+                                     # + 30) GiB free = 40 by default, where a cold `cargo test` is refused
 max_cache_age_hours = 72
-min_free_gb = 10
+min_free_gb = 10                     # below this, the scheduled sweep also evicts younger idle caches
 idle_threshold_secs = 60
 remote_base = "/data/tmp/rch"
 

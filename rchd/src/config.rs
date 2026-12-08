@@ -329,8 +329,11 @@ pub struct CacheCleanupConfig {
 
     /// Minimum free disk space in GB to maintain.
     /// Scheduled cleanup is more aggressive below this threshold. Early
-    /// age-only cleanup starts at the larger of this value and the live
-    /// scheduler warning floor; it never widens young-cache eviction.
+    /// age-only cleanup starts at the largest of this value, the live
+    /// scheduler warning floor (25 GiB) and the free space an unmeasured
+    /// `cargo test` admission needs (`[selection] min_free_gb` plus its cold
+    /// growth budget: 40 GiB by default), so it runs before the worker starts
+    /// refusing test jobs. It never widens young-cache eviction.
     #[serde(default = "default_min_free_gb")]
     pub min_free_gb: u64,
 

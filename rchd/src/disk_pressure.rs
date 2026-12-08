@@ -416,6 +416,17 @@ impl DiskSlotPolicy {
         let disk_slots = ((free_gb - self.floor_gb).max(0.0) / self.gb_per_slot).floor();
         configured.min(disk_slots as u32)
     }
+
+    /// Free GiB a worker needs to admit an unmeasured narrow `cargo test`:
+    /// this reserve floor plus that command's cold growth budget, the sum
+    /// disk admission charges (40 GiB with default settings). Below it the
+    /// worker refuses ordinary test jobs while still above the warning floor.
+    pub fn cold_test_admission_free_gib(&self) -> u64 {
+        let growth = rch_common::BuildDiskBudget::cold_growth_gib("cargo test").map_or(0, |gib| {
+            rch_common::BuildDiskBudget::growth_budget_gib(f64::from(gib))
+        });
+        (self.floor_gb.ceil() as u64).saturating_add(u64::from(growth))
+    }
 }
 
 /// Policy thresholds for pressure classification.
