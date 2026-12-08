@@ -1589,4 +1589,31 @@ mod tests {
         assert!(prepared.verify(|| false).is_err());
         assert!(prepared.sync(|| false).is_err());
     }
+
+    #[test]
+    fn large_toolchain_sync_uses_filesystem_barrier_and_rejects_mutations() {
+        let source = tempfile::tempdir().unwrap();
+        fs::create_dir(source.path().join("lib")).unwrap();
+        for index in 0..40 {
+            fs::write(
+                source.path().join(format!("lib/file-{index:02}.txt")),
+                format!("payload-{index}\n"),
+            )
+            .unwrap();
+        }
+        let parent = private();
+        let prepared = capture_toolchain(
+            source.path(),
+            &parent.path().join("retained-large"),
+            None,
+            &ToolchainLimits::default(),
+            || false,
+        )
+        .unwrap();
+        prepared.sync(|| false).unwrap();
+        let target = prepared.root().join("lib/file-17.txt");
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&target, b"mutated after capture\n").unwrap();
+        assert!(prepared.sync(|| false).is_err());
+    }
 }

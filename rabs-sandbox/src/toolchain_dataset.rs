@@ -398,7 +398,9 @@ pub fn open_toolchain(
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
-    use rustix::fs::{Advice, CWD, Dir, Mode, OFlags, ResolveFlags, fadvise, openat2, readlinkat};
+    use rustix::fs::{
+        Advice, CWD, Dir, Mode, OFlags, ResolveFlags, fadvise, openat2, readlinkat, syncfs,
+    };
     use sha2::{Digest, Sha256};
     use std::collections::{BTreeMap, VecDeque};
     use std::fs::{self, Metadata, OpenOptions};
@@ -555,22 +557,50 @@ mod linux {
         }
 
         pub(super) fn sync(&self, stopped: &impl Fn() -> bool) -> io::Result<()> {
+            const SYNCFS_ENTRY_THRESHOLD: usize = 32;
+
             self.verify(stopped)?;
-            for (path, entry) in &self.entries {
+            // A real Rust toolchain (especially with rust-src, llvm-tools, or
+            // cross-targets) can hold tens of thousands of entries. Issuing one
+            // fsync(2) per file and directory serializes tens of thousands of
+            // ext4 journal commits (hundreds of seconds on cold adoption). When
+            // every verified entry shares `self.root`'s device, one `syncfs(2)`
+            // flushes the entire backing filesystem with equivalent crash
+            // durability in a single barrier while keeping per-entry `sync_all`
+            // for small trees.
+            let root_device = self.entries.get("").map(|entry| entry.stamp.device);
+            let same_device = root_device.is_some_and(|device| {
+                self.entries
+                    .values()
+                    .all(|entry| entry.stamp.device == device)
+            });
+            let synced_via_syncfs = if self.entries.len() > SYNCFS_ENTRY_THRESHOLD && same_device {
                 checkpoint(stopped)?;
-                if matches!(entry.kind, Kind::File) {
-                    self.open(path, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY)?
-                        .sync_all()?;
+                match syncfs(&self.root) {
+                    Ok(()) => true,
+                    Err(rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP) => false,
+                    Err(error) => return Err(io::Error::from(error)),
                 }
-            }
-            for (path, entry) in self.entries.iter().rev() {
-                checkpoint(stopped)?;
-                if matches!(entry.kind, Kind::Directory) {
-                    if path.is_empty() {
-                        self.root.sync_all()?;
-                    } else {
-                        self.open(path, OFlags::RDONLY | OFlags::DIRECTORY)?
+            } else {
+                false
+            };
+            if !synced_via_syncfs {
+                for (path, entry) in &self.entries {
+                    checkpoint(stopped)?;
+                    if matches!(entry.kind, Kind::File) {
+                        self.open(path, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY)?
                             .sync_all()?;
+                    }
+                }
+                for (path, entry) in self.entries.iter().rev() {
+                    checkpoint(stopped)?;
+                    if matches!(entry.kind, Kind::Directory) {
+                        if path.is_empty() {
+                            self.root.sync_all()?;
+                        } else {
+                            self.open(path, OFlags::RDONLY | OFlags::DIRECTORY)?
+                                .sync_all()?;
+                        }
                     }
                 }
             }
