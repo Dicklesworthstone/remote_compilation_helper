@@ -5735,7 +5735,8 @@ fn closed_workspace_leaf_outputs(
     let delivered = delivered_cargo_outputs(&target, output, NAME, "rlib");
     assert_eq!(delivered.len(), 1, "{output}");
     let mut files = BTreeMap::new();
-    for entry in fs::read_dir(target.join("debug/deps")).unwrap() {
+    let output_dir = delivered[0].parent().unwrap();
+    for entry in fs::read_dir(output_dir).unwrap() {
         let entry = entry.unwrap();
         let name = entry.file_name().into_string().unwrap();
         if !(name.starts_with(&format!("{NAME}-")) || name.starts_with(&format!("lib{NAME}-"))) {
@@ -7118,6 +7119,35 @@ fn warm_committed_metadata_replay(mixed: bool, include_consumer: bool) {
             .is_none()
     );
 
+    // Cargo's legacy shared `debug/deps` places the binary's empty `.rmeta` in
+    // the same search directory that `top` sees on warm rounds, so cold A and
+    // warm A earn distinct action identities. Under Cargo 1.100+ per-unit build
+    // directories (`debug/build/<pkg>/<hash>/out`), the binary's empty `.rmeta`
+    // lives in its own isolated unit directory outside `top`'s `-L dependency`
+    // paths, so cold A and warm A must keep identical keys while the empty
+    // terminal metadata still stays retained and verified across restarts.
+    let consumer_shares_search_dir = include_consumer && {
+        let dir_of = |crate_name: &str| {
+            let prefix = format!("lib{crate_name}-");
+            stock[0]
+                .0
+                .keys()
+                .find(|path| {
+                    path.ends_with(".rmeta")
+                        && Path::new(path)
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| name.starts_with(&prefix))
+                })
+                .and_then(|path| Path::new(path).parent())
+                .unwrap()
+        };
+        let consumer_dir = dir_of(WORKSPACE_METADATA_DAG_CONSUMER);
+        WORKSPACE_DAG_NAMES
+            .iter()
+            .any(|name| dir_of(name) == consumer_dir)
+    };
+
     let (mut worker, environment) = NativeWorker::start(root);
     let mut keys = BTreeMap::new();
     let mut top_keys: [Option<String>; 2] = [None, None];
@@ -7130,19 +7160,17 @@ fn warm_committed_metadata_replay(mixed: bool, include_consumer: bool) {
         .collect::<Vec<_>>();
     let mut request_ids = BTreeSet::new();
     let mut executions = 0;
-    let rounds = if include_consumer { 10 } else { 8 };
+    let rounds = if consumer_shares_search_dir { 10 } else { 8 };
     for number in 1..=rounds {
         let variant = ((number - 1) % 2) as usize;
         let source = if number < 5 { &first } else { &second };
         profile["source_root"] = json!(source);
         write(source, "top-value.txt", variants[variant]);
-        // The first cold library cannot see the binary metadata that Cargo
-        // creates afterwards. That empty file remains a real keyed input in
-        // every warm round, so cold A and warm A earn separate evidence. B is
-        // warm from its first execution. The terminal excludes its own output
-        // but binds that distinct top producer, so it earns separate cold and
-        // warm evidence too. No sample count or serving gate changes.
-        let hit = number > if include_consumer { 7 } else { 6 };
+        // Under shared `debug/deps`, the first cold library cannot see the
+        // binary metadata that Cargo creates afterwards, so cold A and warm A
+        // earn separate evidence. Under per-unit build dirs, both share the
+        // same key and earn hits directly after 3 independent samples each.
+        let hit = number > if consumer_shares_search_dir { 7 } else { 6 };
         let before_journal = hit.then(|| read_bounded(&worker.state.join("requests.json")));
         // run_with_environment starts and joins a distinct coordinator
         // process each time. The private target family is never changed.
@@ -7206,7 +7234,7 @@ fn warm_committed_metadata_replay(mixed: bool, include_consumer: bool) {
         }
         let actual = if hit { &hits } else { &offered };
         let top = actual[WORKSPACE_DAG_NAMES[2]].clone();
-        if include_consumer && number == 1 {
+        if consumer_shares_search_dir && number == 1 {
             cold_top = Some(top.clone());
         } else if let Some(previous) = &top_keys[variant] {
             assert_eq!(
@@ -7216,14 +7244,14 @@ fn warm_committed_metadata_replay(mixed: bool, include_consumer: bool) {
         } else {
             top_keys[variant] = Some(top.clone());
         }
-        if include_consumer && number == 3 {
+        if consumer_shares_search_dir && number == 3 {
             assert_ne!(
                 Some(&top),
                 cold_top.as_ref(),
                 "the binary's empty metadata was dropped from the warm action identity"
             );
         }
-        if number == if include_consumer { 3 } else { 2 } {
+        if number == if consumer_shares_search_dir { 3 } else { 2 } {
             assert_ne!(
                 top_keys[0], top_keys[1],
                 "the source edit must change the consumer key"
@@ -7267,7 +7295,7 @@ fn warm_committed_metadata_replay(mixed: bool, include_consumer: bool) {
                 &keys[*name],
                 if index < 2 {
                     1
-                } else if include_consumer && variant == 0 && number > 1 {
+                } else if consumer_shares_search_dir && variant == 0 && number > 1 {
                     (number / 2).min(3) as usize
                 } else {
                     number.div_ceil(2).min(3) as usize
@@ -7280,7 +7308,7 @@ fn warm_committed_metadata_replay(mixed: bool, include_consumer: bool) {
         }
         if include_consumer {
             let terminal = actual[WORKSPACE_METADATA_DAG_CONSUMER].clone();
-            if number == 1 {
+            if consumer_shares_search_dir && number == 1 {
                 cold_terminal = Some(terminal.clone());
             } else if let Some(previous) = &terminal_keys[variant] {
                 assert_eq!(
@@ -7290,12 +7318,14 @@ fn warm_committed_metadata_replay(mixed: bool, include_consumer: bool) {
             } else {
                 terminal_keys[variant] = Some(terminal.clone());
             }
-            if number == 3 {
+            if consumer_shares_search_dir && number == 3 {
                 assert_ne!(
                     Some(&terminal),
                     cold_terminal.as_ref(),
                     "the terminal lost its distinct cold/warm top producer identity"
                 );
+            }
+            if number == if consumer_shares_search_dir { 3 } else { 2 } {
                 assert_ne!(
                     terminal_keys[0], terminal_keys[1],
                     "the source edit must change the terminal key"
@@ -7312,7 +7342,7 @@ fn warm_committed_metadata_replay(mixed: bool, include_consumer: bool) {
             assert_closed_workspace_leaf_evidence(
                 root,
                 &terminal,
-                if variant == 0 && number > 1 {
+                if consumer_shares_search_dir && variant == 0 && number > 1 {
                     (number / 2).min(3) as usize
                 } else {
                     number.div_ceil(2).min(3) as usize
@@ -7354,8 +7384,18 @@ fn warm_committed_metadata_replay(mixed: bool, include_consumer: bool) {
         }
         assert!(fs::read_dir(root.join("ops")).unwrap().next().is_none());
     }
-    assert_eq!(executions, if include_consumer { 16 } else { 8 });
-    assert_eq!(request_ids.len(), if include_consumer { 7 } else { 6 });
+    assert_eq!(
+        executions,
+        match (include_consumer, consumer_shares_search_dir) {
+            (false, _) => 8,
+            (true, false) => 14,
+            (true, true) => 16,
+        }
+    );
+    assert_eq!(
+        request_ids.len(),
+        if consumer_shares_search_dir { 7 } else { 6 }
+    );
 
     // Every Cargo unit would now be Fresh. Revocation must reject the trusted
     // seed before Cargo can consume those bytes, even without a new wrapper
