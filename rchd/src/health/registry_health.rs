@@ -113,11 +113,40 @@ fn pressure_evidence(result: &CommandResult) -> Option<RegistryStoragePressure> 
     pressure
 }
 
+/// The two refusals rch-wkr gives when another opener holds a reserve lock.
+const RESERVE_BUSY: [&str; 2] = ["recovery lease busy", "reserve initialization busy"];
+
+/// The readiness step refuses a reserve lock held by a concurrent admission,
+/// refill or recovery instead of waiting for it. A reply whose only refusal is
+/// that exact contention says nothing about whether this user can write the
+/// registry, so it must not exclude the worker at once (bd-ntjj7). Any other
+/// reserve, registry or pressure marker keeps the ordinary refusal.
+fn reserve_contention_only(stderr: &str) -> bool {
+    let prefix = format!("{RESERVE_UNSAFE} {REGISTRY}: ");
+    let mut contention = false;
+    for line in stderr.lines() {
+        if line
+            .strip_prefix(&prefix)
+            .is_some_and(|reason| RESERVE_BUSY.contains(&reason))
+        {
+            contention = true;
+        } else if [RESERVE_UNSAFE, REFUSAL, PRESSURE, DEGRADED]
+            .iter()
+            .any(|marker| has_marker(line, marker))
+        {
+            return false;
+        }
+    }
+    contention
+}
+
 pub(super) fn classify_output(result: &CommandResult) -> Result<(), HealthProbeError> {
     let registry_storage_pressure = pressure_evidence(result);
-    let storage_refused = has_marker(&result.stderr, REFUSAL)
-        || has_marker(&result.stderr, PRESSURE)
-        || has_marker(&result.stderr, RESERVE_UNSAFE);
+    let contention = reserve_contention_only(&result.stderr);
+    let storage_refused = !contention
+        && (has_marker(&result.stderr, REFUSAL)
+            || has_marker(&result.stderr, PRESSURE)
+            || has_marker(&result.stderr, RESERVE_UNSAFE));
     let storage_degraded = result.stderr.lines().any(|line| {
         line.strip_prefix(DEGRADED)
             .is_some_and(|suffix| suffix.starts_with(' '))
@@ -133,6 +162,8 @@ pub(super) fn classify_output(result: &CommandResult) -> Result<(), HealthProbeE
         REFUSAL
     } else if storage_degraded {
         DEGRADED
+    } else if contention {
+        "RCH_RECOVERY_RESERVE_BUSY"
     } else {
         "Unexpected response"
     };
@@ -143,7 +174,7 @@ pub(super) fn classify_output(result: &CommandResult) -> Result<(), HealthProbeE
             excerpt(&result.stdout),
             excerpt(&result.stderr),
         ),
-        retryable: false,
+        retryable: contention,
         stage: ProbeStage::Command,
         registry_storage_pressure,
     })
@@ -264,6 +295,68 @@ mod tests {
         ] {
             let error = classify_output(&output(74, "", &stderr)).expect_err("failed probe");
             assert_eq!(error.registry_storage_pressure, None, "{stderr}");
+        }
+    }
+
+    /// bd-ntjj7: rch-wkr refuses a reserve lock held by a concurrent
+    /// admission, refill or recovery instead of waiting. That is contention,
+    /// not unwritable storage: one collision must not exclude the worker.
+    /// Damage, or any other refusal in the same reply, still does.
+    #[test]
+    fn reserve_lock_contention_is_not_a_storage_refusal() {
+        for reason in ["recovery lease busy", "reserve initialization busy"] {
+            let stderr = format!("{RESERVE_UNSAFE} {REGISTRY}: {reason}\n");
+            let error = classify_output(&output(74, "", &stderr)).expect_err("not healthy");
+            assert!(error.retryable, "{reason}");
+            assert_eq!(error.registry_storage_pressure, None);
+            assert!(!error.message.starts_with(REFUSAL), "{}", error.message);
+            let result = HealthCheckResult::from_probe_error(error);
+            assert_eq!(
+                status_after_probe(
+                    WorkerStatus::Healthy,
+                    CircuitState::Closed,
+                    &result,
+                    &HealthConfig::default(),
+                ),
+                WorkerStatus::Degraded,
+                "{reason}"
+            );
+            // Only a successful probe readmits an already excluded worker.
+            assert_eq!(
+                status_after_probe(
+                    WorkerStatus::Unreachable,
+                    CircuitState::Closed,
+                    &result,
+                    &HealthConfig::default(),
+                ),
+                WorkerStatus::Unreachable,
+                "{reason}"
+            );
+        }
+        for stderr in [
+            format!(
+                "{RESERVE_UNSAFE} {REGISTRY}: recovery lease busy\n{RESERVE_UNSAFE} {REGISTRY}: reserve identity or permissions changed\n"
+            ),
+            format!(
+                "{RESERVE_UNSAFE} {REGISTRY}: recovery lease busy\n{REFUSAL} {REGISTRY}: write\n"
+            ),
+            format!("{RESERVE_UNSAFE} /unrelated/registry: recovery lease busy\n"),
+            format!("{RESERVE_UNSAFE} {REGISTRY}: recovery lease busy extra\n"),
+            format!("{RESERVE_UNSAFE} {REGISTRY}: invalid reserve length\n"),
+        ] {
+            let error = classify_output(&output(74, "", &stderr)).expect_err("refused");
+            assert!(error.message.starts_with(REFUSAL), "{stderr}");
+            let result = HealthCheckResult::from_probe_error(error);
+            assert_eq!(
+                status_after_probe(
+                    WorkerStatus::Healthy,
+                    CircuitState::Closed,
+                    &result,
+                    &HealthConfig::default(),
+                ),
+                WorkerStatus::Unreachable,
+                "{stderr}"
+            );
         }
     }
 

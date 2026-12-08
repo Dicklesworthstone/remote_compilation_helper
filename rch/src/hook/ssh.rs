@@ -5152,6 +5152,38 @@ printf 'legacy identity escaped its fence\n' > "$marker"
         );
     }
 
+    /// bd-ntjj7: on a ready reserve, 15 of these 80 concurrent admissions of
+    /// DISJOINT closures were refused with "reserve initialization busy",
+    /// before the registry transaction ever ran. Disjoint grants never
+    /// conflict, so every admission must succeed.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn durable_source_registry_admits_concurrent_disjoint_closures() {
+        let directory = private_tempdir();
+        let registry = directory.path().join("registry");
+        provision_test_recovery_reserve(&registry).await;
+        for round in 0..10 {
+            let outputs = futures::future::join_all((0..8).map(|index| {
+                let roots = vec![
+                    directory
+                        .path()
+                        .join(format!("disjoint-{round}-{index}"))
+                        .display()
+                        .to_string(),
+                ];
+                let registry = registry.clone();
+                async move {
+                    let token = format!("cc{round:02}{index:02}");
+                    test_source_intent(&registry, &roots, &token, "acquire").await
+                }
+            }))
+            .await;
+            for output in outputs {
+                assert!(output.status.success(), "round {round}: {output:?}");
+            }
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn durable_source_registry_does_not_bless_unrelated_corrupt_cancellation() {

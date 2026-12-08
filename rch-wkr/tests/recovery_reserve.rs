@@ -250,6 +250,134 @@ fn an_exclusive_owner_blocks_admission_payloads() {
     assert!(fixture.marker().exists());
 }
 
+fn spawn(command: &str) -> std::process::Child {
+    Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .env("RCH_WKR_BIN", env!("CARGO_BIN_EXE_rch-wkr"))
+        .env_remove("RCH_RECOVERY_RESERVE_FD")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start worker shell")
+}
+
+fn private_directory(fixture: &Fixture) -> std::fs::File {
+    std::fs::File::open(fixture.registry.join(".recovery-v1")).unwrap()
+}
+
+/// bd-ntjj7: every admission, readiness probe and GC opener of a ready
+/// reserve joins it while another opener is loading its header. Only a
+/// creator mid-initialization excludes them.
+#[test]
+fn ready_reserve_admits_while_another_opener_loads_its_header() {
+    use rustix::fs::FlockOperation;
+    let fixture = Fixture::new();
+    let ready = run(&readiness_command(fixture.registry()), b"");
+    assert!(ready.status.success(), "{}", stderr(&ready));
+    let joiner = private_directory(&fixture);
+    rustix::fs::flock(&joiner, FlockOperation::NonBlockingLockShared).unwrap();
+    let admitted = run(
+        &admission_command(fixture.registry(), &fixture.touch_marker()),
+        b"",
+    );
+    assert!(admitted.status.success(), "{}", stderr(&admitted));
+    assert!(fixture.marker().exists());
+    let probe = run(&readiness_command(fixture.registry()), b"");
+    assert!(probe.status.success(), "{}", stderr(&probe));
+    drop(joiner);
+    let creator = private_directory(&fixture);
+    rustix::fs::flock(&creator, FlockOperation::NonBlockingLockExclusive).unwrap();
+    let blocked = fixture
+        .registry
+        .parent()
+        .unwrap()
+        .join("blocked-payload-ran");
+    let refused = run(
+        &admission_command(fixture.registry(), &format!("touch {}", blocked.display())),
+        b"",
+    );
+    assert_eq!(refused.status.code(), Some(74), "{}", stderr(&refused));
+    assert!(stderr(&refused).contains("reserve initialization busy"));
+    assert!(!blocked.exists());
+}
+
+/// bd-ntjj7's measurement as a test: on a ready reserve, 15 of 80 concurrent
+/// admissions (8 at a time) refused each other with "reserve initialization
+/// busy". Bursts of admissions and readiness probes must all join it.
+#[test]
+fn concurrent_admission_and_probe_bursts_on_a_ready_reserve_never_refuse() {
+    let fixture = Fixture::new();
+    let ready = run(&readiness_command(fixture.registry()), b"");
+    assert!(ready.status.success(), "{}", stderr(&ready));
+    for round in 0..5 {
+        let children: Vec<_> = (0..18)
+            .map(|index| {
+                spawn(&if index % 9 == 0 {
+                    readiness_command(fixture.registry())
+                } else {
+                    admission_command(fixture.registry(), "true")
+                })
+            })
+            .collect();
+        for child in children {
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "round {round}: {:?} {}",
+                output.status,
+                stderr(&output)
+            );
+        }
+    }
+}
+
+/// An interrupted first setup (the file-size limit stops readiness after it
+/// created the reserve file, before its header: an EFBIG error, or SIGXFSZ
+/// killing it outright) used to leave a length-0 reserve that refused every
+/// later opener. The next create-mode opener repairs it in place under the
+/// exclusive creation lock; recovery still refuses without its payload.
+#[test]
+fn interrupted_first_setup_is_repaired_by_the_next_opener() {
+    for (signal, next) in [("trap '' XFSZ; ", "admission"), ("", "readiness")] {
+        let fixture = Fixture::new();
+        let interrupted = run(
+            &format!(
+                "{signal}ulimit -f 0; {}",
+                readiness_command(fixture.registry())
+            ),
+            b"",
+        );
+        assert!(!interrupted.status.success(), "{}", stderr(&interrupted));
+        let left = std::fs::metadata(fixture.reserve()).unwrap();
+        assert_eq!(left.len(), 0, "{next}: {}", stderr(&interrupted));
+        let recovery = run(
+            &recovery_command(fixture.registry(), &fixture.touch_marker()),
+            b"",
+        );
+        assert_eq!(recovery.status.code(), Some(74), "{}", stderr(&recovery));
+        assert!(!fixture.marker().exists());
+        let command = if next == "admission" {
+            admission_command(fixture.registry(), &fixture.touch_marker())
+        } else {
+            readiness_command(fixture.registry())
+        };
+        let repaired = run(&command, b"");
+        assert!(repaired.status.success(), "{next}: {}", stderr(&repaired));
+        assert!(
+            stderr(&repaired).contains("RCH_RECOVERY_RESERVE_REPAIRED"),
+            "{}",
+            stderr(&repaired)
+        );
+        assert_eq!(fixture.marker().exists(), next == "admission");
+        let reserve = std::fs::metadata(fixture.reserve()).unwrap();
+        assert_eq!(reserve.ino(), left.ino());
+        assert_eq!(reserve.len(), CAPACITY);
+        assert!(reserve.blocks() * 512 >= CAPACITY, "reserve is sparse");
+    }
+}
+
 #[test]
 fn corrupt_headers_refuse_admission() {
     use std::os::unix::fs::FileExt as _;

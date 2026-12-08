@@ -258,6 +258,23 @@ mod imp {
         error == rustix::io::Errno::WOULDBLOCK || error == rustix::io::Errno::AGAIN
     }
 
+    /// Take the private directory's creation lock in `exclusive` mode without
+    /// waiting and without a conversion: release any mode held first, so two
+    /// upgrading openers can never deadlock. Contention is refused, never awaited.
+    fn lock_creation(directory: &OwnedFd, exclusive: bool) -> Result<(), Failure> {
+        rustix::fs::flock(directory, FlockOperation::Unlock)?;
+        let operation = if exclusive {
+            FlockOperation::NonBlockingLockExclusive
+        } else {
+            FlockOperation::NonBlockingLockShared
+        };
+        match rustix::fs::flock(directory, operation) {
+            Ok(()) => Ok(()),
+            Err(error) if is_busy(error) => Err(unsafe_("reserve initialization busy")),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// The `stat` fields this protocol compares, in portable widths. Device
     /// numbers stay signed: Darwin's `dev_t` is, and the header records them
     /// exactly as the original implementation did.
@@ -417,7 +434,9 @@ mod imp {
         device: i64,
         fd: OwnedFd,
         created: bool,
-        creation_locked: bool,
+        /// The private directory's creation lock while it is held:
+        /// `Some(true)` exclusive, `Some(false)` shared.
+        creation_lock: Option<bool>,
         file_identity: (i64, u64),
         immutable: Value,
         scratch: PathBuf,
@@ -475,21 +494,18 @@ mod imp {
                 let dir = open_directory(parent, name, create, private, uid)?;
                 dirs.push(dir);
             }
-            let mut creation_locked = false;
+            // Every create-mode opener (admission, readiness probe, GC) holds
+            // the private directory's creation lock until its header is
+            // loaded or written. Openers that join an existing reserve share
+            // it, so they never refuse each other (bd-ntjj7). Only an opener
+            // that creates or repairs the file holds it exclusively, from
+            // before the file exists until its header is complete: a
+            // concurrent first health/admission can never take SH on an
+            // empty file and prevent its creator from initializing under EX.
+            let mut creation_lock = None;
             if create {
-                // Serialize first publication before the reserve file exists.
-                // A concurrent first health/admission must not take SH on an
-                // empty file and prevent its creator from initializing under EX.
-                match rustix::fs::flock(
-                    &dirs[PRIVATE_DIR].fd,
-                    FlockOperation::NonBlockingLockExclusive,
-                ) {
-                    Ok(()) => creation_locked = true,
-                    Err(error) if is_busy(error) => {
-                        return Err(unsafe_("reserve initialization busy"));
-                    }
-                    Err(error) => return Err(error.into()),
-                }
+                lock_creation(&dirs[PRIVATE_DIR].fd, false)?;
+                creation_lock = Some(false);
             }
             let scratch = resolved
                 .join(authority_name)
@@ -506,17 +522,28 @@ mod imp {
             let mut created = false;
             let mut fd = None;
             if create {
-                match rustix::fs::openat(
-                    &dirs[PRIVATE_DIR].fd,
-                    FILE,
-                    flags | OFlags::CREATE | OFlags::EXCL,
-                    Mode::from_raw_mode(0o600),
-                ) {
-                    Ok(opened) => {
-                        fd = Some(opened);
-                        created = true;
+                match rustix::fs::openat(&dirs[PRIVATE_DIR].fd, FILE, flags, Mode::empty()) {
+                    Ok(opened) => fd = Some(opened),
+                    Err(rustix::io::Errno::NOENT) => {
+                        // Never convert: release SH, then try EX without
+                        // waiting. A racing first opener refuses as before.
+                        lock_creation(&dirs[PRIVATE_DIR].fd, true)?;
+                        creation_lock = Some(true);
+                        match rustix::fs::openat(
+                            &dirs[PRIVATE_DIR].fd,
+                            FILE,
+                            flags | OFlags::CREATE | OFlags::EXCL,
+                            Mode::from_raw_mode(0o600),
+                        ) {
+                            Ok(opened) => {
+                                fd = Some(opened);
+                                created = true;
+                            }
+                            // Its creator finished before we held EX: join.
+                            Err(rustix::io::Errno::EXIST) => {}
+                            Err(error) => return Err(error.into()),
+                        }
                     }
-                    Err(rustix::io::Errno::EXIST) => {}
                     Err(error) => return Err(error.into()),
                 }
             }
@@ -549,7 +576,7 @@ mod imp {
                 device,
                 fd,
                 created,
-                creation_locked,
+                creation_lock,
                 file_identity,
                 immutable,
                 scratch,
@@ -710,21 +737,85 @@ mod imp {
         }
 
         pub(super) fn initialize(&mut self) -> Result<(), Failure> {
-            if self.created {
+            let mut repair = false;
+            if !self.created
+                && let Err(failure) = self.load()
+            {
+                // Only a create-mode opener repairs, and only what an
+                // interrupted first initialization leaves. Recovery never
+                // creates or repairs a reserve.
+                if self.creation_lock.is_none() || !self.interrupted_initialization()? {
+                    return Err(failure);
+                }
+                // Hold both locks exclusively, then judge again: another
+                // opener may have repaired it after our shared check.
+                lock_creation(&self.dirs[PRIVATE_DIR].fd, true)?;
+                self.creation_lock = Some(true);
+                self.lock(true)?;
+                match self.load() {
+                    Ok(()) => {}
+                    Err(failure) if !self.interrupted_initialization()? => return Err(failure),
+                    Err(_) => repair = true,
+                }
+            }
+            if self.created || repair {
                 self.sequence = 0;
                 self.slot = 1;
+                if repair {
+                    // Same inode, so the immutable identity still holds;
+                    // discard any torn slot bytes before the first header.
+                    rustix::fs::ftruncate(&self.fd, 0)?;
+                }
                 rustix::fs::ftruncate(&self.fd, HEADER)?;
                 self.write(None, None, Some(false))?;
                 self.write(None, None, None)?;
                 rustix::fs::fsync(&self.dirs[PRIVATE_DIR].fd)?;
-            } else {
-                self.load()?;
+                if repair {
+                    eprintln!(
+                        "RCH_RECOVERY_RESERVE_REPAIRED {}: interrupted first initialization",
+                        self.registry
+                    );
+                }
             }
-            if self.creation_locked {
+            if self.creation_lock.take().is_some() {
                 rustix::fs::flock(&self.dirs[PRIVATE_DIR].fd, FlockOperation::Unlock)?;
-                self.creation_locked = false;
             }
             Ok(())
+        }
+
+        /// Whether this reserve is exactly what an interrupted first
+        /// `initialize` leaves: no longer than its header, each slot empty,
+        /// torn, or the unprovisioned initial state, with at most one torn and
+        /// never two complete slots. Such a file never funded bytes and never
+        /// held a generation, claim or provisioning record, so rewriting its
+        /// header loses no evidence. Any other unreadable reserve, including
+        /// every damaged reserve that was ever provisioned, still refuses.
+        fn interrupted_initialization(&self) -> Result<bool, Failure> {
+            self.validate()?;
+            if !u64::try_from(fstat(&self.fd)?.size).is_ok_and(|size| size <= HEADER) {
+                return Ok(false);
+            }
+            let (mut torn, mut initial) = (0, 0);
+            for slot in 0..2u64 {
+                let mut data = pread(&self.fd, SLOT, slot * SLOT)?;
+                while data.last() == Some(&0) {
+                    data.pop();
+                }
+                if data.is_empty() {
+                    continue;
+                }
+                match parse_slot(&data, &self.immutable) {
+                    Err(SlotError::Incomplete) => torn += 1,
+                    Ok((sequence, body))
+                        if (1..=2).contains(&sequence)
+                            && body.get("provisioned") == Some(&Value::Bool(false)) =>
+                    {
+                        initial += 1;
+                    }
+                    _ => return Ok(false),
+                }
+            }
+            Ok(torn <= 1 && initial <= 1)
         }
 
         pub(super) fn free_bytes(&self) -> Result<u64, Failure> {
@@ -1675,6 +1766,160 @@ mod tests {
             joined.initialize().unwrap();
             assert!(joined.full().unwrap());
             assert_eq!(joined.current_epoch(), None);
+        }
+
+        #[test]
+        fn joiners_of_a_published_reserve_never_refuse_each_other() {
+            // bd-ntjj7: every admission, readiness probe and GC opens in
+            // create mode. Two of them between open and header load must
+            // both join a published reserve instead of refusing as "busy".
+            let fixture = fixture();
+            drop(provisioned(&fixture.registry));
+            let mut first = open(&fixture.registry, true, 0).unwrap();
+            let mut second = open(&fixture.registry, true, 0).unwrap();
+            for reserve in [&mut first, &mut second] {
+                reserve.lock(false).unwrap();
+            }
+            for reserve in [&mut first, &mut second] {
+                reserve.initialize().unwrap();
+                assert!(reserve.ready().unwrap());
+            }
+            // A first initializer still excludes every other opener until
+            // its header is complete.
+            let fresh = fixture.registry.parent().unwrap().join("fresh");
+            let _creating = open(&fresh, true, 0).unwrap();
+            assert_eq!(
+                message(open(&fresh, true, 0).err().unwrap()),
+                "reserve initialization busy"
+            );
+        }
+
+        /// Leave a state an interrupted first `initialize` leaves behind.
+        fn interrupt_first_initialization(registry: &Path, state: &str) {
+            use std::os::unix::fs::FileExt as _;
+            let mut creating = open(registry, true, 0).unwrap();
+            creating.lock(true).unwrap();
+            if state != "created" {
+                creating.initialize().unwrap();
+            }
+            drop(creating);
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(reserve_file(registry))
+                .unwrap();
+            let torn = b"{\"body\":{\"claim\":null,\"epo";
+            match state {
+                // Killed after creating the file, before sizing it.
+                "created" => {}
+                // Sized, but no header slot written yet.
+                "sized" => {
+                    file.set_len(0).unwrap();
+                    file.set_len(4096).unwrap();
+                }
+                // First slot durable, second never written.
+                "first-slot" => {
+                    file.write_at(&[0; 2048], 2048).unwrap();
+                }
+                // First slot durable, second write torn.
+                "second-torn" => {
+                    file.write_at(&[0; 2048], 2048).unwrap();
+                    file.write_at(torn, 2048).unwrap();
+                }
+                // First slot write torn.
+                "first-torn" => {
+                    file.set_len(0).unwrap();
+                    file.set_len(4096).unwrap();
+                    file.write_at(torn, 0).unwrap();
+                }
+                _ => unreachable!("{state}"),
+            }
+        }
+
+        #[test]
+        fn interrupted_first_initialization_is_repaired_by_an_exclusive_creator() {
+            use std::os::unix::fs::MetadataExt as _;
+            for state in [
+                "created",
+                "sized",
+                "first-slot",
+                "second-torn",
+                "first-torn",
+            ] {
+                let fixture = fixture();
+                interrupt_first_initialization(&fixture.registry, state);
+                let path = reserve_file(&fixture.registry);
+                let before = std::fs::read(&path).unwrap();
+                let inode = std::fs::metadata(&path).unwrap().ino();
+                // Recovery (create=false) never creates or repairs a reserve.
+                let mut recovering = open(&fixture.registry, false, 0).unwrap();
+                recovering.lock(false).unwrap();
+                assert!(recovering.initialize().is_err(), "{state}");
+                drop(recovering);
+                // A joiner between open and header load shares the creation
+                // lock, so a concurrent repair refuses rather than rewrite a
+                // header that joiner is judging.
+                let joiner = open(&fixture.registry, true, 0).unwrap();
+                let mut repairing = open(&fixture.registry, true, 0).unwrap();
+                repairing.lock(false).unwrap();
+                assert_eq!(
+                    message(repairing.initialize().unwrap_err()),
+                    "reserve initialization busy",
+                    "{state}"
+                );
+                assert_eq!(std::fs::read(&path).unwrap(), before, "{state}");
+                drop((joiner, repairing));
+                // Alone, the next create-mode opener repairs it in place.
+                let mut repaired = open(&fixture.registry, true, 0).unwrap();
+                repaired.lock(false).unwrap();
+                repaired.initialize().unwrap();
+                assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode, "{state}");
+                assert!(!repaired.ready().unwrap(), "{state}");
+                repaired.lock(true).unwrap();
+                repaired.load().unwrap();
+                repaired.replenish().unwrap();
+                assert!(repaired.ready().unwrap(), "{state}");
+            }
+        }
+
+        #[test]
+        fn damaged_reserves_that_held_funded_state_are_never_rewritten() {
+            use std::os::unix::fs::FileExt as _;
+            let torn = b"{\"body\":{\"claim\":null,\"epo";
+            for case in ["spent-zeroed", "spent-torn", "funded-torn"] {
+                let fixture = fixture();
+                let mut reserve = provisioned(&fixture.registry);
+                if case != "funded-torn" {
+                    // Newest slot (1) now carries the spent generation.
+                    reserve.spend().unwrap();
+                }
+                drop(reserve);
+                let path = reserve_file(&fixture.registry);
+                let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+                match case {
+                    "spent-zeroed" => {
+                        file.write_at(&[0; 2048], 2048).unwrap();
+                    }
+                    "spent-torn" => {
+                        file.write_at(&[0; 2048], 2048).unwrap();
+                        file.write_at(torn, 2048).unwrap();
+                    }
+                    _ => {
+                        // The torn prefix equals the canonical header's own,
+                        // so clear the slot first or nothing would change.
+                        file.write_at(&[0; 2048], 0).unwrap();
+                        file.write_at(torn, 0).unwrap();
+                    }
+                }
+                let before = std::fs::read(&path).unwrap();
+                let mut opener = open(&fixture.registry, true, 0).unwrap();
+                opener.lock(false).unwrap();
+                assert_eq!(
+                    message(opener.initialize().unwrap_err()),
+                    "reserve header incomplete",
+                    "{case}"
+                );
+                assert_eq!(std::fs::read(&path).unwrap(), before, "{case}");
+            }
         }
 
         #[test]
