@@ -247,12 +247,24 @@ curl -X POST "http://metrics.example.com/api/v1/push" \
 
 ### Webhook Alerts
 
+The daemon can POST each worker alert it raises to one URL. It reads this at
+startup, so restart `rchd` after changing it.
+
 ```toml
 # ~/.config/rch/config.toml
-[alerts]
-webhook_url = "https://hooks.slack.com/services/..."
-alert_on = ["daemon_down", "circuit_open", "all_workers_down"]
+[alerts.webhook]
+url = "https://hooks.example.com/rch"
+secret = "change-me"   # optional: adds X-Signature-256: sha256=<HMAC of body>
+events = ["worker_offline", "circuit_open", "all_workers_offline"]  # [] = all
 ```
+
+Events are `worker_offline`, `worker_degraded`, `circuit_open` and
+`all_workers_offline`. The body is RCH's own JSON (`event`, `timestamp`,
+`severity`, `message`, `worker_id`, `details.alert_id`), not a Slack message.
+There is no alert for the daemon itself being down; check that from outside,
+for example with `rch --json daemon status | jq -e .data.running`. Payloads,
+retries and defaults are in
+[Integration Points](../extending/integration-hooks.md#worker-alert-webhooks-alertswebhook).
 
 ### Reliability Verdict Webhooks
 
@@ -287,7 +299,7 @@ signing_secret_env = "RCH_WEBHOOK_HMAC"
 name = "pagerduty-critical"
 url = "https://events.pagerduty.com/v2/enqueue"
 format = "pagerduty"
-on_transitions = ["any_to_failing"]   # `resolve` auto-fires on any_to_healthy
+on_transitions = ["any_to_failing", "any_to_healthy"]   # the resolve is sent only on a listed transition
 # Secrets are NEVER stored in config — only the NAME of the env var that
 # holds them is. The runtime reads it at dispatch time.
 routing_key_env = "RCH_PAGERDUTY_ROUTING_KEY"

@@ -630,18 +630,20 @@ which layer supplied each value.
 SSH identities are per worker (`identity_file` in `workers.toml`); there is no
 global `RCH_SSH_KEY` override.
 
-### Hook integration variables
-Used by hook integration scripts (see `docs/extending/integration-hooks.md`):
+### Integration variables
+Read by the integration points described in
+[Integration Points](../extending/integration-hooks.md):
 
-- `RCH_COMMAND`
-- `RCH_PROJECT`
-- `RCH_ESTIMATED_CORES`
-- `RCH_WORKER`
-- `RCH_LAST_BUILD_WORKER`
-- `RCH_BUILD_SUCCESS`
-- `RCH_BUILD_ERROR`
-- `RCH_AVAILABLE_WORKERS`
-- `RCH_TEST_HOOK`
+- `RCH_JSON`, `RCH_OUTPUT_FORMAT` (`json` or `toon`), `TOON_DEFAULT_FORMAT`
+  — machine-readable output for any command.
+- `RCH_OTEL_ENABLED`, `RCH_OTEL_EXPORTER_OTLP_ENDPOINT` (falls back to
+  `OTEL_EXPORTER_OTLP_ENDPOINT`), `RCH_OTEL_EXPORT_INTERVAL_SECS`,
+  `OTEL_SERVICE_NAME` — OTLP metrics export.
+- `RCH_SHIM_LOCAL_IDE` — set to `1` to make the cargo shim run that build
+  locally.
+
+RCH runs no pre-build, post-build or worker-selection scripts, so it sets no
+variables for them.
 
 ### Fleet dashboard
 
@@ -682,7 +684,6 @@ Used by hook integration scripts (see `docs/extending/integration-hooks.md`):
 - `RCH_E2E_WORKER_USER`
 - `RCH_CIRCUIT_FAILURE_THRESHOLD`
 - `RCH_CIRCUIT_RESET_TIMEOUT_SEC`
-- `RCH_OTEL_ENABLED`
 - `RCH_PRESET`
 - `RCH_BAD_BOOL`
 - `RCH_TEST_`
