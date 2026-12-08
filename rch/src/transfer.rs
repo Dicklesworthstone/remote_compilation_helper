@@ -3438,6 +3438,8 @@ pub struct TransferPipeline {
     /// Whether sync-to-remote should delete extraneous files remotely.
     sync_delete: bool,
     /// Whether uploads must compare file contents instead of size and mtime.
+    /// Such uploads also let the worker stamp what they rewrite; see
+    /// `upload_restamps_changed_files`.
     sync_checksum: bool,
     /// The caller holds the source pair and proved a fresh materialization.
     /// Source preparation must not prune or delete any retained data.
@@ -4771,6 +4773,24 @@ exec env RCH_TIMING_SCALE={scale} "$RCH_WKR" disk-supervise {budget} {floor} {ma
         self
     }
 
+    /// Whether an upload stamps each file it rewrites with the worker's write
+    /// time instead of the dispatcher's mtime (bd-4ct7g).
+    ///
+    /// Cargo (like make) reuses an artifact when no input is newer than the
+    /// dep-info it stamped with the compiler's START time, a worker time. `-t`
+    /// carried the dispatcher's edit time instead, so an edit saved while a
+    /// remote build of the previous bytes was compiling arrived older than that
+    /// build's dep-info, and the next build silently reused the stale artifact.
+    /// When `--checksum` decides what is rewritten, `--no-times` makes changed
+    /// bytes newer than every artifact built from the bytes they replace, while
+    /// unchanged files are neither rewritten nor restamped, so warm artifacts
+    /// stay fresh. Without `--checksum` the size-and-mtime quick check would
+    /// never match again, and every upload would rewrite and rebuild all of
+    /// it. Owned materializations keep `-t`: their freshness ledger stamps them.
+    fn upload_restamps_changed_files(&self) -> bool {
+        self.sync_checksum && !self.owned_source_materialization
+    }
+
     pub fn with_env_overrides(mut self, overrides: HashMap<String, String>) -> Self {
         self.env_overrides = Some(overrides);
         self
@@ -6000,20 +6020,23 @@ mkdir -p {source}
         {
             cmd.arg("--delete");
         }
-        if matches!(
-            policy,
-            SourceContentBarrier::Owned {
-                managed_timestamps: true
-            } | SourceContentBarrier::CleanOverlay
-                | SourceContentBarrier::CleanOverlayNamespace
-        ) {
+        let worker_timestamps = match policy {
+            SourceContentBarrier::Owned { managed_timestamps } => managed_timestamps,
+            SourceContentBarrier::CleanOverlay | SourceContentBarrier::CleanOverlayNamespace => {
+                true
+            }
+            // The upload stamped the files it rewrote on the worker (bd-4ct7g).
+            SourceContentBarrier::Ordinary => self.upload_restamps_changed_files(),
+        };
+        if worker_timestamps {
             cmd.arg("--no-times");
             if byte_check == SourceContentByteCheck::MetadataOnly {
-                // Managed source timestamps intentionally differ from the
-                // dispatcher's. Without --size-only, rsync's quick check
-                // would request file transfers for those known differences
-                // even with --no-times. SHA-256 remains a separate mandatory
-                // part of the composed proof; size alone proves no bytes.
+                // Managed or upload-assigned source timestamps intentionally
+                // differ from the dispatcher's. Without --size-only, rsync's
+                // quick check would request file transfers for those known
+                // differences even with --no-times. SHA-256 remains a
+                // separate mandatory part of the composed proof; size alone
+                // proves no bytes.
                 cmd.arg("--size-only");
             }
         }
@@ -7407,6 +7430,15 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         cmd.arg("-az");
         add_portable_rsync_archive_args(&mut cmd);
         add_source_upload_hard_link_args(&mut cmd);
+        // Predict with the upload's own comparison: a restamped mirror's
+        // mtimes no longer match the dispatcher's, so size-and-mtime would
+        // count every file the worker ever rewrote.
+        if self.sync_checksum {
+            cmd.arg("--checksum");
+        }
+        if self.upload_restamps_changed_files() {
+            cmd.arg("--no-times");
+        }
         cmd.arg("--dry-run")
             .arg("--stats")
             .arg("-e")
@@ -7576,6 +7608,9 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         if self.sync_checksum {
             cmd.arg("--checksum");
         }
+        if self.upload_restamps_changed_files() {
+            cmd.arg("--no-times"); // After `-a`, which implies `-t`
+        }
 
         // Create remote directory implicitly using rsync-path wrapper
         // This saves a separate SSH handshake for 'mkdir -p'. The same remote
@@ -7656,6 +7691,9 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         }
         if self.sync_checksum {
             cmd.arg("--checksum");
+        }
+        if self.upload_restamps_changed_files() {
+            cmd.arg("--no-times"); // After `-a`, which implies `-t`
         }
 
         // Create remote directory implicitly using rsync-path wrapper; the
@@ -19316,7 +19354,8 @@ Number of files transferred: 42
             .with_sync_include_patterns(vec!["/src/***".into()])
             .with_sync_checksum(true);
         for (policy, managed_timestamps) in [
-            (SourceContentBarrier::Ordinary, false),
+            // This checksum upload stamps rewritten files itself (bd-4ct7g).
+            (SourceContentBarrier::Ordinary, true),
             (
                 SourceContentBarrier::Owned {
                     managed_timestamps: false,
@@ -19373,6 +19412,64 @@ Number of files transferred: 42
             pipeline.build_sync_streaming_command(&worker, &destination, &remote, &[]),
         ] {
             assert!(command_args(&command).iter().any(|arg| arg == "--checksum"));
+        }
+    }
+
+    /// bd-4ct7g: a checksum upload lets the worker stamp the files whose bytes
+    /// it rewrites, and every dry-run that predicts or proves that upload
+    /// compares the same way. Size-and-mtime uploads and owned
+    /// materializations (whose freshness ledger owns timestamps) keep `-t`.
+    #[test]
+    fn checksum_uploads_restamp_changed_files_and_matching_dry_runs_ignore_mtimes() {
+        let _guard = test_guard!();
+        let worker = flavour_test_worker();
+        let base = flavour_test_pipeline(RsyncFlavor::Unknown, 0);
+        let remote = base.remote_path();
+        let destination = base.rsync_remote_spec(&worker, &remote);
+        let escaped = escape(Cow::from(remote.as_str()));
+        for (pipeline, checksum, restamps) in [
+            (base.clone().with_sync_checksum(true), true, true),
+            (base.clone().with_sync_checksum(false), false, false),
+            (
+                base.clone().with_owned_source_materialization(),
+                true,
+                false,
+            ),
+        ] {
+            for command in [
+                pipeline.build_sync_command(&worker, &destination, &escaped, &[]),
+                pipeline.build_sync_streaming_command(&worker, &destination, &escaped, &[]),
+                pipeline.build_estimate_command(&worker),
+            ] {
+                let args = command_args(&command);
+                let archive = args.iter().position(|arg| arg == "-az").unwrap();
+                // `-a` implies `-t`; only a later --no-times turns it off.
+                match args.iter().position(|arg| arg == "--no-times") {
+                    Some(position) => assert!(restamps && position > archive, "{args:?}"),
+                    None => assert!(!restamps, "{args:?}"),
+                }
+                assert_eq!(
+                    args.iter().any(|arg| arg == "--checksum"),
+                    checksum,
+                    "{args:?}"
+                );
+            }
+            let barrier = command_args(&pipeline.build_source_content_rsync_barrier_command(
+                &worker,
+                &[],
+                SourceContentBarrier::Ordinary,
+            ));
+            assert_eq!(barrier.iter().any(|arg| arg == "--no-times"), restamps);
+            let manifest = command_args(
+                &pipeline.build_source_content_rsync_barrier_with_byte_check(
+                    &worker,
+                    &[],
+                    SourceContentBarrier::Ordinary,
+                    SourceContentByteCheck::MetadataOnly,
+                ),
+            );
+            assert_eq!(manifest.iter().any(|arg| arg == "--no-times"), restamps);
+            assert_eq!(manifest.iter().any(|arg| arg == "--size-only"), restamps);
         }
     }
 
@@ -22925,6 +23022,188 @@ func main() {
                     && message["target"]["name"] == "external_fixture"
                     && message["fresh"] == true
             })
+    }
+
+    /// Real Cargo for the bd-4ct7g fixture, run on the machine executing this
+    /// test rather than recursively offloaded, with the pool as target dir.
+    #[cfg(unix)]
+    fn stale_edit_fixture_cargo(directory: &Path, pool: &Path, args: &[&str]) -> Vec<u8> {
+        let cargo = Path::new(env!("CARGO"));
+        let output = std::process::Command::new(cargo)
+            .current_dir(directory)
+            .args(args)
+            .env("CARGO_TARGET_DIR", pool)
+            .env("RUSTC", cargo.with_file_name("rustc"))
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env("RCH_CARGO_WRAPPER_BYPASS", "1")
+            .env("RCH_CARGO_WRAPPER_ORIGIN", "rch")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    }
+
+    /// Build the bd-4ct7g fixture the way a worker does: in the source mirror
+    /// with the pooled target outside it. Returns every compiled target's
+    /// `fresh` flag and what the built program prints.
+    #[cfg(unix)]
+    fn stale_edit_fixture_build(mirror: &Path, pool: &Path) -> (BTreeMap<String, bool>, String) {
+        let messages = stale_edit_fixture_cargo(
+            mirror,
+            pool,
+            &["build", "--offline", "--jobs", "1", "--message-format=json"],
+        );
+        let fresh = String::from_utf8_lossy(&messages)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|message| message["reason"] == "compiler-artifact")
+            .map(|message| {
+                (
+                    message["target"]["name"].as_str().unwrap().to_owned(),
+                    message["fresh"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        let program = std::process::Command::new(pool.join("debug/stale_edit_fixture"))
+            .output()
+            .unwrap();
+        assert!(program.status.success(), "{program:?}");
+        (fresh, String::from_utf8(program.stdout).unwrap())
+    }
+
+    #[cfg(unix)]
+    async fn stale_edit_fixture_sync(pipeline: &TransferPipeline, mirror: &Path) {
+        let output = pipeline
+            .local_source_sync_for_test(&WorkerConfig::default(), mirror)
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    /// bd-4ct7g: an edit made while a remote build of the previous bytes was
+    /// still compiling reached the worker with the dispatcher's mtime. That is
+    /// older than the dep-info Cargo stamps with its compiler's START time, so
+    /// the next build called the stale binary fresh and tests ran old code.
+    /// Real rsync runs the production checksum upload argv (the policy of every
+    /// Cargo dependency-graph command) into a local mirror and real Cargo
+    /// judges freshness against a pooled target outside it; only SSH is absent.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn checksum_upload_rebuilds_an_edit_made_during_an_in_flight_build() {
+        let _guard = test_guard!();
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("dispatcher");
+        let mirror = dir.path().join("worker-mirror");
+        let pool = dir.path().join("worker-pool");
+        std::fs::create_dir_all(local.join("src")).unwrap();
+        std::fs::create_dir_all(local.join("helper/src")).unwrap();
+        std::fs::create_dir_all(&mirror).unwrap();
+        std::fs::write(
+            local.join("Cargo.toml"),
+            "[package]\nname='stale_edit_fixture'\nversion='0.1.0'\nedition='2021'\n\
+             [workspace]\n[dependencies]\nhelper={path='helper'}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            local.join("helper/Cargo.toml"),
+            "[package]\nname='helper'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            local.join("helper/src/lib.rs"),
+            "pub fn name() -> &'static str { \"helper\" }\n",
+        )
+        .unwrap();
+        // Same length either way: only the bytes differ.
+        let main =
+            |word: &str| format!("fn main() {{ println!(\"{{}} {word}\", helper::name()); }}\n");
+        std::fs::write(local.join("src/main.rs"), main("old")).unwrap();
+        // Like a real project, the dispatcher owns the lockfile; a worker-made
+        // one would be surplus to the deleting upload's no-delta proof.
+        stale_edit_fixture_cargo(&local, &pool, &["generate-lockfile", "--offline"]);
+        let pipeline = TransferPipeline::new(
+            local.clone(),
+            "stale-edit".into(),
+            "abcdef".into(),
+            TransferConfig::default(),
+        )
+        .with_remote_path_override(mirror.to_str().unwrap())
+        .with_sync_checksum(true);
+        let modified = |path: &Path| std::fs::metadata(path).unwrap().modified().unwrap();
+
+        // Job A uploads the old bytes. The agent edits the file before job A's
+        // compiler starts, so job A builds the old bytes after the edit time.
+        stale_edit_fixture_sync(&pipeline, &mirror).await;
+        std::fs::write(local.join("src/main.rs"), main("new")).unwrap();
+        let (_, printed) = stale_edit_fixture_build(&mirror, &pool);
+        assert_eq!(printed, "helper old\n");
+
+        // Job B uploads the edit and must run the edited program.
+        let helper = mirror.join("helper/src/lib.rs");
+        let helper_stamp = modified(&helper);
+        stale_edit_fixture_sync(&pipeline, &mirror).await;
+        assert_eq!(
+            std::fs::read_to_string(mirror.join("src/main.rs")).unwrap(),
+            main("new")
+        );
+        let (fresh, printed) = stale_edit_fixture_build(&mirror, &pool);
+        assert_eq!(
+            printed, "helper new\n",
+            "Cargo reused the binary built from the pre-edit bytes: {fresh:?}"
+        );
+        assert_eq!(fresh.get("stale_edit_fixture"), Some(&false), "{fresh:?}");
+        // Unchanged inputs keep their stamps, so warm artifacts stay fresh.
+        assert_eq!(fresh.get("helper"), Some(&true), "{fresh:?}");
+        assert_eq!(modified(&helper), helper_stamp);
+
+        // Repeating the upload without edits restamps and rebuilds nothing.
+        let edited_stamp = modified(&mirror.join("src/main.rs"));
+        stale_edit_fixture_sync(&pipeline, &mirror).await;
+        assert_eq!(modified(&mirror.join("src/main.rs")), edited_stamp);
+        let (fresh, printed) = stale_edit_fixture_build(&mirror, &pool);
+        assert_eq!(printed, "helper new\n");
+        assert!(fresh.values().all(|fresh| *fresh), "{fresh:?}");
+
+        // A source-content receipt's no-delta proof accepts the restamped
+        // mirror, and still refuses bytes that differ at equal size and mtime.
+        let barrier = || {
+            let args = command_args(&pipeline.build_source_content_rsync_barrier_command(
+                &WorkerConfig::default(),
+                &pipeline.get_effective_excludes(),
+                SourceContentBarrier::Ordinary,
+            ));
+            let mut rsync = std::process::Command::new("rsync");
+            rsync.env("LC_ALL", "C");
+            let mut index = 0;
+            while index + 1 < args.len() {
+                if matches!(args[index].as_str(), "-e" | "--rsync-path") {
+                    index += 2;
+                } else {
+                    rsync.arg(&args[index]);
+                    index += 1;
+                }
+            }
+            rsync.arg(format!("{}/", mirror.display()));
+            source_content_barrier::verify_output(&rsync.output().unwrap())
+        };
+        barrier().unwrap();
+        std::fs::write(mirror.join("src/main.rs"), main("odd")).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(mirror.join("src/main.rs"))
+            .unwrap()
+            .set_modified(edited_stamp)
+            .unwrap();
+        assert!(barrier().is_err());
     }
 
     #[test]

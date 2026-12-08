@@ -12647,6 +12647,17 @@ fn stale_source_exact_cargo_closure_sync_requires_content_checks() {
             checksum_transfer, expected_checksum,
             "exact Cargo closure and receipt syncs must compare source bytes"
         );
+        // bd-4ct7g: their uploads let the worker stamp rewritten files, so an
+        // edit is newer than any artifact built from the bytes it replaced.
+        let upload = configured.local_source_sync_for_test(
+            &rch_common::WorkerConfig::default(),
+            Path::new("/tmp/exact-closure-mirror"),
+        );
+        assert_eq!(
+            upload.as_std().get_args().any(|arg| arg == "--no-times"),
+            expected_checksum,
+            "{upload:?}"
+        );
     }
 }
 
