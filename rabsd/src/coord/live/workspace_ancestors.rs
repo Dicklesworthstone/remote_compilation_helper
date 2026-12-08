@@ -268,17 +268,18 @@ impl CoordLive {
         {
             return Err("immutable dependency leaf has stored producer ancestry".into());
         }
-        let standing =
-            serving_gate(&mut *store, &action_key, now_micros(), 0).map_err(store_error)?;
-        if standing != ServeDecision::Servable {
-            return Err(format!(
-                "immutable dependency leaf is not servable: {standing:?}"
-            ));
-        }
         if let Some(refusal) =
             live_producer_gate(&mut *store, &manifest.action_key).map_err(store_error)?
         {
             return Err(format!("immutable dependency leaf is unsafe: {refusal:?}"));
+        }
+        let standing =
+            serving_gate(&mut *store, &action_key, now_micros(), 0).map_err(store_error)?;
+        if standing != ServeDecision::Servable {
+            return Err(format!(
+                "immutable dependency leaf is not servable: {}",
+                describe_unservable(&standing)
+            ));
         }
         if let Some(existing) = recorded_immutable_leaf(&mut *store, &manifest, manifest_key)? {
             return if existing == proof.output_class() {
@@ -398,7 +399,8 @@ impl CoordLive {
         let standing = serving_gate(&mut *store, &key, now_micros(), 0).map_err(store_error)?;
         if standing != ServeDecision::Servable {
             return Err(format!(
-                "terminal completion {key} is not servable: {standing:?}"
+                "terminal completion {key} is not servable: {}",
+                describe_unservable(&standing)
             ));
         }
         for output in &manifest.logical_outputs {
@@ -859,22 +861,23 @@ fn verify_graph(
             }
             _ => {}
         }
-        let current_now =
-            now.saturating_add(i64::try_from(started.elapsed().as_micros()).unwrap_or(i64::MAX));
-        let standing =
-            serving_gate(store, &check.producer, current_now, epoch).map_err(store_error)?;
-        if standing != ServeDecision::Servable {
-            return Err(format!(
-                "workspace producer {} is not servable: {standing:?}",
-                check.producer
-            ));
-        }
         if let Some(refusal) =
             live_producer_gate(store, &manifest.action_key).map_err(store_error)?
         {
             return Err(format!(
                 "workspace producer {} is unsafe: {refusal:?}",
                 check.producer
+            ));
+        }
+        let current_now =
+            now.saturating_add(i64::try_from(started.elapsed().as_micros()).unwrap_or(i64::MAX));
+        let standing =
+            serving_gate(store, &check.producer, current_now, epoch).map_err(store_error)?;
+        if standing != ServeDecision::Servable {
+            return Err(format!(
+                "workspace producer {} is not servable: {}",
+                check.producer,
+                describe_unservable(&standing)
             ));
         }
         // A retained target seed or a transitive committed producer can bypass
@@ -961,6 +964,13 @@ const fn role_name(role: OutputRole) -> &'static str {
         OutputRole::DepInfo => "dep-info",
         OutputRole::BuildScriptMetadata => "build-script-metadata",
         OutputRole::TestSideEffect => "test-side-effect",
+    }
+}
+
+fn describe_unservable(standing: &ServeDecision) -> String {
+    match standing {
+        ServeDecision::Blocked { references } => format!("quarantined ({references:?})"),
+        other => format!("{other:?}"),
     }
 }
 
@@ -4036,5 +4046,47 @@ pub(crate) mod tests {
             fixture.assert_unsampled(&a);
             fixture.assert_unsampled(&b);
         }
+    }
+
+    #[test]
+    fn quarantined_producer_refusal_names_quarantine_and_key() {
+        let fixture = WorkspaceLineageFixture::new();
+        let leaf = fixture.commit_metadata_leaf(
+            99,
+            &[(
+                "libleaf.rmeta",
+                OutputRole::ProvisionalMetadata,
+                b"quarantine-check leaf metadata",
+            )],
+        );
+        let key = digest_key(&leaf.manifest.action_key);
+        let dependency = witness(&leaf);
+        fixture
+            .coord
+            .verify_committed_dependencies(
+                std::slice::from_ref(&dependency),
+                CommittedDependencyPolicy::WorkspaceMetadata,
+            )
+            .unwrap();
+        fixture.quarantine(&leaf.manifest.action_key);
+        let error = fixture
+            .coord
+            .verify_committed_dependencies(
+                &[dependency],
+                CommittedDependencyPolicy::WorkspaceMetadata,
+            )
+            .unwrap_err();
+        assert!(
+            error.to_ascii_lowercase().contains("quarantin"),
+            "quarantined producer refusal must name quarantine: {error}"
+        );
+        assert!(
+            error.contains(&key),
+            "quarantined producer refusal must name the quarantined key: {error}"
+        );
+        let blocked = super::describe_unservable(&ServeDecision::Blocked {
+            references: vec![("action-entry".into(), key.clone())],
+        });
+        assert!(blocked.contains("quarantined") && blocked.contains(&key));
     }
 }
