@@ -3194,7 +3194,13 @@ wait
                             worker_id: config.id.clone(),
                             hook_pid: Some(wrapper.0.id()),
                             local_wrapper_id: Some(identity.local_wrapper_id.clone()),
-                            remote_pgid_file: Some("owned-build.pgid".into()),
+                            // Absolute, through the dialed worker's alias.
+                            remote_pgid_file: Some(
+                                root.join("worker/owned-build.pgid")
+                                    .to_str()
+                                    .unwrap()
+                                    .into(),
+                            ),
                             phase: rch_common::BuildHeartbeatPhase::SyncUp,
                             detail: Some("sync_start".into()),
                             progress_counter: None,
@@ -5935,7 +5941,14 @@ esac
                         worker_id: config.id.clone(),
                         hook_pid: None,
                         local_wrapper_id: None,
-                        remote_pgid_file: Some("owned-build.pgid".into()),
+                        // Absolute, through the dialed worker's alias: only
+                        // the original endpoint's tree holds this record.
+                        remote_pgid_file: Some(
+                            root.join("worker/owned-build.pgid")
+                                .to_str()
+                                .unwrap()
+                                .into(),
+                        ),
                         phase: rch_common::BuildHeartbeatPhase::Execute,
                         detail: None,
                         progress_counter: Some(1),
@@ -6429,6 +6442,11 @@ if [ "$mode" = worker-root ]; then
         *) exit 99;;
     esac
     case_root=$(/bin/cat "$RCH_ADMIN_CANCEL_TEST_ROOT/case-root") || exit 99
+    # Records are absolute, as production reports them, and the worker's
+    # native absence observer refuses relative ones. This alias is the
+    # dialed endpoint's own filesystem, so a replacement's empty tree
+    # cannot answer for the original worker's record.
+    /bin/ln -sfn "$case_root/$worker_root" "$RCH_ADMIN_CANCEL_TEST_ROOT/worker" || exit 99
     cd "$case_root/$worker_root" || exit 99
     exec /bin/sh -c "$script"
 elif [ "$mode" = hang ]; then
@@ -6450,6 +6468,10 @@ fi
                 .args(["--exact", test_name, "--nocapture"])
                 .env(CHILD_ROOT, &root)
                 .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+                // worker-root mode runs the production cancellation script,
+                // whose absence proof locates rch-wkr itself; without this it
+                // falls back to the host's installed (previous-release) worker.
+                .env("RCH_WKR_BIN", rch_common::testing::worker_binary())
                 .kill_on_drop(true)
                 .output(),
         )
