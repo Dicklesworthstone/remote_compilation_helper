@@ -6,7 +6,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub(super) fn capture() -> io::Result<i32> {
@@ -22,6 +22,7 @@ pub(super) fn capture() -> io::Result<i32> {
     let mut paths = References {
         output: io::BufWriter::new(io::stdout().lock()),
         seen: HashSet::new(),
+        read_link: |link| fs::read_link(link),
     };
     for entry in fs::read_dir("/proc")? {
         let entry = entry?;
@@ -89,21 +90,39 @@ fn disappeared(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(nix::libc::ESRCH)
 }
 
+// procfs answers EACCES, not ENOENT, when the kernel releases a task between
+// the lookup of its cwd, root or fd entry and the read: the access check then
+// finds no task. On a non-root worker, reads of a churning thread failed with
+// EACCES 176 times in ~144,000 failures, and its task directory was gone
+// after every one.
+fn released(error: &io::Error) -> bool {
+    disappeared(error) || error.kind() == io::ErrorKind::PermissionDenied
+}
+
 // A directory entry returned by readdir can vanish before readlink. Check
-// both observations and never convert EACCES or another error into absence.
+// both observations. EACCES for a single entry is never absence by itself.
 fn vanished_entry(path: &Path, error: &io::Error) -> bool {
     disappeared(error) && fs::symlink_metadata(path).is_err_and(|e| disappeared(&e))
+}
+
+// A task that failed with a release symptom is absent only once its whole
+// task directory is gone. A denial for a task that is still listed refuses.
+fn vanished_task(task: &Path, error: &io::Error) -> bool {
+    released(error) && fs::symlink_metadata(task).is_err_and(|e| disappeared(&e))
 }
 
 struct References<W> {
     output: W,
     // Bound memory on large workers. Additional paths are still emitted.
     seen: HashSet<OsString>,
+    // Always `fs::read_link` in production. Tests substitute procfs answers
+    // that a fixture tree cannot give a privileged reader, such as EACCES.
+    read_link: fn(&Path) -> io::Result<PathBuf>,
 }
 
 impl<W: Write> References<W> {
     fn link(&mut self, link: &Path) -> io::Result<()> {
-        let target = fs::read_link(link)?;
+        let target = (self.read_link)(link)?;
         if !target.is_absolute() {
             return Ok(()); // sockets, pipes and anonymous inodes
         }
@@ -141,9 +160,10 @@ fn scan_task<W: Write>(task: &Path, paths: &mut References<W>) -> io::Result<()>
 }
 
 // An exiting thread loses its cwd, root and descriptors while procfs still
-// lists its task, and an exiting group leader still reads as running. Either
-// gap settles within moments into complete evidence or confirmed absence, so
-// rescan before refusing. A gap that outlasts this budget still refuses.
+// lists its task, an exiting group leader still reads as running, and a task
+// released mid-read answers EACCES. Each gap settles within moments into
+// complete evidence or confirmed absence, so rescan before refusing. A gap
+// that outlasts this budget, such as a real permission denial, still refuses.
 const SETTLE_DELAYS_MS: [u64; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
 
 fn scan_process<W: Write>(
@@ -161,7 +181,7 @@ fn scan_process<W: Write>(
             saw_leader |= tid == pid;
             let path = task.path();
             if let Err(error) = scan_task(&path, paths)
-                && (tid == pid || !vanished_entry(&path, &error))
+                && (tid == pid || !vanished_task(&path, &error))
             {
                 return Err(error);
             }
@@ -176,8 +196,10 @@ fn scan_process<W: Write>(
         match scan(paths) {
             // The process identity witness also handles single-thread zombies.
             // A zombie leader with surviving threads is never group absence.
-            Err(error) if disappeared(&error) => {
-                if absent(pid) {
+            // A denial is rescanned, but never becomes absence on the
+            // witness's word: a reaped process reads as missing next time.
+            Err(error) if released(&error) => {
+                if disappeared(&error) && absent(pid) {
                     return Ok(());
                 }
                 let Some(delay) = delays.next() else {
@@ -199,6 +221,7 @@ mod tests {
         References {
             output: Vec::new(),
             seen: HashSet::new(),
+            read_link: |link| fs::read_link(link),
         }
     }
 
@@ -279,6 +302,67 @@ mod tests {
     }
 
     #[test]
+    fn a_released_task_answering_eacces_is_skipped_but_a_listed_one_refuses() {
+        // The kernel's answer for a task released after its link was looked
+        // up: EACCES, and its task directory is gone.
+        fn thread_released(link: &Path) -> io::Result<PathBuf> {
+            let task = link.parent().unwrap();
+            if task.ends_with("11") {
+                fs::remove_dir_all(task)?;
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            fs::read_link(link)
+        }
+        // A real denial: the task is still listed.
+        fn thread_denied(link: &Path) -> io::Result<PathBuf> {
+            if link.parent().unwrap().ends_with("11") {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            fs::read_link(link)
+        }
+        fn all_denied(_: &Path) -> io::Result<PathBuf> {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+        // The whole process reaped mid-read: EACCES, then no task is listed.
+        fn process_reaped(link: &Path) -> io::Result<PathBuf> {
+            fs::remove_dir_all(link.parent().unwrap().parent().unwrap())?;
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+        let scan = |read_link: fn(&Path) -> io::Result<PathBuf>, absent: fn(u32) -> bool| {
+            let root = tempfile::tempdir().unwrap();
+            task(root.path(), 10);
+            task(root.path(), 11);
+            let mut paths = References {
+                read_link,
+                ..references()
+            };
+            scan_process(root.path(), 10, &mut paths, absent)
+                .map(|()| String::from_utf8(paths.output).unwrap())
+                .map_err(|error| error.kind())
+        };
+
+        let output = scan(thread_released, |_| false).unwrap();
+        assert!(output.lines().any(|line| line == "/working directory"));
+        // A denial for a task that is still listed refuses, and a denial never
+        // becomes absence on the identity witness's word alone.
+        assert_eq!(
+            scan(thread_denied, |_| false),
+            Err(io::ErrorKind::PermissionDenied)
+        );
+        assert_eq!(
+            scan(all_denied, |_| true),
+            Err(io::ErrorKind::PermissionDenied)
+        );
+        // A process reaped mid-read is rescanned, found missing, and only then
+        // left to the witness.
+        assert!(scan(process_reaped, |pid| pid == 10).is_ok());
+        assert_eq!(
+            scan(process_reaped, |_| false),
+            Err(io::ErrorKind::NotFound)
+        );
+    }
+
+    #[test]
     fn live_thread_churn_does_not_refuse_the_census() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -316,10 +400,15 @@ mod tests {
         // whenever this test runs as an unprivileged worker account.
         let descriptor_dir = path.join("fd");
         fs::set_permissions(&descriptor_dir, fs::Permissions::from_mode(0o000)).unwrap();
-        if fs::read_dir(&descriptor_dir).is_err() {
-            assert!(scan_process(root.path(), 10, &mut references(), |_| true).is_err());
-        }
+        let denied = fs::read_dir(&descriptor_dir)
+            .is_err()
+            .then(|| scan_process(root.path(), 10, &mut references(), |_| true));
+        // Restore before asserting. A mode-000 directory left by a failed run
+        // stops the worker's output monitor, which kills later jobs (EACCES).
         fs::set_permissions(descriptor_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        if let Some(result) = denied {
+            assert!(result.is_err());
+        }
     }
 
     #[test]
