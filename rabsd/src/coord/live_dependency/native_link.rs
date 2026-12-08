@@ -12,6 +12,7 @@
 //!   preserving user tool overrides via sidecar variables.
 
 mod script_inputs;
+mod thin_archive;
 
 use super::*;
 use rabs_cas::link_bundle::{
@@ -540,6 +541,10 @@ pub struct PreparedNativeLink {
     mappings: Vec<(String, String)>,
     /// Input file generation witnesses revalidated before install.
     input_generations: Vec<(PathBuf, FileSig)>,
+    /// Original lookup routes for thin archives, their external members and
+    /// the response files or scripts that discover them.
+    /// Their meaning must not change through a newly introduced symlink.
+    thin_input_routes: Vec<(PathBuf, PathBuf)>,
     /// Negative search paths that MUST remain absent before install.
     negative_physical_paths: Vec<PathBuf>,
     /// Staging tempdir holding the sealed snapshot backing tree.
@@ -611,6 +616,7 @@ impl PreparedNativeLink {
         //    file's canonical path & content digest in the implicit closure.
         let mut closure = LinkerImplicitSearchClosure::default();
         let mut response_inputs: Vec<(String, PathBuf, FileSig, Vec<u8>)> = Vec::new();
+        let mut response_input_routes = Vec::new();
         let mut expanded = Vec::new();
         let mut visited_rsp = BTreeSet::new();
         expand_response_args(
@@ -621,6 +627,7 @@ impl PreparedNativeLink {
             &mut visited_rsp,
             &mut closure.response_files,
             &mut response_inputs,
+            &mut response_input_routes,
             &mut expanded,
         )?;
         // Also refuse compile-only or preprocess-only flags hidden inside `@response` files.
@@ -659,7 +666,7 @@ impl PreparedNativeLink {
         //    `-T`, `-L`, `-l`, two-token flags, positional object/archive files)
         //    and collect ordered `-L` directories before resolving `-l<name>`.
         let mut output_arg: Option<String> = None;
-        let mut search_dirs_phys: Vec<(String, PathBuf)> = Vec::new();
+        let mut search_dirs_phys: Vec<LinkSearchDirectory> = Vec::new();
         // Record `(lib_name, static_mode_at_position)` so mixed `-Bstatic -lfoo -Bdynamic -lbar`
         // resolves each library under the exact linkage mode active at its argv position!
         let mut named_libs: Vec<(String, bool)> = Vec::new();
@@ -670,6 +677,8 @@ impl PreparedNativeLink {
         let mut script_map: BTreeMap<String, (PathBuf, FileSig, TypedDigest, Vec<u8>)> =
             BTreeMap::new();
         let mut script_roots = Vec::new();
+        let mut script_input_routes = response_input_routes;
+        let mut thin_input_routes = Vec::new();
 
         // Flatten `-Wl,a,b,c` and `-Xlinker <arg>` when invoked via a cc driver.
         let mut flat_args: Vec<String> = Vec::with_capacity(expanded.len());
@@ -727,6 +736,7 @@ impl PreparedNativeLink {
                         req.canonical_paths.as_deref(),
                         &mut script_map,
                         &mut closure.implicit_linker_scripts,
+                        &mut script_input_routes,
                     )?;
                     script_roots.push(LinkerScriptRoot {
                         path: vpath.clone(),
@@ -744,6 +754,7 @@ impl PreparedNativeLink {
                         req.canonical_paths.as_deref(),
                         &mut script_map,
                         &mut closure.implicit_linker_scripts,
+                        &mut script_input_routes,
                     )?;
                     script_roots.push(LinkerScriptRoot {
                         path: vpath.clone(),
@@ -761,6 +772,7 @@ impl PreparedNativeLink {
                         req.canonical_paths.as_deref(),
                         &mut script_map,
                         &mut closure.implicit_linker_scripts,
+                        &mut script_input_routes,
                     )?;
                     script_roots.push(LinkerScriptRoot {
                         path: vpath.clone(),
@@ -781,6 +793,7 @@ impl PreparedNativeLink {
                         req.canonical_paths.as_deref(),
                         &mut script_map,
                         &mut closure.implicit_linker_scripts,
+                        &mut script_input_routes,
                     )?;
                     parse_tokens.push(format!("{arg}={vpath}"));
                     i += 2;
@@ -792,6 +805,7 @@ impl PreparedNativeLink {
                         req.canonical_paths.as_deref(),
                         &mut script_map,
                         &mut closure.implicit_linker_scripts,
+                        &mut script_input_routes,
                     )?;
                     parse_tokens.push(format!("--version-script={vpath}"));
                     i += 1;
@@ -803,6 +817,7 @@ impl PreparedNativeLink {
                         req.canonical_paths.as_deref(),
                         &mut script_map,
                         &mut closure.implicit_linker_scripts,
+                        &mut script_input_routes,
                     )?;
                     parse_tokens.push(format!("--dynamic-list={vpath}"));
                     i += 1;
@@ -1038,11 +1053,35 @@ impl PreparedNativeLink {
                     if !file_map.contains_key(&vpath) {
                         let (sig, bytes) =
                             read_stable(&phys, MAX_LINK_INPUT_BYTES).map_err(link_error)?;
-                        reject_thin_archive(&bytes)?;
                         let obj = ObjectId(object_id(&bytes)?);
                         file_map.insert(vpath.clone(), (phys, sig, obj, bytes));
                     }
+                    if file_map[&vpath].3.starts_with(thin_archive::MAGIC) {
+                        // canonicalize_under_root normally collapses aliases.
+                        // A thin archive's members instead use the directory
+                        // of its original spelling, so retain that route too.
+                        let route = physical_input_route(
+                            positional,
+                            &workspace_canon,
+                            req.canonical_paths.as_deref(),
+                        )?;
+                        let resolved = thin_archive::ordinary_path(&route).map_err(link_error)?;
+                        if resolved != file_map[&vpath].0 {
+                            return Err(link_error(
+                                "thin archive source differs from captured path",
+                            ));
+                        }
+                        thin_input_routes.push((route, resolved));
+                    }
                     if script_input_candidate(&file_map[&vpath].3) {
+                        script_input_routes.push((
+                            physical_input_route(
+                                positional,
+                                &workspace_canon,
+                                req.canonical_paths.as_deref(),
+                            )?,
+                            file_map[&vpath].0.clone(),
+                        ));
                         let parent = Path::new(positional).parent().unwrap_or(Path::new(""));
                         let (directory, backing) = canonicalize_under_root(
                             parent,
@@ -1130,19 +1169,40 @@ impl PreparedNativeLink {
             };
             let mut earlier_missed = Vec::new();
             let mut matched: Option<(String, PathBuf, FileSig, ObjectId, Vec<u8>)> = None;
-            'dirs: for (vdir, pdir) in &search_dirs_phys {
+            'dirs: for directory in &search_dirs_phys {
                 for cand in &candidates {
-                    let cand_phys = pdir.join(cand);
-                    let cand_virt = format!("{vdir}/{cand}");
+                    let cand_phys = directory.physical.join(cand);
+                    let cand_virt = format!("{}/{cand}", directory.visible);
                     if cand_phys.is_file() {
                         let (sig, bytes) =
                             read_stable(&cand_phys, MAX_LINK_INPUT_BYTES).map_err(link_error)?;
-                        reject_thin_archive(&bytes)?;
+                        if script_input_candidate(&bytes) {
+                            script_input_routes
+                                .push((directory.route.join(cand), cand_phys.clone()));
+                        }
                         let obj = ObjectId(object_id(&bytes)?);
-                        matched = Some((cand_virt, cand_phys, sig, obj, bytes));
+                        let route = if bytes.starts_with(thin_archive::MAGIC) {
+                            let route = directory.route.join(cand);
+                            let resolved =
+                                thin_archive::ordinary_path(&route).map_err(link_error)?;
+                            if resolved != cand_phys {
+                                return Err(link_error(
+                                    "thin archive library differs from lookup route",
+                                ));
+                            }
+                            thin_input_routes.push((route.clone(), resolved));
+                            route
+                        } else {
+                            cand_phys
+                        };
+                        matched = Some((cand_virt, route, sig, obj, bytes));
                         break 'dirs;
                     }
                     earlier_missed.push(cand_virt);
+                    let original_miss = directory.route.join(cand);
+                    if original_miss != cand_phys {
+                        negative_physical_paths.push(original_miss);
+                    }
                     negative_physical_paths.push(cand_phys);
                 }
             }
@@ -1202,6 +1262,8 @@ impl PreparedNativeLink {
             files: &mut file_map,
             library_files: &resolved_lib_files,
             scripts: &mut script_map,
+            script_input_routes: &mut script_input_routes,
+            thin_input_routes: &mut thin_input_routes,
             closure: &mut closure,
             negative_paths: &mut negative_physical_paths,
             active: BTreeSet::new(),
@@ -1211,6 +1273,20 @@ impl PreparedNativeLink {
             captured_bytes: 0,
         }
         .capture(&script_roots)?;
+
+        // Thin archives retain only member names and symbol indices. Capture
+        // their ordinary external objects after script discovery, so direct,
+        // named-library and script-selected archives share the same closure.
+        capture_thin_archive_members(
+            &workspace_canon,
+            req.canonical_paths.as_deref(),
+            linker_profile.version_line.starts_with("GNU ld "),
+            &mut file_map,
+            &resolved_lib_files,
+            &mut closure,
+            &script_input_routes,
+            &mut thin_input_routes,
+        )?;
 
         // 5. Parse normalized link invocation via `rabs_key::link_invocation::parse_link`.
         let normalized = parse_link(
@@ -1444,6 +1520,7 @@ impl PreparedNativeLink {
             snapshot,
             mappings,
             input_generations,
+            thin_input_routes,
             negative_physical_paths,
             _staging: staging,
         })
@@ -1492,6 +1569,13 @@ impl PreparedNativeLink {
                     "underlying linker binary changed before install: {}",
                     ld_path.display()
                 )));
+            }
+        }
+        for (route, expected) in &self.thin_input_routes {
+            if thin_archive::ordinary_path(route).map_err(link_error)? != *expected {
+                return Err(link_error(
+                    "thin archive input lookup route changed before install",
+                ));
             }
         }
         for (path, expected_sig) in &self.input_generations {
@@ -1578,6 +1662,7 @@ fn expand_response_args(
     visited: &mut BTreeSet<PathBuf>,
     response_records: &mut Vec<(String, TypedDigest)>,
     response_inputs: &mut Vec<(String, PathBuf, FileSig, Vec<u8>)>,
+    input_routes: &mut Vec<(PathBuf, PathBuf)>,
     out: &mut Vec<String>,
 ) -> Result<(), String> {
     if depth > MAX_RESPONSE_DEPTH {
@@ -1592,6 +1677,10 @@ fn expand_response_args(
             let phys = phys.ok_or_else(|| link_error("missing physical @response path"))?;
             let canon = std::fs::canonicalize(&phys)
                 .map_err(|err| link_error(format!("open @response {}: {err}", phys.display())))?;
+            input_routes.push((
+                physical_input_route(rsp_raw, workspace_canon, canonical_paths)?,
+                canon.clone(),
+            ));
             if !visited.insert(canon.clone()) {
                 return Err(link_error(format!(
                     "cyclic @response file include: {}",
@@ -1613,6 +1702,7 @@ fn expand_response_args(
                 visited,
                 response_records,
                 response_inputs,
+                input_routes,
                 out,
             )?;
             visited.remove(&canon);
@@ -1628,6 +1718,12 @@ fn expand_response_args(
 
 type CapturedLinkFile = (PathBuf, FileSig, ObjectId, Vec<u8>);
 type CapturedLinkScript = (PathBuf, FileSig, TypedDigest, Vec<u8>);
+
+struct LinkSearchDirectory {
+    visible: String,
+    physical: PathBuf,
+    route: PathBuf,
+}
 
 #[derive(Clone)]
 struct LinkerScriptRoot {
@@ -1656,11 +1752,155 @@ fn script_input_candidate(bytes: &[u8]) -> bool {
         && !bytes.starts_with(b"!<thin>\n")
 }
 
-fn reject_thin_archive(bytes: &[u8]) -> Result<(), String> {
-    if bytes.starts_with(b"!<thin>\n") {
-        return Err(link_error(
-            "thin archive retains uncaptured external members; falling open to local linker",
-        ));
+fn physical_input_route(
+    raw: &str,
+    workspace: &Path,
+    canonical_paths: Option<&canonical::CanonicalPaths>,
+) -> Result<PathBuf, String> {
+    if let Some(paths) = canonical_paths
+        && raw.starts_with("/__rabs/")
+    {
+        return paths.physical(Path::new(raw));
+    }
+    let path = Path::new(raw);
+    Ok(if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        workspace.join(path)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_thin_archive_members(
+    workspace: &Path,
+    canonical_paths: Option<&canonical::CanonicalPaths>,
+    gnu_ld: bool,
+    files: &mut BTreeMap<String, CapturedLinkFile>,
+    libraries: &BTreeMap<String, CapturedLinkFile>,
+    closure: &mut LinkerImplicitSearchClosure,
+    script_input_routes: &[(PathBuf, PathBuf)],
+    routes: &mut Vec<(PathBuf, PathBuf)>,
+) -> Result<(), String> {
+    let physical_for = |visible: &Path| -> Result<PathBuf, String> {
+        if let Some(paths) = canonical_paths {
+            paths.physical(visible)
+        } else {
+            let relative = visible
+                .strip_prefix("/__rabs/workspace")
+                .map_err(|_| link_error("thin archive member leaves retained workspace"))?;
+            Ok(workspace.join(relative))
+        }
+    };
+    let mut archives = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut captured_bytes = 0_u64;
+    let mut discovered_members = 0_usize;
+    for (path, (physical, _, _, bytes)) in files.iter().chain(libraries) {
+        if bytes.starts_with(thin_archive::MAGIC) {
+            let resolved = thin_archive::ordinary_path(physical).map_err(link_error)?;
+            if resolved != physical_for(Path::new(path))? {
+                return Err(link_error("thin archive differs from retained mount"));
+            }
+            routes.push((physical.clone(), resolved));
+        }
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        captured_bytes = captured_bytes
+            .checked_add(bytes.len() as u64)
+            .filter(|total| *total <= MAX_LINK_INPUT_BYTES)
+            .ok_or_else(|| link_error("native input closure exceeds byte bound"))?;
+        if bytes.starts_with(thin_archive::MAGIC) {
+            if !gnu_ld {
+                return Err(link_error("thin archive closure requires GNU ld semantics"));
+            }
+            let members = thin_archive::members(bytes).map_err(link_error)?;
+            discovered_members = discovered_members
+                .checked_add(members.len())
+                .filter(|count| *count <= MAX_EXPANDED_ARGS)
+                .ok_or_else(|| link_error("thin archive closure exceeds member bound"))?;
+            archives.push((path.clone(), physical.clone(), members));
+        }
+    }
+    if archives.is_empty() {
+        return Ok(());
+    }
+    // Response files and scripts can choose a thin archive through their
+    // original lookup routes. Alias retargeting must not evade the archive
+    // and member generations below. Ordinary links keep their existing
+    // discovery-input admission policy.
+    for (route, expected) in script_input_routes {
+        if thin_archive::ordinary_path(route).map_err(link_error)? != *expected {
+            return Err(link_error(
+                "thin archive discovery source differs from captured path",
+            ));
+        }
+        routes.push((route.clone(), expected.clone()));
+    }
+    let mut member_count = 0_usize;
+    for (archive, archive_route, members) in archives {
+        let root = LINK_ALLOWED_PREFIXES
+            .iter()
+            .find(|root| archive.starts_with(&format!("{root}/")))
+            .ok_or_else(|| link_error("thin archive leaves retained roots"))?;
+        let archive_physical = thin_archive::ordinary_path(&archive_route).map_err(link_error)?;
+        if archive_physical != physical_for(Path::new(&archive))? {
+            return Err(link_error("thin archive differs from retained mount"));
+        }
+        routes.push((archive_route.clone(), archive_physical));
+        for member in members {
+            member_count += 1;
+            if member_count > MAX_EXPANDED_ARGS {
+                return Err(link_error("thin archive closure exceeds member bound"));
+            }
+            let visible = thin_archive::member_path(Path::new(&archive), Path::new(root), &member)
+                .map_err(link_error)?;
+            let route = archive_route
+                .parent()
+                .ok_or_else(|| link_error("thin archive has no backing directory"))?
+                .join(&member);
+            let physical = thin_archive::ordinary_path(&route).map_err(link_error)?;
+            if physical != physical_for(&visible)? {
+                return Err(link_error(
+                    "thin archive member differs from retained mount",
+                ));
+            }
+            let visible = visible
+                .to_str()
+                .ok_or_else(|| link_error("non-UTF-8 thin archive member"))?
+                .to_owned();
+            let (signature, bytes) =
+                read_stable(&physical, MAX_LINK_INPUT_BYTES).map_err(link_error)?;
+            if !super::native_archive::ordinary_object(&bytes) {
+                return Err(link_error(
+                    "thin archive member is not an ordinary ELF relocatable; nested archives, scripts and LTO are not captured",
+                ));
+            }
+            let object = ObjectId(object_id(&bytes)?);
+            if let Some((_, captured_signature, captured_object, _)) =
+                files.get(&visible).or_else(|| libraries.get(&visible))
+            {
+                if *captured_signature != signature || captured_object != &object {
+                    return Err(link_error("thin archive member changed during capture"));
+                }
+            } else {
+                captured_bytes = captured_bytes
+                    .checked_add(bytes.len() as u64)
+                    .filter(|total| *total <= MAX_LINK_INPUT_BYTES)
+                    .ok_or_else(|| link_error("thin archive closure exceeds byte bound"))?;
+                files.insert(
+                    visible.clone(),
+                    (physical.clone(), signature, object.clone(), bytes),
+                );
+            }
+            closure.resolved_libraries.push(ResolvedLinkerSearchItem {
+                requested_name: format!("thin:{archive}:{member}"),
+                selected_virtual_path: visible,
+                object,
+                earlier_missed_paths: Vec::new(),
+            });
+            routes.push((route, physical));
+        }
     }
     Ok(())
 }
@@ -1669,11 +1909,13 @@ struct LinkerScriptCapture<'a> {
     workspace: &'a Path,
     cwd: &'a str,
     canonical_paths: Option<&'a canonical::CanonicalPaths>,
-    search_directories: &'a [(String, PathBuf)],
+    search_directories: &'a [LinkSearchDirectory],
     gnu_ld: bool,
     files: &'a mut BTreeMap<String, CapturedLinkFile>,
     library_files: &'a BTreeMap<String, CapturedLinkFile>,
     scripts: &'a mut BTreeMap<String, CapturedLinkScript>,
+    script_input_routes: &'a mut Vec<(PathBuf, PathBuf)>,
+    thin_input_routes: &'a mut Vec<(PathBuf, PathBuf)>,
     closure: &'a mut LinkerImplicitSearchClosure,
     negative_paths: &'a mut Vec<PathBuf>,
     active: BTreeSet<String>,
@@ -1859,31 +2101,55 @@ impl LinkerScriptCapture<'_> {
         if dependency.kind != script_inputs::DependencyKind::Include
             && let Some(directory) = &root.input_directory
         {
-            directories.push(directory.clone());
+            directories.push((
+                directory.0.clone(),
+                directory.1.clone(),
+                directory.1.clone(),
+            ));
         }
-        directories.push((self.cwd.to_owned(), self.workspace.to_path_buf()));
+        directories.push((
+            self.cwd.to_owned(),
+            self.workspace.to_path_buf(),
+            self.workspace.to_path_buf(),
+        ));
         let search_limit = if dependency.kind == script_inputs::DependencyKind::Include {
             root.include_directories
                 .unwrap_or(self.search_directories.len())
         } else {
             self.search_directories.len()
         };
-        directories.extend_from_slice(&self.search_directories[..search_limit]);
+        directories.extend(
+            self.search_directories[..search_limit]
+                .iter()
+                .map(|directory| {
+                    (
+                        directory.visible.clone(),
+                        directory.physical.clone(),
+                        directory.route.clone(),
+                    )
+                }),
+        );
         let mut seen = BTreeSet::new();
         let mut missed = Vec::new();
-        for (directory, backing) in directories {
+        for (directory, backing, lookup_route) in directories {
             let visible = lexical_normalize(&Path::new(&directory).join(&dependency.path));
             let physical = lexical_normalize(&backing.join(&dependency.path));
             let visible = visible
                 .to_str()
                 .ok_or_else(|| link_error("non-UTF-8 linker-script dependency"))?
                 .to_owned();
-            if !seen.insert(visible.clone()) {
-                continue;
-            }
             self.probes += 1;
             if self.probes > MAX_EXPANDED_ARGS * 4 {
                 return Err(link_error("linker-script lookup count exceeds bound"));
+            }
+            let original_miss = lookup_route.join(&dependency.path);
+            if !seen.insert(visible.clone()) {
+                // The earlier equivalent canonical probe missed. Its raw
+                // alias can still be retargeted independently of this one.
+                if original_miss != physical {
+                    self.negative_paths.push(original_miss);
+                }
+                continue;
             }
             if !LINK_ALLOWED_PREFIXES
                 .iter()
@@ -1902,6 +2168,9 @@ impl LinkerScriptCapture<'_> {
                 Ok(metadata) => metadata,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     missed.push(visible);
+                    if original_miss != physical {
+                        self.negative_paths.push(original_miss);
+                    }
                     self.negative_paths.push(physical);
                     continue;
                 }
@@ -1916,7 +2185,25 @@ impl LinkerScriptCapture<'_> {
             }
             let (signature, bytes) =
                 read_stable(&physical, MAX_LINK_INPUT_BYTES).map_err(link_error)?;
-            reject_thin_archive(&bytes)?;
+            if dependency.kind == script_inputs::DependencyKind::Include
+                || script_input_candidate(&bytes)
+            {
+                self.script_input_routes
+                    .push((lookup_route.join(&dependency.path), physical.clone()));
+            }
+            let physical = if bytes.starts_with(thin_archive::MAGIC) {
+                let route = lookup_route.join(&dependency.path);
+                if thin_archive::ordinary_path(&route).map_err(link_error)? != physical {
+                    return Err(link_error(
+                        "thin archive script input differs from lookup route",
+                    ));
+                }
+                self.thin_input_routes
+                    .push((route.clone(), physical.clone()));
+                route
+            } else {
+                physical
+            };
             self.captured_bytes = self
                 .captured_bytes
                 .checked_add(bytes.len() as u64)
@@ -1945,9 +2232,14 @@ fn register_linker_script(
     canonical_paths: Option<&canonical::CanonicalPaths>,
     script_map: &mut BTreeMap<String, (PathBuf, FileSig, TypedDigest, Vec<u8>)>,
     implicit_scripts: &mut Vec<(String, TypedDigest)>,
+    input_routes: &mut Vec<(PathBuf, PathBuf)>,
 ) -> Result<String, String> {
     let (vpath, phys) = canonicalize_under_root(Path::new(raw), workspace_canon, canonical_paths)?;
     let phys = phys.ok_or_else(|| link_error("missing physical linker script path"))?;
+    input_routes.push((
+        physical_input_route(raw, workspace_canon, canonical_paths)?,
+        phys.clone(),
+    ));
     if !script_map.contains_key(&vpath) {
         let (sig, bytes) = read_stable(&phys, MAX_RESPONSE_FILE_BYTES).map_err(link_error)?;
         let digest = compute(LINKER_SCRIPT_DOMAIN, &bytes);
@@ -1962,12 +2254,20 @@ fn register_search_dir(
     workspace_canon: &Path,
     canonical_paths: Option<&canonical::CanonicalPaths>,
     search_dirs: &mut Vec<String>,
-    search_dirs_phys: &mut Vec<(String, PathBuf)>,
+    search_dirs_phys: &mut Vec<LinkSearchDirectory>,
 ) -> Result<(String, PathBuf), String> {
     let (vdir, pdir) = canonicalize_under_root(Path::new(raw), workspace_canon, canonical_paths)?;
     let pdir = pdir.ok_or_else(|| link_error("missing physical search dir"))?;
+    // Keep the original lookup route for selected thin archives. Resolving a
+    // directory alias here would erase the evidence needed to reject or
+    // revalidate a later symlink change.
+    let route = physical_input_route(raw, workspace_canon, canonical_paths)?;
     search_dirs.push(vdir.clone());
-    search_dirs_phys.push((vdir.clone(), pdir.clone()));
+    search_dirs_phys.push(LinkSearchDirectory {
+        visible: vdir.clone(),
+        physical: pdir.clone(),
+        route,
+    });
     Ok((vdir, pdir))
 }
 
@@ -3243,13 +3543,15 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn real_thin_archive_member_mutations_cannot_enter_link_cache() {
+    fn real_thin_archive_members_serve_and_invalidate_all_input_forms() {
+        let (_cas_dir, _coord, lane) = boot_live_lane();
         let wt = crate::test_util::private_tempdir();
+        std::fs::create_dir(wt.path().join("libraries")).unwrap();
         build_script_fixture_input(wt.path());
         build_script_fixture_archive(wt.path(), "ordinary.a", 7);
         let archived = run_real_command(
             "/usr/bin/ar",
-            &["crsDT", "libthin.a", "library.o"],
+            &["crsDT", "libraries/libthin.a", "library.o"],
             wt.path(),
         );
         assert!(
@@ -3257,46 +3559,24 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&archived.stderr)
         );
-        std::fs::write(wt.path().join("thin.ld"), "INPUT(libthin.a)\n").unwrap();
+        std::fs::write(wt.path().join("thin.ld"), "INPUT(libraries/libthin.a)\n").unwrap();
         let direct: Vec<String> = [
             "/usr/bin/ld",
             "-r",
             "input.o",
-            "libthin.a",
+            "libraries/libthin.a",
             "-o",
             "combined.o",
         ]
         .into_iter()
         .map(str::to_owned)
         .collect();
-        let run = || {
-            let args: Vec<&str> = direct[1..].iter().map(String::as_str).collect();
-            let output = run_real_command(&direct[0], &args, wt.path());
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            std::fs::read(wt.path().join("combined.o")).unwrap()
-        };
-        let before = run();
-        let archive_bytes = std::fs::read(wt.path().join("libthin.a")).unwrap();
-        build_script_fixture_archive(wt.path(), "ordinary.a", 11);
-        assert_eq!(
-            std::fs::read(wt.path().join("libthin.a")).unwrap(),
-            archive_bytes
-        );
-        assert_ne!(
-            run(),
-            before,
-            "unchanged thin bytes can link different external member bytes"
-        );
         let named: Vec<String> = [
             "/usr/bin/ld",
             "-r",
             "input.o",
             "-L",
-            ".",
+            "libraries",
             "-lthin",
             "-o",
             "combined.o",
@@ -3316,17 +3596,306 @@ mod tests {
         .into_iter()
         .map(str::to_owned)
         .collect();
+        let env = vec![
+            ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+            ("LC_ALL".to_owned(), "C".to_owned()),
+            ("SOURCE_DATE_EPOCH".to_owned(), "1700000000".to_owned()),
+        ];
+        let prepare = |argv: &[String]| {
+            PreparedNativeLink::prepare(NativeLinkRequest {
+                argv,
+                cwd: wt.path().to_str().unwrap(),
+                env: &env,
+                canonical_paths: None,
+            })
+            .unwrap()
+        };
+        let variants = [direct, named, scripted];
+        let archive_bytes = std::fs::read(wt.path().join("libraries/libthin.a")).unwrap();
+        let mut originals = Vec::new();
+        for argv in &variants {
+            let original = prepare(argv);
+            for path in [
+                b"/__rabs/workspace/libraries/libthin.a".as_slice(),
+                b"/__rabs/workspace/library.o",
+            ] {
+                assert!(
+                    original
+                        .inputs
+                        .inputs
+                        .iter()
+                        .any(|input| input.virtual_path.as_bytes() == path)
+                );
+            }
+            let args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
+            let stock = run_real_command(&argv[0], &args, wt.path());
+            assert!(
+                stock.status.success(),
+                "{}",
+                String::from_utf8_lossy(&stock.stderr)
+            );
+            let expected = std::fs::read(wt.path().join("combined.o")).unwrap();
+            for expected_decision in ["execute", "execute", "execute", "hit"] {
+                std::fs::write(wt.path().join("combined.o"), b"stale output").unwrap();
+                let (decision, bytes, stdout, stderr) =
+                    execute_or_serve_link(&lane, wt.path(), argv);
+                assert_eq!(decision, expected_decision);
+                assert_eq!(bytes, expected);
+                assert_eq!(stdout, stock.stdout);
+                assert_eq!(stderr, stock.stderr);
+            }
+            originals.push((original, expected));
+        }
+        build_script_fixture_archive(wt.path(), "ordinary.a", 11);
+        assert_eq!(
+            std::fs::read(wt.path().join("libraries/libthin.a")).unwrap(),
+            archive_bytes
+        );
+        for (argv, (original, expected)) in variants.iter().zip(originals) {
+            assert!(original.verify_unchanged().is_err());
+            let changed = prepare(argv);
+            assert_ne!(original.action_key, changed.action_key);
+            assert_ne!(
+                original.descriptor.action_inputs,
+                changed.descriptor.action_inputs
+            );
+            let (decision, bytes, _, _) = execute_or_serve_link(&lane, wt.path(), argv);
+            assert_eq!(decision, "execute");
+            assert_ne!(
+                bytes, expected,
+                "member-only mutation must change actual linked bytes"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn thin_archive_closure_refuses_unclosed_members_and_alias_replacement() {
+        use std::os::unix::fs::symlink;
+        let wt = crate::test_util::private_tempdir();
+        std::fs::create_dir(wt.path().join("members")).unwrap();
+        std::fs::create_dir(wt.path().join("libraries")).unwrap();
+        build_script_fixture_archive(wt.path(), "ordinary.a", 7);
+        std::fs::copy(
+            wt.path().join("library.o"),
+            wt.path().join("members/value.o"),
+        )
+        .unwrap();
+        for (archive, member) in [
+            ("libraries/libthin.a", "members/value.o"),
+            ("libraries/nested.a", "ordinary.a"),
+        ] {
+            assert!(
+                run_real_command("/usr/bin/ar", &["crsDT", archive, member], wt.path())
+                    .status
+                    .success()
+            );
+        }
         let env = vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())];
-        for argv in [direct, named, scripted] {
-            let refusal = PreparedNativeLink::prepare(NativeLinkRequest {
+        let prepare = |archive: &str| {
+            let argv = [
+                "/usr/bin/ld",
+                "-r",
+                "--whole-archive",
+                archive,
+                "-o",
+                "combined.o",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+            PreparedNativeLink::prepare(NativeLinkRequest {
                 argv: &argv,
                 cwd: wt.path().to_str().unwrap(),
                 env: &env,
                 canonical_paths: None,
             })
-            .unwrap_err();
-            assert!(refusal.contains("thin archive"), "{refusal}");
-        }
+        };
+        assert!(
+            prepare("libraries/nested.a")
+                .unwrap_err()
+                .contains("nested")
+        );
+        symlink("libraries/libthin.a", wt.path().join("alias.a")).unwrap();
+        assert!(prepare("alias.a").unwrap_err().contains("symlink"));
+
+        std::fs::create_dir(wt.path().join("earlier_empty")).unwrap();
+        std::fs::create_dir(wt.path().join("earlier_shadow")).unwrap();
+        symlink("earlier_empty", wt.path().join("earlier_alias")).unwrap();
+        let search_argv: Vec<String> = [
+            "/usr/bin/ld",
+            "-r",
+            "--whole-archive",
+            "-L",
+            "earlier_alias",
+            "-L",
+            "libraries",
+            "-lthin",
+            "-o",
+            "combined.o",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let search_prepare = || {
+            PreparedNativeLink::prepare(NativeLinkRequest {
+                argv: &search_argv,
+                cwd: wt.path().to_str().unwrap(),
+                env: &env,
+                canonical_paths: None,
+            })
+            .unwrap()
+        };
+        let searched = search_prepare();
+        let search_args: Vec<&str> = search_argv[1..].iter().map(String::as_str).collect();
+        assert!(
+            run_real_command(&search_argv[0], &search_args, wt.path())
+                .status
+                .success()
+        );
+        let previous_output = std::fs::read(wt.path().join("combined.o")).unwrap();
+        build_script_fixture_archive(wt.path(), "earlier_shadow/libthin.a", 11);
+        std::fs::rename(
+            wt.path().join("earlier_alias"),
+            wt.path().join("retained_earlier_alias"),
+        )
+        .unwrap();
+        symlink("earlier_shadow", wt.path().join("earlier_alias")).unwrap();
+        assert!(
+            searched
+                .verify_unchanged()
+                .unwrap_err()
+                .contains("negative search-path")
+        );
+        assert_ne!(searched.action_key, search_prepare().action_key);
+        assert!(
+            run_real_command(&search_argv[0], &search_args, wt.path())
+                .status
+                .success()
+        );
+        assert_ne!(
+            previous_output,
+            std::fs::read(wt.path().join("combined.o")).unwrap()
+        );
+
+        std::fs::create_dir(wt.path().join("responses")).unwrap();
+        std::fs::write(
+            wt.path().join("responses/link.rsp"),
+            "libraries/libthin.a\n",
+        )
+        .unwrap();
+        let response_prepared = prepare("@responses/link.rsp").unwrap();
+        symlink("responses", wt.path().join("response_alias")).unwrap();
+        assert!(
+            prepare("@response_alias/link.rsp")
+                .unwrap_err()
+                .contains("symlink")
+        );
+        std::fs::rename(
+            wt.path().join("responses"),
+            wt.path().join("retained_responses"),
+        )
+        .unwrap();
+        symlink("retained_responses", wt.path().join("responses")).unwrap();
+        assert!(
+            response_prepared
+                .verify_unchanged()
+                .unwrap_err()
+                .contains("symlink")
+        );
+
+        std::fs::create_dir(wt.path().join("scripts")).unwrap();
+        std::fs::create_dir(wt.path().join("includes")).unwrap();
+        std::fs::write(
+            wt.path().join("scripts/entry.ld"),
+            "INCLUDE includes/fragment.ld\n",
+        )
+        .unwrap();
+        std::fs::write(
+            wt.path().join("includes/fragment.ld"),
+            "INPUT(libraries/libthin.a)\n",
+        )
+        .unwrap();
+        let script_prepared = prepare("scripts/entry.ld").unwrap();
+        symlink("scripts", wt.path().join("script_alias")).unwrap();
+        assert!(
+            prepare("script_alias/entry.ld")
+                .unwrap_err()
+                .contains("symlink")
+        );
+        std::fs::rename(
+            wt.path().join("includes"),
+            wt.path().join("retained_includes"),
+        )
+        .unwrap();
+        symlink("retained_includes", wt.path().join("includes")).unwrap();
+        assert!(
+            script_prepared
+                .verify_unchanged()
+                .unwrap_err()
+                .contains("symlink")
+        );
+
+        symlink("libraries", wt.path().join("library_alias")).unwrap();
+        let duplicate_argv: Vec<String> = [
+            "/usr/bin/ld",
+            "-r",
+            "libraries/libthin.a",
+            "-L",
+            "library_alias",
+            "-lthin",
+            "-o",
+            "combined.o",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert!(
+            PreparedNativeLink::prepare(NativeLinkRequest {
+                argv: &duplicate_argv,
+                cwd: wt.path().to_str().unwrap(),
+                env: &env,
+                canonical_paths: None,
+            })
+            .unwrap_err()
+            .contains("symlink")
+        );
+
+        let member_bytes = std::fs::read(wt.path().join("members/value.o")).unwrap();
+        std::fs::write(wt.path().join("members/value.o"), b"INPUT(other.o)\n").unwrap();
+        assert!(
+            prepare("libraries/libthin.a")
+                .unwrap_err()
+                .contains("ordinary ELF")
+        );
+        let mut deferred = member_bytes.clone();
+        deferred.extend_from_slice(b".gnu.lto_");
+        std::fs::write(wt.path().join("members/value.o"), deferred).unwrap();
+        assert!(
+            prepare("libraries/libthin.a")
+                .unwrap_err()
+                .contains("ordinary ELF")
+        );
+        std::fs::write(wt.path().join("members/value.o"), member_bytes).unwrap();
+
+        let prepared = prepare("libraries/libthin.a").unwrap();
+        let before = FileSig::of(&std::fs::metadata(wt.path().join("members/value.o")).unwrap());
+        std::fs::rename(
+            wt.path().join("members"),
+            wt.path().join("retained_members"),
+        )
+        .unwrap();
+        symlink("retained_members", wt.path().join("members")).unwrap();
+        assert_eq!(
+            before,
+            FileSig::of(&std::fs::metadata(wt.path().join("members/value.o")).unwrap())
+        );
+        assert!(prepared.verify_unchanged().unwrap_err().contains("symlink"));
+        assert!(
+            prepare("libraries/libthin.a")
+                .unwrap_err()
+                .contains("symlink")
+        );
     }
 
     #[cfg(target_os = "linux")]
