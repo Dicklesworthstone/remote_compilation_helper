@@ -21,6 +21,7 @@ use super::remote_toolchains::{
 };
 use super::service::{AdmittedOperation, OperationAdmissions};
 use super::target_state::TargetCacheConfig;
+use super::whole_command_cache::WholeCommandCacheConfig;
 use super::{SharedRuntime, ordinary_directory, overlap, plain_absolute, private_directory};
 use crate::coord::{source_manifest, worker_delivery};
 use crate::edge::live_facts::read_stable;
@@ -134,6 +135,10 @@ struct ServiceProfile {
     /// Restore only private target copies, partitioned by authenticated edge.
     #[serde(default)]
     target_cache: Option<TargetCacheConfig>,
+    /// Cache only closed whole-command results under server-owned limits and
+    /// runtime identity; entries remain partitioned by authenticated edge.
+    #[serde(default)]
+    whole_command_cache: Option<WholeCommandCacheConfig>,
     jobs_per_root: u32,
 }
 
@@ -179,6 +184,9 @@ impl ServiceProfile {
             "remote toolchain file cache must be at most 64 GiB",
         )?;
         if let Some(cache) = &self.target_cache {
+            cache.validate()?;
+        }
+        if let Some(cache) = &self.whole_command_cache {
             cache.validate()?;
         }
         let mut roots = vec![&self.state_root, &self.input_root, &self.operation_root];
@@ -549,6 +557,9 @@ pub fn run_service_profile(
         "target_cache":config.target_cache.as_ref().map(|cache| json!({
             "runtime_epoch":cache.runtime_epoch,
             "max_bytes":cache.max_bytes, "max_families":cache.max_families})),
+        "whole_command_cache":config.whole_command_cache.as_ref().map(|cache| json!({
+            "runtime_epoch":cache.runtime_epoch,
+            "max_output_bytes":cache.max_output_bytes, "max_entries":cache.max_entries})),
         "network_workers":config.max_sessions().min(NETWORK_WORKERS),
         "max_sessions":config.max_sessions(),
         "jobs_per_root":config.jobs_per_root, "build_identity":build_identity,
@@ -1066,6 +1077,7 @@ async fn handle_session<S: AsyncRead + AsyncWrite + Unpin>(
         config.wrapper.clone(),
         config.operation_root.clone(),
         config.target_cache.clone(),
+        config.whole_command_cache.clone(),
         inputs,
         *settings,
         stdout.try_clone()?,
@@ -3059,6 +3071,7 @@ mod tests {
         assert_eq!(profile.toolchain_cache_entries, 4);
         assert_eq!(profile.toolchain_file_cache_bytes, 0);
         assert!(profile.target_cache.is_none());
+        assert!(profile.whole_command_cache.is_none());
         assert_eq!(profile.max_sessions(), 4);
         profile.validate().unwrap();
         profile.max_roots = 32;
@@ -3194,6 +3207,50 @@ mod tests {
             json!({"runtime_epoch":"runtime", "authenticated_edge_pin":"ab".repeat(32)}),
         ] {
             assert!(serde_json::from_value::<TargetCacheConfig>(value).is_err());
+        }
+    }
+
+    #[test]
+    fn remote_whole_command_cache_is_explicit_bounded_server_policy() {
+        let (_owner, mut profile) = service_profile();
+        profile.validate().unwrap();
+        assert!(profile.whole_command_cache.is_none());
+
+        let cache: WholeCommandCacheConfig =
+            serde_json::from_value(json!({"runtime_epoch":"coordinator-runtime-1"})).unwrap();
+        assert_eq!(cache.max_output_bytes, 256 * 1024 * 1024);
+        assert_eq!(cache.max_entries, 64);
+        profile.whole_command_cache = Some(cache);
+        profile.validate().unwrap();
+
+        for value in [
+            json!({"runtime_epoch":"coordinator-runtime-1", "max_output_bytes":1,
+                "max_entries":1}),
+            json!({"runtime_epoch":"a".repeat(256), "max_output_bytes":1024 * 1024 * 1024,
+                "max_entries":256}),
+        ] {
+            profile.whole_command_cache = Some(serde_json::from_value(value).unwrap());
+            profile.validate().unwrap();
+        }
+        for value in [
+            json!({"runtime_epoch":""}),
+            json!({"runtime_epoch":"a".repeat(257)}),
+            json!({"runtime_epoch":"runtime/escape"}),
+            json!({"runtime_epoch":"runtime\n"}),
+            json!({"runtime_epoch":"runtime", "max_output_bytes":0}),
+            json!({"runtime_epoch":"runtime", "max_output_bytes":1024_u64 * 1024 * 1024 + 1}),
+            json!({"runtime_epoch":"runtime", "max_entries":0}),
+            json!({"runtime_epoch":"runtime", "max_entries":257}),
+        ] {
+            profile.whole_command_cache = Some(serde_json::from_value(value.clone()).unwrap());
+            assert!(profile.validate().is_err(), "{value}");
+        }
+        for value in [
+            json!({}),
+            json!({"runtime_epoch":"runtime", "path":"/peer/cache"}),
+            json!({"runtime_epoch":"runtime", "authenticated_edge_pin":"ab".repeat(32)}),
+        ] {
+            assert!(serde_json::from_value::<WholeCommandCacheConfig>(value).is_err());
         }
     }
 
