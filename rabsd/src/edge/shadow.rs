@@ -20,7 +20,9 @@
 //! so the reported hit count remains an honest upper bound.
 
 use rabs_key::action_key::compute_action_key;
-use rabs_key::invocation::{SourceInput, parse as parse_rustc_invocation};
+use rabs_key::invocation::{
+    NormalizedRustcInvocation, SourceInput, parse as parse_rustc_invocation,
+};
 use rabs_key::typed_digest::compute;
 use rabs_protocol::descriptor::{ActionClass, ActionDescriptor};
 use rabs_protocol::redaction::redact_argv;
@@ -54,26 +56,53 @@ pub struct ShadowDecision {
 /// Classify the invocation (shadow heuristics; F-epic classes).
 #[must_use]
 pub fn classify(argv: &[String]) -> ActionClass {
-    let crate_name = argv.iter().enumerate().find_map(|(idx, arg)| {
-        arg.strip_prefix("--crate-name=").or_else(|| {
-            (arg == "--crate-name")
-                .then(|| argv.get(idx + 1).map(String::as_str))
-                .flatten()
-        })
-    });
-    if crate_name == Some("build_script_build") {
+    classify_parsed(parse_rustc_invocation(argv, None).ok().as_ref(), "")
+}
+
+fn classify_parsed(invocation: Option<&NormalizedRustcInvocation>, cwd: &str) -> ActionClass {
+    let Some(invocation) = invocation else {
+        return ActionClass::RustcWorkspaceCompile;
+    };
+    if invocation.crate_name.as_deref() == Some("build_script_build") {
         return ActionClass::BuildScriptCompile;
     }
-    // Registry sources compile from the cargo registry cache; workspace
-    // members compile from anywhere else.
-    let from_registry = argv
-        .iter()
-        .any(|a| a.contains("/registry/src/") || a.contains("\\registry\\src\\"));
-    if from_registry {
+    if let Some(SourceInput::Path(source)) = &invocation.source
+        && cargo_cache_source(source, cwd)
+    {
         ActionClass::RustcDependencyCompile
     } else {
         ActionClass::RustcWorkspaceCompile
     }
+}
+
+// Shadow frames have no Cargo source ID or directory-source witness. Use only
+// the compiler's source operand and its cwd; other arguments can point into
+// Cargo's cache even while compiling a workspace member.
+fn cargo_cache_source(source: &str, cwd: &str) -> bool {
+    let windows_absolute = |path: &str| {
+        path.starts_with(r"\\")
+            || matches!(path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
+    };
+    let absolute = source.starts_with('/') || windows_absolute(source);
+    let windows = windows_absolute(source) || (!absolute && windows_absolute(cwd));
+    let mut components = Vec::new();
+    for path in [if absolute { "" } else { cwd }, source] {
+        for part in path.split(|c| c == '/' || (windows && c == '\\')) {
+            match part {
+                "" | "." => continue,
+                // Lexically resolving parents could cross a symlink.
+                ".." | ".git" => return false,
+                _ => components.push(part),
+            }
+        }
+    }
+    components.windows(5).any(|parts| match parts {
+        ["registry", "src", _, _, _] => true,
+        ["git", "checkouts", _, revision, _] => {
+            (7..=64).contains(&revision.len()) && revision.bytes().all(|c| c.is_ascii_hexdigit())
+        }
+        _ => false,
+    })
 }
 
 fn format_kv_list(items: &[(String, Option<String>)]) -> String {
@@ -318,7 +347,7 @@ pub fn shadow_descriptor(observation: &ConsultObservation) -> ActionDescriptor {
     ActionDescriptor {
         key_epoch: 1,
         projection_epoch: 0, // 0 = shadow projection (upper bound)
-        action_class: classify(&observation.argv),
+        action_class: classify_parsed(parsed.as_ref(), &observation.cwd),
         normalized_invocation: compute(
             "rabs.shadow.normalized-invocation.v2",
             &normalized_invocation_bytes,
@@ -600,6 +629,61 @@ mod tests {
             classify(&observation(&["/tc/rustc", "--crate-name", "fx", "src/main.rs"]).argv),
             ActionClass::RustcWorkspaceCompile
         );
+    }
+
+    #[test]
+    fn shadow_receipts_classify_the_compiler_input_in_its_working_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut plane = ShadowPlane::open(dir.path()).unwrap();
+        let git = "/home/u/.cargo/git/checkouts/demo-abcd/1234abc/crates/demo";
+        let cases: &[(&str, &[&str], ActionClass)] = &[
+            (git, &["src/lib.rs"], ActionClass::RustcDependencyCompile),
+            (
+                "/workspace",
+                &[r"C:\cargo\git\checkouts\demo-abcd\1234abc\src\lib.rs"],
+                ActionClass::RustcDependencyCompile,
+            ),
+            (
+                "/workspace",
+                &[
+                    "--extern",
+                    "dep=/cargo/registry/src/index/dep-1.0/libdep.rlib",
+                    "--out-dir=/cargo/registry/src/index/dep-1.0/out",
+                    "src/main.rs",
+                ],
+                ActionClass::RustcWorkspaceCompile,
+            ),
+            (
+                git,
+                &["/workspace/src/main.rs"],
+                ActionClass::RustcWorkspaceCompile,
+            ),
+            (
+                "/workspace",
+                &["git/checkouts/project/main/src/lib.rs"],
+                ActionClass::RustcWorkspaceCompile,
+            ),
+            (
+                git,
+                &["--crate-name=build_script_build", "build.rs"],
+                ActionClass::BuildScriptCompile,
+            ),
+        ];
+        for (cwd, args, class) in cases {
+            let mut obs = observation(&["/tc/rustc"]);
+            obs.cwd = (*cwd).into();
+            obs.argv.extend(args.iter().map(|s| (*s).to_owned()));
+            let decision = plane.on_consult("test", &obs, |_| "leader").unwrap();
+            assert_eq!(decision.class, format!("{class:?}"), "{cwd} {args:?}");
+        }
+        let report = shadow_report(dir.path()).unwrap();
+        for (class, count) in [
+            ("RustcDependencyCompile", 2),
+            ("RustcWorkspaceCompile", 3),
+            ("BuildScriptCompile", 1),
+        ] {
+            assert!(report.contains(&format!("\"class\":\"{class}\",\"consults\":{count}")));
+        }
     }
 
     #[test]
