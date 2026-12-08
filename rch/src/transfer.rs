@@ -14,6 +14,7 @@ mod retrieval_space;
 #[cfg(all(test, unix))]
 mod retrieval_space_tests;
 pub(crate) mod source_content_barrier;
+mod windows_source_namespace;
 
 /// Upload a finite program before acquiring its source-activity lock. An SSH
 /// channel stalled halfway through `sh -s` must not hold that lock before any
@@ -714,6 +715,11 @@ fn hash_windows_source_entries(
     directories: Vec<PathBuf>,
     allow_links: bool,
 ) -> Result<Vec<WindowsSourceEntry>> {
+    // Validate the whole selected namespace before hashing or contacting the
+    // receiver. Comparing only changed entries would miss an alias of an
+    // unchanged file; pruning directories first would hide empty-name and
+    // explicit-parent conflicts. Files and links are both non-directories.
+    windows_source_namespace::validate(&paths, &directories)?;
     let utf8 = |path: &Path| {
         path.to_str()
             .map(str::to_owned)
@@ -6237,6 +6243,15 @@ mkdir -p {source}
                     "source-content proof refuses non-regular rsync item {itemized:?} at {raw_path:?}"
                 );
             }
+            // C-locale rsync quotes non-ASCII bytes in its human listing.
+            // Windows archives need the actual selected filename bytes for
+            // namespace validation, hashing and literal archive membership.
+            let decoded_path = if self.worker_platform.is_windows() {
+                Cow::Owned(windows_source_namespace::decode_rsync_name(raw_path)?)
+            } else {
+                Cow::Borrowed(raw_path)
+            };
+            let raw_path = decoded_path.as_ref();
             let relative = raw_path.strip_prefix("./").unwrap_or(raw_path);
             if relative.is_empty()
                 || relative.chars().any(char::is_control)
@@ -29027,6 +29042,202 @@ exec /usr/bin/rsync "$@" -e "sh -c 'if [ \"\$1\" = -l ]; then shift 2; fi; shift
             assert!(
                 TransferPipeline::windows_archive_destination(input).is_err(),
                 "must refuse unsafe remote archive destination {input:?}"
+            );
+        }
+    }
+
+    /// bd-qorrj: check the entire selection before any file read or receiver
+    /// command. An alias remains invalid even when a receiver might already
+    /// have one of its two spellings with matching bytes.
+    #[test]
+    fn windows_source_namespace_precedes_hashing_and_directory_pruning() {
+        let _guard = test_guard!();
+        let root = tempfile::tempdir().unwrap();
+        for (paths, directories) in [
+            (vec!["src/File.rs", "src/file.rs"], vec!["src/"]),
+            (vec!["src/file.rs"], vec!["Src/"]),
+            (vec!["NUL.rs"], vec![]),
+            (vec![], vec!["empty./"]),
+        ] {
+            let result = hash_windows_source_entries(
+                root.path(),
+                paths.into_iter().map(PathBuf::from).collect(),
+                directories.into_iter().map(PathBuf::from).collect(),
+                true,
+            );
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("Windows"), "{error}");
+            assert!(!error.contains("stat selected source"), "{error}");
+        }
+        // A representable name still reaches the ordinary source identity
+        // check; namespace validation must not manufacture a missing file.
+        let error = hash_windows_source_entries(
+            root.path(),
+            vec![PathBuf::from("src/missing.rs")],
+            Vec::new(),
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("stat selected source"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn windows_source_namespace_refuses_a_selected_link_as_another_members_parent() {
+        let _guard = test_guard!();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("actual")).unwrap();
+        std::fs::write(root.path().join("actual/input.rs"), b"selected bytes").unwrap();
+        std::os::unix::fs::symlink("actual", root.path().join("alias")).unwrap();
+        let error = hash_windows_source_entries(
+            root.path(),
+            ["alias", "alias/input.rs"].map(PathBuf::from).to_vec(),
+            Vec::new(),
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("aliases or conflicts on Windows"), "{error}");
+        // An ordinary selected link keeps the established upload behavior.
+        let entries = hash_windows_source_entries(
+            root.path(),
+            vec![PathBuf::from("alias")],
+            Vec::new(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].kind, WindowsSourceKind::Symlink);
+        assert_eq!(
+            std::fs::read(root.path().join("actual/input.rs")).unwrap(),
+            b"selected bytes"
+        );
+    }
+
+    /// Linux supplies a case-sensitive dispatcher fixture and the same local
+    /// receiver seam as the existing Windows incremental-upload regression.
+    /// No receiver command may create its destination after local refusal.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn windows_source_upload_refuses_aliases_before_receiver_activity() {
+        let _guard = test_guard!();
+        let storage = tempfile::tempdir().unwrap();
+        for (index, names) in [
+            vec!["src/File.rs", "src/file.rs"],
+            vec!["Src/one.rs", "src/two.rs"],
+            vec!["src/NUL.rs"],
+            vec!["src/trailing."],
+            vec!["parent /input.rs"],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let local = storage.path().join(format!("dispatcher-{index}"));
+            for name in &names {
+                let path = local.join(name);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, b"source must remain intact").unwrap();
+            }
+            for selected_only in [false, true] {
+                let mirror = storage
+                    .path()
+                    .join(format!("receiver-{index}-{selected_only}"));
+                let mut pipeline = TransferPipeline::new(
+                    local.clone(),
+                    "windows-namespace".into(),
+                    "namespace-hash".into(),
+                    TransferConfig::default(),
+                )
+                .with_worker_platform(WorkerPlatform::Windows);
+                if selected_only {
+                    let selected: Vec<_> = names.iter().map(PathBuf::from).collect();
+                    pipeline = pipeline.with_sync_include_patterns(
+                        clean_overlay_include_patterns(&local, &selected).unwrap(),
+                    );
+                }
+                let error = pipeline
+                    .windows_source_update(WindowsSourceReceiver::Local, mirror.to_str().unwrap())
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    error.contains("Windows"),
+                    "{names:?}, selected={selected_only}: {error}"
+                );
+                assert!(
+                    !mirror.exists(),
+                    "refused selection ran the receiver: {names:?}"
+                );
+                for name in &names {
+                    assert_eq!(
+                        std::fs::read(local.join(name)).unwrap(),
+                        b"source must remain intact"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn windows_source_upload_preserves_compatible_names_and_selected_scope() {
+        let _guard = test_guard!();
+        let storage = tempfile::tempdir().unwrap();
+        let local = storage.path().join("dispatcher");
+        let names = [
+            "src/literal[1].rs",
+            "src/name with spaces.rs",
+            "src/雪.rs",
+            "devices/COM0.rs",
+            "devices/COM10.rs",
+            "devices/nulled.txt",
+            ".ntm-fixtures/input.txt",
+        ];
+        for name in names {
+            let path = local.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, name.as_bytes()).unwrap();
+        }
+        std::fs::create_dir(local.join("empty")).unwrap();
+        for selected_only in [false, true] {
+            let mirror = storage.path().join(format!("receiver-{selected_only}"));
+            let mut pipeline = TransferPipeline::new(
+                local.clone(),
+                "windows-valid-namespace".into(),
+                "valid-namespace-hash".into(),
+                TransferConfig::default(),
+            )
+            .with_worker_platform(WorkerPlatform::Windows);
+            let selected = [&names[0], &names[2], &names[6]].map(PathBuf::from);
+            if selected_only {
+                pipeline = pipeline.with_sync_include_patterns(
+                    clean_overlay_include_patterns(&local, &selected).unwrap(),
+                );
+            }
+            let uploaded = pipeline
+                .windows_source_update(WindowsSourceReceiver::Local, mirror.to_str().unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                uploaded.files_transferred,
+                if selected_only { 3 } else { 7 }
+            );
+            for name in names {
+                if !selected_only || selected.contains(&PathBuf::from(name)) {
+                    assert_eq!(std::fs::read(mirror.join(name)).unwrap(), name.as_bytes());
+                } else {
+                    assert!(!mirror.join(name).exists(), "unselected name {name}");
+                }
+            }
+            assert_eq!(mirror.join("empty").is_dir(), !selected_only);
+            let repeated = pipeline
+                .windows_source_update(WindowsSourceReceiver::Local, mirror.to_str().unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                (repeated.files_transferred, repeated.bytes_transferred),
+                (0, 0)
             );
         }
     }
