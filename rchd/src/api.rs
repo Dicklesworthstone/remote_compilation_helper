@@ -6537,6 +6537,13 @@ mod tests {
         let mut capabilities = worker.capabilities().await;
         capabilities.build_disk_free_gb = Some(free_gib);
         capabilities.build_disk_total_gb = Some(200.0);
+        // A `remote_base` override is a second required build root. Since
+        // 3de1c974 pressure is Critical until a probe measures it, so a healthy
+        // probe of such a worker reports both filesystems.
+        if let Some(staging) = capabilities.staging_disk.as_mut() {
+            staging.free_gb = Some(free_gib);
+            staging.total_gb = Some(200.0);
+        }
         worker.set_capabilities(capabilities).await;
     }
 

@@ -5476,6 +5476,13 @@ mod tests {
                 ..Default::default()
             };
             let mut unavailable = available.clone();
+            // Inventory can no longer refuse a pinned toolchain: since 87587b80
+            // the worker's default rustc cannot reject an installed alternative,
+            // and the exact toolchain's execution preflight is the requirement.
+            // A real publication (`publish_capabilities`) revokes that proof in
+            // the same critical section that swaps the inventory; these cases
+            // model that, so the revoked proof is what refuses the stale selection.
+            let mut publication_revokes_toolchain_proof = false;
             match case {
                 "tool" => {
                     request.required_runtime = RequiredRuntime::None;
@@ -5521,6 +5528,7 @@ mod tests {
                         "rustc 1.90.0 (fixture)",
                     ));
                     unavailable.rustc_version = Some("rustc 1.91.0-nightly (fixture)".into());
+                    publication_revokes_toolchain_proof = true;
                 }
                 "version" => {
                     request.toolchain = Some(rch_common::ToolchainInfo::new(
@@ -5529,6 +5537,7 @@ mod tests {
                         "rustc 1.90.0 (fixture)",
                     ));
                     unavailable.rustc_version = Some("rustc 1.90.1 (fixture)".into());
+                    publication_revokes_toolchain_proof = true;
                 }
                 _ => unreachable!(),
             }
@@ -5561,6 +5570,10 @@ mod tests {
             .await;
             assert!(unavailable.has_runtime(request.required_runtime), "{case}");
             *publication = unavailable;
+            if publication_revokes_toolchain_proof {
+                // Same order as publish_capabilities: capabilities, then preflight.
+                worker.toolchain_preflight.write().await.invalidate();
+            }
             drop(publication);
             assert!(
                 pending.await.is_none(),

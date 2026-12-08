@@ -2007,6 +2007,23 @@ enabled = true
             1
         );
         let worker = pool.get(&WorkerId::new("storage-worker")).await.unwrap();
+        // Since 3de1c974 an override root is a required build root: until a
+        // probe measures it (and the canonical build disk) pressure is Critical.
+        assert!(
+            !worker.reserve_slots(1).await,
+            "an unmeasured staging root must not admit work"
+        );
+        let mut measured = worker.capabilities().await;
+        measured.build_disk_free_gb = Some(100.0);
+        measured.build_disk_total_gb = Some(200.0);
+        let staging = measured
+            .staging_disk
+            .as_mut()
+            .expect("a remote_base worker carries its staging root");
+        assert_eq!(staging.root, "/mnt/original/rch");
+        staging.free_gb = Some(100.0);
+        staging.total_gb = Some(200.0);
+        worker.set_capabilities(measured).await;
         assert!(worker.reserve_slots(1).await);
         let original = worker.endpoint_snapshot().await;
         std::fs::write(&path, inventory(Some("/mnt/replacement/rch///"), "linux")).unwrap();

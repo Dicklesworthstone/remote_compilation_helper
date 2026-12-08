@@ -6736,6 +6736,30 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
         (pool, selector, request)
     }
 
+    /// Since dfb51c14 a `--target` build is admitted only for a known
+    /// toolchain whose target library a probe has found on the worker (an
+    /// unknown owner is refused before any worker is considered). Give the
+    /// request a project toolchain and seed a current, successful target proof
+    /// on *every* fixture worker, so the OS gate alone decides between them.
+    async fn prove_targets_on_every_worker(pool: &WorkerPool, request: &mut SelectionRequest) {
+        request.toolchain = Some(ToolchainInfo::new("stable", None, "rustc 1.90.0 (fixture)"));
+        let requirements = ExecutionRequirements::new(request);
+        assert_eq!(requirements.preflight_requirement_error(), None);
+        assert!(
+            !requirements.preflight_targets().is_empty(),
+            "the fixture command must carry a target requirement"
+        );
+        let key = requirements
+            .preflight_cache_key()
+            .expect("a target requirement has a preflight key")
+            .to_owned();
+        for worker in pool.all_workers().await {
+            worker
+                .record_toolchain_preflight(key.clone(), true, None)
+                .await;
+        }
+    }
+
     #[tokio::test]
     async fn test_os_declared_worker_excluded_from_unqualified_command() {
         // The regression this gate exists for: a Windows worker must not absorb
@@ -6750,8 +6774,9 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
 
     #[tokio::test]
     async fn test_os_declared_worker_selected_for_matching_target() {
-        let (pool, selector, request) =
+        let (pool, selector, mut request) =
             os_gate_fixture("cargo build --target x86_64-pc-windows-msvc").await;
+        prove_targets_on_every_worker(&pool, &mut request).await;
 
         let result = selector.select(&pool, &request).await;
         let selected = result.worker.expect("Expected a worker");
@@ -6918,8 +6943,9 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
     #[tokio::test]
     async fn test_windows_gnu_target_does_not_require_windows_host() {
         // mingw cross-compiles fine from Linux, so it must stay unconstrained.
-        let (pool, selector, request) =
+        let (pool, selector, mut request) =
             os_gate_fixture("cargo build --target x86_64-pc-windows-gnu").await;
+        prove_targets_on_every_worker(&pool, &mut request).await;
 
         let result = selector.select(&pool, &request).await;
         let selected = result.worker.expect("Expected a worker");
