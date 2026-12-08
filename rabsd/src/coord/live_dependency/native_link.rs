@@ -662,6 +662,7 @@ impl PreparedNativeLink {
         // resolves each library under the exact linkage mode active at its argv position!
         let mut named_libs: Vec<(String, bool)> = Vec::new();
         let mut static_mode = false;
+        let mut search_mode_stack = Vec::new();
         let mut parse_tokens: Vec<String> = Vec::new();
         let mut file_map: BTreeMap<String, (PathBuf, FileSig, ObjectId, Vec<u8>)> = BTreeMap::new();
         let mut script_map: BTreeMap<String, (PathBuf, FileSig, TypedDigest, Vec<u8>)> =
@@ -900,15 +901,42 @@ impl PreparedNativeLink {
                     parse_tokens.push(arg.to_owned());
                     i += 1;
                 }
-                "-static" | "-Bstatic" | "-dn" | "-non_shared" => {
+                "--push-state" | "-push-state" => {
+                    search_mode_stack.push(static_mode);
+                    parse_tokens.push(arg.to_owned());
+                    i += 1;
+                }
+                "--pop-state" | "-pop-state" => {
+                    static_mode = search_mode_stack
+                        .pop()
+                        .ok_or_else(|| link_error("--pop-state without matching --push-state"))?;
+                    parse_tokens.push(arg.to_owned());
+                    i += 1;
+                }
+                "-static" | "--static" | "-Bstatic" | "--Bstatic" | "-dn" | "--dn"
+                | "-non_shared" | "--non_shared" | "-n" | "-N" | "-nmagic" | "--nmagic"
+                | "--omagic" | "-aarchive" => {
                     static_mode = true;
                     parse_tokens.push(arg.to_owned());
                     i += 1;
                 }
-                "-Bdynamic" | "-dy" | "-call_shared" => {
+                "-Bdynamic" | "--Bdynamic" | "-dy" | "--dy" | "-call_shared" | "--call_shared"
+                | "-ashared" | "-adefault" => {
                     static_mode = false;
                     parse_tokens.push(arg.to_owned());
                     i += 1;
+                }
+                "-a" => {
+                    let mode = flat_args
+                        .get(i + 1)
+                        .ok_or_else(|| link_error("-a requires archive, shared, or default"))?;
+                    static_mode = match mode.as_str() {
+                        "archive" => true,
+                        "shared" | "default" => false,
+                        _ => return Err(link_error(format!("unsupported -a search mode {mode}"))),
+                    };
+                    parse_tokens.push(format!("-a{mode}"));
+                    i += 2;
                 }
                 // Two-token value flags: normalize into one `-flag=val` token
                 // so `parse_link` never mistakes the flag operand for an input file.
@@ -1042,16 +1070,15 @@ impl PreparedNativeLink {
                 resolved_lib_files
                     .entry(vpath)
                     .or_insert((phys, sig, obj, bytes));
-            } else if !earlier_missed.is_empty() {
-                // System library not in `-L` dirs: still record every missed
-                // candidate in `-L` dirs as negative dependencies so adding a
-                // shadowing local library in any `-L` dir forces a cache miss!
-                closure.resolved_libraries.push(ResolvedLinkerSearchItem {
-                    requested_name: format!("-l{lib_name}"),
-                    selected_virtual_path: format!("/__rabs/toolchain/syslib/lib{lib_name}"),
-                    object: ObjectId(compute("rabs.syslib-placeholder.v1", lib_name.as_bytes())),
-                    earlier_missed_paths: earlier_missed,
-                });
+            } else {
+                // The host linker may still find this name through implicit
+                // system directories or its default script. Neither the name
+                // nor the explicit search misses identify those selected
+                // bytes. Pass the original command through without cache
+                // authority until its actual library closure is captured.
+                return Err(link_error(format!(
+                    "unresolved native library -l{lib_name}: implicit system-library closure is not captured"
+                )));
             }
         }
 
@@ -2412,6 +2439,438 @@ mod tests {
             }
             other => panic!("unexpected native link decision: {other:?}"),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unresolved_named_libraries_never_receive_name_only_cache_identity() {
+        let wt = crate::test_util::private_tempdir();
+        std::fs::create_dir(wt.path().join("empty-libs")).unwrap();
+        std::fs::write(wt.path().join("input.c"), "int value(void) { return 7; }\n").unwrap();
+        let compiled = run_real_command(
+            "/usr/bin/cc",
+            &["-g0", "-c", "input.c", "-o", "input.o"],
+            wt.path(),
+        );
+        assert!(
+            compiled.status.success(),
+            "native fixture compilation failed: {}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let env = vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())];
+        for tool in ["/usr/bin/ld", "/usr/bin/cc"] {
+            for library in ["-lm", "-l:libm.a"] {
+                for explicit_search in [false, true] {
+                    let mut argv = vec![tool.to_owned(), "input.o".to_owned()];
+                    if explicit_search {
+                        argv.extend(["-L".to_owned(), "empty-libs".to_owned()]);
+                    }
+                    argv.extend([library.to_owned(), "-o".to_owned(), "output".to_owned()]);
+                    let refusal = PreparedNativeLink::prepare(NativeLinkRequest {
+                        argv: &argv,
+                        cwd: wt.path().to_str().unwrap(),
+                        env: &env,
+                        canonical_paths: None,
+                    })
+                    .unwrap_err();
+                    assert!(
+                        refusal.contains(&format!("unresolved native library {library}:")),
+                        "{argv:?} received an unrelated refusal: {refusal}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn real_direct_link_preserves_resolved_library_hits_and_invalidations() {
+        let (_cas_dir, _coord, lane) = boot_live_lane();
+        let wt = crate::test_util::private_tempdir();
+        std::fs::create_dir(wt.path().join("earlier")).unwrap();
+        std::fs::create_dir(wt.path().join("libs")).unwrap();
+        std::fs::write(
+            wt.path().join("input.c"),
+            "int library_value(void); int value(void) { return library_value(); }\n",
+        )
+        .unwrap();
+        assert!(
+            run_real_command(
+                "/usr/bin/cc",
+                &["-O0", "-g0", "-c", "input.c", "-o", "input.o"],
+                wt.path(),
+            )
+            .status
+            .success()
+        );
+        let build_library = |value| {
+            std::fs::write(
+                wt.path().join("library.c"),
+                format!("int library_value(void) {{ return {value}; }}\n"),
+            )
+            .unwrap();
+            assert!(
+                run_real_command(
+                    "/usr/bin/cc",
+                    &["-O0", "-g0", "-c", "library.c", "-o", "library.o"],
+                    wt.path(),
+                )
+                .status
+                .success()
+            );
+            assert!(
+                run_real_command(
+                    "/usr/bin/ar",
+                    &["rcsD", "libs/libcachevalue.a", "library.o"],
+                    wt.path(),
+                )
+                .status
+                .success()
+            );
+        };
+        build_library(7);
+        let argv: Vec<String> = [
+            "/usr/bin/ld",
+            "-r",
+            "--build-id=none",
+            "input.o",
+            "-L",
+            "earlier",
+            "-L",
+            "libs",
+            "-Bstatic",
+            "-lcachevalue",
+            "-o",
+            "combined.o",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let env = vec![
+            ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+            ("LC_ALL".to_owned(), "C".to_owned()),
+            ("SOURCE_DATE_EPOCH".to_owned(), "1700000000".to_owned()),
+        ];
+        let prepare = || {
+            PreparedNativeLink::prepare(NativeLinkRequest {
+                argv: &argv,
+                cwd: wt.path().to_str().unwrap(),
+                env: &env,
+                canonical_paths: None,
+            })
+            .unwrap()
+        };
+        let original = prepare();
+        assert_eq!(
+            original.implicit_closure.resolved_libraries[0].selected_virtual_path,
+            "/__rabs/workspace/libs/libcachevalue.a"
+        );
+        assert_eq!(
+            original.implicit_closure.resolved_libraries[0].earlier_missed_paths,
+            ["/__rabs/workspace/earlier/libcachevalue.a"]
+        );
+
+        // Use the identical real command for the stock reference. Subsequent
+        // executions must earn the existing coordinator's sampling threshold.
+        let raw_args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
+        let stock = run_real_command(&argv[0], &raw_args, wt.path());
+        assert!(
+            stock.status.success(),
+            "stock direct link failed: {}",
+            String::from_utf8_lossy(&stock.stderr)
+        );
+        let expected = std::fs::read(wt.path().join("combined.o")).unwrap();
+        for _ in 0..3 {
+            let (decision, bytes, stdout, stderr) = execute_or_serve_link(&lane, wt.path(), &argv);
+            assert_eq!(decision, "execute");
+            assert_eq!(bytes, expected);
+            assert_eq!(stdout, stock.stdout);
+            assert_eq!(stderr, stock.stderr);
+        }
+        std::fs::write(wt.path().join("combined.o"), b"stale previous output").unwrap();
+        let (decision, bytes, stdout, stderr) = execute_or_serve_link(&lane, wt.path(), &argv);
+        assert_eq!(decision, "hit");
+        assert_eq!(bytes, expected);
+        assert_eq!(stdout, stock.stdout);
+        assert_eq!(stderr, stock.stderr);
+
+        build_library(11);
+        let changed = prepare();
+        assert_ne!(original.action_key, changed.action_key);
+        assert!(original.verify_unchanged().is_err());
+        let (decision, changed_bytes, _, _) = execute_or_serve_link(&lane, wt.path(), &argv);
+        assert_eq!(decision, "execute");
+        assert_ne!(changed_bytes, expected);
+
+        std::fs::copy(
+            wt.path().join("libs/libcachevalue.a"),
+            wt.path().join("earlier/libcachevalue.a"),
+        )
+        .unwrap();
+        assert!(changed.verify_unchanged().is_err());
+        let shadowed = prepare();
+        assert_ne!(shadowed.action_key, changed.action_key);
+        assert_eq!(
+            shadowed.implicit_closure.resolved_libraries[0].selected_virtual_path,
+            "/__rabs/workspace/earlier/libcachevalue.a"
+        );
+        let (decision, shadowed_bytes, _, _) = execute_or_serve_link(&lane, wt.path(), &argv);
+        assert_eq!(decision, "execute");
+        assert_eq!(shadowed_bytes, changed_bytes);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn real_direct_link_restored_search_modes_capture_archive_mutations() {
+        let wt = crate::test_util::private_tempdir();
+        std::fs::create_dir(wt.path().join("libs")).unwrap();
+        std::fs::write(
+            wt.path().join("input.c"),
+            "int library_value(void); int value(void) { return library_value(); }\n",
+        )
+        .unwrap();
+        assert!(
+            run_real_command(
+                "/usr/bin/cc",
+                &["-O0", "-g0", "-c", "input.c", "-o", "input.o"],
+                wt.path(),
+            )
+            .status
+            .success()
+        );
+        let build_archive = |value| {
+            std::fs::write(
+                wt.path().join("library.c"),
+                format!("int library_value(void) {{ return {value}; }}\n"),
+            )
+            .unwrap();
+            assert!(
+                run_real_command(
+                    "/usr/bin/cc",
+                    &["-O0", "-g0", "-fPIC", "-c", "library.c", "-o", "library.o"],
+                    wt.path(),
+                )
+                .status
+                .success()
+            );
+            assert!(
+                run_real_command(
+                    "/usr/bin/ar",
+                    &["rcsD", "libs/libstate.a", "library.o"],
+                    wt.path(),
+                )
+                .status
+                .success()
+            );
+        };
+        build_archive(7);
+        assert!(
+            run_real_command(
+                "/usr/bin/ld",
+                &[
+                    "-shared",
+                    "--build-id=none",
+                    "library.o",
+                    "-o",
+                    "libs/libstate.so",
+                ],
+                wt.path(),
+            )
+            .status
+            .success()
+        );
+        let shared_bytes = std::fs::read(wt.path().join("libs/libstate.so")).unwrap();
+        let env = vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())];
+        let prepare = |argv: &[String]| {
+            PreparedNativeLink::prepare(NativeLinkRequest {
+                argv,
+                cwd: wt.path().to_str().unwrap(),
+                env: &env,
+                canonical_paths: None,
+            })
+            .unwrap()
+        };
+        let command = |modes: &[&str]| {
+            let mut argv: Vec<String> = [
+                "/usr/bin/ld",
+                "-r",
+                "--build-id=none",
+                "input.o",
+                "-L",
+                "libs",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+            argv.extend(modes.iter().map(|mode| (*mode).to_owned()));
+            argv.extend([
+                "-lstate".to_owned(),
+                "-o".to_owned(),
+                "combined.o".to_owned(),
+            ]);
+            argv
+        };
+        let run = |argv: &[String]| {
+            let args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
+            let output = run_real_command(&argv[0], &args, wt.path());
+            assert!(
+                output.status.success(),
+                "stock link {argv:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            std::fs::read(wt.path().join("combined.o")).unwrap()
+        };
+        // Every form selects the archive even though a shared library with
+        // the same name exists. The first case previously captured the .so:
+        // --pop-state did not restore the parser's static search mode.
+        let modes: &[&[&str]] = &[
+            &["-Bstatic", "--push-state", "-Bdynamic", "--pop-state"],
+            &["--Bstatic", "-push-state", "--Bdynamic", "-pop-state"],
+            &[
+                "-Bstatic",
+                "--push-state",
+                "-Bdynamic",
+                "--push-state",
+                "-Bstatic",
+                "--pop-state",
+                "--pop-state",
+            ],
+            &["--static"],
+            &["--dn"],
+            &["--non_shared"],
+            &["-n"],
+            &["-N"],
+            &["-nmagic"],
+            &["--nmagic"],
+            &["--omagic"],
+            &["-aarchive"],
+            &["-a", "archive"],
+        ];
+        let mut originals = Vec::new();
+        for mode in modes {
+            let argv = command(mode);
+            let prepared = prepare(&argv);
+            assert_eq!(
+                prepared.implicit_closure.resolved_libraries[0].selected_virtual_path,
+                "/__rabs/workspace/libs/libstate.a",
+                "wrong library selected for {argv:?}"
+            );
+            let bytes = run(&argv);
+            originals.push((argv, prepared, bytes));
+        }
+        build_archive(11);
+        assert_eq!(
+            std::fs::read(wt.path().join("libs/libstate.so")).unwrap(),
+            shared_bytes
+        );
+        for (argv, original, bytes) in originals {
+            let changed = prepare(&argv);
+            assert_ne!(original.action_key, changed.action_key, "{argv:?}");
+            assert!(original.verify_unchanged().is_err(), "{argv:?}");
+            assert_ne!(run(&argv), bytes, "{argv:?}");
+        }
+        for pop in ["--pop-state", "-pop-state"] {
+            let argv = command(&[pop]);
+            let refusal = PreparedNativeLink::prepare(NativeLinkRequest {
+                argv: &argv,
+                cwd: wt.path().to_str().unwrap(),
+                env: &env,
+                canonical_paths: None,
+            })
+            .unwrap_err();
+            assert!(
+                refusal.contains("--pop-state without matching --push-state"),
+                "{refusal}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn real_direct_link_archive_flag_scope_changes_output_and_action_key() {
+        let wt = crate::test_util::private_tempdir();
+        for (name, source) in [
+            (
+                "input.c",
+                "int used(void); int entry(void) { return used(); }\n",
+            ),
+            ("used.c", "int used(void) { return 7; }\n"),
+            ("unused.c", "int unused(void) { return 99; }\n"),
+        ] {
+            std::fs::write(wt.path().join(name), source).unwrap();
+        }
+        assert!(
+            run_real_command(
+                "/usr/bin/cc",
+                &["-O0", "-g0", "-c", "input.c", "used.c", "unused.c"],
+                wt.path(),
+            )
+            .status
+            .success()
+        );
+        assert!(
+            run_real_command(
+                "/usr/bin/ar",
+                &["rcsD", "libscope.a", "used.o", "unused.o"],
+                wt.path(),
+            )
+            .status
+            .success()
+        );
+        let whole: Vec<String> = [
+            "/usr/bin/ld",
+            "-r",
+            "--build-id=none",
+            "input.o",
+            "--whole-archive",
+            "libscope.a",
+            "--no-whole-archive",
+            "-o",
+            "scope.o",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let selective: Vec<String> = [
+            "/usr/bin/ld",
+            "-r",
+            "--build-id=none",
+            "input.o",
+            "--whole-archive",
+            "--no-whole-archive",
+            "libscope.a",
+            "-o",
+            "scope.o",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let env = vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())];
+        let prepare = |argv: &[String]| {
+            PreparedNativeLink::prepare(NativeLinkRequest {
+                argv,
+                cwd: wt.path().to_str().unwrap(),
+                env: &env,
+                canonical_paths: None,
+            })
+            .unwrap()
+        };
+        let whole_key = prepare(&whole).action_key;
+        let selective_key = prepare(&selective).action_key;
+        let run = |argv: &[String]| {
+            let args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
+            let output = run_real_command(&argv[0], &args, wt.path());
+            assert!(
+                output.status.success(),
+                "stock link failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            std::fs::read(wt.path().join("scope.o")).unwrap()
+        };
+        // Both commands have the same separate input and flag lists. Only the
+        // interleaving changes whether the unused archive member is linked.
+        assert_ne!(run(&whole), run(&selective));
+        assert_ne!(whole_key, selective_key);
     }
 
     #[test]
