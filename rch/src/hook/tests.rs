@@ -12621,42 +12621,64 @@ async fn test_verify_remote_dependency_manifests_blocks_stale_outcomes_determini
 }
 
 #[test]
-fn stale_source_exact_cargo_closure_sync_requires_content_checks() {
+fn every_source_upload_compares_bytes_and_restamps_changed_files() {
     let _guard = test_guard!();
 
-    for (exact_dependency_closure_sync, source_content_receipt, expected_checksum) in [
-        (false, false, false),
-        (true, false, true),
-        (false, true, true),
-        (true, true, true),
+    // bd-x6v60: command families share one worker mirror per source root, so
+    // none may keep stale bytes with matching metadata or give an edit the
+    // dispatcher's mtime. Rustc, Tsc, Bun, Nix, jobs and native builds outside
+    // a repository used to keep rsync's size-and-mtime quick check and `-t`.
+    for kind in [
+        None,
+        Some(CompilationKind::CargoBuild),
+        Some(CompilationKind::CargoTest),
+        Some(CompilationKind::CargoCheck),
+        Some(CompilationKind::CargoClippy),
+        Some(CompilationKind::CargoDoc),
+        Some(CompilationKind::CargoNextest),
+        Some(CompilationKind::CargoBench),
+        Some(CompilationKind::CargoZigbuild),
+        Some(CompilationKind::Rustc),
+        Some(CompilationKind::Gcc),
+        Some(CompilationKind::Gpp),
+        Some(CompilationKind::Clang),
+        Some(CompilationKind::Clangpp),
+        Some(CompilationKind::Make),
+        Some(CompilationKind::CmakeBuild),
+        Some(CompilationKind::Ninja),
+        Some(CompilationKind::Meson),
+        Some(CompilationKind::BunTest),
+        Some(CompilationKind::BunTypecheck),
+        Some(CompilationKind::GoBuild),
+        Some(CompilationKind::GoTest),
+        Some(CompilationKind::GoVet),
+        Some(CompilationKind::Tsc),
+        Some(CompilationKind::NixBuild),
+        Some(CompilationKind::Job),
     ] {
-        let pipeline = TransferPipeline::new(
-            PathBuf::from("/tmp/exact-closure-root"),
-            "exact-closure-root".to_string(),
-            "abc123".to_string(),
-            TransferConfig::default(),
-        );
         let configured = apply_source_sync_integrity_policy(
-            pipeline,
-            exact_dependency_closure_sync,
-            source_content_receipt,
+            TransferPipeline::new(
+                PathBuf::from("/tmp/source-root"),
+                "source-root".to_string(),
+                "abc123".to_string(),
+                TransferConfig::default(),
+            )
+            .with_compilation_kind(kind),
         );
         let (_, _, _, checksum_transfer) = configured.source_content_filter_policy();
-
-        assert_eq!(
-            checksum_transfer, expected_checksum,
-            "exact Cargo closure and receipt syncs must compare source bytes"
+        assert!(
+            checksum_transfer,
+            "{kind:?} upload must compare source bytes"
         );
-        // bd-4ct7g: their uploads let the worker stamp rewritten files, so an
-        // edit is newer than any artifact built from the bytes it replaced.
+        // bd-4ct7g: such an upload lets the worker stamp rewritten files, so
+        // an edit is newer than any artifact built from the bytes it replaced.
         let upload = configured.local_source_sync_for_test(
             &rch_common::WorkerConfig::default(),
-            Path::new("/tmp/exact-closure-mirror"),
+            Path::new("/tmp/source-mirror"),
         );
-        assert_eq!(
+        assert!(
             upload.as_std().get_args().any(|arg| arg == "--no-times"),
-            expected_checksum,
-            "{upload:?}"
+            "{kind:?}: {upload:?}"
         );
     }
 }

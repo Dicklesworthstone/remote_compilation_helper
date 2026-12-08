@@ -704,18 +704,23 @@ fn combine_source_upload_errors(
     Some(first)
 }
 
-pub(super) fn apply_source_sync_integrity_policy(
-    pipeline: TransferPipeline,
-    exact_dependency_closure_sync: bool,
-    source_content_receipt: bool,
-) -> TransferPipeline {
-    // A selected source closure is correctness-authoritative: rsync's default
-    // size-and-mtime quick check can retain stale inputs with matching metadata.
-    if exact_dependency_closure_sync || source_content_receipt {
-        pipeline.with_sync_checksum(true)
-    } else {
-        pipeline
-    }
+/// Every source upload into a worker mirror compares bytes, so it also lets
+/// the worker stamp each file whose bytes it rewrites (bd-4ct7g). Rsync's
+/// default size-and-mtime quick check can keep stale inputs whose metadata
+/// matches, and its `-t` gave a rewritten file the dispatcher's mtime: an edit
+/// saved after one upload, while the build of that upload was starting,
+/// arrived older than that build's output, and the next build reused it.
+///
+/// This holds for every command family, not only those whose own tool judges
+/// freshness by mtime (Cargo, Make, Ninja, and the jobs, `nix develop -c` and
+/// package scripts that run them), because families share one mirror per
+/// source root. A Rustc or Tsc upload that kept the dispatcher's mtime would
+/// leave the edit older than a Cargo or Make artifact in the same mirror, and
+/// that build's own checksum upload finds equal bytes and leaves the mtime
+/// alone (bd-x6v60). The cost is a checksum read of the selected tree on both
+/// ends of each upload, which Cargo uploads of the same trees already paid.
+pub(super) fn apply_source_sync_integrity_policy(pipeline: TransferPipeline) -> TransferPipeline {
+    pipeline.with_sync_checksum(true)
 }
 
 /// Select the Cargo families whose build and target directories can be bound
@@ -2612,14 +2617,7 @@ async fn execute_remote_compilation_inner(
             )?;
             root_pipeline = root_pipeline.with_protected_job_result_dirs(&protected)?;
         }
-        root_pipeline = apply_source_sync_integrity_policy(
-            root_pipeline,
-            sync_only
-                || exact_dependency_closure_sync
-                || go_source_plan.is_some()
-                || native_source_root.is_some(),
-            source_content_receipt,
-        );
+        root_pipeline = apply_source_sync_integrity_policy(root_pipeline);
         if root_overlay.is_some()
             && durable_sources
             && source_pair_lock.is_some()
@@ -5816,8 +5814,6 @@ mod tests {
                 settings,
             )
             .with_remote_path_override(&plan[0].remote_root),
-            true,
-            false,
         );
         let sent = output(&mut upload.local_source_sync_for_test(&worker, &worker_root)).await;
         assert!(sent.status.success(), "{sent:?}");
@@ -5882,6 +5878,114 @@ mod tests {
             !repository.join("build/result").exists(),
             "artifact destination moved to repository root"
         );
+    }
+
+    /// bd-x6v60: an edit saved after one upload, but before the build of that
+    /// upload started, reached the worker with its dispatcher mtime. That is
+    /// older than the build's output, so the next build reused the stale
+    /// output. Every family's upload lands in a mirror that some build judges
+    /// by mtime: jobs, `nix develop -c` and package scripts run Cargo or Make
+    /// themselves, and a Rustc or Tsc upload rewrites files that a later Cargo
+    /// or Make build of the same mirror trusts (that build's own checksum
+    /// upload then finds equal bytes and leaves the old mtime). Real rsync runs
+    /// each family's production upload argv into a local mirror and real Make
+    /// judges freshness; only SSH is absent.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn every_family_upload_rebuilds_an_edit_made_during_an_in_flight_build() {
+        use super::*;
+        use rch_common::test_guard;
+        use std::time::{Duration, SystemTime};
+        use tokio::process::Command;
+
+        async fn run(command: &mut Command) {
+            let output = command.output().await.unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
+        fn make(directory: &Path) -> Command {
+            let mut command = Command::new("make");
+            command
+                .args(["--no-print-directory", "-j1"])
+                .current_dir(directory);
+            for variable in ["MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS", "MAKEFILES"] {
+                command.env_remove(variable);
+            }
+            command
+        }
+        fn stamp(path: &Path, time: SystemTime) {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        }
+        let read = |path: PathBuf| std::fs::read_to_string(path).unwrap();
+        let modified = |path: PathBuf| std::fs::metadata(path).unwrap().modified().unwrap();
+
+        let _guard = test_guard!();
+        let storage = tempfile::tempdir().unwrap();
+        let worker = WorkerConfig::default();
+        for kind in [
+            CompilationKind::Job,
+            CompilationKind::NixBuild,
+            CompilationKind::BunTypecheck,
+            CompilationKind::Make,
+            CompilationKind::Tsc,
+            CompilationKind::Rustc,
+        ] {
+            let local = storage.path().join(format!("{kind:?}/dispatcher"));
+            let mirror = storage.path().join(format!("{kind:?}/worker-mirror"));
+            std::fs::create_dir_all(&local).unwrap();
+            std::fs::create_dir_all(&mirror).unwrap();
+            // The output lives in an excluded directory, so the deleting
+            // upload keeps it, as it keeps a real build tree.
+            std::fs::write(
+                local.join("Makefile"),
+                "build/out: input.txt\n\tmkdir -p build\n\tcp input.txt build/out\n",
+            )
+            .unwrap();
+            std::fs::write(local.join("input.txt"), "old\n").unwrap();
+            let pipeline = apply_source_sync_integrity_policy(
+                TransferPipeline::new(
+                    local.clone(),
+                    "edit-race".into(),
+                    "edit-hash".into(),
+                    TransferConfig::default(),
+                )
+                .with_compilation_kind(Some(kind))
+                .with_remote_path_override(mirror.to_str().unwrap()),
+            );
+            let upload = || pipeline.local_source_sync_for_test(&worker, &mirror);
+
+            // Job A uploads the old bytes. The agent saves an edit of equal
+            // length two minutes ago by the dispatcher's clock, and job A's
+            // build of the old bytes started after it, a minute ago.
+            run(&mut upload()).await;
+            let now = SystemTime::now();
+            std::fs::write(local.join("input.txt"), "new\n").unwrap();
+            stamp(&local.join("input.txt"), now - Duration::from_secs(120));
+            run(&mut make(&mirror)).await;
+            assert_eq!(read(mirror.join("build/out")), "old\n");
+            stamp(&mirror.join("build/out"), now - Duration::from_secs(60));
+
+            // Job B uploads the edit and must build the edited bytes.
+            run(&mut upload()).await;
+            assert_eq!(read(mirror.join("input.txt")), "new\n");
+            run(&mut make(&mirror)).await;
+            assert_eq!(
+                read(mirror.join("build/out")),
+                "new\n",
+                "the {kind:?} upload left the edit older than the stale output"
+            );
+
+            // An upload without edits rewrites and restamps nothing, so the
+            // rebuilt output stays up to date.
+            let edited = modified(mirror.join("input.txt"));
+            run(&mut upload()).await;
+            assert_eq!(modified(mirror.join("input.txt")), edited, "{kind:?}");
+            run(make(&mirror).arg("--question")).await;
+        }
     }
 
     #[test]
