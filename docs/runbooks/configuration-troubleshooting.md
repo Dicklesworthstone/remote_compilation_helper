@@ -174,6 +174,7 @@ rch daemon restart
 [general]
 enabled = true
 log_level = "info"
+# socket_path = "/run/user/1000/rch.sock"  # absolute; default $XDG_RUNTIME_DIR/rch.sock, else <cache dir>/rch/rch.sock
 
 [compilation]
 confidence_threshold = 0.85  # 0.0-1.0
@@ -194,10 +195,20 @@ strategy = "balanced"        # priority | fastest | balanced | cache_affinity | 
 speedscore = 0.5
 slots = 0.4
 cache = 0.2
+```
 
-[daemon]
-socket_path = "~/.cache/rch/rch.sock"
-health_interval_secs = 30
+`config.toml` has no `[daemon]` section; a `[daemon]` table there is ignored.
+The daemon socket is `[general] socket_path` above.
+
+### Daemon Config (`~/.config/rch/daemon.toml`)
+
+rchd's own settings are top-level keys in `daemon.toml`, read once at startup
+(restart the daemon after editing it):
+
+```toml
+health_check_interval_secs = 30  # worker health check cadence (default 30)
+worker_timeout_secs = 10         # budget for one health/recovery probe (default 10)
+connection_pooling = true        # reuse SSH connections (default true)
 ```
 
 ### Workers Config (`~/.config/rch/workers.toml`)

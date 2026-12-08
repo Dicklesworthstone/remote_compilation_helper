@@ -108,15 +108,18 @@ total_slots = 32
 priority = 100
 
 # Optional settings
-port = 22                # SSH port (default: 22)
-tags = ["fast", "ssd"]   # Tags for filtering
+tags = ["fast", "ssd"]   # Descriptive labels; worker selection ignores them
 enabled = true           # Enable/disable without removing
-
-# Environment overrides on this worker
-[workers.environment]
-CARGO_BUILD_JOBS = "16"
-RUSTFLAGS = "-C target-cpu=native"
 ```
+
+A worker entry has no SSH port or per-worker environment keys: a `port = ...`
+key or a `[workers.environment]` table under `[[workers]]` loads and does
+nothing. RCH runs the system `ssh`, so put a non-default port (and any
+`ProxyJump`) in `~/.ssh/config` for that host, as in the bastion example
+below. Environment variables reach workers from the caller's environment
+through `[environment] allowlist` in `config.toml`, the same for every worker.
+See the [configuration guide](configuration.md#workers-config-workerstoml) for
+the keys `workers.toml` reads.
 
 ### SSH via Bastion/Jump Host
 
@@ -362,22 +365,28 @@ This leaves headroom for system processes and rsync.
 
 ### Network Optimization
 
-For workers on slow networks:
+There are no per-worker SSH or transfer settings: a `[workers.ssh]` or
+`[workers.transfer]` table under a `[[workers]]` entry is ignored. For slow or
+distant workers, tune the global settings in `~/.config/rch/config.toml`
+instead; they apply to every worker:
 
 ```toml
-[[workers]]
-id = "remote-worker"
-# ... other config ...
+[transfer]
+compression_level = 9                  # rsync zstd level for transfers (default 3)
+ssh_control_persist_secs = 300         # reuse one SSH connection per dispatch (unset by default)
+ssh_server_alive_interval_secs = 30    # ssh ServerAliveInterval (15 when unset)
+source_sync_silence_timeout_secs = 300 # abort an upload silent this long (default 120)
+# sync_timeout_ms = 1200000            # per-attempt upload cap (default: 30 s + 1 s/MiB, max 1 h)
 
-# Increase timeouts
-[workers.ssh]
-connect_timeout_secs = 30
-command_timeout_secs = 600
-
-# Higher compression for slow links
-[workers.transfer]
-compression_level = 9
+[timeouts]
+scale = 2.0                            # stretches SSH connect (10 s) and other slow-path deadlines (default 1.0, max 10.0)
 ```
+
+Remote command limits are `[compilation] build_timeout_sec` (default 300) and
+`test_timeout_sec` (default 1800). The daemon's health probes allow
+`worker_timeout_secs` (default 10, in `daemon.toml`), also scaled by
+`[timeouts] scale`. Each key is described in the
+[configuration guide](configuration.md#transfer).
 
 ### SSD vs HDD
 
