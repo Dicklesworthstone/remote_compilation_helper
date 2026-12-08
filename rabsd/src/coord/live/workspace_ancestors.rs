@@ -330,76 +330,104 @@ impl CoordLive {
             }
             _ => return Err("terminal completion has a nonterminal policy".into()),
         };
+        self.verify_publication(action, &digest_key(manifest_id), |store, manifest| {
+            let key = digest_key(action);
+            if manifest.canonical_descriptor_digest != *descriptor
+                || manifest.key_epoch != key_epoch
+                || recorded_action_risk(store, action).map_err(store_error)? != risk
+                || manifest.logical_outputs.len() != 2
+                || manifest
+                    .logical_outputs
+                    .iter()
+                    .filter(|output| {
+                        output.role == OutputRole::ProvisionalMetadata
+                            && output.virtual_path.as_bytes().ends_with(b".rmeta")
+                    })
+                    .count()
+                    != 1
+                || manifest
+                    .logical_outputs
+                    .iter()
+                    .filter(|output| {
+                        output.role == OutputRole::DepInfo
+                            && output.virtual_path.as_bytes().ends_with(b".d")
+                    })
+                    .count()
+                    != 1
+            {
+                return Err(format!(
+                    "terminal completion {key} differs from its exact class or manifest"
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    /// Verify a compiler result whose output contributed to a cached Cargo
+    /// command, without admitting it as a dependency of a different action.
+    pub(crate) fn verify_whole_command_publication(
+        &self,
+        action: &TypedDigest,
+        expected_manifest: &str,
+    ) -> Result<(), String> {
+        self.verify_publication(action, expected_manifest, |store, manifest| {
+            crate::coord::live_dependency::bound_transcript_id(store, manifest)
+                .ok_or("whole-command producer transcript is unavailable or quarantined")?;
+            Ok(())
+        })
+        .map(|_| ())
+    }
+
+    fn verify_publication(
+        &self,
+        action: &TypedDigest,
+        expected_manifest: &str,
+        verify_use: impl FnOnce(
+            &mut dyn RabsMetadataStore,
+            &CanonicalActionResultManifest,
+        ) -> Result<(), String>,
+    ) -> Result<CanonicalActionResultManifest, String> {
         let held = self
             .authority()
-            .ok_or("terminal completion has no coordinator authority")?;
-        let cas = self
-            .cas
-            .as_ref()
-            .ok_or("terminal completion has no store")?;
+            .ok_or("publication has no coordinator authority")?;
+        let cas = self.cas.as_ref().ok_or("publication has no store")?;
         let mut store = cas
             .store()
             .lock()
-            .map_err(|_| "terminal completion metadata lock is unavailable")?;
+            .map_err(|_| "publication metadata lock is unavailable")?;
         if !self.available()
             || !store
                 .active_authority()
                 .map_err(store_error)?
                 .is_some_and(|active| active.digest == authority_digest(&held))
         {
-            return Err("terminal completion coordinator authority changed".into());
+            return Err("publication coordinator authority changed".into());
         }
         let key = digest_key(action);
-        let expected_manifest = digest_key(manifest_id);
         if store
             .published_manifest_key(action)
             .map_err(store_error)?
             .as_deref()
-            != Some(expected_manifest.as_str())
+            != Some(expected_manifest)
         {
+            return Err(format!("producer {key} lost its exact publication"));
+        }
+        let manifest = load_manifest(&mut *store, expected_manifest)
+            .ok_or_else(|| format!("producer {key} manifest is unavailable"))?;
+        if manifest.action_key != *action || manifest.result_kind != ResultKind::Success {
             return Err(format!(
-                "terminal completion {key} lost its exact publication"
+                "producer {key} has no matching successful manifest"
             ));
         }
-        let manifest = load_manifest(&mut *store, &expected_manifest)
-            .ok_or_else(|| format!("terminal completion {key} manifest is unavailable"))?;
-        if manifest.action_key != *action
-            || manifest.canonical_descriptor_digest != *descriptor
-            || manifest.key_epoch != key_epoch
-            || manifest.result_kind != ResultKind::Success
-            || recorded_action_risk(&mut *store, action).map_err(store_error)? != risk
-            || manifest.logical_outputs.len() != 2
-            || manifest
-                .logical_outputs
-                .iter()
-                .filter(|output| {
-                    output.role == OutputRole::ProvisionalMetadata
-                        && output.virtual_path.as_bytes().ends_with(b".rmeta")
-                })
-                .count()
-                != 1
-            || manifest
-                .logical_outputs
-                .iter()
-                .filter(|output| {
-                    output.role == OutputRole::DepInfo
-                        && output.virtual_path.as_bytes().ends_with(b".d")
-                })
-                .count()
-                != 1
-        {
-            return Err(format!(
-                "terminal completion {key} differs from its exact class or manifest"
-            ));
-        }
+        verify_use(&mut *store, &manifest)?;
         // These are safety checks, not a new replay or a new sampling credit.
         if let Some(refusal) = live_producer_gate(&mut *store, action).map_err(store_error)? {
-            return Err(format!("terminal completion {key} is unsafe: {refusal:?}"));
+            return Err(format!("producer {key} is unsafe: {refusal:?}"));
         }
         let standing = serving_gate(&mut *store, &key, now_micros(), 0).map_err(store_error)?;
         if standing != ServeDecision::Servable {
             return Err(format!(
-                "terminal completion {key} is not servable: {}",
+                "producer {key} is not servable: {}",
                 describe_unservable(&standing)
             ));
         }
@@ -408,11 +436,11 @@ impl CoordLive {
                 "SELECT 1 FROM quarantines WHERE scope = 'logical-object' AND subject = ?1 LIMIT 1",
                 &[SqlValue::Text(digest_key(&output.object.0))],
             ).map_err(store_error)?.is_empty() {
-                return Err(format!("terminal completion {key} output is quarantined"));
+                return Err(format!("producer {key} output is quarantined"));
             }
         }
         check_serving(&mut *store, action, now_micros(), 0)
-            .map_err(|reason| format!("terminal completion {key} ancestry is invalid: {reason}"))?;
+            .map_err(|reason| format!("producer {key} ancestry is invalid: {reason}"))?;
         Ok(manifest)
     }
 
@@ -1255,16 +1283,17 @@ pub(crate) mod tests {
             outputs: &[(&str, OutputRole, &[u8])],
             class: &str,
         ) -> OfferPreparedActionResult {
-            self.prepare_class_with_key_epoch(tag, parents, outputs, class, None)
+            self.prepare_publication(tag, parents, outputs, class, None, None)
         }
 
-        fn prepare_class_with_key_epoch(
+        fn prepare_publication(
             &self,
             tag: u8,
             parents: Vec<ProvisionalAncestorRef>,
             outputs: &[(&str, OutputRole, &[u8])],
             class: &str,
             key_epoch: Option<u32>,
+            transcript: Option<&[u8]>,
         ) -> OfferPreparedActionResult {
             assert!(!outputs.is_empty());
             let logical_outputs: Vec<_> = outputs
@@ -1324,6 +1353,9 @@ pub(crate) mod tests {
                 .iter()
                 .map(|output| (output.role, output.virtual_path.clone()))
                 .collect();
+            let observations = transcript
+                .map(|bytes| self.put(bytes).0)
+                .unwrap_or(base.canonical_observations);
             let build = |id: ObjectId| {
                 let mut evidence = sample_evidence(&id);
                 evidence.action_key = manifest.action_key.clone();
@@ -1333,7 +1365,7 @@ pub(crate) mod tests {
                     id,
                     evidence,
                     base.evidence_id.clone(),
-                    base.canonical_observations.clone(),
+                    observations.clone(),
                     &declared,
                     parents.clone(),
                 )
@@ -1544,6 +1576,55 @@ pub(crate) mod tests {
             virtual_path: output.virtual_path.clone(),
             consumed_object: output.object.clone(),
         }
+    }
+
+    #[test]
+    fn whole_command_publication_requires_the_original_unquarantined_transcript() {
+        let fixture = WorkspaceLineageFixture::new();
+        let offer = fixture.prepare_publication(
+            80,
+            Vec::new(),
+            &[("libdep.rmeta", OutputRole::ProvisionalMetadata, b"metadata")],
+            LIVE_DEPENDENCY_CLASS,
+            None,
+            Some(b"warning: cached compiler diagnostic\n"),
+        );
+        fixture.commit(&offer);
+        let action = &offer.manifest.action_key;
+        let manifest = digest_key(&offer.manifest_id.0);
+        let transcript = digest_key(&offer.canonical_observations);
+        let check = || {
+            fixture
+                .coord
+                .verify_whole_command_publication(action, &manifest)
+        };
+        assert!(check().unwrap_err().contains("transcript"));
+        fixture
+            .cas
+            .store()
+            .lock()
+            .unwrap()
+            .record_decision_receipt(
+                crate::coord::live_dependency::LIVE_TRANSCRIPT_RECEIPT,
+                &digest_key(action),
+                0,
+                &transcript,
+                "verified compiler transcript",
+            )
+            .unwrap();
+        check().unwrap();
+        fixture
+            .cas
+            .store()
+            .lock()
+            .unwrap()
+            .add_quarantine(
+                QuarantineScope::LogicalObject,
+                &transcript,
+                "compiler transcript revoked after whole-command publication",
+            )
+            .unwrap();
+        assert!(check().unwrap_err().contains("transcript"));
     }
 
     fn witness(offer: &OfferPreparedActionResult) -> CommittedWorkspaceDependency {
@@ -2350,12 +2431,13 @@ pub(crate) mod tests {
 
             // Build, hash and publish an internally consistent old-epoch
             // manifest. Even a current class receipt cannot upgrade its epoch.
-            let retired = fixture.prepare_class_with_key_epoch(
+            let retired = fixture.prepare_publication(
                 92,
                 parents,
                 &outputs,
                 class,
                 Some(retired_epoch),
+                None,
             );
             fixture.commit(&retired);
             assert!(

@@ -21,6 +21,7 @@
 
 use super::{CoordLive, TARGET, create_private, private_directory};
 use crate::coord::live::read_live_object;
+use crate::coord::live_dependency::canonical::WholeCommandProducers;
 use rabs_action::cargo_command_eligibility::{
     BaseEligibility, CargoCommandFamily, EnforcementOutcome, ExpandedCargoInvocation, enforce,
 };
@@ -45,7 +46,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const WHOLE_COMMAND_ACTION_KEY_VERSION: &str = "cargo-whole-command-bounded-v1";
-const WHOLE_COMMAND_MANIFEST_KIND: &str = "rabs-cargo-whole-command-bounded-result-v1";
+const WHOLE_COMMAND_MANIFEST_KIND: &str = "rabs-cargo-whole-command-bounded-result-v2";
 const WHOLE_COMMAND_INDEX_VERSION: &str = "rabs-whole-command-index-v1";
 const WHOLE_COMMAND_ACTION_CLASS_TAG: &str = "cargo-whole-command-bounded";
 const WHOLE_COMMAND_CACHE_DIR: &str = "whole-command-cache";
@@ -156,6 +157,7 @@ pub(super) enum WholeCommandAdmission {
 /// Verified whole-command cache hit loaded from `LiveCas`.
 #[derive(Debug)]
 pub(super) struct WholeCommandCacheHit {
+    pub producers: WholeCommandProducers,
     pub action_key_hex: String,
     pub manifest_object_hex: String,
     pub stdout: Vec<u8>,
@@ -188,6 +190,7 @@ struct WholeCommandOutputFile {
 #[serde(deny_unknown_fields)]
 struct WholeCommandResultManifest {
     kind: String,
+    producers: WholeCommandProducers,
     action_class: String,
     action_key_hex: String,
     exit_code: i32,
@@ -758,11 +761,17 @@ pub(super) fn lookup_verified_hit(
         (stdout, stderr, verified_digests)
     };
 
+    // Valid object bytes can outlive the standing of their producer.
+    // Consult durable lineage after releasing the blob-store lock.
+    if manifest.producers.verify(coord).is_err() {
+        return Ok(None);
+    }
     if let Some(destination) = materialize_into {
         materialize_private_outputs(destination, &manifest.output_files, &output_payloads)?;
     }
 
     Ok(Some(WholeCommandCacheHit {
+        producers: manifest.producers,
         action_key_hex: action_key_hex.to_owned(),
         manifest_object_hex: index.manifest_object_hex,
         stdout,
@@ -785,6 +794,7 @@ pub(super) fn publish_verified_result(
     target_root: &Path,
     cargo_root: &Path,
     cargo_home_baseline: &CargoHomeBaseline,
+    producers: WholeCommandProducers,
     stdout_bytes: &[u8],
     stderr_bytes: &[u8],
 ) -> Result<PublishedWholeCommandResult, String> {
@@ -848,8 +858,10 @@ pub(super) fn publish_verified_result(
         }
     }
 
+    producers.verify(coord)?;
     let manifest = WholeCommandResultManifest {
         kind: WHOLE_COMMAND_MANIFEST_KIND.to_owned(),
+        producers,
         action_class: WHOLE_COMMAND_ACTION_CLASS_TAG.to_owned(),
         action_key_hex: action_key_hex.to_owned(),
         exit_code: 0,
@@ -1581,6 +1593,63 @@ mod tests {
     }
 
     #[test]
+    fn quarantined_producer_turns_intact_cached_success_into_a_miss() {
+        use crate::coord::live::WorkspaceLineageFixture;
+        use rabs_protocol::result_identity::OutputRole;
+
+        let fixture = WorkspaceLineageFixture::new();
+        let name = "libupstream.rmeta";
+        let offer = fixture
+            .commit_metadata_leaf(80, &[(name, OutputRole::ProvisionalMetadata, b"metadata")]);
+        let object = &offer
+            .manifest
+            .logical_outputs
+            .iter()
+            .find(|output| output.role == OutputRole::ProvisionalMetadata)
+            .unwrap()
+            .object
+            .0;
+        let producers = serde_json::from_value(json!({
+            "outputs": [{
+                "path": format!("{TARGET}/debug/deps/{name}"),
+                "producer_action": offer.manifest.action_key.bytes,
+                "producer_descriptor": offer.manifest.canonical_descriptor_digest.bytes,
+                "producer_manifest": offer.manifest_id.0.bytes,
+                "role": "metadata",
+                "virtual_path": name.as_bytes(),
+                "object": object.bytes,
+            }],
+            "terminals": [],
+            "publications": [],
+        }))
+        .unwrap();
+        let target = crate::test_util::private_tempdir();
+        fs::write(target.path().join(name), b"metadata").unwrap();
+        let cargo_home = crate::test_util::private_tempdir();
+        let baseline = snapshot_cargo_home_entries(cargo_home.path()).unwrap();
+        let key = "a".repeat(64);
+        publish_verified_result(
+            fixture.root.path(),
+            &fixture.coord,
+            &key,
+            1024,
+            1,
+            target.path(),
+            cargo_home.path(),
+            &baseline,
+            producers,
+            b"successful check",
+            b"",
+        )
+        .unwrap();
+        let lookup =
+            || lookup_verified_hit(fixture.root.path(), &fixture.coord, &key, 1024, None).unwrap();
+        assert_eq!(lookup().unwrap().stdout, b"successful check");
+        fixture.quarantine(&offer.manifest.action_key);
+        assert!(lookup().is_none());
+    }
+
+    #[test]
     fn cas_publish_hit_corruption_refusal_and_symlink_output_refusal() {
         let state = crate::test_util::private_tempdir();
         let cas = Arc::new(mount_and_reconcile(&state.path().join("cas")).unwrap());
@@ -1622,6 +1691,7 @@ mod tests {
             target.path(),
             cargo_home.path(),
             &baseline,
+            WholeCommandProducers::default(),
             b"stdout-json\n",
             b"warning: unused\n",
         )
@@ -1661,6 +1731,7 @@ mod tests {
                 target.path(),
                 cargo_home.path(),
                 &baseline,
+                WholeCommandProducers::default(),
                 b"",
                 b"",
             )
@@ -1683,6 +1754,7 @@ mod tests {
                     target.path(),
                     cargo_home.path(),
                     &baseline,
+                    WholeCommandProducers::default(),
                     b"",
                     b"",
                 )
@@ -1704,6 +1776,7 @@ mod tests {
                 target.path(),
                 cargo_home.path(),
                 &baseline,
+                WholeCommandProducers::default(),
                 b"",
                 b"",
             )
@@ -1725,6 +1798,7 @@ mod tests {
                 target.path(),
                 cargo_home.path(),
                 &baseline_after_restore,
+                WholeCommandProducers::default(),
                 b"ok\n",
                 b"",
             )
@@ -1771,6 +1845,7 @@ mod tests {
                 target.path(),
                 cargo_home.path(),
                 &baseline_after_restore,
+                WholeCommandProducers::default(),
                 b"",
                 b"",
             )

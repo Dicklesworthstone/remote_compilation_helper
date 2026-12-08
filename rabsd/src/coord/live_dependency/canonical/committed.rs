@@ -35,7 +35,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 // Several profiles/directories can occur within an operation. Once published
 // output is installed, its completion standing cannot be silently lost at a
@@ -55,6 +55,7 @@ struct InstalledProducer {
 pub(super) struct CommittedOutputs(
     Mutex<BTreeMap<PathBuf, InstalledProducer>>,
     Mutex<TerminalCompletions>,
+    OnceLock<Mutex<Option<BTreeSet<PublicationWitness>>>>,
 );
 
 #[derive(Debug, Clone)]
@@ -151,6 +152,64 @@ pub(crate) struct CommittedOutputSeeds {
     // v2 restoration. Terminal completion rows never join `outputs`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     terminal_completions: Vec<TerminalCompletionSeed>,
+}
+
+/// Producer standing required to replay a successful Cargo command. Unlike a
+/// private target seed this also includes superseded terminal completions:
+/// their diagnostics and success contributed to the original command.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WholeCommandProducers {
+    outputs: Vec<CommittedOutputSeed>,
+    terminals: Vec<TerminalCompletionSeed>,
+    publications: BTreeSet<PublicationWitness>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicationWitness {
+    action: [u8; 32],
+    manifest: String,
+}
+
+impl WholeCommandProducers {
+    pub(crate) fn verify(&self, coord: &CoordLive) -> Result<(), String> {
+        let standing = coord
+            .release_authorization(super::super::now_micros(), 0)
+            .map_err(|error| format!("whole-command release standing unavailable: {error:?}"))?;
+        if !standing.permits_serving(coord.release_mode()) {
+            return Err("release is not authorized for whole-command replay".into());
+        }
+        if self.publications.len() > MAX_COMMITTED_OUTPUTS {
+            return Err("whole-command publication inventory exceeds its bound".into());
+        }
+        for witness in &self.publications {
+            coord.verify_whole_command_publication(
+                &seed_digest(DOMAIN_ACTION_KEY, witness.action),
+                &witness.manifest,
+            )?;
+        }
+        if self.outputs.len() > MAX_COMMITTED_OUTPUTS
+            || self.terminals.len() > MAX_COMMITTED_OUTPUTS
+        {
+            return Err("whole-command producer inventory exceeds its bound".into());
+        }
+        if !self.outputs.is_empty() {
+            let dependencies = self
+                .outputs
+                .iter()
+                .map(CommittedOutputSeed::dependency)
+                .collect::<Vec<_>>();
+            coord.verify_committed_dependencies(
+                &dependencies,
+                CommittedDependencyPolicy::WorkspaceDagMetadata,
+            )?;
+        }
+        for terminal in &self.terminals {
+            terminal.verify_standing(coord)?;
+        }
+        Ok(())
+    }
 }
 
 /// A changed local output can prevent optional retention without invalidating
@@ -655,6 +714,76 @@ fn matches_installed_generation(
 }
 
 impl CanonicalPaths {
+    /// The outer Cargo cache needs every published installation, even one
+    /// whose artifacts may never be used as inner workspace DAG witnesses.
+    pub(crate) fn track_whole_command_publications(&self) {
+        self.committed_outputs
+            .2
+            .get_or_init(|| Mutex::new(Some(BTreeSet::new())));
+    }
+
+    fn record_whole_command_publication(&self, action: [u8; 32], manifest_key: &str) {
+        let Some(tracked) = self.committed_outputs.2.get() else {
+            return;
+        };
+        if let Ok(mut state) = tracked.lock()
+            && let Some(publications) = state.as_mut()
+        {
+            publications.insert(PublicationWitness {
+                action,
+                manifest: manifest_key.to_owned(),
+            });
+            if publications.len() > MAX_COMMITTED_OUTPUTS {
+                *state = None;
+            }
+        }
+    }
+
+    pub(crate) fn whole_command_producers(
+        &self,
+        coord: &CoordLive,
+    ) -> Result<WholeCommandProducers, String> {
+        let authority = coord
+            .authority()
+            .ok_or("whole-command result has no coordinator authority")?;
+        let registered = self
+            .committed_outputs
+            .0
+            .lock()
+            .map_err(|_| "committed output registry poisoned")?;
+        let outputs = registered
+            .values()
+            .map(|witness| {
+                if witness.authority != authority {
+                    return Err(
+                        "whole-command result lost its original coordinator authority".into(),
+                    );
+                }
+                CommittedOutputSeed::from_dependency(&witness.dependency)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(registered);
+        let terminals = self
+            .terminal_completions(&authority)?
+            .witnesses()
+            .map(|witness| witness.seed.clone())
+            .collect();
+        let publications = self
+            .committed_outputs
+            .2
+            .get()
+            .ok_or("whole-command publication tracking was not enabled")?
+            .lock()
+            .map_err(|_| "whole-command publication registry poisoned")?
+            .clone()
+            .ok_or("whole-command publication inventory exceeds its bound")?;
+        Ok(WholeCommandProducers {
+            outputs,
+            terminals,
+            publications,
+        })
+    }
+
     /// Recheck every registered producer and terminal completion, including
     /// Cargo Fresh outputs and builds that do not retain a private target.
     /// This checks current publication standing, not optional seed eligibility:
@@ -1163,6 +1292,7 @@ impl CanonicalPaths {
         {
             return Err("committed installation differs from its retained operation/action".into());
         }
+        self.record_whole_command_publication(manifest.action_key.bytes, manifest_key);
         let qualification = match request.plan.source_kind {
             DependencySourceKind::WorkspaceClosedRlib
             | DependencySourceKind::WorkspaceCommittedRlib
@@ -2014,7 +2144,11 @@ mod tests {
             original.committed_outputs.1.lock().unwrap().replaced.len(),
             1
         );
+        original.track_whole_command_publications();
+        let replay = original.whole_command_producers(&fixture.coord).unwrap();
+        replay.verify(&fixture.coord).unwrap();
         fixture.quarantine(&before.manifest.action_key);
+        assert!(replay.verify(&fixture.coord).is_err());
         // The new class has no safety hold. Only the replaced completion
         // invalidates this operation, even though its current bytes are sound.
         seeds.terminal_completions[0]
@@ -2879,7 +3013,13 @@ mod tests {
         original
             .verify_completed_producers(&fixture.coord, &|| false)
             .unwrap();
+        original.track_whole_command_publications();
+        let producers = original.whole_command_producers(&fixture.coord).unwrap();
+        let producers: WholeCommandProducers =
+            serde_json::from_slice(&serde_json::to_vec(&producers).unwrap()).unwrap();
+        producers.verify(&fixture.coord).unwrap();
         fixture.quarantine(&offer.manifest.action_key);
+        assert!(producers.verify(&fixture.coord).is_err());
         let error = original
             .verify_completed_producers(&fixture.coord, &|| false)
             .unwrap_err();

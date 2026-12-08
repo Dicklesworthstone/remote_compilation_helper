@@ -2404,6 +2404,9 @@ fn run_operation_owned(
     } else {
         paths
     };
+    if whole_command_admitted {
+        paths.track_whole_command_publications();
+    }
     let socket = control.join("rustc.sock");
     // sockaddr_un includes its terminating NUL. Refuse before boot, rather
     // than silently selecting a shorter socket outside this operation owner.
@@ -2439,12 +2442,31 @@ fn run_operation_owned(
     } else {
         "external-dependency-metadata-and-worker-rlib"
     };
+    // Whole-command replay needs the same live authority as compilation.
+    // Keep the standalone coordinator through replay or target capture.
+    let standalone_coordinator = shared
+        .is_none()
+        .then(|| {
+            let controller = Arc::new(ShutdownController::new());
+            controller.listen_for_signals();
+            ServerOwner::start_operation(
+                None,
+                Some(Arc::clone(&coord)),
+                Arc::clone(&stopped),
+                controller,
+            )
+            .map(|owner| TrackedServerOwner::new(owner, Arc::clone(&unconfirmed_cleanup)))
+        })
+        .transpose()?;
     if let Some(WholeCommandAdmission::Admitted {
         ref action_key_hex,
         max_output_bytes,
         ..
     }) = whole_command_admission
     {
+        if let Some(owner) = &standalone_coordinator {
+            wait_ready(owner, None, &coord, &stopped)?;
+        }
         let hit = {
             let _wc_guard = shared
                 .as_ref()
@@ -2467,6 +2489,7 @@ fn run_operation_owned(
                 retained.image().verify_retained_generation(cancelled)?;
             }
             paths.verify_captured_toolchain(&cancelled)?;
+            hit.producers.verify(&coord).map_err(io::Error::other)?;
             output.event(json!({
                 "kind":"canonical-compilation-started",
                 "version":PROFILE_VERSION,
@@ -2509,13 +2532,24 @@ fn run_operation_owned(
                 "stdout_bytes":hit.stdout.len(),
                 "stderr_bytes":hit.stderr.len()
             }))?;
-            let clean_receipt = ShutdownReceipt {
-                subsystems: Vec::new(),
-                boot_ms: 0,
-                shutdown_ms: 0,
-                recovered_from_unclean: false,
-                leaked_obligations: 0,
+            preparation.checkpoint()?;
+            hit.producers.verify(&coord).map_err(io::Error::other)?;
+            let clean_receipt = if let Some(owner) = standalone_coordinator {
+                owner.finish()?
+            } else {
+                ShutdownReceipt {
+                    subsystems: Vec::new(),
+                    boot_ms: 0,
+                    shutdown_ms: 0,
+                    recovered_from_unclean: false,
+                    leaked_obligations: 0,
+                }
             };
+            if !clean_receipt.clean() {
+                return Err(io::Error::other(UnconfirmedCleanup(
+                    "canonical replay coordinator did not drain cleanly".to_owned(),
+                )));
+            }
             output.line(&clean_receipt.to_json_line())?;
             return Ok(OperationOutcome {
                 termination: ChildTermination::Exited(0),
@@ -2535,25 +2569,6 @@ fn run_operation_owned(
     } else {
         None
     };
-    // The edge must drain before target capture, but current producer standing
-    // must still be checked after that potentially lengthy copy. Give the
-    // standalone coordinator its own lifetime, just as a shared service does.
-    // Its signal listener remains active through capture and final delivery;
-    // an unexpected coordinator exit still cancels the operation.
-    let standalone_coordinator = shared
-        .is_none()
-        .then(|| {
-            let controller = Arc::new(ShutdownController::new());
-            controller.listen_for_signals();
-            ServerOwner::start_operation(
-                None,
-                Some(Arc::clone(&coord)),
-                Arc::clone(&stopped),
-                controller,
-            )
-            .map(|owner| TrackedServerOwner::new(owner, Arc::clone(&unconfirmed_cleanup)))
-        })
-        .transpose()?;
     let activity = CanonicalActivity::new();
     let config = EdgeServerConfig {
         socket_path: socket.clone(),
@@ -2587,7 +2602,7 @@ fn run_operation_owned(
         Arc::new(ShutdownController::new()),
     )
     .map(|owner| TrackedServerOwner::new(owner, Arc::clone(&unconfirmed_cleanup)))?;
-    wait_ready(&server, &socket, &coord, &stopped)?;
+    wait_ready(&server, Some(&socket), &coord, &stopped)?;
     // A private target clone can make Cargo skip an unchanged producer. Restore
     // its installation witnesses only after this coordinator owns live
     // authority, and before Cargo can observe the restored outputs. Known
@@ -2816,18 +2831,21 @@ fn run_operation_owned(
                     })
                     .transpose()?;
                 preparation.checkpoint()?;
-                whole_command_cache::publish_verified_result(
-                    &state_root,
-                    &coord,
-                    action_key_hex,
-                    max_output_bytes,
-                    max_entries,
-                    &target_root,
-                    &cargo_root,
-                    baseline,
-                    &stdout_bytes,
-                    &stderr_bytes,
-                )
+                paths.whole_command_producers(&coord).and_then(|producers| {
+                    whole_command_cache::publish_verified_result(
+                        &state_root,
+                        &coord,
+                        action_key_hex,
+                        max_output_bytes,
+                        max_entries,
+                        &target_root,
+                        &cargo_root,
+                        baseline,
+                        producers,
+                        &stdout_bytes,
+                        &stderr_bytes,
+                    )
+                })
             };
             match publish_outcome {
                 Ok(published) => {
@@ -3645,7 +3663,7 @@ impl Drop for ServerOwner {
 
 fn wait_ready(
     server: &ServerOwner,
-    socket: &Path,
+    socket: Option<&Path>,
     coord: &CoordLive,
     stopped: &AtomicBool,
 ) -> io::Result<()> {
@@ -3668,7 +3686,9 @@ fn wait_ready(
         }
         if coord.available()
             && coord.authority().is_some()
-            && fs::symlink_metadata(socket).is_ok_and(|metadata| metadata.file_type().is_socket())
+            && socket.is_none_or(|path| {
+                fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket())
+            })
         {
             return Ok(());
         }
@@ -5885,7 +5905,7 @@ fn consume_current_input() {
                 worker: Some(worker),
                 normal_shutdown: Some(normal_shutdown),
             };
-            wait_ready(&server, &socket, &runtime.coord, &stopped).unwrap();
+            wait_ready(&server, Some(&socket), &runtime.coord, &stopped).unwrap();
             let stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
@@ -6542,7 +6562,7 @@ fn consume_current_input() {
             Arc::new(ShutdownController::new()),
         )
         .unwrap();
-        wait_ready(&server, &socket, &coord, &stopped).unwrap();
+        wait_ready(&server, Some(&socket), &coord, &stopped).unwrap();
         let authority = coord.authority().unwrap();
         let stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
         stream

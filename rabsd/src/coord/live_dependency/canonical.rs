@@ -24,7 +24,9 @@ use std::sync::Arc;
 
 mod committed;
 pub use committed::CommittedWorkspaceInputs;
-pub(crate) use committed::{CommittedOutputExportError, CommittedOutputSeeds};
+pub(crate) use committed::{
+    CommittedOutputExportError, CommittedOutputSeeds, WholeCommandProducers,
+};
 
 const ROOTS: [&str; 5] = [
     "/__rabs/workspace",

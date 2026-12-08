@@ -429,9 +429,6 @@ fn remember_committed_metadata(
     installed: &[KnownOutput],
     remote: Option<&remote::RemoteValidation>,
 ) -> Result<(), String> {
-    if !request.plan.source_kind.is_workspace() && remote.is_none() {
-        return Ok(());
-    }
     let Some(paths) = &request.canonical_paths else {
         return if request.plan.source_kind.is_workspace() {
             Err("missing canonical installation owner".into())
@@ -1220,7 +1217,7 @@ fn output_role(class: OutputClass) -> OutputRole {
 /// Resolve the transcript index only while it agrees with the committed
 /// observable identity and the logical object has no unresolved quarantine.
 /// Physical replica selection cannot release a logical quarantine.
-fn bound_transcript_id(
+pub(super) fn bound_transcript_id(
     store: &mut dyn RabsMetadataStore,
     manifest: &CanonicalActionResultManifest,
 ) -> Option<TypedDigest> {
