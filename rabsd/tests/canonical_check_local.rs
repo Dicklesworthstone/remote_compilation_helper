@@ -5734,43 +5734,70 @@ fn closed_workspace_leaf_outputs(
     );
     let delivered = delivered_cargo_outputs(&target, output, NAME, "rlib");
     assert_eq!(delivered.len(), 1, "{output}");
+    let delivered_bytes = read_bounded(&delivered[0]);
     let mut files = BTreeMap::new();
-    let output_dir = delivered[0].parent().unwrap();
-    for entry in fs::read_dir(output_dir).unwrap() {
-        let entry = entry.unwrap();
-        let name = entry.file_name().into_string().unwrap();
-        if !(name.starts_with(&format!("{NAME}-")) || name.starts_with(&format!("lib{NAME}-"))) {
-            continue;
-        }
-        let extension = entry
-            .path()
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .unwrap_or_default()
-            .to_owned();
-        assert!(
-            matches!(extension.as_str(), "rlib" | "rmeta" | "d"),
-            "unexpected leaf compiler output {name}"
-        );
-        assert!(entry.file_type().unwrap().is_file());
-        let bytes = read_bounded(&entry.path());
-        assert!(!bytes.is_empty(), "empty compiler output {name}");
-        if extension == "rlib" {
-            assert!(bytes.starts_with(b"!<arch>\n"));
-            assert_eq!(bytes, read_bounded(&delivered[0]));
-        }
-        if extension == "d" {
+    let mut hashed_names = Vec::new();
+    // Cargo may publish unhashed aliases in target/debug/ while its compiler
+    // unit outputs live in debug/deps/ or a per-unit build directory.
+    let mut pending = vec![target.clone()];
+    let mut visited = 0;
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(directory).unwrap() {
+            let entry = entry.unwrap();
+            visited += 1;
             assert!(
-                !String::from_utf8_lossy(&bytes).contains("shared/untracked.bin"),
-                "this fixture must exercise an assembler input absent from dep-info"
+                visited <= 16_384,
+                "unexpectedly large workspace leaf target"
             );
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                pending.push(entry.path());
+                continue;
+            }
+            let name = entry.file_name().into_string().unwrap();
+            let is_hashed =
+                name.starts_with(&format!("{NAME}-")) || name.starts_with(&format!("lib{NAME}-"));
+            let is_uplifted = name == format!("{NAME}.d")
+                || name == format!("lib{NAME}.d")
+                || name == format!("lib{NAME}.rlib")
+                || name == format!("lib{NAME}.rmeta");
+            if !(is_hashed || is_uplifted) {
+                continue;
+            }
+            let path = entry.path();
+            let extension = path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .unwrap_or_default()
+                .to_owned();
+            assert!(
+                matches!(extension.as_str(), "rlib" | "rmeta" | "d"),
+                "unexpected leaf compiler output {name}"
+            );
+            assert!(kind.is_file());
+            let bytes = read_bounded(&path);
+            assert!(!bytes.is_empty(), "empty compiler output {name}");
+            if extension == "rlib" {
+                assert!(bytes.starts_with(b"!<arch>\n"));
+                assert_eq!(bytes, delivered_bytes);
+            }
+            if extension == "d" {
+                assert!(
+                    !String::from_utf8_lossy(&bytes).contains("shared/untracked.bin"),
+                    "this fixture must exercise an assembler input absent from dep-info"
+                );
+            }
+            let relative = path.strip_prefix(&target).unwrap().to_str().unwrap();
+            assert!(files.insert(relative.to_owned(), bytes).is_none());
+            if is_hashed {
+                hashed_names.push(name);
+            }
         }
-        files.insert(name, bytes);
     }
     for extension in ["rlib", "d"] {
         assert_eq!(
-            files
-                .keys()
+            hashed_names
+                .iter()
                 .filter(|name| name.ends_with(&format!(".{extension}")))
                 .count(),
             1,
@@ -5778,7 +5805,7 @@ fn closed_workspace_leaf_outputs(
         );
     }
     assert!(
-        matches!(files.len(), 2 | 3),
+        matches!(hashed_names.len(), 2 | 3),
         "only Cargo's optional detached metadata may accompany the archive and dep-info"
     );
     let diagnostics = output
@@ -10547,9 +10574,11 @@ fn remote_native_workspace(command: &str, leaf: bool) {
         let mut fresh_attempts = BTreeMap::new();
         for (index, kind) in unsupported.iter().enumerate() {
             if *kind == "foreign" {
-                // This dependency owns a different generated native root. A
-                // valid fresh execution may retain it, but the workspace's
-                // own-OUT_DIR cache class cannot borrow that authority.
+                // This dependency owns a different generated native root and
+                // now qualifies as a committed immutable native DAG producer
+                // (epoch 41); the workspace's own-OUT_DIR cache class (epoch
+                // 33) still cannot borrow that authority and must route through
+                // the distinct propagated-native metadata class (epoch 36).
                 write(&relocated, "workspace-native-kind.txt", "static\n");
                 generated_native_dependency(&relocated, false);
             } else {
@@ -10583,6 +10612,50 @@ fn remote_native_workspace(command: &str, leaf: bool) {
                     "actual dynamic native input did not reach admission: {output}"
                 );
                 assert_eq!(Some(worker.completed_receipt()), receipt);
+            } else if *kind == "foreign" {
+                assert_eq!(
+                    offered.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+                    BTreeSet::from(["canonical_dep", "canonical_app"]),
+                    "foreign native root must execute both dependency and workspace unit: {output}"
+                );
+                assert_ne!(
+                    offered["canonical_app"],
+                    previous_workspace.as_ref().unwrap()["canonical_app"],
+                    "foreign native root reused the own-OUT_DIR workspace key"
+                );
+                assert_closed_workspace_leaf_evidence(
+                    owner.path(),
+                    &offered["canonical_dep"],
+                    1,
+                    "rustc-immutable-generated-dag-metadata-v1",
+                );
+                assert_closed_workspace_leaf_evidence(
+                    owner.path(),
+                    &offered["canonical_app"],
+                    1,
+                    "rustc-workspace-propagated-native-dag-metadata-v1",
+                );
+                {
+                    use rabs_cas::metadata_store::RabsMetadataStore;
+
+                    let cas = rabsd::janitor::store::mount_and_reconcile(
+                        &owner.path().join("state/canonical-compile-v1/cas"),
+                    )
+                    .unwrap();
+                    let mut store = cas.store().lock().unwrap();
+                    for (name, expected_epoch) in [("canonical_dep", 41), ("canonical_app", 36)] {
+                        let manifest_key = store
+                            .published_manifest_key_str(&offered[name])
+                            .unwrap()
+                            .unwrap();
+                        let manifest =
+                            rabsd::coord::live::load_manifest(&mut *store, &manifest_key).unwrap();
+                        assert_eq!(
+                            manifest.key_epoch, expected_epoch,
+                            "{name} borrowed the wrong native metadata epoch"
+                        );
+                    }
+                }
             } else {
                 assert_fresh_workspace_units(
                     owner.path(),
@@ -10591,14 +10664,9 @@ fn remote_native_workspace(command: &str, leaf: bool) {
                     &["canonical_app"],
                     &mut fresh_attempts,
                 );
-                let expected = if *kind == "foreign" {
-                    BTreeSet::from(["canonical_dep", "canonical_app"])
-                } else {
-                    BTreeSet::from(["canonical_app"])
-                };
                 assert_eq!(
                     offered.keys().map(String::as_str).collect::<BTreeSet<_>>(),
-                    expected,
+                    BTreeSet::from(["canonical_app"]),
                     "unsupported cache inputs must remain real fresh executions: {output}"
                 );
             }
@@ -10857,18 +10925,20 @@ fn canonical_terminal_metadata_leaves_earn_hits_without_running_programs_or_harn
                 },
                 "rustc-workspace-terminal-leaf-metadata-v2",
             );
-            let cas = rabsd::janitor::store::mount_and_reconcile(
-                &root.join("state/canonical-compile-v1/cas"),
-            )
-            .unwrap();
-            assert!(
-                cas.store()
-                    .lock()
-                    .unwrap()
-                    .list_provisional_ancestors(&key)
-                    .unwrap()
-                    .is_empty()
-            );
+            {
+                let cas = rabsd::janitor::store::mount_and_reconcile(
+                    &root.join("state/canonical-compile-v1/cas"),
+                )
+                .unwrap();
+                assert!(
+                    cas.store()
+                        .lock()
+                        .unwrap()
+                        .list_provisional_ancestors(&key)
+                        .unwrap()
+                        .is_empty()
+                );
+            }
             assert_no_immutable_leaf_qualification(root, &key);
             let new_families =
                 fs::read_dir(root.join("state/canonical-compile-v1/private-target-v2"))
