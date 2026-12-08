@@ -186,7 +186,7 @@ pub(super) fn patterns(
     }
 }
 
-/// Debug linking and split DWARF need the selected compiler's target, not the
+/// Debug linking, split DWARF and gcov notes need the selected compiler's target, not the
 /// dispatcher's OS or the worker's optional scheduling tags. Resolve that one
 /// fact through a read-only driver query, then persist the same exact output
 /// contract used by ordinary retrieval and collection-only recovery.
@@ -999,6 +999,8 @@ fn c_family_outputs(
     let mut debug_level = NativeDebugLevel::Off;
     let mut debug_option_seen = false;
     let mut split_dwarf = false;
+    let mut coverage_notes = false;
+    let mut profile_arcs = false;
     while let Some(arg) = iter.next() {
         if arg == "--" {
             for input in iter {
@@ -1062,6 +1064,10 @@ fn c_family_outputs(
             split_dwarf = true;
         } else if arg == "-gno-split-dwarf" {
             split_dwarf = false;
+        } else if matches!(arg.as_str(), "--coverage" | "-ftest-coverage") {
+            coverage_notes = true;
+        } else if arg == "-fprofile-arcs" {
+            profile_arcs = true;
         } else if c_value_option(arg) {
             language_override |= arg == "-x";
             target_override |= matches!(arg.as_str(), "-target" | "--target" | "-arch");
@@ -1110,6 +1116,13 @@ fn c_family_outputs(
                 )
             })
     };
+    // gcov reads .gcno at analysis time. The .gcda counts are created later
+    // when the resulting executable runs, so they are never compiler outputs.
+    // Limit filename inference to ordinary native object compilation. In
+    // particular, a driver doing a compile-and-link uses different names.
+    if profile_arcs && !coverage_notes {
+        return None;
+    }
     if preprocess_only || dependency_only {
         // These modes promise one named text file. Combining -E with
         // -MD/-MMD can produce additional files, so keep that grammar
@@ -1126,6 +1139,7 @@ fn c_family_outputs(
             || target_override
             || llvm_emission
             || split_dwarf
+            || coverage_notes
             || debug_level != NativeDebugLevel::Off
         {
             return None;
@@ -1155,7 +1169,7 @@ fn c_family_outputs(
     if strip_line_markers || missing_headers {
         return None;
     }
-    if split_dwarf
+    if (split_dwarf || coverage_notes)
         && (platform != NativeOutputPlatform::Linux
             || !compile_only
             || assembly_only
@@ -1167,10 +1181,27 @@ fn c_family_outputs(
             // Clang's level-zero/location-only modes can suppress fission, unlike
             // GCC (which still creates a .dwo). Admit only an explicit full
             // debug level until that distinct output grammar is modeled.
-            || clang && (!debug_option_seen || debug_level != NativeDebugLevel::Full))
+            || split_dwarf
+                && clang
+                && (!debug_option_seen || debug_level != NativeDebugLevel::Full))
     {
         return None;
     }
+    // A renamed dependency file or Clang compilation database fragment must
+    // not alias the object or its coverage notes (including through "./").
+    let expected_coverage_files = inputs * (2 + usize::from(split_dwarf))
+        + if dependencies && depfile.is_none() {
+            inputs
+        } else {
+            usize::from(depfile.as_deref().is_some_and(|name| name != "-"))
+        }
+        + usize::from(database.as_deref().is_some_and(|name| name != "-"));
+    let finish = |paths: BTreeSet<String>| {
+        let contract = NativeOutputContract::from_paths(paths)?;
+        (!coverage_notes || contract.required_files.len() == expected_coverage_files)
+            .then_some(contract)
+    };
+
     if output.is_none() {
         if !posix_defaults
             || inputs == 0
@@ -1202,6 +1233,9 @@ fn c_family_outputs(
                 if split_dwarf {
                     outputs.insert(format!("{stem}.dwo"));
                 }
+                if coverage_notes {
+                    outputs.insert(format!("{stem}.gcno"));
+                }
             }
             // One explicitly named sidecar is unambiguous only for one
             // source. '-' means the driver writes that sidecar to stdout;
@@ -1211,7 +1245,7 @@ fn c_family_outputs(
                     outputs.insert(sidecar);
                 }
             }
-            return NativeOutputContract::from_paths(outputs);
+            return finish(outputs);
         }
         // Default link depfile naming differs by driver and input count.
         // Do not infer it from the object/assembly basename convention.
@@ -1236,6 +1270,14 @@ fn c_family_outputs(
         return None;
     }
     let mut paths = BTreeSet::from([output.clone()]);
+    if coverage_notes {
+        let path = Path::new(&output);
+        let name = path.file_name()?.to_str()?;
+        if inputs != 1 || name.starts_with('.') {
+            return None;
+        }
+        paths.insert(path.with_extension("gcno").to_str()?.to_owned());
+    }
     if split_dwarf {
         if inputs != 1 {
             return None;
@@ -1288,7 +1330,7 @@ fn c_family_outputs(
         // Clang -MJ - emits a database fragment on stdout, not a file '-'.
         paths.insert(database);
     }
-    NativeOutputContract::from_paths(paths)
+    finish(paths)
 }
 
 #[cfg(test)]
@@ -1685,6 +1727,59 @@ mod tests {
     }
 
     #[test]
+    fn gcov_notes_are_required_only_for_supported_native_object_compiles() {
+        for (kind, driver) in [
+            (rch_common::CompilationKind::Gcc, "gcc"),
+            (rch_common::CompilationKind::Gcc, "cc"),
+            (rch_common::CompilationKind::Clang, "clang"),
+        ] {
+            let kind = Some(kind);
+            let command = format!("{driver} --coverage -MMD -c main.c -o 'objects/unit[1].o'");
+            let discovery = NativeOutputDiscovery::for_command(kind, &command).unwrap();
+            assert!(
+                discovery
+                    .resolve(b"x86_64-apple-darwin24\n")
+                    .unwrap()
+                    .is_none()
+            );
+            let contract = discovery.resolve(b"x86_64-linux-gnu\n").unwrap().unwrap();
+            assert_eq!(
+                contract.patterns().unwrap(),
+                [
+                    "objects/unit[[]1[]].d",
+                    "objects/unit[[]1[]].gcno",
+                    "objects/unit[[]1[]].o",
+                ]
+            );
+            let stage = tempfile::tempdir().unwrap();
+            std::fs::create_dir(stage.path().join("objects")).unwrap();
+            for name in ["unit[1].o", "unit[1].d"] {
+                std::fs::write(stage.path().join("objects").join(name), b"returned").unwrap();
+            }
+            assert!(contract.verify_staged(stage.path()).is_err());
+            for args in [
+                "--coverage main.c -o app",
+                "--coverage -S main.c -o unit.s",
+                "--coverage -E main.c -o unit.i",
+                "--coverage -c main.c -o unit.gcno",
+                "--coverage -c main.c -o .hidden",
+                "--coverage -c main.c -dumpdir elsewhere/",
+                "--coverage -c main.c -m32",
+                "--coverage -MMD -MF ./unit.gcno -c main.c -o unit.o",
+                "--coverage -MMD -MF ./main.gcno -c main.c",
+                "-fprofile-arcs -c main.c",
+                "--coverage -fno-test-coverage -c main.c",
+            ] {
+                let command = format!("{driver} {args}");
+                assert!(
+                    native_output_contract(kind, &command, NativeOutputPlatform::Linux).is_none(),
+                    "{command}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn native_split_dwarf_contract_requires_every_object_sidecar() {
         use rch_common::CompilationKind;
         for (kind, driver) in [
@@ -1934,6 +2029,8 @@ mod tests {
                 "-g0 -gdwarf-5 -gsplit-dwarf -c main.c -o objects/item.o",
                 "-g1 -gdwarf-5 -gsplit-dwarf -c main.c -o objects/item.o",
                 "-g1 -ggdb -gsplit-dwarf -c main.c -o objects/item.o",
+                "--coverage -c main.c -o 'objects/item[dev].o' -MMD -MF reports/input.d",
+                "-ftest-coverage -fprofile-arcs -c main.c src/helper.c -MMD",
             ]
             .into_iter()
             .chain((driver == "clang").then_some(
