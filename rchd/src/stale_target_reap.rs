@@ -654,13 +654,33 @@ mod tests {
         ));
         assert!(!cmd.contains("for proj in \"$base\"/*"));
         // Base is canonicalized with `cd … && pwd -P` (defensive vs symlinks).
-        assert!(cmd.contains("__rt=$(cd \"$base\" 2>/dev/null && pwd -P)"));
+        // 40d410c8 captures it behind a sentinel byte so `$(…)` cannot trim
+        // trailing path bytes, aborts discovery on CR/LF in the result, and
+        // requires the resolution to still name the base itself.
+        let canonicalize = "__rt=$(cd \"$base\" 2>/dev/null && pwd -P && printf '.')";
+        assert!(cmd.contains(canonicalize));
+        assert!(cmd.contains("__rt=${__rt%.}; __rt=${__rt%\"$__lf\"};"));
+        assert!(
+            cmd.contains("case \"$__rt\" in *\"$__lf\"*|*\"$__cr\"*) __gc_discovery_failed;; esac")
+        );
+        let same_dir = "[ \"$base\" -ef \"$__rt\" ] ||";
+        assert!(cmd.contains(same_dir));
         // Defense-in-depth: the RESOLVED base must still be >=2 segments deep, so a
         // base that symlinks to `/` or a shallow root can never be swept (mirrors
         // the orchestrator-side guard; is_safe_reap_base alone permits 1 segment).
-        assert!(cmd.contains("case \"$__rt\" in */*/*) ;; *)"));
-        // The validated sync-root base is embedded.
-        assert!(cmd.contains("base=\"/data/projects\""));
+        let depth_guard = "case \"$__rt\" in */*/*) ;; *)";
+        assert!(cmd.contains(depth_guard));
+        // Every guard runs before the walk of the resolved root.
+        let walk = cmd.find("find \"$__rt\" -maxdepth 8").unwrap();
+        for guard in [canonicalize, same_dir, depth_guard] {
+            assert!(
+                cmd.find(guard).unwrap() < walk,
+                "{guard} must precede the walk"
+            );
+        }
+        // The validated sync-root base is embedded as one shell-escaped
+        // operand of the per-root loop (2ee0d25e, 28150c04).
+        assert!(cmd.contains("for base in /data/projects; do"));
         // Only the per-job globs are matched.
         assert!(cmd.contains(".rch-target-*-job-*"));
         assert!(cmd.contains(".rch-target-*-pid-*"));
@@ -704,12 +724,14 @@ mod tests {
         // spellings are >=2 segments deep — so a bare `/tmp` fallback (or
         // one resolving to macOS `/private/tmp`) is never scanned, and every
         // tmp-base find is gated on that resolved root being non-empty.
+        // 40d410c8 resolves it with the same sentinel capture as `$__rt` and
+        // fails discovery when the legacy walk itself fails.
         assert!(cmd.contains(
-            "case \"$__tmpbase\" in /*/*) __tmpscan=$(cd \"$__tmpbase\" 2>/dev/null && pwd -P)"
+            "case \"$__tmpbase\" in /*/*) if __tmpscan=$(cd \"$__tmpbase\" 2>/dev/null && pwd -P && printf '.'); then"
         ));
         assert!(cmd.contains("case \"$__tmpscan\" in /*/*) ;; *) __tmpscan=\"\";; esac"));
         assert!(cmd.contains(
-            "if [ -n \"$__tmpscan\" ]; then find \"$__tmpscan\" -maxdepth 1 -type d -name \"rch_target_*\" -prune"
+            "if [ -n \"$__tmpscan\" ]; then if ! find \"$__tmpscan\" -maxdepth 1 -type d -name \"rch_target_*\" -prune"
         ));
         // The staged per-job/per-pid trees below the tmp base are scanned
         // through the same resolved root (a second, deeper find).
@@ -1156,9 +1178,37 @@ mod tests {
             ["/data/projects", "/mnt/pools"],
             "one worker's staging base must not mutate the shared sweep policy"
         );
-        worker.remote_base = Some("/mnt/unsupported root/rch".into());
-        let error = reaper.scan_roots_for(Some(&worker)).unwrap_err();
-        assert!(error.to_string().contains("worker_remote_base"));
+        // 28150c04 made literal staging paths collectable: a space is part of
+        // the root, and the command carries it as one shell-escaped operand,
+        // never split or expanded.
+        worker.remote_base = Some("/mnt/Build Disk/rch".into());
+        let roots = reaper.scan_roots_for(Some(&worker)).unwrap();
+        assert_eq!(
+            roots.scan_bases(),
+            ["/data/projects", "/mnt/pools", "/mnt/Build Disk/rch"]
+        );
+        let command = stale_target_reap::worker_sweep_command_for_roots_under_pressure(
+            &roots.scan_bases(),
+            720,
+            None,
+            None,
+            0,
+        )
+        .unwrap();
+        assert!(
+            command.contains("for base in /data/projects /mnt/pools '/mnt/Build Disk/rch'; do")
+        );
+        // A staging base that is still unsafe fails the worker's whole scan,
+        // before any SSH, and names the worker's own root as the cause.
+        for unsafe_base in ["/mnt/../rch", "/mnt/line\nbreak/rch"] {
+            worker.remote_base = Some(unsafe_base.into());
+            let error = reaper.scan_roots_for(Some(&worker)).unwrap_err();
+            assert!(error.to_string().contains("worker_remote_base"), "{error}");
+        }
+        assert_eq!(
+            reaper.scan_bases().unwrap(),
+            ["/data/projects", "/mnt/pools"]
+        );
     }
 
     #[test]
