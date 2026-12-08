@@ -1,468 +1,361 @@
-# Integration Hooks
+# Integration Points
 
-This guide explains how to integrate RCH with other systems using hooks and events.
+This page lists the ways other tools can drive RCH, read its state, or be told
+when something changes. Everything here is implemented; config keys, defaults
+and payloads are taken from the source. RCH ignores config keys it does not
+know, so a section that is not described here loads without an error and does
+nothing. See [Not built](#not-built) for hooks that earlier versions of this
+page described but that RCH does not have.
 
-## Overview
+## Sending builds to RCH
 
-RCH provides several integration points:
-- **Pre-build hooks**: Run before compilation starts
-- **Post-build hooks**: Run after compilation completes
-- **Event webhooks**: HTTP callbacks for build events
-- **Custom reporters**: Extend metrics and logging
+### Claude Code PreToolUse hook
 
-## Hook Types
+`rch hook install` registers the `rch` binary as a `PreToolUse` hook with
+matcher `Bash` in `~/.claude/settings.json`. Claude Code then runs `rch` with
+no arguments before each Bash tool call and passes the call as JSON on stdin.
 
-### Pre-Build Hooks
+- Commands RCH does not intercept, and any tool other than `Bash`: `rch`
+  prints nothing and exits 0, which lets the command run unchanged.
+- An offloadable build: `rch` returns the command rewritten to
+  `rch exec -- <command>`. Other `tool_input` fields (such as `timeout` and
+  `run_in_background`) are copied into `updatedInput`.
+- A compound command (`cd x && cargo build`) is rewritten without a
+  `permissionDecision`, so your own permission rules still decide.
+- Errors fail open: if `rch` cannot read or parse its input, the original
+  command runs unchanged.
 
-Execute custom logic before a build starts:
-
-```toml
-# ~/.config/rch/config.toml
-[[hooks.pre_build]]
-name = "cache-warmup"
-command = "warm-cache.sh"
-timeout_secs = 10
-required = false  # Continue if hook fails
-```
-
-Hook script receives environment variables:
 ```bash
-#!/bin/bash
-# warm-cache.sh
-
-echo "Warming cache for project: $RCH_PROJECT"
-echo "Worker: $RCH_WORKER"
-echo "Command: $RCH_COMMAND"
-
-# Custom logic here
-rsync -a --no-owner --no-group ~/.cache/sccache/ $RCH_WORKER:/tmp/sccache/
+$ echo '{"tool_name":"Bash","tool_input":{"command":"cargo build --release","timeout":600000}}' | rch
+{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{"command":"rch exec -- cargo build --release","timeout":600000}}}
 ```
 
-### Post-Build Hooks
+`rch hook test` runs a sample `cargo build` through the same path, and
+`rch hook status` shows whether the hook is installed. `rch agents list` and
+`rch agents install-hook <agent>` cover the other agents RCH knows about.
 
-Execute after build completes:
+### The cargo shim
 
-```toml
-[[hooks.post_build]]
-name = "notify-slack"
-command = "notify.sh"
-on_success = true
-on_failure = true
-```
+The hook only sees Claude Code's Bash calls. Scripts, Makefiles, CI and other
+agents call `cargo` directly; `rch shim install` catches those.
 
-Additional environment variables:
+- It writes `~/.rch/shims/cargo` and `~/.rch/shims/cargo-clippy`. Put
+  `~/.rch/shims` ahead of `~/.cargo/bin` on `PATH`; the install prints the
+  `export PATH=...` line if it is not already there.
+- By default it also wraps the rustup toolchain `cargo` binaries, so an
+  absolute-path call to `~/.rustup/toolchains/<tc>/bin/cargo` is caught too.
+  `--no-toolchains` leaves them alone.
+- It offloads `build`, `test`, `check`, `clippy`, `bench`, `doc`, `nextest`,
+  `run`, `zigbuild`, `xwin` (and their short forms) through `rch exec`, plus
+  package verification (`cargo package`, `cargo publish --dry-run`).
+  Everything else, including a real publish, runs the real cargo locally.
+- It is fail-closed by default: it sets `RCH_REQUIRE_REMOTE=1` unless the
+  caller set it, so a build waits for a worker instead of running locally.
+  `rch shim install --allow-local-fallback` permits local fallback.
+- rust-analyzer's diagnostic builds, a caller-set `RUSTC_WORKSPACE_WRAPPER`,
+  and `RCH_SHIM_LOCAL_IDE=1` run locally. If `rch` is not on `PATH`, the shim
+  runs the real cargo unchanged.
+
+`rch shim status` reports the installed version, `PATH` order and recent local
+builds. `rch shim uninstall` removes it.
+
+### `rch exec` from scripts and CI
+
+Wrap the command yourself:
+
 ```bash
-#!/bin/bash
-# notify.sh
-
-if [ "$RCH_BUILD_SUCCESS" = "true" ]; then
-    curl -X POST "$SLACK_WEBHOOK" -d "{\"text\": \"Build succeeded: $RCH_PROJECT\"}"
-else
-    curl -X POST "$SLACK_WEBHOOK" -d "{\"text\": \"Build failed: $RCH_PROJECT - $RCH_BUILD_ERROR\"}"
-fi
+rch daemon start                 # no-op if the daemon is already running
+rch exec -- cargo build --release
+rch exec --require-remote -- cargo test   # refuse to run locally
 ```
 
-### Worker Selection Hook
+`rch daemon status` exits 0 when the daemon answers and 1 when it is not
+running, so `rch daemon status || rch daemon start` works in a script. With
+`--json`, a stopped daemon also gives `success: false` and the reason in
+`error`. `rch daemon reload` likewise exits 1 unless the daemon confirms the
+reload: no daemon, or a reload it rejected such as an unparseable
+`workers.toml`.
 
-Override or influence worker selection:
+With `--json`, `rch exec` ends its stdout with one JSON line saying where the
+command ran. The command's own output comes first.
 
-```toml
-[[hooks.select_worker]]
-name = "custom-selector"
-command = "select-worker.sh"
-```
-
-Script outputs worker ID:
 ```bash
-#!/bin/bash
-# select-worker.sh
-
-# Custom selection logic
-# Input: $RCH_PROJECT, $RCH_ESTIMATED_CORES, $RCH_AVAILABLE_WORKERS (JSON)
-
-# Example: Prefer workers with project name prefix
-PREFERRED=$(echo "$RCH_AVAILABLE_WORKERS" | jq -r ".[] | select(.id | startswith(\"$RCH_PROJECT\")) | .id" | head -1)
-
-if [ -n "$PREFERRED" ]; then
-    echo "$PREFERRED"
-else
-    # Fall back to default selection
-    exit 1
-fi
+$ rch --json exec -- echo hi
+hi
+{"api_version":"1.0","command":"echo hi","outcome":"completed","location":"local","fallback_reason":"non-compilation command","remote_exit_code":0}
 ```
 
-## Event Webhooks
+| Field | Meaning |
+|---|---|
+| `outcome` | `completed` (the command ran; check its exit code), `refused`, `deadline_exceeded`, `transport_error`, `collection_error`, or `synced` for `--sync-only` |
+| `location` | `remote` or `local` |
+| `worker_id` | Worker that ran it (remote only) |
+| `fallback_reason` | Why it ran locally |
+| `remote_exit_code`, `duration_ms` | Exit status and wall time |
+| `timing`, `result_dirs`, `error_code`, `admission` | Present when they apply |
 
-### Configuration
+The exit status of `rch exec` is the command's own. Codes that RCH itself
+uses (for example 102 when artifacts or result directories did not come back)
+are listed by `rch capabilities --json | jq .data.exit_codes`.
+
+### Job mode and job rules
+
+`rch exec --job -- <command>` runs a non-compilation command (sharded tests,
+fuzzing, benchmarks) on a worker. `--result-dir DIR` (repeatable) syncs a
+directory back even when the command fails, and `--require-tool NAME` limits
+it to workers that have verified that tool.
+
+The `[jobs]` section in `~/.config/rch/config.toml` or `.rch/config.toml`
+sets defaults, and its rules let the hook send matching commands to job mode:
 
 ```toml
-# ~/.config/rch/config.toml
-[webhooks]
-endpoint = "https://hooks.example.com/rch"
-secret = "your-webhook-secret"
-events = ["build.started", "build.completed", "build.failed", "worker.status_change"]
-timeout_secs = 5
-retry_count = 3
+[jobs]
+required_tools = ["clang"]   # added to --require-tool in job mode only
+intercept_enabled = true     # default false: rules are ignored
+
+[[jobs.rules]]
+name = "cargo-mutants"       # ASCII letters, digits, - _ .; unique
+argv_prefix = ["cargo", "mutants"]
+required_flags = []          # literal flags that must appear before "--"
+result_dirs = ["mutants.out"]
+fresh_result_dirs = false
+require_tools = ["cargo-mutants"]
+output_flag = "--output"     # needs exactly one result_dirs entry
 ```
 
-### Event Payloads
+The first matching rule wins and the compilation classifier takes precedence.
+A rule with an unknown field is a config error, not ignored. A match is
+rewritten to `rch exec --job --result-dir=... [--fresh-result-dirs]
+[--require-tool=...] -- <argv>`. `rch admit -- <command>` shows which rule
+matches without running anything. The README sections
+[Job Mode](../../README.md#job-mode-non-compilation-workloads) and
+[Opt-in job interception](../../README.md#opt-in-job-interception) cover
+matching, output paths and recovery in full.
 
-**build.started**:
+## Reading RCH's state
+
+### JSON and TOON output
+
+The global flags `--json` (`-j`) and `--format json|toon` (`-F`) switch a
+command to machine output. `RCH_JSON=1` and `RCH_OUTPUT_FORMAT=json|toon` do
+the same from the environment; `TOON_DEFAULT_FORMAT=toon` makes plain `--json` emit TOON. JSON
+output uses one envelope:
+
 ```json
 {
-  "event": "build.started",
-  "timestamp": "2026-01-17T10:30:00Z",
-  "build_id": "abc123",
-  "project": "my-project",
-  "command": "cargo build --release",
-  "worker": "worker1",
-  "workstation": "dev-machine"
-}
-```
-
-**build.completed**:
-```json
-{
-  "event": "build.completed",
-  "timestamp": "2026-01-17T10:35:00Z",
-  "build_id": "abc123",
-  "project": "my-project",
-  "worker": "worker1",
-  "duration_ms": 300000,
+  "api_version": "1.0",
+  "timestamp": 1796698624,
+  "command": "status",
   "success": true,
-  "artifacts_size_bytes": 15000000
+  "data": { "...": "..." }
 }
 ```
 
-**build.failed**:
+On failure `data` is replaced by `error`, with `code` (for example
+`RCH-E504`), `category`, `message`, `details` and `remediation`.
+
+For example, `rch status --json` puts the posture (`remote_ready`,
+`degraded`, `local_only` or `admission_closed`) at `.data.posture` and the
+worker counts at `.data.daemon.daemon.workers_healthy` and `.workers_total`.
+Per-worker state is in `.data.daemon.workers[]` and active alerts in
+`.data.daemon.alerts[]`.
+
+For discovery:
+
+- `rch capabilities --json`: commands, output formats, environment variables,
+  exit codes, reason-code families and recommended commands.
+- `rch --schema <command>`: the JSON Schema for that command's output.
+- `rch --help-json [command]`: the CLI structure as JSON.
+- `rch robot-docs guide`: the agent handbook.
+
+### Daemon event stream
+
+`rch queue --follow --json` (Unix only) prints the daemon's events as they
+happen, one JSON object per line:
+
 ```json
-{
-  "event": "build.failed",
-  "timestamp": "2026-01-17T10:32:00Z",
-  "build_id": "abc123",
-  "project": "my-project",
-  "worker": "worker1",
-  "error": "compilation error",
-  "exit_code": 101,
-  "fallback": "local"
-}
+{"event":"build_started","data":{"build_id":30142547074483251,"project_id":"myapp-2649b4f7","worker_id":"css","command":"cargo test -p core","local_wrapper_id":"rchw-04c00b71-bb06-49df-b67b-cdea597a4223","slots":2},"timestamp":"2026-12-08T02:54:33.275747+00:00"}
 ```
 
-**worker.status_change**:
-```json
-{
-  "event": "worker.status_change",
-  "timestamp": "2026-01-17T10:31:00Z",
-  "worker": "worker1",
-  "previous_status": "healthy",
-  "new_status": "degraded",
-  "reason": "high_latency"
-}
-```
+| `event` | `data` fields |
+|---|---|
+| `build_queued`, `build_queue_resumed` | `queue_id`, `project_id`, `command`, `queued_at`, `position`, `slots_needed` |
+| `build_queue_removed` | `queue_id`, `project_id`, `reason` (`timeout` adds `waited_secs`) |
+| `build_started` | `build_id`, `project_id`, `worker_id`, `command`, `local_wrapper_id`, `slots` |
+| `build_heartbeat` | `build_id`, `project_id`, `worker_id`, `phase`, `detail`, `progress_counter`, `progress_percent` |
+| `build_completed` | `build_id`, `project_id`, `worker_id`, `command`, `exit_code`, `duration_ms`, `location` (`Remote` or `Local`) |
+| `build_preparation_completed` | Same fields, for a build that ended before its command started |
 
-### Webhook Signature
+The stream also carries other events (`telemetry:update`, `benchmark_*`,
+`cancellation_*`, `repo_convergence.*`, `process_triage.*` and more); skip
+names you do not handle. The event names and fields follow the daemon's code
+and have no schema version. `build_id` and `queue_id` are 64-bit integers
+that do not fit in a JavaScript number.
 
-Webhooks include HMAC signature for verification:
+To read the stream without `rch`, connect to the daemon's Unix socket
+(`general.socket_path`), write `GET /events\n`, skip the header lines up to
+the first blank line, then read one event per line. The socket is readable
+only by its owner, and the TCP status API below does not serve `/events`.
 
-```
-X-RCH-Signature: sha256=abc123...
-X-RCH-Timestamp: 1737196200
-```
+### HTTP endpoints
 
-Verify in your handler:
-```python
-import hmac
-import hashlib
+`rchd` serves `/metrics` (Prometheus), `/health`, `/ready` and `/budget` on
+`127.0.0.1`, port 9100 by default. `rchd --metrics-port N` changes the port
+and `0` turns it off. The [monitoring guide](../guides/monitoring.md#prometheus-integration)
+covers the metrics.
 
-def verify_webhook(payload, signature, secret, timestamp):
-    expected = hmac.new(
-        secret.encode(),
-        f"{timestamp}.{payload}".encode(),
-        hashlib.sha256
-    ).hexdigest()
-    return hmac.compare_digest(f"sha256={expected}", signature)
-```
+The optional `[api]` listener serves `/status`, `/workers/capabilities`,
+`/workers/config` and `/repo-convergence/status` over TCP to other machines
+on a tailnet, behind a bearer token. See
+[`[api]` in the configuration guide](../guides/configuration.md#api--daemon-status-api-over-the-tailnet).
 
-## Custom Reporters
+### OpenTelemetry
 
-### Implementing a Reporter
+Set `RCH_OTEL_ENABLED=1` and `RCH_OTEL_EXPORTER_OTLP_ENDPOINT` (or the
+standard `OTEL_EXPORTER_OTLP_ENDPOINT`) in the environment of `rchd` or
+`rch doctor --reliability` to push metrics over OTLP/gRPC.
+`RCH_OTEL_EXPORT_INTERVAL_SECS` defaults to 30 and `OTEL_SERVICE_NAME` to
+`rchd` for the daemon and `rch` for the CLI. Export only starts when both the
+switch and an endpoint are set. Metrics only; there is no span or log export.
+Details are in the [monitoring guide](../guides/monitoring.md#opentelemetry-otlp-export).
 
-```rust
-// In rch/src/reporters/mod.rs
+## Notifications
 
-pub trait BuildReporter: Send + Sync {
-    fn report_started(&self, build: &BuildInfo);
-    fn report_completed(&self, build: &BuildInfo, result: &BuildResult);
-    fn report_failed(&self, build: &BuildInfo, error: &str);
-}
+RCH has two independent webhook senders. Neither sends build events.
 
-// DataDog reporter
-pub struct DataDogReporter {
-    api_key: String,
-    endpoint: String,
-}
+### Worker alert webhooks (`[alerts.webhook]`)
 
-impl BuildReporter for DataDogReporter {
-    fn report_started(&self, build: &BuildInfo) {
-        // Send event to DataDog
-    }
-
-    fn report_completed(&self, build: &BuildInfo, result: &BuildResult) {
-        let metrics = vec![
-            Metric::gauge("rch.build.duration_ms", result.duration_ms),
-            Metric::count("rch.build.total", 1, &[("status", "success")]),
-        ];
-        self.send_metrics(metrics);
-    }
-
-    fn report_failed(&self, build: &BuildInfo, error: &str) {
-        let metrics = vec![
-            Metric::count("rch.build.total", 1, &[("status", "failed")]),
-        ];
-        self.send_metrics(metrics);
-    }
-}
-```
-
-### Registering Reporters
-
-```rust
-// In daemon initialization
-let reporters: Vec<Box<dyn BuildReporter>> = vec![
-    Box::new(LogReporter::new()),
-    Box::new(DataDogReporter::from_config(&config)?),
-    Box::new(WebhookReporter::from_config(&config)?),
-];
-
-let daemon = Daemon::new(config)
-    .with_reporters(reporters);
-```
-
-### Configuration
+The daemon raises an alert when a worker's health changes and can POST it to
+one URL. It reads this from its `config.toml` (normally
+`~/.config/rch/config.toml`) at startup, so restart `rchd` after a change.
 
 ```toml
-[[reporters]]
-type = "datadog"
-api_key = "${DATADOG_API_KEY}"
-endpoint = "https://api.datadoghq.com/api/v1/series"
+[alerts]
+enabled = true                  # default true
+suppress_duplicates_secs = 300  # default 300
 
-[[reporters]]
-type = "statsd"
-host = "127.0.0.1"
-port = 8125
-prefix = "rch"
-
-[[reporters]]
-type = "file"
-path = "/var/log/rch/builds.jsonl"
-format = "jsonl"
+[alerts.webhook]
+url = "https://hooks.example.com/rch"
+secret = "change-me"            # optional; enables the signature header
+timeout_secs = 5                # default 5
+retry_count = 3                 # default 3 retries after the first attempt
+events = ["worker_offline", "all_workers_offline"]   # default [] = all
 ```
 
-## CI/CD Integration
+| `event` | `severity` | Raised when |
+|---|---|---|
+| `worker_offline` | `error` | A worker becomes unreachable |
+| `worker_degraded` | `warning` | A worker becomes degraded |
+| `circuit_open` | `warning` | A worker's circuit breaker opens |
+| `all_workers_offline` | `critical` | Every configured worker is unreachable |
 
-### GitHub Actions
-
-```yaml
-# .github/workflows/build.yml
-name: Build with RCH
-
-on: [push]
-
-jobs:
-  build:
-    runs-on: self-hosted  # Runner with RCH configured
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Ensure RCH daemon
-        run: rch daemon status || rch daemon start
-
-      - name: Build
-        run: cargo build --release
-        # RCH automatically intercepts
-
-      - name: Check build location
-        run: |
-          if [ -n "$RCH_LAST_BUILD_WORKER" ]; then
-            echo "Built on worker: $RCH_LAST_BUILD_WORKER"
-          fi
-```
-
-### GitLab CI
-
-```yaml
-# .gitlab-ci.yml
-build:
-  stage: build
-  script:
-    - rch daemon status || rch daemon start
-    - cargo build --release
-  tags:
-    - rch-runner
-```
-
-### Jenkins
-
-```groovy
-// Jenkinsfile
-pipeline {
-    agent { label 'rch-enabled' }
-    stages {
-        stage('Build') {
-            steps {
-                sh 'rch daemon status || rch daemon start'
-                sh 'cargo build --release'
-            }
-        }
-    }
-    post {
-        always {
-            sh 'rch status --json > rch-status.json'
-            archiveArtifacts artifacts: 'rch-status.json'
-        }
-    }
+```json
+{
+  "event": "worker_offline",
+  "timestamp": "2026-12-07T09:31:21.128762+00:00",
+  "severity": "error",
+  "message": "Worker 'css' is offline: Connection failed: ...",
+  "worker_id": "css",
+  "details": { "alert_id": "e0a72564-2aac-4e81-910d-fdab423773f4" }
 }
 ```
 
-## IDE Integration
+`worker_id` is omitted for `all_workers_offline`, and `timestamp` is when the
+alert was first raised. The request carries `Content-Type: application/json`,
+`User-Agent: rchd-alerts/1.0` and, when `secret` is set,
+`X-Signature-256: sha256=<hex>`, the HMAC-SHA256 of the raw body keyed by the
+secret. Timeouts, connection errors, HTTP 429 and 5xx are retried with
+backoff starting at 100 ms; other errors are not.
 
-### VS Code Extension
+Alerts are sent when raised, not when they clear, and the same alert is not
+sent again within `suppress_duplicates_secs`. The secret is stored in the
+config file. The body is RCH's own JSON, not a Slack or Discord message, so a
+chat webhook URL needs a relay in between.
 
-Create a VS Code extension that shows RCH status:
+### Reliability verdict webhooks (`[doctor.webhooks]`)
 
-```typescript
-// extension.ts
-import * as vscode from 'vscode';
-import { exec } from 'child_process';
-
-export function activate(context: vscode.ExtensionContext) {
-    const statusBar = vscode.window.createStatusBarItem(
-        vscode.StatusBarAlignment.Left
-    );
-
-    function updateStatus() {
-        exec('rch status --json', (err, stdout) => {
-            if (err) {
-                statusBar.text = '$(error) RCH: Down';
-                statusBar.backgroundColor = new vscode.ThemeColor(
-                    'statusBarItem.errorBackground'
-                );
-            } else {
-                const status = JSON.parse(stdout);
-                statusBar.text = `$(server) RCH: ${status.workers.healthy}/${status.workers.total}`;
-            }
-            statusBar.show();
-        });
-    }
-
-    setInterval(updateStatus, 5000);
-    updateStatus();
-
-    context.subscriptions.push(statusBar);
-}
-```
-
-### JetBrains Plugin
-
-Similar integration for IntelliJ/CLion via plugin API.
-
-## Slack/Teams Integration
-
-### Slack App
-
-```python
-# rch_slack_bot.py
-from flask import Flask, request
-import requests
-
-app = Flask(__name__)
-
-@app.route('/rch-webhook', methods=['POST'])
-def handle_webhook():
-    event = request.json
-
-    if event['event'] == 'build.failed':
-        requests.post(SLACK_WEBHOOK, json={
-            'text': f":x: Build failed on {event['worker']}",
-            'attachments': [{
-                'color': 'danger',
-                'fields': [
-                    {'title': 'Project', 'value': event['project']},
-                    {'title': 'Error', 'value': event['error']},
-                ]
-            }]
-        })
-
-    return 'OK'
-```
-
-### Teams Connector
-
-```python
-# rch_teams_bot.py
-def send_teams_notification(event):
-    card = {
-        "@type": "MessageCard",
-        "summary": f"RCH Build {event['event']}",
-        "sections": [{
-            "facts": [
-                {"name": "Project", "value": event['project']},
-                {"name": "Worker", "value": event['worker']},
-                {"name": "Status", "value": event['event']},
-            ]
-        }]
-    }
-    requests.post(TEAMS_WEBHOOK, json=card)
-```
-
-## Monitoring Integration
-
-### Prometheus Alertmanager
-
-```yaml
-# alertmanager.yml
-receivers:
-  - name: rch-alerts
-    webhook_configs:
-      - url: 'http://rch-daemon:9090/alerts'
-
-route:
-  receiver: rch-alerts
-  routes:
-    - match:
-        alertname: RCHWorkerDown
-      receiver: rch-alerts
-```
-
-### PagerDuty Integration
+`rch doctor --reliability --watch` re-runs the reliability checks every
+`--watch-interval` seconds (default 5) and posts to each endpoint whose
+`on_transitions` matches a change of verdict (`healthy`, `degraded`,
+`failing`). Only the watch mode sends; a single `rch doctor` run does not.
+The endpoints are read from `config.toml` when the watch starts.
 
 ```toml
-# ~/.config/rch/config.toml
-[integrations.pagerduty]
-routing_key = "${PAGERDUTY_KEY}"
-severity_mapping = { worker_down = "critical", build_failed = "warning" }
+[doctor.webhooks]
+max_inflight = 16                  # default 16; deliveries over this are dropped
+
+[[doctor.webhooks.endpoints]]
+name = "ops"
+url = "https://hooks.example.com/rch-doctor"
+format = "generic_json"            # default; or "slack", "pagerduty"
+on_transitions = ["any_to_failing", "any_to_healthy"]   # [] never fires
+retry_max = 3                      # default 3
+retry_backoff_ms = 200             # default 200, doubles per retry
+timeout_ms = 5000                  # default 5000
+enabled = true                     # default true
+signing_secret_env = "RCH_DOCTOR_WEBHOOK_SECRET"   # optional
+bearer_token_env = "RCH_DOCTOR_WEBHOOK_TOKEN"      # optional
+# routing_key_env = "PD_ROUTING_KEY"               # required for "pagerduty"
 ```
 
-## Testing Integrations
+The `*_env` fields name environment variables; the secrets themselves never
+go in the config. If a named variable is unset, that endpoint is skipped and
+the skip is logged; it is never sent unsigned. With `signing_secret_env` the
+request carries `X-RCH-Signature: sha256=<hex>`, the HMAC-SHA256 of the raw
+body. With `bearer_token_env` it carries `Authorization: Bearer <token>`.
+HTTP 408, 429 and 5xx are retried.
 
-### Mock Webhook Server
+The `generic_json` body:
 
-```bash
-# Start a mock server to test webhooks
-python -m http.server 8080 &
-
-# Configure RCH to send to mock
-rch config set webhooks.endpoint http://localhost:8080/webhook
-
-# Trigger a build and check mock server logs
+```json
+{
+  "schema_version": "1.0.0",
+  "ts": "2026-12-07T10:31:00.123456+00:00",
+  "host": "dispatcher-1",
+  "scope": ["all"],
+  "transition": { "from": "healthy", "to": "degraded" },
+  "verdict": "degraded",
+  "summary": "RCH reliability healthy → degraded on dispatcher-1",
+  "diagnostics": [
+    { "code": "RCH-R007", "severity": "warning", "category": "topology", "message": "15/19 workers are healthy" }
+  ]
+}
 ```
 
-### Integration Test Suite
+`slack` sends a Block Kit message. `pagerduty` sends a PagerDuty Events API v2
+event: `trigger` for `degraded` (severity `warning`) or `failing` (`critical`),
+and `resolve` for `healthy`, deduplicated per host. A resolve is only sent if
+`on_transitions` includes a transition to healthy. The full predicate list is
+in the [monitoring guide](../guides/monitoring.md#reliability-verdict-webhooks).
 
-```bash
-# Run integration tests
-cargo test -p rch integration_hooks
+## Not built
 
-# Test specific hook
-RCH_TEST_HOOK=pre_build cargo test hook_execution
-```
+Earlier versions of this page documented the following. None of them exist in
+RCH. The config sections among them load without an error, because RCH
+ignores unknown keys, and do nothing.
+
+- `[[hooks.pre_build]]`, `[[hooks.post_build]]` and `[[hooks.select_worker]]`,
+  and the variables they were said to receive (`RCH_PROJECT`, `RCH_COMMAND`,
+  `RCH_ESTIMATED_CORES`, `RCH_AVAILABLE_WORKERS`, `RCH_BUILD_SUCCESS`,
+  `RCH_BUILD_ERROR`). RCH runs no user script before or after a build. Wrap
+  the command instead, for example a script that runs
+  `rch --json exec -- cargo build` and acts on the last line.
+- A `[webhooks]` section with `build.started`, `build.completed`,
+  `build.failed` and `worker.status_change` events and an `X-RCH-Timestamp`
+  header. Build events are available from the
+  [event stream](#daemon-event-stream); worker changes from the
+  [alert webhooks](#worker-alert-webhooks-alertswebhook).
+- A `BuildReporter` trait, `Daemon::with_reporters`, and `[[reporters]]`
+  entries of type `datadog`, `statsd` or `file`. Use Prometheus or OTLP, or
+  read the event stream.
+- `[integrations.pagerduty]`. PagerDuty is a `format` of the
+  [reliability verdict webhooks](#reliability-verdict-webhooks-doctorwebhooks).
+- `RCH_LAST_BUILD_WORKER`. Read `worker_id` from `rch --json exec` instead.
+- An `/alerts` endpoint for Prometheus Alertmanager to post to.
+- `rch config set webhooks.endpoint`, `RCH_TEST_HOOK`, and an
+  `integration_hooks` test suite.
+
+To steer worker selection, use `[selection]` (`strategy` and `weights`),
+`RCH_WORKER` / `RCH_WORKERS` to limit commands to named workers, or
+`rch exec --worker ID` for one exact worker. See
+[Worker Selection](custom-worker-selection.md).

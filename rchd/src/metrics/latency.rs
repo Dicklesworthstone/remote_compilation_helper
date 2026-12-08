@@ -12,10 +12,7 @@
 use std::time::{Duration, Instant};
 use tracing::warn;
 
-use super::{
-    CLASSIFICATION_TIER_LATENCY, CLASSIFICATION_TIER_TOTAL, DECISION_BUDGET_VIOLATIONS,
-    DECISION_LATENCY, DECISION_PANIC_THRESHOLD_VIOLATIONS,
-};
+use super::{DECISION_BUDGET_VIOLATIONS, DECISION_LATENCY, DECISION_PANIC_THRESHOLD_VIOLATIONS};
 
 /// Performance budget for non-compilation decisions (milliseconds).
 /// From AGENTS.md: "Hook decision (non-compilation) | <1ms | 5ms"
@@ -130,6 +127,34 @@ fn unix_now_ms() -> u64 {
 /// The duration of the decision.
 pub fn record_decision_latency(decision_type: DecisionType, start: Instant) -> Duration {
     let duration = start.elapsed();
+    record_decision_duration(decision_type, duration);
+    duration
+}
+
+/// The classification time a selection request reports in microseconds, as
+/// a duration to record.
+///
+/// Every `rch` before bd-bjk4l sent `classification_us=0` with each
+/// selection in place of a measurement. Current clients send none when they
+/// did not classify and round a measurement up to at least 1µs, so a 0 is
+/// never a measurement and is skipped like a missing value.
+fn reported_classification_duration(classification_us: Option<u64>) -> Option<Duration> {
+    classification_us
+        .filter(|micros| *micros > 0)
+        .map(Duration::from_micros)
+}
+
+/// Record the classification time a client measured before asking for a
+/// worker (`classification_us` on a selection) as the `compilation` decision
+/// latency. A request without one records nothing.
+pub fn record_reported_classification(classification_us: Option<u64>) {
+    if let Some(duration) = reported_classification_duration(classification_us) {
+        record_decision_duration(DecisionType::Compilation, duration);
+    }
+}
+
+/// Record a decision that took `duration` and check budget compliance.
+fn record_decision_duration(decision_type: DecisionType, duration: Duration) {
     let duration_secs = duration.as_secs_f64();
     let duration_ms = duration_secs * 1000.0;
 
@@ -174,27 +199,6 @@ pub fn record_decision_latency(decision_type: DecisionType, start: Instant) -> D
             );
         }
     }
-
-    duration
-}
-
-/// Record classification tier metrics.
-///
-/// # Arguments
-/// * `tier` - The classification tier (0-4).
-/// * `duration` - The time spent in this tier.
-pub fn record_classification_tier(tier: u8, duration: Duration) {
-    let tier_str = tier.to_string();
-
-    // Increment tier counter
-    CLASSIFICATION_TIER_TOTAL
-        .with_label_values(&[&tier_str])
-        .inc();
-
-    // Record tier latency
-    CLASSIFICATION_TIER_LATENCY
-        .with_label_values(&[&tier_str])
-        .observe(duration.as_secs_f64());
 }
 
 /// A RAII guard for timing decisions.
@@ -235,27 +239,6 @@ impl Drop for DecisionTimer {
         if let Some(start) = self.start.take() {
             let _ = record_decision_latency(self.decision_type, start);
         }
-    }
-}
-
-/// A RAII guard for timing classification tiers.
-pub struct TierTimer {
-    tier: u8,
-    start: Instant,
-}
-
-impl TierTimer {
-    /// Create a new tier timer.
-    pub fn new(tier: u8) -> Self {
-        Self {
-            tier,
-            start: Instant::now(),
-        }
-    }
-
-    /// Stop the timer and record the tier latency.
-    pub fn stop(self) {
-        record_classification_tier(self.tier, self.start.elapsed());
     }
 }
 
@@ -319,14 +302,22 @@ mod tests {
         assert_eq!(histogram.get_sample_count(), before + 1);
     }
 
+    /// bd-bjk4l: every `rch exec` before the fix sent `classification_us=0`
+    /// in place of a measurement, and rchd recorded each as an instant
+    /// compilation decision.
     #[test]
-    fn test_tier_timer() {
+    fn reported_classification_records_only_measurements() {
         let _guard = test_guard!();
-        let timer = TierTimer::new(2);
-        thread::sleep(Duration::from_micros(10));
-        timer.stop();
-
-        // Metric should have been recorded (verified by prometheus)
+        assert_eq!(reported_classification_duration(None), None);
+        assert_eq!(reported_classification_duration(Some(0)), None);
+        assert_eq!(
+            reported_classification_duration(Some(1)),
+            Some(Duration::from_micros(1))
+        );
+        assert_eq!(
+            reported_classification_duration(Some(6_200)),
+            Some(Duration::from_micros(6_200))
+        );
     }
 
     #[test]

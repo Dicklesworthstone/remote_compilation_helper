@@ -689,9 +689,12 @@ impl CacheCleanupScheduler {
         stats
     }
 
-    /// Early cleanup follows the scheduler's live warning floor, but grants
-    /// only the existing age-based prune. It never raises the emergency floor
-    /// that permits younger idle caches to be evicted by a scheduled sweep.
+    /// Early cleanup starts as soon as the scheduler penalises the worker for
+    /// disk: at its live warning floor, or once it can no longer admit an
+    /// unmeasured `cargo test` (floor plus cold growth, 40 GiB by default),
+    /// whichever is higher (bd-j49mw). It grants only the existing age-based
+    /// prune and never raises the emergency floor that permits younger idle
+    /// caches to be evicted by a scheduled sweep.
     async fn pressure_cleanup_trigger(&self, worker_state: &WorkerState) -> Option<u64> {
         let worker_id = worker_state.config.read().await.id.clone();
         if self
@@ -711,7 +714,8 @@ impl CacheCleanupScheduler {
         let trigger = self
             .config
             .min_free_gb
-            .max(policy.warning_free_gb.ceil() as u64);
+            .max(policy.warning_free_gb.ceil() as u64)
+            .max(worker_state.cold_test_admission_free_gib());
         (free_gib <= trigger).then_some(trigger)
     }
 
@@ -1386,7 +1390,14 @@ mod tests {
         let pool = WorkerPool::new();
         let scheduler = CacheCleanupScheduler::new(pool, CacheCleanupConfig::default());
         let worker = WorkerState::new(create_test_worker_config("pressure-floor"));
-        for (free, expected) in [(20.0, Some(25)), (25.0, Some(25)), (26.0, None)] {
+        // The derived trigger: an unmeasured `cargo test` needs 40 GiB free.
+        for (free, expected) in [
+            (20.0, Some(40)),
+            (25.0, Some(40)),
+            (26.0, Some(40)),
+            (40.0, Some(40)),
+            (41.0, None),
+        ] {
             worker
                 .set_capabilities(WorkerCapabilities {
                     // An unrelated full /tmp must not select a healthy build disk.
@@ -1400,14 +1411,119 @@ mod tests {
             assert_eq!(scheduler.pressure_cleanup_trigger(&worker).await, expected);
         }
 
+        // A larger configured cleanup floor still raises the trigger.
         let scheduler = CacheCleanupScheduler::new(
             WorkerPool::new(),
             CacheCleanupConfig {
-                min_free_gb: 40,
+                min_free_gb: 50,
                 ..Default::default()
             },
         );
-        assert_eq!(scheduler.pressure_cleanup_trigger(&worker).await, Some(40));
+        assert_eq!(scheduler.pressure_cleanup_trigger(&worker).await, Some(50));
+    }
+
+    /// bd-j49mw: between the 25 GiB warning floor and the ~40 GiB an
+    /// unmeasured `cargo test` needs, disk admission refuses ordinary test
+    /// jobs. Early cleanup must already be running there, and must still stay
+    /// away from a worker with more free space than the trigger.
+    #[tokio::test]
+    async fn pressure_cleanup_starts_before_disk_admission_refuses_a_cold_test() {
+        use crate::disk_pressure::{DiskHeadroomAdmission, DiskHeadroomRejection};
+        use rch_common::{
+            CircuitBreakerConfig, CommandPriority, RequiredRuntime, SelectionConfig,
+            SelectionRequest, WorkerCapabilities,
+        };
+
+        let request = SelectionRequest {
+            project: "unmeasured-project".to_string(),
+            command: Some("cargo test".to_string()),
+            command_priority: CommandPriority::Normal,
+            estimated_cores: 1,
+            disk_headroom_gib: 0,
+            disk_observation_version: 0,
+            preferred_workers: vec![],
+            toolchain: None,
+            required_runtime: RequiredRuntime::Rust,
+            classification_duration_us: None,
+            job_mode: false,
+            required_tools: Vec::new(),
+            source_topology: None,
+            isolated_source: false,
+            hook_pid: None,
+        };
+        // Defaults, then an operator who raises the selection floor: the
+        // trigger follows the floor that admission actually charges.
+        for (selection, trigger_gib) in [
+            (SelectionConfig::default(), 40_u64),
+            (
+                SelectionConfig {
+                    min_free_gb: Some(20.0),
+                    ..Default::default()
+                },
+                50,
+            ),
+        ] {
+            let selector = crate::selection::WorkerSelector::with_config(
+                selection.clone(),
+                CircuitBreakerConfig::default(),
+            );
+            let budget = selector
+                .build_disk_budget(&request)
+                .expect("an unmeasured cargo test carries a cold disk budget");
+            let pool = WorkerPool::with_selection_config(&selection);
+            let worker_id = WorkerId::new("admission-gap");
+            pool.add_worker(create_test_worker_config(worker_id.as_str()))
+                .await;
+            let worker = pool.get(&worker_id).await.unwrap();
+            let scheduler = CacheCleanupScheduler::new(pool, CacheCleanupConfig::default());
+            let mut refused = 0_u64;
+            for free in 0..=80_u64 {
+                worker
+                    .set_capabilities(WorkerCapabilities {
+                        build_disk_free_gb: Some(free as f64),
+                        build_disk_total_gb: Some(1000.0),
+                        ..Default::default()
+                    })
+                    .await;
+                let trigger = scheduler.pressure_cleanup_trigger(&worker).await;
+                // The admission selection performs for this request
+                // (`disk_headroom_availability`), on the same observation.
+                let admission = DiskHeadroomAdmission {
+                    requested_gib: u32::try_from(
+                        budget
+                            .max_growth_bytes
+                            .div_ceil(rch_common::BuildDiskBudget::GIB),
+                    )
+                    .unwrap(),
+                    floor_gib: budget
+                        .min_free_bytes
+                        .div_ceil(rch_common::BuildDiskBudget::GIB),
+                    capacity: worker.disk_capacity_observation().await,
+                    warm_policy: None,
+                };
+                match admission.check_after_completion(worker_id.as_str(), 0, None) {
+                    Err(DiskHeadroomRejection::Insufficient { .. }) => {
+                        refused += 1;
+                        assert_eq!(
+                            trigger,
+                            Some(trigger_gib),
+                            "free={free} GiB: admission refuses a cold test, cleanup must start"
+                        );
+                    }
+                    Ok(()) => {}
+                    Err(other) => panic!("free={free} GiB: unexpected admission {other:?}"),
+                }
+                assert_eq!(
+                    trigger.is_some(),
+                    free <= trigger_gib,
+                    "free={free} GiB, trigger={trigger:?}"
+                );
+            }
+            assert_eq!(
+                refused, trigger_gib,
+                "admission refuses exactly below {trigger_gib} GiB"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1435,7 +1551,7 @@ mod tests {
                 ..Default::default()
             })
             .await;
-        assert_eq!(scheduler.pressure_cleanup_trigger(&worker).await, Some(25));
+        assert_eq!(scheduler.pressure_cleanup_trigger(&worker).await, Some(40));
         let mut config = create_test_worker_config("pressure-evidence");
         config.host = "replacement.example.com".into();
         worker.update_config(config).await;
@@ -1482,7 +1598,7 @@ mod tests {
             .await
             .insert(worker_id.clone(), Instant::now() - Duration::from_secs(120));
         assert!(scheduler.is_worker_eligible(&worker).await);
-        assert_eq!(scheduler.pressure_cleanup_trigger(&worker).await, Some(25));
+        assert_eq!(scheduler.pressure_cleanup_trigger(&worker).await, Some(40));
 
         scheduler
             .last_attempt
@@ -1497,7 +1613,7 @@ mod tests {
             worker_id,
             Instant::now() - PRESSURE_RETRY_INTERVAL - Duration::from_secs(1),
         );
-        assert_eq!(scheduler.pressure_cleanup_trigger(&worker).await, Some(25));
+        assert_eq!(scheduler.pressure_cleanup_trigger(&worker).await, Some(40));
     }
 
     #[tokio::test]
@@ -2826,7 +2942,13 @@ flock -n "$__gc_source_registry/metadata.lock" true;
     #[test]
     fn early_pressure_cleanup_reclaims_only_old_idle_caches_and_rechecks_disk() {
         let _guard = test_guard!();
-        for free_gib in [26_u64, 25, 20, 5] {
+        // The default early trigger (bd-j49mw): 30 GiB free is above the
+        // warning floor but cannot admit a cold `cargo test`.
+        let trigger =
+            crate::disk_pressure::DiskSlotPolicy::from(&rch_common::SelectionConfig::default())
+                .cold_test_admission_free_gib();
+        assert_eq!(trigger, 40);
+        for free_gib in [41_u64, 40, 30, 20, 5] {
             let base = tempfile::tempdir().unwrap();
             let runs = tempfile::tempdir().unwrap();
             let bin = tempfile::tempdir().unwrap();
@@ -2878,14 +3000,14 @@ flock -n "$__gc_source_registry/metadata.lock" true;
                 72,
                 10,
                 70,
-                Some(25),
+                Some(trigger),
             );
             holder.kill().unwrap();
             holder.wait().unwrap();
             assert_eq!(code, Some(0), "free={free_gib}: {stdout}{stderr}");
-            assert_eq!(old.exists(), free_gib > 25, "{stdout}{stderr}");
+            assert_eq!(old.exists(), free_gib > trigger, "{stdout}{stderr}");
             let metrics = parse_cleanup_metrics(&stdout).unwrap();
-            assert_eq!(metrics.removed_dirs, u64::from(free_gib <= 25));
+            assert_eq!(metrics.removed_dirs, u64::from(free_gib <= trigger));
             assert!(!metrics.low_disk_mode, "early cleanup must remain age-only");
             for preserved in [&young, &live, &recent] {
                 assert_eq!(

@@ -6,6 +6,7 @@
 
 use super::remote_toolchains::ReceivedToolchain;
 use super::target_state::TargetCacheConfig;
+use super::whole_command_cache::WholeCommandCacheConfig;
 use super::{
     ChildTermination, CompilationCommand, CompilationSelection, CompilationStdin, OperationOutput,
     OperationProvenance, Profile, SharedRuntime, SourceSelection, default_jobs, default_manifest,
@@ -314,7 +315,14 @@ impl RemoteOperationOutcome {
         verify_source(&self.provenance._source, &cancelled)?;
         self.provenance
             .paths
-            .verify_completed_producers(&self.provenance.coord, &cancelled)
+            .verify_completed_producers(&self.provenance.coord, &cancelled)?;
+        if let Some(producers) = &self.provenance.whole_command_producers {
+            checkpoint(&cancelled)?;
+            producers
+                .verify(&self.provenance.coord)
+                .map_err(io::Error::other)?;
+        }
+        checkpoint(&cancelled)
     }
 }
 
@@ -372,6 +380,7 @@ pub(super) fn start(
     wrapper: PathBuf,
     operation_root: PathBuf,
     target_cache: Option<TargetCacheConfig>,
+    whole_command_cache: Option<WholeCommandCacheConfig>,
     inputs: RemoteOperationInputs,
     settings: RemoteOperationSettings,
     stdout: File,
@@ -396,6 +405,7 @@ pub(super) fn start(
     profile.operation_root = operation_root;
     profile.wrapper = wrapper;
     profile.target_cache = target_cache;
+    profile.whole_command_cache = whole_command_cache;
     profile.validate()?;
     // Admission already sealed and verified these receivers under its input
     // deadline. run_operation rechecks their exact profile binding and bytes
@@ -970,16 +980,22 @@ mod tests {
         assert_eq!(inputs.source.sealed_root(), Some(source_root.as_path()));
         assert_eq!(inputs.toolchain.root(), sdk_root);
 
-        // Server target policy is independent of the prepared logical intent;
+        // Server cache policy is independent of the prepared logical intent;
         // it cannot alter the retained source/compiler or replace the TLS peer.
         let mut profile = settings(json!({})).profile();
         assert!(profile.target_cache.is_none());
+        assert!(profile.whole_command_cache.is_none());
         profile.source_root = source_root;
         profile.toolchain_root = sdk_root;
         profile.target_cache = Some(TargetCacheConfig {
             runtime_epoch: "coordinator-runtime-1".into(),
             max_bytes: 1024 * 1024,
             max_families: 2,
+        });
+        profile.whole_command_cache = Some(WholeCommandCacheConfig {
+            runtime_epoch: "coordinator-runtime-1".into(),
+            max_output_bytes: 1024 * 1024,
+            max_entries: 2,
         });
         inputs.verify_for_profile(&profile, &|| false).unwrap();
         assert_eq!(inputs.authenticated_edge_pin(), [29; 32]);
@@ -1015,6 +1031,7 @@ mod tests {
 
         for value in [
             json!({"target_cache":{"runtime_epoch":"client-selected"}}),
+            json!({"whole_command_cache":{"runtime_epoch":"client-selected"}}),
             json!({"authenticated_edge_pin":"1d".repeat(32)}),
         ] {
             assert!(serde_json::from_value::<RemoteOperationSettings>(value).is_err());
@@ -1246,6 +1263,127 @@ mod tests {
         .unwrap()
         .with_captured_toolchain(Some(Arc::clone(inputs.toolchain.image())))
         .unwrap()
+    }
+
+    #[test]
+    fn cached_producer_quarantine_blocks_remote_delivery_with_no_live_wrapper_records() {
+        use super::super::whole_command_cache::{
+            lookup_verified_hit, publish_verified_result, snapshot_cargo_home_entries,
+        };
+        use crate::coord::live::WorkspaceLineageFixture;
+        use rabs_protocol::release_authorization::ReleaseAuthorizationMode;
+        use rabs_protocol::result_identity::OutputRole;
+
+        // The service owns a real coordinator, CAS and boot authority. Only
+        // the compiler publication's input/execution evidence is a fixture.
+        let (lineage, runtime) = {
+            let state = crate::test_util::private_tempdir();
+            let runtime = SharedRuntime::start_with_remote(
+                state.path(),
+                ReleaseAuthorizationMode::Advisory,
+                "cached-remote-delivery-test".into(),
+                1,
+                1,
+                |_| Ok(None),
+            )
+            .unwrap();
+            let lineage =
+                WorkspaceLineageFixture::with_live_coordinator(state, Arc::clone(&runtime.coord));
+            (lineage, runtime)
+        };
+        let name = "libcached.rlib";
+        let bytes = b"closed archive publication";
+        // An .rlib publishes as Materializable: validate_immutable_library_manifest rejects any other role for it.
+        let offer = lineage.commit_leaf(81, &[(name, OutputRole::Materializable, bytes)]);
+        let object = &offer
+            .manifest
+            .logical_outputs
+            .iter()
+            .find(|output| output.role == OutputRole::Materializable)
+            .unwrap()
+            .object
+            .0;
+        let producers = serde_json::from_value(json!({
+            "outputs": [{
+                "path": format!("{}/debug/deps/{name}", super::super::TARGET),
+                "producer_action": offer.manifest.action_key.bytes,
+                "producer_descriptor": offer.manifest.canonical_descriptor_digest.bytes,
+                "producer_manifest": offer.manifest_id.0.bytes,
+                "role": "archive",
+                "virtual_path": name.as_bytes(),
+                "object": object.bytes,
+            }],
+            "terminals": [],
+            "publications": [],
+        }))
+        .unwrap();
+        let inputs = fixture();
+        let owner = Arc::new(crate::test_util::private_tempdir());
+        let paths = remote_paths(&inputs, &owner);
+        let target = owner.path().join("target");
+        fs::write(target.join(name), bytes).unwrap();
+        let cargo_home = owner.path().join("cargo-home");
+        let baseline = snapshot_cargo_home_entries(&cargo_home).unwrap();
+        let key = "c".repeat(64);
+        publish_verified_result(
+            &runtime.state.root,
+            &runtime.coord,
+            &key,
+            1024,
+            1,
+            &target,
+            &cargo_home,
+            &baseline,
+            producers,
+            b"successful library build",
+            b"",
+        )
+        .unwrap();
+        let cached_target = owner.path().join("whole-command-target");
+        let hit = lookup_verified_hit(
+            &runtime.state.root,
+            &runtime.coord,
+            &key,
+            1024,
+            Some(&cached_target),
+            &|| false,
+        )
+        .unwrap()
+        .unwrap();
+        let delivered = super::super::retain_build_target(owner.path(), &cached_target).unwrap();
+        let outcome = RemoteOperationOutcome {
+            termination: ChildTermination::Exited(0),
+            retained_target: Some(delivered.clone()),
+            provenance: OperationProvenance {
+                _source: inputs.source,
+                paths,
+                coord: Arc::clone(&runtime.coord),
+                whole_command_producers: Some(hit.producers),
+            },
+            runtime: Arc::clone(&runtime),
+            authority: runtime.coord.authority().unwrap(),
+            stopped: Arc::new(AtomicBool::new(false)),
+        };
+        outcome.verify_before_delivery(&|| false).unwrap();
+        assert_eq!(fs::read(delivered.join(name)).unwrap(), bytes);
+
+        // Quarantine happens after lookup/materialization. The untouched
+        // output tree and empty live wrapper registry cannot authorize it.
+        lineage.quarantine(&offer.manifest.action_key);
+        assert_eq!(fs::read(delivered.join(name)).unwrap(), bytes);
+        outcome
+            .provenance
+            .paths
+            .verify_completed_producers(&runtime.coord, &|| false)
+            .unwrap();
+        let error = outcome.verify_before_delivery(&|| false).unwrap_err();
+        assert!(
+            error.to_string().to_ascii_lowercase().contains("quarantin"),
+            "{error}"
+        );
+        assert!(runtime.healthy());
+        drop(outcome);
+        runtime.shutdown().unwrap();
     }
 
     #[test]

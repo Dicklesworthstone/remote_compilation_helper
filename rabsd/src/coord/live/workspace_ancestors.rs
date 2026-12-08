@@ -1057,6 +1057,23 @@ pub(crate) mod tests {
             }
         }
 
+        /// Reuse a running service's real authority and store for delivery
+        /// tests; publication still passes the ordinary coordinator gates.
+        pub(crate) fn with_live_coordinator(
+            root: tempfile::TempDir,
+            coord: Arc<CoordLive>,
+        ) -> Self {
+            assert!(coord.available());
+            assert!(coord.authority().is_some());
+            let cas = Arc::clone(coord.live_cas().expect("live fixture requires CAS"));
+            Self {
+                coord,
+                cas,
+                root,
+                next_generation: Cell::new(1),
+            }
+        }
+
         fn put(&self, bytes: &[u8]) -> ObjectId {
             let object = digest_set(bytes, DigestRequest::default(), None)
                 .unwrap()

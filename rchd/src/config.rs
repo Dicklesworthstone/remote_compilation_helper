@@ -24,7 +24,10 @@ const DAEMON_FILE_NAME: &str = "daemon.toml";
 /// Daemon configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonConfig {
-    /// Unix socket path for hook communication.
+    /// Parsed for compatibility but not read (bd-bnuko): rchd listens on
+    /// `--socket`, else `RCH_SOCKET_PATH` / `RCH_DAEMON_SOCKET`, else
+    /// config.toml `[general].socket_path` (`daemon_socket_for_startup`), the
+    /// same sources `rch` connects with, so hook and daemon cannot disagree.
     #[serde(default = "default_socket_path")]
     pub socket_path: PathBuf,
 
@@ -41,8 +44,8 @@ pub struct DaemonConfig {
 
     /// Maximum concurrent jobs per worker slot.
     ///
-    /// Not read: admission is one reservation per slot, so setting this
-    /// changes nothing.
+    /// Parsed for compatibility but not read: admission is one reservation
+    /// per slot, so setting this changes nothing.
     #[serde(default = "default_max_jobs_per_slot")]
     pub max_jobs_per_slot: u32,
 
@@ -50,7 +53,9 @@ pub struct DaemonConfig {
     #[serde(default = "default_true")]
     pub connection_pooling: bool,
 
-    /// Log level (trace, debug, info, warn, error).
+    /// Base log level at startup (trace, debug, info, warn, error, off), below
+    /// `RCH_LOG_LEVEL`, `--verbose` and `RUST_LOG`; any other value is ignored
+    /// with a warning (bd-bnuko, `daemon_log_level` in main.rs).
     #[serde(default = "default_log_level")]
     pub log_level: String,
 
@@ -79,9 +84,10 @@ pub struct DaemonConfig {
 /// Configuration for build queueing when all workers are busy.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueueConfig {
-    /// Queue builds when all workers are busy instead of failing open to local.
-    /// When false (default), builds fall back to local execution immediately.
-    /// When true, builds wait in queue for an available worker.
+    /// Parsed for compatibility but not read: rchd always queues a build when
+    /// every worker is busy, up to `max_depth` builds for `timeout_secs` each,
+    /// and only then falls back to local (or refuses where remote is required).
+    /// Setting it to false does not turn queueing off.
     #[serde(default)]
     pub enabled: bool,
 
@@ -328,8 +334,11 @@ pub struct CacheCleanupConfig {
 
     /// Minimum free disk space in GB to maintain.
     /// Scheduled cleanup is more aggressive below this threshold. Early
-    /// age-only cleanup starts at the larger of this value and the live
-    /// scheduler warning floor; it never widens young-cache eviction.
+    /// age-only cleanup starts at the largest of this value, the live
+    /// scheduler warning floor (25 GiB) and the free space an unmeasured
+    /// `cargo test` admission needs (`[selection] min_free_gb` plus its cold
+    /// growth budget: 40 GiB by default), so it runs before the worker starts
+    /// refusing test jobs. It never widens young-cache eviction.
     #[serde(default = "default_min_free_gb")]
     pub min_free_gb: u64,
 
@@ -815,8 +824,8 @@ pub fn example_daemon_config() -> String {
     r#"# RCH Daemon Configuration
 # Place this file at ~/.config/rch/daemon.toml
 
-# Unix socket path for hook communication
-socket_path = "~/.cache/rch/rch.sock"
+# The daemon socket is not set here: rchd and rch share config.toml
+# [general] socket_path (or RCH_SOCKET_PATH).
 
 # Health check interval in seconds
 health_check_interval_secs = 30
@@ -824,13 +833,11 @@ health_check_interval_secs = 30
 # Worker timeout before marking as unreachable (seconds)
 worker_timeout_secs = 10
 
-# Maximum concurrent jobs per worker slot
-max_jobs_per_slot = 1
-
 # Enable SSH connection pooling
 connection_pooling = true
 
-# Log level: trace, debug, info, warn, error
+# Base log level: trace, debug, info, warn, error, off
+# (RCH_LOG_LEVEL, rchd --verbose and RUST_LOG override it)
 log_level = "info"
 "#
     .to_string()

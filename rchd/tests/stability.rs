@@ -55,7 +55,7 @@ total_slots = 4
 "#;
     harness.create_workers_config(workers_config)?;
 
-    let socket_path = harness.test_dir().join("rchd.sock");
+    let socket_path = harness.socket_path("rchd.sock");
     let socket_arg = socket_path.to_string_lossy().to_string();
 
     for cycle in 1..=3 {
@@ -98,7 +98,7 @@ total_slots = 4
 "#;
     harness.create_workers_config(workers_config)?;
 
-    let socket_path = harness.test_dir().join("rchd.sock");
+    let socket_path = harness.socket_path("rchd.sock");
     let socket_arg = socket_path.to_string_lossy().to_string();
 
     harness.start_daemon(&["--socket", &socket_arg, "--foreground"])?;

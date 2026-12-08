@@ -27,12 +27,21 @@ use rch_common::e2e::{
 #[test]
 fn offline_worker_process_recovery() {
     let script = project_root().join("scripts/test_offline_worker_recovery.py");
+    // The fixture's daemons bind `<output>/<case>/daemon.sock`; its default
+    // output root under TMPDIR is too deep for sun_path on an RCH worker.
+    let fixture_root = rch_common::testing::short_socket_dir();
     let output = std::process::Command::new("python3")
         .arg(script)
         .arg("--binary")
         .arg(env!("CARGO_BIN_EXE_rchd"))
+        .arg("--output")
+        .arg(fixture_root.path())
         .output()
         .expect("run offline-worker daemon process fixture with python3");
+    if !output.status.success() {
+        // Keep the fixture's logs and measurements for diagnosis.
+        let _ = fixture_root.keep();
+    }
     assert!(
         output.status.success(),
         "offline-worker process fixture failed:\n{}\n{}",
@@ -525,9 +534,10 @@ mod maintenance_integration {
 
     impl Fixture {
         fn new() -> Self {
+            // Short root: the daemon binds `root/rch.sock` (sun_path limit).
             let root = tempfile::Builder::new()
                 .prefix("rch-admission-")
-                .tempdir()
+                .tempdir_in("/tmp")
                 .unwrap();
             let socket = root.path().join("rch.sock");
             std::fs::create_dir_all(root.path().join("config")).unwrap();
@@ -1179,9 +1189,10 @@ while True:
                 sibling_cli.is_file(),
                 "build both binaries before automatic recovery integration tests: cargo build -p rch -p rchd --bins"
             );
+            // Short root: the daemon binds `root/rch.sock` (sun_path limit).
             let root = tempfile::Builder::new()
                 .prefix("rch-automatic-recovery-")
-                .tempdir()
+                .tempdir_in("/tmp")
                 .unwrap();
             let socket = root.path().join("rch.sock");
             for directory in [
@@ -1799,7 +1810,7 @@ total_slots = 4
     harness.create_workers_config(workers_config)?;
 
     // Create socket path in test directory
-    let socket_path = harness.test_dir().join("rchd.sock");
+    let socket_path = harness.socket_path("rchd.sock");
 
     // Start daemon with custom socket
     let socket_arg = socket_path.to_string_lossy().to_string();
@@ -1838,7 +1849,7 @@ total_slots = 4
     harness.create_workers_config(workers_config)?;
 
     // Create socket path
-    let socket_path = harness.test_dir().join("rchd.sock");
+    let socket_path = harness.socket_path("rchd.sock");
     let socket_arg = socket_path.to_string_lossy().to_string();
 
     // Start daemon
@@ -1895,7 +1906,7 @@ total_slots = 4
     harness.create_workers_config(workers_config)?;
 
     // Create socket path
-    let socket_path = harness.test_dir().join("rchd.sock");
+    let socket_path = harness.socket_path("rchd.sock");
     let socket_arg = socket_path.to_string_lossy().to_string();
 
     // Start daemon
@@ -1953,7 +1964,7 @@ total_slots = 8
     harness.create_workers_config(workers_config)?;
 
     // Create socket path
-    let socket_path = harness.test_dir().join("rchd.sock");
+    let socket_path = harness.socket_path("rchd.sock");
     let socket_arg = socket_path.to_string_lossy().to_string();
 
     // Start daemon
@@ -2012,7 +2023,7 @@ total_slots = 4
     harness.create_workers_config(workers_config)?;
 
     // Create socket path
-    let socket_path = harness.test_dir().join("rchd.sock");
+    let socket_path = harness.socket_path("rchd.sock");
     let socket_arg = socket_path.to_string_lossy().to_string();
 
     // Start daemon
@@ -2059,7 +2070,7 @@ total_slots = 4
     harness.create_workers_config(workers_config)?;
 
     // Create socket path
-    let socket_path = harness.test_dir().join("rchd.sock");
+    let socket_path = harness.socket_path("rchd.sock");
     let socket_arg = socket_path.to_string_lossy().to_string();
 
     // Start daemon
@@ -2146,7 +2157,7 @@ total_slots = 4
     harness.create_workers_config(workers_config)?;
 
     // Create socket path
-    let socket_path = harness.test_dir().join("rchd.sock");
+    let socket_path = harness.socket_path("rchd.sock");
     let socket_arg = socket_path.to_string_lossy().to_string();
 
     // Start daemon
@@ -2192,7 +2203,7 @@ total_slots = 4
     harness.create_workers_config(workers_config)?;
 
     // Create socket path
-    let socket_path = harness.test_dir().join("rchd.sock");
+    let socket_path = harness.socket_path("rchd.sock");
     let socket_arg = socket_path.to_string_lossy().to_string();
 
     // Start daemon
@@ -2233,7 +2244,7 @@ fn test_daemon_config_fixture_integration() -> HarnessResult<()> {
         .build()?;
 
     // Use fixtures to generate config
-    let socket_path = harness.test_dir().join("rchd.sock");
+    let socket_path = harness.socket_path("rchd.sock");
     let _daemon_config = DaemonConfigFixture::minimal(&socket_path);
 
     // Create workers using WorkersFixture
@@ -2290,7 +2301,7 @@ fn test_daemon_exits_when_its_owning_process_dies() -> HarnessResult<()> {
         .arg("3")
         .spawn()
         .expect("spawn stand-in owner");
-    let socket_path = harness.test_dir().join("rchd.sock");
+    let socket_path = harness.socket_path("rchd.sock");
     let socket_arg = socket_path.to_string_lossy().to_string();
     let workers = harness.test_dir().join("config").join("workers.toml");
     let workers_arg = workers.to_string_lossy().to_string();

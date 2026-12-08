@@ -132,21 +132,9 @@ groups:
   - name: rch-decision-latency-sla
     interval: 15s
     rules:
-      # CRITICAL: Non-compilation decision latency SLA breach (must be < 1ms P95)
-      - alert: RchNonCompilationLatencySlaBreak
-        expr: |
-          histogram_quantile(0.95,
-            sum(rate(rch_decision_latency_seconds_bucket{decision_type="non_compilation"}[5m])) by (le)
-          ) > 0.001
-        for: 5m
-        labels:
-          severity: critical
-        annotations:
-          summary: "Non-compilation decision latency SLA breach (P95: {{ $value | humanizeDuration }})"
-          description: |
-            Non-compilation commands are taking longer than 1ms at P95.
-            This violates the AGENTS.md latency SLA and may cause noticeable shell lag.
-          runbook_url: "https://docs.rch.dev/runbooks/decision-latency"
+      # There is no rule for the 1ms non-compilation budget: the hook decides
+      # those commands itself and never sends them to rchd, so rchd records
+      # no decision_type="non_compilation" latency.
 
       # CRITICAL: Compilation decision latency SLA breach (must be < 5ms P95)
       - alert: RchCompilationLatencySlaBreak
@@ -191,6 +179,10 @@ groups:
           description: "File transfers are taking longer than expected. Check network connectivity to workers."
 
       # WARNING: Very low compression ratio may indicate issues
+      # Dormant: nothing measures a transfer compression ratio yet. The hook
+      # reports the bytes its transfers moved on the wire, not their
+      # uncompressed size, so rch_transfer_compression_ratio stays empty and
+      # this rule cannot fire.
       - alert: RchPoorCompression
         expr: |
           histogram_quantile(0.50,

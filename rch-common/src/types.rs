@@ -1113,6 +1113,38 @@ pub struct SelectionDiagnostics {
     pub workers: Vec<WorkerSelectionDiagnostic>,
 }
 
+/// Bytes and files one remote build moved, by direction, as the hook reports
+/// them when it releases the build (bd-50j5k).
+///
+/// Bytes are what each transfer reported moving on the wire (rsync compresses
+/// them); the hook has no uncompressed size, so these give no compression
+/// ratio. On the release request they travel as the `upload_bytes`,
+/// `upload_files`, `download_bytes` and `download_files` query parameters,
+/// which older daemons ignore.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseTransferCounts {
+    /// Source bytes uploaded to the worker.
+    #[serde(default)]
+    pub upload_bytes: u64,
+    /// Source files uploaded to the worker.
+    #[serde(default)]
+    pub upload_files: u64,
+    /// Artifact and result-directory bytes downloaded from the worker.
+    #[serde(default)]
+    pub download_bytes: u64,
+    /// Artifact and result-directory files downloaded from the worker.
+    #[serde(default)]
+    pub download_files: u64,
+}
+
+impl ReleaseTransferCounts {
+    /// Upload and download bytes together: the undirected
+    /// [`ReleaseRequest::bytes_transferred`] older daemons record.
+    pub fn total_bytes(&self) -> u64 {
+        self.upload_bytes.saturating_add(self.download_bytes)
+    }
+}
+
 /// Request to release reserved worker slots.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReleaseRequest {
@@ -1137,6 +1169,10 @@ pub struct ReleaseRequest {
     /// Optional bytes transferred during the pipeline (upload + artifact download).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bytes_transferred: Option<u64>,
+    /// The same transfer by direction, with file counts (bd-50j5k). Releases
+    /// from older clients carry none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer: Option<ReleaseTransferCounts>,
     /// Peak allocated output bytes, including the preexisting output pool.
     /// Only a confirmed worker receipt may supply this measurement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2833,6 +2869,22 @@ impl Drop for CircuitSelectionPermit {
     }
 }
 
+/// Circuit events counted since they were last taken with
+/// [`CircuitStats::take_event_counts`].
+///
+/// Every failure, trip and recovery passes through [`CircuitStats::record_failure`],
+/// [`CircuitStats::open`] or [`CircuitStats::close`], so these counts see them all,
+/// whichever subsystem drove the circuit. rchd exports them as Prometheus counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CircuitEventCounts {
+    /// Failures recorded against the circuit.
+    pub failures: u64,
+    /// Transitions into Open.
+    pub trips: u64,
+    /// Transitions from Open or HalfOpen into Closed.
+    pub recoveries: u64,
+}
+
 /// Circuit breaker statistics for tracking state transitions.
 ///
 /// Maintains a rolling window of successes and failures to determine
@@ -2870,6 +2922,8 @@ pub struct CircuitStats {
     /// Recent health check results (true=success, false=failure).
     /// Used for history visualization in status display.
     recent_results: Vec<bool>,
+    /// Failures, trips and recoveries not yet taken for export.
+    untaken_events: CircuitEventCounts,
 }
 
 /// Maximum number of recent results to keep for history visualization.
@@ -2891,7 +2945,13 @@ impl CircuitStats {
             consecutive_command_failures: 0,
             reopen_streak: 0,
             recent_results: Vec::with_capacity(CIRCUIT_HISTORY_SIZE),
+            untaken_events: CircuitEventCounts::default(),
         }
+    }
+
+    /// Take the failures, trips and recoveries counted since the last call.
+    pub fn take_event_counts(&mut self) -> CircuitEventCounts {
+        std::mem::take(&mut self.untaken_events)
     }
 
     /// Consecutive command-class failures observed since the last
@@ -2970,6 +3030,7 @@ impl CircuitStats {
     pub fn record_failure(&mut self) {
         self.window_failures += 1;
         self.consecutive_failures += 1;
+        self.untaken_events.failures = self.untaken_events.failures.saturating_add(1);
         self.push_result(false);
 
         if self.state == CircuitState::HalfOpen {
@@ -3128,6 +3189,7 @@ impl CircuitStats {
             // Every open without an intervening close lengthens the next
             // cooldown (see `CircuitBreakerConfig::cooldown_ms_for_streak`).
             self.reopen_streak = self.reopen_streak.saturating_add(1);
+            self.untaken_events.trips = self.untaken_events.trips.saturating_add(1);
         }
     }
 
@@ -3162,6 +3224,7 @@ impl CircuitStats {
             self.window_successes = 0;
             self.window_failures = 0;
             self.recent_results.clear();
+            self.untaken_events.recoveries = self.untaken_events.recoveries.saturating_add(1);
         }
     }
 
@@ -6301,7 +6364,6 @@ retry_max = 2
             ("cargo check --features $FEATURES", 8),
             ("cargo build --features 'feature*'", 16),
             ("cargo test --test", 32),
-            ("cargo check 'unterminated", 8),
             ("cargo check >build.log --workspace", 8),
             ("cargo test --workspace>build.log", 32),
             ("cargo test --workspace>&2", 32),
@@ -6313,6 +6375,11 @@ retry_max = 2
                 "scope for {command:?}"
             );
         }
+        // Argv that cannot be tokenized is not offloaded at all ("ambiguous
+        // Cargo arguments" keeps it local), so no remote budget is guessed.
+        let unterminated = "cargo check 'unterminated";
+        assert!(!crate::classify_command(unterminated).is_compilation);
+        assert_eq!(BuildDiskBudget::cold_growth_gib(unterminated), None);
     }
 
     #[test]
@@ -6642,6 +6709,52 @@ retry_max = 2
         // Error rate must be reset and the circuit must NOT immediately re-open.
         assert_eq!(stats.error_rate(), 0.0);
         assert!(!stats.should_open(&config));
+    }
+
+    #[test]
+    fn test_circuit_event_counts_cover_every_transition_once() {
+        let _guard = test_guard!();
+        let config = CircuitBreakerConfig {
+            failure_threshold: 2,
+            success_threshold: 1,
+            open_cooldown_secs: 300,
+            ..Default::default()
+        };
+        let mut stats = CircuitStats::new();
+        // Two health failures trip it; a command failure while open is one
+        // more failure but no second trip.
+        stats.apply_health_outcome(false, false, &config);
+        stats.apply_health_outcome(false, false, &config);
+        stats.apply_command_outcome(false, &config);
+        assert_eq!(stats.state(), CircuitState::Open);
+        // Opening or closing an already open or closed circuit is no event.
+        stats.open();
+        stats.half_open();
+        stats.close();
+        stats.close();
+        assert_eq!(
+            stats.take_event_counts(),
+            CircuitEventCounts {
+                failures: 3,
+                trips: 1,
+                recoveries: 1,
+            }
+        );
+        assert_eq!(stats.take_event_counts(), CircuitEventCounts::default());
+
+        // A half-open probe failure reopens: a second trip, no recovery.
+        stats.open();
+        stats.half_open();
+        stats.apply_health_outcome(false, false, &config);
+        assert_eq!(stats.state(), CircuitState::Open);
+        assert_eq!(
+            stats.take_event_counts(),
+            CircuitEventCounts {
+                failures: 1,
+                trips: 2,
+                recoveries: 0,
+            }
+        );
     }
 
     #[test]

@@ -1085,7 +1085,7 @@ mod daemon_command_tests {
 
     #[tokio::test]
     async fn send_daemon_command_half_closes_request_before_waiting_for_response() -> Result<()> {
-        let temp_dir = tempfile::tempdir().context("create temp dir")?;
+        let temp_dir = rch_common::testing::short_socket_dir();
         let socket_path = temp_dir.path().join("rch-test.sock");
         let listener = UnixListener::bind(&socket_path).context("bind test socket")?;
 

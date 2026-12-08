@@ -13,7 +13,7 @@ async fn query_fixture(
     wait: bool,
     dry_run: bool,
 ) -> anyhow::Result<SelectionResponse> {
-    let root = tempfile::tempdir().unwrap();
+    let root = rch_common::testing::short_socket_dir();
     let path = root.path().join("selection.sock");
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let server = async {
@@ -40,7 +40,7 @@ async fn query_fixture(
         None,
         RequiredRuntime::None,
         CommandPriority::Normal,
-        0,
+        None,
         Some(std::process::id()),
         Some("selection-test-owner"),
         wait,
@@ -128,7 +128,7 @@ async fn confirmed_busy_and_cancellation_results_remain_ordinary_responses() {
 #[tokio::test]
 async fn failures_before_connect_do_not_invent_unconfirmed_ownership() {
     let _guard = rch_common::test_guard!();
-    let root = tempfile::tempdir().unwrap();
+    let root = rch_common::testing::short_socket_dir();
     let missing = root.path().join("missing.sock");
     let refused = root.path().join("refused.sock");
     // Dropping the listener leaves a socket path with nobody accepting it.
@@ -144,7 +144,7 @@ async fn failures_before_connect_do_not_invent_unconfirmed_ownership() {
                 None,
                 RequiredRuntime::None,
                 CommandPriority::Normal,
-                0,
+                None,
                 None,
                 Some("selection-test-owner"),
                 wait,
@@ -275,7 +275,7 @@ async fn unrequested_fixture(
     build_id: Option<u64>,
     acknowledgement: &[u8],
 ) -> (anyhow::Result<SelectionResponse>, Vec<String>) {
-    let root = tempfile::tempdir().unwrap();
+    let root = rch_common::testing::short_socket_dir();
     let path = root.path().join("assignment.sock");
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let server = async {
@@ -326,7 +326,7 @@ async fn unrequested_fixture(
         None,
         RequiredRuntime::None,
         CommandPriority::Normal,
-        0,
+        None,
         Some(std::process::id()),
         Some("selection-test-owner"),
         false,
@@ -442,8 +442,8 @@ async fn resuming_query_fixture(
     wrapper: Option<&str>,
     hook_pid: Option<u32>,
 ) -> (anyhow::Result<SelectionResponse>, Vec<String>) {
-    let root = tempfile::tempdir().unwrap().keep();
-    let path = root.join("resume.sock");
+    let root = rch_common::testing::short_socket_dir();
+    let path = root.path().join("resume.sock");
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let server = async {
         let mut requests = Vec::new();
@@ -485,7 +485,7 @@ async fn resuming_query_fixture(
         Some(&toolchain),
         RequiredRuntime::Rust,
         CommandPriority::High,
-        731,
+        Some(731),
         hook_pid,
         wrapper,
         wait,
@@ -661,8 +661,8 @@ async fn resumption_requires_a_real_waiting_request_with_wrapper_and_process_ide
 
 #[tokio::test]
 async fn resume_connects_when_the_daemon_socket_reappears() {
-    let root = tempfile::tempdir().unwrap().keep();
-    let path = root.join("reappearing.sock");
+    let root = rch_common::testing::short_socket_dir();
+    let path = root.path().join("reappearing.sock");
     let mut query =
         "project=queued&cores=1&command=cargo%20check&local_wrapper_id=rchw-delayed&hook_pid=42"
             .to_owned();
@@ -706,9 +706,9 @@ async fn resume_connects_when_the_daemon_socket_reappears() {
 
 #[tokio::test]
 async fn unavailable_resume_socket_exhausts_only_the_original_deadline() {
-    let root = tempfile::tempdir().unwrap().keep();
-    let missing = root.join("missing.sock");
-    let refused = root.join("refused.sock");
+    let root = rch_common::testing::short_socket_dir();
+    let missing = root.path().join("missing.sock");
+    let refused = root.path().join("refused.sock");
     drop(std::os::unix::net::UnixListener::bind(&refused).unwrap());
     for path in [&missing, &refused] {
         let started = tokio::time::Instant::now();
@@ -742,8 +742,8 @@ async fn unavailable_resume_socket_exhausts_only_the_original_deadline() {
 
 #[tokio::test]
 async fn resumed_reply_wait_uses_time_left_after_reconnecting() {
-    let root = tempfile::tempdir().unwrap().keep();
-    let path = root.join("late-silent.sock");
+    let root = rch_common::testing::short_socket_dir();
+    let path = root.path().join("late-silent.sock");
     let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
     let server = async {
         tokio::time::sleep(Duration::from_millis(400)).await;
@@ -798,8 +798,8 @@ async fn resumed_reply_wait_uses_time_left_after_reconnecting() {
 
 #[tokio::test]
 async fn expired_resume_deadline_does_not_dispatch() {
-    let root = tempfile::tempdir().unwrap().keep();
-    let path = root.join("expired.sock");
+    let root = rch_common::testing::short_socket_dir();
+    let path = root.path().join("expired.sock");
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let error = resume_queued_selection(
         path.to_str().unwrap(),

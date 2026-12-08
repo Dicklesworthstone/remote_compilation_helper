@@ -5158,7 +5158,7 @@ async fn test_daemon_query_missing_socket() {
         None,
         RequiredRuntime::None,
         CommandPriority::Normal,
-        100, // 100µs classification time
+        Some(100), // 100µs classification time
         None,
         None,
         false,
@@ -6280,10 +6280,11 @@ async fn retry_failover_socket_preserves_endpoint_and_admission_constraints() {
         .tempdir()
         .unwrap()
         .keep();
-    let socket = directory.join("selected.sock");
+    let sockets = rch_common::testing::short_socket_dir();
+    let socket = sockets.path().join("selected.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let mut config = rch_common::RchConfig::default();
-    config.general.socket_path = directory.join("wrong.sock").display().to_string();
+    config.general.socket_path = sockets.path().join("wrong.sock").display().to_string();
     let _config_guard = ConfigOverrideGuard::set(config);
     let writer = retry_selection_test_lease(directory.join("lease.json"));
     let previous = writer.snapshot();
@@ -6482,7 +6483,8 @@ async fn topology_retry_sequence_reaches_compatible_worker_and_stops_when_fleet_
         .tempdir()
         .unwrap()
         .keep();
-    let socket = directory.join("budget.sock");
+    let sockets = rch_common::testing::short_socket_dir();
+    let socket = sockets.path().join("budget.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let worker_ids = ["alias-1", "alias-2", "alias-3", "compatible"];
     let status = retry_budget_test_status(&socket, &worker_ids);
@@ -6631,7 +6633,8 @@ async fn topology_retry_sequence_reaches_compatible_worker_and_stops_when_fleet_
 async fn retry_budget_exhaustion_and_receipt_mode_do_not_query_the_daemon() {
     let _guard = test_guard!();
     let directory = tempfile::tempdir().unwrap().keep();
-    let socket = directory.join("no-dispatch.sock");
+    let sockets = rch_common::testing::short_socket_dir();
+    let socket = sockets.path().join("no-dispatch.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let writer = retry_selection_test_lease(directory.join("lease.json"));
     let topology = rch_common::SourceTopology::from_policy(&PathTopologyPolicy::default());
@@ -6670,7 +6673,8 @@ async fn queued_selection_lost_or_malformed_response_never_reaches_recovery() {
         "HTTP/1.0 200 OK\r\n", // Truncated HTTP headers.
     ] {
         let retained = tempfile::tempdir().unwrap().keep();
-        let socket = retained.join("daemon.sock");
+        let sockets = rch_common::testing::short_socket_dir();
+        let socket = sockets.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let resumes_lost_reply = wire_response.is_empty();
         let server = async move {
@@ -6704,7 +6708,7 @@ async fn queued_selection_lost_or_malformed_response_never_reaches_recovery() {
                 None,
                 RequiredRuntime::None,
                 CommandPriority::Normal,
-                0,
+                None,
                 Some(std::process::id()),
                 Some(&wrapper),
                 true,
@@ -6762,7 +6766,7 @@ async fn queued_selection_lost_or_malformed_response_never_reaches_recovery() {
 #[tokio::test]
 async fn queued_selection_preconnect_failure_preserves_recovery() {
     let _guard = test_guard!();
-    let tmp = tempfile::TempDir::new().unwrap();
+    let tmp = rch_common::testing::short_socket_dir();
     let absent = tmp.path().join("missing.sock");
     let refused = tmp.path().join("refused.sock");
     drop(UnixListener::bind(&refused).unwrap());
@@ -6778,7 +6782,7 @@ async fn queued_selection_preconnect_failure_preserves_recovery() {
             None,
             RequiredRuntime::None,
             CommandPriority::Normal,
-            0,
+            None,
             Some(std::process::id()),
             Some(&wrapper),
             true,
@@ -6879,7 +6883,7 @@ async fn test_daemon_query_protocol() {
         None,
         RequiredRuntime::None,
         CommandPriority::Normal,
-        100,
+        Some(100),
         None,
         None,
         false,
@@ -6975,7 +6979,7 @@ async fn test_daemon_query_sends_preferred_workers() {
         None,
         RequiredRuntime::None,
         CommandPriority::Normal,
-        100,
+        Some(100),
         None,
         None,
         false,
@@ -7085,7 +7089,7 @@ async fn test_daemon_query_releases_worker_outside_requested_set() {
         None,
         RequiredRuntime::None,
         CommandPriority::Normal,
-        0,
+        None,
         Some(1234),
         None,
         false,
@@ -7191,7 +7195,7 @@ async fn test_daemon_query_surfaces_unacknowledged_unrequested_worker_release() 
         None,
         RequiredRuntime::None,
         CommandPriority::Normal,
-        0,
+        None,
         Some(1234),
         None,
         false,
@@ -7294,7 +7298,7 @@ async fn test_daemon_query_wait_parameters() {
         None,
         RequiredRuntime::None,
         CommandPriority::Normal,
-        100,
+        Some(100),
         None,
         None,
         true,
@@ -7373,7 +7377,7 @@ async fn test_daemon_query_url_encoding() {
         None,
         RequiredRuntime::None,
         CommandPriority::Normal,
-        150, // 150µs classification time
+        Some(150), // 150µs classification time
         None,
         None,
         false,
@@ -8354,6 +8358,7 @@ fn runtime_recovery_reporting_only_uses_observed_direct_or_cargo_wrapped_sigill(
             stderr: stderr.to_owned(),
             duration_ms: 1,
             timing: CommandTimingBreakdown::default(),
+            transfer: Default::default(),
             result_dirs: Vec::new(),
             disk_roots: Vec::new(),
             disk_peak_output_bytes: None,
@@ -8557,8 +8562,8 @@ async fn namespace_preflight_reply_fixture(
     failure: &SourceNamespacePreflightFailure,
     response: Vec<u8>,
 ) -> anyhow::Result<SourceNamespacePreflightCompletion> {
-    let root = tempfile::tempdir().unwrap().keep();
-    let socket = root.join("receipt.sock");
+    let root = rch_common::testing::short_socket_dir();
+    let socket = root.path().join("receipt.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let server = async {
         let (stream, _) = listener.accept().await.unwrap();
@@ -9094,7 +9099,8 @@ async fn namespace_preflight_release_ack_can_report_prior_terminal_cancellation(
         .downcast_ref::<SourceNamespacePreflightFailure>()
         .unwrap();
     let reply = namespace_preflight_completion_reply(&writer.snapshot(), true);
-    let socket = retained.join("daemon.sock");
+    let sockets = rch_common::testing::short_socket_dir();
+    let socket = sockets.path().join("daemon.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let server = async {
         for expected in ["POST /release-worker?", "GET /builds/41?"] {
@@ -9237,11 +9243,12 @@ async fn namespace_preflight_receipts_fail_closed_without_recording_an_outcome()
         assert_eq!(writer.snapshot(), before, "{invalid}");
         assert_eq!(std::fs::read(&writer.path).unwrap(), bytes, "{invalid}");
     }
+    let sockets = rch_common::testing::short_socket_dir();
     let error = confirm_source_namespace_preflight_release(
         &writer,
         failure,
         true,
-        retained.join("missing.sock").to_str().unwrap(),
+        sockets.path().join("missing.sock").to_str().unwrap(),
     )
     .await
     .unwrap_err();
@@ -9609,6 +9616,7 @@ fn source_upload_disk_release_never_infers_worker_pressure_from_untyped_transfer
             stderr: "No space left on device".into(),
             duration_ms: 10,
             timing: Default::default(),
+            transfer: Default::default(),
             result_dirs: Vec::new(),
             disk_roots: vec!["/build-volume/target".into()],
             disk_peak_output_bytes: None,
@@ -9620,6 +9628,93 @@ fn source_upload_disk_release_never_infers_worker_pressure_from_untyped_transfer
         assert_eq!(faults.worker_fault, exit_code != 0);
         assert_eq!(faults.worker_disk_full, exit_code != 0);
         assert_eq!(faults.worker_disk_roots, ["/build-volume/target"]);
+    }
+}
+
+/// bd-50j5k: both remote release paths sent no transfer counts, so rchd's
+/// rch_transfer_bytes_total and rch_transfer_files_total stayed 0. A completed
+/// run's source upload, artifact download and result-directory download now
+/// reach the release request; a failed run still reports none.
+#[tokio::test]
+async fn completed_remote_run_release_carries_its_transfer_counts() {
+    let _guard = test_guard!();
+    let upload = SyncResult {
+        bytes_transferred: 5_242_880,
+        files_transferred: 120,
+        duration_ms: 900,
+    };
+    let artifacts = SyncResult {
+        bytes_transferred: 2_000_000,
+        files_transferred: 2,
+        duration_ms: 300,
+    };
+    let result_dir = remote_result::ExecResultDirStat {
+        path: "results".into(),
+        remote_source: "/remote/app/results".into(),
+        local_destination: "/local/app/results".into(),
+        files: 1,
+        bytes: 97_152,
+        status: "ok".into(),
+    };
+    let completed = Ok(remote_result::RemoteExecutionResult {
+        deadline_triggered: false,
+        exit_code: 0,
+        stderr: String::new(),
+        duration_ms: 10,
+        timing: Default::default(),
+        transfer: remote_result::transfer_counts(&upload, Some(&artifacts), &[result_dir]),
+        result_dirs: Vec::new(),
+        disk_roots: Vec::new(),
+        disk_peak_output_bytes: None,
+        disk_observation: None,
+        cargo_stdout: None,
+        source_sync: None,
+    });
+    let failed = Err(anyhow::anyhow!("SSH command timed out after 20s"));
+    let worker = WorkerId::new("transfer-worker");
+    for (result, reported) in [(&completed, true), (&failed, false)] {
+        let root = rch_common::testing::short_socket_dir();
+        let socket = root.path().join("daemon.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut request = String::new();
+            TokioBufReader::new(reader)
+                .read_line(&mut request)
+                .await
+                .unwrap();
+            writer.write_all(b"HTTP/1.1 200 OK\r\n").await.unwrap();
+            request
+        };
+        let client = release_worker_with_fault(
+            socket.to_str().unwrap(),
+            &worker,
+            2,
+            Some(42),
+            Some(0),
+            None,
+            remote_release_transfer(result),
+            None,
+            Some("transfer-owner"),
+            daemon_ipc::ReleaseFaults::default(),
+        );
+        let (released, request) = timeout(Duration::from_secs(5), async {
+            tokio::join!(client, server)
+        })
+        .await
+        .expect("release fixture must terminate");
+        released.unwrap();
+        // Upload: 5 MiB in 120 files. Download: 2 artifacts and 1 result
+        // file, 2 MiB in all. Older daemons read only the 7 MiB total.
+        let counts = "&bytes_transferred=7340032&upload_bytes=5242880&upload_files=120\
+                      &download_bytes=2097152&download_files=3";
+        assert_eq!(request.contains(counts), reported, "{request}");
+        if !reported {
+            for key in ["bytes_transferred=", "upload_", "download_"] {
+                assert!(!request.contains(key), "{request}");
+            }
+        }
     }
 }
 
@@ -9661,6 +9756,7 @@ fn live_checkout_refusal_reaches_the_release_only_from_the_source_sync() {
         stderr: refusal.into(),
         duration_ms: 10,
         timing: Default::default(),
+        transfer: Default::default(),
         result_dirs: Vec::new(),
         disk_roots: Vec::new(),
         disk_peak_output_bytes: None,
@@ -12621,31 +12717,64 @@ async fn test_verify_remote_dependency_manifests_blocks_stale_outcomes_determini
 }
 
 #[test]
-fn stale_source_exact_cargo_closure_sync_requires_content_checks() {
+fn every_source_upload_compares_bytes_and_restamps_changed_files() {
     let _guard = test_guard!();
 
-    for (exact_dependency_closure_sync, source_content_receipt, expected_checksum) in [
-        (false, false, false),
-        (true, false, true),
-        (false, true, true),
-        (true, true, true),
+    // bd-x6v60: command families share one worker mirror per source root, so
+    // none may keep stale bytes with matching metadata or give an edit the
+    // dispatcher's mtime. Rustc, Tsc, Bun, Nix, jobs and native builds outside
+    // a repository used to keep rsync's size-and-mtime quick check and `-t`.
+    for kind in [
+        None,
+        Some(CompilationKind::CargoBuild),
+        Some(CompilationKind::CargoTest),
+        Some(CompilationKind::CargoCheck),
+        Some(CompilationKind::CargoClippy),
+        Some(CompilationKind::CargoDoc),
+        Some(CompilationKind::CargoNextest),
+        Some(CompilationKind::CargoBench),
+        Some(CompilationKind::CargoZigbuild),
+        Some(CompilationKind::Rustc),
+        Some(CompilationKind::Gcc),
+        Some(CompilationKind::Gpp),
+        Some(CompilationKind::Clang),
+        Some(CompilationKind::Clangpp),
+        Some(CompilationKind::Make),
+        Some(CompilationKind::CmakeBuild),
+        Some(CompilationKind::Ninja),
+        Some(CompilationKind::Meson),
+        Some(CompilationKind::BunTest),
+        Some(CompilationKind::BunTypecheck),
+        Some(CompilationKind::GoBuild),
+        Some(CompilationKind::GoTest),
+        Some(CompilationKind::GoVet),
+        Some(CompilationKind::Tsc),
+        Some(CompilationKind::NixBuild),
+        Some(CompilationKind::Job),
     ] {
-        let pipeline = TransferPipeline::new(
-            PathBuf::from("/tmp/exact-closure-root"),
-            "exact-closure-root".to_string(),
-            "abc123".to_string(),
-            TransferConfig::default(),
-        );
         let configured = apply_source_sync_integrity_policy(
-            pipeline,
-            exact_dependency_closure_sync,
-            source_content_receipt,
+            TransferPipeline::new(
+                PathBuf::from("/tmp/source-root"),
+                "source-root".to_string(),
+                "abc123".to_string(),
+                TransferConfig::default(),
+            )
+            .with_compilation_kind(kind),
         );
         let (_, _, _, checksum_transfer) = configured.source_content_filter_policy();
-
-        assert_eq!(
-            checksum_transfer, expected_checksum,
-            "exact Cargo closure and receipt syncs must compare source bytes"
+        assert!(
+            checksum_transfer,
+            "{kind:?} upload must compare source bytes"
+        );
+        // bd-4ct7g: such an upload lets the worker stamp rewritten files, so
+        // an edit is newer than any artifact built from the bytes it replaced.
+        let upload = configured.local_source_sync_for_test(
+            &rch_common::WorkerConfig::default(),
+            Path::new("/tmp/source-mirror"),
+        );
+        assert!(
+            upload.as_std().get_args().any(|arg| arg == "--no-times"),
+            "{kind:?}: {upload:?}"
         );
     }
 }
@@ -13781,8 +13910,9 @@ async fn registered_preflight_rejection_sends_heartbeat_and_stops_guard() {
     let _lock = test_lock().lock().await;
     let _guard = test_guard!();
     let (temp_dir, policy) = topology_tempdir();
-    let retained = temp_dir._dir.keep();
-    let socket = retained.join("heartbeat.sock");
+    let _retained = temp_dir._dir.keep();
+    let sockets = rch_common::testing::short_socket_dir();
+    let socket = sockets.path().join("heartbeat.sock");
     let listener = UnixListener::bind(&socket).expect("bind heartbeat receiver");
     let socket_path = socket.to_string_lossy().into_owned();
     let (received_tx, mut received_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -16526,7 +16656,7 @@ async fn test_daemon_query_connect_timeout_fail_open() {
         None,
         RequiredRuntime::None,
         CommandPriority::Normal,
-        100,
+        Some(100),
         None,
         None,
         false,
@@ -16647,7 +16777,7 @@ async fn test_daemon_query_partial_response_timeout() {
         None,
         RequiredRuntime::None,
         CommandPriority::Normal,
-        100,
+        Some(100),
         None,
         None,
         false,
@@ -19338,7 +19468,8 @@ async fn a_finished_restart_admission_wait_hands_the_lease_back_to_admission() {
     // the lease must not stay labelled "restart_admission_wait" (2.1.20 css
     // rollout: 16 queued wrappers kept that phase).
     let retained = tempfile::tempdir().unwrap().keep();
-    let socket = retained.join("rchd.sock");
+    let sockets = rch_common::testing::short_socket_dir();
+    let socket = sockets.path().join("rchd.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let server = tokio::spawn(async move {
         for closed in [true, false] {
@@ -19383,7 +19514,8 @@ async fn a_finished_restart_admission_wait_hands_the_lease_back_to_admission() {
 #[tokio::test]
 async fn restart_admission_wait_publication_failure_prevents_the_first_probe() {
     let retained = tempfile::tempdir().unwrap().keep();
-    let socket = retained.join("rchd.sock");
+    let sockets = rch_common::testing::short_socket_dir();
+    let socket = sockets.path().join("rchd.sock");
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
     let lease_dir = retained.join("leases");
@@ -19417,7 +19549,8 @@ async fn restart_admission_wait_publication_failure_prevents_the_first_probe() {
 #[tokio::test]
 async fn restart_admission_open_probe_cannot_bypass_a_failed_durable_phase_handoff() {
     let retained = tempfile::tempdir().unwrap().keep();
-    let socket = retained.join("rchd.sock");
+    let sockets = rch_common::testing::short_socket_dir();
+    let socket = sockets.path().join("rchd.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let lease_dir = retained.join("leases");
     std::fs::create_dir(&lease_dir).unwrap();
@@ -19461,7 +19594,8 @@ async fn restart_admission_open_probe_cannot_bypass_a_failed_durable_phase_hando
 #[tokio::test]
 async fn an_interrupted_restart_admission_probe_keeps_only_preadmission_wait_ownership() {
     let retained = tempfile::tempdir().unwrap().keep();
-    let socket = retained.join("rchd.sock");
+    let sockets = rch_common::testing::short_socket_dir();
+    let socket = sockets.path().join("rchd.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let lease = queued_selection_test_lease(retained.join("lease.json"));
     let waiting_lease = lease.clone();

@@ -621,10 +621,10 @@ mod tests {
     }
 
     /// Test helper to create a unique temp directory for auto-start tests.
-    /// (Local copy of the shared hook test helper, which a sibling module
-    /// cannot see.)
+    /// Many of these tests bind a daemon socket in it, so it must stay short
+    /// under a worker's deep `TMPDIR` (see `short_socket_dir`).
     fn create_test_state_dir() -> tempfile::TempDir {
-        tempfile::TempDir::new().expect("Failed to create temp dir")
+        rch_common::testing::short_socket_dir()
     }
 
     #[test]

@@ -1320,8 +1320,9 @@ fn dispatcher_local_build_warning_reaches_status_doctor_and_watch_without_daemon
     }
     // A reachable service with a malformed response must preserve the same
     // warning. These sockets test protocol errors, not a healthy real daemon.
+    let sockets = rch_common::testing::short_socket_dir();
     for (index, body) in ["not-json", "{\"daemon\":"].into_iter().enumerate() {
-        let socket = temp.path().join(format!("invalid-{index}.sock"));
+        let socket = sockets.path().join(format!("invalid-{index}.sock"));
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
@@ -3553,6 +3554,64 @@ fn exec_transfer_skip_preserves_cancellation_and_unconfirmed_completion() {
             assert!(lease.exit_code.is_none(), "{lease:?}");
         }
     }
+}
+
+/// rchd records a selection's `classification_us` as the compilation
+/// decision latency (bd-bjk4l). `rch exec` sends the time it spent
+/// classifying the command; a `--job` is admitted without classification and
+/// sends none, rather than a 0 that rchd would count as an instant decision.
+/// Only the selection request matters here, so the fixture daemon leaves each
+/// selection unconfirmed and the run stops there.
+#[cfg(unix)]
+#[test]
+fn exec_reports_its_classification_time_and_none_for_jobs() {
+    fn reported_classification_us(run: &FallbackGateRun) -> Option<String> {
+        let selection = run
+            .daemon_requests
+            .iter()
+            .find(|request| request.starts_with("GET /select-worker?"))
+            .unwrap_or_else(|| panic!("no selection: {:?}; {}", run.daemon_requests, run.stderr));
+        selection
+            .split(['?', '&'])
+            .find_map(|parameter| parameter.strip_prefix("classification_us="))
+            .map(str::to_owned)
+    }
+
+    let classified = run_isolated_exec_with_socket(
+        "",
+        true,
+        true,
+        false,
+        &["--", "make"],
+        FallbackDaemonFixture::UnconfirmedSelection,
+    );
+    let reported = reported_classification_us(&classified).unwrap_or_else(|| {
+        panic!(
+            "a classified command reports its classification time: {:?}",
+            classified.daemon_requests
+        )
+    });
+    let micros: u64 = reported.parse().unwrap();
+    assert!(
+        micros > 0,
+        "classification_us={micros} is not a measurement: {:?}",
+        classified.daemon_requests
+    );
+
+    let job = run_isolated_exec_with_socket(
+        "",
+        false,
+        false,
+        true,
+        &["--job", "--", "gate-fixture", "--mutation"],
+        FallbackDaemonFixture::UnconfirmedSelection,
+    );
+    assert_eq!(
+        reported_classification_us(&job),
+        None,
+        "a job is not classified: {:?}",
+        job.daemon_requests
+    );
 }
 
 #[cfg(unix)]

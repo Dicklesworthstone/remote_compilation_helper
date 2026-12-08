@@ -23,8 +23,8 @@
 //!         .build()
 //!         .unwrap();
 //!
-//!     // Create daemon config
-//!     let socket_path = harness.test_dir().join("rch.sock");
+//!     // Create daemon config (sockets live outside the deep test_dir)
+//!     let socket_path = harness.socket_path("rch.sock");
 //!     let config = DaemonConfigFixture::minimal(&socket_path);
 //!     harness.create_daemon_config(&config.to_toml()).unwrap();
 //!

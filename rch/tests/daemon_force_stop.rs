@@ -122,12 +122,10 @@ impl Drop for Fixture {
     }
 }
 
+/// Fixture daemons bind their sockets here, so it must stay short under a
+/// worker's deep `TMPDIR`. Each test drops its fixtures before this guard.
 fn root() -> tempfile::TempDir {
-    tempfile::Builder::new()
-        .prefix("rch-force-stop-")
-        .disable_cleanup(true)
-        .tempdir()
-        .unwrap()
+    rch_common::testing::short_socket_dir()
 }
 
 fn admission(incarnation: &str, owner: &Option<Value>, committed: bool) -> Value {

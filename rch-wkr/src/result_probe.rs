@@ -284,7 +284,8 @@ mod tests {
     #[test]
     fn descriptor_probe_never_traverses_links_or_opens_special_entries() {
         for name in ["plain", "with space", "with:colon"] {
-            let directory = tempfile::tempdir().unwrap();
+            // The fixture binds a socket inside `root`.
+            let directory = rch_common::testing::short_socket_dir();
             let root = directory.path().join(name);
             let outside = directory.path().join("outside");
             std::fs::create_dir(&root).unwrap();

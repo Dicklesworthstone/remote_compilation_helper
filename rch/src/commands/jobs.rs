@@ -2702,7 +2702,7 @@ mod tests {
         use tokio::net::UnixListener;
         use tokio::sync::oneshot;
 
-        let directory = tempfile::tempdir()?;
+        let directory = rch_common::testing::short_socket_dir();
         let socket_path = directory.path().join("cancel.sock");
         let listener = UnixListener::bind(&socket_path)?;
         let wrapper = lease.identity.local_wrapper_id.clone();
@@ -2970,7 +2970,8 @@ mod tests {
             let original = serde_json::to_vec_pretty(&lease).unwrap();
             write_private_job_evidence(&lease_path, &original);
 
-            let socket = directory.path().join("daemon.sock");
+            let sockets = rch_common::testing::short_socket_dir();
+            let socket = sockets.path().join("daemon.sock");
             let listener = UnixListener::bind(&socket).unwrap();
             let active = preparation_status(&lease);
             let terminal = completion(&lease, if case == "completed" { 101 } else { 130 });

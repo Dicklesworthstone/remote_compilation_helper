@@ -40,6 +40,9 @@ pub(super) struct RemoteExecutionResult {
     pub(super) duration_ms: u64,
     /// Per-phase timing breakdown.
     pub(super) timing: CommandTimingBreakdown,
+    /// Bytes and files this run uploaded and downloaded, for the release
+    /// (bd-50j5k).
+    pub(super) transfer: rch_common::ReleaseTransferCounts,
     /// Per declared-result-dir collection outcome (bd-p0yoo), for the
     /// machine-readable envelope (bd-uoh4x). Empty when no dirs declared.
     pub(super) result_dirs: Vec<ExecResultDirStat>,
@@ -83,6 +86,34 @@ pub(super) struct ExecResultDirStat {
     pub bytes: u64,
     /// "ok" or a short failure classification ("missing", "transfer_failed").
     pub status: String,
+}
+
+/// What a remote run moved, for its release (bd-50j5k): the source upload,
+/// and the artifacts and declared result directories it downloaded. The bytes
+/// are those each transfer reported (for rsync, what it sent or received on
+/// the wire, compressed), so they give no uncompressed size or compression
+/// ratio.
+pub(super) fn transfer_counts(
+    upload: &SyncResult,
+    artifacts: Option<&SyncResult>,
+    result_dirs: &[ExecResultDirStat],
+) -> rch_common::ReleaseTransferCounts {
+    let (mut download_bytes, mut download_files) = artifacts.map_or((0, 0), |artifacts| {
+        (
+            artifacts.bytes_transferred,
+            u64::from(artifacts.files_transferred),
+        )
+    });
+    for dir in result_dirs {
+        download_bytes = download_bytes.saturating_add(dir.bytes);
+        download_files = download_files.saturating_add(dir.files);
+    }
+    rch_common::ReleaseTransferCounts {
+        upload_bytes: upload.bytes_transferred,
+        upload_files: u64::from(upload.files_transferred),
+        download_bytes,
+        download_files,
+    }
 }
 
 /// Machine-readable execution envelope emitted on stdout when the exec

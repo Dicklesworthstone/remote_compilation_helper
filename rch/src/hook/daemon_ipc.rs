@@ -8,6 +8,7 @@
 //! the parent's re-exported `parse_selection_response`; the timeout helpers
 //! and `urlencoding_encode` stay `pub(super)` for the test suite.
 use super::*;
+use rch_common::ReleaseTransferCounts;
 use serde::Deserialize;
 
 #[path = "daemon_ipc/ssh_transport.rs"]
@@ -398,7 +399,21 @@ enum SelectionQueryIntent {
     Preview,
 }
 
+/// A measured classification time as the `classification_us` a selection
+/// reports: microseconds rounded up, so a measurement is never 0. Releases
+/// before bd-bjk4l sent `classification_us=0` with every selection without
+/// measuring anything, and rchd skips a 0 for that reason.
+pub(crate) fn reported_classification_us(elapsed: Duration) -> u64 {
+    u64::try_from(elapsed.as_nanos().div_ceil(1_000))
+        .unwrap_or(u64::MAX)
+        .max(1)
+}
+
 /// Query the daemon for a worker (reserves slots and opens a durable build).
+///
+/// `classification_duration_us` is the time spent classifying this command,
+/// which rchd records as its compilation decision latency; `None` when no
+/// classification preceded this request (it is then not sent).
 #[allow(clippy::too_many_arguments)] // Command routing query wires many independent fields.
 pub(crate) async fn query_daemon(
     socket_path: &str,
@@ -409,7 +424,7 @@ pub(crate) async fn query_daemon(
     toolchain: Option<&ToolchainInfo>,
     required_runtime: RequiredRuntime,
     command_priority: CommandPriority,
-    classification_duration_us: u64,
+    classification_duration_us: Option<u64>,
     hook_pid: Option<u32>,
     local_wrapper_id: Option<&str>,
     wait_for_worker: bool,
@@ -455,7 +470,7 @@ pub(crate) async fn query_daemon_cold(
     toolchain: Option<&ToolchainInfo>,
     required_runtime: RequiredRuntime,
     command_priority: CommandPriority,
-    classification_duration_us: u64,
+    classification_duration_us: Option<u64>,
     hook_pid: Option<u32>,
     local_wrapper_id: Option<&str>,
     wait_for_worker: bool,
@@ -513,7 +528,7 @@ pub(crate) async fn query_daemon_dry_run(
         toolchain,
         required_runtime,
         CommandPriority::Normal,
-        0,
+        None,
         None,
         None,
         false,
@@ -571,7 +586,7 @@ async fn query_daemon_with_mode(
     toolchain: Option<&ToolchainInfo>,
     required_runtime: RequiredRuntime,
     command_priority: CommandPriority,
-    classification_duration_us: u64,
+    classification_duration_us: Option<u64>,
     hook_pid: Option<u32>,
     local_wrapper_id: Option<&str>,
     wait_for_worker: bool,
@@ -673,11 +688,11 @@ async fn query_daemon_with_mode(
         urlencoding_encode(&command_priority.to_string())
     ));
 
-    // Add classification duration for AGENTS.md compliance tracking
-    query.push_str(&format!(
-        "&classification_us={}",
-        classification_duration_us
-    ));
+    // Classification time for AGENTS.md compliance tracking. Every rchd
+    // treats the parameter as optional, so leaving it out records nothing.
+    if let Some(classification_us) = classification_duration_us {
+        query.push_str(&format!("&classification_us={classification_us}"));
+    }
 
     if let Some(pid) = hook_pid {
         query.push_str(&format!("&hook_pid={}", pid));
@@ -856,7 +871,7 @@ pub(crate) async fn release_worker(
     build_id: Option<u64>,
     exit_code: Option<i32>,
     duration_ms: Option<u64>,
-    bytes_transferred: Option<u64>,
+    transfer: Option<ReleaseTransferCounts>,
     timing: Option<&CommandTimingBreakdown>,
     local_wrapper_id: Option<&str>,
 ) -> anyhow::Result<()> {
@@ -867,7 +882,7 @@ pub(crate) async fn release_worker(
         build_id,
         exit_code,
         duration_ms,
-        bytes_transferred,
+        transfer,
         timing,
         local_wrapper_id,
         ReleaseFaults::default(),
@@ -902,7 +917,8 @@ pub(crate) struct ReleaseFaults<'a> {
 /// whether the failure blamed the worker (`worker_fault`, see
 /// `remote_failure_is_worker_fault`). The daemon then records no cache warmth
 /// for it. Confirmed disk exhaustion also enters temporary bypass until the
-/// recovery service measures headroom. Older daemons ignore unknown parameters.
+/// recovery service measures headroom. `transfer` is what the run uploaded and
+/// downloaded (bd-50j5k). Older daemons ignore unknown parameters.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn release_worker_with_fault(
     socket_path: &str,
@@ -911,7 +927,7 @@ pub(crate) async fn release_worker_with_fault(
     build_id: Option<u64>,
     exit_code: Option<i32>,
     duration_ms: Option<u64>,
-    bytes_transferred: Option<u64>,
+    transfer: Option<ReleaseTransferCounts>,
     timing: Option<&CommandTimingBreakdown>,
     local_wrapper_id: Option<&str>,
     faults: ReleaseFaults<'_>,
@@ -966,8 +982,18 @@ pub(crate) async fn release_worker_with_fault(
     if let Some(duration_ms) = duration_ms {
         request.push_str(&format!("&duration_ms={}", duration_ms));
     }
-    if let Some(bytes_transferred) = bytes_transferred {
-        request.push_str(&format!("&bytes_transferred={}", bytes_transferred));
+    if let Some(transfer) = transfer {
+        // Older daemons record only the undirected `bytes_transferred` in the
+        // build, and ignore the directional counts that feed
+        // rch_transfer_bytes_total and rch_transfer_files_total (bd-50j5k).
+        request.push_str(&format!(
+            "&bytes_transferred={}&upload_bytes={}&upload_files={}&download_bytes={}&download_files={}",
+            transfer.total_bytes(),
+            transfer.upload_bytes,
+            transfer.upload_files,
+            transfer.download_bytes,
+            transfer.download_files,
+        ));
     }
     if let Some(peak) = faults.disk_peak_output_bytes {
         request.push_str(&format!("&disk_peak_output_bytes={peak}"));
@@ -1444,8 +1470,8 @@ mod bounded_ipc_tests {
 
     #[tokio::test]
     async fn warm_capability_distinguishes_minimum_headroom_from_cold_retry() {
-        let directory = tempfile::tempdir().unwrap().keep();
-        let path = directory.join("warm-capability.sock");
+        let directory = rch_common::testing::short_socket_dir();
+        let path = directory.path().join("warm-capability.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let body = serde_json::to_string(&SelectionResponse {
             worker: None,
@@ -1487,7 +1513,7 @@ mod bounded_ipc_tests {
                     None,
                     RequiredRuntime::None,
                     CommandPriority::Normal,
-                    0,
+                    None,
                     None,
                     wrapper,
                     false,
@@ -1512,7 +1538,7 @@ mod bounded_ipc_tests {
                     None,
                     RequiredRuntime::None,
                     CommandPriority::Normal,
-                    0,
+                    None,
                     None,
                     Some("warm-capability-wrapper"),
                     false,
@@ -1570,7 +1596,7 @@ mod bounded_ipc_tests {
 
     #[tokio::test]
     async fn unresolved_rust_and_zig_queries_never_connect_or_create_a_queue_owner() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = rch_common::testing::short_socket_dir();
         let path = directory.path().join("selection.sock");
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -1598,7 +1624,7 @@ mod bounded_ipc_tests {
                     toolchain.as_ref(),
                     runtime,
                     CommandPriority::Normal,
-                    0,
+                    None,
                     None,
                     Some("unresolved-test-wrapper"),
                     wait,
@@ -1671,7 +1697,7 @@ mod bounded_ipc_tests {
 
     #[tokio::test]
     async fn resolved_rust_identity_reaches_the_real_diagnostic_request_unchanged() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = rch_common::testing::short_socket_dir();
         let path = directory.path().join("diagnostic.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let info = ToolchainInfo::new("nightly", Some("2026-08-31".into()), "selected override");
@@ -1725,7 +1751,7 @@ mod bounded_ipc_tests {
 
     #[tokio::test]
     async fn admission_preview_uses_dedicated_non_owning_route_and_validates_response() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = rch_common::testing::short_socket_dir();
         let path = directory.path().join("admission-preview.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let request = rch_common::admission_preview::PreviewRequest {
@@ -1784,9 +1810,9 @@ mod bounded_ipc_tests {
         expected_request: &'static str,
         admission: bool,
     ) -> anyhow::Result<bool> {
-        // Keep the fixture for diagnosis; do not mutate the test runner's env.
-        let root = tempfile::tempdir().unwrap().keep();
-        let path = root.join("ipc.sock");
+        // Do not mutate the test runner's env.
+        let root = rch_common::testing::short_socket_dir();
+        let path = root.path().join("ipc.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let server = async {
             let (stream, _) = listener.accept().await.unwrap();
@@ -1860,7 +1886,7 @@ mod bounded_ipc_tests {
             "not_retained",
             "header_only",
         ] {
-            let directory = tempfile::tempdir().unwrap();
+            let directory = rch_common::testing::short_socket_dir();
             let path = directory.path().join("worker-health.sock");
             let listener = tokio::net::UnixListener::bind(&path).unwrap();
             let mut body = valid.clone();
@@ -1960,8 +1986,8 @@ mod bounded_ipc_tests {
     async fn release_ack_slower_than_ordinary_daemon_io_still_succeeds() {
         // A daemon stalled by host load acks after the 5s ordinary IO budget;
         // the finished build must not be failed closed for it.
-        let root = tempfile::tempdir().unwrap().keep();
-        let path = root.join("ipc.sock");
+        let root = rch_common::testing::short_socket_dir();
+        let path = root.path().join("ipc.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let server = async {
             let (stream, _) = listener.accept().await.unwrap();
@@ -2002,8 +2028,8 @@ mod bounded_ipc_tests {
             (true, false, true, false),
             (true, false, false, true),
         ] {
-            let root = tempfile::tempdir().unwrap().keep();
-            let path = root.join("ipc.sock");
+            let root = rch_common::testing::short_socket_dir();
+            let path = root.path().join("ipc.sock");
             let listener = tokio::net::UnixListener::bind(&path).unwrap();
             let server = async {
                 let (stream, _) = listener.accept().await.unwrap();
@@ -2087,8 +2113,8 @@ mod bounded_ipc_tests {
             (Some(42), Some(164 * gib)),
             (None, Some(2 * gib)),
         ] {
-            let root = tempfile::tempdir().unwrap().keep();
-            let path = root.join("ipc.sock");
+            let root = rch_common::testing::short_socket_dir();
+            let path = root.path().join("ipc.sock");
             let listener = tokio::net::UnixListener::bind(&path).unwrap();
             let server = async {
                 let (stream, _) = listener.accept().await.unwrap();
@@ -2138,8 +2164,8 @@ mod bounded_ipc_tests {
     #[tokio::test]
     async fn failed_disk_release_rejects_contradictory_growth_before_connecting() {
         let gib = rch_common::BuildDiskBudget::GIB;
-        let root = tempfile::tempdir().unwrap().keep();
-        let path = root.join("not-connected.sock");
+        let root = rch_common::testing::short_socket_dir();
+        let path = root.path().join("not-connected.sock");
         let worker = WorkerId::new("growth-worker");
         for case in 0..8 {
             let mut exit_code = Some(137);
@@ -2182,7 +2208,7 @@ mod bounded_ipc_tests {
 
     #[tokio::test]
     async fn isolated_source_selection_is_explicit_for_admission_cold_retry_and_preview() {
-        let root = tempfile::tempdir().unwrap();
+        let root = rch_common::testing::short_socket_dir();
         let path = root.path().join("isolated-topology.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let topology = rch_common::SourceTopology {
@@ -2223,7 +2249,7 @@ mod bounded_ipc_tests {
                         None,
                         RequiredRuntime::None,
                         CommandPriority::Normal,
-                        0,
+                        None,
                         None,
                         Some("isolated-topology-wrapper"),
                         false,
@@ -2273,7 +2299,7 @@ mod bounded_ipc_tests {
                 None,
                 RequiredRuntime::None,
                 CommandPriority::Normal,
-                0,
+                None,
                 None,
                 None,
                 false,
@@ -2295,9 +2321,20 @@ mod bounded_ipc_tests {
         }
     }
 
+    #[test]
+    fn reported_classification_us_rounds_up_and_is_never_zero() {
+        // rchd skips classification_us=0, which older clients sent unmeasured.
+        assert_eq!(reported_classification_us(Duration::ZERO), 1);
+        assert_eq!(reported_classification_us(Duration::from_nanos(1)), 1);
+        assert_eq!(reported_classification_us(Duration::from_nanos(1_000)), 1);
+        assert_eq!(reported_classification_us(Duration::from_nanos(1_001)), 2);
+        assert_eq!(reported_classification_us(Duration::from_millis(6)), 6_000);
+        assert_eq!(reported_classification_us(Duration::MAX), u64::MAX);
+    }
+
     #[tokio::test]
     async fn source_topology_selection_and_release_carry_the_exact_mapping() {
-        let root = tempfile::tempdir().unwrap();
+        let root = rch_common::testing::short_socket_dir();
         let path = root.path().join("topology.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let topology = rch_common::SourceTopology {
@@ -2340,7 +2377,7 @@ mod bounded_ipc_tests {
                 None,
                 RequiredRuntime::None,
                 CommandPriority::Normal,
-                0,
+                None,
                 None,
                 Some("topology-wrapper"),
                 false,

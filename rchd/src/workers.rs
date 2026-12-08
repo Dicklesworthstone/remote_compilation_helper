@@ -1942,6 +1942,12 @@ impl WorkerState {
         total.saturating_sub(used)
     }
 
+    /// Free GiB below which this worker refuses an unmeasured `cargo test`,
+    /// using the same reserve floor as slot derating and admission.
+    pub(crate) fn cold_test_admission_free_gib(&self) -> u64 {
+        self.disk_slot_policy.cold_test_admission_free_gib()
+    }
+
     /// Continuous disk-headroom credit using the same floor as slot admission.
     pub async fn disk_headroom(&self) -> f64 {
         let assessment = self.pressure_assessment.read().await;
@@ -2181,6 +2187,13 @@ impl WorkerState {
     /// Get the circuit stats (for internal use).
     pub async fn circuit_stats(&self) -> CircuitStats {
         self.circuit.read().await.clone()
+    }
+
+    /// Take the circuit failures, trips and recoveries not yet exported as
+    /// metrics. Counted on this authoritative circuit, they include every
+    /// writer: health probes, command outcomes, recovery and admin actions.
+    pub async fn take_circuit_event_counts(&self) -> rch_common::CircuitEventCounts {
+        self.circuit.write().await.take_event_counts()
     }
 
     /// Record a successful operation for circuit breaker.

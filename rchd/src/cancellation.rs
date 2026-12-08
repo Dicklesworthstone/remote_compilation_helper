@@ -5234,6 +5234,10 @@ exec /bin/sh -c "$payload"
                 ])
                 .env(CHILD_ROOT, &root)
                 .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+                // The substitute SSH runs the cancellation payload, which
+                // locates rch-wkr itself; without this it falls back to the
+                // host's installed (previous-release) worker.
+                .env("RCH_WKR_BIN", rch_common::testing::worker_binary())
                 .kill_on_drop(true)
                 .output(),
         )
@@ -5660,6 +5664,7 @@ sleep() { rch_cancel_test_clock=$((rch_cancel_test_clock + 1500)); }
                 Duration::from_secs(8),
                 tokio::process::Command::new("/bin/sh")
                     .args(["-c", &script])
+                    .env("RCH_WKR_BIN", rch_common::testing::worker_binary())
                     .kill_on_drop(true)
                     .output(),
             )

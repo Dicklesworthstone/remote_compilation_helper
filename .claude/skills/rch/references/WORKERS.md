@@ -209,8 +209,10 @@ One-time setup on the Windows box (the `os` gate shipped in v1.0.53; the Windows
 2. Point sshd at Git bash so the daemon's raw POSIX probes parse (cmd.exe mangles
    quotes): set the `DefaultShell` registry value under `HKLM:\SOFTWARE\OpenSSH`
    to `C:\Program Files\Git\bin\bash.exe`.
-3. Append `C:\Program Files\Git\usr\bin` to the **machine** PATH — this supplies a
-   native `tar` for the transport.
+3. Append `C:\Program Files\Git\usr\bin` to the **machine** PATH — this supplies
+   the GNU `tar`, `sha256sum` and `xargs` the transport runs. Each upload hashes
+   the selected files on both ends and sends only those whose bytes differ,
+   unpacked with `tar -m` so the worker stamps them with its own clock (bd-cq4h0).
 4. Set machine env `RCH_WKR_CANONICAL_ROOT=C:/rch` and `RCH_WKR_ALIAS_ROOT=C:/rch`.
    Without them the worker reports `projects_root_ok:false` and the daemon's
    topology preflight excludes it (Windows has no `/data/projects` alias-symlink

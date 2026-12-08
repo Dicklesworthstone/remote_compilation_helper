@@ -2153,7 +2153,9 @@ pub fn config_export(format: &str, ctx: &OutputContext) -> Result<()> {
         "env" => {
             // .env file format
             println!("# RCH configuration");
-            println!("# Save to .rch.env in your project");
+            // rch never reads .env / .rch.env files (bd-uwl67): don't suggest one.
+            println!("# rch does not read .env files; load these into the environment,");
+            println!("# e.g. `set -a; . ./rch.env; set +a`");
             println!();
             println!("RCH_TIMING_SCALE={}", config.timeouts.scale.env_value());
             println!("RCH_ENABLED={}", config.general.enabled);

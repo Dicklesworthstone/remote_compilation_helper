@@ -108,7 +108,7 @@ const EXIT_BUILD_ERROR: i32 = 1;
 
 /// Exit code for cargo test when tests ran but some failed.
 #[allow(dead_code)] // Used in run_exec
-const EXIT_TEST_FAILURES: i32 = 101;
+pub(crate) const EXIT_TEST_FAILURES: i32 = 101;
 
 /// Minimum exit code indicating the process was killed by a signal.
 /// Exit code = 128 + signal number (e.g., 137 = 128 + 9 = SIGKILL).
@@ -122,7 +122,7 @@ const EXIT_SIGNAL_BASE: i32 = 128;
 /// code rather than the remote command's exit 0 — re-running locally is the right
 /// recovery, exactly like the AGENTS.md "Build failed (remote compilation)" case.
 /// Pairs with the `RCH-E309 BuildArtifactMissing` diagnostic on stderr.
-const EXIT_ARTIFACT_TRANSFER_FAILED: i32 = 102;
+pub(crate) const EXIT_ARTIFACT_TRANSFER_FAILED: i32 = 102;
 
 /// Exit code for a fail-closed refusal that is *retryable* — the build did not run
 /// because no worker could be assigned right now (all slots busy) or the daemon was
@@ -131,7 +131,7 @@ const EXIT_ARTIFACT_TRANSFER_FAILED: i32 = 102;
 /// treating a transient refusal as a real failure (rch#31). Refusals that are
 /// *permanent* for the current invocation (a non-compilation command, unreadable
 /// config) keep [`EXIT_BUILD_ERROR`].
-const EXIT_REMOTE_REQUIRED_REFUSED: i32 = 103;
+pub(crate) const EXIT_REMOTE_REQUIRED_REFUSED: i32 = 103;
 
 const RCH_REQUIRE_REMOTE_ENV: &str = "RCH_REQUIRE_REMOTE";
 
@@ -545,6 +545,14 @@ fn source_topology_preflight_failure<'a>(
     error
         .downcast_ref::<transfer_orchestration::SourceTopologyIncompatible>()
         .filter(|failure| &failure.worker_id == worker_id)
+}
+
+/// What a completed remote run uploaded and downloaded, for its release
+/// (bd-50j5k). A failed run returns no counts, so its release reports none.
+fn remote_release_transfer(
+    result: &anyhow::Result<remote_result::RemoteExecutionResult>,
+) -> Option<rch_common::ReleaseTransferCounts> {
+    result.as_ref().ok().map(|result| result.transfer)
 }
 
 /// Keep failure evidence tied to the selected worker and the transfer's
@@ -2087,7 +2095,7 @@ async fn try_retry_on_bigger_worker(
                 toolchain,
                 required_runtime,
                 command_priority,
-                0,
+                None, // the first selection reported the classification time
                 Some(std::process::id()),
                 Some(&wrapper_id),
                 false, // do not block waiting on one specific worker during a retry
@@ -5258,14 +5266,25 @@ pub async fn run_exec(
     {
         exit_invalid_job_results(&command, exec_start.elapsed().as_millis() as u64, &error);
     }
-    let classification = if job {
-        Classification::compilation(
+    // rchd records the classification time sent with this command's admission
+    // as its compilation decision latency (bd-bjk4l). A job skips
+    // classification and sends none; so does a clean-overlay fmt check, which
+    // classifies as a non-compilation command.
+    let (classification, classification_us) = if job {
+        let classification = Classification::compilation(
             CompilationKind::Job,
             1.0,
             "explicit `rch exec --job` admission",
-        )
+        );
+        (classification, None)
     } else {
-        classify_command(&command)
+        let classify_start = Instant::now();
+        let classification = classify_command(&command);
+        let elapsed = classify_start.elapsed();
+        let classification_us = classification
+            .is_compilation
+            .then(|| reported_classification_us(elapsed));
+        (classification, classification_us)
     };
     let clean_overlay_fmt_check =
         is_isolated_source_cargo_fmt_check(clean_overlay, source_content_receipt, &command_parts);
@@ -5573,7 +5592,7 @@ pub async fn run_exec(
         toolchain.as_ref(),
         required_runtime,
         command_priority,
-        0, // classification duration not relevant here
+        classification_us,
         Some(std::process::id()),
         Some(&wrapper_id),
         wait_for_worker,
@@ -5632,6 +5651,9 @@ pub async fn run_exec(
                         "remote build admission could not be verified open before the wait expired; inspect `rch daemon admission status --json` for maintenance ownership, recovery deadline, or durable ownership failure"
                     );
                 }
+                // Every dispatched selection that fails is unconfirmed and
+                // returned above, so the failed one was never sent: this
+                // request reports the classification time.
                 match query_daemon(
                     &config.general.socket_path,
                     &selection_project,
@@ -5641,7 +5663,7 @@ pub async fn run_exec(
                     toolchain.as_ref(),
                     required_runtime,
                     command_priority,
-                    0,
+                    classification_us,
                     Some(std::process::id()),
                     Some(&wrapper_id),
                     wait_for_worker,
@@ -5759,6 +5781,8 @@ pub async fn run_exec(
         {
             break;
         }
+        // The refused request carried the classification time; asking again
+        // is not another classification.
         response = match query_daemon(
             &config.general.socket_path,
             &selection_project,
@@ -5768,7 +5792,7 @@ pub async fn run_exec(
             toolchain.as_ref(),
             required_runtime,
             command_priority,
-            0,
+            None,
             Some(std::process::id()),
             Some(&wrapper_id),
             wait_for_worker,
@@ -6112,7 +6136,7 @@ pub async fn run_exec(
                 Some(remote_build_id),
                 Some(release_exit_code),
                 None,
-                None,
+                remote_release_transfer(&result),
                 release_timing.as_ref(),
                 Some(&wrapper_id),
                 release_faults,
@@ -6220,7 +6244,7 @@ pub async fn run_exec(
                         toolchain.as_ref(),
                         required_runtime,
                         command_priority,
-                        0,
+                        None, // the first selection reported the classification time
                         Some(std::process::id()),
                         Some(&wrapper_id),
                         wait_for_worker,
@@ -7351,6 +7375,7 @@ pub(crate) use daemon_ipc::{
 };
 use daemon_ipc::{
     disable_worker_for_fault, queue_when_busy_enabled, record_build, release_worker_with_fault,
+    reported_classification_us,
 };
 
 // Command-string parsing utilities (tokenization + cargo flag/env analyzers +
@@ -7808,7 +7833,7 @@ async fn handle_selection_response(
         response.build_id,
         Some(release_exit_code),
         None,
-        None,
+        remote_release_transfer(&result),
         release_timing.as_ref(),
         None,
         release_faults,

@@ -307,8 +307,9 @@ impl MemoryTelemetry {
     /// under the 80/92 gates, so every dispatcher kept admitting to it.
     /// Conversely, swap residency can outlast the pressure that caused it:
     /// ts1 had 36-53 GiB available with zero PSI but was refused at ~92 solely
-    /// because of old swap pages (bd-g7r56). Only a complete stall-free sample
-    /// with substantial physical headroom may omit that swap penalty. RAM and
+    /// because of old swap pages (bd-g7r56). Only a complete sample with every
+    /// PSI window below 1% stall (swap not being paged) and substantial
+    /// physical headroom may omit that swap penalty. RAM and
     /// dirty-page pressure, raw telemetry, and the daemon's freshness gate stay
     /// intact; this method does not turn an old sample into admission evidence.
     pub fn admission_pressure(&self) -> f64 {
@@ -321,9 +322,15 @@ impl MemoryTelemetry {
 
     fn pressure_without_idle_swap(&self) -> f64 {
         // An absolute floor protects smaller workers even when their usage
-        // percentage looks similar to a large, recovered host. Zero across
-        // all three PSI windows also rules out a recent or ongoing stall.
+        // percentage looks similar to a large, recovered host.
         const MIN_AVAILABLE_GIB: f64 = 16.0;
+        // Swap that is being paged in shows up as memory stall. Every PSI
+        // window below 1% rules out a recent or ongoing stall, yet tolerates
+        // the 0.01-0.13% blips healthy hosts report: ts1, with 33 GiB of swap
+        // resident and nothing paging, alternates between all-zero samples and
+        // avg60 0.01-0.02 (2026-12-08). Requiring exact zeros let each blip
+        // restore the residue penalty and flip it to critical (bd-g7r56).
+        const IDLE_STALL_PCT: f64 = 1.0;
         let idle = self.psi.as_ref().is_some_and(|psi| {
             [
                 psi.some_avg10,
@@ -334,7 +341,7 @@ impl MemoryTelemetry {
                 psi.full_avg300,
             ]
             .iter()
-            .all(|value| *value == 0.0)
+            .all(|value| (0.0..IDLE_STALL_PCT).contains(value))
         });
         if !idle
             || !self.total_gb.is_finite()
@@ -1263,15 +1270,16 @@ Pages purgeable:                          25000.\n";
         let mut ts1 = fleet_memory(215, 36, 71, 33, 0);
         ts1.psi = None;
         assert_eq!(ts1.admission_pressure(), ts1.pressure_score);
+        // A stall of 1% in any one window is swap activity, not a blip.
         for window in 0..6 {
             let mut psi = MemoryPressureStall::default();
             match window {
-                0 => psi.some_avg10 = 0.01,
-                1 => psi.some_avg60 = 0.01,
-                2 => psi.some_avg300 = 0.01,
-                3 => psi.full_avg10 = 0.01,
-                4 => psi.full_avg60 = 0.01,
-                _ => psi.full_avg300 = 0.01,
+                0 => psi.some_avg10 = 1.0,
+                1 => psi.some_avg60 = 1.0,
+                2 => psi.some_avg300 = 1.0,
+                3 => psi.full_avg10 = 1.0,
+                4 => psi.full_avg60 = 1.0,
+                _ => psi.full_avg300 = 1.0,
             }
             ts1.psi = Some(psi);
             assert_eq!(
@@ -1286,6 +1294,79 @@ Pages purgeable:                          25000.\n";
             "some avg10=30 avg60=24.58 avg300=20 total=12345\nfull avg10=14 avg60=12 avg300=9 total=5678",
         );
         assert_eq!(thrashing.admission_pressure(), 92.0);
+    }
+
+    /// PSI exactly as ts1 reported it on 2026-12-08 with 33 of 72 GiB swap
+    /// resident and 141 GiB available: all-zero samples alternating with
+    /// 0.01-0.02% avg60 blips. Under the incident's 36 GiB available, a blip
+    /// must not restore the swap-residue penalty and flip ts1 to critical.
+    #[test]
+    fn swap_residue_relief_survives_sub_percent_psi_blips() {
+        for psi in [
+            "some avg10=0.00 avg60=0.02 avg300=0.00 total=77280389149\n\
+             full avg10=0.00 avg60=0.02 avg300=0.00 total=74130545996",
+            "some avg10=0.00 avg60=0.01 avg300=0.00 total=77280389149\n\
+             full avg10=0.00 avg60=0.01 avg300=0.00 total=74130545997",
+            "some avg10=0.00 avg60=0.00 avg300=0.00 total=77280389149\n\
+             full avg10=0.00 avg60=0.00 avg300=0.00 total=74130545997",
+            // vmi1264463's healthy reading after its 2026-09-24 thrash.
+            "some avg10=0 avg60=0.13 avg300=0 total=0\nfull avg10=0 avg60=0.13 avg300=0 total=0",
+        ] {
+            let mut ts1 = fleet_memory(215, 36, 71, 33, 0);
+            ts1.psi = MemoryPressureStall::parse(psi);
+            assert!(ts1.psi.is_some(), "{psi}");
+            assert!(ts1.pressure_score >= 92.0, "raw residency score is kept");
+            let admission = ts1.admission_pressure();
+            assert!(
+                (admission - ts1.used_percent).abs() < 1e-9,
+                "{psi}: admission {admission} should be RAM-only {}",
+                ts1.used_percent
+            );
+            assert!(admission < 92.0, "{psi}: {admission}");
+        }
+    }
+
+    /// Swap that is actually being paged still counts: hz2's incident
+    /// (30 GiB RAM, 5 GiB available, 26/48 GiB swap, PSI some avg10 3.9) and
+    /// a large host showing the same stall both stay critical.
+    #[test]
+    fn swap_activity_keeps_squeezed_workers_critical() {
+        let squeeze = "some avg10=3.90 avg60=0.00 avg300=0.00 total=1\n\
+                       full avg10=0.00 avg60=0.00 avg300=0.00 total=1";
+        let mut hz2 = fleet_memory(30, 5, 48, 26, 0);
+        hz2.psi = MemoryPressureStall::parse(squeeze);
+        assert!(hz2.psi.is_some());
+        assert!(hz2.admission_pressure() >= 92.0);
+        assert_eq!(hz2.admission_pressure(), hz2.pressure_score);
+
+        let mut paging = fleet_memory(215, 36, 71, 33, 0);
+        paging.psi = MemoryPressureStall::parse(squeeze);
+        assert!(paging.admission_pressure() >= 92.0);
+        assert_eq!(paging.admission_pressure(), paging.pressure_score);
+
+        // hz2 as sampled on 2026-12-08 (10.1 of 30.6 GiB available, 20.5 GiB
+        // swap, avg60 0.31): sub-percent PSI cannot relieve a host below the
+        // 16 GiB headroom floor.
+        let mut hz2_now = MemoryTelemetry::from_info(
+            &MemoryInfo {
+                total_kb: 32_078_284,
+                free_kb: 10_641_792,
+                available_kb: 10_641_792,
+                buffers_kb: 0,
+                cached_kb: 0,
+                swap_total_kb: 50_331_640,
+                swap_free_kb: 28_815_228,
+                dirty_kb: 3_520,
+                writeback_kb: 0,
+            },
+            None,
+        );
+        hz2_now.psi = MemoryPressureStall::parse(
+            "some avg10=0.01 avg60=0.31 avg300=0.20 total=56459025198\n\
+             full avg10=0.01 avg60=0.31 avg300=0.20 total=53485916172",
+        );
+        assert!(hz2_now.psi.is_some());
+        assert_eq!(hz2_now.admission_pressure(), hz2_now.pressure_score);
     }
 
     #[test]
@@ -1335,6 +1416,15 @@ Pages purgeable:                          25000.\n";
             MemoryTelemetry {
                 psi: Some(MemoryPressureStall {
                     some_avg10: f64::NAN,
+                    ..MemoryPressureStall::default()
+                }),
+                ..ts1.clone()
+            },
+            // Received telemetry is deserialized, not parsed: a negative
+            // average is malformed, not an idle reading.
+            MemoryTelemetry {
+                psi: Some(MemoryPressureStall {
+                    full_avg60: -0.5,
                     ..MemoryPressureStall::default()
                 }),
                 ..ts1.clone()

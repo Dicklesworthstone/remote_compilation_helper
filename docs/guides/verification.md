@@ -60,8 +60,8 @@ RCH tracks recent builds via the daemon status API.
 # Recent builds + active builds
 rch status --jobs
 
-# Aggregate stats (success rate, durations)
-rch status --stats
+# Aggregate stats (build count, success rate, average duration)
+rch status --json | jq .data.daemon.stats
 ```
 
 The TUI dashboard also includes a build history panel.

@@ -22,11 +22,12 @@ Highest to lowest (`rch --help`):
 
 1. CLI flags (`--json`, `--no-self-healing`, …)
 2. Environment variables (`RCH_*`)
-3. Profile defaults (`RCH_PROFILE`) — only fill vars not already set
-4. `.rch.env` (all keys) then `.env` (**only `RCH_`-prefixed keys**); never override existing process env
-5. Project config `.rch/config.toml` (deep-merged over user config)
-6. User config `~/.config/rch/config.toml`
-7. Built-in defaults
+3. Project config `.rch/config.toml` (deep-merged over user config)
+4. User config `~/.config/rch/config.toml`
+5. Built-in defaults
+
+`RCH_PROFILE` and `.env` / `.rch.env` files are **not read** (rch-common has
+unused helpers for them; nothing calls them).
 
 Config directory resolution (`rch/src/config.rs`): `RCH_CONFIG_DIR` → an
 **existing** `$XDG_CONFIG_HOME/rch` / `~/.config/rch` → an existing legacy
@@ -226,12 +227,12 @@ this host, or per-kind timeouts.
 ## Daemon Config (`~/.config/rch/daemon.toml`)
 
 ```toml
-socket_path = ""                     # default as above
 health_check_interval_secs = 30
 worker_timeout_secs = 10
-max_jobs_per_slot = 1
 connection_pooling = true
-log_level = "info"
+log_level = "info"                   # base level; RCH_LOG_LEVEL, --verbose, RUST_LOG win
+# socket_path, max_jobs_per_slot: parsed but NOT read. rchd's socket is --socket,
+# else RCH_SOCKET_PATH, else config.toml [general] socket_path (same as rch).
 
 [queue]
 enabled = false                      # daemon-side queue; hook-side RCH_QUEUE_WHEN_BUSY is what agents see
@@ -240,9 +241,11 @@ timeout_secs = 300                   # cap on a compilation's queue wait; an --j
 
 [cache_cleanup]
 enabled = true
-interval_secs = 3600
+interval_secs = 3600                 # scheduled sweep. An age-only sweep also runs (at most every 5 min
+                                     # per worker) at or below max(min_free_gb, 25, [selection] min_free_gb
+                                     # + 30) GiB free = 40 by default, where a cold `cargo test` is refused
 max_cache_age_hours = 72
-min_free_gb = 10
+min_free_gb = 10                     # below this, the scheduled sweep also evicts younger idle caches
 idle_threshold_secs = 60
 remote_base = "/data/tmp/rch"
 
@@ -299,7 +302,7 @@ alias) is **330 s**, or **6 h** for `rch exec --job`, which never falls back to
 local; the non-queued daemon IPC default is 30 s and is not env-tunable.
 
 Other runtime: `RCH_CONFIG_DIR`, `RCH_STATE_HOME` (default `$XDG_STATE_HOME/rch`
-→ `~/.local/state/rch`), `RCH_PROFILE` (`dev|prod|test`), `RCH_LOG_FORMAT`
+→ `~/.local/state/rch`), `RCH_LOG_FORMAT`
 (`pretty|json|compact`), `RCH_LOG_FILE`, `RCH_LOG_TARGETS`, `RCH_LOG_MAX_FILES` (7),
 `RCH_JSON`, `RCH_HOOK_MODE`, `RCH_OUTPUT_FORMAT`, `TOON_DEFAULT_FORMAT`,
 `NO_COLOR`/`FORCE_COLOR`/`CLICOLOR_FORCE`, `RCH_NO_UPDATE_CHECK`,

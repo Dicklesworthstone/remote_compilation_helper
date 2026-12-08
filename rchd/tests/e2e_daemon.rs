@@ -43,7 +43,7 @@ fn create_daemon_harness(test_name: &str) -> HarnessResult<TestHarness> {
 /// Setup daemon config files in the harness test directory.
 /// Returns the socket path that should be passed to --socket CLI arg.
 fn setup_daemon_configs(harness: &TestHarness) -> HarnessResult<PathBuf> {
-    let socket_path = harness.test_dir().join("rch.sock");
+    let socket_path = harness.socket_path("rch.sock");
     let daemon_config = DaemonConfigFixture::minimal(&socket_path);
     harness.create_daemon_config(&daemon_config.to_toml())?;
 
@@ -725,7 +725,7 @@ fn test_daemon_custom_socket_path() {
     let harness = create_daemon_harness("daemon_custom_socket").unwrap();
 
     // Create custom socket path
-    let custom_socket = harness.test_dir().join("custom.sock");
+    let custom_socket = harness.socket_path("custom.sock");
 
     // Create daemon config pointing to custom socket
     let daemon_config = DaemonConfigFixture::minimal(&custom_socket);

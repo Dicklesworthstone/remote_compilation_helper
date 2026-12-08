@@ -1,7 +1,7 @@
 /** The nine chapters of the home page. Numbers come from facts.ts; diagrams from diagrams.ts. */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { captured, capturedFrom } from "./data/captured";
+import { captured } from "./data/captured";
 import { OUTCOME, scenarios } from "./data/failopen";
 import { steps, WHERE } from "./data/trip";
 import * as D from "./diagrams";
@@ -392,7 +392,7 @@ function agents() {
   const panels = captured
     .map(
       (c, i) =>
-        `<div role="tabpanel" id="cap-${c.id}" aria-labelledby="cap-tab-${c.id}"${i === 0 ? "" : " hidden"}><div class="cap-head"><p class="cmd"><span aria-hidden="true">$ </span>${escape(c.command)}</p><p class="why">${copy(c.note)}</p></div>${drawn[c.id] ?? fail(`no drawing for ${c.id}`)}<details class="cap-raw"><summary>The raw JSON, as printed <small>${c.text.split("\n").length} lines, abridged</small></summary><pre tabindex="0"><code>${highlightJson(c.text)}</code></pre></details></div>`,
+        `<div role="tabpanel" id="cap-${c.id}" aria-labelledby="cap-tab-${c.id}"${i === 0 ? "" : " hidden"}><div class="cap-head"><p class="cmd"><span aria-hidden="true">$ </span>${escape(c.command)}</p><p class="why">${copy(c.note)}</p><p class="cap-from">Captured from rch ${escape(c.from.build)} on ${escape(c.from.date)}</p></div>${drawn[c.id] ?? fail(`no drawing for ${c.id}`)}<details class="cap-raw"><summary>The raw JSON, as printed <small>${c.text.split("\n").length} lines, abridged</small></summary><pre tabindex="0"><code>${highlightJson(c.text)}</code></pre></details></div>`,
     )
     .join("");
   return (
@@ -400,11 +400,11 @@ function agents() {
     wrap(
       figure({
         name: "agents",
-        todo: `Real output from rch ${capturedFrom.version}, laid out for reading. The JSON is one click away.`,
+        todo: "Real output from rch, laid out for reading. The JSON is one click away.",
         kinds: ["captured"],
         className: "agents",
         body: `<div class="term"><div class="term-bar"><div class="term-tabs" role="tablist" aria-label="Commands">${tabs}</div><a class="term-link" href="#codes"><code>rch error explain</code><span>runs live in chapter 05</span>${icon("right")}</a></div>${panels}</div>`,
-        note: `Captured on ${capturedFrom.date} with worker names changed, fields trimmed to the ones shown and long lists cut at “…”. Every reason code, policy and exit code shown is checked against RCH’s source when this site is built.`,
+        note: "Each tab names the rch build it was captured from. Worker names are changed, fields trimmed to the ones shown and long lists cut at “…”. Every reason code, policy and exit code shown is checked against RCH’s source when this site is built.",
       }),
     ) +
     section({

@@ -1229,6 +1229,25 @@ impl BuildHistory {
             )
     }
 
+    /// Footprint learning ignores builds whose remote command never started
+    /// (preparation-only completions), so fixtures that seed a footprint must
+    /// first report the execute phase, as the hook does at remote exec start.
+    #[cfg(test)]
+    pub(crate) fn record_test_remote_execution(&self, state: &ActiveBuildState) {
+        self.record_build_heartbeat(BuildHeartbeatRequest {
+            build_id: state.id,
+            worker_id: rch_common::WorkerId::new(&state.worker_id),
+            hook_pid: None,
+            local_wrapper_id: state.local_wrapper_id.clone(),
+            remote_pgid_file: None,
+            phase: BuildHeartbeatPhase::Execute,
+            detail: None,
+            progress_counter: Some(1),
+            progress_percent: None,
+        })
+        .expect("completed build fixture entered execution");
+    }
+
     /// Diagnostic estimate only: this never releases an active reservation.
     /// Learned growth minus a worker's observed drop is not admission credit.
     #[cfg(test)]
@@ -4640,7 +4659,15 @@ mod tests {
     }
 
     fn finish_owned(history: &BuildHistory, active: &ActiveBuildState, exit_code: i32) {
-        record_test_execution(history, active);
+        // A restarted daemon refuses heartbeats from a recovered build without
+        // its original process identity. Its phase is whatever was persisted
+        // before the restart, so fixtures record execution before dropping it.
+        if !history
+            .active_build(active.id)
+            .is_some_and(|state| state.recovered)
+        {
+            record_test_execution(history, active);
+        }
         history
             .complete_durable(
                 active.id,
@@ -4653,19 +4680,7 @@ mod tests {
     }
 
     fn record_test_execution(history: &BuildHistory, active: &ActiveBuildState) {
-        history
-            .record_build_heartbeat(BuildHeartbeatRequest {
-                build_id: active.id,
-                worker_id: WorkerId::new(&active.worker_id),
-                hook_pid: None,
-                local_wrapper_id: active.local_wrapper_id.clone(),
-                remote_pgid_file: None,
-                phase: BuildHeartbeatPhase::Execute,
-                detail: None,
-                progress_counter: Some(1),
-                progress_percent: None,
-            })
-            .expect("completed build fixture entered execution");
+        history.record_test_remote_execution(active);
     }
 
     async fn warm_test_endpoint() -> WorkerEndpointSnapshot {
@@ -5698,6 +5713,8 @@ mod tests {
         let active =
             warm_test_admit(&history, &endpoint, &request, warm, "recover-me", 14.0).unwrap();
         assert_eq!(active.disk_warm_policy, warm.warm_policy);
+        // The daemon restarts while this build's remote command is running.
+        record_test_execution(&history, &active);
         drop(selector);
         drop(history);
 
@@ -6611,9 +6628,22 @@ mod tests {
         history.observe_build_disk("shared", 70, Instant::now());
         measured(&small, 2, 0);
         finish_owned(&history, &neighbour, 0);
+        // The shared 30 GiB decline is not charged to either job: the small
+        // job learns only its own 2 GiB output. With a neighbour writing to
+        // the same filesystem that output is a lower bound, not complete cold
+        // evidence, so the cold prior still governs its admission.
+        let small_exact = footprint_key("small", "cargo test");
+        assert_eq!(
+            history
+                .footprints
+                .lock()
+                .unwrap()
+                .estimate_gib(&small_exact, Utc::now().timestamp()),
+            Some(2.0)
+        );
         assert_eq!(
             history.learned_footprint_gib("small", "cargo test"),
-            Some(2.0)
+            Some(24.0)
         );
         assert_eq!(
             history.learned_footprint_gib("neighbour", "cargo test"),

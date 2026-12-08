@@ -169,8 +169,9 @@ fn cancellation_gate(
 #[tokio::test(flavor = "current_thread")]
 async fn slow_publication_keeps_caller_reactor_and_real_heartbeats_running() {
     let _guard = test_guard!();
-    let (directory, mut session) = docs(24);
-    let socket = directory.path().join("heartbeat.sock");
+    let (_directory, mut session) = docs(24);
+    let sockets = rch_common::testing::short_socket_dir();
+    let socket = sockets.path().join("heartbeat.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     let beats = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&beats);

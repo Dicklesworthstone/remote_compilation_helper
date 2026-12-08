@@ -158,10 +158,6 @@ CLI flags
     ↓ overrides
 Environment variables (RCH_*)
     ↓ overrides
-Profile defaults (dev/prod/test)
-    ↓ overrides
-.env file
-    ↓ overrides
 Project config (.rch/config.toml)
     ↓ overrides
 User config (~/.config/rch/config.toml)

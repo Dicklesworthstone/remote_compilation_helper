@@ -18051,6 +18051,106 @@ func TestValue(t *testing.T) {{
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fresh_artifact_free_job_releases_custody_and_its_history_is_reclaimed() {
+        // `rch exec --job` syncs no artifacts back: its recipe has no retrieval
+        // phase, so it never creates or adopts a staging tree. A successful run
+        // must still hand off its spent recipe, or the daemon keeps the journal
+        // forever (bd-q4403).
+        use rch_common::job_identity::journal::{lease_reap_candidate, prune_job_leases};
+
+        let _guard = test_guard!();
+        let (directory, _fixture_writer, worker) = admitted_preparation_fixture();
+        let lease_directory = directory.path().join("leases");
+        let writer =
+            DurableLeaseWriter::create_in(&lease_directory, "./run-gate", true, false).unwrap();
+        writer.admit(41, &worker.id).unwrap();
+        let remote = "/data/projects/source-recovery";
+        RecoverySession::begin(
+            &writer,
+            &worker,
+            vec![remote.into()],
+            None,
+            None,
+            None,
+            TransferConfig::default(),
+            directory.path().to_owned(),
+            "abc123".into(),
+        )
+        .unwrap();
+        let pipeline = TransferPipeline::new(
+            directory.path().to_owned(),
+            "job-recovery".into(),
+            "job-recovery".into(),
+            TransferConfig::default(),
+        )
+        .with_remote_path_override(remote);
+        let mut session = RecoverySession::prepare(
+            &writer,
+            &worker,
+            &pipeline,
+            vec![remote.into()],
+            None,
+            None,
+            None,
+            TransferConfig::default(),
+            directory.path().to_owned(),
+            None,
+            Some(CompilationKind::Job),
+            "./run-gate",
+            &[],
+            "abc123".into(),
+        )
+        .unwrap();
+        assert!(session.recipe.phases.is_empty());
+        // The terminal checkpoints the live orchestration persists for a job.
+        session.starting_execution().unwrap();
+        session.completed(0).unwrap();
+        session.returned(0).unwrap();
+        session.tree_retired().unwrap();
+        session.pair_released().unwrap();
+        session.sources_released().unwrap();
+        session.retired().unwrap();
+        drop(session);
+        let finished = load_recipe(&writer).unwrap();
+        assert!(finished.retired && finished.staging_ownership.is_none());
+
+        writer.record_exit(0).unwrap();
+        writer.acknowledge_terminal().unwrap();
+        let completed = writer.snapshot();
+        let release = completed
+            .custody_release
+            .as_ref()
+            .expect("a fresh successful job without retrieval phases releases its spent recipe");
+        release.validate_for(&completed).unwrap();
+        assert!(release.payloads.is_empty());
+        let hour_ms = 60 * 60 * 1000;
+        assert!(lease_reap_candidate(
+            &writer.path,
+            &completed,
+            completed.heartbeat_unix_ms + hour_ms,
+            hour_ms
+        ));
+
+        // Once the live owner is gone, the supported reclaimer removes it.
+        let lease_path = writer.path.clone();
+        let wrapper = writer.wrapper_id();
+        drop(writer);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let report = crate::hook::after_gate_release(|| async {
+            let report = prune_job_leases(&lease_directory, Duration::from_millis(1), true)?;
+            if report.busy > 0 {
+                return Err(crate::hook::JobJournalBusy.into());
+            }
+            Ok(report)
+        })
+        .await
+        .unwrap();
+        assert_eq!(report.reclaimed, vec![wrapper]);
+        assert!(!lease_path.exists());
+    }
+
     #[test]
     fn source_sync_recovery_rejects_conflicting_operation_and_grant_evidence() {
         let (_directory, mut session, report) = source_sync_fixture();

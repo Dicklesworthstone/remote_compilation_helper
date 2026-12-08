@@ -311,7 +311,7 @@ fn assert_refused(root: &Path, socket: &Path, before: (u64, u64), output: &Outpu
 #[test]
 fn stop_lost_admission_never_kills_or_unlinks_even_with_force() {
     for (machine, flags) in [(false, &[][..]), (true, &[][..]), (true, &["--force"][..])] {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = rch_common::testing::short_socket_dir();
         let daemon = Daemon::start(directory.path(), Reply::LostAdmission);
         let meta = std::fs::symlink_metadata(&daemon.socket).unwrap();
         let output = run_cli(directory.path(), &daemon.socket, "stop", machine, flags);
@@ -339,7 +339,7 @@ fn restart_lost_admission_reply_releases_the_barrier_and_never_launches() {
     // The daemon may have closed its admission barrier before the reply was
     // lost. An abandoned restart must ask it to reopen, or every later worker
     // selection is refused until someone releases it by hand.
-    let directory = tempfile::tempdir().unwrap();
+    let directory = rch_common::testing::short_socket_dir();
     let daemon = Daemon::start(directory.path(), Reply::LostAdmission);
     let meta = std::fs::symlink_metadata(&daemon.socket).unwrap();
     let output = run_cli(directory.path(), &daemon.socket, "restart", true, &[]);
@@ -365,7 +365,7 @@ fn restart_lost_admission_reply_releases_the_barrier_and_never_launches() {
 
 #[test]
 fn stop_unreachable_socket_is_retained_without_process_fallback() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = rch_common::testing::short_socket_dir();
     let socket = directory.path().join("daemon.sock");
     drop(UnixListener::bind(&socket).unwrap());
     let meta = std::fs::symlink_metadata(&socket).unwrap();
@@ -388,7 +388,7 @@ fn stop_requires_a_real_shutdown_acknowledgement() {
         Reply::HttpErrorShutdown,
         Reply::ContradictoryShutdown,
     ] {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = rch_common::testing::short_socket_dir();
         let daemon = Daemon::start(directory.path(), reply);
         let meta = std::fs::symlink_metadata(&daemon.socket).unwrap();
         let output = run_cli(directory.path(), &daemon.socket, "stop", true, &[]);
@@ -414,7 +414,7 @@ fn stop_requires_a_real_shutdown_acknowledgement() {
 
 #[test]
 fn acknowledged_stop_with_a_live_endpoint_exits_nonzero() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = rch_common::testing::short_socket_dir();
     let daemon = Daemon::start(directory.path(), Reply::NeverRetires);
     let meta = std::fs::symlink_metadata(&daemon.socket).unwrap();
     let output = run_cli(directory.path(), &daemon.socket, "stop", true, &[]);
@@ -429,7 +429,7 @@ fn acknowledged_stop_with_a_live_endpoint_exits_nonzero() {
 
 #[test]
 fn restart_does_not_launch_after_an_unconfirmed_stop() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = rch_common::testing::short_socket_dir();
     let daemon = Daemon::start(directory.path(), Reply::LostShutdown);
     let meta = std::fs::symlink_metadata(&daemon.socket).unwrap();
     let output = run_cli(directory.path(), &daemon.socket, "restart", true, &[]);
@@ -452,7 +452,7 @@ fn restart_does_not_launch_after_an_unconfirmed_stop() {
 
 #[test]
 fn acknowledged_endpoint_retirement_cannot_report_success_while_its_process_is_live() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = rch_common::testing::short_socket_dir();
     let daemon = Daemon::start(directory.path(), Reply::Retires);
     let output = run_cli(directory.path(), &daemon.socket, "stop", true, &[]);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
@@ -466,7 +466,7 @@ fn acknowledged_endpoint_retirement_cannot_report_success_while_its_process_is_l
 #[test]
 fn interrupted_drain_query_errors_release_only_their_fence_and_verify_open_state() {
     for reply in [Reply::LostRenewal, Reply::MalformedRenewal] {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = rch_common::testing::short_socket_dir();
         let daemon = Daemon::start(directory.path(), reply);
         let meta = std::fs::symlink_metadata(&daemon.socket).unwrap();
         let output = run_cli(
@@ -514,7 +514,7 @@ fn interrupted_drain_query_errors_release_only_their_fence_and_verify_open_state
 
 #[test]
 fn timeout_never_reports_reopened_when_release_or_readback_keeps_admission_closed() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = rch_common::testing::short_socket_dir();
     let daemon = Daemon::start(directory.path(), Reply::ReleaseRefused);
     let output = run_cli(
         directory.path(),

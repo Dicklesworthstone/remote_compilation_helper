@@ -1,5 +1,5 @@
 //! Narrowly admitted `CargoWholeCommandBounded` result cache for closed
-//! canonical Cargo metadata/check invocations (Plan §159 / M9).
+//! canonical Cargo checks and ordinary library builds (Plan §159 / M9).
 //!
 //! Canonical whole-command execution stays strictly execution-only by default
 //! and whenever ANY side-effect, command-family, stdin, native-tool, namespace,
@@ -9,11 +9,13 @@
 //! - [`rabs_protocol::class_policy::policy_for`] must allow local caching under
 //!   `NetworkPolicy::DenyAll`, `SecretPolicy::NonePresented`, and
 //!   `provisional_outputs == false`.
-//! - Only closed `cargo check` metadata commands with zero build scripts, zero
-//!   procedural macros, zero doctests, closed stdin, zero native C/C++/AR
-//!   wrappers, closed network, and read-only source/toolchain/home mounts are
-//!   admitted. `build`, `test`, `nextest`, `run`, `bench`, `clippy`, `doc`, and
-//!   any graph containing project executors remain strictly execution-only.
+//! - Only closed `cargo check` commands and explicit `cargo build --lib`
+//!   commands whose complete validated graph builds ordinary Rust libraries
+//!   are admitted. Both require zero build scripts, zero procedural macros,
+//!   zero doctests, closed stdin, zero native C/C++/AR wrappers, closed network,
+//!   and read-only source/toolchain/home mounts. Other builds, `test`, `nextest`,
+//!   `run`, `bench`, `clippy`, `doc`, and any graph containing project executors
+//!   remain strictly execution-only.
 //! - Every cached result stores its exact stdout, stderr, and complete verified
 //!   regular-file target output tree in `LiveCas` (`DurabilityPolicy::FULL`),
 //!   adds manifest -> object CAS edges, pins the manifest against GC, and
@@ -133,6 +135,7 @@ pub(super) struct WholeCommandContext<'a> {
     pub wrapper: [u8; 32],
     pub closed_dependency_execution: bool,
     pub contains_doctests: bool,
+    pub ordinary_library_builds_only: bool,
     pub inherits_stdin: bool,
     pub has_captured_stdin: bool,
     pub has_native_tools: bool,
@@ -269,14 +272,18 @@ pub(super) fn evaluate_admission(
         });
     }
 
-    // 2. Narrowly admit only closed read-only metadata/check commands.
-    if ctx.command != CompilationCommand::Check
-        || ctx.args.first().map(String::as_str) != Some("check")
-    {
+    // 2. Admit checks and explicitly selected ordinary library builds. The
+    // flag alone is not proof: the full validated graph is checked below.
+    let closed_check = ctx.command == CompilationCommand::Check
+        && ctx.args.first().map(String::as_str) == Some("check");
+    let selected_library_build = ctx.command == CompilationCommand::Build
+        && ctx.args.first().map(String::as_str) == Some("build")
+        && ctx.args.iter().any(|arg| arg == "--lib");
+    if !closed_check && !selected_library_build {
         return Ok(WholeCommandAdmission::Refused {
-            reason_code: "command_not_closed_metadata_check",
+            reason_code: "command_not_closed_check_or_library_build",
             detail: format!(
-                "command '{}' remains execution-only; CargoWholeCommandBounded admits only closed cargo check",
+                "command '{}' remains execution-only; CargoWholeCommandBounded admits only closed cargo check or ordinary cargo build --lib",
                 ctx.command.as_str()
             ),
         });
@@ -300,6 +307,12 @@ pub(super) fn evaluate_admission(
         return Ok(WholeCommandAdmission::Refused {
             reason_code: "unclosed_doctest_execution",
             detail: "selected Cargo unit graph contains doctests".to_owned(),
+        });
+    }
+    if selected_library_build && !ctx.ordinary_library_builds_only {
+        return Ok(WholeCommandAdmission::Refused {
+            reason_code: "unclosed_library_build_graph",
+            detail: "cargo build --lib requires every selected graph unit to build only lib/rlib outputs, without linked targets or test harnesses".to_owned(),
         });
     }
 
@@ -1423,6 +1436,7 @@ mod tests {
             wrapper: [0x22; 32],
             closed_dependency_execution: executors,
             contains_doctests: false,
+            ordinary_library_builds_only: false,
             inherits_stdin: stdin_open,
             has_captured_stdin: false,
             has_native_tools: native,
@@ -1514,7 +1528,7 @@ mod tests {
             }
         ));
 
-        // 4. Non-check commands (`build`, `run`, `test`, `bench`, `clippy`) MUST refuse!
+        // 4. Unselected builds and unsupported command families MUST refuse!
         for (cmd, argv0) in [
             (CompilationCommand::Build, "build"),
             (CompilationCommand::Run, "run"),
@@ -1671,6 +1685,125 @@ mod tests {
             .unwrap(),
             WholeCommandAdmission::Refused {
                 reason_code: "unclosed_target_dir_env",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn library_build_admission_requires_full_graph_proof_and_closed_execution() {
+        let dir = crate::test_util::private_tempdir();
+        let spec = sample_spec(dir.path());
+        let req = sample_request();
+        let support = supported_host();
+        let cfg = base_config();
+        let args = vec![
+            "build".to_owned(),
+            "--offline".to_owned(),
+            "--lib".to_owned(),
+        ];
+        let mut ctx = make_ctx(
+            CompilationCommand::Build,
+            &req,
+            &args,
+            &spec,
+            &support,
+            false,
+            false,
+            false,
+        );
+        assert!(matches!(
+            evaluate_admission(&ctx, &cfg).unwrap(),
+            WholeCommandAdmission::Refused {
+                reason_code: "unclosed_library_build_graph",
+                ..
+            }
+        ));
+        ctx.ordinary_library_builds_only = true;
+        let WholeCommandAdmission::Admitted { action_key, .. } =
+            evaluate_admission(&ctx, &cfg).unwrap()
+        else {
+            panic!("closed ordinary library build must be admitted");
+        };
+
+        // Code generation can read data (for example assembler .incbin)
+        // absent from rustc dep-info. The complete source snapshot stays keyed.
+        ctx.full_source = [0x44; 32];
+        let WholeCommandAdmission::Admitted {
+            action_key: edited_key,
+            ..
+        } = evaluate_admission(&ctx, &cfg).unwrap()
+        else {
+            panic!("edited library build must remain admitted");
+        };
+        assert_ne!(action_key, edited_key);
+
+        for (boundary, reason) in [
+            ("executors", "unclosed_project_executors"),
+            ("doctests", "unclosed_doctest_execution"),
+            ("stdin", "unclosed_stdin_input"),
+            ("captured-stdin", "unclosed_stdin_input"),
+            ("native", "unclosed_native_toolchain"),
+        ] {
+            let mut ctx = make_ctx(
+                CompilationCommand::Build,
+                &req,
+                &args,
+                &spec,
+                &support,
+                false,
+                false,
+                false,
+            );
+            ctx.ordinary_library_builds_only = true;
+            match boundary {
+                "executors" => ctx.closed_dependency_execution = true,
+                "doctests" => ctx.contains_doctests = true,
+                "stdin" => ctx.inherits_stdin = true,
+                "captured-stdin" => ctx.has_captured_stdin = true,
+                "native" => ctx.has_native_tools = true,
+                _ => unreachable!(),
+            }
+            assert!(
+                matches!(evaluate_admission(&ctx, &cfg).unwrap(),
+                    WholeCommandAdmission::Refused { reason_code, .. } if reason_code == reason),
+                "library build bypassed {boundary}"
+            );
+        }
+
+        // Graph evidence cannot override missing selection or output redirection.
+        for (args, reason) in [
+            (vec!["build"], "command_not_closed_check_or_library_build"),
+            (vec!["build", "--lib", "--timings"], "unclosed_output_flag"),
+            (
+                vec!["build", "--lib", "--target-dir=/tmp/escape"],
+                "unclosed_output_flag",
+            ),
+        ] {
+            let args = args.into_iter().map(str::to_owned).collect::<Vec<_>>();
+            let mut ctx = make_ctx(
+                CompilationCommand::Build,
+                &req,
+                &args,
+                &spec,
+                &support,
+                false,
+                false,
+                false,
+            );
+            ctx.ordinary_library_builds_only = true;
+            assert!(matches!(evaluate_admission(&ctx, &cfg).unwrap(),
+                WholeCommandAdmission::Refused { reason_code, .. } if reason_code == reason));
+        }
+        let mut writable_spec = spec.clone();
+        writable_spec
+            .rw_binds
+            .push(Bind::new(dir.path().join("extra"), "/__rabs/out/extra"));
+        ctx.spec = &writable_spec;
+        assert!(matches!(
+            evaluate_admission(&ctx, &cfg).unwrap(),
+            WholeCommandAdmission::Refused {
+                reason_code: "unclosed_writable_bind",
                 ..
             }
         ));

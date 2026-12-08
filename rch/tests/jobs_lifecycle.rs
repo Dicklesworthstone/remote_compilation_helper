@@ -31,7 +31,8 @@ struct Fixture {
 
 impl Fixture {
     fn new(admitted: bool) -> Self {
-        let root = TempDir::new().unwrap();
+        // The fixture daemon binds `root/daemon.sock`.
+        let root = rch_common::testing::short_socket_dir();
         let state = root.path().join("state");
         fs::create_dir_all(state.join("job-leases")).unwrap();
         fs::create_dir_all(root.path().join("home")).unwrap();

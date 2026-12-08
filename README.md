@@ -1032,11 +1032,11 @@ Precedence (highest first):
 
 1. CLI flags
 2. Environment variables
-3. Profile defaults
-4. `.env` / `.rch.env`
-5. Project config
-6. User config
-7. Built-in defaults
+3. Project config
+4. User config
+5. Built-in defaults
+
+`RCH_PROFILE` and `.env` / `.rch.env` files are not read.
 
 ### Canonical Project Root
 

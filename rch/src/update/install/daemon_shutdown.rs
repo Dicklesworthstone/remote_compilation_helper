@@ -673,7 +673,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_start_confirms_existing_ready_daemon_without_spawning_over_it() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = rch_common::testing::short_socket_dir();
         let socket = directory.path().join("custom : daemon.sock");
         let marker = directory.path().join("must-not-spawn");
         let listener = UnixListener::bind(&socket).unwrap();
@@ -705,7 +705,7 @@ mod tests {
     #[tokio::test]
     async fn update_start_rejects_wrong_identity_version_path_and_unavailable_admission() {
         for case in 0..7 {
-            let directory = tempfile::tempdir().unwrap();
+            let directory = rch_common::testing::short_socket_dir();
             let socket = directory.path().join("daemon.sock");
             let marker = directory.path().join("must-not-spawn");
             let listener = UnixListener::bind(&socket).unwrap();
@@ -743,7 +743,7 @@ mod tests {
     #[tokio::test]
     async fn update_start_refuses_failed_launcher_and_zero_exit_without_ready_api() {
         for script in ["exit 17", "exit 0"] {
-            let directory = tempfile::tempdir().unwrap();
+            let directory = rch_common::testing::short_socket_dir();
             let socket = directory.path().join("daemon.sock");
             let result = start_with_timing(
                 start_command(script),
@@ -765,7 +765,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_start_retains_unresponsive_and_non_socket_endpoints() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = rch_common::testing::short_socket_dir();
         let socket = directory.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let before = socket_identity(&socket).await.unwrap();
@@ -802,7 +802,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_start_does_not_adopt_replacement_endpoint() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = rch_common::testing::short_socket_dir();
         let socket = directory.path().join("daemon.sock");
         let retained = directory.path().join("retained.sock");
         let listener = UnixListener::bind(&socket).unwrap();
@@ -840,7 +840,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_start_requires_absolute_executable_and_nonzero_budget_before_spawn() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = rch_common::testing::short_socket_dir();
         let socket = directory.path().join("daemon.sock");
         let mut relative = std::process::Command::new("rchd");
         relative.arg("--socket").arg(&socket);
@@ -919,7 +919,7 @@ os.replace(done + '.tmp', done)
     #[tokio::test]
     async fn update_start_waits_for_real_child_and_detaches_output_pipes() {
         for mode in ["immediate", "delayed", "delegated"] {
-            let directory = tempfile::tempdir().unwrap();
+            let directory = rch_common::testing::short_socket_dir();
             let socket = directory.path().join("custom : daemon.sock");
             let fixture = directory.path().join("child.py");
             let done = directory.path().join("done");
@@ -953,7 +953,7 @@ os.replace(done + '.tmp', done)
 
     #[tokio::test]
     async fn update_shutdown_drains_work_but_refuses_socket_retirement_while_process_lives() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = rch_common::testing::short_socket_dir();
         let socket = directory.path().join("daemon.sock");
         let unrelated = directory.path().join("other.sock");
         let peer = UnixListener::bind(&unrelated).unwrap();
@@ -994,7 +994,7 @@ os.replace(done + '.tmp', done)
     async fn update_shutdown_confirms_real_peer_exit_after_lease_only_drain() {
         use tokio::io::AsyncBufReadExt;
 
-        let directory = tempfile::tempdir().unwrap();
+        let directory = rch_common::testing::short_socket_dir();
         let socket = directory.path().join("daemon.sock");
         // A separate process is essential: retiring a listener owned by this
         // test thread cannot prove daemon process exit. The fixture also keeps
@@ -1098,7 +1098,7 @@ os.rename(path, path + '.retired')
             "client_lease_ids",
             "client_lease_scan_error",
         ] {
-            let directory = tempfile::tempdir().unwrap();
+            let directory = rch_common::testing::short_socket_dir();
             let socket = directory.path().join("daemon.sock");
             let listener = UnixListener::bind(&socket).unwrap();
             let before = socket_identity(&socket).await.unwrap();
@@ -1139,7 +1139,7 @@ os.rename(path, path + '.retired')
 
     #[tokio::test]
     async fn update_shutdown_does_not_take_over_or_reopen_an_existing_barrier() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = rch_common::testing::short_socket_dir();
         let socket = directory.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let (result, ()) = tokio::join!(
@@ -1157,7 +1157,7 @@ os.rename(path, path + '.retired')
 
     #[tokio::test]
     async fn update_shutdown_requires_an_atomic_idle_grant_after_the_status_snapshot() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = rch_common::testing::short_socket_dir();
         let socket = directory.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let server = async {
@@ -1180,7 +1180,7 @@ os.rename(path, path + '.retired')
     #[tokio::test]
     async fn update_interrupted_acquisition_releases_its_original_token_and_verifies_admission() {
         for cancel_during_acquire in [false, true] {
-            let directory = tempfile::tempdir().unwrap();
+            let directory = rch_common::testing::short_socket_dir();
             let socket = directory.path().join("daemon.sock");
             let listener = UnixListener::bind(&socket).unwrap();
             let before = socket_identity(&socket).await.unwrap();
@@ -1241,7 +1241,7 @@ os.rename(path, path + '.retired')
 
     #[tokio::test]
     async fn update_release_requires_readback_even_when_the_acknowledgement_claims_success() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = rch_common::testing::short_socket_dir();
         let socket = directory.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let server = async {
@@ -1263,7 +1263,7 @@ os.rename(path, path + '.retired')
 
     #[tokio::test]
     async fn update_lost_release_acknowledgement_is_resolved_by_fresh_open_readback() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = rch_common::testing::short_socket_dir();
         let socket = directory.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let server = async {
@@ -1285,7 +1285,7 @@ os.rename(path, path + '.retired')
 
     #[tokio::test]
     async fn update_shutdown_success_cannot_hide_an_unacknowledged_client_lease() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = rch_common::testing::short_socket_dir();
         let socket = directory.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let server = async {
@@ -1313,7 +1313,7 @@ os.rename(path, path + '.retired')
 
     #[tokio::test]
     async fn update_shutdown_blocked_response_does_not_override_changed_admission() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = rch_common::testing::short_socket_dir();
         let socket = directory.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let server = async {
@@ -1340,7 +1340,7 @@ os.rename(path, path + '.retired')
 
     #[tokio::test]
     async fn update_shutdown_acknowledgement_without_endpoint_retirement_is_not_success() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = rch_common::testing::short_socket_dir();
         let socket = directory.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let before = socket_identity(&socket).await.unwrap();
@@ -1372,7 +1372,7 @@ os.rename(path, path + '.retired')
             b"HTTP/1.1 200 OK\r\n\r\n{}",
             b"HTTP/1.1 500 Error\r\n\r\n{\"status\":\"shutting_down\"}",
         ] {
-            let directory = tempfile::tempdir().unwrap();
+            let directory = rch_common::testing::short_socket_dir();
             let socket = directory.path().join("daemon.sock");
             let listener = UnixListener::bind(&socket).unwrap();
             let server = async {
@@ -1402,7 +1402,7 @@ os.rename(path, path + '.retired')
 
     #[tokio::test]
     async fn update_shutdown_unresponsive_socket_has_a_deadline_and_is_left_intact() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = rch_common::testing::short_socket_dir();
         let socket = directory.path().join("daemon.sock");
         let _listener = UnixListener::bind(&socket).unwrap();
         let result = timeout(
@@ -1417,7 +1417,7 @@ os.rename(path, path + '.retired')
 
     #[tokio::test]
     async fn update_shutdown_does_not_mistake_a_replacement_endpoint_for_the_old_daemon() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = rch_common::testing::short_socket_dir();
         let socket = directory.path().join("daemon.sock");
         let retired = directory.path().join("old.sock");
         let listener = UnixListener::bind(&socket).unwrap();
@@ -1445,7 +1445,7 @@ os.rename(path, path + '.retired')
 
     #[tokio::test]
     async fn update_shutdown_missing_endpoint_is_distinct_from_invalid_endpoint() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = rch_common::testing::short_socket_dir();
         let socket = directory.path().join("daemon.sock");
         let mut signals = MaintenanceSignals::new().unwrap();
         assert!(!stop(&socket, Duration::ZERO, &mut signals).await.unwrap());

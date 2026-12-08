@@ -416,6 +416,17 @@ impl DiskSlotPolicy {
         let disk_slots = ((free_gb - self.floor_gb).max(0.0) / self.gb_per_slot).floor();
         configured.min(disk_slots as u32)
     }
+
+    /// Free GiB a worker needs to admit an unmeasured narrow `cargo test`:
+    /// this reserve floor plus that command's cold growth budget, the sum
+    /// disk admission charges (40 GiB with default settings). Below it the
+    /// worker refuses ordinary test jobs while still above the warning floor.
+    pub fn cold_test_admission_free_gib(&self) -> u64 {
+        let growth = rch_common::BuildDiskBudget::cold_growth_gib("cargo test").map_or(0, |gib| {
+            rch_common::BuildDiskBudget::growth_budget_gib(f64::from(gib))
+        });
+        (self.floor_gb.ceil() as u64).saturating_add(u64::from(growth))
+    }
 }
 
 /// Policy thresholds for pressure classification.
@@ -2743,8 +2754,22 @@ mod tests {
         );
         worker.release_slots(1).await;
 
+        // A sub-percent PSI blip is not paging: ts1 reports avg60 0.01-0.02
+        // between all-zero samples with idle swap resident (bd-g7r56).
+        let mut blip = recovered.clone();
+        {
+            let psi = blip.telemetry.memory.psi.as_mut().unwrap();
+            psi.some_avg60 = 0.02;
+            psi.full_avg60 = 0.02;
+        }
+        let assessment = evaluate_pressure_policy(&caps, Some(&blip), &policy);
+        assert_eq!(assessment.state, PressureState::Warning, "PSI blip");
+        worker.set_pressure_assessment(assessment).await;
+        assert!(worker.reserve_slots(1).await, "PSI blip");
+        worker.release_slots(1).await;
+
         let mut stalled = recovered.clone();
-        stalled.telemetry.memory.psi.as_mut().unwrap().some_avg10 = 0.01;
+        stalled.telemetry.memory.psi.as_mut().unwrap().some_avg10 = 1.0;
         let mut dirty = recovered.clone();
         dirty.telemetry.memory.dirty_mb = 2048.0;
         dirty.telemetry.memory.pressure_score = 100.0;

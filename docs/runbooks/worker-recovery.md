@@ -482,10 +482,10 @@ If a node is genuinely gone for good, decommission it explicitly with
 ```
 
 ```toml
-# ~/.config/rch/config.toml — alert on degradation
-[alerts]
-enabled = true
-webhook_url = "https://hooks.slack.com/..."
+# ~/.config/rch/config.toml — alert on degradation (restart rchd to apply)
+[alerts.webhook]
+url = "https://hooks.example.com/rch"   # receives RCH's JSON, not a Slack message
+events = ["worker_offline", "worker_degraded", "all_workers_offline"]
 ```
 
 ```bash

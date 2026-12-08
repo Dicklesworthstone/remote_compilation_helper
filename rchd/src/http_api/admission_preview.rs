@@ -891,6 +891,7 @@ mod tests {
                 1,
                 rch_common::BuildLocation::Remote,
             );
+            ctx.history.record_test_remote_execution(&seed);
             ctx.history
                 .complete_durable(
                     seed.id,

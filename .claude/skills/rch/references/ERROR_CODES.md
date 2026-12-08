@@ -171,22 +171,24 @@ with `rch doctor --runbook RCH-R006` (no probes run). Note: the R002 runbook
 text still says `rch workers add <hostname>`, a command that does not exist —
 use `rch workers init` / `rch workers discover --add`.
 
-## Exit Codes Are Three Schemes
+## Exit Codes
 
-Do **not** treat 100/101/102 as one scheme:
+`rch exec` and hook-delegated builds use `rch/src/hook.rs`'s `EXIT_*` constants; `rch capabilities --json`
+publishes the same table (pinned by a unit test in `rch/src/main.rs`):
 
-| Code | `rch exec` / hook path | CLI subcommands (`rch/src/state/exit_codes.rs`) | agent capabilities table (`rch capabilities --json`) |
-|---|---|---|---|
-| 0 | success | success | success |
-| 1 | build error, or permanent fail-closed refusal (`RCH-E301`, `non-compilation command`, `config unavailable`) | general error | general error / degraded health |
-| 2 | invalid `--result-dir` (`RCH-E001`) | — | usage error / `rch check` not ready |
-| 64 / 78 | — | usage / config (sysexits) | — |
-| 100 | — | needs setup | network/SSH failure |
-| 101 | `cargo test` failures | daemon down | worker error |
-| 102 | artifacts / result dirs not transferred back (`RCH-E309`) | no workers | remote build failed |
-| 103 | **retryable** fail-closed refusal (strict remote) | already current (`rch update`) | — |
-| 104 / 105 | — | locked / needs migration | — |
-| 128+N | killed by signal N | | |
+| Code | Meaning | What to do |
+|---|---|---|
+| 0 | success | continue |
+| 1 | build error, or permanent fail-closed refusal (`RCH-E301`, `non-compilation command`, `config unavailable`); for other subcommands, a general error | read stderr / the JSON error; don't retry blindly |
+| 2 | usage error, `rch check` not ready, or an invalid `--result-dir` (`RCH-E001`) | fix the command; `rch doctor --json` |
+| 101 | the command's own failure, passed through (cargo exits 101 when compilation or tests fail) | fix the code; retrying won't help |
+| 102 | the remote build succeeded but artifacts / result dirs did not come back (`RCH-E309`) | re-run; the local build is incomplete |
+| 103 | **retryable** strict-remote refusal: no slot, daemon briefly unavailable; nothing ran | back off and retry |
+| 128+N | killed by signal N | 137 is often OOM |
+
+`rch/src/state/exit_codes.rs` also defines 64/78 and 100-105 (needs setup, daemon down, no workers, already
+current, locked, needs migration), but no command exits with them today: only the state module's own tests use
+`state_to_exit_code`. Don't expect them.
 
 Worker-side (`rch-wkr`): 121 prepare failed, 122 output truncated. rsync 23/24
 (partial / vanished) are handled internally.

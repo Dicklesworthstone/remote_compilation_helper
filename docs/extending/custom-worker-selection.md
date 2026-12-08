@@ -1,394 +1,281 @@
-# Custom Worker Selection
+# Worker Selection
 
-This guide explains how to customize RCH's worker selection algorithm.
+This page describes how `rchd` chooses a worker for each build and the
+settings that change its choice. Everything here is implemented; keys,
+defaults and formulas are taken from `SelectionConfig` in
+`rch-common/src/types.rs` and from `rchd/src/selection.rs`. Selection has no
+plugin interface: the five built-in strategies are the only ones, and you tune
+them with config. RCH ignores config keys it does not know, so a key that is
+not described here loads without an error and does nothing. See
+[Not built](#not-built) for features that earlier versions of this page
+described but that RCH does not have.
 
-## Overview
+## How a worker is chosen
 
-Worker selection determines which remote worker handles a compilation request. RCH provides **five built-in selection strategies** with configurable weights.
+For each build the daemon:
 
-### Selection Strategies
+1. Drops every worker that cannot take the build
+   ([Which workers are eligible](#which-workers-are-eligible)).
+2. If the project's last successful build ran on one of the remaining workers
+   within the pin window, picks that worker
+   ([Affinity pinning](#affinity-pinning-and-last-success-fallback)).
+3. Otherwise runs the configured [strategy](#strategies) over the remaining
+   workers.
 
-| Strategy | Best For | Description |
-|----------|----------|-------------|
-| **Priority** | Backwards compatibility, manual control | Sort by priority, select first available |
-| **Fastest** | Performance-critical builds, homogeneous workers | Select worker with highest SpeedScore |
-| **Balanced** | Default recommendation, diverse worker pools | Balance SpeedScore, load, health, cache affinity |
-| **CacheAffinity** | Incremental builds, large codebases | Prefer workers with warm caches for the project |
-| **FairFastest** | Many workers, avoid hot-spotting | Weighted random selection favoring fast workers |
+If no worker is eligible only because the eligible ones are busy, the daemon
+tries the project's last successful worker and otherwise reports the fleet
+busy, so the build can wait in the queue. Any other empty result is refused
+with a reason.
 
-### Default Weights (Balanced Strategy)
+## Where the settings live
 
-The balanced strategy uses these default weights:
-- Speed score: 0.5
-- Available slots: 0.4
-- Health/success rate: 0.3
-- Cache affinity: 0.2
-- Network latency: 0.1
-- Worker priority: 0.1
-- Half-open circuit penalty: 0.5 (50% score reduction)
+The daemon reads `[selection]` from its `config.toml` (normally
+`~/.config/rch/config.toml`) when it starts. Restart `rchd` after a change:
+the strategy, weights, affinity and fairness settings are read only at
+startup, while the hot reload watches `workers.toml`. Per-worker
+settings (`priority`, `total_slots`, `os`, `tools`) are in `workers.toml`.
 
-## Selection Algorithm
-
-### Filtering (All Strategies)
-
-Workers are filtered before scoring:
-1. Circuit breaker must be closed (or half-open with probe budget)
-2. Worker must have at least one available slot
-3. Worker must have required runtime (Rust, Bun, etc.)
-4. Worker must not be draining
-
-## Customization Options
-
-### Strategy Selection
-
-Choose your selection strategy in the configuration:
+## Strategies
 
 ```toml
 # ~/.config/rch/config.toml
 [selection]
-strategy = "balanced"  # priority | fastest | balanced | cache_affinity | fair_fastest
+strategy = "balanced"   # default; or "priority", "fastest", "cache_affinity", "fair_fastest"
 ```
 
-### Weight Customization (Balanced Strategy)
+Any other value is a parse error, and `rchd` refuses to start with it.
 
-Adjust weights to tune the balanced strategy:
+| `strategy` | Picks |
+|---|---|
+| `priority` | The highest `priority` from `workers.toml`. Ties go to the worker with the warmer cache for the project, then the higher SpeedScore. |
+| `fastest` | The highest SpeedScore. |
+| `balanced` | The highest [balanced score](#balanced-score). The default. |
+| `cache_affinity` | The fastest worker whose cache for the project is warmer than 0.5 ([cache warmth](#cache-warmth)); if there is none, the fastest worker. |
+| `fair_fastest` | A random worker, weighted by SpeedScore (at least 10) divided by 1 + the number of times that worker was picked in the last `fairness.lookback_secs`. |
+
+SpeedScore runs from 0 to 100 and comes from worker benchmarks
+(`rch workers benchmark`, `rch workers compare`). A worker that has no
+benchmark yet scores 50.
+
+### Command priority
+
+Set `RCH_PRIORITY=low`, `normal` (the default) or `high` in the environment
+that `rch` runs in to bias one command:
+
+| Strategy | `high` | `low` |
+|---|---|---|
+| `priority` | Ties go to SpeedScore first, then cache | No change (cache first) |
+| `fastest` | No change | Uses `fair_fastest` |
+| `balanced` | `speedscore` × 1.25, `network` × 1.15, `cache` × 0.85 | `cache` × 1.25, `slots` × 1.15, `speedscore` × 0.85, `network` × 0.85 |
+| `cache_affinity` | Uses `fastest` | No change |
+| `fair_fastest` | Uses `fastest` | No change |
+
+Any other value counts as `normal`.
+
+## Balanced score
 
 ```toml
 [selection.weights]
-speedscore = 0.5       # Weight for SpeedScore (performance)
-slots = 0.4            # Weight for available capacity
-health = 0.3           # Weight for health/success rate
-cache = 0.2            # Weight for cache affinity
-network = 0.1          # Weight for network latency
-priority = 0.1         # Weight for worker priority
-half_open_penalty = 0.5  # Penalty multiplier for half-open circuit breakers
-
-# Example: Prioritize cache for incremental builds
-# speedscore = 0.3
-# slots = 0.2
-# health = 0.2
-# cache = 0.5
-# network = 0.1
-# priority = 0.0
+speedscore = 0.5
+slots = 0.4
+health = 0.3
+cache = 0.2
+network = 0.1
+priority = 0.5
+disk = 0.2               # must be between 0 and 1, or the config fails to load
+half_open_penalty = 0.5
 ```
 
-### Project-Level Preferences
+These are the defaults. Each eligible worker gets:
 
-Specify preferred workers per project:
+```text
+score = speedscore × SpeedScore / 100
+      + slots      × (1 − u) × (1 − u / 2)      u = used slots / total slots
+      + health     × (1 − circuit error rate)
+      + cache      × cache warmth (× 1.5, at most 1.0, for test commands)
+      + network    × 1 / (1 + latency_ms / 200)  (0.5 before the first latency sample)
+      + priority   × (priority − lowest) / (highest − lowest) among eligible workers
+                     (1.0 when they are all equal)
+```
+
+The daemon then adjusts it in this order:
+
+1. × `half_open_penalty` if the worker's circuit is half-open.
+2. × (1 − pressure penalty) when the worker has warning-level pressure or
+   stale telemetry.
+3. × (1 − reliability penalty) when the worker's reliability is degraded.
+4. × 0.5 for an x86 worker without AVX2 (below x86-64-v3).
+5. \+ `disk` × disk headroom: 0 at `min_free_gb`, 1.0 at 25% of the disk free
+   (or one slot's `disk_gb_per_slot` above the floor, whichever is larger),
+   and 1.0 when free space is unknown. `disk = 0` turns this off.
+
+A worker with no usable slots scores 0. For example, to favor warm caches for
+incremental builds:
 
 ```toml
-# .rch/config.toml
-[general]
-preferred_workers = ["fast-worker", "local-worker"]
+[selection.weights]
+speedscore = 0.3
+cache = 0.5
 ```
 
-### Tag-Based Selection
-
-Filter workers by tags:
-
-```toml
-# Worker definition
-[[workers]]
-id = "gpu-worker"
-tags = ["gpu", "cuda"]
-
-# Project config - require GPU
-[selection]
-required_tags = ["gpu"]
-
-# Or prefer SSD workers
-[selection]
-preferred_tags = ["ssd"]
-```
-
-## Built-in Selection Strategies
-
-### Priority Strategy
-
-The original selection behavior for backwards compatibility:
-
-```rust
-// Sort workers by priority, select first with available slots
-fn select_by_priority(workers: &[&WorkerState]) -> Option<WorkerId> {
-    workers.iter()
-        .min_by_key(|w| w.priority)
-        .map(|w| w.id.clone())
-}
-```
-
-### Fastest Strategy
-
-Select the worker with the highest SpeedScore:
-
-```rust
-fn select_by_speedscore(workers: &[&WorkerState]) -> Option<WorkerId> {
-    workers.iter()
-        .max_by(|a, b| {
-            let score_a = a.speedscore.unwrap_or(50.0);
-            let score_b = b.speedscore.unwrap_or(50.0);
-            score_a.partial_cmp(&score_b).unwrap_or(Ordering::Equal)
-        })
-        .map(|w| w.id.clone())
-}
-```
-
-### Balanced Strategy (Recommended)
-
-Computes an effective score balancing multiple factors:
-
-```rust
-fn compute_balanced_score(worker: &WorkerState, request: &SelectionRequest) -> f64 {
-    // Score components (all normalized to 0-1)
-    let speed_score = worker.get_speed_score() / 100.0;
-    let slot_score = worker.available_slots() as f64 / worker.total_slots() as f64;
-    let load_factor = 1.0 - (utilization * 0.5);  // Penalize heavily loaded workers
-    let health_score = 1.0 - worker.error_rate();
-    let cache_score = cache_tracker.estimate_warmth(&worker.id, &request.project);
-    let network_score = network_tracker.get_score(&worker.id);
-    let priority_score = normalize_priority(worker.priority, min_priority, max_priority);
-
-    // Apply configurable weights
-    let base_score = weights.speedscore * speed_score
-        + weights.slots * slot_score * load_factor
-        + weights.health * health_score
-        + weights.cache * cache_score
-        + weights.network * network_score
-        + weights.priority * priority_score;
-
-    // Apply half-open penalty if applicable
-    if circuit_state == CircuitState::HalfOpen {
-        base_score * weights.half_open_penalty
-    } else {
-        base_score
-    }
-}
-```
-
-### CacheAffinity Strategy
-
-Prioritizes workers with warm caches:
-
-- Build < 1 hour ago: 1.0 warmth
-- Build 1-6 hours ago: 0.5-1.0 (linear decay)
-- Build 6-24 hours ago: 0.2-0.5 (linear decay)
-- Build > 24 hours ago: 0.0
-
-Test completions receive a 1.5x boost since test dependencies are warmer.
-
-### FairFastest Strategy
-
-Weighted random selection that favors fast workers while ensuring all workers get some load:
-
-```rust
-fn select_fair_fastest(workers: &[&WorkerState], history: &SelectionHistory) -> Option<WorkerId> {
-    let weights: Vec<f64> = workers.iter().map(|w| {
-        let speed = w.speedscore.unwrap_or(50.0);
-        let recent = history.recent_selections(&w.id, Duration::from_secs(300));
-        // Reduce weight for recently selected workers
-        speed / (1.0 + recent as f64)
-    }).collect();
-
-    // Weighted random selection
-    weighted_random_select(workers, &weights)
-}
-```
-
-This prevents "hot-spotting" where the fastest worker becomes overloaded.
-
-## Advanced Customizations
-
-### Time-Based Selection
-
-Prefer different workers at different times:
-
-```rust
-pub struct TimeBasedStrategy {
-    daytime_workers: Vec<WorkerId>,
-    nighttime_workers: Vec<WorkerId>,
-}
-
-impl SelectionStrategy for TimeBasedStrategy {
-    fn select(&self, workers: &[Arc<WorkerState>], request: &SelectionRequest) -> Option<SelectedWorker> {
-        let hour = chrono::Local::now().hour();
-        let preferred = if hour >= 9 && hour < 18 {
-            &self.daytime_workers  // Office hours: use cloud workers
-        } else {
-            &self.nighttime_workers  // Off hours: use office machines
-        };
-
-        // Filter to preferred, then select by load
-        workers
-            .iter()
-            .filter(|w| w.can_accept_build() && preferred.contains(&w.id))
-            .max_by_key(|w| w.available_slots())
-            .map(|w| w.to_selected())
-            .or_else(|| {
-                // Fallback to any available worker
-                workers.iter()
-                    .filter(|w| w.can_accept_build())
-                    .max_by_key(|w| w.available_slots())
-                    .map(|w| w.to_selected())
-            })
-    }
-}
-```
-
-### Cost-Aware Selection
-
-If workers have different costs:
-
-```rust
-pub struct CostAwareStrategy {
-    max_cost_per_build: f64,
-}
-
-impl SelectionStrategy for CostAwareStrategy {
-    fn select(&self, workers: &[Arc<WorkerState>], request: &SelectionRequest) -> Option<SelectedWorker> {
-        // Estimate build cost based on worker rate and estimated duration
-        let estimated_duration = estimate_build_duration(&request);
-
-        workers
-            .iter()
-            .filter(|w| {
-                w.can_accept_build() &&
-                w.cost_per_hour() * estimated_duration.as_secs_f64() / 3600.0 <= self.max_cost_per_build
-            })
-            .min_by(|a, b| {
-                let cost_a = a.cost_per_hour();
-                let cost_b = b.cost_per_hour();
-                cost_a.partial_cmp(&cost_b).unwrap()
-            })
-            .map(|w| w.to_selected())
-    }
-}
-```
-
-Worker config with cost:
-```toml
-[[workers]]
-id = "cheap-worker"
-cost_per_hour = 0.05
-
-[[workers]]
-id = "fast-worker"
-cost_per_hour = 0.50
-```
-
-### Locality-Aware Selection
-
-Prefer workers in same region:
-
-```rust
-pub struct LocalityStrategy {
-    local_region: String,
-}
-
-impl SelectionStrategy for LocalityStrategy {
-    fn select(&self, workers: &[Arc<WorkerState>], request: &SelectionRequest) -> Option<SelectedWorker> {
-        // Tier 1: Same region
-        let local = workers.iter()
-            .filter(|w| w.can_accept_build() && w.region == self.local_region);
-
-        if let Some(worker) = local.max_by_key(|w| w.available_slots()) {
-            return Some(worker.to_selected());
-        }
-
-        // Tier 2: Any region
-        workers.iter()
-            .filter(|w| w.can_accept_build())
-            .max_by_key(|w| w.available_slots())
-            .map(|w| w.to_selected())
-    }
-}
-```
-
-## Testing Selection Strategies
-
-### Unit Tests
-
-The actual selection tests use `WorkerSelector` and `WorkerPool`:
-
-```rust
-#[tokio::test]
-async fn test_cache_affinity_prefers_warm_cache() {
-    let pool = WorkerPool::new();
-
-    // Add a worker with warm cache
-    pool.add_worker(make_worker("warm-cache", 8, 50.0).config.read().await.clone())
-        .await;
-    pool.add_worker(make_worker("cold-cache", 8, 80.0).config.read().await.clone())
-        .await;
-
-    let selector = WorkerSelector::new();
-
-    // Record recent build on warm-cache worker
-    selector.record_build("warm-cache", "my-project", false).await;
-
-    let request = SelectionRequest {
-        project: "my-project".to_string(),
-        ..Default::default()
-    };
-
-    let config = SelectionConfig {
-        strategy: SelectionStrategy::CacheAffinity,
-        ..Default::default()
-    };
-
-    let result = selector.select(&pool, &request, &config).await;
-
-    // Should prefer warm-cache despite lower SpeedScore
-    assert_eq!(result.selected_worker.unwrap().id, "warm-cache");
-}
-
-#[tokio::test]
-async fn test_fair_fastest_distributes_load() {
-    let pool = WorkerPool::new();
-    pool.add_worker(make_worker("worker1", 8, 80.0).config.read().await.clone())
-        .await;
-    pool.add_worker(make_worker("worker2", 8, 80.0).config.read().await.clone())
-        .await;
-
-    let selector = WorkerSelector::new();
-    let config = SelectionConfig {
-        strategy: SelectionStrategy::FairFastest,
-        ..Default::default()
-    };
-
-    let mut selections: HashMap<String, u32> = HashMap::new();
-    for _ in 0..100 {
-        let request = SelectionRequest::default();
-        let result = selector.select(&pool, &request, &config).await;
-        if let Some(worker) = result.selected_worker {
-            *selections.entry(worker.id).or_insert(0) += 1;
-        }
-    }
-
-    // Both workers should get selections (weighted random distribution)
-    assert!(selections.get("worker1").unwrap_or(&0) > &20);
-    assert!(selections.get("worker2").unwrap_or(&0) > &20);
-}
-```
-
-### Integration Tests
-
-```bash
-# Test with mock workers
-RCH_MOCK_SSH=1 cargo test -p rchd selection
-```
-
-### A/B Testing Strategies
-
-Compare strategies in production:
-
-```toml
-[selection]
-strategy = "experiment"
-
-[selection.experiment]
-control = "balanced"
-treatment = "cache_affinity"
-treatment_percent = 20
-metrics_endpoint = "http://metrics.example.com/api"
-```
-
-> **Note:** Experimental strategy switching is a planned feature. Currently, switch strategies by changing the `strategy` field in your config.
+Keys you leave out keep their defaults.
+
+### Cache warmth
+
+Warmth is tracked per worker and project. A successful remote build records
+it, and so does a failed one whose command started on the worker, because the
+worker's target directory still holds the dependencies.
+
+| Time since the last build | Warmth |
+|---|---|
+| Under 1 hour | 1.0 |
+| 1 to 6 hours | 1.0 falling to 0.5 |
+| 6 to 24 hours | 0.5 falling to 0.2 |
+| Over 24 hours | 0.2, falling by a factor of e every 24 hours |
+
+For a test command the warmth comes from the last test run, or 0.4 × the
+warmth of the last build if that is higher.
+
+## Which workers are eligible
+
+Before any strategy runs, the daemon drops:
+
+1. Workers whose status is not `healthy` or `degraded` (so `unreachable`,
+   `draining`, `drained` and `disabled` workers), or whose connection is not
+   ready.
+2. Every worker outside the requested set, when the build names workers
+   ([Choosing workers yourself](#choosing-workers-yourself)).
+3. Workers that cannot host the project's source path layout.
+4. Workers on the wrong side of the OS gate. A worker with `os` set in
+   `workers.toml` only takes commands that need that OS (for example a
+   `--target x86_64-pc-windows-msvc` build), and a command that needs an OS
+   only goes to a worker that declares it.
+5. Workers whose circuit breaker is open, or half-open with no probe budget
+   left.
+6. Workers missing the runtime the command needs (Rust, Bun, Node), a tool
+   named by `--require-tool`, a needed rustup component, or failing the
+   toolchain preflight.
+7. Workers already running a build of the same project.
+8. Workers where the build's disk budget does not fit.
+9. Workers without enough free slots for the build's estimated cores. If a
+   busy worker could take the build later, the build queues for it. A worker
+   whose total slots are below the estimate is used only as a last resort,
+   when it has a free slot and nothing else qualifies.
+10. Workers with critical disk or memory pressure, free disk at or below the
+    `min_free_gb` floor, a repository sync in progress or failed, or a
+    reliability quarantine.
+
+Two more checks set a worker aside instead of dropping it: load per core
+above `max_load_per_core`, and a success rate below `min_success_rate`. If no
+other worker is eligible, the daemon uses one of these rather than give up; a
+low-success-rate worker qualifies only if its rate is at least
+`affinity.fallback_min_success_rate`.
+
+## Affinity pinning and last-success fallback
+
+When a project's last successful build ran on a worker within
+`affinity.pin_minutes`, and that worker is eligible, the daemon picks it
+without running the strategy. The pin is skipped while an eligible worker
+with a higher `priority` has enough free slots for the build.
+
+When every eligible worker is busy, the daemon tries the project's last
+successful worker, however long ago that build was. It is used if it now has
+free slots, passes the same hard checks (status, runtime and tools, OS gate,
+disk, pressure, open circuit), and has a success rate of at least
+`affinity.fallback_min_success_rate`.
+
+When the build names workers, the fallback is off and a pin applies only if
+the pinned worker is one of them.
+
+## Other `[selection]` keys
+
+| Key | Default | Effect |
+|---|---|---|
+| `min_success_rate` | `0.8` | Success rate a worker needs to be eligible without falling back |
+| `max_load_per_core` | `2.0` | Load per core above which a worker is set aside |
+| `min_free_gb` | `10.0` | Free-disk floor (GiB) for eligibility, slot derating and disk credit |
+| `disk_gb_per_slot` | `10.0` | Disk (GiB) per slot; a worker gets at most (free − `min_free_gb`) / this many slots |
+| `fairness.lookback_secs` | `300` | Window `fair_fastest` counts recent picks over |
+| `affinity.enabled` | `true` | Affinity pinning on or off |
+| `affinity.pin_minutes` | `60` | How long a project stays pinned after a successful build |
+| `affinity.enable_last_success_fallback` | `true` | Last-success fallback on or off |
+| `affinity.fallback_min_success_rate` | `0.5` | Lowest success rate a fallback worker may have |
+
+`fairness.max_consecutive_selections` (default 3) is accepted but not used.
+The disk pressure ratios (`disk_warning_free_ratio`,
+`disk_critical_free_ratio` and their caps) are covered in
+[Build Disk Budgets](../runbooks/build-disk-budgets.md#configuration-and-diagnosis).
+
+## Choosing workers yourself
+
+| How | Applies to |
+|---|---|
+| `rch exec --worker ID -- <command>` | One command |
+| `RCH_WORKER=id` or `RCH_WORKERS=id1,id2` | Commands run with that environment |
+| `[routing] preferred_workers = ["id1", "id2"]` in `.rch/config.toml` | Commands run from that directory; merged with `RCH_WORKER(S)` |
+
+The named workers are an allow-list, not a hint. The daemon never picks a
+worker outside it, and the last-success fallback is off. A named worker still
+has to pass the eligibility checks: if it is busy
+the build waits for it, and if it cannot take the build the selection is
+refused with a reason instead of moving to another worker. Among several named
+workers the strategy picks as usual. `--worker` also refuses to run the
+command locally.
+
+## Worker settings that affect selection
+
+In `workers.toml`:
+
+- `priority` (default 100): orders workers under `priority`, is a balanced
+  score term, and can override an affinity pin.
+- `total_slots`: the slot ceiling, lowered by `disk_gb_per_slot` when disk is
+  short.
+- `os` (`linux`, `darwin` or `windows`): restricts the worker to commands that
+  need that OS (see the OS gate above).
+- `tools = [{ name = "clang", command = ["clang", "--version"] }]`: tools the
+  worker proves it has, for `--require-tool`. See the
+  [configuration guide](../guides/configuration.md#tools--verified-named-tool-probes).
+- `tags`: descriptive labels. Selection ignores them, except that a tag of the
+  form `os:<name>` is how `os` is stored and has the same effect.
+
+## Seeing the decision
+
+- `rch admit -- cargo build` previews a selection without reserving
+  anything. `.data.selection.worker.id` is the worker and
+  `.data.selection.reason` the outcome (`success`, `affinity_pinned`,
+  `affinity_fallback`, `all_workers_busy`, `no_matching_workers`, or another
+  refusal). Under `fair_fastest` the preview is one random draw.
+- Run `rchd` with `RUST_LOG=rchd::selection=debug` and each balanced decision
+  logs `Worker <id> balanced score: ...` with every term and penalty.
+- `rchd --foreground --debug-routing`, run in a terminal, prints one
+  `[ROUTING]` line per decision with the strategy, the chosen worker and the
+  top three scores.
+- `rch status --workers` shows each worker's status, circuit, slots and
+  SpeedScore.
+
+The strategy tests are in the `tests` module of `rchd/src/selection.rs`
+(`test_worker_selector_balanced_strategy`,
+`test_worker_selector_cache_affinity_strategy`,
+`test_worker_selector_fair_fastest_distributes` and others). Run them with
+`rch exec -- cargo test -p rchd test_worker_selector_`.
+
+## Not built
+
+Earlier versions of this page documented the following. None of them exist in
+RCH. The config keys among them load without an error, because RCH ignores
+unknown keys, and do nothing, except where noted.
+
+- A `SelectionStrategy` trait for plugging in strategies, and the
+  `TimeBasedStrategy`, `CostAwareStrategy` and `LocalityStrategy` examples.
+  `SelectionStrategy` is the config enum with the five values above. A new
+  strategy means a change to `rchd/src/selection.rs`.
+- Tag-based selection: `[selection] required_tags` and `preferred_tags`. Use
+  `os` to restrict a worker to one OS, `tools` with `--require-tool` to require
+  a verified tool, or `RCH_WORKERS` / `[routing] preferred_workers` to limit a
+  project to named workers.
+- `cost_per_hour` and `region` in `workers.toml`.
+- `[general] preferred_workers` in `.rch/config.toml`. The key is
+  `[routing] preferred_workers`.
+- `strategy = "experiment"` with a `[selection.experiment]` table for A/B
+  tests. `"experiment"` is not a valid strategy, so `config.toml` fails to
+  parse and `rchd` does not start.

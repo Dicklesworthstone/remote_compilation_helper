@@ -827,6 +827,9 @@ async fn handle_connection_with_metrics(
     shutdown_tx: tokio::sync::mpsc::Sender<()>,
     request_metrics: Option<rch_telemetry::metrics::Metrics>,
 ) -> Result<()> {
+    // Counted until this handler returns, on every path: long-lived event
+    // subscriptions and SSH transport leases included.
+    let _connection = metrics::ActiveConnection::open();
     // Bind maintenance, and a pre-2.1 client's release (GH #119), to the
     // connection owner's observed birth before any await. A delayed request
     // may not acquire rights under a recycled PID. Keep the PID separately
@@ -1122,7 +1125,7 @@ async fn handle_connection_with_metrics(
         }
         Ok(ApiRequest::Metrics) => {
             metrics::inc_requests("metrics");
-            let metrics_text = handle_metrics()?;
+            let metrics_text = metrics::encode_scrape(&ctx.pool, ctx.started_at).await?;
             (metrics_text, "text/plain; version=0.0.4")
         }
         Ok(ApiRequest::Health) => {
@@ -1852,6 +1855,7 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
         let mut exit_code = None;
         let mut duration_ms = None;
         let mut bytes_transferred = None;
+        let mut transfer: Option<rch_common::ReleaseTransferCounts> = None;
         let mut disk_peak_output_bytes = None;
         let mut disk_peak_growth_bytes = None;
         let mut disk_observation = None;
@@ -1881,6 +1885,20 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
                 }
                 "duration_ms" => duration_ms = value.parse().ok(),
                 "bytes_transferred" => bytes_transferred = value.parse().ok(),
+                "upload_bytes" | "upload_files" | "download_bytes" | "download_files" => {
+                    // These only feed metrics: like `bytes_transferred`, a
+                    // malformed count is dropped rather than failing the
+                    // release that returns the build's slots (bd-50j5k).
+                    if let Ok(count) = value.parse::<u64>() {
+                        let counts = transfer.get_or_insert_with(Default::default);
+                        match key {
+                            "upload_bytes" => counts.upload_bytes = count,
+                            "upload_files" => counts.upload_files = count,
+                            "download_bytes" => counts.download_bytes = count,
+                            _ => counts.download_files = count,
+                        }
+                    }
+                }
                 "disk_peak_output_bytes" => {
                     anyhow::ensure!(
                         disk_peak_output_bytes.is_none(),
@@ -1960,6 +1978,7 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
             exit_code,
             duration_ms,
             bytes_transferred,
+            transfer,
             disk_peak_output_bytes,
             disk_peak_growth_bytes,
             disk_observation,
@@ -3142,35 +3161,11 @@ async fn handle_select_worker_mode(
         request.project, request.estimated_cores
     );
 
-    // Record classification latency from hook if provided (AGENTS.md compliance)
-    if let Some(classification_us) = request.classification_duration_us {
-        // Convert microseconds to seconds for the histogram
-        let duration_secs = classification_us as f64 / 1_000_000.0;
-        metrics::DECISION_LATENCY
-            .with_label_values(&["compilation"])
-            .observe(duration_secs);
-
-        // Check for budget violations (compilation budget is 5ms = 0.005s)
-        let duration_ms = classification_us as f64 / 1000.0;
-        if duration_ms > 5.0 {
-            metrics::DECISION_BUDGET_VIOLATIONS
-                .with_label_values(&["compilation"])
-                .inc();
-            warn!(
-                "Classification latency budget violation: {:.3}ms (budget: 5ms)",
-                duration_ms
-            );
-        }
-
-        if duration_ms > 10.0 {
-            metrics::DECISION_PANIC_THRESHOLD_VIOLATIONS
-                .with_label_values(&["compilation"])
-                .inc();
-            tracing::error!(
-                "Classification latency exceeded panic threshold: {:.3}ms (threshold: 10ms)",
-                duration_ms
-            );
-        }
+    // The client's classification time, as the compilation decision latency
+    // (AGENTS.md budget). A resumed waiter continues a selection that already
+    // reported it.
+    if !resume_queued {
+        metrics::latency::record_reported_classification(request.classification_duration_us);
     }
 
     // Mock support: RCH_MOCK_CIRCUIT_OPEN simulates all circuits open
@@ -3715,7 +3710,7 @@ async fn handle_select_worker_mode(
             ctx.history.update_queue_estimates();
             if !cfg!(test) {
                 metrics::set_build_queue_depth(ctx.history.queue_depth());
-                metrics::inc_local_fallback_reason("queue_timeout");
+                metrics::inc_local_fallback_queue_timeout();
             }
             ctx.events.emit(
                 "build_queue_removed",
@@ -5029,6 +5024,20 @@ async fn handle_release_worker_from(
                 metrics::inc_build_total(outcome, "remote");
             }
         }
+        // Unlike the gauge and counter above, these histograms are recorded
+        // under test too: no test asserts their exact contents. The build
+        // duration covers the same builds rch_builds_total counts.
+        if remote_command_started {
+            metrics::observe_build_duration("remote", rec.duration_ms as f64 / 1000.0);
+        }
+        if let Some(timing) = rec.timing.as_ref() {
+            metrics::observe_transfer_timing(timing);
+        }
+        // Counted once, here, where the build first becomes terminal: a
+        // retried release of it returned above.
+        if let Some(transfer) = request.transfer.as_ref() {
+            metrics::record_transfer_counts(transfer);
+        }
         ctx.events.emit(
             if remote_command_started {
                 "build_completed"
@@ -5390,11 +5399,6 @@ async fn handle_build_heartbeat(
             phase,
         }
     }
-}
-
-/// Handle a metrics request - returns Prometheus text format.
-fn handle_metrics() -> Result<String> {
-    metrics::encode_metrics()
 }
 
 /// Handle a health check request.
@@ -7142,6 +7146,7 @@ mod tests {
 
         let release = |owner: &str| ReleaseRequest {
             worker_source_topology_mismatch: None,
+            transfer: None,
             disk_peak_output_bytes: None,
             disk_peak_growth_bytes: None,
             disk_observation: None,
@@ -7255,6 +7260,7 @@ mod tests {
     fn disk_contention_release(build_id: u64) -> ReleaseRequest {
         ReleaseRequest {
             worker_source_topology_mismatch: None,
+            transfer: None,
             disk_peak_output_bytes: None,
             disk_peak_growth_bytes: None,
             disk_observation: None,
@@ -11830,6 +11836,7 @@ mod tests {
             &ctx,
             ReleaseRequest {
                 worker_source_topology_mismatch: None,
+                transfer: None,
                 local_wrapper_id: Some("rchw-daemon-correlation".to_string()),
                 disk_peak_output_bytes: None,
                 disk_peak_growth_bytes: None,
@@ -16394,6 +16401,7 @@ mod tests {
     fn disk_fault_release_request(build_id: u64) -> ReleaseRequest {
         ReleaseRequest {
             worker_source_topology_mismatch: None,
+            transfer: None,
             disk_peak_output_bytes: None,
             disk_peak_growth_bytes: None,
             disk_observation: None,
@@ -16797,6 +16805,7 @@ mod tests {
 
         let request = ReleaseRequest {
             worker_source_topology_mismatch: None,
+            transfer: None,
             local_wrapper_id: None,
             worker_id: WorkerId::new("worker1"),
             slots: 4,
@@ -16972,6 +16981,7 @@ mod tests {
         other_pid.pid += 1;
         let release = |worker_id: &str, local_wrapper_id: Option<&str>| ReleaseRequest {
             worker_source_topology_mismatch: None,
+            transfer: None,
             local_wrapper_id: local_wrapper_id.map(str::to_owned),
             worker_id: WorkerId::new(worker_id),
             slots: 4,
@@ -17053,6 +17063,7 @@ mod tests {
 
         let request = ReleaseRequest {
             worker_source_topology_mismatch: None,
+            transfer: None,
             local_wrapper_id: None,
             worker_id: WorkerId::new("worker1"),
             slots: 4,
@@ -17123,6 +17134,7 @@ mod tests {
         let mut events = ctx.events.subscribe();
         let release = ReleaseRequest {
             worker_source_topology_mismatch: None,
+            transfer: None,
             local_wrapper_id: Some(wrapper.into()),
             worker_id: WorkerId::new("worker1"),
             slots: 2,
@@ -17299,6 +17311,7 @@ mod tests {
                 .await;
             let release = ReleaseRequest {
                 worker_source_topology_mismatch: None,
+                transfer: None,
                 local_wrapper_id: None,
                 worker_id: original.id.clone(),
                 disk_peak_output_bytes: None,
@@ -17369,6 +17382,7 @@ mod tests {
 
         let request = ReleaseRequest {
             worker_source_topology_mismatch: None,
+            transfer: None,
             local_wrapper_id: None,
             worker_id: WorkerId::new("worker1"),
             slots: 0,
@@ -17414,6 +17428,7 @@ mod tests {
 
         let release = || ReleaseRequest {
             worker_source_topology_mismatch: None,
+            transfer: None,
             disk_peak_output_bytes: None,
             disk_peak_growth_bytes: None,
             disk_observation: None,
@@ -17467,6 +17482,7 @@ mod tests {
                     &ctx,
                     ReleaseRequest {
                         worker_source_topology_mismatch: None,
+                        transfer: None,
                         local_wrapper_id: None,
                         disk_peak_output_bytes: None,
                         disk_peak_growth_bytes: None,
@@ -17511,6 +17527,7 @@ mod tests {
             &ctx,
             ReleaseRequest {
                 worker_source_topology_mismatch: None,
+                transfer: None,
                 local_wrapper_id: None,
                 worker_id: WorkerId::new("worker1"),
                 slots: 4,
@@ -17564,6 +17581,7 @@ mod tests {
         };
         let release = |build_id| ReleaseRequest {
             worker_source_topology_mismatch: None,
+            transfer: None,
             disk_peak_output_bytes: None,
             disk_peak_growth_bytes: None,
             disk_observation: None,
@@ -17685,6 +17703,7 @@ mod tests {
 
         let request = ReleaseRequest {
             worker_source_topology_mismatch: None,
+            transfer: None,
             local_wrapper_id: None,
             worker_id: WorkerId::new("worker1"),
             slots: 4,
@@ -17722,6 +17741,256 @@ mod tests {
                 .await,
             None
         );
+    }
+
+    /// bd-ejd3e: rch_build_duration_seconds and rch_transfer_duration_seconds
+    /// were registered, but no release ever observed them.
+    #[tokio::test]
+    async fn test_release_observes_build_and_transfer_durations() {
+        let _guard = test_guard!();
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("worker1", 8)).await;
+        let ctx = make_test_context(pool.clone());
+        let build_id = ctx
+            .history
+            .start_active_build(
+                "duration-metrics-project".to_string(),
+                "worker1".to_string(),
+                "cargo build".to_string(),
+                12345,
+                2,
+                rch_common::BuildLocation::Remote,
+            )
+            .id;
+        assert!(
+            pool.get(&WorkerId::new("worker1"))
+                .await
+                .unwrap()
+                .reserve_slots(2)
+                .await
+        );
+        ctx.history
+            .record_build_heartbeat(rch_common::BuildHeartbeatRequest {
+                build_id,
+                worker_id: WorkerId::new("worker1"),
+                hook_pid: None,
+                local_wrapper_id: None,
+                remote_pgid_file: None,
+                phase: rch_common::BuildHeartbeatPhase::Execute,
+                detail: None,
+                progress_counter: Some(1),
+                progress_percent: None,
+            })
+            .expect("heartbeat accepted");
+
+        let build = metrics::BUILD_DURATION.with_label_values(&["remote"]);
+        let upload = metrics::TRANSFER_DURATION.with_label_values(&["upload"]);
+        let download = metrics::TRANSFER_DURATION.with_label_values(&["download"]);
+        let before = [&build, &upload, &download]
+            .map(|histogram| (histogram.get_sample_count(), histogram.get_sample_sum()));
+
+        handle_release_worker(
+            &ctx,
+            ReleaseRequest {
+                worker_source_topology_mismatch: None,
+                transfer: None,
+                local_wrapper_id: None,
+                worker_id: WorkerId::new("worker1"),
+                slots: 2,
+                build_id: Some(build_id),
+                exit_code: Some(0),
+                disk_peak_output_bytes: None,
+                disk_peak_growth_bytes: None,
+                disk_observation: None,
+                duration_ms: Some(42_000),
+                bytes_transferred: None,
+                timing: Some(rch_common::CommandTimingBreakdown {
+                    sync_up: Some(Duration::from_secs(3)),
+                    exec: Some(Duration::from_secs(36)),
+                    sync_down: Some(Duration::from_secs(2)),
+                    total: Some(Duration::from_secs(42)),
+                    ..Default::default()
+                }),
+                worker_fault: false,
+                worker_disk_full: false,
+                worker_live_checkout_refused: false,
+                worker_source_busy: false,
+                worker_disk_roots: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+        // Other tests may observe the same process-global series concurrently,
+        // so require at least this release's sample, count and sum alike.
+        for ((histogram, seconds), (count, sum)) in
+            [(&build, 42.0), (&upload, 3.0), (&download, 2.0)]
+                .into_iter()
+                .zip(before)
+        {
+            assert!(histogram.get_sample_count() > count);
+            assert!(histogram.get_sample_sum() >= sum + seconds);
+        }
+    }
+
+    /// bd-50j5k: rch_transfer_bytes_total and rch_transfer_files_total stayed
+    /// 0, because no release told rchd what the hook moved. The hook's release
+    /// now carries each build's upload and download bytes and files.
+    #[tokio::test]
+    async fn test_release_records_directional_transfer_counts_once() {
+        let _guard = test_guard!();
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("worker1", 8)).await;
+        let ctx = make_test_context(pool.clone());
+        let build_id = ctx
+            .history
+            .start_active_build(
+                "transfer-metrics-project".to_string(),
+                "worker1".to_string(),
+                "cargo build".to_string(),
+                12345,
+                2,
+                rch_common::BuildLocation::Remote,
+            )
+            .id;
+        assert!(
+            pool.get(&WorkerId::new("worker1"))
+                .await
+                .unwrap()
+                .reserve_slots(2)
+                .await
+        );
+        ctx.history
+            .record_build_heartbeat(rch_common::BuildHeartbeatRequest {
+                build_id,
+                worker_id: WorkerId::new("worker1"),
+                hook_pid: None,
+                local_wrapper_id: None,
+                remote_pgid_file: None,
+                phase: rch_common::BuildHeartbeatPhase::Execute,
+                detail: None,
+                progress_counter: Some(1),
+                progress_percent: None,
+            })
+            .expect("heartbeat accepted");
+        let ApiRequest::ReleaseWorker(request) = parse_request(&format!(
+            "POST /release-worker?worker=worker1&slots=2&build_id={build_id}&exit_code=0\
+             &bytes_transferred=7340032&upload_bytes=5242880&upload_files=120\
+             &download_bytes=2097152&download_files=3"
+        ))
+        .unwrap() else {
+            panic!("release request expected");
+        };
+
+        // No other test records these series, so the deltas are exact.
+        let counts = |direction: &str| {
+            (
+                metrics::TRANSFER_BYTES_TOTAL
+                    .with_label_values(&[direction])
+                    .get(),
+                metrics::TRANSFER_FILES_TOTAL
+                    .with_label_values(&[direction])
+                    .get(),
+            )
+        };
+        let (upload, download) = (counts("upload"), counts("download"));
+        handle_release_worker(&ctx, (*request).clone())
+            .await
+            .unwrap();
+        // A retried release of the finished build adds nothing.
+        handle_release_worker(&ctx, *request).await.unwrap();
+        assert!(ctx.history.has_terminal_build(build_id));
+        assert_eq!(
+            counts("upload"),
+            (upload.0 + 5_242_880.0, upload.1 + 120.0),
+            "upload bytes and files"
+        );
+        assert_eq!(
+            counts("download"),
+            (download.0 + 2_097_152.0, download.1 + 3.0),
+            "download bytes and files"
+        );
+    }
+
+    /// bd-ejd3e: rch_daemon_connections_active stayed 0 however many clients
+    /// held the socket open.
+    #[tokio::test]
+    async fn test_open_socket_connections_count_as_active() {
+        let _guard = test_guard!();
+        let ctx = make_test_context(WorkerPool::new());
+        let gauge = || metrics::DAEMON_CONNECTIONS_ACTIVE.get();
+
+        let mut clients = Vec::new();
+        let mut handlers = Vec::new();
+        for _ in 0..3 {
+            let (client, server) = UnixStream::pair().unwrap();
+            let (shutdown_tx, _shutdown_rx) = tokio::sync::mpsc::channel(1);
+            handlers.push(tokio::spawn(handle_connection(
+                server,
+                ctx.clone(),
+                shutdown_tx,
+            )));
+            clients.push(client);
+        }
+        // The handlers wait for a request line; each open connection counts.
+        // Other tests' connections only add to the process-global gauge.
+        let peak = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if gauge() >= 3.0 {
+                    return gauge();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("three open connections, gauge {}", gauge()));
+
+        drop(clients);
+        for handler in handlers {
+            handler.await.unwrap().unwrap();
+        }
+        // Closing them takes all three back out.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while gauge() > peak - 3.0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "closed connections still counted: {} > {}",
+                gauge(),
+                peak - 3.0
+            )
+        });
+    }
+
+    /// bd-ejd3e: the socket `/metrics` route reports uptime, not 0.
+    #[tokio::test]
+    async fn test_socket_metrics_reports_daemon_uptime() {
+        let _guard = test_guard!();
+        let _ = metrics::register_metrics();
+        let mut ctx = make_test_context(WorkerPool::new());
+        ctx.started_at = Instant::now() - Duration::from_secs(100);
+
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::mpsc::channel(1);
+        let handler = tokio::spawn(handle_connection(server, ctx, shutdown_tx));
+        client.write_all(b"GET /metrics\n").await.unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_to_string(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        handler.await.unwrap().unwrap();
+
+        let uptime: f64 = response
+            .lines()
+            .find_map(|line| line.strip_prefix("rch_daemon_uptime_seconds "))
+            .expect("uptime sample")
+            .parse()
+            .unwrap();
+        assert!((100.0..106.0).contains(&uptime), "uptime {uptime}");
     }
 
     #[tokio::test]
@@ -18326,6 +18595,7 @@ mod tests {
             &ctx,
             ReleaseRequest {
                 worker_source_topology_mismatch: None,
+                transfer: None,
                 local_wrapper_id: None,
                 worker_id: WorkerId::new("disk-worker"),
                 disk_peak_output_bytes: None,

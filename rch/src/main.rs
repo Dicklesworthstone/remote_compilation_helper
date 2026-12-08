@@ -123,7 +123,7 @@ HOOK MODE:
     JSON to stdout. This is automatic when installed via 'rch hook install'.
 
 ENVIRONMENT VARIABLES:
-    RCH_PROFILE           Profile to use: dev, prod, test (sets defaults below)
+    RCH_ENABLED           Set false to turn RCH off (commands run locally)
     RCH_LOG_LEVEL         Logging level: trace, debug, info, warn, error, off
     RCH_LOG_FORMAT        Log format: pretty, json, compact
     RCH_SOCKET_PATH       Path to daemon Unix socket
@@ -141,17 +141,14 @@ ENVIRONMENT VARIABLES:
     RCH_OUTPUT_FORMAT     Machine output format: json, toon (implies --json)
     TOON_DEFAULT_FORMAT   Default machine format when --json is set (json/toon)
     RCH_MOCK_SSH          Enable mock SSH for testing (set to 1)
-    RCH_TEST_MODE         Enable test mode (set to 1)
-    RCH_ENABLE_METRICS    Enable metrics collection (set to true)
 
 CONFIG PRECEDENCE (highest to lowest):
     1. Command-line arguments
     2. Environment variables
-    3. Profile defaults (RCH_PROFILE)
-    4. .env / .rch.env files
-    5. Project config (.rch/config.toml)
-    6. User config (~/.config/rch/config.toml)
-    7. Built-in defaults
+    3. Project config (.rch/config.toml)
+    4. User config (~/.config/rch/config.toml)
+    5. Built-in defaults
+    (RCH_PROFILE and .env / .rch.env files are not read.)
 
 For more information, see: https://github.com/anthropics/rch"#
 )]
@@ -1372,7 +1369,7 @@ enum DaemonAction {
         #[arg(long)]
         force: bool,
     },
-    /// Show daemon status
+    /// Show daemon status (exits 1 when the daemon is not running)
     Status,
     /// Inspect build admission or recover an abandoned maintenance operation
     Admission {
@@ -1385,7 +1382,7 @@ enum DaemonAction {
         #[arg(short = 'n', long, default_value = "50")]
         lines: usize,
     },
-    /// Reload configuration without restart
+    /// Reload configuration without restart (exits 1 unless the daemon confirms the reload)
     Reload,
 }
 
@@ -3625,27 +3622,33 @@ fn exit_code_capabilities() -> Vec<ExitCodeCapability> {
         },
         ExitCodeCapability {
             code: 2,
-            meaning: "usage error or not ready health check".to_string(),
+            meaning: "usage error, not ready health check, or (rch exec) an invalid --result-dir"
+                .to_string(),
             agent_action:
                 "Correct the command shape, or run `rch doctor --json` when this came from `rch check`."
                     .to_string(),
         },
+        // The codes below come from `rch exec` and builds the hook delegates to it (rch/src/hook.rs
+        // EXIT_TEST_FAILURES, EXIT_ARTIFACT_TRANSFER_FAILED, EXIT_REMOTE_REQUIRED_REFUSED); a test pins them.
         ExitCodeCapability {
-            code: 100,
-            meaning: "network or SSH failure".to_string(),
-            agent_action: "Run `rch workers probe --all --json` and inspect RCH-E1xx errors."
+            code: hook::EXIT_TEST_FAILURES,
+            meaning: "the command itself failed on the worker; rch passes its code through (cargo exits 101 when compilation or tests fail)"
+                .to_string(),
+            agent_action: "Treat it as the build/test result: read the output and fix the code; retrying or re-running locally will fail the same way."
                 .to_string(),
         },
         ExitCodeCapability {
-            code: 101,
-            meaning: "worker error".to_string(),
-            agent_action: "Inspect `rch workers list --json` and worker capability mismatches."
+            code: hook::EXIT_ARTIFACT_TRANSFER_FAILED,
+            meaning: "the remote build succeeded but its artifacts or result dirs did not come back (RCH-E309), so the local build is incomplete"
+                .to_string(),
+            agent_action: "Re-run the command (through rch or locally); the code was fine but the outputs are missing here."
                 .to_string(),
         },
         ExitCodeCapability {
-            code: 102,
-            meaning: "remote build failed".to_string(),
-            agent_action: "Treat as the build/test command result; local re-run is usually redundant."
+            code: hook::EXIT_REMOTE_REQUIRED_REFUSED,
+            meaning: "refused for now under strict remote: no worker slot was free or the daemon was briefly unavailable; nothing ran"
+                .to_string(),
+            agent_action: "Back off and retry; `rch status --workers --json` shows when slots free up."
                 .to_string(),
         },
     ]
@@ -7529,6 +7532,33 @@ fn open_browser(url: &str) -> Result<()> {
 mod tests {
     use super::*;
     use rch_common::test_guard;
+
+    /// The exit codes `rch capabilities` hands agents must be the ones rch can actually exit with: 0/1/2 from any
+    /// command, and the three `rch exec` codes from hook.rs. The table once advertised 100 "network or SSH failure"
+    /// and 101 "worker error", which nothing emits, and told agents a 102 needed no re-run when it means the
+    /// artifacts never arrived.
+    #[test]
+    fn capability_exit_codes_are_the_codes_rch_exits_with() {
+        let codes: Vec<i32> = exit_code_capabilities().iter().map(|c| c.code).collect();
+        assert_eq!(
+            codes,
+            vec![
+                0,
+                1,
+                2,
+                hook::EXIT_TEST_FAILURES,
+                hook::EXIT_ARTIFACT_TRANSFER_FAILED,
+                hook::EXIT_REMOTE_REQUIRED_REFUSED
+            ]
+        );
+        assert_eq!(codes[3..], [101, 102, 103]);
+        let artifacts = exit_code_capabilities()
+            .into_iter()
+            .find(|c| c.code == hook::EXIT_ARTIFACT_TRANSFER_FAILED)
+            .expect("102 is listed");
+        assert!(artifacts.meaning.contains("RCH-E309"));
+        assert!(artifacts.agent_action.starts_with("Re-run"));
+    }
 
     #[test]
     fn delivered_load_failure_keeps_typed_identity_without_message_matching() {

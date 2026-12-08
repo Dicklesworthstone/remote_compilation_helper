@@ -45,8 +45,12 @@ pub(in crate::hook) fn completed_custody_release(
             }),
         "final custody release requires complete same-admission successful retirement"
     );
+    // Retrieval stages are created only for recipe phases. A recipe with no
+    // phase and no ownership receipt (an artifact-free `rch exec --job`) never
+    // created or adopted a stage, so no staging depends on this index (bd-q4403).
     ensure!(
         recipe.source_sync.is_some()
+            || (recipe.phases.is_empty() && recipe.staging_ownership.is_none())
             || (recipe.staging_ownership.is_some() && recipe.staging_released),
         "unowned or unreleased retrieval staging retains its recovery index"
     );

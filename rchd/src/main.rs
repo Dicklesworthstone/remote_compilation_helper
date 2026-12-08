@@ -166,6 +166,38 @@ fn daemon_socket_for_startup(
     Ok((socket, client_socket))
 }
 
+/// rchd's base log level (bd-bnuko): `--verbose` (debug), else `RCH_LOG_LEVEL`,
+/// else daemon.toml `log_level`, else `info`. `RUST_LOG`, when set, still
+/// replaces the whole filter (`LogConfig::env_filter`). A file value that is
+/// not a plain level is returned second, for a warning once logging is up,
+/// instead of becoming a filter that matches nothing and silences the daemon.
+fn daemon_log_level(
+    verbose: bool,
+    environment: Option<String>,
+    file: Option<&str>,
+) -> (String, Option<String>) {
+    let (file_level, rejected) = match file.map(|level| level.trim().to_ascii_lowercase()) {
+        Some(level)
+            if matches!(
+                level.as_str(),
+                "trace" | "debug" | "info" | "warn" | "error" | "off"
+            ) =>
+        {
+            (Some(level), None)
+        }
+        Some(_) => (None, file.map(str::to_owned)),
+        None => (None, None),
+    };
+    let level = if verbose {
+        "debug".to_owned()
+    } else {
+        environment
+            .or(file_level)
+            .unwrap_or_else(|| "info".to_owned())
+    };
+    (level, rejected)
+}
+
 /// Build the selector used by daemon startup with disk admission enabled.
 fn daemon_worker_selector(
     config: &rch_common::RchConfig,
@@ -1205,12 +1237,27 @@ async fn async_main() -> Result<()> {
         crate::ui::workers::set_debug_routing_enabled(true);
     }
 
-    // Initialize logging
-    let mut log_config = LogConfig::from_env("info");
-    if cli.verbose {
-        log_config = log_config.with_level("debug");
-    }
+    // Initialize logging. daemon.toml is read first because its `log_level` is
+    // the base level below RCH_LOG_LEVEL and --verbose (bd-bnuko); a load
+    // failure is reported below, once logging is up, and startup continues on
+    // defaults as before.
+    let daemon_config_load = config::load_daemon_config(None);
+    let (log_level, rejected_log_level) = daemon_log_level(
+        cli.verbose,
+        std::env::var("RCH_LOG_LEVEL").ok(),
+        daemon_config_load
+            .as_ref()
+            .ok()
+            .map(|daemon_config| daemon_config.log_level.as_str()),
+    );
+    let log_config = LogConfig::from_env("info").with_level(log_level);
     let _logging_guards = init_logging(&log_config)?;
+    if let Some(rejected) = rejected_log_level {
+        warn!(
+            "Ignoring daemon.toml log_level {:?}: expected trace, debug, info, warn, error or off",
+            rejected
+        );
+    }
 
     info!("Starting RCH daemon...");
 
@@ -1367,8 +1414,8 @@ async fn async_main() -> Result<()> {
         tracing::debug!("Hook auto-installation disabled via config");
     }
 
-    // Load daemon config for queue + cache cleanup settings
-    let daemon_config = match config::load_daemon_config(None) {
+    // daemon.toml (read before logging started) for queue + cache cleanup settings
+    let daemon_config = match daemon_config_load {
         Ok(cfg) => cfg,
         Err(e) => {
             warn!("Failed to load daemon config: {}, using defaults", e);
@@ -2651,6 +2698,45 @@ mod tests {
         .unwrap();
         assert_eq!(socket, PathBuf::from("/canonical.sock"));
         assert_eq!(client, "/canonical.sock");
+    }
+
+    #[test]
+    fn daemon_log_level_is_verbose_then_environment_then_daemon_toml() {
+        // bd-bnuko: daemon.toml `log_level` is the base level below the env.
+        let level = |verbose, environment: Option<&str>, file| {
+            daemon_log_level(verbose, environment.map(str::to_owned), file)
+        };
+        assert_eq!(level(false, None, None), ("info".to_owned(), None));
+        assert_eq!(
+            level(false, None, Some("debug")),
+            ("debug".to_owned(), None)
+        );
+        assert_eq!(
+            level(false, None, Some(" WARN ")),
+            ("warn".to_owned(), None)
+        );
+        assert_eq!(
+            level(false, Some("error"), Some("debug")),
+            ("error".to_owned(), None)
+        );
+        assert_eq!(
+            level(true, Some("error"), Some("warn")),
+            ("debug".to_owned(), None)
+        );
+    }
+
+    #[test]
+    fn daemon_log_level_ignores_a_daemon_toml_value_that_is_not_a_level() {
+        for invalid in ["verbose", "", "info,rchd=debug"] {
+            assert_eq!(
+                daemon_log_level(false, None, Some(invalid)),
+                ("info".to_owned(), Some(invalid.to_owned()))
+            );
+            assert_eq!(
+                daemon_log_level(false, Some("warn".to_owned()), Some(invalid)),
+                ("warn".to_owned(), Some(invalid.to_owned()))
+            );
+        }
     }
 
     #[test]

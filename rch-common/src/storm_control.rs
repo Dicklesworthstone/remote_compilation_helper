@@ -29,9 +29,13 @@
 //! The output is a stream of [`SmokeProfileEvent`] JSONL records (reusing the
 //! smoke profile's event schema, extended with the load fields) plus a
 //! [`StormSummary`] of regression statistics. The [invariant checkers](check_all_invariants)
-//! analyze that event stream and are the actual regression guard: they run
-//! against a SIMULATED storm in CI *and* against a REAL daemon's events from a
-//! `--load` self-test run, so the same invariants gate both.
+//! analyze that event stream and are the actual regression guard for a SIMULATED
+//! storm in CI. They were built to gate a REAL `--load` self-test run too, through
+//! the live recorder ([`build_live_storm_run`]), but nothing feeds that recorder
+//! today: `rch self-test --load` (rch/src/commands/status/load.rs) reports
+//! `qualified: false` with `load_scheduler_evidence_unavailable`, because the
+//! daemon's `/self-test/run` returns canary history, not scheduler admission
+//! receipts, and the invariants must not certify evidence that isn't there.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, VecDeque};
@@ -913,8 +917,9 @@ fn percentile(values: &mut [u64], p: u64) -> u64 {
 // ===========================================================================
 // Shared event / guidance construction (used by BOTH the discrete-event
 // simulator and the live recorder so the two emit byte-identical event shapes
-// for the same logical disposition — that is what lets the same invariant
-// checkers gate a SIMULATED storm in CI and a REAL `--load` self-test run).
+// for the same logical disposition — that is what would let the same invariant
+// checkers gate a SIMULATED storm in CI and a REAL `--load` self-test run once a
+// live consumer has scheduler evidence to report; see the module doc).
 // ===========================================================================
 
 /// Build one [`SmokeProfileEvent`] for a load/storm job, carrying every load
@@ -1021,14 +1026,16 @@ fn cancel_guidance(local_id: &str) -> String {
 // Live recorder: real canary outcomes -> StormRun
 // ===========================================================================
 //
-// The deterministic simulator above proves the SCHEDULER LOGIC in CI. The
-// `rch self-test --smoke --load` consumer instead launches a bounded swarm of
-// REAL tiny canary builds on a deployed fleet, observes how each one actually
-// resolved, and feeds those observations here. [`build_live_storm_run`] turns
-// the observed outcomes into the exact same [`StormRun`] shape (JSONL event
-// stream + [`StormSummary`]) the simulator produces, so the *same five*
-// [`check_all_invariants`] gate a live run. The recorder owns the event
-// vocabulary and summary accounting; the consumer owns only the real execution.
+// The deterministic simulator above proves the SCHEDULER LOGIC in CI. A live
+// consumer would launch a bounded swarm of REAL tiny canary builds on a
+// deployed fleet, observe how each one actually resolved, and feed those
+// observations here. [`build_live_storm_run`] turns the observed outcomes into
+// the exact same [`StormRun`] shape (JSONL event stream + [`StormSummary`]) the
+// simulator produces, so the *same five* [`check_all_invariants`] could gate a
+// live run. No caller does today: `rch self-test --load` stopped feeding it once
+// it was clear the daemon's canary history isn't scheduler evidence (see the
+// module doc). The recorder owns the event vocabulary and summary accounting; a
+// consumer would own only the real execution and the evidence of how it resolved.
 
 /// The terminal disposition of one observed live canary job. Mirrors the
 /// simulator's internal `Disposition` but is the public input the live consumer

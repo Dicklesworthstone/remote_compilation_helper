@@ -585,12 +585,16 @@ Error codes follow the pattern `RCH-Ennn`:
 | Exit Code | Meaning |
 |-----------|---------|
 | 0 | Success |
-| 1 | General error (configuration, etc.) |
-| 2 | Command usage error |
-| 100 | Network/SSH error |
-| 101 | Worker error |
-| 102 | Build failed (remote compilation) |
+| 1 | General error; for `rch exec`, a build error or a permanent fail-closed refusal (e.g. `RCH-E301`) |
+| 2 | Command usage error, `rch check` not ready, or (`rch exec`) an invalid `--result-dir` |
+| 101 | `rch exec`: the command's own failure passed through (cargo exits 101 when compilation or tests fail) |
+| 102 | `rch exec`: the remote build succeeded but artifacts/result dirs did not come back (`RCH-E309`); re-run |
+| 103 | `rch exec`: retryable strict-remote refusal (no slot, daemon briefly unavailable); nothing ran |
 | 128+N | Process killed by signal N |
+
+These are `rch/src/hook.rs`'s `EXIT_*` constants; `rch capabilities --json` publishes the same table (pinned by
+`capability_exit_codes_are_the_codes_rch_exits_with`). `rch/src/state/exit_codes.rs` defines 100-105 for
+setup/daemon/worker states, but no command exits with them today.
 
 #### UI Module Structure
 

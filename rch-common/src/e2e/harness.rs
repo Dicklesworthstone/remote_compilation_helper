@@ -567,6 +567,10 @@ pub struct TestHarness {
     created_files: Arc<Mutex<Vec<PathBuf>>>,
     created_dirs: Arc<Mutex<Vec<PathBuf>>>,
     test_passed: Arc<Mutex<bool>>,
+    /// Created on first use by [`Self::socket_path`]; removed after `Drop`
+    /// has stopped the managed processes.
+    #[cfg(unix)]
+    socket_dir: std::sync::OnceLock<tempfile::TempDir>,
 }
 
 impl TestHarness {
@@ -617,6 +621,8 @@ impl TestHarness {
             created_files: Arc::new(Mutex::new(Vec::new())),
             created_dirs: Arc::new(Mutex::new(vec![])),
             test_passed: Arc::new(Mutex::new(false)),
+            #[cfg(unix)]
+            socket_dir: std::sync::OnceLock::new(),
         })
     }
 
@@ -628,6 +634,20 @@ impl TestHarness {
     /// Get the test directory path
     pub fn test_dir(&self) -> &Path {
         &self.test_dir
+    }
+
+    /// Path for a Unix socket named `name`, in a short private directory
+    /// owned by this harness rather than in [`Self::test_dir`].
+    ///
+    /// `test_dir` sits under `TMPDIR`, which on an RCH worker is already
+    /// 70-90 bytes, so a socket there exceeds `sun_path` and the daemon under
+    /// test cannot bind it. See [`crate::testing::short_socket_dir`].
+    #[cfg(unix)]
+    pub fn socket_path(&self, name: &str) -> PathBuf {
+        self.socket_dir
+            .get_or_init(crate::testing::short_socket_dir)
+            .path()
+            .join(name)
     }
 
     /// Run a reliability scenario with deterministic setup/execute/verify/cleanup phases.

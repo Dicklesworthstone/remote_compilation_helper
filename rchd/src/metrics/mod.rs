@@ -3,11 +3,16 @@
 //! This module provides comprehensive observability metrics including:
 //! - Worker metrics (status, slots, latency)
 //! - Build metrics (total, active, duration)
-//! - Transfer metrics (bytes, files, duration)
-//! - Circuit breaker metrics (state, trips, recoveries)
+//! - Transfer metrics (duration, bytes and files; nothing measures a
+//!   compression ratio)
+//! - Circuit breaker metrics (state, failures, trips, recoveries)
 //! - Decision latency metrics (CRITICAL for AGENTS.md compliance)
-//! - Classification tier metrics (per-tier breakdown)
 //! - OpenTelemetry tracing support (optional)
+//!
+//! Command classification happens in the hook, per invocation; commands it
+//! rejects never reach the daemon, so rchd exports no per-tier classification
+//! counts. It records the classification time `rch exec` reports with a
+//! command's selection in `rch_decision_latency_seconds{decision_type="compilation"}`.
 
 // Allow dead code for metric helpers that are part of the public API but not yet used
 // These will be used as the metrics integration is completed
@@ -17,12 +22,16 @@ pub mod budget;
 pub mod latency;
 pub mod tracing;
 
+use crate::workers::WorkerPool;
 use anyhow::Result;
 use lazy_static::lazy_static;
 use prometheus::{
     CounterVec, Encoder, GaugeVec, HistogramOpts, HistogramVec, Opts, Registry, TextEncoder,
 };
-use std::time::Duration;
+use rch_common::{
+    CircuitEventCounts, CommandTimingBreakdown, ReleaseTransferCounts, SelectionReason,
+};
+use std::time::{Duration, Instant};
 
 lazy_static! {
     /// Global Prometheus registry for all RCH metrics.
@@ -107,10 +116,17 @@ lazy_static! {
         &["location"]
     ).expect("Failed to create BUILDS_ACTIVE metric");
 
-    /// Build duration distribution in seconds.
+    /// Duration of completed remote builds whose command ran, in seconds.
+    /// Remote builds commonly run for minutes, so buckets reach an hour.
     pub static ref BUILD_DURATION: HistogramVec = HistogramVec::new(
-        HistogramOpts::new("rch_build_duration_seconds", "Build duration in seconds")
-            .buckets(vec![0.1, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0]),
+        HistogramOpts::new(
+            "rch_build_duration_seconds",
+            "Duration of completed remote builds whose command ran, in seconds"
+        )
+        .buckets(vec![
+            0.1, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1200.0, 1800.0,
+            3600.0,
+        ]),
         &["location"]
     ).expect("Failed to create BUILD_DURATION metric");
 
@@ -119,47 +135,63 @@ lazy_static! {
         "rch_build_queue_depth", "Pending builds in queue"
     ).expect("Failed to create BUILD_QUEUE_DEPTH metric");
 
-    /// Classification decisions by tier and outcome.
-    pub static ref BUILD_CLASSIFICATION_TOTAL: CounterVec = CounterVec::new(
-        Opts::new("rch_build_classification_total", "Classification decisions by tier and outcome"),
-        &["tier", "decision"]
-    ).expect("Failed to create BUILD_CLASSIFICATION_TOTAL metric");
-
     // =========================================================================
     // Transfer Metrics
+    //
+    // The hook's release of each remote build carries what it uploaded and
+    // downloaded: durations, bytes and files (bd-50j5k). Its bytes are those
+    // moved on the wire, with no uncompressed size, so nothing measures a
+    // compression ratio and that family stays empty.
     // =========================================================================
 
-    /// Total bytes transferred by direction.
+    /// Bytes the hook's releases report moving on the wire, by direction.
     pub static ref TRANSFER_BYTES_TOTAL: CounterVec = CounterVec::new(
-        Opts::new("rch_transfer_bytes_total", "Bytes transferred"),
+        Opts::new(
+            "rch_transfer_bytes_total",
+            "Bytes completed remote builds moved on the wire (source upload; artifact and \
+             result download), as the hook reports them at release"
+        ),
         &["direction"]
     ).expect("Failed to create TRANSFER_BYTES_TOTAL metric");
 
-    /// Total files transferred by direction.
+    /// Files the hook's releases report moving, by direction.
     pub static ref TRANSFER_FILES_TOTAL: CounterVec = CounterVec::new(
-        Opts::new("rch_transfer_files_total", "Files transferred"),
+        Opts::new(
+            "rch_transfer_files_total",
+            "Files completed remote builds moved (source upload; artifact and result download), \
+             as the hook reports them at release"
+        ),
         &["direction"]
     ).expect("Failed to create TRANSFER_FILES_TOTAL metric");
 
-    /// Transfer duration in seconds by direction.
+    /// Hook-reported upload (`sync_up`) and artifact download (`sync_down`)
+    /// duration of each completed remote build, in seconds.
     pub static ref TRANSFER_DURATION: HistogramVec = HistogramVec::new(
-        HistogramOpts::new("rch_transfer_duration_seconds", "Transfer duration in seconds")
-            .buckets(vec![0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0]),
+        HistogramOpts::new(
+            "rch_transfer_duration_seconds",
+            "Source upload and artifact download duration of completed remote builds, in seconds"
+        )
+        .buckets(vec![0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0]),
         &["direction"]
     ).expect("Failed to create TRANSFER_DURATION metric");
 
-    /// Compression effectiveness ratio.
+    /// Compression effectiveness ratio (not measured: the hook reports only
+    /// the bytes on the wire, not their uncompressed size).
     pub static ref TRANSFER_COMPRESSION_RATIO: prometheus::Histogram = prometheus::Histogram::with_opts(
-        HistogramOpts::new("rch_transfer_compression_ratio", "Compression effectiveness ratio")
-            .buckets(vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0])
+        HistogramOpts::new(
+            "rch_transfer_compression_ratio",
+            "Compression effectiveness ratio; the hook reports no uncompressed size to compare \
+             with the bytes on the wire, so nothing measures it and this stays empty"
+        )
+        .buckets(vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0])
     ).expect("Failed to create TRANSFER_COMPRESSION_RATIO metric");
 
     // =========================================================================
     // Daemon Metrics
     // =========================================================================
 
-    /// Daemon uptime in seconds.
-    pub static ref DAEMON_UPTIME: prometheus::Counter = prometheus::Counter::new(
+    /// Daemon uptime in seconds, set when the metrics are scraped.
+    pub static ref DAEMON_UPTIME: prometheus::Gauge = prometheus::Gauge::new(
         "rch_daemon_uptime_seconds", "Daemon uptime in seconds"
     ).expect("Failed to create DAEMON_UPTIME metric");
 
@@ -169,9 +201,9 @@ lazy_static! {
         &["version"]
     ).expect("Failed to create DAEMON_INFO metric");
 
-    /// Active client connections.
+    /// Open connections on the daemon's Unix socket.
     pub static ref DAEMON_CONNECTIONS_ACTIVE: prometheus::Gauge = prometheus::Gauge::new(
-        "rch_daemon_connections_active", "Active client connections"
+        "rch_daemon_connections_active", "Open connections on the daemon socket"
     ).expect("Failed to create DAEMON_CONNECTIONS_ACTIVE metric");
 
     /// Total API requests by endpoint.
@@ -261,40 +293,19 @@ lazy_static! {
         &["service", "error_kind"]
     ).expect("Failed to create RELIABILITY_ERRORS_TOTAL metric");
 
-    /// Local fallback reasons observed from selection outcomes.
+    /// Selections that found no worker, by selection reason, and queued
+    /// builds that timed out (`queue_timeout`).
     pub static ref LOCAL_FALLBACK_REASON_TOTAL: CounterVec = CounterVec::new(
         Opts::new(
             "rch_local_fallback_reason_total",
-            "Local fallback reasons grouped by normalized reason label"
+            "Selections that found no worker, by selection reason, and queued builds that timed out"
         ),
         &["reason"]
     ).expect("Failed to create LOCAL_FALLBACK_REASON_TOTAL metric");
-
-    // =========================================================================
-    // Classification Tier Metrics
-    // =========================================================================
-
-    /// Classifications by tier (0-4).
-    pub static ref CLASSIFICATION_TIER_TOTAL: CounterVec = CounterVec::new(
-        Opts::new("rch_classification_tier_total", "Classifications by tier"),
-        &["tier"]
-    ).expect("Failed to create CLASSIFICATION_TIER_TOTAL metric");
-
-    /// Latency per classification tier in seconds.
-    pub static ref CLASSIFICATION_TIER_LATENCY: HistogramVec = HistogramVec::new(
-        HistogramOpts::new("rch_classification_tier_latency_seconds", "Latency per classification tier")
-            .buckets(vec![
-                0.000001, // 1µs   - Tier 0 target
-                0.000005, // 5µs   - Tier 1 target
-                0.00001,  // 10µs
-                0.00005,  // 50µs  - Tier 2 target
-                0.0001,   // 100µs - Tier 3 target
-                0.0005,   // 500µs - Tier 4 target
-                0.001,    // 1ms
-            ]),
-        &["tier"]
-    ).expect("Failed to create CLASSIFICATION_TIER_LATENCY metric");
 }
+
+/// Serializes scrapes, so each encodes the uptime it set.
+static SCRAPE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Register all metrics with the global registry.
 ///
@@ -318,11 +329,15 @@ pub fn register_metrics() -> Result<()> {
     REGISTRY.register(Box::new(BUILDS_ACTIVE.clone()))?;
     REGISTRY.register(Box::new(BUILD_DURATION.clone()))?;
     REGISTRY.register(Box::new(BUILD_QUEUE_DEPTH.clone()))?;
-    REGISTRY.register(Box::new(BUILD_CLASSIFICATION_TOTAL.clone()))?;
 
-    // Transfer metrics
+    // Transfer metrics. Both directions start at 0, so the first release's
+    // counts show up in rate() and increase() rather than as the first sample.
     REGISTRY.register(Box::new(TRANSFER_BYTES_TOTAL.clone()))?;
     REGISTRY.register(Box::new(TRANSFER_FILES_TOTAL.clone()))?;
+    for direction in ["upload", "download"] {
+        let _ = TRANSFER_BYTES_TOTAL.with_label_values(&[direction]);
+        let _ = TRANSFER_FILES_TOTAL.with_label_values(&[direction]);
+    }
     REGISTRY.register(Box::new(TRANSFER_DURATION.clone()))?;
     REGISTRY.register(Box::new(TRANSFER_COMPRESSION_RATIO.clone()))?;
 
@@ -343,10 +358,6 @@ pub fn register_metrics() -> Result<()> {
     REGISTRY.register(Box::new(RELIABILITY_ERRORS_TOTAL.clone()))?;
     REGISTRY.register(Box::new(LOCAL_FALLBACK_REASON_TOTAL.clone()))?;
 
-    // Classification tier metrics
-    REGISTRY.register(Box::new(CLASSIFICATION_TIER_TOTAL.clone()))?;
-    REGISTRY.register(Box::new(CLASSIFICATION_TIER_LATENCY.clone()))?;
-
     Ok(())
 }
 
@@ -356,6 +367,22 @@ pub fn encode_metrics() -> Result<String> {
     let mut buffer = Vec::new();
     encoder.encode(&REGISTRY.gather(), &mut buffer)?;
     Ok(String::from_utf8(buffer)?)
+}
+
+/// Answer a scrape: bring the values read on demand up to date, then encode.
+///
+/// Uptime is set from the daemon's start, and each worker's circuit failures,
+/// trips and recoveries counted since the previous scrape are added to their
+/// counters. Both the HTTP and the socket `/metrics` routes use this.
+pub async fn encode_scrape(pool: &WorkerPool, started_at: Instant) -> Result<String> {
+    let _scrape = SCRAPE.lock().await;
+    set_daemon_uptime(started_at.elapsed());
+    for worker in pool.all_workers().await {
+        let worker_id = worker.config.read().await.id.clone();
+        let events = worker.take_circuit_event_counts().await;
+        record_circuit_events(worker_id.as_str(), events);
+    }
+    encode_metrics()
 }
 
 // ============================================================================
@@ -408,21 +435,20 @@ pub fn set_circuit_state(worker_id: &str, state: u8) {
         .set(f64::from(state));
 }
 
-/// Record a circuit breaker failure.
-pub fn inc_circuit_failure(worker_id: &str) {
-    CIRCUIT_FAILURES_TOTAL.with_label_values(&[worker_id]).inc();
-}
-
-/// Record a circuit trip to open state.
-pub fn inc_circuit_trip(worker_id: &str) {
-    CIRCUIT_TRIPS_TOTAL.with_label_values(&[worker_id]).inc();
-}
-
-/// Record a circuit recovery to closed state.
-pub fn inc_circuit_recovery(worker_id: &str) {
+/// Add a worker's circuit failures, trips and recoveries to their counters.
+///
+/// Zero counts still create the worker's series, so the first real event shows
+/// up in `increase()` and `rate()` rather than becoming the starting sample.
+pub fn record_circuit_events(worker_id: &str, events: CircuitEventCounts) {
+    CIRCUIT_FAILURES_TOTAL
+        .with_label_values(&[worker_id])
+        .inc_by(events.failures as f64);
+    CIRCUIT_TRIPS_TOTAL
+        .with_label_values(&[worker_id])
+        .inc_by(events.trips as f64);
     CIRCUIT_RECOVERIES_TOTAL
         .with_label_values(&[worker_id])
-        .inc();
+        .inc_by(events.recoveries as f64);
 }
 
 // ============================================================================
@@ -456,14 +482,6 @@ pub fn set_build_queue_depth(depth: usize) {
     BUILD_QUEUE_DEPTH.set(depth as f64);
 }
 
-/// Record a classification decision.
-pub fn inc_build_classification(tier: u8, decision: &str) {
-    let tier_str = tier.to_string();
-    BUILD_CLASSIFICATION_TOTAL
-        .with_label_values(&[tier_str.as_str(), decision])
-        .inc();
-}
-
 // ============================================================================
 // Transfer Metric Helpers
 // ============================================================================
@@ -494,13 +512,32 @@ pub fn observe_compression_ratio(ratio: f64) {
     TRANSFER_COMPRESSION_RATIO.observe(ratio);
 }
 
+/// Record the upload and download durations a completed build's release reported.
+pub fn observe_transfer_timing(timing: &CommandTimingBreakdown) {
+    if let Some(upload) = timing.sync_up {
+        observe_transfer_duration("upload", upload.as_secs_f64());
+    }
+    if let Some(download) = timing.sync_down {
+        observe_transfer_duration("download", download.as_secs_f64());
+    }
+}
+
+/// Add the bytes and files a completed build's release reported to the
+/// upload and download counters.
+pub fn record_transfer_counts(transfer: &ReleaseTransferCounts) {
+    inc_transfer_bytes("upload", transfer.upload_bytes);
+    inc_transfer_files("upload", transfer.upload_files);
+    inc_transfer_bytes("download", transfer.download_bytes);
+    inc_transfer_files("download", transfer.download_files);
+}
+
 // ============================================================================
 // Daemon Metric Helpers
 // ============================================================================
 
-/// Update daemon uptime (call periodically).
-pub fn inc_daemon_uptime(seconds: f64) {
-    DAEMON_UPTIME.inc_by(seconds);
+/// Set daemon uptime.
+pub fn set_daemon_uptime(uptime: Duration) {
+    DAEMON_UPTIME.set(uptime.as_secs_f64());
 }
 
 /// Set daemon info (call once at startup).
@@ -508,14 +545,23 @@ pub fn set_daemon_info(version: &str) {
     DAEMON_INFO.with_label_values(&[version]).set(1.0);
 }
 
-/// Increment active connections.
-pub fn inc_connections() {
-    DAEMON_CONNECTIONS_ACTIVE.inc();
+/// One open daemon socket connection, counted in
+/// `rch_daemon_connections_active` for as long as this value lives.
+#[must_use = "the connection stops counting when this is dropped"]
+pub struct ActiveConnection(());
+
+impl ActiveConnection {
+    /// Start counting a newly accepted connection.
+    pub fn open() -> Self {
+        DAEMON_CONNECTIONS_ACTIVE.inc();
+        Self(())
+    }
 }
 
-/// Decrement active connections.
-pub fn dec_connections() {
-    DAEMON_CONNECTIONS_ACTIVE.dec();
+impl Drop for ActiveConnection {
+    fn drop(&mut self) {
+        DAEMON_CONNECTIONS_ACTIVE.dec();
+    }
 }
 
 /// Record an API request.
@@ -593,24 +639,26 @@ fn normalize_reliability_error_kind_label(error_kind: &str) -> &'static str {
     }
 }
 
-fn normalize_fallback_reason_label(reason: &str) -> &'static str {
+/// The label of a selection reason, one per `SelectionReason` variant (the
+/// payload of a parameterized reason is not part of it, so the label set stays
+/// bounded). A new variant cannot compile without one.
+pub(crate) fn selection_reason_label(reason: &SelectionReason) -> &'static str {
     match reason {
-        "no_workers_configured" => "no_workers_configured",
-        "all_workers_unreachable" => "all_workers_unreachable",
-        "all_circuits_open" => "all_circuits_open",
-        "all_workers_busy" => "all_workers_busy",
-        "all_workers_failed_preflight" => "all_workers_failed_preflight",
-        "all_workers_failed_convergence" => "all_workers_failed_convergence",
-        "no_matching_workers" => "no_matching_workers",
-        "no_workers_with_runtime" => "no_workers_with_runtime",
-        "selection_error" => "selection_error",
-        "daemon_unavailable" => "daemon_unavailable",
-        "dependency_preflight" => "dependency_preflight",
-        "remote_pipeline_failed" => "remote_pipeline_failed",
-        "confidence_below_threshold" => "confidence_below_threshold",
-        "force_local" => "force_local",
-        "allowlist_blocked" => "allowlist_blocked",
-        _ => "other",
+        SelectionReason::Success => "success",
+        SelectionReason::NoWorkersConfigured => "no_workers_configured",
+        SelectionReason::AllWorkersUnreachable => "all_workers_unreachable",
+        SelectionReason::AllCircuitsOpen => "all_circuits_open",
+        SelectionReason::AllWorkersBusy => "all_workers_busy",
+        SelectionReason::NoWorkersPassedHealth => "no_workers_passed_health",
+        SelectionReason::AllWorkersFailedPreflight => "all_workers_failed_preflight",
+        SelectionReason::SourceTopologyIncompatible => "source_topology_incompatible",
+        SelectionReason::AllWorkersFailedConvergence => "all_workers_failed_convergence",
+        SelectionReason::NoAdmissibleWorkers(_) => "no_admissible_workers",
+        SelectionReason::NoMatchingWorkers => "no_matching_workers",
+        SelectionReason::NoWorkersWithRuntime(_) => "no_workers_with_runtime",
+        SelectionReason::SelectionError(_) => "selection_error",
+        SelectionReason::AffinityPinned => "affinity_pinned",
+        SelectionReason::AffinityFallback => "affinity_fallback",
     }
 }
 
@@ -636,10 +684,18 @@ pub fn inc_reliability_error(service: &str, error_kind: &str) {
         .inc();
 }
 
-/// Increment a normalized local fallback reason counter.
-pub fn inc_local_fallback_reason(reason: &str) {
+/// Count a selection that left its build without a worker, labelled by its
+/// selection reason.
+pub fn inc_local_fallback_for_selection(reason: &SelectionReason) {
     LOCAL_FALLBACK_REASON_TOTAL
-        .with_label_values(&[normalize_fallback_reason_label(reason)])
+        .with_label_values(&[selection_reason_label(reason)])
+        .inc();
+}
+
+/// Count a queued build whose wait for a worker timed out.
+pub fn inc_local_fallback_queue_timeout() {
+    LOCAL_FALLBACK_REASON_TOTAL
+        .with_label_values(&["queue_timeout"])
         .inc();
 }
 
@@ -808,12 +864,29 @@ mod tests {
         info!("INPUT: Recording circuit breaker events for {}", worker_id);
 
         set_circuit_state(worker_id, 0); // closed
-        inc_circuit_failure(worker_id);
-        inc_circuit_failure(worker_id);
+        record_circuit_events(
+            worker_id,
+            CircuitEventCounts {
+                failures: 2,
+                ..CircuitEventCounts::default()
+            },
+        );
         set_circuit_state(worker_id, 2); // open
-        inc_circuit_trip(worker_id);
+        record_circuit_events(
+            worker_id,
+            CircuitEventCounts {
+                trips: 1,
+                ..CircuitEventCounts::default()
+            },
+        );
         set_circuit_state(worker_id, 0); // closed again
-        inc_circuit_recovery(worker_id);
+        record_circuit_events(
+            worker_id,
+            CircuitEventCounts {
+                recoveries: 1,
+                ..CircuitEventCounts::default()
+            },
+        );
 
         let state = CIRCUIT_STATE.with_label_values(&[worker_id]).get();
         let failures = CIRCUIT_FAILURES_TOTAL.with_label_values(&[worker_id]).get();
@@ -872,13 +945,16 @@ mod tests {
 
         info!("INPUT: Recording transfer events");
 
-        inc_transfer_bytes("upload", 1_000_000);
-        inc_transfer_files("upload", 50);
-        observe_transfer_duration("upload", 2.5);
+        // Releases in other tests add to the real upload and download series
+        // (bd-50j5k), so this exact check uses a label of its own.
+        let direction = "helper-test";
+        inc_transfer_bytes(direction, 1_000_000);
+        inc_transfer_files(direction, 50);
+        observe_transfer_duration(direction, 2.5);
         observe_compression_ratio(0.65);
 
-        let bytes = TRANSFER_BYTES_TOTAL.with_label_values(&["upload"]).get();
-        let files = TRANSFER_FILES_TOTAL.with_label_values(&["upload"]).get();
+        let bytes = TRANSFER_BYTES_TOTAL.with_label_values(&[direction]).get();
+        let files = TRANSFER_FILES_TOTAL.with_label_values(&[direction]).get();
 
         assert_eq!(bytes, 1_000_000.0);
         assert_eq!(files, 50.0);
@@ -898,15 +974,13 @@ mod tests {
         // DAEMON_REQUESTS_TOTAL is process-global and the API handlers increment real
         // endpoint labels ("select-worker", "status", ...) while other tests in this
         // binary run in parallel, so this test counts labels no handler uses.
+        // Socket connections are counted by the handler itself
+        // (api::tests::test_open_socket_connections_count_as_active).
         set_daemon_info("0.1.0-test");
-        inc_connections();
-        inc_connections();
         inc_requests("metric-helpers-test-select");
         inc_requests("metric-helpers-test-status");
-        dec_connections();
 
         let info_val = DAEMON_INFO.with_label_values(&["0.1.0-test"]).get();
-        let connections = DAEMON_CONNECTIONS_ACTIVE.get();
         let select_requests = DAEMON_REQUESTS_TOTAL
             .with_label_values(&["metric-helpers-test-select"])
             .get();
@@ -915,45 +989,15 @@ mod tests {
             .get();
 
         assert_eq!(info_val, 1.0);
-        assert_eq!(connections, 1.0); // 2 inc - 1 dec
         assert_eq!(select_requests, 1.0);
         assert_eq!(status_requests, 1.0);
 
         info!(
-            "VERIFY: Daemon info={}, connections={}, requests={}",
+            "VERIFY: Daemon info={}, requests={}",
             info_val,
-            connections,
             select_requests + status_requests
         );
         info!("TEST PASS: test_daemon_metric_helpers");
-    }
-
-    #[test]
-    fn test_classification_metric_helpers() {
-        let _guard = test_guard!();
-        setup_tracing();
-        info!("TEST START: test_classification_metric_helpers");
-
-        info!("INPUT: Recording classification decisions");
-
-        inc_build_classification(0, "reject");
-        inc_build_classification(1, "reject");
-        inc_build_classification(2, "pass");
-        inc_build_classification(3, "pass");
-        inc_build_classification(4, "intercept");
-
-        let tier0 = BUILD_CLASSIFICATION_TOTAL
-            .with_label_values(&["0", "reject"])
-            .get();
-        let tier4 = BUILD_CLASSIFICATION_TOTAL
-            .with_label_values(&["4", "intercept"])
-            .get();
-
-        assert_eq!(tier0, 1.0);
-        assert_eq!(tier4, 1.0);
-
-        info!("VERIFY: Classification metrics recorded for tiers 0-4");
-        info!("TEST PASS: test_classification_metric_helpers");
     }
 
     #[test]
@@ -989,21 +1033,29 @@ mod tests {
         let errors_before = RELIABILITY_ERRORS_TOTAL
             .with_label_values(&["other", "other"])
             .get();
-        let fallback_before = LOCAL_FALLBACK_REASON_TOTAL
-            .with_label_values(&["other"])
-            .get();
 
+        // Local fallback reasons are typed (selection reason or queue
+        // timeout), so no free-form string can reach that counter.
         inc_reliability_error("custom_service_name", "custom_error_kind");
-        inc_local_fallback_reason("custom_fallback_reason");
 
         let errors_after = RELIABILITY_ERRORS_TOTAL
             .with_label_values(&["other", "other"])
             .get();
-        let fallback_after = LOCAL_FALLBACK_REASON_TOTAL
-            .with_label_values(&["other"])
-            .get();
 
         assert!(errors_after > errors_before);
-        assert!(fallback_after > fallback_before);
+    }
+
+    /// bd-yh7eh: a queued build whose wait ran out was counted as "other".
+    #[test]
+    fn queue_timeouts_are_counted_under_their_own_reason() {
+        let _guard = test_guard!();
+        let counted = || {
+            LOCAL_FALLBACK_REASON_TOTAL
+                .with_label_values(&["queue_timeout"])
+                .get()
+        };
+        let before = counted();
+        inc_local_fallback_queue_timeout();
+        assert!(counted() >= before + 1.0);
     }
 }

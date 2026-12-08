@@ -7149,6 +7149,12 @@ html:not(.js) .tagged.rch {
 .cap-head {
   margin-bottom: 0.2rem;
 }
+/* Which rch build a capture came from; each tab names its own. */
+.cap-head .cap-from {
+  margin-top: 0.35rem;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
 .dt {
   display: grid;
   gap: 1rem;

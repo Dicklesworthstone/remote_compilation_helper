@@ -852,12 +852,8 @@ impl HealthMonitor {
             // timeout and aborted on the closed pipe (2026-10-15).
             if !worker.is_disabled().await {
                 tokio::spawn(async move {
-                    let _ = probe_worker_capabilities(
-                        &worker_clone,
-                        timeout,
-                        probe_pool.as_ref(),
-                    )
-                    .await;
+                    let _ = probe_worker_capabilities(&worker_clone, timeout, probe_pool.as_ref())
+                        .await;
                 });
             }
         } else if !was_down || previous_effective_status != effective_status {
@@ -2157,8 +2153,7 @@ mod tests {
             while mock::global_ssh_invocations_snapshot()
                 .iter()
                 .filter(|call| {
-                    call.worker_id == id
-                        && call.command.as_deref() == Some("echo health_check")
+                    call.worker_id == id && call.command.as_deref() == Some("echo health_check")
                 })
                 .count()
                 < 2
@@ -2231,7 +2226,10 @@ mod tests {
             let _ = handle.await;
         }
         drop(configuration);
-        assert!(first.is_ok(), "a locked peer cannot delay the initial probe");
+        assert!(
+            first.is_ok(),
+            "a locked peer cannot delay the initial probe"
+        );
         assert!(removed);
         assert!(reaped.is_ok(), "removed worker task must release its Arc");
         assert!(stopped.is_ok(), "a locked peer cannot delay shutdown");
