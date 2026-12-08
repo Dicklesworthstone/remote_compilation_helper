@@ -172,13 +172,31 @@ export function check(diag: Diagnose, caps: Capabilities, read: (path: string) =
   const hook = read("rch/src/hook.rs");
   if (!hook.includes("const EXIT_ARTIFACT_TRANSFER_FAILED: i32 = 102;") || !hook.includes("const EXIT_REMOTE_REQUIRED_REFUSED: i32 = 103;"))
     problems.push("rch/src/hook.rs no longer exits 102 when outputs don't come back and 103 for a refusal worth retrying");
+  // The table `rch capabilities` prints is `exit_code_capabilities()` in rch/src/main.rs: one `ExitCodeCapability` per
+  // code, the code a number or one of hook.rs's EXIT_* constants, each string a literal however rustfmt wraps it.
   const main = read("rch/src/main.rs");
+  const start = main.indexOf("fn exit_code_capabilities() -> Vec<ExitCodeCapability> {");
+  const table = new Map<number, { meaning: string; action: string }>();
+  if (start < 0) problems.push("rch/src/main.rs no longer has exit_code_capabilities()");
+  else {
+    const literal = (block: string, field: string) => block.match(new RegExp(`${field}:\\s*"((?:[^"\\\\]|\\\\.)*)"`))?.[1]?.replace(/\\(.)/g, "$1");
+    for (const block of main.slice(start, main.indexOf("\n}\n", start)).split("ExitCodeCapability {").slice(1)) {
+      const expr = block.match(/code:\s*([^,]+),/)?.[1]?.trim() ?? "";
+      const code = /^\d+$/.test(expr) ? Number(expr) : Number(hook.match(new RegExp(`const ${expr.replace(/^hook::/, "")}: i32 = (\\d+);`))?.[1]);
+      const meaning = literal(block, "meaning");
+      const action = literal(block, "agent_action");
+      if (Number.isNaN(code) || meaning === undefined || action === undefined) problems.push(`can't read rch capabilities' entry for ${expr || "an exit code"}`);
+      else table.set(code, { meaning, action });
+    }
+  }
   for (const x of caps.data.exit_codes) {
     if (x === CUT) continue;
-    const at = main.indexOf(`code: ${x.code},\n            meaning: "${x.meaning}".to_string(),`);
-    if (at < 0) problems.push(`rch capabilities no longer means "${x.meaning}" by exit ${x.code}`);
-    else if (!main.slice(at, at + 400).replace(/"\s*\n\s*\.to_string\(\)/, '".to_string()').replace(/agent_action:\s*\n\s*"/, 'agent_action: "').includes(`agent_action: "${x.agent_action}".to_string()`))
-      problems.push(`rch capabilities no longer tells an agent "${x.agent_action}" for exit ${x.code}`);
+    const real = table.get(x.code);
+    if (real?.meaning !== x.meaning) problems.push(`rch capabilities no longer means "${x.meaning}" by exit ${x.code}`);
+    else if (real.action !== x.agent_action) problems.push(`rch capabilities no longer tells an agent "${x.agent_action}" for exit ${x.code}`);
   }
+  // A capture that shows the whole table must show all of it.
+  if (!caps.data.exit_codes.includes(CUT))
+    for (const code of table.keys()) if (!caps.data.exit_codes.some((x) => x !== CUT && x.code === code)) problems.push(`rch capabilities now also lists exit ${code}`);
   return problems;
 }

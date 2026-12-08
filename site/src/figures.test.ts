@@ -417,11 +417,10 @@ describe("agents: the captured output, drawn", () => {
   });
   test("the capabilities capture: rch's own exit codes and what each tells an agent", () => {
     const rows = caps.data.exit_codes.filter((x) => x !== T.CUT);
-    expect(rows.map((x) => [x.code, x.meaning])).toEqual([
-      [0, "success"],
-      [1, "general error or degraded health"],
-      [2, "usage error or not ready health check"],
-    ]);
+    expect(rows.map((x) => x.code)).toEqual([0, 1, 2, 101, 102, 103]);
+    expect(rows[1]!.meaning).toBe("general error or degraded health");
+    expect(rows[4]!.meaning).toContain("did not come back (RCH-E309)");
+    expect(caps.data.exit_codes).not.toContain(T.CUT);
     // text() leaves a space where a tag was, so a full stop after a closing </code> is joined back up.
     const t = text(T.capabilities(caps)).replaceAll(" .", ".");
     // Backticked commands are set as code, so the text reads without the backticks.
@@ -436,10 +435,13 @@ describe("agents: the captured output, drawn", () => {
     renamed.data.placement.queue_policy = "queue_forever";
     const moved = structuredClone(caps);
     (moved.data.exit_codes[2] as { meaning: string }).meaning = "network trouble";
+    // A whole-table capture that drops a code rch still prints is caught too (103 here).
+    moved.data.exit_codes.pop();
     expect(T.check(renamed, moved, read)).toEqual([
       "rchd no longer writes the reason code slots.too_few",
       "placement.rs has no policy token queue_forever",
       'rch capabilities no longer means "network trouble" by exit 2',
+      "rch capabilities now also lists exit 103",
     ]);
   });
 });
