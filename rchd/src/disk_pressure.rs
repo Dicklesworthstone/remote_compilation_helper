@@ -2754,8 +2754,22 @@ mod tests {
         );
         worker.release_slots(1).await;
 
+        // A sub-percent PSI blip is not paging: ts1 reports avg60 0.01-0.02
+        // between all-zero samples with idle swap resident (bd-g7r56).
+        let mut blip = recovered.clone();
+        {
+            let psi = blip.telemetry.memory.psi.as_mut().unwrap();
+            psi.some_avg60 = 0.02;
+            psi.full_avg60 = 0.02;
+        }
+        let assessment = evaluate_pressure_policy(&caps, Some(&blip), &policy);
+        assert_eq!(assessment.state, PressureState::Warning, "PSI blip");
+        worker.set_pressure_assessment(assessment).await;
+        assert!(worker.reserve_slots(1).await, "PSI blip");
+        worker.release_slots(1).await;
+
         let mut stalled = recovered.clone();
-        stalled.telemetry.memory.psi.as_mut().unwrap().some_avg10 = 0.01;
+        stalled.telemetry.memory.psi.as_mut().unwrap().some_avg10 = 1.0;
         let mut dirty = recovered.clone();
         dirty.telemetry.memory.dirty_mb = 2048.0;
         dirty.telemetry.memory.pressure_score = 100.0;
