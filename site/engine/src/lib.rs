@@ -26,6 +26,30 @@ mod patterns;
 mod ssh_utils;
 
 #[cfg(feature = "classifier")]
+#[allow(dead_code, clippy::all)]
+#[path = "../../../rch-common/src/cargo_args.rs"]
+mod cargo_args;
+
+/// patterns.rs asks `crate::config::env` which Cargo profile variables are safe to pass along, and `env.rs` reads
+/// `super::source`. Only those two files of rch-common's config module are compiled (the rest reads files and the
+/// environment). They sit at the crate root, so `super::source` resolves, and `config::env` names the first; a
+/// `#[path]` inside an inline `mod config` would resolve under src/config/, a directory this crate doesn't have.
+#[cfg(feature = "classifier")]
+#[allow(dead_code, unused_imports, clippy::all)]
+#[path = "../../../rch-common/src/config/env.rs"]
+mod config_env;
+
+#[cfg(feature = "classifier")]
+#[allow(dead_code, unused_imports, clippy::all)]
+#[path = "../../../rch-common/src/config/source.rs"]
+mod source;
+
+#[cfg(feature = "classifier")]
+mod config {
+    pub(crate) use crate::config_env as env;
+}
+
+#[cfg(feature = "classifier")]
 mod classifier;
 
 /* ---------- hook.wasm (the classifier plus this) ---------- */
@@ -100,6 +124,22 @@ mod fleet_smoke_profile;
 #[allow(dead_code, unused_imports, clippy::all)]
 #[path = "../../../rch-common/src/process_identity.rs"]
 mod process_identity;
+
+/// job_identity.rs reaches two names from rch-common's types.rs, whose closure (tokio and ~40k lines) can't build
+/// for wasm32, in `source_sync_recovery_is_valid`, a recovery-recipe check that storm_control never calls. These
+/// stand-ins only satisfy the names: the type parses just the field that check reads, and the function panics, so
+/// if the simulator ever starts calling that check the page fails loudly instead of running a copy of rch's rule.
+#[cfg(feature = "storm")]
+#[derive(serde::Deserialize)]
+pub(crate) struct WorkerConfig {
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+#[cfg(feature = "storm")]
+pub(crate) fn declared_os(_tags: &[String]) -> Option<String> {
+    unreachable!("storm.wasm does not include rch-common's types.rs; job_identity's recovery check is not part of the storm")
+}
 
 #[cfg(feature = "storm")]
 mod storm;

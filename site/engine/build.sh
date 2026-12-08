@@ -4,7 +4,8 @@
 # rch's default transfer excludes skip dist/, and the tests import the engine on a worker too.)
 #
 # One package per Cargo feature, built one at a time (see Cargo.toml):
-#   classifier  rch-common/src/patterns.rs, ssh_utils.rs                  classify, keywords
+#   classifier  rch-common/src/patterns.rs, ssh_utils.rs, cargo_args.rs,  classify, keywords
+#               config/env.rs, config/source.rs
 #   hook        the classifier + rch-common/src/protocol.rs               classify, keywords, hook
 #   catalog     rch-common/src/errors/, incident.rs and what they call     explain, codes, categories
 #   rabs        rabs-key, rabs-protocol, rabs-cas/src/digest_set.rs       rabs_plan, rabs_key, rabs_why_miss
@@ -26,10 +27,12 @@ mkdir -p "$dist"
 # git on every site build, and stops when these sources have moved on).
 sources() {
   case "$1" in
-    classifier) echo rch-common/src/patterns.rs rch-common/src/ssh_utils.rs ;;
+    classifier) echo rch-common/src/patterns.rs rch-common/src/ssh_utils.rs rch-common/src/cargo_args.rs \
+      rch-common/src/config/env.rs rch-common/src/config/source.rs ;;
     # Not rch/src/hook.rs: the `hook` export follows a few of its functions but doesn't compile it, and site/src/facts.ts
     # guards those functions by their digest (HOOK_PATH_DIGEST), so the rest of hook.rs can change freely.
-    hook) echo rch-common/src/patterns.rs rch-common/src/ssh_utils.rs rch-common/src/protocol.rs ;;
+    hook) echo rch-common/src/patterns.rs rch-common/src/ssh_utils.rs rch-common/src/cargo_args.rs \
+      rch-common/src/config/env.rs rch-common/src/config/source.rs rch-common/src/protocol.rs ;;
     catalog) echo rch-common/src/errors rch-common/src/incident.rs rch-common/src/schema_versions.rs \
       rch-common/src/redaction.rs rch-common/src/util.rs ;;
     rabs) echo rabs-key rabs-protocol rabs-cas/src/digest_set.rs ;;

@@ -188,11 +188,12 @@ export const exits = {
 
 /* ---------- The engine's `hook` export follows run_hook/process_hook with the default config ---------- */
 // engine/src/hook.rs compiles protocol.rs and patterns.rs unchanged and follows the code between them: in rch/src/hook.rs
-// `fast_passthrough_allows` (the shortcut that must answer as the full path does), `run_hook` and `process_hook`, and in
-// rch/src/cache.rs `classify_hook_command` and `classify_cached_inner` (the trim the hook classifies after). Any change
-// to those functions stops the build until someone has checked engine/src/hook.rs against them and recorded their new
-// digest here.
-const HOOK_PATH_DIGEST = "a814dd218fa5f213";
+// `fast_passthrough_allows` (the shortcut that must answer as the full path does), `run_hook` and `process_hook`,
+// `hook_local_fallback` and `hook_requires_remote_build` (an inline RCH_REQUIRE_REMOTE turns a local run into a refusal;
+// the export answers "unmodelled" there), and in rch/src/cache.rs `classify_hook_command` and `classify_cached_inner`
+// (the trim the hook classifies after). Any change to those functions stops the build until someone has checked
+// engine/src/hook.rs against them and recorded their new digest here.
+const HOOK_PATH_DIGEST = "8c50ea45322be44c";
 {
   /** A top-level fn, from its signature to the closing brace at the start of a line. */
   const fn = (text: string, file: string, signature: string) => {
@@ -206,13 +207,15 @@ const HOOK_PATH_DIGEST = "a814dd218fa5f213";
     fn(hook, "rch/src/hook.rs", "fn fast_passthrough_allows(input: &str) -> bool {"),
     fn(hook, "rch/src/hook.rs", "pub async fn run_hook() -> anyhow::Result<()> {"),
     fn(hook, "rch/src/hook.rs", "async fn process_hook(input: HookInput) -> HookOutput {"),
+    fn(hook, "rch/src/hook.rs", "fn hook_requires_remote_build(command: &str) -> bool {"),
+    fn(hook, "rch/src/hook.rs", "fn hook_local_fallback(command: &str) -> HookOutput {"),
     fn(cache, "rch/src/cache.rs", "pub(crate) fn classify_hook_command<F>(command: &str, classify_fn: F) -> Classification"),
     fn(cache, "rch/src/cache.rs", "fn classify_cached_inner<F>(command: &str, classify_fn: F, hook_mode: bool) -> Classification"),
   ].join("\n");
   const digest = new Bun.CryptoHasher("sha256").update(followed).digest("hex").slice(0, 16);
   if (digest !== HOOK_PATH_DIGEST)
     throw new Error(
-      `facts: fast_passthrough_allows, run_hook or process_hook (rch/src/hook.rs) or classify_hook_command or classify_cached_inner (rch/src/cache.rs) changed. Check that site/engine/src/hook.rs still follows them (and rebuild it with \`bun run wasm\` if it changes), then set HOOK_PATH_DIGEST in site/src/facts.ts to "${digest}".`,
+      `facts: fast_passthrough_allows, run_hook, process_hook, hook_requires_remote_build or hook_local_fallback (rch/src/hook.rs) or classify_hook_command or classify_cached_inner (rch/src/cache.rs) changed. Check that site/engine/src/hook.rs still follows them (and rebuild it with \`bun run wasm\` if it changes), then set HOOK_PATH_DIGEST in site/src/facts.ts to "${digest}".`,
     );
 }
 // The default config the export assumes: enabled, neither force flag, and an allowlist that admits every command base.

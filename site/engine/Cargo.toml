@@ -23,8 +23,8 @@ path = "src/lib.rs"
 
 [features]
 default = ["classifier"]
-# classifier.wasm: rch-common/src/patterns.rs (+ ssh_utils.rs).
-classifier = ["dep:tracing", "dep:anyhow", "dep:shell-escape", "dep:shellexpand", "dep:shell-words"]
+# classifier.wasm: rch-common/src/patterns.rs (+ ssh_utils.rs, cargo_args.rs, config/{env,source}.rs).
+classifier = ["dep:tracing", "dep:anyhow", "dep:shell-escape", "dep:shellexpand", "dep:shell-words", "dep:thiserror", "dep:dirs"]
 # hook.wasm: the classifier plus rch-common/src/protocol.rs (its own package: the reply's JSON
 # parsing and rewriting would nearly double the classifier).
 hook = ["classifier"]
@@ -33,7 +33,7 @@ catalog = ["dep:regex", "dep:blake3"]
 # rabs.wasm: rabs-key's live dependency planner and action key, rabs-cas's object identity.
 rabs = ["dep:rabs-key", "dep:rabs-protocol", "dep:sha2", "dep:blake3"]
 # storm.wasm: rch-common/src/storm_control.rs, the deterministic multi-agent storm and its invariants.
-storm = ["dep:uuid"]
+storm = ["dep:uuid", "dep:anyhow", "dep:blake3"]
 
 [dependencies]
 serde = { version = "1.0.228", features = ["derive"] }
@@ -45,6 +45,10 @@ wasm-bindgen = "=0.2.128"
 # classifier. ssh_utils.rs uses these; versions as rch-common pins them.
 tracing = { version = "0.1.44", optional = true }
 anyhow = { version = "1.0.101", optional = true }
+# config/env.rs (patterns.rs reads its Cargo profile rules); the versions the RCH workspace pins. `dirs` is only
+# reached by env.rs's `~` expansion, which the page never calls (home_dir() is None on wasm32 anyway).
+thiserror = { version = "2.0.20", optional = true }
+dirs = { version = "7.0.0", optional = true }
 shell-escape = { version = "0.1.5", optional = true }
 shellexpand = { version = "3.1.1", optional = true }
 # patterns.rs calls shell_words::split; the version rch pins.

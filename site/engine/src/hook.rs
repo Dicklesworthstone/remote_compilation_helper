@@ -12,8 +12,9 @@ use wasm_bindgen::prelude::wasm_bindgen;
 struct HookReply<'a> {
     /// Exactly what `rch hook` writes to stdout: one JSON line, or "" (allow unchanged).
     stdout: String,
-    /// "allow" (stdout empty), "rewrite" (command replaced and approved) or
-    /// "rewrite-ask" (command replaced; the user's permission rules still decide).
+    /// "allow" (stdout empty), "rewrite" (command replaced and approved),
+    /// "rewrite-ask" (command replaced; the user's permission rules still decide) or
+    /// "unmodelled" (rch decides by a rule this page doesn't run; see `inline_require_remote`).
     outcome: &'static str,
     /// Lines the hook writes to stderr when `[output] visibility` is summary or verbose.
     stderr: Vec<String>,
@@ -58,6 +59,9 @@ pub fn hook(input: &str, confidence_threshold: f64) -> String {
     let command = &parsed.tool_input.command;
     // The hook classifies the trimmed command (rch/src/cache.rs, classify_hook_command).
     let classification = patterns::classify_command(command.trim());
+    if let Some(unmodelled) = inline_require_remote(command, &classification) {
+        return unmodelled;
+    }
 
     if !classification.is_compilation {
         if let Some(structure_reason) = patterns::declined_compilation_due_to_structure(command) {
@@ -89,6 +93,31 @@ pub fn hook(input: &str, confidence_threshold: f64) -> String {
     };
     let reason = format!("delegated to rch exec ({})", classification.reason);
     reply(input, output, stderr, reason, Some(&classification))
+}
+
+/// The environment variable rch/src/hook.rs reads as `RCH_REQUIRE_REMOTE_ENV`.
+const RCH_REQUIRE_REMOTE: &str = "RCH_REQUIRE_REMOTE";
+
+/// Wherever the default path would let a command (or a compound command's segment) run locally, rch first asks
+/// `hook_requires_remote_build`: a build segment that sets `RCH_REQUIRE_REMOTE` inline gets `hook_local_fallback`'s
+/// refusal (RCH-E301) instead. That rule parses the command with rch-common/src/toolchain.rs, which needs types.rs and
+/// doesn't build for wasm32, so for any command naming the variable the page doesn't answer rather than guess: the
+/// reply says so, with outcome "unmodelled".
+fn inline_require_remote(command: &str, classification: &patterns::Classification) -> Option<String> {
+    if !command.contains(RCH_REQUIRE_REMOTE) {
+        return None;
+    }
+    let reason = format!("sets {RCH_REQUIRE_REMOTE} inline, which rch answers by a rule this page doesn't run");
+    Some(
+        serde_json::to_string(&HookReply {
+            stdout: String::new(),
+            outcome: "unmodelled",
+            stderr: Vec::new(),
+            reason,
+            classification: Some(classification),
+        })
+        .unwrap_or_else(|_| String::from("null")),
+    )
 }
 
 /// Serialize one hook decision the way `run_hook` writes it, plus the page's annotations.

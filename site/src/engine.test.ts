@@ -56,6 +56,15 @@ describe("hook: what Claude Code receives", () => {
   test("a build the shell structure keeps local says so on stderr", () => {
     expect(reply(event("cargo build | xargs echo")).stderr).toEqual(["[RCH] local (piped command)"]);
   });
+  test("an inline RCH_REQUIRE_REMOTE is answered as outside the page, never as a local run", () => {
+    // rch refuses a local run of such a build (hook_local_fallback, RCH-E301) by a rule the engine can't compile.
+    for (const command of ["RCH_REQUIRE_REMOTE=1 cargo build | tail", "RCH_REQUIRE_REMOTE=1 cargo test", "cargo fmt && RCH_REQUIRE_REMOTE=1 cargo build"]) {
+      const r = reply(event(command));
+      expect(r).toMatchObject({ outcome: "unmodelled", stdout: "" });
+      expect(XH.verdict(command, r, "")).toContain("Not modelled here");
+      expect(XH.verdict(command, r, "")).not.toContain("Runs locally");
+    }
+  });
   test("the page's rewrite model agrees with the real reply", () => {
     // Spaces around a command survive the rewrite, as in the real reply: `rch exec --   cargo build  `.
     for (const cmd of ["cargo test --workspace", "cd crates/api && cargo clippy -- -D warnings", 'bash -c "cargo check"', "git status", "go build ./cmd/app", "  cargo build  "]) {

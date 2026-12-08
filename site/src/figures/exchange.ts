@@ -11,7 +11,8 @@ import init, { hook } from "../../engine/pkg/hook.js";
 export interface Reply {
   /** Exactly what `rch hook` prints: one JSON line, or "" to let the command run as typed. */
   stdout: string;
-  outcome: "allow" | "rewrite" | "rewrite-ask";
+  /** "unmodelled": the command sets RCH_REQUIRE_REMOTE inline, which rch decides by a rule the page doesn't run. */
+  outcome: "allow" | "rewrite" | "rewrite-ask" | "unmodelled";
   stderr: string[];
   reason: string;
   classification: { is_compilation: boolean; confidence: number; kind: string | null; reason: string } | null;
@@ -280,6 +281,8 @@ export function stdout(command: string, r: Reply) {
     });
     const bytes = new TextEncoder().encode(`${r.stdout}\n`).length;
     body = `<pre class="xj"><code>${draw(ls)}</code></pre><div class="xh-raw"><p class="micro">The line as printed · ${bytes} bytes</p><pre tabindex="0"><code>${esc(r.stdout)}</code></pre></div>`;
+  } else if (r.outcome === "unmodelled") {
+    body = `<div class="xh-empty"><p class="xh-nothing">Not shown.</p><p>${esc(`With ${"RCH_REQUIRE_REMOTE"} set in the command, rch answers by a rule this page doesn't run. Remove it to see the default answer.`)}</p></div>`;
   } else {
     body = `<div class="xh-empty"><p class="xh-nothing">Nothing.</p><p>An empty stdout lets the command run exactly as the agent typed it.</p></div>`;
   }
@@ -291,7 +294,8 @@ export function stdout(command: string, r: Reply) {
 
 /** The verdict and the command Claude Code ends up running. */
 export function verdict(command: string, r: Reply, why: string) {
-  const sent = r.outcome !== "allow";
+  const sent = r.outcome === "rewrite" || r.outcome === "rewrite-ask";
+  const unmodelled = r.outcome === "unmodelled";
   const after = runs(command, r);
   const c = r.classification;
   const decision =
@@ -299,14 +303,16 @@ export function verdict(command: string, r: Reply, why: string) {
       ? `<code class="xh-chip ok">"permissionDecision": "allow"</code>`
       : r.outcome === "rewrite-ask"
         ? `<code class="xh-chip ask">no permissionDecision</code>`
-        : `<code class="xh-chip">stdout empty</code>`;
+        : unmodelled
+          ? `<code class="xh-chip">RCH_REQUIRE_REMOTE</code>`
+          : `<code class="xh-chip">stdout empty</code>`;
   const kind = c?.is_compilation ? `<code class="xh-chip kind">${esc(c.kind ?? "")} · ${c.confidence.toFixed(2)}</code>` : "";
   const diff = sent
     ? `<p class="xh-was"><span aria-hidden="true">−</span><code>${shell(command)}</code><span class="sr">before</span></p><p class="xh-now"><span aria-hidden="true">+</span><code>${insertions(command, after)
         .map(([t, ins]) => (ins ? `<ins>${esc(t)}</ins>` : shell(t)))
         .join("")}</code><span class="sr">after</span></p>`
-    : `<p class="xh-same"><code>${shell(command) || "&nbsp;"}</code><span>as typed</span></p>`;
-  return `<div class="xh-verdict ${sent ? "is-sent" : "is-local"}"><p class="xh-word">${sent ? "Sent to a worker" : "Runs locally"}</p><p class="xh-chips">${decision}${kind}<span class="xh-reason">${esc(r.reason)}</span></p>${why ? `<p class="xh-why">${inline(why)}</p>` : ""}</div>
+    : `<p class="xh-same"><code>${shell(command) || "&nbsp;"}</code><span>${unmodelled ? "not shown" : "as typed"}</span></p>`;
+  return `<div class="xh-verdict ${sent ? "is-sent" : "is-local"}"><p class="xh-word">${sent ? "Sent to a worker" : unmodelled ? "Not modelled here" : "Runs locally"}</p><p class="xh-chips">${decision}${kind}<span class="xh-reason">${esc(r.reason)}</span></p>${why ? `<p class="xh-why">${inline(why)}</p>` : ""}</div>
 <div class="xh-runs"><p class="micro">Claude Code runs</p>${diff}</div>`;
 }
 
@@ -318,7 +324,11 @@ const took = (us: number): [string, string] =>
   us < 9.95 ? [us.toFixed(1), "µs"] : us < 999.5 ? [String(Math.round(us)), "µs"] : [(us / 1000).toFixed(us < 9950 ? 1 : 0), "ms"];
 
 export const said = (r: Reply, command: string) =>
-  r.outcome === "allow" ? `Runs locally as typed: ${r.reason}.` : `Sent to a worker${r.outcome === "rewrite-ask" ? ", your permission rules decide" : ", approved"}: ${runs(command, r)}.`;
+  r.outcome === "unmodelled"
+    ? `Not modelled here: the command ${r.reason}.`
+    : r.outcome === "allow"
+      ? `Runs locally as typed: ${r.reason}.`
+      : `Sent to a worker${r.outcome === "rewrite-ask" ? ", your permission rules decide" : ", approved"}: ${runs(command, r)}.`;
 
 /* ---------- In the page ---------- */
 export default async function mount(root: HTMLElement) {
