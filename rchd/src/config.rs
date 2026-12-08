@@ -79,9 +79,10 @@ pub struct DaemonConfig {
 /// Configuration for build queueing when all workers are busy.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueueConfig {
-    /// Queue builds when all workers are busy instead of failing open to local.
-    /// When false (default), builds fall back to local execution immediately.
-    /// When true, builds wait in queue for an available worker.
+    /// Parsed for compatibility but not read: rchd always queues a build when
+    /// every worker is busy, up to `max_depth` builds for `timeout_secs` each,
+    /// and only then falls back to local (or refuses where remote is required).
+    /// Setting it to false does not turn queueing off.
     #[serde(default)]
     pub enabled: bool,
 

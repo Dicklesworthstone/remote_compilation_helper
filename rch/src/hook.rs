@@ -108,7 +108,7 @@ const EXIT_BUILD_ERROR: i32 = 1;
 
 /// Exit code for cargo test when tests ran but some failed.
 #[allow(dead_code)] // Used in run_exec
-const EXIT_TEST_FAILURES: i32 = 101;
+pub(crate) const EXIT_TEST_FAILURES: i32 = 101;
 
 /// Minimum exit code indicating the process was killed by a signal.
 /// Exit code = 128 + signal number (e.g., 137 = 128 + 9 = SIGKILL).
@@ -122,7 +122,7 @@ const EXIT_SIGNAL_BASE: i32 = 128;
 /// code rather than the remote command's exit 0 — re-running locally is the right
 /// recovery, exactly like the AGENTS.md "Build failed (remote compilation)" case.
 /// Pairs with the `RCH-E309 BuildArtifactMissing` diagnostic on stderr.
-const EXIT_ARTIFACT_TRANSFER_FAILED: i32 = 102;
+pub(crate) const EXIT_ARTIFACT_TRANSFER_FAILED: i32 = 102;
 
 /// Exit code for a fail-closed refusal that is *retryable* — the build did not run
 /// because no worker could be assigned right now (all slots busy) or the daemon was
@@ -131,7 +131,7 @@ const EXIT_ARTIFACT_TRANSFER_FAILED: i32 = 102;
 /// treating a transient refusal as a real failure (rch#31). Refusals that are
 /// *permanent* for the current invocation (a non-compilation command, unreadable
 /// config) keep [`EXIT_BUILD_ERROR`].
-const EXIT_REMOTE_REQUIRED_REFUSED: i32 = 103;
+pub(crate) const EXIT_REMOTE_REQUIRED_REFUSED: i32 = 103;
 
 const RCH_REQUIRE_REMOTE_ENV: &str = "RCH_REQUIRE_REMOTE";
 
