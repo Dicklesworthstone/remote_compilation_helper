@@ -643,6 +643,310 @@ fn windows_artifact_inventory_script(remote_path: &str) -> String {
     )
 }
 
+/// What an upload compares at one selected Windows source path: the SHA-256
+/// of the bytes read through it, or the presence of a directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WindowsSourceState {
+    Bytes(String),
+    Directory,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowsSourceKind {
+    File,
+    Symlink,
+    Directory,
+}
+
+/// One entry of a Windows source upload. `state` is `None` for a link that
+/// does not resolve to a regular file: the dispatcher cannot compare it, so
+/// it is always sent, as every entry was before bd-cq4h0.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WindowsSourceEntry {
+    path: String,
+    kind: WindowsSourceKind,
+    state: Option<WindowsSourceState>,
+}
+
+/// Where [`TransferPipeline::windows_source_update`] runs its two worker
+/// steps. Tests drive the same selection, digest script, comparison and
+/// extraction argv against a local tree.
+#[derive(Clone, Copy)]
+enum WindowsSourceReceiver<'a> {
+    Worker(&'a WorkerConfig),
+    #[cfg(test)]
+    Local,
+}
+
+fn sha256_file_hex(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file =
+        std::fs::File::open(path).with_context(|| format!("open {} to hash", path.display()))?;
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0_u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .with_context(|| format!("hash {}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hash.update(&buffer[..read]);
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut digest = String::with_capacity(64);
+    for byte in hash.finalize().iter().copied() {
+        digest.push(char::from(HEX[usize::from(byte >> 4)]));
+        digest.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    Ok(digest)
+}
+
+/// Hash every selected regular file, and every link that resolves to one, as
+/// the worker's `sha256sum` will report it: a worker reads a link's target
+/// bytes, whichever form its tar gave the link. Directories get an entry only
+/// when nothing selected lies beneath them; tar creates the others while it
+/// writes their members. An include-only selection never admits links.
+fn hash_windows_source_entries(
+    root: &Path,
+    paths: Vec<PathBuf>,
+    directories: Vec<PathBuf>,
+    allow_links: bool,
+) -> Result<Vec<WindowsSourceEntry>> {
+    let utf8 = |path: &Path| {
+        path.to_str()
+            .map(str::to_owned)
+            .context("selected Windows source path is not UTF-8")
+    };
+    let mut parents = BTreeSet::new();
+    for path in paths.iter().chain(&directories) {
+        let mut ancestor = path.parent();
+        // An ancestor already recorded had its own ancestors recorded too.
+        while let Some(parent) = ancestor.filter(|parent| !parent.as_os_str().is_empty()) {
+            if !parents.insert(parent.to_path_buf()) {
+                break;
+            }
+            ancestor = parent.parent();
+        }
+    }
+    let mut entries = Vec::with_capacity(paths.len());
+    for relative in &paths {
+        let path = root.join(relative);
+        let metadata = std::fs::symlink_metadata(&path)
+            .with_context(|| format!("stat selected source {}", relative.display()))?;
+        let (kind, state) = if metadata.is_file() {
+            let digest = sha256_file_hex(&path)?;
+            (
+                WindowsSourceKind::File,
+                Some(WindowsSourceState::Bytes(digest)),
+            )
+        } else if allow_links && metadata.is_symlink() {
+            let state = match std::fs::metadata(&path) {
+                Ok(target) if target.is_file() => {
+                    Some(WindowsSourceState::Bytes(sha256_file_hex(&path)?))
+                }
+                _ => None,
+            };
+            (WindowsSourceKind::Symlink, state)
+        } else {
+            anyhow::bail!(
+                "selected source is no longer a regular file: {}",
+                relative.display()
+            );
+        };
+        entries.push(WindowsSourceEntry {
+            path: utf8(relative)?,
+            kind,
+            state,
+        });
+    }
+    for directory in directories {
+        if !parents.contains(&directory) {
+            entries.push(WindowsSourceEntry {
+                path: utf8(&directory)?,
+                kind: WindowsSourceKind::Directory,
+                state: Some(WindowsSourceState::Directory),
+            });
+        }
+    }
+    entries.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(entries)
+}
+
+/// One worker shell reports what it already holds at each comparable entry:
+/// a record for each directory present, then coreutils `sha256sum` digests in
+/// binary mode with NUL-ended records (so names are never escaped), batched
+/// by one `xargs` rather than a process per file. An absent entry produces no
+/// record. Git for Windows supplies these tools beside the POSIX shell and
+/// GNU tar the transport already requires. The root is created first, as the
+/// full-tree upload did.
+fn windows_source_digest_script(remote_path: &str, entries: &[WindowsSourceEntry]) -> String {
+    let mut script = format!(
+        "set -eu\nmkdir -p {root}\ncd {root}\n\
+         d() {{ if [ -d \"$1\" ]; then printf 'directory *%s\\0' \"$1\"; fi; }}\n\
+         f() {{ if [ -f \"$1\" ]; then printf '%s\\0' \"$1\"; fi; }}\n",
+        root = escape(Cow::Owned(remote_path.replace('\\', "/")))
+    );
+    let name = |entry: &WindowsSourceEntry| escape(Cow::Owned(format!("./{}", entry.path)));
+    for entry in entries {
+        if entry.state == Some(WindowsSourceState::Directory) {
+            script.push_str(&format!("d {}\n", name(entry)));
+        }
+    }
+    script.push_str("{\n:\n");
+    for entry in entries {
+        if matches!(entry.state, Some(WindowsSourceState::Bytes(_))) {
+            script.push_str(&format!("f {}\n", name(entry)));
+        }
+    }
+    script.push_str("} | xargs -0 -r sha256sum --binary --zero --\n");
+    script
+}
+
+/// Parse the digest script's records: `directory` or 64 lowercase hex digits,
+/// then ` *./` and the name exactly as the script asked for it.
+fn parse_windows_source_states(output: &[u8]) -> Result<BTreeMap<String, WindowsSourceState>> {
+    let output = std::str::from_utf8(output).context("worker source digests are not UTF-8")?;
+    anyhow::ensure!(
+        output.is_empty() || output.ends_with('\0'),
+        "worker source digests ended in an incomplete record"
+    );
+    let mut states = BTreeMap::new();
+    for record in output.split_terminator('\0') {
+        let (state, name) = record
+            .split_once(" *./")
+            .with_context(|| format!("unexpected worker source digest record {record:?}"))?;
+        let state = if state == "directory" {
+            WindowsSourceState::Directory
+        } else if state.len() == 64
+            && state
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            WindowsSourceState::Bytes(state.to_owned())
+        } else {
+            anyhow::bail!("unexpected worker source digest record {record:?}");
+        };
+        anyhow::ensure!(
+            !name.is_empty() && states.insert(name.to_owned(), state).is_none(),
+            "duplicate or empty worker source digest record for {name:?}"
+        );
+    }
+    Ok(states)
+}
+
+/// Entries the worker does not already hold byte for byte (bd-cq4h0). Those
+/// it holds are not sent, so they keep the mtime a build already judged.
+/// Rewriting one, even with equal bytes, would also put its dispatcher mtime
+/// back over the fresh one an earlier upload gave it when its bytes changed.
+fn windows_source_changes(
+    entries: Vec<WindowsSourceEntry>,
+    worker: &BTreeMap<String, WindowsSourceState>,
+) -> Vec<WindowsSourceEntry> {
+    entries
+        .into_iter()
+        .filter(|entry| entry.state.is_none() || entry.state.as_ref() != worker.get(&entry.path))
+        .collect()
+}
+
+/// Archive the entries to send. Their archived mtimes are not used: the
+/// worker extracts them with `-m`. Returns the archive and its non-directory
+/// member count.
+fn write_windows_source_archive(
+    root: &Path,
+    entries: &[WindowsSourceEntry],
+) -> Result<(tempfile::NamedTempFile, u32)> {
+    let mut archive = tempfile::Builder::new()
+        .prefix("rch-windows-source-")
+        .suffix(".tar")
+        .tempfile()
+        .context("create Windows source archive")?;
+    let mut files = 0_u32;
+    let mut builder = tar::Builder::new(archive.as_file_mut());
+    builder.follow_symlinks(false);
+    for entry in entries {
+        let path = root.join(&entry.path);
+        match entry.kind {
+            WindowsSourceKind::File => {
+                let not_regular = || {
+                    anyhow::anyhow!(
+                        "selected source is no longer a regular file: {}",
+                        entry.path
+                    )
+                };
+                if !std::fs::symlink_metadata(&path)?.is_file() {
+                    return Err(not_regular());
+                }
+                let mut file = std::fs::File::open(&path)?;
+                if !file.metadata()?.is_file() {
+                    return Err(not_regular());
+                }
+                // append_file never recurses and preserves the exact relative
+                // name, including spaces and literal glob characters.
+                builder.append_file(&entry.path, &mut file)?;
+            }
+            WindowsSourceKind::Symlink => builder.append_path_with_name(&path, &entry.path)?,
+            WindowsSourceKind::Directory => builder.append_dir(&entry.path, &path)?,
+        }
+        if entry.kind != WindowsSourceKind::Directory {
+            files = files
+                .checked_add(1)
+                .context("Windows source archive exceeds file-count limit")?;
+        }
+    }
+    builder.finish().context("finish Windows source archive")?;
+    drop(builder);
+    Ok((archive, files))
+}
+
+/// Worker argv that unpacks a source archive from stdin into `destination`.
+/// `restamp` adds `-m` (GNU tar's `--touch`, and bsdtar's flag too): members
+/// are written at the worker's current time instead of their archived
+/// dispatcher mtimes, so a changed file lands newer than any build output
+/// already on the worker, as bd-4ct7g's `--no-times` does for rsync. An
+/// existing directory keeps its mtime.
+fn windows_archive_extract_args(destination: &str, restamp: bool) -> Vec<&str> {
+    let mut args = vec!["tar", "xf", "-"];
+    if restamp {
+        args.push("-m");
+    }
+    args.extend(["-C", destination]);
+    args
+}
+
+/// Test transport for [`WindowsSourceReceiver::Local`]: run `argv` here with
+/// `input` on stdin and return its stdout.
+#[cfg(test)]
+async fn run_local_windows_receiver(argv: &[&str], input: Vec<u8>) -> Result<Vec<u8>> {
+    let mut command = Command::new(argv[0]);
+    command
+        .args(&argv[1..])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = command.spawn().with_context(|| format!("spawn {argv:?}"))?;
+    let mut stdin = child.stdin.take().context("local receiver stdin")?;
+    let (written, output) = tokio::join!(
+        async move {
+            let written = stdin.write_all(&input).await;
+            drop(stdin);
+            written
+        },
+        child.wait_with_output(),
+    );
+    let output = output.with_context(|| format!("wait for {argv:?}"))?;
+    anyhow::ensure!(
+        output.status.success(),
+        "{argv:?} failed ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    written.with_context(|| format!("write stdin of {argv:?}"))?;
+    Ok(output.stdout)
+}
+
 struct WindowsArtifactReader<R> {
     reader: R,
     remaining: u64,
@@ -8298,9 +8602,10 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         Ok(format!("\"{normalized}\""))
     }
 
-    /// Send an already materialized archive. Both the immutable Git base and
-    /// the selected overlay use this transport; neither sends the working tree
-    /// recursively or invokes rsync on a Windows drive-letter destination.
+    /// Send the immutable Git base of a fresh clean-overlay root. Its members
+    /// keep their archived times: nothing on the worker predates them. Never
+    /// sends the working tree recursively or invokes rsync on a Windows
+    /// drive-letter destination.
     async fn upload_windows_archive(
         &self,
         worker: &WorkerConfig,
@@ -8317,10 +8622,24 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
             None,
         )
         .await?;
+        self.extract_windows_archive(worker, archive_path, &destination, false)
+            .await
+    }
+
+    /// Stream an archive into an existing root on the worker. `destination`
+    /// comes from [`Self::windows_archive_destination`].
+    async fn extract_windows_archive(
+        &self,
+        worker: &WorkerConfig,
+        archive_path: &Path,
+        destination: &str,
+        restamp: bool,
+    ) -> Result<u64> {
         let mut archive = tokio::fs::File::open(archive_path)
             .await
             .context("open Windows source archive")?;
-        let mut ssh = self.worker_ssh_command(worker, &["tar", "xf", "-", "-C", &destination]);
+        let mut ssh =
+            self.worker_ssh_command(worker, &windows_archive_extract_args(destination, restamp));
         ssh.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -8347,142 +8666,120 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         copied.context("stream Windows source archive")
     }
 
-    async fn selected_source_archive(&self) -> Result<(tempfile::NamedTempFile, u32)> {
-        let paths = self.enumerate_source_upload_files().await?;
-        let files_transferred = u32::try_from(paths.len())
-            .context("selected source archive exceeds file-count limit")?;
-        let project_root = self.project_root.clone();
+    /// Select Windows source entries with the rsync filters POSIX uploads use
+    /// (tar must not interpret rsync patterns) and hash each comparable one.
+    /// An include-only selection keeps its regular-file gate; the full tree
+    /// also carries links and empty directories, as its recursive tar did.
+    async fn windows_source_entries(&self) -> Result<Vec<WindowsSourceEntry>> {
+        let allow_links = self.sync_include_patterns.is_none();
+        let (paths, directories) = if allow_links {
+            self.enumerate_source_upload_selection(true, false).await?
+        } else {
+            (self.enumerate_source_upload_files().await?, Vec::new())
+        };
+        let root = self.project_root.clone();
         tokio::task::spawn_blocking(move || {
-            let mut archive = tempfile::Builder::new()
-                .prefix("rch-selected-overlay-")
-                .suffix(".tar")
-                .tempfile()
-                .context("create selected source archive")?;
-            let mut builder = tar::Builder::new(archive.as_file_mut());
-            for relative in &paths {
-                let path = project_root.join(relative);
-                if !std::fs::symlink_metadata(&path)?.is_file() {
-                    anyhow::bail!(
-                        "selected source is no longer a regular file: {}",
-                        relative.display()
-                    );
-                }
-                let mut file = std::fs::File::open(&path)?;
-                if !file.metadata()?.is_file() {
-                    anyhow::bail!(
-                        "selected source is no longer a regular file: {}",
-                        relative.display()
-                    );
-                }
-                // append_file never recurses and preserves the exact relative
-                // name, including spaces and literal glob characters.
-                builder.append_file(relative, &mut file)?;
-            }
-            builder.finish().context("finish selected source archive")?;
-            drop(builder);
-            Ok((archive, files_transferred))
+            hash_windows_source_entries(&root, paths, directories, allow_links)
         })
         .await
-        .context("join selected source archive writer")?
+        .context("join Windows source hashing")?
     }
 
-    /// Windows source sync: create the remote dir, then `tar czf -` the project
-    /// locally (honouring excludes) and pipe it into `tar xzf -` on the worker.
-    /// Native `tar` on both ends — no rsync, no `C:`-colon path ambiguity.
+    /// Every selected entry, archived as a first upload into an empty root
+    /// sends it.
+    #[cfg(test)]
+    async fn selected_source_archive(&self) -> Result<(tempfile::NamedTempFile, u32)> {
+        let entries = self.windows_source_entries().await?;
+        let root = self.project_root.clone();
+        tokio::task::spawn_blocking(move || write_windows_source_archive(&root, &entries))
+            .await
+            .context("join selected source archive writer")?
+    }
+
+    /// Windows source sync. The worker has no rsync, so the upload compares
+    /// bytes the way `rsync --checksum --no-times` does (bd-4ct7g, bd-x6v60):
+    /// it hashes the selected tree locally, asks the worker for the digests of
+    /// its copies in one shell, and sends a tar of only the entries that
+    /// differ, which the worker extracts with `-m`.
+    ///
+    /// The full-tree `tar czf - . | tar xzf -` this replaces rewrote every file
+    /// with its dispatcher mtime (bd-cq4h0). An edit saved while a build of the
+    /// previous bytes was compiling landed older than that build's outputs in
+    /// the mirror's persistent target, and the next build reused the stale
+    /// output. Restamping every member instead would rebuild everything on
+    /// every upload, and rewriting unchanged files at all would put an old
+    /// mtime back over the fresh one an earlier upload gave a changed file. So
+    /// files whose bytes match are never rewritten. No worker file is removed,
+    /// as before.
     async fn sync_to_remote_windows(
         &self,
         worker: &WorkerConfig,
         remote_path: &str,
-        excludes: &[String],
     ) -> Result<SyncResult> {
-        let start = std::time::Instant::now();
         info!(
             "Syncing (windows/tar) {} -> {} on {}",
             self.project_root.display(),
             remote_path,
             worker.id
         );
+        self.windows_source_update(WindowsSourceReceiver::Worker(worker), remote_path)
+            .await
+    }
 
-        if self.sync_include_patterns.is_some() {
-            let (archive, files_transferred) = self.selected_source_archive().await?;
-            let bytes_transferred = self
-                .upload_windows_archive(worker, archive.path(), remote_path)
-                .await?;
+    async fn windows_source_update(
+        &self,
+        receiver: WindowsSourceReceiver<'_>,
+        remote_path: &str,
+    ) -> Result<SyncResult> {
+        let start = std::time::Instant::now();
+        let elapsed = || u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let entries = self.windows_source_entries().await?;
+        let script = windows_source_digest_script(remote_path, &entries);
+        let digests = match receiver {
+            WindowsSourceReceiver::Worker(worker) => {
+                // Refuse an unsafe destination before writing on the worker.
+                Self::windows_archive_destination(remote_path)?;
+                self.run_remote_sh_capture(worker, &script, None)
+                    .await?
+                    .stdout
+            }
+            #[cfg(test)]
+            WindowsSourceReceiver::Local => {
+                run_local_windows_receiver(&["sh", "-s"], script.into_bytes()).await?
+            }
+        };
+        let changed = windows_source_changes(entries, &parse_windows_source_states(&digests)?);
+        if changed.is_empty() {
             return Ok(SyncResult {
-                bytes_transferred,
-                files_transferred,
-                duration_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+                bytes_transferred: 0,
+                files_transferred: 0,
+                duration_ms: elapsed(),
             });
         }
-
-        // 1. Ensure the remote dir exists. `mkdir -p` under Git's sh accepts the
-        //    C:/ form. Escape defensively even though our paths have no metachars.
-        self.run_remote_sh(
-            worker,
-            &format!("mkdir -p {}", escape(Cow::from(remote_path))),
-            None,
-        )
-        .await?;
-
-        // 2. local `tar c` | remote `tar x`.
-        let mut tar = Command::new("tar");
-        tar.arg("czf").arg("-").arg("-C").arg(&self.project_root);
-        for ex in excludes {
-            tar.arg(format!("--exclude={ex}"));
-        }
-        tar.arg(".");
-        tar.stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-
-        let mut ssh = self.worker_ssh_command(worker, &["tar", "xzf", "-", "-C", remote_path]);
-        ssh.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let mut tar_child = tar.spawn().context("spawn local tar (windows sync)")?;
-        let mut ssh_child = ssh.spawn().context("spawn ssh tar x (windows sync)")?;
-        let mut tar_out = tar_child.stdout.take().context("local tar stdout")?;
-        let mut tar_err = tar_child.stderr.take();
-        let mut ssh_in = ssh_child.stdin.take().context("ssh stdin")?;
-        let pump = tokio::spawn(async move {
-            let _ = tokio::io::copy(&mut tar_out, &mut ssh_in).await;
-            drop(ssh_in);
-        });
-        // Drain the local tar's stderr concurrently. `ssh_child.wait_with_output`
-        // blocks until the remote extract finishes; if a chatty tar (many
-        // per-file warnings) fills its undrained stderr pipe in the meantime it
-        // stops writing stdout, the pump starves the ssh stdin, and the whole
-        // transfer deadlocks. We only need the exit status, so discard the text.
-        let tar_err_drain = tokio::spawn(async move {
-            if let Some(err) = tar_err.as_mut() {
-                let _ = tokio::io::copy(err, &mut tokio::io::sink()).await;
+        let root = self.project_root.clone();
+        let (archive, files_transferred) =
+            tokio::task::spawn_blocking(move || write_windows_source_archive(&root, &changed))
+                .await
+                .context("join Windows source archive writer")??;
+        let bytes_transferred = match receiver {
+            WindowsSourceReceiver::Worker(worker) => {
+                let destination = Self::windows_archive_destination(remote_path)?;
+                self.extract_windows_archive(worker, archive.path(), &destination, true)
+                    .await?
             }
-        });
-        let ssh_out = ssh_child
-            .wait_with_output()
-            .await
-            .context("ssh tar x wait")?;
-        let tar_status = tar_child.wait().await.context("local tar wait")?;
-        let _ = pump.await;
-        let _ = tar_err_drain.await;
-
-        if !tar_status.success() {
-            return Err(anyhow::anyhow!("local tar failed during windows sync"));
-        }
-        if !ssh_out.status.success() {
-            return Err(anyhow::anyhow!(
-                "remote tar extract failed (exit {:?}): {}",
-                ssh_out.status.code(),
-                String::from_utf8_lossy(&ssh_out.stderr)
-            ));
-        }
+            #[cfg(test)]
+            WindowsSourceReceiver::Local => {
+                let bytes = tokio::fs::read(archive.path()).await?;
+                let length = u64::try_from(bytes.len())?;
+                run_local_windows_receiver(&windows_archive_extract_args(remote_path, true), bytes)
+                    .await?;
+                length
+            }
+        };
         Ok(SyncResult {
-            // tar does not report per-file byte/count stats the way rsync does;
-            // these are used only for logging, so 0 is acceptable here.
-            bytes_transferred: 0,
-            files_transferred: 0,
-            duration_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+            bytes_transferred,
+            files_transferred,
+            duration_ms: elapsed(),
         })
     }
 
@@ -8658,7 +8955,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
             let timeout = self.ssh_options.command_timeout;
             return match tokio::time::timeout(
                 timeout,
-                self.sync_to_remote_windows(worker, &remote_path, &effective_excludes),
+                self.sync_to_remote_windows(worker, &remote_path),
             )
             .await
             {
@@ -28726,6 +29023,215 @@ exec /usr/bin/rsync "$@" -e "sh -c 'if [ \"\$1\" = -l ]; then shift 2; fi; shift
                 "must refuse unsafe remote archive destination {input:?}"
             );
         }
+    }
+
+    /// bd-cq4h0: a Windows upload sends only entries whose bytes the worker
+    /// lacks, and the worker writes them at its own time.
+    #[test]
+    fn windows_source_update_sends_only_changed_entries_and_restamps_them() {
+        let _guard = test_guard!();
+        let digest = |fill: &str| fill.repeat(64);
+        let bytes = |fill: &str| Some(WindowsSourceState::Bytes(digest(fill)));
+        let entry = |path: &str, kind, state| WindowsSourceEntry {
+            path: path.to_owned(),
+            kind,
+            state,
+        };
+        let entries = vec![
+            entry("src/unchanged.rs", WindowsSourceKind::File, bytes("a")),
+            entry("src/edited.rs", WindowsSourceKind::File, bytes("b")),
+            entry("src/new.rs", WindowsSourceKind::File, bytes("c")),
+            entry("src/was-dir.rs", WindowsSourceKind::File, bytes("d")),
+            entry("src/link.rs", WindowsSourceKind::Symlink, bytes("a")),
+            entry("src/dangling", WindowsSourceKind::Symlink, None),
+            entry(
+                "empty",
+                WindowsSourceKind::Directory,
+                Some(WindowsSourceState::Directory),
+            ),
+            entry(
+                "new-empty",
+                WindowsSourceKind::Directory,
+                Some(WindowsSourceState::Directory),
+            ),
+        ];
+        let worker = parse_windows_source_states(
+            format!(
+                "directory *./empty\0directory *./src/was-dir.rs\0{a} *./src/unchanged.rs\0\
+                 {e} *./src/edited.rs\0{a} *./src/link.rs\0{a} *./src/dangling\0",
+                a = digest("a"),
+                e = digest("e"),
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let changed: Vec<_> = windows_source_changes(entries, &worker)
+            .into_iter()
+            .map(|entry| entry.path)
+            .collect();
+        assert_eq!(
+            changed,
+            [
+                "src/edited.rs",
+                "src/new.rs",
+                "src/was-dir.rs",
+                "src/dangling",
+                "new-empty"
+            ]
+        );
+
+        let destination = TransferPipeline::windows_archive_destination("C:/rch/p/h").unwrap();
+        assert_eq!(
+            windows_archive_extract_args(&destination, true),
+            ["tar", "xf", "-", "-m", "-C", "\"C:/rch/p/h\""]
+        );
+        // A fresh clean-overlay Git base keeps its archived times.
+        assert_eq!(
+            windows_archive_extract_args(&destination, false),
+            ["tar", "xf", "-", "-C", "\"C:/rch/p/h\""]
+        );
+    }
+
+    #[test]
+    fn windows_source_digest_records_parse_strictly() {
+        let _guard = test_guard!();
+        let a = "a".repeat(64);
+        for malformed in [
+            "unterminated".to_owned(),
+            format!("{a} *./x"),
+            "0123 *./short-digest\0".to_owned(),
+            format!("{} *./uppercase\0", "A".repeat(64)),
+            format!("{a}  ./text-mode\0"),
+            format!("{a} *./\0"),
+            format!("{a} *./x\0{a} *./x\0"),
+            "folder *./x\0".to_owned(),
+        ] {
+            assert!(
+                parse_windows_source_states(malformed.as_bytes()).is_err(),
+                "{malformed:?}"
+            );
+        }
+        assert!(parse_windows_source_states(b"").unwrap().is_empty());
+        // The name is everything after the first separator, taken literally.
+        let parsed =
+            parse_windows_source_states(format!("{a} *./dir/it's a *./name\0").as_bytes()).unwrap();
+        assert_eq!(
+            parsed.get("dir/it's a *./name"),
+            Some(&WindowsSourceState::Bytes(a))
+        );
+    }
+
+    /// bd-cq4h0: Windows workers received the whole tree as `tar czf - . |
+    /// tar xzf -`, which restored every file's dispatcher mtime. An edit saved
+    /// while a build of the old bytes was compiling therefore landed older
+    /// than that build's output in the mirror's persistent target, and the
+    /// next build reused the stale output. This runs the production Windows
+    /// upload (rsync selection, digest script, comparison, archive and
+    /// extraction argv) with the tools the worker runs it with, `sh`, `xargs`,
+    /// GNU `sha256sum` and `tar`, against a local mirror, and real Make judges
+    /// freshness. Only SSH and Git for Windows are absent.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn windows_source_upload_rebuilds_an_edit_made_during_an_in_flight_build() {
+        use std::time::{Duration, SystemTime};
+
+        async fn run(command: &mut Command) {
+            let output = command.output().await.unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
+        fn make(directory: &Path) -> Command {
+            let mut command = Command::new("make");
+            command
+                .args(["--no-print-directory", "-j1"])
+                .current_dir(directory);
+            for variable in ["MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS", "MAKEFILES"] {
+                command.env_remove(variable);
+            }
+            command
+        }
+        fn stamp(path: &Path, time: SystemTime) {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        }
+        let read = |path: PathBuf| std::fs::read_to_string(path).unwrap();
+        let modified = |path: PathBuf| std::fs::metadata(path).unwrap().modified().unwrap();
+
+        let _guard = test_guard!();
+        let zero_records = std::process::Command::new("sha256sum")
+            .args(["--binary", "--zero", "--", "/dev/null"])
+            .output()
+            .is_ok_and(|output| output.status.success() && output.stdout.ends_with(b"\0"));
+        if !zero_records {
+            eprintln!("skipping: no sha256sum with --zero (GNU coreutils 8.30 or later)");
+            return;
+        }
+        let storage = tempfile::tempdir().unwrap();
+        let local = storage.path().join("dispatcher");
+        let mirror = storage.path().join("worker-mirror");
+        std::fs::create_dir_all(local.join("src")).unwrap();
+        std::fs::create_dir_all(local.join("fixtures/empty")).unwrap();
+        // The output lives in an excluded directory, as a real target does.
+        std::fs::write(
+            local.join("Makefile"),
+            "build/out: input.txt\n\tmkdir -p build\n\tcp input.txt build/out\n",
+        )
+        .unwrap();
+        std::fs::write(local.join("input.txt"), "old\n").unwrap();
+        std::fs::write(local.join("src/kept name.rs"), "unchanged\n").unwrap();
+        std::os::unix::fs::symlink("kept name.rs", local.join("src/link.rs")).unwrap();
+        let pipeline = TransferPipeline::new(
+            local.clone(),
+            "windows-edit-race".into(),
+            "edit-hash".into(),
+            TransferConfig::default(),
+        )
+        .with_worker_platform(WorkerPlatform::Windows);
+        let mirror_path = mirror.to_str().unwrap();
+        let upload = || pipeline.windows_source_update(WindowsSourceReceiver::Local, mirror_path);
+
+        // Job A uploads the old bytes into a new mirror.
+        let first = upload().await.unwrap();
+        assert_eq!(first.files_transferred, 4);
+        assert_eq!(read(mirror.join("src/link.rs")), "unchanged\n");
+        assert!(mirror.join("fixtures/empty").is_dir());
+        // The agent saves an edit of equal length two minutes ago by the
+        // dispatcher's clock, and job A's build of the old bytes started
+        // after it, a minute ago.
+        let now = SystemTime::now();
+        std::fs::write(local.join("input.txt"), "new\n").unwrap();
+        stamp(&local.join("input.txt"), now - Duration::from_secs(120));
+        run(&mut make(&mirror)).await;
+        assert_eq!(read(mirror.join("build/out")), "old\n");
+        stamp(&mirror.join("build/out"), now - Duration::from_secs(60));
+        let kept = modified(mirror.join("src/kept name.rs"));
+
+        // Job B sends only the edit and must build the edited bytes.
+        let second = upload().await.unwrap();
+        assert_eq!(read(mirror.join("input.txt")), "new\n");
+        run(&mut make(&mirror)).await;
+        assert_eq!(
+            read(mirror.join("build/out")),
+            "new\n",
+            "the Windows upload left the edit older than the stale output"
+        );
+        assert_eq!(second.files_transferred, 1);
+        assert_eq!(
+            modified(mirror.join("src/kept name.rs")),
+            kept,
+            "an unchanged file was rewritten"
+        );
+
+        // An upload without edits sends and restamps nothing, so the rebuilt
+        // output stays up to date.
+        let edited = modified(mirror.join("input.txt"));
+        let third = upload().await.unwrap();
+        assert_eq!((third.files_transferred, third.bytes_transferred), (0, 0));
+        assert_eq!(modified(mirror.join("input.txt")), edited);
+        run(make(&mirror).arg("--question")).await;
     }
 
     #[cfg(unix)]
