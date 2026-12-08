@@ -234,9 +234,25 @@ impl RecoveryOwnership {
     }
 }
 
+/// Publication journals live beside the lease and refuse a directory that
+/// group or others can write. `create_in` makes that directory with the
+/// caller's umask, so under the fleet's 002 it is 0775 (job-leases on ts1 and
+/// hz4) and every publication would fail after the remote build finished.
+/// The directory belongs to rch: clear those bits through the held descriptor,
+/// as `ensure_private_staging_base` does for the default staging base. A
+/// directory another user owns is never changed, and journals still refuse it.
 pub(in crate::hook) fn acquire_gate(lease_path: &Path) -> anyhow::Result<RecoveryOwnership> {
+    use std::os::unix::fs::PermissionsExt;
+    let gate = JobJournalGate::try_acquire(lease_path)?.ok_or(JobJournalBusy)?;
+    let directory = gate.directory();
+    let metadata = directory.metadata()?;
+    if metadata.mode() & 0o022 != 0 && metadata.uid() == rustix::process::geteuid().as_raw() {
+        directory
+            .set_permissions(std::fs::Permissions::from_mode(metadata.mode() & 0o7755))
+            .context("clear group/other write on the held job journal directory")?;
+    }
     Ok(RecoveryOwnership {
-        gate: JobJournalGate::try_acquire(lease_path)?.ok_or(JobJournalBusy)?,
+        gate,
         custody: AtomicU8::new(CUSTODY_PROTECTED),
     })
 }
@@ -417,6 +433,41 @@ mod tests {
     use super::*;
     use rch_common::{CompilationKind, TransferConfig, WorkerConfig, WorkerId};
     use std::cell::Cell;
+
+    #[test]
+    fn umask_created_lease_directory_is_made_private_for_publication_journals() {
+        use super::super::publication_journal::JournalRef;
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let leases = directory.path().join("job-leases");
+        std::fs::create_dir(&leases).unwrap();
+        std::fs::write(leases.join("unrelated"), b"kept").unwrap();
+        // What create_dir_all leaves under the fleet's umask 002.
+        std::fs::set_permissions(&leases, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let writer = DurableLeaseWriter::create_in(&leases, "cargo build", true, false).unwrap();
+        // Only group/other write is cleared; read and search remain.
+        assert_eq!(std::fs::metadata(&leases).unwrap().mode() & 0o7777, 0o755);
+        assert_eq!(std::fs::read(leases.join("unrelated")).unwrap(), b"kept");
+        let owner = writer.recovery_ownership.as_deref().unwrap();
+        let binding = blake3::hash(b"wrapper/build/worker/phase/root/contract")
+            .to_hex()
+            .to_string();
+        let journal = JournalRef::create(
+            owner.publication_directory().unwrap(),
+            &binding,
+            &std::collections::BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let mut replayed = journal.clone();
+        replayed
+            .replay(owner.publication_directory().unwrap(), &binding)
+            .unwrap();
+    }
 
     #[test]
     fn live_journal_gate_survives_clones_and_loaded_cancellation_requires_current_bytes() {
