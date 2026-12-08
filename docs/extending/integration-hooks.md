@@ -72,7 +72,9 @@ rch exec --require-remote -- cargo test   # refuse to run locally
 `rch daemon status` exits 0 when the daemon answers and 1 when it is not
 running, so `rch daemon status || rch daemon start` works in a script. With
 `--json`, a stopped daemon also gives `success: false` and the reason in
-`error`.
+`error`. `rch daemon reload` likewise exits 1 unless the daemon confirms the
+reload: no daemon, or a reload it rejected such as an unparseable
+`workers.toml`.
 
 With `--json`, `rch exec` ends its stdout with one JSON line saying where the
 command ran. The command's own output comes first.

@@ -420,6 +420,171 @@ fn test_daemon_status_stale_socket_exits_nonzero() {
     );
 }
 
+/// `rch daemon reload && echo reloaded` must not report a reload when there is
+/// no daemon to reload (bd-evw3j).
+#[test]
+fn test_daemon_reload_without_daemon_exits_nonzero() {
+    require_binary!();
+
+    let isolated = tempfile::tempdir().expect("isolated daemon reload configuration");
+    let socket = isolated.path().join("absent.sock");
+    let mut command = Command::new(rch_binary()); // ubs:ignore — trusted test binary from Cargo or RCH_BINARY.
+    command
+        .args(["daemon", "reload"])
+        .current_dir(isolated.path())
+        .env("RCH_CONFIG_DIR", isolated.path().join("config"))
+        .env("RCH_SOCKET_PATH", &socket)
+        .env_remove("RCH_JSON")
+        .env_remove("RCH_OUTPUT_FORMAT")
+        .env_remove("RCH_HOOK_MODE");
+    let output = command.output().expect("run daemon reload");
+    let human = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "daemon reload must exit 1 when the daemon is down: {human}"
+    );
+    assert!(human.contains("Daemon is not running"), "{human}");
+    assert!(human.contains("rch daemon start"), "{human}");
+
+    let json_output = command
+        .arg("--json")
+        .output()
+        .expect("run daemon reload JSON");
+    assert_eq!(json_output.status.code(), Some(1), "{json_output:?}");
+    let json_stdout = String::from_utf8_lossy(&json_output.stdout);
+    let response: serde_json::Value = serde_json::from_str(&json_stdout)
+        .unwrap_or_else(|error| panic!("one JSON document on stdout: {error}: {json_stdout}")); // ubs:ignore — malformed test output must fail the assertion.
+    let socket = socket.to_str().expect("socket path");
+    assert_eq!(response["success"], false, "{response}");
+    assert_eq!(response["error"]["code"], "RCH-E502", "{response}");
+    assert_eq!(response["error"]["context"]["socket_state"], "missing");
+    assert_eq!(response["error"]["context"]["socket_path"], socket);
+}
+
+/// A socket file nobody answers on cannot take a reload either.
+#[cfg(unix)]
+#[test]
+fn test_daemon_reload_stale_socket_exits_nonzero() {
+    require_binary!();
+
+    let isolated = tempfile::tempdir().expect("isolated daemon reload configuration");
+    let socket = isolated.path().join("stale.sock");
+    drop(std::os::unix::net::UnixListener::bind(&socket).expect("bind stale socket"));
+    let output = Command::new(rch_binary()) // ubs:ignore — trusted test binary from Cargo or RCH_BINARY.
+        .args(["--json", "daemon", "reload"])
+        .current_dir(isolated.path())
+        .env("RCH_CONFIG_DIR", isolated.path().join("config"))
+        .env("RCH_SOCKET_PATH", &socket)
+        .env_remove("RCH_OUTPUT_FORMAT")
+        .env_remove("RCH_HOOK_MODE")
+        .output()
+        .expect("run daemon reload JSON");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let response: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|error| panic!("one JSON document on stdout: {error}: {stdout}")); // ubs:ignore — malformed test output must fail the assertion.
+    assert_eq!(response["success"], false, "{response}");
+    assert_eq!(response["error"]["code"], "RCH-E500", "{response}");
+    assert_eq!(response["error"]["context"]["socket_state"], "unresponsive");
+    assert!(
+        socket.exists(),
+        "reload must not remove the socket it tried"
+    );
+}
+
+/// Runs `rch --json daemon reload` against a one-shot scripted daemon that
+/// answers `body`. Returns the CLI's output and the request line it sent.
+#[cfg(unix)]
+fn reload_against_scripted_daemon(body: &'static str) -> (std::process::Output, String) {
+    use std::io::Read;
+
+    let isolated = tempfile::tempdir().expect("isolated daemon reload configuration");
+    let socket = isolated.path().join("rchd.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind scripted daemon");
+    let (sent, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let mut request = String::new();
+        // The client half-closes after its request line.
+        let _ = stream.read_to_string(&mut request);
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{body}"
+        );
+        let _ = sent.send(request);
+    });
+    let output = Command::new(rch_binary()) // ubs:ignore — trusted test binary from Cargo or RCH_BINARY.
+        .args(["--json", "daemon", "reload"])
+        .current_dir(isolated.path())
+        .env("RCH_CONFIG_DIR", isolated.path().join("config"))
+        .env("RCH_SOCKET_PATH", &socket)
+        .env_remove("RCH_OUTPUT_FORMAT")
+        .env_remove("RCH_HOOK_MODE")
+        .output()
+        .expect("run daemon reload JSON");
+    let request = received
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap_or_else(|error| {
+            panic!("daemon reload never reached the daemon: {error}: {output:?}") // ubs:ignore — a missing request must fail the test.
+        });
+    (output, request)
+}
+
+#[cfg(unix)]
+fn parse_reload_response(output: &std::process::Output) -> serde_json::Value {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    serde_json::from_str(&stdout)
+        .unwrap_or_else(|error| panic!("one JSON document on stdout: {error}: {stdout}")) // ubs:ignore — malformed test output must fail the assertion.
+}
+
+/// A reload the daemon accepted is a success; one it rejected (for example an
+/// unparseable workers.toml) or answered with garbage is not (bd-evw3j).
+#[cfg(unix)]
+#[test]
+fn test_daemon_reload_exit_code_follows_the_daemon_verdict() {
+    require_binary!();
+
+    let (output, request) = reload_against_scripted_daemon(
+        r#"{"success":true,"added":1,"updated":0,"removed":0,"disk_policy_changed":false,"warnings":[]}"#,
+    );
+    assert!(request.starts_with("POST /reload"), "{request}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let response = parse_reload_response(&output);
+    assert_eq!(response["success"], true, "{response}");
+    assert_eq!(response["data"]["added"], 1, "{response}");
+
+    let (output, _) = reload_against_scripted_daemon(
+        r#"{"success":false,"error":"workers.toml: expected `=` at line 1"}"#,
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "a rejected reload must exit 1: {output:?}"
+    );
+    let response = parse_reload_response(&output);
+    assert_eq!(response["success"], false, "{response}");
+    let details = response["error"]["details"].as_str().unwrap_or_default();
+    assert!(
+        details.contains("workers.toml: expected `=` at line 1"),
+        "the daemon's reason must reach the caller: {response}"
+    );
+
+    let (output, _) = reload_against_scripted_daemon("not json");
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "an unreadable reload reply must exit 1: {output:?}"
+    );
+    assert_eq!(parse_reload_response(&output)["success"], false);
+}
+
 // =============================================================================
 // TEST 5: JSON commands produce parseable output
 // =============================================================================

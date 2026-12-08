@@ -472,9 +472,10 @@ async fn wait_for_daemon_ready() -> bool {
     false
 }
 
-/// Why `rch daemon status` failed when no daemon answered on the configured
-/// socket. A missing socket means nothing is running; a socket that exists but
-/// does not answer `GET /health` is stale or belongs to a hung daemon.
+/// Why `rch daemon status` or `rch daemon reload` failed when no daemon
+/// answered on the configured socket. A missing socket means nothing is
+/// running; a socket that exists but does not answer is stale or belongs to a
+/// hung daemon.
 fn daemon_not_running_error(socket_path: &str, socket_exists: bool) -> ApiError {
     let (code, details, socket_state) = if socket_exists {
         (
@@ -1893,6 +1894,13 @@ pub async fn daemon_restart(opts: StopOptions, ctx: &OutputContext) -> Result<()
 }
 
 /// Reload daemon configuration without restart.
+///
+/// Exits 0 only when the daemon confirms the reload. No daemon, an
+/// unresponsive socket, a reload the daemon rejected (for example an
+/// unparseable workers.toml) and an unreadable reply all exit 1 after the
+/// report is rendered, so `rch daemon reload && ...` cannot report a reload
+/// that did not happen. Machine output then carries `success: false` and a
+/// structured `error`.
 pub async fn daemon_reload(ctx: &OutputContext) -> Result<()> {
     let style = ctx.theme();
     let socket_path_str = configured_socket_path()?;
@@ -1902,7 +1910,7 @@ pub async fn daemon_reload(ctx: &OutputContext) -> Result<()> {
         if ctx.is_json() {
             let _ = ctx.json(&ApiResponse::<()>::err(
                 "daemon reload",
-                ApiError::new(ErrorCode::InternalDaemonNotRunning, "Daemon is not running"),
+                daemon_not_running_error(&socket_path_str, false),
             ));
         } else {
             println!(
@@ -1911,7 +1919,7 @@ pub async fn daemon_reload(ctx: &OutputContext) -> Result<()> {
                 style.highlight("rch daemon start")
             );
         }
-        return Ok(());
+        return Err(crate::doctor::DoctorExit(1).into());
     }
 
     if !ctx.is_json() {
@@ -1945,7 +1953,7 @@ pub async fn daemon_reload(ctx: &OutputContext) -> Result<()> {
                                 error_msg
                             );
                         }
-                        return Ok(());
+                        return Err(crate::doctor::DoctorExit(1).into());
                     }
 
                     let has_changes = reload.added > 0
@@ -2013,15 +2021,20 @@ pub async fn daemon_reload(ctx: &OutputContext) -> Result<()> {
                             e
                         );
                     }
+                    return Err(crate::doctor::DoctorExit(1).into());
                 }
             }
         }
         Err(e) => {
             if ctx.is_json() {
-                let _ = ctx.json(&ApiResponse::<()>::err(
-                    "daemon reload",
-                    ApiError::internal(format!("Failed to communicate with daemon: {}", e)),
-                ));
+                // The socket existed a moment ago; if it still does, nothing
+                // answered on it (RCH-E500), otherwise it vanished (RCH-E502).
+                let error = daemon_not_running_error(
+                    &socket_path_str,
+                    Path::new(&socket_path_str).exists(),
+                )
+                .with_details(format!("Failed to communicate with daemon: {}", e));
+                let _ = ctx.json(&ApiResponse::<()>::err("daemon reload", error));
             } else {
                 println!(
                     "{} Failed to communicate with daemon: {}",
@@ -2029,6 +2042,7 @@ pub async fn daemon_reload(ctx: &OutputContext) -> Result<()> {
                     e
                 );
             }
+            return Err(crate::doctor::DoctorExit(1).into());
         }
     }
 

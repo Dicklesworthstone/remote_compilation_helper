@@ -1385,7 +1385,7 @@ enum DaemonAction {
         #[arg(short = 'n', long, default_value = "50")]
         lines: usize,
     },
-    /// Reload configuration without restart
+    /// Reload configuration without restart (exits 1 unless the daemon confirms the reload)
     Reload,
 }
 
