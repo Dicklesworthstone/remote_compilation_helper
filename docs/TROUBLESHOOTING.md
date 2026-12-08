@@ -261,7 +261,9 @@ RCH_LOG_LEVEL=debug rch classify "command"
 
 **Solutions:**
 - Report false positives as bugs
-- Use `--local` flag for specific commands: `RCH_LOCAL_ONLY=1 command`
+- There is no per-command local flag (`RCH_LOCAL_ONLY` is not read). Keep a
+  project local with `[general] force_local = true` in its `.rch/config.toml`,
+  or turn RCH off for a shell with `export RCH_ENABLED=false`
 - Add patterns to never-intercept list (requires code change)
 
 ### 8. Memory/Disk Issues on Worker

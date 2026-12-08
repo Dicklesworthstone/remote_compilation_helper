@@ -1954,10 +1954,9 @@ generate_default_config() {
 # RCH Daemon Configuration
 # See: https://github.com/Dicklesworthstone/remote_compilation_helper
 
-# Unix socket path for hook communication.
-# Default: $XDG_RUNTIME_DIR/rch.sock (if available), else ~/.cache/rch/rch.sock
-# Uncomment to override:
-# socket_path = "/tmp/rch.sock"
+# The daemon socket is not set in this file (a socket_path key here is ignored).
+# rchd and the rch hook share config.toml [general] socket_path, or
+# RCH_SOCKET_PATH. Default: $XDG_RUNTIME_DIR/rch.sock, else ~/.cache/rch/rch.sock
 
 # Health check interval in seconds
 health_check_interval_secs = 30
@@ -1965,13 +1964,11 @@ health_check_interval_secs = 30
 # Worker timeout before marking as unreachable (seconds)
 worker_timeout_secs = 10
 
-# Maximum concurrent jobs per worker slot
-max_jobs_per_slot = 1
-
 # Enable SSH connection pooling
 connection_pooling = true
 
-# Log level: trace, debug, info, warn, error
+# Base log level: trace, debug, info, warn, error, off
+# (RCH_LOG_LEVEL, rchd --verbose and RUST_LOG override it)
 log_level = "info"
 EOF
         success "Created $daemon_config"

@@ -10,7 +10,8 @@ RCH has three primary configuration surfaces:
 1. **Hook/CLI config** (`config.toml`) for interception, transfer, and circuit
    breaker behavior.
 2. **Worker definitions** (`workers.toml`) for daemon-managed worker inventory.
-3. **Daemon settings** (`daemon.toml`) for health checks and socket behavior.
+3. **Daemon settings** (`daemon.toml`) for health checks, SSH pooling, the
+   build queue, worker cache cleanup, project lanes and the daemon's log level.
 
 ## Precedence (Hook/CLI Config)
 
@@ -25,10 +26,10 @@ For `rch` (the hook/CLI), the effective configuration is resolved in this order
 
 Tip: use `rch config show --sources` to see where each value came from.
 
-Note: the config library includes support for `.env` / `.rch.env` files and
-profile presets (via `RCH_PROFILE`), but the current `rch` loader only applies
-user/project config + env overrides. Verify your effective values with
-`rch config show --sources`.
+There are no other layers. `RCH_PROFILE` and `.env` / `.rch.env` files are not
+read: rch-common carries unused helpers for them
+(`rch-common/src/config/profiles.rs`, `dotenv.rs`), but neither `rch` nor
+`rchd` calls them. Verify your effective values with `rch config show --sources`.
 
 ## Hook/CLI Config File (`config.toml`)
 
@@ -570,13 +571,13 @@ static requirement preview, not live worker or release qualification.
 Location: `~/.config/rch/daemon.toml`
 
 Fields:
-- `socket_path` (default `$XDG_RUNTIME_DIR/rch.sock` or `~/.cache/rch/rch.sock`)
-  — Unix socket path.
 - `health_check_interval_secs` (default `30`) — Health check cadence.
 - `worker_timeout_secs` (default `10`) — Mark worker unreachable after timeout.
-- `max_jobs_per_slot` (default `1`) — Max concurrent jobs per slot.
 - `connection_pooling` (default `true`) — Reuse SSH connections.
-- `log_level` (default `"info"`) — Daemon logging level.
+- `log_level` (default `"info"`) — the daemon's base log level, read at
+  startup: `trace|debug|info|warn|error|off`. `RCH_LOG_LEVEL`, `rchd --verbose`
+  (debug) and `RUST_LOG` (a full filter) override it. Any other value is
+  ignored with a warning and the daemon logs at `info`.
 - `[project_lanes]` (default empty) — how many builds of one project a worker
   may run at once, keyed by worker id. Without it, a worker runs at most one
   build per project, because builds share the worker's mirror of the project.
@@ -590,6 +591,12 @@ Fields:
   hz3 = 2
   hz4 = 2
   ```
+
+Parsed for compatibility but not read, so setting them changes nothing:
+- `socket_path` — `rchd` listens where `rch` connects: `rchd --socket`, else
+  `RCH_SOCKET_PATH` (alias `RCH_DAEMON_SOCKET`), else `[general] socket_path`
+  in `config.toml`. Set the socket there so the hook and the daemon agree.
+- `max_jobs_per_slot` — admission is one reservation per slot.
 
 ## Environment Variables (RCH_*)
 
@@ -619,13 +626,10 @@ which layer supplied each value.
 
 ### CLI/daemon options (documented in `rch --help` / validators)
 
-- `RCH_PROFILE`
 - `RCH_LOG_FORMAT`
 - `RCH_DAEMON_SOCKET` (legacy alias for `RCH_SOCKET_PATH`; the canonical name wins when both are set)
 - `RCH_DAEMON_TIMEOUT_MS` (daemon socket connect/read timeout in milliseconds, `100..=600000`, default `5000`; the select-worker wait keeps `RCH_DAEMON_RESPONSE_TIMEOUT_SECS` / `RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS`)
 - `RCH_TRANSFER_ZSTD_LEVEL` (legacy alias for `RCH_COMPRESSION_LEVEL`, lowest precedence)
-- `RCH_ENABLE_METRICS`
-- `RCH_TEST_MODE`
 - `RCH_WORKER` (preferred worker override)
 - `RCH_WORKERS` (comma-separated preferred worker override list)
 
@@ -708,11 +712,17 @@ variables for them.
 
 ### Documented but not yet wired in code
 
-These appear in docs/README but are not currently used by the config loader:
+Older docs and plans name these, but neither `rch` nor `rchd` reads them, so
+setting one changes nothing:
 
-- `RCH_BYPASS`
+- `RCH_BYPASS`, `RCH_LOCAL_ONLY` — to keep builds local, set
+  `[general] force_local = true` in the project's `.rch/config.toml` (one
+  project), or turn RCH off with `RCH_ENABLED=false` / `[general] enabled =
+  false`. The hook, `rch exec` and the cargo shim all honor both, and both
+  outrank `RCH_REQUIRE_REMOTE`.
+- `RCH_PROFILE`, and `RCH_ENABLE_METRICS` / `RCH_TEST_MODE`, which its presets
+  would have set: there is no profile layer.
 - `RCH_DRY_RUN`
-- `RCH_LOCAL_ONLY`
 - `RCH_STREAM_MODE`
 - `RCH_NO_CACHE`
 

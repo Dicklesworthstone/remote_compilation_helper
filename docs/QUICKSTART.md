@@ -169,10 +169,12 @@ For detailed troubleshooting, see [TROUBLESHOOTING.md](./TROUBLESHOOTING.md).
 
 | Variable | Purpose | Default |
 |----------|---------|---------|
-| `RCH_ENABLED` | Enable/disable RCH | `true` |
-| `RCH_LOCAL_ONLY` | Force local execution | `false` |
+| `RCH_ENABLED` | Enable/disable RCH (`false` runs everything locally) | `true` |
 | `RCH_VERBOSE` | Enable verbose logging | `false` |
 | `RCH_WORKER` | Force specific worker | (auto-select) |
+
+To keep one project's builds local, set `[general] force_local = true` in its
+`.rch/config.toml`. There is no `RCH_LOCAL_ONLY` variable.
 
 ## Uninstall
 

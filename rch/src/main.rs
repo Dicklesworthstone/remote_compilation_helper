@@ -123,7 +123,7 @@ HOOK MODE:
     JSON to stdout. This is automatic when installed via 'rch hook install'.
 
 ENVIRONMENT VARIABLES:
-    RCH_PROFILE           Profile to use: dev, prod, test (sets defaults below)
+    RCH_ENABLED           Set false to turn RCH off (commands run locally)
     RCH_LOG_LEVEL         Logging level: trace, debug, info, warn, error, off
     RCH_LOG_FORMAT        Log format: pretty, json, compact
     RCH_SOCKET_PATH       Path to daemon Unix socket
@@ -141,17 +141,14 @@ ENVIRONMENT VARIABLES:
     RCH_OUTPUT_FORMAT     Machine output format: json, toon (implies --json)
     TOON_DEFAULT_FORMAT   Default machine format when --json is set (json/toon)
     RCH_MOCK_SSH          Enable mock SSH for testing (set to 1)
-    RCH_TEST_MODE         Enable test mode (set to 1)
-    RCH_ENABLE_METRICS    Enable metrics collection (set to true)
 
 CONFIG PRECEDENCE (highest to lowest):
     1. Command-line arguments
     2. Environment variables
-    3. Profile defaults (RCH_PROFILE)
-    4. .env / .rch.env files
-    5. Project config (.rch/config.toml)
-    6. User config (~/.config/rch/config.toml)
-    7. Built-in defaults
+    3. Project config (.rch/config.toml)
+    4. User config (~/.config/rch/config.toml)
+    5. Built-in defaults
+    (RCH_PROFILE and .env / .rch.env files are not read.)
 
 For more information, see: https://github.com/anthropics/rch"#
 )]

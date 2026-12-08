@@ -28,11 +28,12 @@ Configuration is loaded in this order (later overrides earlier):
 1. Built-in defaults
 2. User config: ~/.config/rch/config.toml
 3. Project config: .rch/config.toml (in project directory)
-4. .env file: .rch/.env or .env
-5. Profile: via RCH_PROFILE=dev|prod|test
-6. Environment variables: RCH_*
-7. CLI flags
+4. Environment variables: RCH_*
+5. CLI flags
 ```
+
+There are no other layers: `RCH_PROFILE` and `.env` / `.rch.env` files are not
+read.
 
 ## Common Issues
 
@@ -134,37 +135,26 @@ env | grep RCH
 **Common variables:**
 | Variable | Purpose |
 |----------|---------|
-| `RCH_ENABLED` | Enable/disable (true/false) |
-| `RCH_LOCAL_ONLY` | Force local execution |
+| `RCH_ENABLED` | Enable/disable (true/false); `false` runs everything locally |
 | `RCH_WORKER` | Force specific worker |
-| `RCH_BYPASS` | Skip RCH entirely |
 | `RCH_VERBOSE` | Enable verbose logging |
 | `RCH_CONFIG_DIR` | Override config directory |
 
-**Clear conflicting variables:**
+`RCH_LOCAL_ONLY` and `RCH_BYPASS` are not read. To keep one project's builds
+local, set `[general] force_local = true` in its `.rch/config.toml`; to turn
+RCH off, use `RCH_ENABLED=false` or `[general] enabled = false`.
+
+**If builds unexpectedly run locally, look for a leftover disable:**
 ```bash
-unset RCH_LOCAL_ONLY
-unset RCH_BYPASS
+unset RCH_ENABLED
+rch config show --sources | grep -E 'enabled|force_local'
 ```
 
-### Profile Issues
+### Profiles
 
-**Check current profile:**
-```bash
-echo $RCH_PROFILE
-rch config show | head -5
-```
-
-**Available profiles:**
-- `dev`: Relaxed settings, verbose logging
-- `prod`: Optimized settings, minimal logging
-- `test`: Mock SSH, fast timeouts
-
-**Switch profiles:**
-```bash
-export RCH_PROFILE=dev
-rch daemon restart
-```
+There are none. `RCH_PROFILE` is not read, so setting it changes nothing. Set
+the values directly instead, e.g. `RCH_LOG_LEVEL=debug` or
+`RCH_LOG_FORMAT=json` (both `rch` and `rchd` read these).
 
 ## Configuration Reference
 
@@ -209,7 +199,11 @@ rchd's own settings are top-level keys in `daemon.toml`, read once at startup
 health_check_interval_secs = 30  # worker health check cadence (default 30)
 worker_timeout_secs = 10         # budget for one health/recovery probe (default 10)
 connection_pooling = true        # reuse SSH connections (default true)
+log_level = "info"               # base log level; RCH_LOG_LEVEL, --verbose, RUST_LOG win
 ```
+
+The daemon socket is not set here: `rchd` uses `config.toml`
+`[general] socket_path` (or `RCH_SOCKET_PATH`), like `rch`.
 
 ### Workers Config (`~/.config/rch/workers.toml`)
 

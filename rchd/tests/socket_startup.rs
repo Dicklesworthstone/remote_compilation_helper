@@ -1,5 +1,7 @@
 //! Exercise socket pinning through the real daemon, not a replacement resolver.
 //! The unpinned XDG-default migration is deliberately outside this regression.
+//! The same fixture checks that daemon.toml `log_level` reaches the real
+//! daemon's logging (bd-bnuko).
 #![cfg(all(target_os = "linux", feature = "unix-sockets"))]
 
 use std::fs;
@@ -208,5 +210,51 @@ fn socket_startup_invalid_config_or_empty_canonical_refuses_before_binding() {
             );
         }
         assert_eq!(fs::read_to_string(path).unwrap(), text);
+    }
+}
+
+/// Levels of the JSON log events the daemon wrote to stdout.
+fn logged_levels(root: &Path) -> Vec<String> {
+    fs::read_to_string(root.join("daemon.stdout"))
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|event| event["level"].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[test]
+fn daemon_toml_log_level_is_the_base_level_below_rch_log_level() {
+    // (RCH_LOG_LEVEL, levels that must be logged, levels that must not be)
+    for (environment, logged, silent) in [
+        (None, &["DEBUG", "INFO"][..], &[][..]),
+        (Some("warn"), &[][..], &["DEBUG", "INFO"][..]),
+    ] {
+        let root = fixture();
+        fs::write(root.join("config/daemon.toml"), "log_level = \"debug\"\n").unwrap();
+        let mut command = daemon_command(&root);
+        command
+            .env_remove("RCH_LOG_LEVEL")
+            .env_remove("RUST_LOG")
+            .env("RCH_LOG_FORMAT", "json");
+        if let Some(level) = environment {
+            command.env("RCH_LOG_LEVEL", level);
+        }
+        let mut child = OwnedDaemon(command.spawn().unwrap());
+        assert_serving(&mut child, &root.join("runtime/rch.sock"), &root);
+        drop(child);
+        let levels = logged_levels(&root);
+        for level in logged {
+            assert!(
+                levels.iter().any(|seen| seen == level),
+                "no {level} event with RCH_LOG_LEVEL={environment:?} and daemon.toml log_level=debug; fixture={root:?}"
+            );
+        }
+        for level in silent {
+            assert!(
+                !levels.iter().any(|seen| seen == level),
+                "{level} event despite RCH_LOG_LEVEL={environment:?}; fixture={root:?}"
+            );
+        }
     }
 }
