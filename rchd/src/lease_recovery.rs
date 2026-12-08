@@ -1861,7 +1861,10 @@ mod tests {
             }
         }
         assert_eq!(started.load(Ordering::SeqCst), MAX_RECOVERIES_PER_CYCLE);
-        assert_eq!(reads.pending.lock().unwrap().len(), MAX_RECOVERIES_PER_CYCLE);
+        assert_eq!(
+            reads.pending.lock().unwrap().len(),
+            MAX_RECOVERIES_PER_CYCLE
+        );
         assert_eq!(reads.capacity.available_permits(), 0);
 
         drop(releases);
@@ -1881,10 +1884,7 @@ mod tests {
         assert!(reads.pending.lock().unwrap().is_empty());
         assert_eq!(started.load(Ordering::SeqCst), MAX_RECOVERIES_PER_CYCLE);
         drop(all_capacity);
-        assert_eq!(
-            reads.capacity.available_permits(),
-            MAX_RECOVERIES_PER_CYCLE
-        );
+        assert_eq!(reads.capacity.available_permits(), MAX_RECOVERIES_PER_CYCLE);
     }
 
     #[tokio::test]
@@ -1951,12 +1951,13 @@ mod tests {
             let failed = reads
                 .read_with(path.clone(), || panic!("injected journal read panic"))
                 .await;
-            assert!(failed.unwrap_err().contains("recovery journal reader failed"));
-            assert!(reads.pending(&path).is_none());
-            assert_eq!(
-                reads.capacity.available_permits(),
-                MAX_RECOVERIES_PER_CYCLE
+            assert!(
+                failed
+                    .unwrap_err()
+                    .contains("recovery journal reader failed")
             );
+            assert!(reads.pending(&path).is_none());
+            assert_eq!(reads.capacity.available_permits(), MAX_RECOVERIES_PER_CYCLE);
         }
         let root = directory.path().to_owned();
         let wrapper = selected.wrapper_id;
@@ -1981,7 +1982,9 @@ mod tests {
             retired_recovery_fixture(directory.path(), &healthy_endpoint);
         let completed = completed_lease(&healthy_lease, 0, 0);
         std::fs::write(
-            directory.path().join(format!("settled-{}", healthy.wrapper_id)),
+            directory
+                .path()
+                .join(format!("settled-{}", healthy.wrapper_id)),
             serde_json::to_vec(&completed).unwrap(),
         )
         .unwrap();
