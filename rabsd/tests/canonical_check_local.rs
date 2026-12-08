@@ -13336,7 +13336,7 @@ fn canonical_whole_command_bounded_cache_hit_source_edit_miss_and_unclosed_refus
         "{events_build:?}"
     );
     assert_eq!(
-        started_build["whole_command_cache_refusal"], "command_not_closed_check_or_library_build",
+        started_build["whole_command_cache_refusal"], "unclosed_library_build_graph",
         "{events_build:?}"
     );
     assert!(
@@ -13475,6 +13475,169 @@ pub fn answer() -> u32 { canonical_dep::answer() }
     // --lib cannot hide an additional linked root in the selected graph.
     profile["selection"] = json!({"lib": true, "bin": ["canonical_app"]});
     let (code, events, output) = run(owner.path(), 1114, &profile);
+    assert_eq!(code, 0, "{output}");
+    let started = events
+        .iter()
+        .find(|event| event["kind"] == "canonical-compilation-started")
+        .unwrap();
+    assert_eq!(started["whole_command_cache"], "refused");
+    assert_eq!(
+        started["whole_command_cache_refusal"],
+        "unclosed_library_build_graph"
+    );
+    assert!(!events.iter().any(|event| matches!(
+        event["kind"].as_str(),
+        Some("canonical-whole-command-cache-hit" | "canonical-whole-command-cache-published")
+    )));
+}
+
+/// Default and workspace selections earn the same library-only contract from
+/// their complete graphs. Hits must return every selected root's real archive,
+/// replay its diagnostics and retain an independent target without compiling.
+#[test]
+#[ignore = "requires real bubblewrap namespaces, native toolchain and RABS_CANONICAL_TEST_WRAPPER"]
+fn canonical_whole_command_default_and_workspace_libraries_deliver_cached_outputs() {
+    let (owner, mut profile) = native_fixture();
+    let first = owner.path().join("source-a");
+    let second = owner.path().join("source-b");
+    let manifest = concat!(
+        "[package]\nname='canonical_app'\nversion='0.1.0'\nedition='2021'\nautobins=false\n",
+        "[workspace]\nmembers=['sibling']\nexclude=['optional-build','dev-macro']\nresolver='2'\n",
+        "[dependencies]\ncanonical_dep='=1.0.0'\n",
+        "optional_build={path='optional-build',optional=true}\n",
+        "[dev-dependencies]\ndev_macro={path='dev-macro'}\n",
+    );
+    for source in [&first, &second] {
+        write(source, "Cargo.toml", manifest);
+        write(
+            source,
+            "src/lib.rs",
+            "fn default_library_warning() {}\npub fn answer()->u32 { canonical_dep::answer() }\n",
+        );
+        write(
+            source,
+            "sibling/Cargo.toml",
+            "[package]\nname='canonical_sibling'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        write(
+            source,
+            "sibling/src/lib.rs",
+            "fn workspace_library_warning() {}\npub fn sibling()->u32 { 7 }\n",
+        );
+        let lock = fs::read_to_string(source.join("Cargo.lock")).unwrap();
+        write(
+            source,
+            "Cargo.lock",
+            format!("{lock}\n[[package]]\nname='canonical_sibling'\nversion='0.1.0'\n"),
+        );
+    }
+    profile["command"] = json!("build");
+    profile["whole_command_cache"] = json!({
+        "runtime_epoch": "native-wcc-default-workspace-v1",
+        "max_output_bytes": 134_217_728,
+        "max_entries": 8,
+    });
+
+    let mut selection_keys = BTreeSet::new();
+    for (selection_index, selection) in [Value::Null, json!({"workspace":true})]
+        .into_iter()
+        .enumerate()
+    {
+        profile["selection"] = selection;
+        let mut cold = None;
+        for (run_index, source) in [&first, &second].into_iter().enumerate() {
+            profile["source_root"] = json!(source);
+            let number = 1120 + u32::try_from(2 * selection_index + run_index).unwrap();
+            let (code, events, output) = run(owner.path(), number, &profile);
+            assert_eq!(code, 0, "{output}");
+            let started = events
+                .iter()
+                .find(|event| event["kind"] == "canonical-compilation-started")
+                .unwrap();
+            let hit = run_index == 1;
+            assert_eq!(
+                started["whole_command_cache"],
+                if hit { "hit" } else { "miss" },
+                "{events:?}"
+            );
+            assert_eq!(started["cargo_executed"], !hit);
+            assert_eq!(started["private_target_state"], "disabled");
+            assert_eq!(started["selected_roots"], selection_index + 1);
+            let key = started["whole_command_action_key"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let completed = events
+                .iter()
+                .filter(|event| event["kind"] == "canonical-build-completed")
+                .collect::<Vec<_>>();
+            assert_eq!(completed.len(), 1, "{events:?}");
+            let target = PathBuf::from(completed[0]["target_directory"].as_str().unwrap());
+            let mut archives = BTreeMap::new();
+            let mut names = vec!["canonical_app", "canonical_dep", "canonical_leaf"];
+            if selection_index == 1 {
+                names.push("canonical_sibling");
+            } else {
+                assert!(
+                    delivered_cargo_outputs(&target, &output, "canonical_sibling", "rlib")
+                        .is_empty()
+                );
+            }
+            for name in names {
+                let files = delivered_cargo_outputs(&target, &output, name, "rlib");
+                assert!(
+                    !files.is_empty(),
+                    "selected {name} was not delivered: {output}"
+                );
+                for file in files {
+                    if hit {
+                        assert_eq!(fs::metadata(&file).unwrap().nlink(), 1);
+                    }
+                    archives.insert(
+                        file.strip_prefix(&target).unwrap().to_owned(),
+                        fs::read(file).unwrap(),
+                    );
+                }
+            }
+            let stdout = output.split_once("\nstderr:\n").unwrap().0.to_owned();
+            assert!(stdout.contains("default_library_warning"), "{output}");
+            assert_eq!(
+                stdout.contains("workspace_library_warning"),
+                selection_index == 1
+            );
+            if let Some((cold_key, cold_target, cold_archives, cold_stdout)) = &cold {
+                assert_eq!(cold_key, &key);
+                assert_ne!(cold_target, &target);
+                assert_eq!(cold_archives, &archives);
+                assert_eq!(cold_stdout, &stdout);
+                assert!(decisions(&events, "execute").is_empty());
+                assert!(decisions(&events, "hit").is_empty());
+                assert!(events.iter().any(|event| {
+                    event["kind"] == "canonical-whole-command-cache-hit"
+                        && event["action_key"] == key
+                }));
+            } else {
+                assert!(selection_keys.insert(key.clone()));
+                assert!(
+                    events.iter().any(|event| {
+                        event["kind"] == "canonical-whole-command-cache-published"
+                            && event["action_key"] == key
+                    }),
+                    "{events:?}"
+                );
+                cold = Some((key, target, archives, stdout));
+            }
+        }
+    }
+
+    // A newly selected binary changes the graph boundary, not just the key.
+    // The same workspace request must execute and deliver it without publishing.
+    write(
+        &second,
+        "Cargo.toml",
+        manifest.replace("autobins=false", "autobins=true"),
+    );
+    let (code, events, output) = run(owner.path(), 1124, &profile);
     assert_eq!(code, 0, "{output}");
     let started = events
         .iter()

@@ -4200,6 +4200,56 @@ private target and source capture under `operation_root`. Direct invocations
 also capture their toolchain there; the service instead holds its bounded shared
 toolchain images under the locked state root.
 
+#### Cache closed checks and library-only builds
+
+An optional whole-command result cache can skip the Cargo compilation invocation
+for a closed `check` or a `build` whose **complete validated unit graph** contains
+only ordinary `lib`/`rlib` builds. This includes plain `cargo build` for a
+library-only package, selected packages and library-only workspaces;
+`--lib` is not required. A selected binary, example, harness, linked library,
+build script or procedural macro keeps the operation outside this cache.
+The nonexecuting Cargo graph query and input preparation still run on a hit.
+
+Add this object to the local canonical profile or the remote coordinator's
+server profile:
+
+```json
+"whole_command_cache": {
+  "runtime_epoch": "builder-image-2026.10",
+  "max_output_bytes": 268435456,
+  "max_entries": 64
+}
+```
+
+The cache is disabled when the object is absent. Remote clients cannot enable
+it or change its policy. The operator must update `runtime_epoch` when host
+tools or libraries change, as described for the private target cache below.
+Every entry binds the complete captured source, toolchain, wrapper, driver,
+exact command arguments, environment and canonical namespace. Remote entries
+also bind the client key authenticated by TLS. A source/data edit, a different
+selection or a different authenticated client cannot reuse the old result.
+
+Admission additionally requires closed stdin, network isolation, read-only
+source/toolchain/home mounts, and no native compiler/archive wrappers or output
+redirection. Only successful, fully drained commands whose output tree and
+Cargo-home effects pass verification can publish. The CAS retains exact stdout
+and stderr bytes, the complete regular-file target tree and the command's
+producer provenance. A hit verifies the objects and current producer standing
+again; unavailable, corrupt or quarantined results cause fresh execution.
+Cached library builds deliver a new independent private target with every
+selected archive. They use the usual `canonical-build-completed` delivery record.
+
+`max_output_bytes` defaults to 256 MiB per target tree and accepts values up to
+1 GiB. Each file is limited to 256 MiB and each tree to 16,384 files.
+`max_entries` defaults to 64 and accepts 1–256. Admitted compilation captures
+bounded diagnostics and replays them after completion; this opt-in changes the
+ordinary live-output timing. The `canonical-compilation-started` record reports
+`whole_command_cache` as `miss`, `hit` or `refused`, with its action key or refusal
+reason. `cargo_executed: false` on a hit refers to the compilation invocation.
+Test, program, benchmark, Clippy and documentation outcomes remain uncached.
+
+#### Retain private Cargo target state
+
 To retain Cargo's own private target state between local canonical commands,
 add this optional object to the same profile. Remote canonical services accept
 the same object in their server profile:
@@ -4402,9 +4452,10 @@ dependency's captured source or changing its exact upstream artifact inventory
 changes the key or refuses reuse. Unsupported actions preserve ordinary rustc
 execution rather than borrowing the external dependency class's evidence.
 
-The actual compilation inherits stdout and stderr, delivering Cargo JSON and compiler
-diagnostics as they are written with exact bytes and ordinary terminal/pipe
-behavior. There is no delayed replay or retained copy of these streams. A slow
+Without whole-command result caching, the actual compilation inherits stdout and
+stderr, delivering Cargo JSON and compiler diagnostics as they are written with
+exact bytes and ordinary terminal/pipe behavior. There is no delayed replay or
+retained copy of these streams. A slow
 consumer backpressures Cargo while the process supervisor still enforces the
 execution deadline and cancellation. Graph planning remains a bounded capture.
 The command returns Cargo's actual status; a timeout, cancellation or incomplete

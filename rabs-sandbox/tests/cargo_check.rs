@@ -309,6 +309,101 @@ pub fn marker(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
 }
 
 #[test]
+fn real_library_build_graph_covers_default_package_workspace_and_mixed_targets() {
+    let fixture = Fixture::new();
+
+    // The default selection contains both the ordinary library and a binary.
+    // The filtered workspace-unit list omits linked units, so only the complete
+    // graph can distinguish this from an admissible library-only build.
+    let mixed = validate_compilation_unit_graph(
+        &fixture.graph(Build, CompilationSelection::default()),
+        Build,
+    )
+    .unwrap();
+    assert!(!mixed.ordinary_library_builds_only());
+    assert!(!mixed.requires_closed_dependency_execution());
+    assert!(mixed.workspace_units().len() < mixed.units);
+
+    let package = validate_compilation_unit_graph(
+        &fixture.graph(
+            Build,
+            CompilationSelection {
+                packages: vec!["ordinary".into()],
+                ..CompilationSelection::default()
+            },
+        ),
+        Build,
+    )
+    .unwrap();
+    assert!(package.ordinary_library_builds_only());
+    assert_eq!((package.units, package.roots), (1, 1));
+
+    // Keep the binary source captured but explicitly deselect its auto-target.
+    // Plain `cargo build` and `--workspace` now prove closure without `--lib`.
+    let manifest = fixture.root().join("Cargo.toml");
+    let original = fs::read_to_string(&manifest).unwrap();
+    fs::write(
+        manifest,
+        original.replace("edition = \"2024\"", "edition = \"2024\"\nautobins = false"),
+    )
+    .unwrap();
+    for (workspace, roots) in [(false, 1), (true, 2)] {
+        let selection = CompilationSelection {
+            workspace,
+            ..CompilationSelection::default()
+        };
+        assert!(!selection.lib);
+        let report =
+            validate_compilation_unit_graph(&fixture.graph(Build, selection), Build).unwrap();
+        assert!(report.ordinary_library_builds_only());
+        assert!(!report.requires_closed_dependency_execution());
+        assert_eq!((report.units, report.roots), (2, roots));
+        assert_eq!(report.workspace_units().len(), report.units);
+    }
+
+    // Selecting build scripts, proc macros or test harnesses must still close
+    // off whole-command reuse even though the ordinary libraries remain.
+    for selection in [
+        CompilationSelection {
+            workspace: true,
+            all_targets: true,
+            ..CompilationSelection::default()
+        },
+        CompilationSelection {
+            workspace: true,
+            features: vec!["script".into()],
+            ..CompilationSelection::default()
+        },
+    ] {
+        let report =
+            validate_compilation_unit_graph(&fixture.graph(Build, selection), Build).unwrap();
+        assert!(!report.ordinary_library_builds_only());
+        assert!(report.requires_closed_dependency_execution());
+    }
+
+    // A linked library anywhere in the dependency graph is also outside the
+    // ordinary lib/rlib contract, even when the selected root stays ordinary.
+    let dependency_manifest = fixture.root().join("ordinary/Cargo.toml");
+    let ordinary = fs::read_to_string(&dependency_manifest).unwrap();
+    for linked_type in ["staticlib", "cdylib", "dylib"] {
+        fs::write(
+            &dependency_manifest,
+            format!("{ordinary}\n[lib]\ncrate-type=['rlib','{linked_type}']\n"),
+        )
+        .unwrap();
+        let report = validate_compilation_unit_graph(
+            &fixture.graph(Build, CompilationSelection::default()),
+            Build,
+        )
+        .unwrap();
+        assert!(!report.ordinary_library_builds_only(), "{linked_type}");
+        assert!(!report.requires_closed_dependency_execution());
+        assert!(report.workspace_units().len() < report.units);
+    }
+    fixture.assert_no_compilation_or_project_execution();
+}
+
+#[test]
 fn real_clippy_unit_graph_preserves_selection_without_compilation_or_lint_authority() {
     let fixture = Fixture::new();
     for selection in [

@@ -9,8 +9,8 @@
 //! - [`rabs_protocol::class_policy::policy_for`] must allow local caching under
 //!   `NetworkPolicy::DenyAll`, `SecretPolicy::NonePresented`, and
 //!   `provisional_outputs == false`.
-//! - Only closed `cargo check` commands and explicit `cargo build --lib`
-//!   commands whose complete validated graph builds ordinary Rust libraries
+//! - Only closed `cargo check` commands and `cargo build` commands whose
+//!   complete validated graph builds only ordinary Rust libraries
 //!   are admitted. Both require zero build scripts, zero procedural macros,
 //!   zero doctests, closed stdin, zero native C/C++/AR wrappers, closed network,
 //!   and read-only source/toolchain/home mounts. Other builds, `test`, `nextest`,
@@ -272,18 +272,18 @@ pub(super) fn evaluate_admission(
         });
     }
 
-    // 2. Admit checks and explicitly selected ordinary library builds. The
-    // flag alone is not proof: the full validated graph is checked below.
+    // 2. Admit checks and ordinary library-only builds. Cargo's default,
+    // package and workspace selections can all produce this closed graph;
+    // no selection flag can substitute for the full graph proof below.
     let closed_check = ctx.command == CompilationCommand::Check
         && ctx.args.first().map(String::as_str) == Some("check");
-    let selected_library_build = ctx.command == CompilationCommand::Build
-        && ctx.args.first().map(String::as_str) == Some("build")
-        && ctx.args.iter().any(|arg| arg == "--lib");
-    if !closed_check && !selected_library_build {
+    let library_build = ctx.command == CompilationCommand::Build
+        && ctx.args.first().map(String::as_str) == Some("build");
+    if !closed_check && !library_build {
         return Ok(WholeCommandAdmission::Refused {
             reason_code: "command_not_closed_check_or_library_build",
             detail: format!(
-                "command '{}' remains execution-only; CargoWholeCommandBounded admits only closed cargo check or ordinary cargo build --lib",
+                "command '{}' remains execution-only; CargoWholeCommandBounded admits only closed cargo check or library-only cargo build graphs",
                 ctx.command.as_str()
             ),
         });
@@ -309,10 +309,10 @@ pub(super) fn evaluate_admission(
             detail: "selected Cargo unit graph contains doctests".to_owned(),
         });
     }
-    if selected_library_build && !ctx.ordinary_library_builds_only {
+    if library_build && !ctx.ordinary_library_builds_only {
         return Ok(WholeCommandAdmission::Refused {
             reason_code: "unclosed_library_build_graph",
-            detail: "cargo build --lib requires every selected graph unit to build only lib/rlib outputs, without linked targets or test harnesses".to_owned(),
+            detail: "cargo build requires every selected graph unit to build only lib/rlib outputs, without linked targets or test harnesses".to_owned(),
         });
     }
 
@@ -1528,7 +1528,7 @@ mod tests {
             }
         ));
 
-        // 4. Unselected builds and unsupported command families MUST refuse!
+        // 4. Builds without a closed graph and unsupported command families MUST refuse!
         for (cmd, argv0) in [
             (CompilationCommand::Build, "build"),
             (CompilationCommand::Run, "run"),
@@ -1771,9 +1771,9 @@ mod tests {
             );
         }
 
-        // Graph evidence cannot override missing selection or output redirection.
+        // Graph evidence cannot override a command mismatch or output redirection.
         for (args, reason) in [
-            (vec!["build"], "command_not_closed_check_or_library_build"),
+            (vec!["check"], "command_not_closed_check_or_library_build"),
             (vec!["build", "--lib", "--timings"], "unclosed_output_flag"),
             (
                 vec!["build", "--lib", "--target-dir=/tmp/escape"],
@@ -1807,6 +1807,55 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn library_build_admission_uses_the_graph_for_default_package_and_workspace_selection() {
+        let dir = crate::test_util::private_tempdir();
+        let spec = sample_spec(dir.path());
+        let req = sample_request();
+        let support = supported_host();
+        let cfg = base_config();
+        let mut keys = BTreeSet::new();
+        for selection in [
+            vec![],
+            vec!["--lib"],
+            vec!["--package", "ordinary"],
+            vec!["--workspace"],
+            vec!["--workspace", "--exclude", "unselected"],
+        ] {
+            let args = ["build", "--offline", "--locked"]
+                .into_iter()
+                .chain(selection)
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            let mut ctx = make_ctx(
+                CompilationCommand::Build,
+                &req,
+                &args,
+                &spec,
+                &support,
+                false,
+                false,
+                false,
+            );
+            assert!(matches!(
+                evaluate_admission(&ctx, &cfg).unwrap(),
+                WholeCommandAdmission::Refused {
+                    reason_code: "unclosed_library_build_graph",
+                    ..
+                }
+            ));
+            ctx.ordinary_library_builds_only = true;
+            let WholeCommandAdmission::Admitted { action_key, .. } =
+                evaluate_admission(&ctx, &cfg).unwrap()
+            else {
+                panic!("closed library graph must admit {args:?}");
+            };
+            // The selection still participates in exact command identity;
+            // allowing more closed selections must not coalesce their keys.
+            assert!(keys.insert(action_key), "selection lost from key: {args:?}");
+        }
     }
 
     #[test]
