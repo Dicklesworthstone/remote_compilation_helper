@@ -7873,13 +7873,30 @@ mod tests {
             assert!(fleet.iter().any(|root| root.path == expected));
         }
         assert_eq!(surface.roots.scan_bases(), ["/data/projects"]);
-        let unsupported = rch_common::WorkerConfig {
+        // 28150c04 quotes every GC operand, so a literal storage path with a
+        // space is scanned exactly instead of being refused.
+        let literal = rch_common::WorkerConfig {
             remote_base: Some("/mnt/Build Disk/rch".into()),
             ..Default::default()
         };
-        let rejected = surface.fleet_rejections(&[unsupported]);
+        assert_eq!(
+            surface.roots_for(&literal).scan_bases(),
+            ["/data/projects", "/mnt/Build Disk/rch"]
+        );
+        assert!(surface.fleet_rejections(&[literal]).is_empty());
+        // A path the worker cannot address exactly is still reported and
+        // never becomes a scan root.
+        let unsupported = rch_common::WorkerConfig {
+            remote_base: Some("/mnt/../etc/rch".into()),
+            ..Default::default()
+        };
+        let rejected = surface.fleet_rejections(std::slice::from_ref(&unsupported));
         assert_eq!(rejected.len(), 1);
-        assert_eq!(rejected[0].path, "/mnt/Build Disk/rch");
+        assert_eq!(rejected[0].path, "/mnt/../etc/rch");
+        assert_eq!(
+            surface.roots_for(&unsupported).scan_bases(),
+            ["/data/projects"]
+        );
     }
 
     #[test]
@@ -7896,8 +7913,11 @@ mod tests {
         assert!(!accepted.iter().any(|root| root == "/private/tmp"));
         assert_eq!(merge_worker_gc_roots(&mut roots, &inventory).unwrap(), 0);
 
+        // A valid prefix must not escape an inventory that also names an
+        // unsafe root. "/" is refused by the shared validator; a one-segment
+        // root such as "/tmp" never was (is_safe_source_claim_root).
         for invalid in [
-            r#"{"schema_version":1,"roots":["/private/tmp/another/project","/tmp"]}"#,
+            r#"{"schema_version":1,"roots":["/private/tmp/another/project","/"]}"#,
             r#"{"schema_version":2,"roots":[]}"#,
             r#"{"schema_version":1,"roots":["/private/tmp/another/project"]"#,
         ] {

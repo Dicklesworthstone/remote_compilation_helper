@@ -4115,6 +4115,31 @@ cat "$RCH_OWNERSHIP_TEST_DIR/payload"
         directory
     }
 
+    /// A worker reaches placement only after rchd's registry health probe
+    /// provisions the recovery reserve (`readiness_command`). Admission then
+    /// shares that lease; a fresh registry instead races first provisioning,
+    /// which refuses concurrent openers by design ("refused, not awaited").
+    #[cfg(target_os = "linux")]
+    async fn provision_test_recovery_reserve(registry: &Path) {
+        let registry = registry.to_str().unwrap();
+        let script = format!(
+            "{}{}\n",
+            source_registry_recovery_setup(registry),
+            reserve_wrapper(rch_common::recovery_reserve::readiness_command(registry)),
+        );
+        let output = Command::new("sh")
+            .args(["-c", &script])
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     async fn test_source_intent(
         registry: &Path,
         roots: &[String],
@@ -5034,20 +5059,33 @@ printf 'legacy identity escaped its fence\n' > "$marker"
                 .unwrap();
             }
         }
-        // Both admissions reach the real metadata flock concurrently. Exactly
-        // one receives this source closure after the failed writes are fenced.
+        // Admission shares the provisioned reserve lease (62d085da), so both
+        // admissions reach the real metadata flock concurrently. Exactly one
+        // receives this source closure after the failed writes are fenced.
+        // (bd-ntjj7: reserve opens can still briefly refuse each other.)
+        provision_test_recovery_reserve(&registry).await;
         let (first, second) = tokio::join!(
             test_source_intent(&registry, &roots, "aa03", "acquire"),
             test_source_intent(&registry, &roots, "aa04", "acquire"),
         );
-        assert_ne!(first.status.success(), second.status.success());
+        assert_ne!(
+            first.status.success(),
+            second.status.success(),
+            "{first:?}\n{second:?}"
+        );
         let (winner, success, failure) = if first.status.success() {
             ("aa03", first, second)
         } else {
             ("aa04", second, first)
         };
-        assert!(String::from_utf8_lossy(&success.stderr).contains("RCH_SOURCE_CLAIM_QUARANTINED"));
-        assert!(String::from_utf8_lossy(&failure.stderr).contains("overlapping"));
+        assert!(
+            String::from_utf8_lossy(&success.stderr).contains("RCH_SOURCE_CLAIM_QUARANTINED"),
+            "{success:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&failure.stderr).contains("overlapping"),
+            "{failure:?}"
+        );
         for (token, bytes) in damaged {
             let name = format!("{token}.{digest}.pending");
             assert!(!registry.join(&name).exists());
@@ -5228,9 +5266,27 @@ printf 'legacy identity escaped its fence\n' > "$marker"
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn durable_source_registry_write_failure_keeps_partial_bytes_private() {
+        use std::os::unix::fs::MetadataExt as _;
+        let private_records = |registry: &Path| -> Vec<u64> {
+            std::fs::read_dir(registry)
+                .unwrap()
+                .map(Result::unwrap)
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".record-write.")
+                })
+                .map(|entry| entry.metadata().unwrap().len())
+                .collect()
+        };
         for limit in [0, 1] {
             let directory = private_tempdir();
             let registry = directory.path().join("registry");
+            // Admission only shares an already provisioned reserve, so the
+            // limit below reaches the claim writer instead of failing first
+            // provisioning (62d085da) before any record exists.
+            provision_test_recovery_reserve(&registry).await;
             // Real EFBIG from RLIMIT_FSIZE exercises zero-byte and truncated
             // writes, without a mocked printf, filesystem, sync, or rename.
             let roots = vec![format!(
@@ -5252,20 +5308,15 @@ printf 'legacy identity escaped its fence\n' > "$marker"
                 !output.status.success(),
                 "write limit must cause a real failure"
             );
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("RCH_SOURCE_CLAIM_WRITE_FAILED"),
+                "{output:?}"
+            );
             assert!(!registry.join(format!("bb01.{digest}.pending")).exists());
             assert!(!registry.join(format!("bb01.{digest}.claim")).exists());
-            let private: Vec<_> = std::fs::read_dir(&registry)
-                .unwrap()
-                .map(Result::unwrap)
-                .filter(|entry| {
-                    entry
-                        .file_name()
-                        .to_string_lossy()
-                        .starts_with(".record-write.")
-                })
-                .collect();
+            let private = private_records(&registry);
             assert_eq!(private.len(), 1, "retain the failed bytes for inspection");
-            let size = private[0].metadata().unwrap().len();
+            let size = private[0];
             assert_eq!(size == 0, limit == 0);
             assert!(size < roots[0].len() as u64);
             let other = vec![directory.path().join("other").display().to_string()];
@@ -5290,6 +5341,9 @@ printf 'legacy identity escaped its fence\n' > "$marker"
                 .status
                 .success()
         );
+        // Since 17abaef4 an owned cancellation hard-links its existing claim
+        // instead of writing a copy, so a full disk cannot block it: the
+        // fence is the claim's own inode and no record bytes are allocated.
         let script =
             source_intent_command(registry.to_str().unwrap(), &roots, "bc01", "cancel").unwrap();
         let output = Command::new("sh")
@@ -5298,12 +5352,16 @@ printf 'legacy identity escaped its fence\n' > "$marker"
             .output()
             .await
             .unwrap();
-        assert!(!output.status.success());
-        assert!(!registry.join(format!("bc01.{digest}.cancelling")).exists());
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"owned");
+        let claim = registry.join(format!("bc01.{digest}.claim"));
+        let fence = registry.join(format!("bc01.{digest}.cancelling"));
         assert_eq!(
-            std::fs::read_to_string(registry.join(format!("bc01.{digest}.claim"))).unwrap(),
-            contents
+            std::fs::metadata(&fence).unwrap().ino(),
+            std::fs::metadata(&claim).unwrap().ino()
         );
+        assert_eq!(std::fs::read_to_string(&claim).unwrap(), contents);
+        assert!(private_records(&registry).is_empty());
         assert!(
             !test_source_intent(&registry, &roots, "bc02", "acquire")
                 .await
@@ -5325,6 +5383,39 @@ printf 'legacy identity escaped its fence\n' > "$marker"
                 .status
                 .success()
         );
+
+        // A never-granted intent has no record to link: its cancellation
+        // must write one. The limit fails that write, keeps its bytes private
+        // and publishes no fence; an unlimited retry then settles it.
+        let unowned = vec![directory.path().join("unowned").display().to_string()];
+        let (unowned_contents, unowned_digest) = source_claim_roots(&unowned).unwrap();
+        let script =
+            source_intent_command(registry.to_str().unwrap(), &unowned, "bd01", "cancel").unwrap();
+        let output = Command::new("sh")
+            .args(["-c", &format!("trap '' XFSZ; ulimit -f 0; {script}")])
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("RCH_SOURCE_CLAIM_WRITE_FAILED"),
+            "{output:?}"
+        );
+        let receipt = registry
+            .join("cancelled")
+            .join(format!("bd01.{unowned_digest}.claim"));
+        assert!(
+            !registry
+                .join(format!("bd01.{unowned_digest}.cancelling"))
+                .exists()
+        );
+        assert!(!receipt.exists());
+        assert_eq!(private_records(&registry), [0_u64]);
+        let cancelled = test_source_intent(&registry, &unowned, "bd01", "cancel").await;
+        assert!(cancelled.status.success(), "{cancelled:?}");
+        assert_eq!(cancelled.stdout, b"unowned");
+        assert_eq!(std::fs::read_to_string(&receipt).unwrap(), unowned_contents);
     }
 
     #[cfg(target_os = "linux")]
@@ -8653,7 +8744,13 @@ exec /bin/ln \"$@\"\n",
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn source_lock_scaling_cancelled_acquisition_releases_its_prefix() {
-        let dir = tempfile::tempdir().unwrap().keep();
+        // Since d5a3bbb5 the native holder takes a closure nonblocking in root
+        // order and drops the acquired prefix before every retry, so a blocked
+        // closure holds its earlier root only for an instant per retry tick.
+        // Prove that it leaves that prefix to independent owners, and that
+        // cancelling the dispatcher future kills the holder, closes every lock
+        // descriptor and can never grant the closure afterwards.
+        let dir = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
         let a = dir.join("a.lock").display().to_string();
         let b = dir.join("b.lock").display().to_string();
         let first_script = build_remote_source_authority_lock_cmd(
@@ -8680,6 +8777,15 @@ exec /bin/ln \"$@\"\n",
         )
         .unwrap();
         let (child, bootstrap) = local_source_lock_transport(WorkerPlatform::Posix, &script);
+        // Every exec in the transport and holder chain keeps this PID.
+        let pid = child.id().unwrap();
+        let opened = |path: &str| {
+            std::fs::read_dir(format!("/proc/{pid}/fd")).is_ok_and(|entries| {
+                entries.filter_map(Result::ok).any(|entry| {
+                    std::fs::read_link(entry.path()).is_ok_and(|target| target == Path::new(path))
+                })
+            })
+        };
         let mut second = Box::pin(finish_source_authority_lock_acquisition(
             child,
             WorkerId::new("partial-owner"),
@@ -8688,6 +8794,8 @@ exec /bin/ln \"$@\"\n",
             Duration::from_secs(20),
             false,
         ));
+        // The holder opens every lock before its first attempt: an open `b`
+        // means it is already contending for the complete closure.
         timeout(Duration::from_secs(5), async {
             loop {
                 assert!(
@@ -8695,23 +8803,61 @@ exec /bin/ln \"$@\"\n",
                         .await
                         .is_err()
                 );
-                if source_lock_scaling_is_held(&a).await {
+                if opened(&b) {
                     break;
                 }
             }
         })
         .await
+        .expect("waiter never contended for its busy root");
+        assert!(
+            timeout(Duration::from_millis(200), &mut second)
+                .await
+                .is_err()
+        );
+        let independent_script = build_remote_source_authority_lock_cmd(
+            dir.to_str().unwrap(),
+            &exclusive_source_locks(std::slice::from_ref(&a)),
+            "INDEPENDENT",
+        )
         .unwrap();
+        let (child, bootstrap) =
+            local_source_lock_transport(WorkerPlatform::Posix, &independent_script);
+        let independent = finish_source_authority_lock_acquisition(
+            child,
+            WorkerId::new("independent-prefix-owner"),
+            "INDEPENDENT",
+            bootstrap.as_deref(),
+            Duration::from_secs(5),
+            false,
+        )
+        .await
+        .expect("a blocked closure kept its earlier root reserved");
+        assert!(
+            timeout(Duration::from_millis(200), &mut second)
+                .await
+                .is_err()
+        );
+        independent.release().await.unwrap();
         drop(second);
         timeout(Duration::from_secs(5), async {
-            while source_lock_scaling_is_held(&a).await {
+            while opened(&a) || opened(&b) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("aborted acquisition leaked its partial lock set");
+        .expect("cancelled acquisition kept its lock descriptors");
+        assert!(
+            !source_lock_scaling_is_held(&a).await,
+            "aborted acquisition leaked its partial lock set"
+        );
         assert!(source_lock_scaling_is_held(&b).await);
         first.release().await.unwrap();
-        assert!(!source_lock_scaling_is_held(&b).await);
+        // A surviving waiter would take the freed closure within one tick.
+        for _ in 0..30 {
+            assert!(!source_lock_scaling_is_held(&a).await);
+            assert!(!source_lock_scaling_is_held(&b).await);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 }
