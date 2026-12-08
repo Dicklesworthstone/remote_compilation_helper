@@ -7635,9 +7635,13 @@ mkdir -p {} && rm -f {} && {launch}",
             // The readers can spawn further shells, so this untracked path
             // lets timeout own their process group instead of killing only its
             // direct child. Tracked workloads use their existing group owner.
+            // uutils timeout 0.10 (/usr/bin/timeout on the Ubuntu fleet) never
+            // signals the group for KILL: it first tries to ignore KILL, which
+            // fails. Prefer GNU's copy, as rch_group_timeout does (bd-y9xhs).
             shell_command_with_literal_script(
                 &format!(
-                    "LC_ALL=C timeout --verbose --signal=KILL --preserve-status {timeout_secs} \
+                    "LC_ALL=C \"$(command -v gnutimeout || command -v gtimeout || printf timeout)\" \
+--verbose --signal=KILL --preserve-status {timeout_secs} \
 sh -c 'exec \"$@\" 2>&3 3>&-' rch-timeout sh -c"
                 ),
                 command,
@@ -7657,7 +7661,9 @@ case \"$__line\" in \
 {status_marker}*) __seen=$((__seen + 1)); __value=${{__line#{status_marker}}}; \
 case \"$__value\" in ''|*[!0-9]*) __bad=1;; *) \
 if [ \"${{#__value}}\" -le 3 ] && [ \"$__value\" -le 255 ]; then __s=$__value; else __bad=1; fi;; esac;; \
-\"timeout: sending signal KILL to command 'sh'\") __deadline=1; printf '%s\\n' \"$__line\" >&2;; \
+\"timeout: sending signal KILL to command 'sh'\"|\
+\"gnutimeout: sending signal KILL to command 'sh'\"|\
+\"gtimeout: sending signal KILL to command 'sh'\") __deadline=1; printf '%s\\n' \"$__line\" >&2;; \
 *) printf '%s\\n' \"$__line\" >&2;; esac; done; \
 if [ \"$__seen\" -ne 1 ] || [ \"$__bad\" -ne 0 ]; then exit 125; fi; \
 if [ \"$__s\" -eq 137 ] && [ \"$__deadline\" -eq 1 ]; then printf '\\n{marker}\\n' >&2; fi; \
