@@ -189,7 +189,6 @@ fn disk_ratio_cap_cli_invalidates_legacy_cache_without_losing_explicit_policy() 
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         let config_path = root.join("config/config.toml");
-        let cache_path = root.join("cache/rch/config.cache.json");
         if explicit_uncapped {
             successful_stdout(run_config_cli(
                 root,
@@ -210,16 +209,31 @@ fn disk_ratio_cap_cli_invalidates_legacy_cache_without_losing_explicit_policy() 
             assert_eq!(response["success"], true);
             assert_eq!(response["command"], "config show");
         };
-        let read_cache = || -> serde_json::Value {
-            serde_json::from_slice(&std::fs::read(&cache_path).expect("CLI creates its cache"))
-                .unwrap()
-        };
         let expected_cap = if explicit_uncapped {
             serde_json::json!("uncapped")
         } else {
             serde_json::json!(25.0)
         };
         show();
+        // Exercise the slot written by this context without coupling schema
+        // invalidation to the cache's context hashing implementation.
+        let cache_paths: Vec<_> = std::fs::read_dir(root.join("cache/rch"))
+            .expect("CLI creates its isolated cache directory")
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        name.starts_with("config.cache.") && name.ends_with(".json")
+                    })
+            })
+            .collect();
+        assert_eq!(cache_paths.len(), 1, "one context writes one cache slot");
+        let cache_path = cache_paths.into_iter().next().unwrap();
+        let read_cache = || -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(&cache_path).expect("CLI creates its cache"))
+                .unwrap()
+        };
         let mut legacy = read_cache();
         let current_schema = legacy["schema_version"].as_u64().unwrap();
         assert!(

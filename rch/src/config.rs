@@ -149,6 +149,13 @@ fn config_dir_from_env_value(value: Option<&OsStr>) -> Option<PathBuf> {
 // Runtime env and CLI overrides are intentionally applied after cache read.
 // They are not represented in the cache key and must never be memoized.
 //
+// Keep separate source contexts in a bounded set of slots. One global file
+// made agents working in different projects evict each other's unchanged
+// configurations on every invocation (#161). Each lookup still reads and
+// deserializes only one config, without an index, directory scan or global
+// read/modify/write lock. A slot collision is only a cache miss: the complete
+// source fingerprints, not the slot number, decide whether a hit is valid.
+//
 // Environment-derived defaults are not memoized either. The built-in
 // `general.socket_path` depends on the process environment
 // (`XDG_RUNTIME_DIR`, then the user cache dir), so the cache records whether
@@ -162,6 +169,9 @@ fn config_dir_from_env_value(value: Option<&OsStr>) -> Option<PathBuf> {
 // that key in TOML and cache a config without it, so unchanged source metadata
 // must not let an upgraded reader silently lose the configured policy.
 const CACHE_SCHEMA_VERSION: u32 = 10;
+
+/// Bound persistent cache growth even when agents visit many temporary trees.
+const CONFIG_CACHE_SLOTS: u8 = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct SourceFingerprint {
@@ -223,8 +233,22 @@ fn cache_dir() -> Option<PathBuf> {
     ProjectDirs::from("com", "rch", "rch").map(|dirs| dirs.cache_dir().to_path_buf())
 }
 
-fn cache_file_path() -> Option<PathBuf> {
-    cache_dir().map(|d| d.join("config.cache.json"))
+fn cache_file_path_in<'a>(
+    directory: &Path,
+    sources: impl IntoIterator<Item = &'a Path>,
+) -> PathBuf {
+    let mut context = blake3::Hasher::new();
+    context.update(b"rch-config-source-context-v1\0");
+    for source in sources {
+        let bytes = source.as_os_str().as_encoded_bytes();
+        // Length framing distinguishes path boundaries and source order.
+        // Metadata belongs in the hit check, so an edited source replaces
+        // its old entry rather than consuming another cache slot.
+        context.update(&(bytes.len() as u64).to_le_bytes());
+        context.update(bytes);
+    }
+    let slot = context.finalize().as_bytes()[0] % CONFIG_CACHE_SLOTS;
+    directory.join(format!("config.cache.{slot:02x}.json"))
 }
 
 fn source_fingerprint(path: PathBuf) -> SourceFingerprint {
@@ -327,8 +351,11 @@ fn stable_source_fingerprints(
 }
 
 fn try_read_cache() -> Option<RchConfig> {
-    let path = cache_file_path()?;
-    try_read_cache_at(&path, current_source_fingerprints)
+    let sources = resolved_source_paths();
+    let path = cache_file_path_in(&cache_dir()?, sources.iter().map(PathBuf::as_path));
+    try_read_cache_at(&path, || {
+        sources.into_iter().map(source_fingerprint).collect()
+    })
 }
 
 fn try_read_cache_at(
@@ -359,10 +386,24 @@ fn try_read_cache_at(
     }
     let current = fingerprints();
     if cached.source_fingerprints != current {
-        tracing::debug!(
-            target: "rch::hook::config_cache",
-            "config.cache.miss_source_changed",
-        );
+        let same_context = cached
+            .source_fingerprints
+            .iter()
+            .map(|source| &source.path)
+            .eq(current.iter().map(|source| &source.path));
+        if same_context {
+            tracing::debug!(
+                target: "rch::hook::config_cache",
+                path = %path.display(),
+                "config.cache.miss_source_changed",
+            );
+        } else {
+            tracing::debug!(
+                target: "rch::hook::config_cache",
+                path = %path.display(),
+                "config.cache.miss_context_changed",
+            );
+        }
         return None;
     }
     tracing::debug!(
@@ -382,9 +423,24 @@ fn try_write_cache(
     source_fingerprints: Vec<SourceFingerprint>,
     socket_path_from_default: bool,
 ) {
-    let Some(path) = cache_file_path() else {
+    let Some(directory) = cache_dir() else {
         return;
     };
+    let path = cache_file_path_in(
+        &directory,
+        source_fingerprints
+            .iter()
+            .map(|source| source.path.as_path()),
+    );
+    try_write_cache_at(&path, config, source_fingerprints, socket_path_from_default);
+}
+
+fn try_write_cache_at(
+    path: &Path,
+    config: &RchConfig,
+    source_fingerprints: Vec<SourceFingerprint>,
+    socket_path_from_default: bool,
+) {
     if let Some(parent) = path.parent()
         && let Err(e) = std::fs::create_dir_all(parent)
     {
@@ -428,7 +484,7 @@ fn try_write_cache(
         tracing::warn!(target: "rch::hook::config_cache", error = %e, "config.cache.write_failed");
         return;
     }
-    if let Err(e) = std::fs::rename(&tmp, &path) {
+    if let Err(e) = std::fs::rename(&tmp, path) {
         // Clean up the temp file if rename failed.
         let _ = std::fs::remove_file(&tmp);
         tracing::warn!(target: "rch::hook::config_cache", error = %e, "config.cache.write_failed");
@@ -491,10 +547,10 @@ fn load_config_uncached_from_paths(
 
 /// Load configuration from all sources.
 ///
-/// Performance (t15): a source-fingerprint+schema-keyed binary cache lives at
-/// `~/.cache/rch/config.cache.json`. Cache hit on a typical config takes
-/// roughly 10x less than re-parsing TOML — important for the hook's
-/// <5ms hot-path budget.
+/// Performance (t15): source-context slots under `~/.cache/rch/` cache the
+/// parsed on-disk merge. Each hit checks the complete source fingerprints and
+/// schema while reading one config; alternating projects can retain their
+/// unchanged entries without reparsing TOML on each invocation.
 ///
 /// CLI overrides (`self_healing_overrides`) are applied AFTER the cache
 /// load because they reflect runtime CLI flags, not on-disk state. The
@@ -7464,6 +7520,202 @@ confidence_threshold = 0.80
             let _ = std::fs::create_dir_all(parent);
         }
         std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn config_cache_keeps_unchanged_alternating_project_contexts() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache_dir = directory.path().join("cache");
+        let user_path = directory.path().join("user.toml");
+        std::fs::write(
+            &user_path,
+            "[general]\nlog_level = \"debug\"\nsocket_path = \"/configured/rch.sock\"\n",
+        )
+        .unwrap();
+        let first = vec![
+            user_path.clone(),
+            directory.path().join("project-a/.rch/config.toml"),
+        ];
+        let first_cache = super::cache_file_path_in(&cache_dir, first.iter().map(PathBuf::as_path));
+        // Exercise independent slots regardless of the temporary root spelling.
+        // The separate collision test covers contexts that share a slot.
+        let second = (0..1024)
+            .map(|index| {
+                vec![
+                    user_path.clone(),
+                    directory
+                        .path()
+                        .join(format!("project-b-{index}/.rch/config.toml")),
+                ]
+            })
+            .find(|sources| {
+                super::cache_file_path_in(&cache_dir, sources.iter().map(PathBuf::as_path))
+                    != first_cache
+            })
+            .expect("two distinct cache slots");
+
+        for (sources, level) in [(&first, "warn"), (&second, "error")] {
+            let project_config = &sources[1];
+            let project = project_config.parent().unwrap().parent().unwrap();
+            let nested = project.join("crates/example/src");
+            std::fs::create_dir_all(project_config.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(project.join(".git")).unwrap();
+            std::fs::create_dir_all(&nested).unwrap();
+            std::fs::write(
+                project_config,
+                format!("[general]\nlog_level = \"{level}\"\n"),
+            )
+            .unwrap();
+            // A change of CWD within the same project resolves the same source
+            // context; an invocation in another project retains its own merge.
+            assert_eq!(
+                super::find_project_config_from(&nested).as_ref(),
+                Some(project_config)
+            );
+            let parsed =
+                load_config_uncached_from_paths(Some(&user_path), Some(project_config)).unwrap();
+            let cache_path =
+                super::cache_file_path_in(&cache_dir, sources.iter().map(PathBuf::as_path));
+            super::try_write_cache_at(
+                &cache_path,
+                &parsed,
+                sources
+                    .iter()
+                    .cloned()
+                    .map(super::source_fingerprint)
+                    .collect(),
+                false,
+            );
+        }
+
+        let mut hits = 0;
+        for (sources, level) in [(&first, "warn"), (&second, "error")]
+            .into_iter()
+            .cycle()
+            .take(12)
+        {
+            let path = super::cache_file_path_in(&cache_dir, sources.iter().map(PathBuf::as_path));
+            let restored = super::try_read_cache_at(&path, || {
+                sources
+                    .iter()
+                    .cloned()
+                    .map(super::source_fingerprint)
+                    .collect()
+            })
+            .expect("unchanged project context should still be cached");
+            assert_eq!(restored.general.log_level, level);
+            assert_eq!(restored.general.socket_path, "/configured/rch.sock");
+            hits += 1;
+        }
+        assert_eq!(hits, 12, "alternation must not force another TOML parse");
+        assert_eq!(std::fs::read_dir(&cache_dir).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn config_cache_context_retains_source_creation_and_edit_invalidation() {
+        let directory = tempfile::tempdir().unwrap();
+        let user_path = directory.path().join("user.toml");
+        let project_path = directory.path().join("project.toml");
+        let sources = [user_path.clone(), project_path.clone()];
+        let path = super::cache_file_path_in(
+            &directory.path().join("cache"),
+            sources.iter().map(PathBuf::as_path),
+        );
+        let fingerprints = || {
+            sources
+                .iter()
+                .cloned()
+                .map(super::source_fingerprint)
+                .collect()
+        };
+        std::fs::write(&user_path, "[general]\nlog_level = \"info\"\n").unwrap();
+        let initial = load_config_uncached_from_paths(Some(&user_path), None).unwrap();
+        super::try_write_cache_at(&path, &initial, fingerprints(), true);
+        assert_eq!(
+            super::try_read_cache_at(&path, fingerprints)
+                .unwrap()
+                .general
+                .log_level,
+            "info"
+        );
+
+        std::fs::write(&project_path, "[general]\nlog_level = \"error\"\n").unwrap();
+        assert!(super::try_read_cache_at(&path, fingerprints).is_none());
+        let parsed =
+            load_config_uncached_from_paths(Some(&user_path), Some(&project_path)).unwrap();
+        super::try_write_cache_at(&path, &parsed, fingerprints(), true);
+        assert_eq!(
+            super::try_read_cache_at(&path, fingerprints)
+                .unwrap()
+                .general
+                .log_level,
+            "error"
+        );
+
+        std::fs::write(&user_path, "[general]\nlog_level = \"trace\"\n").unwrap();
+        assert!(super::try_read_cache_at(&path, fingerprints).is_none());
+        let parsed =
+            load_config_uncached_from_paths(Some(&user_path), Some(&project_path)).unwrap();
+        super::try_write_cache_at(&path, &parsed, fingerprints(), true);
+        std::fs::write(&project_path, "[general]\nlog_level = \"warn\"\n").unwrap();
+        assert!(super::try_read_cache_at(&path, fingerprints).is_none());
+        assert_eq!(
+            path,
+            super::cache_file_path_in(
+                &directory.path().join("cache"),
+                sources.iter().map(PathBuf::as_path)
+            ),
+            "metadata edits reuse the slot but invalidate its payload"
+        );
+    }
+
+    #[test]
+    fn config_cache_slot_collisions_never_return_another_context() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut slots = HashMap::new();
+        // More contexts than slots guarantees a collision without relying on
+        // a particular hash implementation or fixture directory spelling.
+        let (path, first, second) = (0..=super::CONFIG_CACHE_SLOTS)
+            .find_map(|index| {
+                let source = directory.path().join(format!("project-{index}.toml"));
+                let path = super::cache_file_path_in(directory.path(), [source.as_path()]);
+                slots
+                    .insert(path.clone(), source.clone())
+                    .map(|previous| (path, previous, source))
+            })
+            .expect("persistent cache slot count must be bounded");
+        assert_ne!(first, second);
+        let mut first_config = RchConfig::default();
+        first_config.general.log_level = "warn".into();
+        super::try_write_cache_at(
+            &path,
+            &first_config,
+            vec![super::source_fingerprint(first.clone())],
+            true,
+        );
+        assert!(
+            super::try_read_cache_at(&path, || vec![super::source_fingerprint(second.clone())])
+                .is_none()
+        );
+        let mut second_config = RchConfig::default();
+        second_config.general.log_level = "error".into();
+        super::try_write_cache_at(
+            &path,
+            &second_config,
+            vec![super::source_fingerprint(second.clone())],
+            true,
+        );
+        assert_eq!(
+            super::try_read_cache_at(&path, || vec![super::source_fingerprint(second)])
+                .unwrap()
+                .general
+                .log_level,
+            "error"
+        );
+        assert!(
+            super::try_read_cache_at(&path, || vec![super::source_fingerprint(first)]).is_none()
+        );
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 
     #[test]
