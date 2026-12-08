@@ -445,6 +445,9 @@ struct ActivePrefix {
     expected: ToolchainFile,
     file: File,
     offset: u64,
+    hash: Sha256,
+    started_empty: bool,
+    appended: bool,
     writable: bool,
 }
 
@@ -673,7 +676,7 @@ impl CacheWriter {
                 return Err(invalid("toolchain prefix seed changed during copying"));
             }
         }
-        if <[u8; 32]>::from(hash.finalize()) != sha256 {
+        if <[u8; 32]>::from(hash.clone().finalize()) != sha256 {
             return Err(invalid(
                 "toolchain prefix seed digest differs from selection",
             ));
@@ -683,6 +686,9 @@ impl CacheWriter {
             expected: expected.clone(),
             file,
             offset,
+            hash,
+            started_empty: offset == 0,
+            appended: false,
             writable: true,
         });
         checkpoint(stopped)
@@ -698,7 +704,7 @@ impl CacheWriter {
         bytes: &[u8],
         stopped: &impl Fn() -> bool,
     ) -> io::Result<()> {
-        self.check(stopped)?;
+        checkpoint(stopped)?;
         let Some(active) = &self.active else {
             return Ok(());
         };
@@ -713,19 +719,10 @@ impl CacheWriter {
             .filter(|next| *next <= expected.bytes)
             .ok_or_else(|| invalid("toolchain prefix exceeds its file"))?;
         let name = self.cache.object_name(&expected.sha256);
-        let stored = self
-            .entries
-            .get(&name)
-            .ok_or_else(|| invalid("toolchain prefix inventory disappeared"))?;
-        if offset != active.offset
-            || bytes.is_empty()
-            || bytes.len() > MAX_TOOLCHAIN_CHUNK
-            || !same_state(&stored.metadata, &active.file.metadata()?)
-            || !same_state(
-                &stored.metadata,
-                &self.cache.open_child(&name, false)?.metadata()?,
-            )
-        {
+        if !self.entries.contains_key(&name) {
+            return Err(invalid("toolchain prefix inventory disappeared"));
+        }
+        if offset != active.offset || bytes.is_empty() || bytes.len() > MAX_TOOLCHAIN_CHUNK {
             return Err(invalid(
                 "toolchain prefix offset or owned generation changed",
             ));
@@ -733,33 +730,23 @@ impl CacheWriter {
         if !self.reserve(bytes.len() as u64, false, stopped)? {
             // Keep the largest retained prefix within the same total capacity.
             // Stop growing it, but retain ownership until ordinary completion.
-            self.active.as_mut().unwrap().writable = false;
+            let active = self.active.as_mut().unwrap();
+            active.writable = false;
+            if let Some(entry) = self.entries.get_mut(&name) {
+                entry.metadata = active.file.metadata()?;
+            }
             return Ok(());
         }
         let active = self.active.as_mut().unwrap();
-        if active.file.stream_position()? != offset {
-            return Err(invalid("toolchain prefix writer cursor changed"));
-        }
         active.file.write_all(bytes)?;
-        let metadata = active.file.metadata()?;
-        if !private_file(&metadata, 1, false)
-            || metadata.len() != next
-            || !same_state(&metadata, &self.cache.open_child(&name, false)?.metadata()?)
-        {
-            return Err(invalid("toolchain prefix changed during append"));
-        }
+        active.hash.update(bytes);
         active.offset = next;
+        active.appended = true;
         self.total += bytes.len() as u64;
-        let used = metadata.modified()?;
-        self.entries.insert(
-            name,
-            Entry {
-                bytes: next,
-                used,
-                metadata,
-            },
-        );
-        self.check(stopped)
+        if let Some(entry) = self.entries.get_mut(&name) {
+            entry.bytes = next;
+        }
+        checkpoint(stopped)
     }
 
     pub fn finish_prefix(
@@ -767,28 +754,82 @@ impl CacheWriter {
         expected: &ToolchainFile,
         stopped: &impl Fn() -> bool,
     ) -> io::Result<()> {
+        let _ = self.finish_prefix_inner(expected, false, stopped)?;
+        Ok(())
+    }
+
+    /// Finalize an active prefix and verify its complete generation, returning
+    /// `Ok(true)` when the held private object already contains every byte of
+    /// `expected` with matching SHA-256 and can stay protected without a second
+    /// full-file copy through `remember`.
+    pub fn finish_completed_prefix(
+        &mut self,
+        expected: &ToolchainFile,
+        stopped: &impl Fn() -> bool,
+    ) -> io::Result<bool> {
+        self.finish_prefix_inner(expected, true, stopped)
+    }
+
+    fn finish_prefix_inner(
+        &mut self,
+        expected: &ToolchainFile,
+        retain_verified_complete: bool,
+        stopped: &impl Fn() -> bool,
+    ) -> io::Result<bool> {
         self.check(stopped)?;
-        if let Some(active) = self.active.take() {
-            if &active.expected != expected {
-                return Err(invalid("another toolchain prefix was completed"));
-            }
-            let name = self.cache.object_name(&expected.sha256);
-            let entry = self
-                .entries
-                .get(&name)
-                .ok_or_else(|| invalid("completed toolchain prefix disappeared"))?;
-            if !same_state(&entry.metadata, &active.file.metadata()?)
-                || !same_state(
-                    &entry.metadata,
-                    &self.cache.open_child(&name, false)?.metadata()?,
-                )
-            {
-                return Err(invalid("completed toolchain prefix generation changed"));
+        let Some(active) = self.active.take() else {
+            return Ok(false);
+        };
+        if &active.expected != expected {
+            return Err(invalid("another toolchain prefix was completed"));
+        }
+        let name = self.cache.object_name(&expected.sha256);
+        let stored_metadata = self
+            .entries
+            .get(&name)
+            .ok_or_else(|| invalid("completed toolchain prefix disappeared"))?
+            .metadata
+            .clone();
+        let metadata = active.file.metadata()?;
+        let same_owner = if active.appended && active.writable {
+            same_inode(&stored_metadata, &metadata)
+        } else {
+            same_state(&stored_metadata, &metadata)
+        };
+        if !private_file(&metadata, 1, false)
+            || metadata.len() != active.offset
+            || !same_owner
+            || !same_state(&metadata, &self.cache.open_child(&name, false)?.metadata()?)
+        {
+            return Err(invalid("completed toolchain prefix generation changed"));
+        }
+        let used = metadata.modified()?;
+        self.entries.insert(
+            name.clone(),
+            Entry {
+                bytes: active.offset,
+                used,
+                metadata,
+            },
+        );
+        if retain_verified_complete && active.writable && active.offset == expected.bytes {
+            let actual: [u8; 32] = active.hash.finalize().into();
+            if actual == expected.sha256 {
+                // `name` is already in `self.protected`, private, read-only,
+                // exact-length and cryptographically verified.
+                return Ok(true);
             }
             self.protected.remove(&name);
-            self.evictable.insert((entry.used, name));
+            if active.started_empty {
+                self.remove(&name, stopped)?;
+            } else {
+                self.evictable.insert((used, name));
+            }
+            return Ok(false);
         }
-        Ok(())
+        self.protected.remove(&name);
+        self.evictable.insert((used, name));
+        Ok(false)
     }
 
     /// Destination errors merely disable optional checkpoints. Source errors
@@ -1394,5 +1435,52 @@ mod tests {
         assert!(same_inode(&before, &fs::metadata(&object).unwrap()));
         assert!(!writer.protected.contains(&object_name(&expected.sha256)));
         receiver.seal(|| false).unwrap().verify(|| false).unwrap();
+    }
+
+    #[test]
+    fn completed_prefix_retains_verified_file_and_drops_mismatched_digest() {
+        let owner = private();
+        let bytes = vec![0x5a; MAX_TOOLCHAIN_CHUNK * 2 + 13];
+        let expected = expected(&bytes);
+        let cache = ToolchainFileCache::open(owner.path(), expected.bytes * 2).unwrap();
+        let mut writer = cache.writer(&|| false).unwrap().unwrap();
+        writer
+            .begin_prefix(&expected, None, 0, Sha256::digest([]).into(), &|| false)
+            .unwrap();
+        for (index, chunk) in bytes.chunks(MAX_TOOLCHAIN_CHUNK).enumerate() {
+            writer
+                .append_prefix(
+                    &expected,
+                    (index * MAX_TOOLCHAIN_CHUNK) as u64,
+                    chunk,
+                    &|| false,
+                )
+                .unwrap();
+        }
+        assert!(
+            writer
+                .finish_completed_prefix(&expected, &|| false)
+                .unwrap()
+        );
+        assert!(writer.protected.contains(&object_name(&expected.sha256)));
+        assert_eq!(
+            reusable_bytes(&cache, &expected, false),
+            Some(bytes.clone())
+        );
+
+        let mut bogus = expected.clone();
+        bogus.sha256 = [0xaa; 32];
+        writer
+            .begin_prefix(&bogus, None, 0, Sha256::digest([]).into(), &|| false)
+            .unwrap();
+        for (index, chunk) in bytes.chunks(MAX_TOOLCHAIN_CHUNK).enumerate() {
+            writer
+                .append_prefix(&bogus, (index * MAX_TOOLCHAIN_CHUNK) as u64, chunk, &|| {
+                    false
+                })
+                .unwrap();
+        }
+        assert!(!writer.finish_completed_prefix(&bogus, &|| false).unwrap());
+        assert!(!cache.root.path.join(object_name(&bogus.sha256)).exists());
     }
 }

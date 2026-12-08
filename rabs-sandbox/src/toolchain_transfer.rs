@@ -1616,4 +1616,53 @@ mod tests {
         fs::write(&target, b"mutated after capture\n").unwrap();
         assert!(prepared.sync(|| false).is_err());
     }
+
+    #[test]
+    fn toolchain_file_reader_streams_chunks_and_rejects_mutations() {
+        let source = tempfile::tempdir().unwrap();
+        fs::create_dir(source.path().join("bin")).unwrap();
+        let expected: Vec<u8> = (0..(MAX_TOOLCHAIN_CHUNK * 2 + 19))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        fs::write(source.path().join("bin/compiler"), &expected).unwrap();
+        let parent = private();
+        let prepared = capture_toolchain(
+            source.path(),
+            &parent.path().join("retained-stream"),
+            None,
+            &ToolchainLimits::default(),
+            || false,
+        )
+        .unwrap();
+        let mut reader = prepared
+            .open_file_reader("bin/compiler", 7, || false)
+            .unwrap();
+        let mut buf = Vec::with_capacity(MAX_TOOLCHAIN_CHUNK);
+        let mut collected = Vec::new();
+        loop {
+            let n = reader
+                .read_next_into(&mut buf, MAX_TOOLCHAIN_CHUNK, || false)
+                .unwrap();
+            if n == 0 {
+                break;
+            }
+            collected.extend_from_slice(&buf);
+        }
+        reader.finish(|| false).unwrap();
+        assert_eq!(collected, expected[7..]);
+
+        let mut mutated_reader = prepared
+            .open_file_reader("bin/compiler", 0, || false)
+            .unwrap();
+        assert!(
+            mutated_reader
+                .read_next_into(&mut buf, MAX_TOOLCHAIN_CHUNK, || false)
+                .unwrap()
+                > 0
+        );
+        let retained_file = prepared.root().join("bin/compiler");
+        fs::set_permissions(&retained_file, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&retained_file, b"tampered mid-stream").unwrap();
+        assert!(mutated_reader.finish(|| false).is_err());
+    }
 }

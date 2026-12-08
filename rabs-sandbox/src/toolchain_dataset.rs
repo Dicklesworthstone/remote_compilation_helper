@@ -65,6 +65,47 @@ pub struct PreparedToolchain {
     file_hashes: Vec<[u8; 32]>,
 }
 
+/// Sequential descriptor-anchored reader for a single inventoried toolchain file.
+pub struct ToolchainFileReader<'a> {
+    #[cfg(target_os = "linux")]
+    inner: linux::FileReader<'a>,
+    #[cfg(not(target_os = "linux"))]
+    _marker: std::marker::PhantomData<&'a ()>,
+}
+
+impl ToolchainFileReader<'_> {
+    /// Read the next bounded chunk into a reusable caller buffer.
+    pub fn read_next_into(
+        &mut self,
+        buffer: &mut Vec<u8>,
+        maximum: usize,
+        stopped: impl Fn() -> bool,
+    ) -> io::Result<usize> {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.read_next_into(buffer, maximum, &stopped)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (buffer, maximum, stopped);
+            Err(unsupported())
+        }
+    }
+
+    /// Revalidate the held file descriptor, anchored path and dataset root stamps.
+    pub fn finish(self, stopped: impl Fn() -> bool) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.finish(&stopped)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = stopped;
+            Err(unsupported())
+        }
+    }
+}
+
 impl PreparedToolchain {
     #[must_use]
     pub fn root(&self) -> &Path {
@@ -181,6 +222,30 @@ impl PreparedToolchain {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (path, offset, maximum, stopped);
+            Err(unsupported())
+        }
+    }
+
+    /// Open a sequential descriptor-anchored reader for one inventoried file.
+    ///
+    /// Keeps one validated descriptor open across consecutive chunks instead of
+    /// reopening and restatting the same immutable file every 64 KiB, then
+    /// revalidates the file, path and root stamps in [`ToolchainFileReader::finish`].
+    pub fn open_file_reader<'a>(
+        &'a self,
+        path: &'a str,
+        offset: u64,
+        stopped: impl Fn() -> bool,
+    ) -> io::Result<ToolchainFileReader<'a>> {
+        #[cfg(target_os = "linux")]
+        {
+            Ok(ToolchainFileReader {
+                inner: self.inventory.open_file_reader(path, offset, &stopped)?,
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (path, offset, stopped);
             Err(unsupported())
         }
     }
@@ -490,6 +555,50 @@ mod linux {
         kind: Kind,
     }
 
+    pub(super) struct FileReader<'a> {
+        inventory: &'a Inventory,
+        source: File,
+        path: &'a str,
+        entry_stamp: &'a Stamp,
+        root_stamp: &'a Stamp,
+        offset: u64,
+    }
+
+    impl FileReader<'_> {
+        pub(super) fn read_next_into(
+            &mut self,
+            buffer: &mut Vec<u8>,
+            maximum: usize,
+            stopped: &impl Fn() -> bool,
+        ) -> io::Result<usize> {
+            checkpoint(stopped)?;
+            require(
+                maximum > 0 && maximum <= crate::toolchain_transfer::MAX_TOOLCHAIN_CHUNK,
+                "toolchain chunk size outside its bound",
+            )?;
+            let length = usize::try_from((self.entry_stamp.size - self.offset).min(maximum as u64))
+                .map_err(|_| invalid("toolchain chunk length overflow"))?;
+            buffer.resize(length, 0);
+            if length > 0 {
+                self.source.read_exact(buffer)?;
+                self.offset += length as u64;
+            }
+            Ok(length)
+        }
+
+        pub(super) fn finish(self, stopped: &impl Fn() -> bool) -> io::Result<()> {
+            checkpoint(stopped)?;
+            require(
+                Stamp::of(&self.source.metadata()?) == *self.entry_stamp
+                    && Stamp::of(&self.inventory.open(self.path, OFlags::PATH)?.metadata()?)
+                        == *self.entry_stamp
+                    && Stamp::of(&fs::symlink_metadata(&self.inventory.root_path)?)
+                        == *self.root_stamp,
+                "toolchain file changed during export",
+            )
+        }
+    }
+
     #[derive(Debug)]
     pub(super) struct Inventory {
         root: File,
@@ -664,6 +773,48 @@ mod linux {
                 files.push(file);
             }
             Ok(files)
+        }
+
+        pub(super) fn open_file_reader<'a>(
+            &'a self,
+            path: &'a str,
+            offset: u64,
+            stopped: &impl Fn() -> bool,
+        ) -> io::Result<FileReader<'a>> {
+            checkpoint(stopped)?;
+            let entry = self
+                .entries
+                .get(path)
+                .filter(|entry| matches!(entry.kind, Kind::File))
+                .ok_or_else(|| invalid("toolchain chunk must name an inventoried regular file"))?;
+            require(
+                offset <= entry.stamp.size,
+                "toolchain chunk offset exceeds file",
+            )?;
+            let root = self
+                .entries
+                .get("")
+                .ok_or_else(|| invalid("missing toolchain root"))?;
+            require(
+                Stamp::of(&fs::symlink_metadata(&self.root_path)?) == root.stamp,
+                "toolchain root changed during export",
+            )?;
+            let mut source = self.open(path, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY)?;
+            require(
+                Stamp::of(&source.metadata()?) == entry.stamp,
+                "toolchain file changed before export",
+            )?;
+            if offset > 0 {
+                source.seek(SeekFrom::Start(offset))?;
+            }
+            Ok(FileReader {
+                inventory: self,
+                source,
+                path,
+                entry_stamp: &entry.stamp,
+                root_stamp: &root.stamp,
+                offset,
+            })
         }
 
         pub(super) fn read_chunk(

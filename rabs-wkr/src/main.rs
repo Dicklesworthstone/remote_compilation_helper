@@ -1092,8 +1092,8 @@ struct FrameReader {
 }
 
 impl FrameReader {
-    const READ_BYTES: usize = 4096;
-    const READS_PER_YIELD: usize = 32;
+    const READ_BYTES: usize = 16384;
+    const READS_PER_YIELD: usize = 8;
 
     async fn read<R: AsyncRead + Unpin>(&mut self, stream: &mut R) -> io::Result<Option<String>> {
         let mut chunk = [0_u8; Self::READ_BYTES];

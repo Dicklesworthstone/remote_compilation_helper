@@ -25,12 +25,12 @@ use std::fmt;
 #[must_use]
 pub fn encode_hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut encoded = String::with_capacity(bytes.len().saturating_mul(2));
-    for &byte in bytes {
-        encoded.push(char::from(DIGITS[usize::from(byte >> 4)]));
-        encoded.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+    let mut encoded = vec![0_u8; bytes.len().saturating_mul(2)];
+    for (&byte, pair) in bytes.iter().zip(encoded.as_chunks_mut::<2>().0) {
+        pair[0] = DIGITS[usize::from(byte >> 4)];
+        pair[1] = DIGITS[usize::from(byte & 0x0f)];
     }
-    encoded
+    String::from_utf8(encoded).expect("ASCII hex digits are valid UTF-8")
 }
 
 /// A canonical byte string: the exact bytes the OS handed us.

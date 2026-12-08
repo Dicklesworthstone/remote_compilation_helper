@@ -21,6 +21,22 @@ const HEADER_LEN: usize = 20;
 const MAX_BULK_BYTES: usize = 64 * 1024;
 const MAX_JSON_DEPTH: usize = 64;
 
+const HEX_INVALID: u8 = 0xff;
+const HEX_LUT: [u8; 256] = {
+    let mut table = [HEX_INVALID; 256];
+    let mut i = b'0';
+    while i <= b'9' {
+        table[i as usize] = i - b'0';
+        i += 1;
+    }
+    let mut j = b'a';
+    while j <= b'f' {
+        table[j as usize] = j - b'a' + 10;
+        j += 1;
+    }
+    table
+};
+
 /// Encode a recognized bulk record, or leave the original Control record
 /// untouched. Unsupported JSON spellings are not normalized or reserialized.
 pub(super) fn encode_record(record: &[u8]) -> io::Result<Option<Vec<u8>>> {
@@ -31,10 +47,7 @@ pub(super) fn encode_record(record: &[u8]) -> io::Result<Option<Vec<u8>>> {
         return Ok(None);
     };
     let encoded = &record[span.clone()];
-    if !encoded.len().is_multiple_of(2)
-        || encoded.len() / 2 > MAX_BULK_BYTES
-        || !encoded.iter().all(|byte| hex_digit(*byte).is_some())
-    {
+    if !encoded.len().is_multiple_of(2) || encoded.len() / 2 > MAX_BULK_BYTES {
         return Ok(None);
     }
     let raw_len = encoded.len() / 2;
@@ -54,11 +67,20 @@ pub(super) fn encode_record(record: &[u8]) -> io::Result<Option<Vec<u8>>> {
     }
     payload.extend_from_slice(&record[..span.start]);
     payload.extend_from_slice(&record[span.end..]);
-    for pair in encoded.as_chunks::<2>().0 {
-        // The complete slice was checked before any wire allocation.
-        let high = hex_digit(pair[0]).ok_or_else(|| invalid("invalid bulk hex"))?;
-        let low = hex_digit(pair[1]).ok_or_else(|| invalid("invalid bulk hex"))?;
-        payload.push((high << 4) | low);
+    let raw_start = payload.len();
+    payload.resize(raw_start + raw_len, 0);
+    for (pair, slot) in encoded
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(&mut payload[raw_start..])
+    {
+        let high = HEX_LUT[usize::from(pair[0])];
+        let low = HEX_LUT[usize::from(pair[1])];
+        if (high | low) & 0xf0 != 0 {
+            return Ok(None);
+        }
+        *slot = (high << 4) | low;
     }
     Ok(Some(payload))
 }
@@ -108,9 +130,14 @@ pub(super) fn decode_record(payload: &[u8]) -> io::Result<Vec<u8>> {
     let mut record = Vec::with_capacity(expanded_len);
     record.extend_from_slice(&payload[HEADER_LEN..prefix_end]);
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    for &byte in &payload[suffix_end..] {
-        record.push(DIGITS[usize::from(byte >> 4)]);
-        record.push(DIGITS[usize::from(byte & 0x0f)]);
+    let hex_start = record.len();
+    record.resize(hex_start + raw_len * 2, 0);
+    for (&byte, pair) in payload[suffix_end..]
+        .iter()
+        .zip(record[hex_start..].as_chunks_mut::<2>().0)
+    {
+        pair[0] = DIGITS[usize::from(byte >> 4)];
+        pair[1] = DIGITS[usize::from(byte & 0x0f)];
     }
     record.extend_from_slice(&payload[prefix_end..suffix_end]);
     if record.contains(&b'\n')
@@ -246,7 +273,12 @@ impl JsonCursor<'_> {
     fn string(&mut self) -> Option<Range<usize>> {
         self.take(b'"')?;
         let start = self.at;
-        while let Some(&byte) = self.bytes.get(self.at) {
+        while let Some(offset) = self.bytes[self.at..]
+            .iter()
+            .position(|&byte| byte == b'"' || byte == b'\\' || byte < 0x20)
+        {
+            self.at += offset;
+            let byte = self.bytes[self.at];
             self.at += 1;
             match byte {
                 b'"' => return Some(start..self.at - 1),
@@ -272,8 +304,7 @@ impl JsonCursor<'_> {
                         _ => return None,
                     }
                 }
-                0..=0x1f => return None,
-                _ => {}
+                _ => return None,
             }
         }
         None

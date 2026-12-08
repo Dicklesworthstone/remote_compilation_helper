@@ -44,30 +44,36 @@ fn fields(value: &Value, names: &[&str]) -> Result<(), String> {
 }
 
 fn decode_hex(value: &Value, maximum: usize) -> Result<Vec<u8>, String> {
+    const INVALID: u8 = 0xff;
+    const LUT: [u8; 256] = {
+        let mut table = [INVALID; 256];
+        let mut i = b'0';
+        while i <= b'9' {
+            table[i as usize] = i - b'0';
+            i += 1;
+        }
+        let mut j = b'a';
+        while j <= b'f' {
+            table[j as usize] = j - b'a' + 10;
+            j += 1;
+        }
+        table
+    };
     let text = value.as_str().ok_or("toolchain hex must be a string")?;
-    if !text.len().is_multiple_of(2)
-        || text.len() / 2 > maximum
-        || !text
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
+    let raw = text.as_bytes();
+    if !raw.len().is_multiple_of(2) || raw.len() / 2 > maximum {
         return Err("invalid bounded toolchain hex".to_owned());
     }
-    text.as_bytes()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| {
-            let digit = |byte: u8| {
-                if byte <= b'9' {
-                    byte - b'0'
-                } else {
-                    byte - b'a' + 10
-                }
-            };
-            Ok((digit(pair[0]) << 4) | digit(pair[1]))
-        })
-        .collect()
+    let mut decoded = Vec::with_capacity(raw.len() / 2);
+    for pair in raw.as_chunks::<2>().0 {
+        let hi = LUT[usize::from(pair[0])];
+        let lo = LUT[usize::from(pair[1])];
+        if (hi | lo) & 0xf0 != 0 {
+            return Err("invalid bounded toolchain hex".to_owned());
+        }
+        decoded.push((hi << 4) | lo);
+    }
+    Ok(decoded)
 }
 
 fn digest(value: &Value) -> Result<[u8; 32], String> {
@@ -540,10 +546,14 @@ impl FileReuse {
         let Some(writer) = &mut self.writer else {
             return Ok(());
         };
-        if let Err(error) = writer.finish_prefix(expected, stopped) {
-            eprintln!("rabs-wkr: optional toolchain prefix checkpoint unavailable: {error}");
-            self.writer = None;
-            return Ok(());
+        match writer.finish_completed_prefix(expected, stopped) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(error) => {
+                eprintln!("rabs-wkr: optional toolchain prefix checkpoint unavailable: {error}");
+                self.writer = None;
+                return Ok(());
+            }
         }
         match writer.remember(receiver, expected, stopped) {
             Ok(()) => Ok(()),

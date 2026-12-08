@@ -799,7 +799,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for JsonAtpStream<S> {
             if this.boundary_bytes >= MAX_WIRE_FRAME {
                 return Poll::Ready(Err(this.poison(invalid("worker ATP frame too large"))));
             }
-            let mut bytes = [0u8; 4096];
+            let mut bytes = [0u8; 16384];
             let capacity = bytes.len().min(MAX_WIRE_FRAME - this.boundary_bytes);
             let mut read = ReadBuf::new(&mut bytes[..capacity]);
             match ready!(Pin::new(&mut this.io).poll_read(cx, &mut read)) {

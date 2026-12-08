@@ -504,6 +504,7 @@ impl ToolchainUpload {
             None
         };
         let mut window = pipeline::UploadWindow::new(peer, id, identity.sha256);
+        let mut chunk = Vec::with_capacity(MAX_TOOLCHAIN_CHUNK);
         for entry in self.entries.iter() {
             let value = match &entry.kind {
                 ToolchainEntryKind::Directory => json!({"kind":"directory"}),
@@ -534,33 +535,35 @@ impl ToolchainUpload {
             window.queue(&frame, expected)?;
             if let ToolchainEntryKind::File { bytes, .. } = &entry.kind {
                 let mut offset = resume.offset;
-                while offset < *bytes {
-                    // The retained inventory checks the opened file's identity
-                    // and stamps around every bounded read. A changed sender
-                    // cannot obtain the worker's final expected-digest seal.
-                    let chunk = self.prepared.read_chunk(
-                        &entry.path,
-                        offset,
-                        MAX_TOOLCHAIN_CHUNK,
-                        || false,
-                    )?;
-                    require(!chunk.is_empty(), "retained toolchain file ended early")?;
-                    let next = offset
-                        .checked_add(chunk.len() as u64)
-                        .filter(|next| *next <= *bytes)
-                        .ok_or_else(|| {
-                            invalid("retained toolchain exceeded declared file length")
-                        })?;
-                    window.queue(
-                        &json!({"kind":"toolchain-chunk", "request_id":id, "sha256":sha256,
-                        "path":entry.path, "offset":offset, "data_hex":hex(&chunk),
-                        "chunk_sha256":hex(&Sha256::digest(&chunk))}),
-                        pipeline::ExpectedAck::Chunk {
-                            path: &entry.path,
-                            next_offset: next,
-                        },
-                    )?;
-                    offset = next;
+                if offset < *bytes {
+                    let mut reader = self
+                        .prepared
+                        .open_file_reader(&entry.path, offset, || false)?;
+                    while offset < *bytes {
+                        // The retained inventory checks the opened file's identity
+                        // and stamps on open and finish. A changed sender cannot
+                        // obtain the worker's final expected-digest seal.
+                        let read =
+                            reader.read_next_into(&mut chunk, MAX_TOOLCHAIN_CHUNK, || false)?;
+                        require(read > 0, "retained toolchain file ended early")?;
+                        let next = offset
+                            .checked_add(read as u64)
+                            .filter(|next| *next <= *bytes)
+                            .ok_or_else(|| {
+                                invalid("retained toolchain exceeded declared file length")
+                            })?;
+                        window.queue(
+                            &json!({"kind":"toolchain-chunk", "request_id":id, "sha256":sha256,
+                            "path":entry.path, "offset":offset, "data_hex":hex(&chunk),
+                            "chunk_sha256":hex(&Sha256::digest(&chunk))}),
+                            pipeline::ExpectedAck::Chunk {
+                                path: &entry.path,
+                                next_offset: next,
+                            },
+                        )?;
+                        offset = next;
+                    }
+                    reader.finish(|| false)?;
                 }
             }
         }
