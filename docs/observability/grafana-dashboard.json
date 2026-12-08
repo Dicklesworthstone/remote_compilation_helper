@@ -657,6 +657,7 @@
     },
     {
       "datasource": "${DS_PROMETHEUS}",
+      "description": "Empty: the rch hook counts the bytes it transfers but does not send them to rchd.",
       "fieldConfig": {
         "defaults": {
           "color": { "mode": "palette-classic" },
@@ -732,96 +733,6 @@
     {
       "collapsed": false,
       "gridPos": { "h": 1, "w": 24, "x": 0, "y": 64 },
-      "id": 106,
-      "panels": [],
-      "title": "Classification Tiers",
-      "type": "row"
-    },
-    {
-      "datasource": "${DS_PROMETHEUS}",
-      "fieldConfig": {
-        "defaults": {
-          "color": { "mode": "palette-classic" },
-          "custom": {
-            "axisLabel": "",
-            "axisPlacement": "auto",
-            "drawStyle": "bars",
-            "fillOpacity": 80,
-            "lineWidth": 1,
-            "pointSize": 5,
-            "showPoints": "never",
-            "stacking": { "group": "A", "mode": "normal" }
-          },
-          "unit": "short"
-        }
-      },
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 65 },
-      "id": 60,
-      "options": {
-        "legend": { "calcs": ["sum"], "displayMode": "table", "placement": "bottom" },
-        "tooltip": { "mode": "multi", "sort": "desc" }
-      },
-      "targets": [
-        {
-          "expr": "increase(rch_classification_tier_total{tier=\"0\"}[1h])",
-          "legendFormat": "Tier 0 (cached)"
-        },
-        {
-          "expr": "increase(rch_classification_tier_total{tier=\"1\"}[1h])",
-          "legendFormat": "Tier 1 (prefix)"
-        },
-        {
-          "expr": "increase(rch_classification_tier_total{tier=\"2\"}[1h])",
-          "legendFormat": "Tier 2 (regex)"
-        },
-        {
-          "expr": "increase(rch_classification_tier_total{tier=\"3\"}[1h])",
-          "legendFormat": "Tier 3 (args)"
-        },
-        {
-          "expr": "increase(rch_classification_tier_total{tier=\"4\"}[1h])",
-          "legendFormat": "Tier 4 (semantic)"
-        }
-      ],
-      "title": "Classifications by Tier (per hour)",
-      "type": "timeseries"
-    },
-    {
-      "datasource": "${DS_PROMETHEUS}",
-      "fieldConfig": {
-        "defaults": {
-          "color": { "mode": "palette-classic" },
-          "custom": {
-            "axisLabel": "",
-            "axisPlacement": "auto",
-            "drawStyle": "line",
-            "fillOpacity": 10,
-            "lineInterpolation": "linear",
-            "lineWidth": 1,
-            "pointSize": 5,
-            "showPoints": "never"
-          },
-          "unit": "s"
-        }
-      },
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 65 },
-      "id": 61,
-      "options": {
-        "legend": { "calcs": ["mean", "max"], "displayMode": "table", "placement": "bottom" },
-        "tooltip": { "mode": "multi", "sort": "desc" }
-      },
-      "targets": [
-        {
-          "expr": "histogram_quantile(0.95, sum(rate(rch_classification_tier_latency_seconds_bucket[5m])) by (tier, le))",
-          "legendFormat": "Tier {{tier}} P95"
-        }
-      ],
-      "title": "Classification Latency by Tier",
-      "type": "timeseries"
-    },
-    {
-      "collapsed": false,
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 73 },
       "id": 107,
       "panels": [],
       "title": "API Metrics",
@@ -845,7 +756,7 @@
           "unit": "reqps"
         }
       },
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 74 },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 65 },
       "id": 70,
       "options": {
         "legend": { "calcs": ["mean", "max"], "displayMode": "table", "placement": "bottom" },
@@ -878,7 +789,7 @@
           "unit": "short"
         }
       },
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 74 },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 65 },
       "id": 71,
       "options": {
         "legend": { "calcs": ["mean", "max"], "displayMode": "table", "placement": "bottom" },

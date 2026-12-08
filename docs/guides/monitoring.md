@@ -246,24 +246,37 @@ Metrics most useful for dashboards and alerts:
 | `rch_builds_total` | `result` (`success`, `failure`, `cancelled`), `location` | Completed builds |
 | `rch_builds_active` | `location` | Builds running now |
 | `rch_build_queue_depth` | | Builds waiting for a worker |
+| `rch_build_duration_seconds` | `location` (`remote`) | Duration histogram of the remote builds `rch_builds_total` counts as `success` or `failure`, taken when the build is released |
+| `rch_transfer_duration_seconds` | `direction` (`upload`, `download`) | Source upload and artifact download time of each completed remote build, as the hook reports it in the release |
 | `rch_worker_status` | `worker`, `status` (always `current`) | 1 healthy, 2 degraded or draining, 0 otherwise |
 | `rch_worker_slots_total`, `rch_worker_slots_available` | `worker` | Slots per worker |
 | `rch_worker_latency_ms` | `worker` | Health-check latency histogram |
 | `rch_worker_last_seen_timestamp` | `worker` | Unix time of the last good health check |
 | `rch_circuit_state` | `worker` | 0 closed, 1 half-open, 2 open |
+| `rch_circuit_failures_total` | `worker` | Failures recorded against the worker's circuit |
+| `rch_circuit_trips_total` | `worker` | Times the circuit opened |
+| `rch_circuit_recoveries_total` | `worker` | Times the circuit closed again |
 | `rch_decision_latency_seconds` | `decision_type` | Decision latency histogram |
 | `rch_local_fallback_reason_total` | `reason` | Selections that found no worker (and queue timeouts), by reason |
 | `rch_daemon_info` | `version` | Always 1; a scrape proves the daemon is up |
+| `rch_daemon_uptime_seconds` | | Seconds since the daemon started, set at each scrape |
+| `rch_daemon_connections_active` | | Open connections on the daemon socket, including event subscriptions |
 
-These are registered but the daemon does not record them yet, so they stay
-empty or at zero: `rch_build_duration_seconds`, `rch_transfer_bytes_total`,
-`rch_transfer_files_total`, `rch_transfer_duration_seconds`,
-`rch_transfer_compression_ratio`, `rch_circuit_failures_total`,
-`rch_circuit_trips_total`, `rch_circuit_recoveries_total`,
-`rch_build_classification_total`, `rch_classification_tier_total`,
-`rch_classification_tier_latency_seconds`, `rch_daemon_uptime_seconds` and
-`rch_daemon_connections_active`. The Grafana panels and alert rules below
-that use them show nothing.
+`rch_circuit_state` is sampled at each health check, while the three circuit
+counters count every failure and transition, whichever part of the daemon
+caused it (health probes, command failures, recovery, admin actions). The
+daemon adds them up when it is scraped.
+
+Three transfer families stay empty or at 0: `rch_transfer_bytes_total`,
+`rch_transfer_files_total` and `rch_transfer_compression_ratio`. The hook
+counts the bytes and files it transfers but sends neither to the daemon, and
+nothing measures a compression ratio. The Transfer Throughput panel therefore
+shows nothing, and the `RchPoorCompression` rule cannot fire.
+
+Command classification happens in the hook, so the daemon has no per-tier
+classification metrics: commands the hook rejects never reach it. For each
+command the hook does send, its classification time is recorded in
+`rch_decision_latency_seconds{decision_type="compilation"}`.
 
 ### OpenTelemetry (OTLP) Export
 
@@ -463,13 +476,10 @@ Key panels included:
 4. **Decision Latency (SLA Critical)** - P95/P99 for non-compilation (<1ms) and compilation (<5ms)
 5. **Circuit Breaker** - State per worker, trip/recovery events
 6. **Transfer Metrics** - Upload/download throughput and duration
-7. **Classification Tiers** - Distribution and latency by tier
-8. **API Metrics** - Request rate by endpoint, active connections
+7. **API Metrics** - Request rate by endpoint, active connections
 
-The daemon uptime, build duration, circuit trip and recovery, transfer,
-classification tier and active connection panels stay empty or at zero,
-because the daemon does not record those metrics yet
-([Prometheus Integration](#prometheus-integration)).
+The Transfer Throughput panel stays empty, because the daemon receives no
+transfer byte counts ([Prometheus Integration](#prometheus-integration)).
 
 ### Prometheus AlertManager Rules
 
@@ -493,9 +503,8 @@ Alert groups:
 - **rch-daemon** - Daemon down, high connection count
 - **rch-slot-utilization** - Capacity planning alerts
 
-`RchHighCircuitTripRate`, `RchSlowTransfers`, `RchPoorCompression` and
-`RchHighConnectionCount` read metrics the daemon does not record yet, so they
-never fire.
+`RchPoorCompression` reads `rch_transfer_compression_ratio`, which nothing
+measures yet, so it never fires.
 
 ### Terminal Dashboard
 

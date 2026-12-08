@@ -2833,6 +2833,22 @@ impl Drop for CircuitSelectionPermit {
     }
 }
 
+/// Circuit events counted since they were last taken with
+/// [`CircuitStats::take_event_counts`].
+///
+/// Every failure, trip and recovery passes through [`CircuitStats::record_failure`],
+/// [`CircuitStats::open`] or [`CircuitStats::close`], so these counts see them all,
+/// whichever subsystem drove the circuit. rchd exports them as Prometheus counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CircuitEventCounts {
+    /// Failures recorded against the circuit.
+    pub failures: u64,
+    /// Transitions into Open.
+    pub trips: u64,
+    /// Transitions from Open or HalfOpen into Closed.
+    pub recoveries: u64,
+}
+
 /// Circuit breaker statistics for tracking state transitions.
 ///
 /// Maintains a rolling window of successes and failures to determine
@@ -2870,6 +2886,8 @@ pub struct CircuitStats {
     /// Recent health check results (true=success, false=failure).
     /// Used for history visualization in status display.
     recent_results: Vec<bool>,
+    /// Failures, trips and recoveries not yet taken for export.
+    untaken_events: CircuitEventCounts,
 }
 
 /// Maximum number of recent results to keep for history visualization.
@@ -2891,7 +2909,13 @@ impl CircuitStats {
             consecutive_command_failures: 0,
             reopen_streak: 0,
             recent_results: Vec::with_capacity(CIRCUIT_HISTORY_SIZE),
+            untaken_events: CircuitEventCounts::default(),
         }
+    }
+
+    /// Take the failures, trips and recoveries counted since the last call.
+    pub fn take_event_counts(&mut self) -> CircuitEventCounts {
+        std::mem::take(&mut self.untaken_events)
     }
 
     /// Consecutive command-class failures observed since the last
@@ -2970,6 +2994,7 @@ impl CircuitStats {
     pub fn record_failure(&mut self) {
         self.window_failures += 1;
         self.consecutive_failures += 1;
+        self.untaken_events.failures = self.untaken_events.failures.saturating_add(1);
         self.push_result(false);
 
         if self.state == CircuitState::HalfOpen {
@@ -3128,6 +3153,7 @@ impl CircuitStats {
             // Every open without an intervening close lengthens the next
             // cooldown (see `CircuitBreakerConfig::cooldown_ms_for_streak`).
             self.reopen_streak = self.reopen_streak.saturating_add(1);
+            self.untaken_events.trips = self.untaken_events.trips.saturating_add(1);
         }
     }
 
@@ -3162,6 +3188,7 @@ impl CircuitStats {
             self.window_successes = 0;
             self.window_failures = 0;
             self.recent_results.clear();
+            self.untaken_events.recoveries = self.untaken_events.recoveries.saturating_add(1);
         }
     }
 
@@ -6642,6 +6669,52 @@ retry_max = 2
         // Error rate must be reset and the circuit must NOT immediately re-open.
         assert_eq!(stats.error_rate(), 0.0);
         assert!(!stats.should_open(&config));
+    }
+
+    #[test]
+    fn test_circuit_event_counts_cover_every_transition_once() {
+        let _guard = test_guard!();
+        let config = CircuitBreakerConfig {
+            failure_threshold: 2,
+            success_threshold: 1,
+            open_cooldown_secs: 300,
+            ..Default::default()
+        };
+        let mut stats = CircuitStats::new();
+        // Two health failures trip it; a command failure while open is one
+        // more failure but no second trip.
+        stats.apply_health_outcome(false, false, &config);
+        stats.apply_health_outcome(false, false, &config);
+        stats.apply_command_outcome(false, &config);
+        assert_eq!(stats.state(), CircuitState::Open);
+        // Opening or closing an already open or closed circuit is no event.
+        stats.open();
+        stats.half_open();
+        stats.close();
+        stats.close();
+        assert_eq!(
+            stats.take_event_counts(),
+            CircuitEventCounts {
+                failures: 3,
+                trips: 1,
+                recoveries: 1,
+            }
+        );
+        assert_eq!(stats.take_event_counts(), CircuitEventCounts::default());
+
+        // A half-open probe failure reopens: a second trip, no recovery.
+        stats.open();
+        stats.half_open();
+        stats.apply_health_outcome(false, false, &config);
+        assert_eq!(stats.state(), CircuitState::Open);
+        assert_eq!(
+            stats.take_event_counts(),
+            CircuitEventCounts {
+                failures: 1,
+                trips: 2,
+                recoveries: 0,
+            }
+        );
     }
 
     #[test]

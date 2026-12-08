@@ -191,6 +191,8 @@ groups:
           description: "File transfers are taking longer than expected. Check network connectivity to workers."
 
       # WARNING: Very low compression ratio may indicate issues
+      # Dormant: nothing measures a transfer compression ratio yet, so
+      # rch_transfer_compression_ratio stays empty and this rule cannot fire.
       - alert: RchPoorCompression
         expr: |
           histogram_quantile(0.50,

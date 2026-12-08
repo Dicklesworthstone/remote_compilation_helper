@@ -2183,6 +2183,13 @@ impl WorkerState {
         self.circuit.read().await.clone()
     }
 
+    /// Take the circuit failures, trips and recoveries not yet exported as
+    /// metrics. Counted on this authoritative circuit, they include every
+    /// writer: health probes, command outcomes, recovery and admin actions.
+    pub async fn take_circuit_event_counts(&self) -> rch_common::CircuitEventCounts {
+        self.circuit.write().await.take_event_counts()
+    }
+
     /// Record a successful operation for circuit breaker.
     pub async fn record_success(&self) {
         let mut circuit = self.circuit.write().await;

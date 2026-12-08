@@ -12,10 +12,7 @@
 use std::time::{Duration, Instant};
 use tracing::warn;
 
-use super::{
-    CLASSIFICATION_TIER_LATENCY, CLASSIFICATION_TIER_TOTAL, DECISION_BUDGET_VIOLATIONS,
-    DECISION_LATENCY, DECISION_PANIC_THRESHOLD_VIOLATIONS,
-};
+use super::{DECISION_BUDGET_VIOLATIONS, DECISION_LATENCY, DECISION_PANIC_THRESHOLD_VIOLATIONS};
 
 /// Performance budget for non-compilation decisions (milliseconds).
 /// From AGENTS.md: "Hook decision (non-compilation) | <1ms | 5ms"
@@ -178,25 +175,6 @@ pub fn record_decision_latency(decision_type: DecisionType, start: Instant) -> D
     duration
 }
 
-/// Record classification tier metrics.
-///
-/// # Arguments
-/// * `tier` - The classification tier (0-4).
-/// * `duration` - The time spent in this tier.
-pub fn record_classification_tier(tier: u8, duration: Duration) {
-    let tier_str = tier.to_string();
-
-    // Increment tier counter
-    CLASSIFICATION_TIER_TOTAL
-        .with_label_values(&[&tier_str])
-        .inc();
-
-    // Record tier latency
-    CLASSIFICATION_TIER_LATENCY
-        .with_label_values(&[&tier_str])
-        .observe(duration.as_secs_f64());
-}
-
 /// A RAII guard for timing decisions.
 ///
 /// Automatically records latency when dropped.
@@ -235,27 +213,6 @@ impl Drop for DecisionTimer {
         if let Some(start) = self.start.take() {
             let _ = record_decision_latency(self.decision_type, start);
         }
-    }
-}
-
-/// A RAII guard for timing classification tiers.
-pub struct TierTimer {
-    tier: u8,
-    start: Instant,
-}
-
-impl TierTimer {
-    /// Create a new tier timer.
-    pub fn new(tier: u8) -> Self {
-        Self {
-            tier,
-            start: Instant::now(),
-        }
-    }
-
-    /// Stop the timer and record the tier latency.
-    pub fn stop(self) {
-        record_classification_tier(self.tier, self.start.elapsed());
     }
 }
 
@@ -317,16 +274,6 @@ mod tests {
         let _elapsed = timer.stop();
 
         assert_eq!(histogram.get_sample_count(), before + 1);
-    }
-
-    #[test]
-    fn test_tier_timer() {
-        let _guard = test_guard!();
-        let timer = TierTimer::new(2);
-        thread::sleep(Duration::from_micros(10));
-        timer.stop();
-
-        // Metric should have been recorded (verified by prometheus)
     }
 
     #[test]

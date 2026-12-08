@@ -827,6 +827,9 @@ async fn handle_connection_with_metrics(
     shutdown_tx: tokio::sync::mpsc::Sender<()>,
     request_metrics: Option<rch_telemetry::metrics::Metrics>,
 ) -> Result<()> {
+    // Counted until this handler returns, on every path: long-lived event
+    // subscriptions and SSH transport leases included.
+    let _connection = metrics::ActiveConnection::open();
     // Bind maintenance, and a pre-2.1 client's release (GH #119), to the
     // connection owner's observed birth before any await. A delayed request
     // may not acquire rights under a recycled PID. Keep the PID separately
@@ -1122,7 +1125,7 @@ async fn handle_connection_with_metrics(
         }
         Ok(ApiRequest::Metrics) => {
             metrics::inc_requests("metrics");
-            let metrics_text = handle_metrics()?;
+            let metrics_text = metrics::encode_scrape(&ctx.pool, ctx.started_at).await?;
             (metrics_text, "text/plain; version=0.0.4")
         }
         Ok(ApiRequest::Health) => {
@@ -5029,6 +5032,15 @@ async fn handle_release_worker_from(
                 metrics::inc_build_total(outcome, "remote");
             }
         }
+        // Unlike the gauge and counter above, these histograms are recorded
+        // under test too: no test asserts their exact contents. The build
+        // duration covers the same builds rch_builds_total counts.
+        if remote_command_started {
+            metrics::observe_build_duration("remote", rec.duration_ms as f64 / 1000.0);
+        }
+        if let Some(timing) = rec.timing.as_ref() {
+            metrics::observe_transfer_timing(timing);
+        }
         ctx.events.emit(
             if remote_command_started {
                 "build_completed"
@@ -5390,11 +5402,6 @@ async fn handle_build_heartbeat(
             phase,
         }
     }
-}
-
-/// Handle a metrics request - returns Prometheus text format.
-fn handle_metrics() -> Result<String> {
-    metrics::encode_metrics()
 }
 
 /// Handle a health check request.
@@ -17722,6 +17729,176 @@ mod tests {
                 .await,
             None
         );
+    }
+
+    /// bd-ejd3e: rch_build_duration_seconds and rch_transfer_duration_seconds
+    /// were registered, but no release ever observed them.
+    #[tokio::test]
+    async fn test_release_observes_build_and_transfer_durations() {
+        let _guard = test_guard!();
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("worker1", 8)).await;
+        let ctx = make_test_context(pool.clone());
+        let build_id = ctx
+            .history
+            .start_active_build(
+                "duration-metrics-project".to_string(),
+                "worker1".to_string(),
+                "cargo build".to_string(),
+                12345,
+                2,
+                rch_common::BuildLocation::Remote,
+            )
+            .id;
+        assert!(
+            pool.get(&WorkerId::new("worker1"))
+                .await
+                .unwrap()
+                .reserve_slots(2)
+                .await
+        );
+        ctx.history
+            .record_build_heartbeat(rch_common::BuildHeartbeatRequest {
+                build_id,
+                worker_id: WorkerId::new("worker1"),
+                hook_pid: None,
+                local_wrapper_id: None,
+                remote_pgid_file: None,
+                phase: rch_common::BuildHeartbeatPhase::Execute,
+                detail: None,
+                progress_counter: Some(1),
+                progress_percent: None,
+            })
+            .expect("heartbeat accepted");
+
+        let build = metrics::BUILD_DURATION.with_label_values(&["remote"]);
+        let upload = metrics::TRANSFER_DURATION.with_label_values(&["upload"]);
+        let download = metrics::TRANSFER_DURATION.with_label_values(&["download"]);
+        let before = [&build, &upload, &download]
+            .map(|histogram| (histogram.get_sample_count(), histogram.get_sample_sum()));
+
+        handle_release_worker(
+            &ctx,
+            ReleaseRequest {
+                worker_source_topology_mismatch: None,
+                local_wrapper_id: None,
+                worker_id: WorkerId::new("worker1"),
+                slots: 2,
+                build_id: Some(build_id),
+                exit_code: Some(0),
+                disk_peak_output_bytes: None,
+                disk_peak_growth_bytes: None,
+                disk_observation: None,
+                duration_ms: Some(42_000),
+                bytes_transferred: None,
+                timing: Some(rch_common::CommandTimingBreakdown {
+                    sync_up: Some(Duration::from_secs(3)),
+                    exec: Some(Duration::from_secs(36)),
+                    sync_down: Some(Duration::from_secs(2)),
+                    total: Some(Duration::from_secs(42)),
+                    ..Default::default()
+                }),
+                worker_fault: false,
+                worker_disk_full: false,
+                worker_live_checkout_refused: false,
+                worker_source_busy: false,
+                worker_disk_roots: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+        // Other tests may observe the same process-global series concurrently,
+        // so require at least this release's sample, count and sum alike.
+        for ((histogram, seconds), (count, sum)) in
+            [(&build, 42.0), (&upload, 3.0), (&download, 2.0)]
+                .into_iter()
+                .zip(before)
+        {
+            assert!(histogram.get_sample_count() > count);
+            assert!(histogram.get_sample_sum() >= sum + seconds);
+        }
+    }
+
+    /// bd-ejd3e: rch_daemon_connections_active stayed 0 however many clients
+    /// held the socket open.
+    #[tokio::test]
+    async fn test_open_socket_connections_count_as_active() {
+        let _guard = test_guard!();
+        let ctx = make_test_context(WorkerPool::new());
+        let gauge = || metrics::DAEMON_CONNECTIONS_ACTIVE.get();
+
+        let mut clients = Vec::new();
+        let mut handlers = Vec::new();
+        for _ in 0..3 {
+            let (client, server) = UnixStream::pair().unwrap();
+            let (shutdown_tx, _shutdown_rx) = tokio::sync::mpsc::channel(1);
+            handlers.push(tokio::spawn(handle_connection(
+                server,
+                ctx.clone(),
+                shutdown_tx,
+            )));
+            clients.push(client);
+        }
+        // The handlers wait for a request line; each open connection counts.
+        // Other tests' connections only add to the process-global gauge.
+        let peak = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if gauge() >= 3.0 {
+                    return gauge();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("three open connections, gauge {}", gauge()));
+
+        drop(clients);
+        for handler in handlers {
+            handler.await.unwrap().unwrap();
+        }
+        // Closing them takes all three back out.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while gauge() > peak - 3.0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "closed connections still counted: {} > {}",
+                gauge(),
+                peak - 3.0
+            )
+        });
+    }
+
+    /// bd-ejd3e: the socket `/metrics` route reports uptime, not 0.
+    #[tokio::test]
+    async fn test_socket_metrics_reports_daemon_uptime() {
+        let _guard = test_guard!();
+        let _ = metrics::register_metrics();
+        let mut ctx = make_test_context(WorkerPool::new());
+        ctx.started_at = Instant::now() - Duration::from_secs(100);
+
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::mpsc::channel(1);
+        let handler = tokio::spawn(handle_connection(server, ctx, shutdown_tx));
+        client.write_all(b"GET /metrics\n").await.unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_to_string(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        handler.await.unwrap().unwrap();
+
+        let uptime: f64 = response
+            .lines()
+            .find_map(|line| line.strip_prefix("rch_daemon_uptime_seconds "))
+            .expect("uptime sample")
+            .parse()
+            .unwrap();
+        assert!((100.0..106.0).contains(&uptime), "uptime {uptime}");
     }
 
     #[tokio::test]
