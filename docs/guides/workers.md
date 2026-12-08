@@ -381,24 +381,26 @@ compression_level = 9
 
 ### SSD vs HDD
 
-Workers with SSDs are significantly faster. Mark them with tags:
+Workers with SSDs are significantly faster. Tags such as `tags = ["ssd"]` are
+descriptive only; selection ignores them. To send more work to the fast
+workers, give them a higher `priority` (the default balanced strategy weighs
+it, and the `priority` strategy orders by it), and let benchmarks raise their
+SpeedScore:
 
 ```toml
 [[workers]]
 id = "fast-worker"
+priority = 200
 tags = ["ssd", "nvme"]
 
 [[workers]]
 id = "slow-worker"
+priority = 50
 tags = ["hdd"]
 ```
 
-Then prefer SSD workers:
-```toml
-# ~/.config/rch/config.toml
-[selection]
-preferred_tags = ["ssd"]
-```
+See [Worker Selection](../extending/custom-worker-selection.md) for the
+strategies and weights.
 
 ## Monitoring Workers
 
@@ -407,11 +409,8 @@ preferred_tags = ["ssd"]
 The daemon automatically checks worker health every 30 seconds.
 
 ```bash
-# View health status
+# View health status and circuit breaker states
 rch status --workers
-
-# View circuit breaker states
-rch status --circuits
 ```
 
 ### Logs
@@ -427,11 +426,14 @@ rch daemon logs | grep worker1
 ### Statistics
 
 ```bash
-# View build statistics per worker
-rch status --stats
+# Build totals and success rate
+rch status
 
-# Detailed worker stats
-rch workers stats worker1
+# SpeedScore per worker
+rch workers list --speedscore
+
+# Side-by-side SpeedScore breakdown for two or more workers
+rch workers compare worker1 worker2
 ```
 
 ## Troubleshooting

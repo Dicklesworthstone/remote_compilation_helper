@@ -188,9 +188,12 @@ exclude_patterns = [
 ]
 
 [selection]
-slot_weight = 0.4
-speed_weight = 0.5
-cache_weight = 0.1
+strategy = "balanced"        # priority | fastest | balanced | cache_affinity | fair_fastest
+
+[selection.weights]          # read by rchd at startup; restart it after a change
+speedscore = 0.5
+slots = 0.4
+cache = 0.2
 
 [daemon]
 socket_path = "~/.cache/rch/rch.sock"
@@ -216,7 +219,9 @@ tags = ["fast", "ssd"]
 # Override settings for this project
 [general]
 enabled = true
-preferred_workers = ["worker1"]
+
+[routing]
+preferred_workers = ["worker1"]   # only these workers take this project's builds
 
 [transfer]
 exclude_patterns = [

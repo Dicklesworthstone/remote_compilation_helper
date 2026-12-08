@@ -482,7 +482,9 @@ Each worker entry:
 - `identity_file` (string, default `"~/.ssh/id_rsa"`) — SSH key path.
 - `total_slots` (u32, default `8`) — CPU slots available.
 - `priority` (u32, default `100`) — Higher = preferred.
-- `tags` (list, default `[]`) — Optional selection tags.
+- `tags` (list, default `[]`) — Descriptive labels; worker selection ignores
+  them. Use `os`, `tools` or `priority` to affect selection (see
+  [Worker Selection](../extending/custom-worker-selection.md)).
 - `tools` (list, default `[]`) — Verified named tool probes; see below.
 - `enabled` (bool, default `true`) — Skip worker if false.
 

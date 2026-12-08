@@ -66,7 +66,7 @@ pgrep -x rchd
 ls -la "${XDG_RUNTIME_DIR:-$HOME/.cache/rch}/rch.sock"
 
 # Check daemon logs
-rch daemon logs --tail 50
+rch daemon logs -n 50
 ```
 
 **Solutions:**
@@ -209,12 +209,12 @@ routing builds to that worker until the cooldown expires.
 # Check circuit state (summary)
 rch status --workers
 
-# Detailed circuit status
-rch status --circuits
+# Detailed circuit status and failure history
+rch status --json | jq '.data.daemon.workers[] | select(.id == "my-worker")
+  | {circuit_state, consecutive_failures, recovery_in_secs, last_error, failure_history}'
 
-# Failure history and recent events
-rch workers history my-worker
-rch daemon logs | grep -i circuit
+# Recent circuit events
+rch daemon logs -n 2000 | grep -i circuit
 ```
 
 **Solutions:**

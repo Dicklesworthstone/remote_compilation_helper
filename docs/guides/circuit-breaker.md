@@ -186,9 +186,10 @@ survive deferral. These fixtures do not contact a remote host.
 2. **Check the reason**
 
 ```bash
-rch status --circuits
-rch daemon logs | grep -i circuit
-rch workers history my-worker
+rch status --workers
+rch status --json | jq '.data.daemon.workers[] | select(.id == "my-worker")
+  | {circuit_state, consecutive_failures, recovery_in_secs, last_error, failure_history}'
+rch daemon logs -n 2000 | grep -i circuit
 ```
 
 3. **Fix the underlying issue**

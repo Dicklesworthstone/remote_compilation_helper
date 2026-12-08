@@ -7,21 +7,32 @@ This guide covers monitoring RCH in production environments.
 ### Status Commands
 
 ```bash
-# Overall system status
+# Daemon, posture, worker and slot counts, build totals, alerts and issues
 rch status
 
-# Worker health and slots
+# Plus a row per worker: status, circuit state, slots, SpeedScore, pressure
 rch status --workers
 
-# Active and recent builds
+# Plus active builds and the 10 most recent builds
 rch status --jobs
 
-# Aggregate statistics
-rch status --stats
+# Active builds and builds waiting for a worker
+rch queue
 
-# Circuit breaker states
-rch status --circuits
+# Desired vs. live fleet, the dominant problem, long-absent workers
+rch status --fleet
+
+# Operator remediation view: what needs a human, what is self-healing
+rch status --remediation
+
+# One-line verdict with an exit code (0 ready, 1 degraded, 2 not ready)
+rch check
 ```
+
+`rch status` already includes the build totals and success rate over the
+daemon's retained history (the last 100 builds unless `rchd` was started with
+a different `--history-capacity`). Circuit states are in the `--workers`
+table.
 
 ### Fleet-wide Reliability
 
@@ -57,48 +68,102 @@ runs check-only.
 
 ### JSON Output
 
-For programmatic monitoring:
+`rch status --json` (or `rch --json status`) prints the whole status in RCH's
+JSON envelope. `--workers` and `--jobs` only change the human view; the JSON
+always carries everything. Output from a live 19-worker fleet, cut to one
+entry per list and a few fields per entry:
 
-```bash
-# Machine-readable output
-rch status --json
-rch status --workers --json
-rch status --jobs --json
-```
-
-Example JSON output:
 ```json
 {
-  "daemon": {
-    "running": true,
-    "uptime_secs": 3600,
-    "version": "0.2.0"
-  },
-  "workers": {
-    "total": 4,
-    "healthy": 3,
-    "degraded": 1,
-    "unreachable": 0
-  },
-  "builds": {
-    "active": 5,
-    "completed_last_hour": 42,
-    "failed_last_hour": 2
+  "api_version": "1.0",
+  "timestamp": 1796711043,
+  "command": "status",
+  "success": true,
+  "data": {
+    "schema_version": "1.1.0",
+    "posture": "degraded",
+    "posture_description": "Some workers unavailable or pressure-blocked, partial remote capability",
+    "daemon": {
+      "daemon": {
+        "pid": 57097, "uptime_secs": 75231, "version": "2.1.37",
+        "workers_total": 19, "workers_healthy": 15,
+        "slots_total": 51, "slots_available": 8
+      },
+      "workers": [
+        { "id": "ts1", "status": "healthy", "circuit_state": "closed",
+          "used_slots": 4, "total_slots": 4, "speed_score": 54.56,
+          "pressure_state": "warning", "pressure_disk_free_gb": 125.69 }
+      ],
+      "active_builds": [
+        { "id": 30142547074483668, "project_id": "o0-br-080-readiness-beads_rust-906d9015",
+          "worker_id": "ts1", "command": "... test --locked --all-features ...",
+          "started_at": "2026-12-08T06:23:43.166587+00:00", "slots": 2 }
+      ],
+      "queued_builds": [
+        { "id": 9253514583929259566, "project_id": "rev-o0-fsqlite-deep-subquery-probe-a025dba5",
+          "position": 1, "slots_needed": 3, "wait_time": "1h 10m" }
+      ],
+      "recent_builds": [
+        { "worker_id": "trj", "command": "... cargo test --locked ...",
+          "exit_code": 1, "duration_ms": 64197, "location": "remote" }
+      ],
+      "alerts": [
+        { "kind": "worker_offline", "severity": "error", "worker_id": "hz4", "state": "active",
+          "message": "Worker 'hz4' is offline: Health command deadline exceeded after 10s" }
+      ],
+      "issues": [
+        { "severity": "error", "summary": "Worker 'hz4' is unreachable",
+          "remediation": "rch workers probe hz4", "worker_id": "hz4" }
+      ],
+      "stats": { "total_builds": 100, "success_count": 3, "failure_count": 97,
+                 "remote_count": 100, "local_count": 0, "avg_duration_ms": 357693 }
+    },
+    "remediation_hints": [
+      { "reason_code": "partial_capacity", "severity": "warning",
+        "message": "Operating at reduced capacity: 15/19 workers healthy, 2 pressure-blocked",
+        "suggested_action": "Use rch status --workers --json pressure hints before retrying heavy builds" }
+    ]
   }
 }
 ```
 
+| Value | jq path |
+|---|---|
+| Posture: `remote_ready`, `degraded`, `local_only` or `admission_closed` | `.data.posture` |
+| Healthy / configured workers | `.data.daemon.daemon.workers_healthy`, `.workers_total` |
+| Slots, all workers / free on workers taking builds now | `.data.daemon.daemon.slots_total`, `.slots_available` |
+| Slots in use | `[.data.daemon.workers[].used_slots] \| add` |
+| Per worker | `.data.daemon.workers[]` (`id`, `status`, `circuit_state`, `used_slots`, `total_slots`, `speed_score`, `pressure_*`) |
+| Running / queued builds | `.data.daemon.active_builds \| length`, `.data.daemon.queued_builds \| length` |
+| Alerts (`state` is `active` or `cleared_pending_clean`) | `.data.daemon.alerts[]` |
+| Build totals over the retained history | `.data.daemon.stats` |
+| Suggested fixes | `.data.remediation_hints[]` |
+
+Worker `status` is one of `healthy`, `degraded`, `unreachable`, `draining`,
+`drained` or `disabled`; `circuit_state` is `closed`, `open` or `half_open`.
+`total_slots` is after disk derating, so it can be below the configured
+value. The stats are not time-windowed: they cover the builds the daemon
+retains. If the daemon is not running, the command exits non-zero and prints
+an error envelope (`.success` is `false`, details under `.error`) instead.
+
+`rch status --fleet --json` and `rch status --remediation --json` print their
+own views (`command` is `status-fleet` or `status-remediation`).
+
 ### Daemon Logs
 
 ```bash
-# Tail daemon logs
+# Last 50 lines of the daemon log
 rch daemon logs
 
-# With filters
-rch daemon logs --tail 100
-rch daemon logs --level warn
-rch daemon logs --since "1 hour ago"
+# Last 500 lines
+rch daemon logs -n 500
 ```
+
+`rch daemon logs` prints the end of the first log file it finds
+(`/tmp/rchd.log`, then `daemon.log` or `logs/daemon.log` in the config
+directory, then `daemon.log` in the `rch` cache directory) and falls back to
+`journalctl --user -u rchd`. It has no level or time filter and does not
+follow; pipe it through `grep`, or `tail -f` the file it names.
 
 
 ### Doctor: RUSTC_WRAPPER and one-time rebuilds
@@ -123,12 +188,13 @@ What the check reports:
 
 The one-time rebuild after enabling or changing a workspace wrapper is
 expected behavior (Cargo fingerprints the wrapper value), not a regression.
-Doctor persists a small identity marker under `~/.cache/rch/` to distinguish
+Doctor persists a small identity marker in the `rch` cache directory
+(`~/.cache/rch/` on Linux, `~/Library/Caches/rch/` on macOS) to distinguish
 "first observation" from "unchanged" across runs.
 
 ```bash
 # See the check in machine-readable form
-rch doctor --json | jq '.checks[] | select(.name == "rustc_wrapper")'
+rch doctor --json | jq '.data.checks[] | select(.name == "rustc_wrapper")'
 ```
 
 ## Health Check Script
@@ -149,7 +215,7 @@ fi
 
 # Check workers
 WORKER_STATUS=$(rch status --workers --json)
-UNHEALTHY=$(echo "$WORKER_STATUS" | jq '.workers | map(select(.status != "healthy")) | length')
+UNHEALTHY=$(echo "$WORKER_STATUS" | jq '[.data.daemon.workers[] | select(.status != "healthy")] | length')
 
 if [ "$UNHEALTHY" -gt 0 ]; then
     echo "WARNING: $UNHEALTHY unhealthy workers"
@@ -173,13 +239,31 @@ rchd --metrics-port 9100   # the default
 rchd --metrics-port 0      # no HTTP metrics or health endpoints
 ```
 
-Available metrics:
-- `rch_builds_total{worker, status}` - Total builds by worker and status
-- `rch_build_duration_seconds` - Build duration histogram
-- `rch_worker_slots_available{worker}` - Available slots per worker
-- `rch_worker_status{worker, status}` - Worker health status
-- `rch_transfer_bytes_total{direction}` - Bytes transferred
-- `rch_circuit_state{worker, state}` - Circuit breaker states
+Metrics most useful for dashboards and alerts:
+
+| Metric | Labels | Value |
+|---|---|---|
+| `rch_builds_total` | `result` (`success`, `failure`, `cancelled`), `location` | Completed builds |
+| `rch_builds_active` | `location` | Builds running now |
+| `rch_build_queue_depth` | | Builds waiting for a worker |
+| `rch_worker_status` | `worker`, `status` (always `current`) | 1 healthy, 2 degraded or draining, 0 otherwise |
+| `rch_worker_slots_total`, `rch_worker_slots_available` | `worker` | Slots per worker |
+| `rch_worker_latency_ms` | `worker` | Health-check latency histogram |
+| `rch_worker_last_seen_timestamp` | `worker` | Unix time of the last good health check |
+| `rch_circuit_state` | `worker` | 0 closed, 1 half-open, 2 open |
+| `rch_decision_latency_seconds` | `decision_type` | Decision latency histogram |
+| `rch_local_fallback_reason_total` | `reason` | Selections that found no worker (and queue timeouts), by reason |
+| `rch_daemon_info` | `version` | Always 1; a scrape proves the daemon is up |
+
+These are registered but the daemon does not record them yet, so they stay
+empty or at zero: `rch_build_duration_seconds`, `rch_transfer_bytes_total`,
+`rch_transfer_files_total`, `rch_transfer_duration_seconds`,
+`rch_transfer_compression_ratio`, `rch_circuit_failures_total`,
+`rch_circuit_trips_total`, `rch_circuit_recoveries_total`,
+`rch_build_classification_total`, `rch_classification_tier_total`,
+`rch_classification_tier_latency_seconds`, `rch_daemon_uptime_seconds` and
+`rch_daemon_connections_active`. The Grafana panels and alert rules below
+that use them show nothing.
 
 ### OpenTelemetry (OTLP) Export
 
@@ -196,9 +280,11 @@ export RCH_OTEL_ENABLED=1
 # Preferred RCH-specific endpoint var; falls back to the OTel standard
 # OTEL_EXPORTER_OTLP_ENDPOINT if unset.
 export RCH_OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:4317"
-export OTEL_SERVICE_NAME="rch"               # resource service.name (default: rch)
+export OTEL_SERVICE_NAME="rch"               # resource service.name (default: rchd for the daemon, rch for the CLI)
 export RCH_OTEL_EXPORT_INTERVAL_SECS=30      # periodic push cadence (default: 30)
 ```
+
+Set them in the environment of `rchd` or of `rch doctor --reliability`.
 
 Behavior:
 - Export activates only when **both** `RCH_OTEL_ENABLED` is truthy **and** an
@@ -216,17 +302,19 @@ Collect metrics periodically:
 #!/bin/bash
 # rch-metrics.sh - Run every minute via cron
 
-STATUS=$(rch status --json)
+STATUS=$(rch status --json) || exit 1
 
 # Extract metrics
-ACTIVE_BUILDS=$(echo "$STATUS" | jq '.builds.active')
-HEALTHY_WORKERS=$(echo "$STATUS" | jq '.workers.healthy')
-TOTAL_SLOTS=$(echo "$STATUS" | jq '.workers.total_slots')
-USED_SLOTS=$(echo "$STATUS" | jq '.workers.used_slots')
+ACTIVE_BUILDS=$(echo "$STATUS" | jq '.data.daemon.active_builds | length')
+QUEUED_BUILDS=$(echo "$STATUS" | jq '.data.daemon.queued_builds | length')
+HEALTHY_WORKERS=$(echo "$STATUS" | jq '.data.daemon.daemon.workers_healthy')
+TOTAL_SLOTS=$(echo "$STATUS" | jq '.data.daemon.daemon.slots_total')
+USED_SLOTS=$(echo "$STATUS" | jq '[.data.daemon.workers[].used_slots] | add')
 
 # Send to your metrics system
 curl -X POST "http://metrics.example.com/api/v1/push" \
     -d "rch.builds.active=$ACTIVE_BUILDS" \
+    -d "rch.builds.queued=$QUEUED_BUILDS" \
     -d "rch.workers.healthy=$HEALTHY_WORKERS" \
     -d "rch.slots.total=$TOTAL_SLOTS" \
     -d "rch.slots.used=$USED_SLOTS"
@@ -270,9 +358,9 @@ retries and defaults are in
 
 `rch doctor --reliability --watch` continuously re-runs the reliability
 probe suite and computes a tri-state verdict (`Healthy` / `Degraded` /
-`Failing`). Configure first-class webhooks to fire the moment the verdict
-*transitions*, so an on-call engineer is paged within ~50ms instead of
-waiting on a log-shipper pipeline.
+`Failing`). Configure webhooks to fire when the verdict *transitions*, so
+on-call hears about it on the next sweep (every `--watch-interval` seconds,
+default 5) instead of waiting on a log-shipper pipeline.
 
 ```toml
 # ~/.config/rch/config.toml
@@ -376,6 +464,11 @@ Key panels included:
 7. **Classification Tiers** - Distribution and latency by tier
 8. **API Metrics** - Request rate by endpoint, active connections
 
+The daemon uptime, build duration, circuit trip and recovery, transfer,
+classification tier and active connection panels stay empty or at zero,
+because the daemon does not record those metrics yet
+([Prometheus Integration](#prometheus-integration)).
+
 ### Prometheus AlertManager Rules
 
 Deploy the alert rules from `docs/observability/prometheus-alerts.yaml`:
@@ -398,9 +491,13 @@ Alert groups:
 - **rch-daemon** - Daemon down, high connection count
 - **rch-slot-utilization** - Capacity planning alerts
 
+`RchHighCircuitTripRate`, `RchSlowTransfers`, `RchPoorCompression` and
+`RchHighConnectionCount` read metrics the daemon does not record yet, so they
+never fire.
+
 ### Terminal Dashboard
 
-Use the built-in TUI (if available):
+Use the built-in TUI:
 
 ```bash
 rch dashboard
@@ -417,18 +514,19 @@ watch -n 5 'rch status --workers'
 ### Key Log Patterns
 
 ```bash
-# Find errors
-rch daemon logs | grep -i error
+# Errors and warnings in the last 2000 lines
+rch daemon logs -n 2000 | grep -E 'ERROR|WARN'
 
-# Find slow transfers
-rch daemon logs | grep "transfer.*ms" | awk '$NF > 5000'
+# Circuit breaker events
+rch daemon logs -n 2000 | grep -i circuit
 
-# Find circuit breaker events
-rch daemon logs | grep -i "circuit"
-
-# Find selection events
-rch daemon logs | grep -i "selected.*worker"
+# Everything about one worker
+rch daemon logs -n 2000 | grep -w my-worker
 ```
+
+To see why a worker was chosen, start `rchd` with
+`RUST_LOG=rchd::selection=debug`; see
+[Worker Selection](../extending/custom-worker-selection.md#seeing-the-decision).
 
 ### Log Shipping
 
@@ -443,18 +541,17 @@ journalctl --user -u rchd -f | nc logstash.example.com 5000
 
 ### Log Levels
 
-Control log verbosity:
+The daemon takes its level from its environment: `RCH_LOG_LEVEL`
+(`error`, `warn`, `info`, `debug`, `trace`; default `info`), or a full
+`RUST_LOG` filter, which wins when set. `rchd --verbose` means `debug`.
 
-```toml
-# ~/.config/rch/config.toml
-[general]
-log_level = "info"  # error, warn, info, debug, trace
-```
-
-Or at runtime:
 ```bash
-RUST_LOG=debug rchd
+RCH_LOG_LEVEL=debug rchd
+RUST_LOG=info,rchd::selection=debug rchd
 ```
+
+`[general] log_level` in `config.toml` sets the level for `rch` commands, not
+for the daemon.
 
 ## Periodic Health Reports
 
@@ -468,16 +565,12 @@ echo "RCH Daily Report - $(date)"
 echo "=========================="
 echo
 
-echo "Build Statistics:"
-rch status --stats
+echo "Status, build totals and workers:"
+rch status --workers --no-color
 
 echo
-echo "Worker Health:"
-rch status --workers
-
-echo
-echo "Recent Failures:"
-rch daemon logs --level error --since "24 hours ago"
+echo "Recent errors:"
+rch daemon logs -n 5000 | grep ERROR | tail -50
 ```
 
 Schedule with cron:
@@ -490,17 +583,23 @@ Schedule with cron:
 ### Track Usage Trends
 
 ```bash
-# Hourly stats collection
-*/5 * * * * rch status --json >> /var/log/rch/metrics.jsonl
+# Every 5 minutes, one compact JSON line per sample
+*/5 * * * * rch status --json | jq -c . >> /var/log/rch/metrics.jsonl
 ```
 
 Analyze for patterns:
 ```bash
 # Average slot utilization per hour
-cat /var/log/rch/metrics.jsonl | \
-    jq -r '[.timestamp, .workers.used_slots/.workers.total_slots] | @csv' | \
+jq -r 'select(.success and .data.daemon.daemon.slots_total > 0)
+       | [((.timestamp / 3600 | floor) * 3600 | todate),
+          ([.data.daemon.workers[].used_slots] | add) / .data.daemon.daemon.slots_total]
+       | @csv' /var/log/rch/metrics.jsonl | \
     datamash -t, groupby 1 mean 2
 ```
+
+`timestamp` is Unix seconds, so the first column is the start of each hour.
+Samples taken while the daemon was down have `success: false` and are
+skipped.
 
 ### Scale Triggers
 

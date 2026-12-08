@@ -352,5 +352,6 @@ ignores unknown keys, and do nothing.
   `integration_hooks` test suite.
 
 To steer worker selection, use `[selection]` (`strategy` and `weights`),
-`RCH_WORKER` / `RCH_WORKERS` for preferred workers, or `rch exec --worker ID`
-for one exact worker.
+`RCH_WORKER` / `RCH_WORKERS` to limit commands to named workers, or
+`rch exec --worker ID` for one exact worker. See
+[Worker Selection](custom-worker-selection.md).
