@@ -673,62 +673,8 @@ fn members_from_proc_at(pgid: u32, proc_root: &std::path::Path) -> io::Result<Ve
         };
         let process_dir = entry.path();
         let stat_path = process_dir.join("stat");
-        let stat = match std::fs::read(&stat_path) {
-            Ok(stat) if stat.is_empty() => {
-                // On Linux procfs, a task exiting between open("/proc/<pid>/stat")
-                // and read() can yield 0 bytes instead of ENOENT/ESRCH. Retry
-                // briefly; only a vanished PID directory proves the exit race.
-                // An empty stat file for a still-visible PID remains an error.
-                let mut resolved = None;
-                for _ in 0..3 {
-                    std::thread::yield_now();
-                    match std::fs::read(&stat_path) {
-                        Ok(retry) if !retry.is_empty() => {
-                            resolved = Some(retry);
-                            break;
-                        }
-                        Ok(_) => {
-                            if matches!(
-                                std::fs::symlink_metadata(&process_dir),
-                                Err(error) if error.kind() == io::ErrorKind::NotFound
-                            ) {
-                                break;
-                            }
-                        }
-                        Err(error) if process_disappeared(&process_dir, &error) => break,
-                        Err(error) => {
-                            return Err(io::Error::new(
-                                error.kind(),
-                                format!("cannot census process {pid}: {error}"),
-                            ));
-                        }
-                    }
-                }
-                match resolved {
-                    Some(retry) => retry,
-                    None if matches!(
-                        std::fs::symlink_metadata(&process_dir),
-                        Err(error) if error.kind() == io::ErrorKind::NotFound
-                    ) =>
-                    {
-                        continue;
-                    }
-                    None => Vec::new(),
-                }
-            }
-            Ok(stat) => stat,
-            Err(error) => {
-                // Only a vanished PID directory proves the ordinary exit
-                // race. Permissions, descriptor exhaustion, and a missing
-                // stat file for a still-visible PID leave membership unknown.
-                if process_disappeared(&process_dir, &error) {
-                    continue;
-                }
-                return Err(io::Error::new(
-                    error.kind(),
-                    format!("cannot census process {pid}: {error}"),
-                ));
-            }
+        let Some(stat) = read_proc_stat_with_exit_retry(pid, &process_dir, &stat_path)? else {
+            continue;
         };
         // Linux permits arbitrary bytes in comm. Its display name may be
         // lossy; membership fields after the final ')' must still parse.
@@ -742,10 +688,92 @@ fn members_from_proc_at(pgid: u32, proc_root: &std::path::Path) -> io::Result<Ve
 }
 
 #[cfg(target_os = "linux")]
+fn is_transient_exit_error(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound
+        || error.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error())
+}
+
+#[cfg(target_os = "linux")]
+fn process_dir_vanished(process_dir: &std::path::Path) -> bool {
+    matches!(
+        std::fs::symlink_metadata(process_dir),
+        Err(error) if error.kind() == io::ErrorKind::NotFound
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_stat_with_exit_retry(
+    pid: i32,
+    process_dir: &std::path::Path,
+    stat_path: &std::path::Path,
+) -> io::Result<Option<Vec<u8>>> {
+    // On Linux procfs, a task exiting between `open("/proc/<pid>/stat")` and
+    // `read()` can yield 0 bytes or ENOENT/ESRCH while `/proc/<pid>` remains
+    // momentarily visible until `release_task()` / `proc_flush_pid()` completes.
+    // Under load, that kernel teardown window can take several milliseconds,
+    // whereas bare `yield_now()` spins finish in microseconds. Retry with brief
+    // bounded backoff (~88ms total); only a vanished PID directory proves the
+    // exit race. A still-visible PID with empty or missing stat stays an error.
+    const RETRY_DELAYS_MS: [u64; 7] = [0, 1, 2, 5, 10, 20, 50];
+
+    let mut last_transient_error = match std::fs::read(stat_path) {
+        Ok(stat) if !stat.is_empty() => return Ok(Some(stat)),
+        Ok(_) => None,
+        Err(error) if process_disappeared(process_dir, &error) => return Ok(None),
+        Err(error) if is_transient_exit_error(&error) => Some(error),
+        Err(error) => {
+            return Err(io::Error::new(
+                error.kind(),
+                format!("cannot census process {pid}: {error}"),
+            ));
+        }
+    };
+    if process_dir_vanished(process_dir) {
+        return Ok(None);
+    }
+
+    for delay_ms in RETRY_DELAYS_MS {
+        if delay_ms == 0 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        }
+        match std::fs::read(stat_path) {
+            Ok(retry) if !retry.is_empty() => return Ok(Some(retry)),
+            Ok(_) => {
+                last_transient_error = None;
+                if process_dir_vanished(process_dir) {
+                    return Ok(None);
+                }
+            }
+            Err(error) if process_disappeared(process_dir, &error) => return Ok(None),
+            Err(error) if is_transient_exit_error(&error) => {
+                last_transient_error = Some(error);
+            }
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("cannot census process {pid}: {error}"),
+                ));
+            }
+        }
+    }
+
+    if process_dir_vanished(process_dir) {
+        return Ok(None);
+    }
+    if let Some(error) = last_transient_error {
+        return Err(io::Error::new(
+            error.kind(),
+            format!("cannot census process {pid}: {error}"),
+        ));
+    }
+    Ok(Some(Vec::new()))
+}
+
+#[cfg(target_os = "linux")]
 fn process_disappeared(process_dir: &std::path::Path, error: &io::Error) -> bool {
-    (error.kind() == io::ErrorKind::NotFound
-        || error.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error()))
-        && matches!(std::fs::symlink_metadata(process_dir), Err(error) if error.kind() == io::ErrorKind::NotFound)
+    is_transient_exit_error(error) && process_dir_vanished(process_dir)
 }
 
 /// Without a supported process census, descendant closure cannot be proven.
@@ -775,7 +803,10 @@ fn group_member_from_stat(pid: i32, pgid: u32, stat: &str) -> io::Result<Option<
     let malformed = || {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("cannot determine process-group membership from stat for pid {pid}"),
+            format!(
+                "cannot determine process-group membership from stat for pid {pid} ({} bytes)",
+                stat.len()
+            ),
         )
     };
     let (comm, rest) = split_stat_fields(stat).ok_or_else(malformed)?;
@@ -1612,6 +1643,24 @@ mod tests {
                 io::ErrorKind::InvalidInput
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn census_resolves_delayed_empty_stat_exit_race() {
+        let root = tempfile::tempdir().unwrap();
+        let pid = root.path().join("777");
+        std::fs::create_dir(&pid).unwrap();
+        std::fs::write(pid.join("stat"), b"").unwrap();
+        let delayed = pid.clone();
+        let remover = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(8));
+            let _ = std::fs::remove_file(delayed.join("stat"));
+            let _ = std::fs::remove_dir(&delayed);
+        });
+        let members = members_from_proc_at(123, root.path()).unwrap();
+        remover.join().unwrap();
+        assert!(members.is_empty());
     }
 
     #[test]
