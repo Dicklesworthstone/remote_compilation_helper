@@ -3150,6 +3150,16 @@ async fn execute_remote_compilation_inner(
     let command = owned_target_command
         .as_deref()
         .unwrap_or_else(|| command_plan.execution_command());
+    let target_bound_command = forwarded_cargo_target_dir
+        .as_ref()
+        .map(|_| {
+            super::cargo_target_dir::bind_remote_cargo_target_environment(
+                command,
+                &pipeline.remote_cargo_target_dir(),
+            )
+        })
+        .transpose()?;
+    let command = target_bound_command.as_deref().unwrap_or(command);
     let mut recovery_session =
         if !worker_is_windows && !super::ssh::should_skip_remote_preflight(&worker_config) {
             durable_lease
