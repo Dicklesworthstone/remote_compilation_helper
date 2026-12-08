@@ -6371,7 +6371,7 @@ mod tests {
         assert!(error.contains("evidence retained"), "{error}");
         assert_eq!(
             recoverable_lease_ids(dir.path(), now, |_| false),
-            [healthy.identity.local_wrapper_id.clone()]
+            std::slice::from_ref(&healthy.identity.local_wrapper_id)
         );
         assert_eq!(
             read_lease(dir.path(), &healthy.identity.local_wrapper_id).unwrap(),

@@ -1436,7 +1436,7 @@ pub mod journal {
             assert_eq!(preview.leases_scanned, 2);
             assert_eq!(
                 preview.candidates,
-                [eligible.identity.local_wrapper_id.clone()]
+                std::slice::from_ref(&eligible.identity.local_wrapper_id)
             );
             assert!(preview.reclaimed.is_empty());
             assert_eq!(preview.retained, 1);
@@ -1475,7 +1475,7 @@ pub mod journal {
             assert_eq!(report.leases_scanned, 2);
             assert_eq!(
                 report.candidates,
-                [eligible.identity.local_wrapper_id.clone()]
+                std::slice::from_ref(&eligible.identity.local_wrapper_id)
             );
             assert!(report.reclaimed.is_empty());
             assert_eq!(report.retained, 1);
