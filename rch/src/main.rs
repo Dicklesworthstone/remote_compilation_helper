@@ -1372,7 +1372,7 @@ enum DaemonAction {
         #[arg(long)]
         force: bool,
     },
-    /// Show daemon status
+    /// Show daemon status (exits 1 when the daemon is not running)
     Status,
     /// Inspect build admission or recover an abandoned maintenance operation
     Admission {

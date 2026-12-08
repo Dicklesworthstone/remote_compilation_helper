@@ -69,8 +69,10 @@ rch exec -- cargo build --release
 rch exec --require-remote -- cargo test   # refuse to run locally
 ```
 
-`rch daemon status` exits 0 whether or not the daemon is running. To check it
-in a script, read the JSON: `rch --json daemon status | jq -e .data.running`.
+`rch daemon status` exits 0 when the daemon answers and 1 when it is not
+running, so `rch daemon status || rch daemon start` works in a script. With
+`--json`, a stopped daemon also gives `success: false` and the reason in
+`error`.
 
 With `--json`, `rch exec` ends its stdout with one JSON line saying where the
 command ran. The command's own output comes first.

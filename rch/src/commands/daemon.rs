@@ -472,11 +472,45 @@ async fn wait_for_daemon_ready() -> bool {
     false
 }
 
+/// Why `rch daemon status` failed when no daemon answered on the configured
+/// socket. A missing socket means nothing is running; a socket that exists but
+/// does not answer `GET /health` is stale or belongs to a hung daemon.
+fn daemon_not_running_error(socket_path: &str, socket_exists: bool) -> ApiError {
+    let (code, details, socket_state) = if socket_exists {
+        (
+            ErrorCode::InternalDaemonSocket,
+            "The daemon socket exists but nothing answered on it (stale socket or unresponsive daemon)",
+            "unresponsive",
+        )
+    } else {
+        (
+            ErrorCode::InternalDaemonNotRunning,
+            "No daemon socket exists at the configured path",
+            "missing",
+        )
+    };
+    let mut error = ApiError::new(code, details)
+        .with_context("socket_path", socket_path)
+        .with_context("socket_state", socket_state);
+    // The catalog's generic steps name `rchd start`, which is not a command.
+    error.remediation = vec![
+        "Start the daemon: rch daemon start".to_string(),
+        "See why it stopped: rch daemon logs".to_string(),
+    ];
+    error
+}
+
 // =============================================================================
 // Daemon Commands
 // =============================================================================
 
 /// Check daemon status.
+///
+/// Exits 0 only when the daemon answers on its configured socket. A missing or
+/// unresponsive daemon exits 1 (after the report is rendered), so
+/// `if ! rch daemon status` detects a stopped daemon. Machine output then
+/// carries `success: false` and a structured `error` alongside the usual
+/// `data` (`running: false`, `socket_path`).
 pub async fn daemon_status(ctx: &OutputContext) -> Result<()> {
     let socket_path_str = configured_socket_path()?;
     let socket_path = Path::new(&socket_path_str);
@@ -500,7 +534,7 @@ pub async fn daemon_status(ctx: &OutputContext) -> Result<()> {
     };
 
     if ctx.is_json() {
-        let _ = ctx.json(&ApiResponse::ok(
+        let response = ApiResponse::ok(
             "daemon status",
             DaemonStatusResponse {
                 running,
@@ -513,8 +547,19 @@ pub async fn daemon_status(ctx: &OutputContext) -> Result<()> {
                     }
                 }),
             },
-        ));
-        return Ok(());
+        );
+        if running {
+            let _ = ctx.json(&response);
+            return Ok(());
+        }
+        // Keep `data` so callers reading `.data.running`/`.data.socket_path`
+        // still see the probed socket, and add the reason for the failure.
+        let _ = ctx.json(&ApiResponse {
+            success: false,
+            error: Some(daemon_not_running_error(&socket_path_str, socket_exists)),
+            ..response
+        });
+        return Err(crate::doctor::DoctorExit(1).into());
     }
 
     eprintln!("{}", style.format_header("RCH Daemon Status"));
@@ -581,7 +626,12 @@ pub async fn daemon_status(ctx: &OutputContext) -> Result<()> {
         );
     }
 
-    Ok(())
+    if running {
+        Ok(())
+    } else {
+        // The report above is the whole answer; exit 1 without an extra error line.
+        Err(crate::doctor::DoctorExit(1).into())
+    }
 }
 
 /// Start the daemon.

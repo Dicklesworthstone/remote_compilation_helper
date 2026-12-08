@@ -207,7 +207,7 @@ Create a health check for your monitoring system:
 
 set -e
 
-# Check daemon
+# Check daemon (rch daemon status exits 1 when it is not running)
 if ! rch daemon status >/dev/null 2>&1; then
     echo "CRITICAL: RCH daemon not running"
     exit 2
@@ -349,8 +349,10 @@ events = ["worker_offline", "circuit_open", "all_workers_offline"]  # [] = all
 Events are `worker_offline`, `worker_degraded`, `circuit_open` and
 `all_workers_offline`. The body is RCH's own JSON (`event`, `timestamp`,
 `severity`, `message`, `worker_id`, `details.alert_id`), not a Slack message.
-There is no alert for the daemon itself being down; check that from outside,
-for example with `rch --json daemon status | jq -e .data.running`. Payloads,
+There is no alert for the daemon itself being down; check that from outside:
+`rch daemon status` exits 1 when the daemon is not running, and
+`rch --json daemon status` then reports `success: false` with the reason in
+`error` (`RCH-E502` no socket, `RCH-E500` a socket nothing answers on). Payloads,
 retries and defaults are in
 [Integration Points](../extending/integration-hooks.md#worker-alert-webhooks-alertswebhook).
 

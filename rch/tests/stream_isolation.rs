@@ -332,7 +332,13 @@ fn test_daemon_status_error_to_stderr() {
     let output = command.output().expect("run colored daemon status");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "daemon status failed: {stderr}");
+    // A stopped daemon is a failed status query: `if ! rch daemon status`
+    // health checks only fire on a non-zero exit (bd-4zldt).
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "daemon status must exit 1 when the daemon is down: {stderr}"
+    );
 
     // stdout should be minimal for non-JSON commands
     // Errors (like daemon not running) should go to stderr
@@ -362,7 +368,7 @@ fn test_daemon_status_error_to_stderr() {
         .arg("--json")
         .output()
         .expect("run daemon status JSON");
-    assert!(json_output.status.success());
+    assert_eq!(json_output.status.code(), Some(1), "{json_output:?}");
     let json_stdout = String::from_utf8_lossy(&json_output.stdout);
     assert!(
         !json_stdout.contains(ANSI_ESC),
@@ -371,11 +377,46 @@ fn test_daemon_status_error_to_stderr() {
     let response: serde_json::Value = serde_json::from_str(&json_stdout).unwrap_or_else(|error| {
         panic!("daemon status JSON must stay on stdout: {error}: {json_stdout}") // ubs:ignore — malformed test output must fail the assertion.
     });
-    assert_eq!(response["success"], true);
+    let socket = socket.to_str().expect("socket path");
+    assert_eq!(response["success"], false, "{response}");
+    assert_eq!(response["error"]["code"], "RCH-E502", "{response}");
+    assert_eq!(response["error"]["context"]["socket_state"], "missing");
+    assert_eq!(response["error"]["context"]["socket_path"], socket);
     assert_eq!(response["data"]["running"], false);
-    assert_eq!(
-        response["data"]["socket_path"],
-        socket.to_str().expect("socket path")
+    assert_eq!(response["data"]["socket_path"], socket);
+}
+
+/// A socket file nobody answers on is not a running daemon either.
+#[cfg(unix)]
+#[test]
+fn test_daemon_status_stale_socket_exits_nonzero() {
+    require_binary!();
+
+    let isolated = tempfile::tempdir().expect("isolated daemon status configuration");
+    let socket = isolated.path().join("stale.sock");
+    // Binding then dropping the listener leaves the socket file behind with
+    // nothing accepting on it.
+    drop(std::os::unix::net::UnixListener::bind(&socket).expect("bind stale socket"));
+    let output = Command::new(rch_binary()) // ubs:ignore — trusted test binary from Cargo or RCH_BINARY.
+        .args(["--json", "daemon", "status"])
+        .current_dir(isolated.path())
+        .env("RCH_CONFIG_DIR", isolated.path().join("config"))
+        .env("RCH_SOCKET_PATH", &socket)
+        .env_remove("RCH_OUTPUT_FORMAT")
+        .env_remove("RCH_HOOK_MODE")
+        .output()
+        .expect("run daemon status JSON");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let response: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|error| panic!("one JSON document on stdout: {error}: {stdout}")); // ubs:ignore — malformed test output must fail the assertion.
+    assert_eq!(response["success"], false, "{response}");
+    assert_eq!(response["error"]["code"], "RCH-E500", "{response}");
+    assert_eq!(response["error"]["context"]["socket_state"], "unresponsive");
+    assert_eq!(response["data"]["running"], false);
+    assert!(
+        socket.exists(),
+        "status must not remove the socket it probed"
     );
 }
 
