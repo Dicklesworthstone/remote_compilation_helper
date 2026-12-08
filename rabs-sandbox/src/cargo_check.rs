@@ -143,6 +143,7 @@ pub struct CompilationUnitGraph {
     workspace_units: Vec<CompilationUnit>,
     project_executors: bool,
     doctests: bool,
+    ordinary_library_builds_only: bool,
 }
 
 /// One ordinary compilation selected by the captured Cargo graph.
@@ -241,6 +242,15 @@ impl CompilationUnitGraph {
     #[must_use]
     pub fn contains_doctests(&self) -> bool {
         self.doctests
+    }
+
+    /// Every unit in the complete validated graph builds an ordinary Rust
+    /// library (`lib` or `rlib`), with no linked target or test-harness unit.
+    /// This is a graph fact, not cache authority: the caller must still close
+    /// the command's inputs, outputs, toolchain and execution environment.
+    #[must_use]
+    pub fn ordinary_library_builds_only(&self) -> bool {
+        self.ordinary_library_builds_only
     }
 }
 
@@ -444,6 +454,7 @@ pub fn validate_compilation_unit_graph(
             | CompilationCommand::Bench
     );
     let mut doctests = false;
+    let mut ordinary_library_builds_only = true;
     let mut dependencies = Vec::with_capacity(units.len());
     let mut dependency_count = 0_usize;
     for (unit_index, unit) in units.iter().enumerate() {
@@ -541,6 +552,10 @@ pub fn validate_compilation_unit_graph(
             && target_kinds
                 .iter()
                 .all(|kind| matches!(kind.as_str(), Some("lib" | "rlib")));
+        // Evaluate every graph entry before filtering/deduplicating workspace
+        // units: that collection intentionally omits linked outputs and tests.
+        ordinary_library_builds_only &=
+            class == TargetClass::Ordinary && ordinary_library && mode == "build";
         let metadata_target = mode == "check"
             && crate_types
                 .iter()
@@ -646,6 +661,7 @@ pub fn validate_compilation_unit_graph(
             .collect(),
         project_executors,
         doctests,
+        ordinary_library_builds_only,
     })
 }
 
@@ -715,6 +731,7 @@ mod tests {
         assert_eq!((report.units, report.packages, report.roots), (2, 2, 1));
         assert!(!report.requires_closed_dependency_execution());
         assert!(!report.contains_doctests());
+        assert!(!report.ordinary_library_builds_only());
         assert_eq!(
             report.source_paths(),
             [
@@ -722,6 +739,64 @@ mod tests {
                 "/__rabs/workspace/dependency/src/lib.rs"
             ]
         );
+    }
+
+    #[test]
+    fn ordinary_library_build_proof_covers_single_multiple_and_dependency_roots() {
+        for (units, roots) in [
+            (vec![unit("app", &[])], vec![0]),
+            (vec![unit("app", &[]), unit("sibling", &[])], vec![0, 1]),
+            (vec![unit("app", &[1]), unit("dependency", &[])], vec![0]),
+        ] {
+            let mut graph = json!({"version":1, "units":units, "roots":roots});
+            for (index, unit) in graph["units"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .enumerate()
+            {
+                unit["mode"] = json!("build");
+                // Both Cargo's default library kind and an explicit rlib are
+                // ordinary Rust library builds, including dependency units.
+                if index == 1 {
+                    unit["target"]["kind"] = json!(["rlib"]);
+                    unit["target"]["crate_types"] = json!(["rlib"]);
+                }
+            }
+            let report =
+                validate_compilation_unit_graph(&graph, CompilationCommand::Build).unwrap();
+            assert!(report.ordinary_library_builds_only(), "{graph}");
+            assert!(!report.requires_closed_dependency_execution());
+            assert_eq!(report.workspace_units().len(), report.units);
+        }
+    }
+
+    #[test]
+    fn linked_or_harness_units_cannot_hide_in_an_ordinary_library_build_graph() {
+        for index in [0, 1] {
+            for (kinds, crate_types, mode) in [
+                (json!(["bin"]), json!(["bin"]), "build"),
+                (json!(["staticlib"]), json!(["staticlib"]), "build"),
+                (json!(["cdylib"]), json!(["cdylib"]), "build"),
+                (json!(["dylib"]), json!(["dylib"]), "build"),
+                (json!(["lib"]), json!(["rlib", "cdylib"]), "build"),
+                (json!(["example"]), json!(["rlib"]), "build"),
+                (json!(["lib"]), json!(["lib"]), "test"),
+            ] {
+                let mut graph = graph();
+                for unit in graph["units"].as_array_mut().unwrap() {
+                    unit["mode"] = json!("build");
+                }
+                graph["units"][index]["target"]["kind"] = kinds;
+                graph["units"][index]["target"]["crate_types"] = crate_types;
+                graph["units"][index]["mode"] = json!(mode);
+                let report =
+                    validate_compilation_unit_graph(&graph, CompilationCommand::Build).unwrap();
+                assert!(!report.ordinary_library_builds_only(), "{graph}");
+                assert_eq!(report.units, 2);
+                assert_eq!(report.workspace_units().len(), 1);
+            }
+        }
     }
 
     #[test]
@@ -950,6 +1025,7 @@ mod tests {
             let graph = script_graph(command);
             let report = validate_compilation_unit_graph(&graph, command).unwrap();
             assert!(report.requires_closed_dependency_execution());
+            assert!(!report.ordinary_library_builds_only());
             assert_eq!((report.units, report.packages, report.roots), (3, 2, 1));
             assert_eq!(report.source_paths().len(), 2);
 
@@ -961,6 +1037,7 @@ mod tests {
             macros["units"][1]["target"]["crate_types"] = json!(["proc-macro"]);
             let report = validate_compilation_unit_graph(&macros, command).unwrap();
             assert!(report.requires_closed_dependency_execution());
+            assert!(!report.ordinary_library_builds_only());
         }
     }
 

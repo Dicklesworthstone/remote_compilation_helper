@@ -1804,6 +1804,10 @@ struct OperationProvenance {
     _source: SourceReceiver,
     paths: Arc<CanonicalPaths>,
     coord: Arc<CoordLive>,
+    // Cache-hit operations do not populate the live wrapper registry. Retain
+    // their original witnesses through remote transfer and acknowledgment.
+    whole_command_producers:
+        Option<crate::coord::live_dependency::canonical::WholeCommandProducers>,
 }
 
 struct OperationOutcome {
@@ -2283,6 +2287,7 @@ fn run_operation_owned(
                 wrapper: wrapper_sha256.expect("wrapper digest computed for whole_command_cache"),
                 closed_dependency_execution: graph.requires_closed_dependency_execution(),
                 contains_doctests: graph.contains_doctests(),
+                ordinary_library_builds_only: graph.ordinary_library_builds_only(),
                 inherits_stdin: profile.inherits_stdin()?,
                 has_captured_stdin: captured_stdin.is_some(),
                 has_native_tools: native_archive.is_some() || !native_compilers.is_empty(),
@@ -2467,6 +2472,11 @@ fn run_operation_owned(
         if let Some(owner) = &standalone_coordinator {
             wait_ready(owner, None, &coord, &stopped)?;
         }
+        // Materialization replaces its directory atomically. Use a separate
+        // private output tree so the captured canonical mount's identity stays
+        // intact; no Cargo process executes on a whole-command hit.
+        let cached_target = (profile.command == CompilationCommand::Build)
+            .then(|| owner.path().join("whole-command-target"));
         let hit = {
             let _wc_guard = shared
                 .as_ref()
@@ -2480,7 +2490,7 @@ fn run_operation_owned(
                 &coord,
                 action_key_hex,
                 max_output_bytes,
-                None,
+                cached_target.as_deref(),
                 &cancelled,
             )?
         };
@@ -2490,6 +2500,18 @@ fn run_operation_owned(
                 retained.image().verify_retained_generation(cancelled)?;
             }
             paths.verify_captured_toolchain(&cancelled)?;
+            hit.producers.verify(&coord).map_err(io::Error::other)?;
+            let delivered = if let Some(target) = &cached_target {
+                let parent = if remote_operation {
+                    owner.path()
+                } else {
+                    &profile.operation_root
+                };
+                Some(retain_build_target(parent, target)?)
+            } else {
+                None
+            };
+            preparation.checkpoint()?;
             hit.producers.verify(&coord).map_err(io::Error::other)?;
             output.event(json!({
                 "kind":"canonical-compilation-started",
@@ -2552,13 +2574,25 @@ fn run_operation_owned(
                 )));
             }
             output.line(&clean_receipt.to_json_line())?;
+            preparation.checkpoint()?;
+            if shared.is_some() {
+                hit.producers.verify(&coord).map_err(io::Error::other)?;
+            }
+            if let Some(delivered) = &delivered {
+                output.event(
+                    json!({"kind":"canonical-build-completed", "version":PROFILE_VERSION,
+                        "command":profile.command.as_str(), "tests_executed":false,
+                        "canonical_target":TARGET, "target_directory":delivered}),
+                )?;
+            }
             return Ok(OperationOutcome {
                 termination: ChildTermination::Exited(0),
-                retained_target: None,
+                retained_target: delivered,
                 provenance: OperationProvenance {
                     _source: source,
                     paths,
                     coord,
+                    whole_command_producers: Some(hit.producers),
                 },
             });
         }
@@ -2839,7 +2873,7 @@ fn run_operation_owned(
                         action_key_hex,
                         max_output_bytes,
                         max_entries,
-                        &target_root,
+                        delivered.as_deref().unwrap_or(&target_root),
                         &cargo_root,
                         baseline,
                         producers,
@@ -2909,6 +2943,7 @@ fn run_operation_owned(
             _source: source,
             paths,
             coord,
+            whole_command_producers: None,
         },
     })
 }

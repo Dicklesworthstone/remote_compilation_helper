@@ -13161,7 +13161,7 @@ pub fn configured_lint(project_marker: u32) -> u32 { project_marker }
 /// Narrowly admitted `CargoWholeCommandBounded` result caching (Plan §159 / M9):
 /// proves positive cross-worktree hit (zero Cargo/rustc execution + exact
 /// replayed diagnostics), source-edit invalidation miss + refresh, and strict
-/// execution-only refusal for unclosed build scripts and non-check commands.
+/// execution-only refusal for unclosed build scripts and binary builds.
 #[test]
 #[ignore = "requires real bubblewrap namespaces, native toolchain and RABS_CANONICAL_TEST_WRAPPER"]
 fn canonical_whole_command_bounded_cache_hit_source_edit_miss_and_unclosed_refusal() {
@@ -13322,9 +13322,9 @@ fn canonical_whole_command_bounded_cache_hit_source_edit_miss_and_unclosed_refus
         );
     }
 
-    // 5. Non-metadata-check command (`build`) stays strictly execution-only!
+    // 5. Linked binary builds stay outside the bounded library-build subset.
     profile["command"] = json!("build");
-    profile["selection"] = json!({"lib": true});
+    profile["selection"] = json!({"bin": ["canonical_app"]});
     let (code, events_build, out_build) = run(owner.path(), 1106, &profile);
     assert_eq!(code, 0, "build with wcc enabled failed: {out_build}");
     let started_build = events_build
@@ -13336,7 +13336,7 @@ fn canonical_whole_command_bounded_cache_hit_source_edit_miss_and_unclosed_refus
         "{events_build:?}"
     );
     assert_eq!(
-        started_build["whole_command_cache_refusal"], "command_not_closed_metadata_check",
+        started_build["whole_command_cache_refusal"], "command_not_closed_check_or_library_build",
         "{events_build:?}"
     );
     assert!(
@@ -13344,6 +13344,149 @@ fn canonical_whole_command_bounded_cache_hit_source_edit_miss_and_unclosed_refus
             e["kind"].as_str(),
             Some("canonical-whole-command-cache-hit" | "canonical-whole-command-cache-published")
         )),
-        "cargo build must never hit or publish whole-command cache: {events_build:?}"
+        "binary build must never hit or publish whole-command cache: {events_build:?}"
     );
+}
+
+/// A closed library build must publish its already-retained target, deliver
+/// identical archives on a cross-worktree hit, and key assembler-only inputs
+/// even when rustc dep-info does not mention them.
+#[test]
+#[ignore = "requires real bubblewrap namespaces, native toolchain and RABS_CANONICAL_TEST_WRAPPER"]
+fn canonical_whole_command_library_build_delivers_archives_and_keys_assembler_inputs() {
+    let (owner, mut profile) = native_fixture();
+    let first = owner.path().join("source-a");
+    let second = owner.path().join("source-b");
+    let library = r#"core::arch::global_asm!(
+    ".section .rodata",
+    ".global whole_command_embedded_input",
+    "whole_command_embedded_input:",
+    ".incbin \"/__rabs/workspace/cache-data.bin\"",
+);
+fn whole_command_library_warning() {}
+pub fn answer() -> u32 { canonical_dep::answer() }
+"#;
+    for source in [&first, &second] {
+        write(source, "src/lib.rs", library);
+        write(source, "cache-data.bin", b"WCC_ASSEMBLER_INPUT_V1\0");
+    }
+    profile["command"] = json!("build");
+    profile["selection"] = json!({"lib": true});
+    profile["whole_command_cache"] = json!({
+        "runtime_epoch": "native-wcc-library-v1",
+        "max_output_bytes": 134_217_728,
+        "max_entries": 8,
+    });
+    let mut previous_key = None;
+    let mut previous_archives = None;
+    let mut previous_stdout = None;
+    let mut previous_target = None;
+    for iteration in 0..4 {
+        if iteration == 1 {
+            profile["source_root"] = json!(&second);
+        }
+        if iteration == 2 {
+            // Same path, size and Rust source; only untracked assembler data changes.
+            write(&second, "cache-data.bin", b"WCC_ASSEMBLER_INPUT_V2\0");
+        }
+        let (code, events, output) = run(owner.path(), 1110 + iteration, &profile);
+        assert_eq!(code, 0, "{output}");
+        let started = events
+            .iter()
+            .find(|event| event["kind"] == "canonical-compilation-started")
+            .expect("library build must report its cache decision");
+        let hit = iteration % 2 == 1;
+        assert_eq!(
+            started["whole_command_cache"],
+            if hit { "hit" } else { "miss" }
+        );
+        assert_eq!(started["cargo_executed"], !hit);
+        assert_eq!(started["private_target_state"], "disabled");
+        let key = started["whole_command_action_key"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let completed = events
+            .iter()
+            .filter(|event| event["kind"] == "canonical-build-completed")
+            .collect::<Vec<_>>();
+        assert_eq!(completed.len(), 1, "{events:?}");
+        assert_eq!(completed[0]["command"], "build");
+        let target = PathBuf::from(completed[0]["target_directory"].as_str().unwrap());
+        assert_eq!(fs::canonicalize(&target).unwrap(), target);
+        let mut archives = BTreeMap::new();
+        for name in ["canonical_app", "canonical_dep", "canonical_leaf"] {
+            let files = delivered_cargo_outputs(&target, &output, name, "rlib");
+            assert!(
+                !files.is_empty(),
+                "missing delivered {name} archive: {output}"
+            );
+            for file in files {
+                archives.insert(
+                    file.strip_prefix(&target).unwrap().to_owned(),
+                    fs::read(&file).unwrap(),
+                );
+            }
+        }
+        let embedded = if iteration < 2 {
+            b"WCC_ASSEMBLER_INPUT_V1\0"
+        } else {
+            b"WCC_ASSEMBLER_INPUT_V2\0"
+        };
+        assert!(
+            archives.values().any(|bytes| {
+                bytes
+                    .windows(embedded.len())
+                    .any(|window| window == embedded)
+            }),
+            "delivered archive lost assembler input"
+        );
+        let stdout = output.split_once("\nstderr:\n").unwrap().0.to_owned();
+        assert!(stdout.contains("whole_command_library_warning"), "{output}");
+        if hit {
+            assert_eq!(previous_key.as_ref(), Some(&key));
+            assert_eq!(previous_archives.as_ref(), Some(&archives));
+            assert_eq!(previous_stdout.as_ref(), Some(&stdout));
+            assert_ne!(previous_target.as_ref(), Some(&target));
+            assert!(decisions(&events, "execute").is_empty());
+            assert!(decisions(&events, "hit").is_empty());
+            assert!(events.iter().any(|event| {
+                event["kind"] == "canonical-whole-command-cache-hit" && event["action_key"] == key
+            }));
+        } else {
+            if iteration == 2 {
+                assert_ne!(previous_key.as_ref(), Some(&key));
+                assert_ne!(previous_archives.as_ref(), Some(&archives));
+            }
+            assert!(
+                events.iter().any(|event| {
+                    event["kind"] == "canonical-whole-command-cache-published"
+                        && event["action_key"] == key
+                }),
+                "retaining a successful target must not make publication lose it: {events:?}"
+            );
+        }
+        previous_key = Some(key);
+        previous_archives = Some(archives);
+        previous_stdout = Some(stdout);
+        previous_target = Some(target);
+    }
+
+    // --lib cannot hide an additional linked root in the selected graph.
+    profile["selection"] = json!({"lib": true, "bin": ["canonical_app"]});
+    let (code, events, output) = run(owner.path(), 1114, &profile);
+    assert_eq!(code, 0, "{output}");
+    let started = events
+        .iter()
+        .find(|event| event["kind"] == "canonical-compilation-started")
+        .unwrap();
+    assert_eq!(started["whole_command_cache"], "refused");
+    assert_eq!(
+        started["whole_command_cache_refusal"],
+        "unclosed_library_build_graph"
+    );
+    assert!(!events.iter().any(|event| matches!(
+        event["kind"].as_str(),
+        Some("canonical-whole-command-cache-hit" | "canonical-whole-command-cache-published")
+    )));
 }
