@@ -6328,7 +6328,6 @@ retry_max = 2
             ("cargo check --features $FEATURES", 8),
             ("cargo build --features 'feature*'", 16),
             ("cargo test --test", 32),
-            ("cargo check 'unterminated", 8),
             ("cargo check >build.log --workspace", 8),
             ("cargo test --workspace>build.log", 32),
             ("cargo test --workspace>&2", 32),
@@ -6340,6 +6339,11 @@ retry_max = 2
                 "scope for {command:?}"
             );
         }
+        // Argv that cannot be tokenized is not offloaded at all ("ambiguous
+        // Cargo arguments" keeps it local), so no remote budget is guessed.
+        let unterminated = "cargo check 'unterminated";
+        assert!(!crate::classify_command(unterminated).is_compilation);
+        assert_eq!(BuildDiskBudget::cold_growth_gib(unterminated), None);
     }
 
     #[test]

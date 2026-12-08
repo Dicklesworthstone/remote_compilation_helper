@@ -9116,6 +9116,7 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
             .unwrap()
             .unwrap();
         history.observe_build_disk("seed-worker", 56, Instant::now());
+        history.record_test_remote_execution(&seed);
         history
             .complete_durable(
                 seed.id,
@@ -9226,6 +9227,7 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
                 1,
                 rch_common::BuildLocation::Remote,
             );
+            history.record_test_remote_execution(&seed);
             history
                 .complete_durable(
                     seed.id,
