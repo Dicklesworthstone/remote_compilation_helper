@@ -133,6 +133,18 @@ pub const RCH_DEBUG_INJECT_TIMING_SAVE_FAIL: &str = "RCH_DEBUG_INJECT_TIMING_SAV
 pub const RCH_DEBUG_INJECT_PANIC: &str = "RCH_DEBUG_INJECT_PANIC";
 
 // =============================================================================
+// Worker disk-supervisor injections
+// =============================================================================
+
+/// Point a debug `rch-wkr disk-supervise` at a private build-disk/CPU
+/// registry directory instead of the UID-wide `/var/tmp/rch-build-disk-<uid>`
+/// (value: an absolute directory path; it must be the caller's own, mode
+/// 0700, like the shared one). Integration tests use it so live jobs of the
+/// same user, including the build that runs the test, cannot hold the CPU
+/// pool the test measures. Read only under `#[cfg(debug_assertions)]`.
+pub const RCH_DISK_SUPERVISOR_INJECT_REGISTRY: &str = "RCH_DISK_SUPERVISOR_INJECT_REGISTRY";
+
+// =============================================================================
 // Registry & validators
 // =============================================================================
 
@@ -154,6 +166,7 @@ pub const ALL_INJECTION_VARS: &[&str] = &[
     RCH_FIX_INJECT_POST_FAIL,
     RCH_DEBUG_INJECT_TIMING_SAVE_FAIL,
     RCH_DEBUG_INJECT_PANIC,
+    RCH_DISK_SUPERVISOR_INJECT_REGISTRY,
 ];
 
 /// Returns `true` if `name` is one of the registered RCH injection
@@ -284,7 +297,7 @@ mod tests {
         //
         // If you're updating this number, you almost certainly need to
         // add a corresponding entry to ALL_INJECTION_VARS above.
-        const EXPECTED_REGISTERED_VAR_COUNT: usize = 9;
+        const EXPECTED_REGISTERED_VAR_COUNT: usize = 10;
         assert_eq!(
             ALL_INJECTION_VARS.len(),
             EXPECTED_REGISTERED_VAR_COUNT,

@@ -246,6 +246,16 @@ pub(super) struct Registry {
 
 impl Registry {
     pub(super) fn open(lock_timeout: Duration) -> Result<Self> {
+        // Debug builds only: an integration test gives its own worker
+        // processes a private registry, so live jobs of the same user (the
+        // build running the test among them) cannot hold the CPU pool it
+        // measures. Release builds always share the UID-wide registry.
+        #[cfg(debug_assertions)]
+        if let Some(root) =
+            std::env::var_os(rch_common::testing::injection::RCH_DISK_SUPERVISOR_INJECT_REGISTRY)
+        {
+            return Self::at(PathBuf::from(root), lock_timeout);
+        }
         Self::at(
             PathBuf::from(format!(
                 "/var/tmp/rch-build-disk-{}",

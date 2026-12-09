@@ -1,12 +1,19 @@
-//! Shared CPU admission through real native worker processes and their normal
-//! UID-wide registry. This proves local cross-process exclusion and reclaim;
-//! it does not qualify remote fleet behavior or kernel CPU quotas.
+//! Shared CPU admission through real native worker processes and one shared
+//! registry. This proves local cross-process exclusion and reclaim; it does
+//! not qualify remote fleet behavior or kernel CPU quotas.
+//!
+//! The workers share a registry private to this test (a debug-build
+//! injection), not the UID-wide `/var/tmp/rch-build-disk-<uid>`. On a fleet
+//! worker that ledger always holds live jobs of the same user, the build that
+//! runs this test among them, and an unknown-concurrency (legacy) owner counts
+//! as the whole pool (4a664536), so a whole-pool request there can never be
+//! admitted while the test runs.
 
 #![cfg(unix)]
 
 use std::fs;
 use std::os::unix::process::CommandExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -25,7 +32,7 @@ struct Job {
 }
 
 impl Job {
-    fn spawn(slots: Value) -> Self {
+    fn spawn(registry: &Path, slots: Value) -> Self {
         let root = tempfile::Builder::new()
             .prefix("rch-native-cpu-")
             .tempdir()
@@ -47,6 +54,10 @@ impl Job {
             ])
             .env("RCH_TIMING_SCALE", "1")
             .env("TOKIO_WORKER_THREADS", "0")
+            .env(
+                rch_common::testing::injection::RCH_DISK_SUPERVISOR_INJECT_REGISTRY,
+                registry,
+            )
             .current_dir(&root)
             .process_group(0)
             .stdin(Stdio::null())
@@ -148,6 +159,13 @@ fn native_cpu_admission_is_atomic_and_reclaims_only_after_owner_exit() {
     assert_eq!(probe.stdout, b"rch-wkr disk-supervise cpu-v1\n");
     assert!(probe.stderr.is_empty());
 
+    // Every worker below shares this registry and nothing else uses it.
+    let registry_parent = tempfile::Builder::new()
+        .prefix("rch-native-cpu-registry-")
+        .tempdir()
+        .unwrap();
+    let registry = registry_parent.path().join("registry");
+
     for slots in [
         Value::Null,
         json!(0),
@@ -157,7 +175,7 @@ fn native_cpu_admission_is_atomic_and_reclaims_only_after_owner_exit() {
         json!(true),
         json!(u64::from(u32::MAX) + 1),
     ] {
-        let job = Job::spawn(slots);
+        let job = Job::spawn(&registry, slots);
         let root = job.root.clone();
         let output = job.finish();
         assert_eq!(output.status.code(), Some(120), "{output:?}");
@@ -165,53 +183,49 @@ fn native_cpu_admission_is_atomic_and_reclaims_only_after_owner_exit() {
     }
 
     let capacity = u32::try_from(thread::available_parallelism().unwrap().get()).unwrap();
-    // A normal suite can have unrelated legacy worker tests using the real
-    // registry. Wait for their owners to leave; never clear or replace it.
-    let admission_deadline = Instant::now() + Duration::from_secs(90);
-    let (winner, loser) = loop {
-        let left = Job::spawn(json!(capacity));
-        let right = Job::spawn(json!(capacity));
-        let outcome_deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            assert!(
-                !(left.started() && right.started()),
-                "both workers consumed the entire CPU pool"
-            );
-            if (left.started() && right.exited())
-                || (right.started() && left.exited())
-                || (left.exited() && right.exited())
-            {
-                break;
-            }
-            assert!(
-                Instant::now() < outcome_deadline,
-                "competing native workers did not settle"
-            );
-            thread::sleep(Duration::from_millis(20));
-        }
-        if left.started() {
-            break (left, right);
-        }
-        if right.started() {
-            break (right, left);
-        }
-        assert_refusal(&left, capacity, capacity);
-        assert_refusal(&right, capacity, capacity);
-        assert_eq!(left.finish().status.code(), Some(120));
-        assert_eq!(right.finish().status.code(), Some(120));
+    // The pool is idle: no other owner can use this private registry. Exactly
+    // one of two whole-pool requests must be admitted.
+    let left = Job::spawn(&registry, json!(capacity));
+    let right = Job::spawn(&registry, json!(capacity));
+    let outcome_deadline = Instant::now() + Duration::from_secs(15);
+    loop {
         assert!(
-            Instant::now() < admission_deadline,
-            "unrelated worker owners kept the CPU pool busy"
+            !(left.started() && right.started()),
+            "both workers consumed the entire CPU pool"
         );
-        thread::sleep(Duration::from_millis(100));
+        if (left.started() && right.exited())
+            || (right.started() && left.exited())
+            || (left.exited() && right.exited())
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < outcome_deadline,
+            "competing native workers did not settle"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    let (winner, loser) = if left.started() {
+        (left, right)
+    } else {
+        assert!(
+            right.started(),
+            "neither worker was admitted to an idle CPU pool: {:?} / {:?}",
+            fs::read_to_string(left.root.join("receipt")),
+            fs::read_to_string(right.root.join("receipt"))
+        );
+        (right, left)
     };
     assert_refusal(&loser, capacity, capacity);
-    assert!(loser.refusal()["reserved_slots"].as_u64().unwrap() >= u64::from(capacity));
+    assert_eq!(
+        loser.refusal()["reserved_slots"].as_u64(),
+        Some(u64::from(capacity))
+    );
     assert_eq!(loser.finish().status.code(), Some(120));
 
     // A fresh dispatcher sees the same active owner despite a distinct staging
     // directory. No payload is allowed until the old group's writers stop.
-    let blocked = Job::spawn(json!(1));
+    let blocked = Job::spawn(&registry, json!(1));
     wait_for_outcome(&blocked);
     assert_refusal(&blocked, 1, capacity);
     assert_eq!(blocked.finish().status.code(), Some(120));
@@ -223,7 +237,7 @@ fn native_cpu_admission_is_atomic_and_reclaims_only_after_owner_exit() {
     // intact and exercise another worker process, rather than simulating release.
     let reuse_deadline = Instant::now() + Duration::from_secs(90);
     let replacement = loop {
-        let job = Job::spawn(json!(capacity));
+        let job = Job::spawn(&registry, json!(capacity));
         wait_for_outcome(&job);
         if job.started() {
             break job;
