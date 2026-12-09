@@ -4553,22 +4553,58 @@ fn toolchain_preflight_deadline() -> Option<tokio::time::Instant> {
     tokio::time::Instant::now().checked_add(budget)
 }
 
+/// Refusal reason for an attempt whose result a capability publication or a
+/// worker reload revoked before it could be trusted.
+const TOOLCHAIN_PREFLIGHT_SUPERSEDED: &str = "toolchain_preflight_superseded";
+
+/// Concrete probes one selection may start because earlier ones were
+/// superseded (bd-i9x3f). Every successful health probe publishes inventory
+/// and revokes in-flight preflights, so on a slow worker an attempt can lose
+/// that race; a few attempts within the same deadline make refusal unlikely
+/// without letting a refresh storm turn one selection into unbounded SSH work.
+const TOOLCHAIN_PREFLIGHT_SUPERSEDED_ATTEMPTS: usize = 3;
+
 async fn coalesced_toolchain_preflight_with<F, Fut>(
     worker: &WorkerState,
     toolchain_name: &str,
-    probe: F,
+    mut probe: F,
 ) -> Option<String>
 where
-    F: FnOnce(rch_common::WorkerConfig, tokio::time::Instant) -> Fut,
+    F: FnMut(rch_common::WorkerConfig, tokio::time::Instant) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
 {
     let Some(deadline) = toolchain_preflight_deadline() else {
         return Some("toolchain_preflight_timeout".to_string());
     };
-    coalesced_toolchain_preflight_until(worker, toolchain_name, deadline, |endpoint| {
-        probe(endpoint, deadline)
-    })
-    .await
+    // A superseded attempt is evidence about nothing: its result, success or
+    // failure, was computed against inventory that is no longer current and is
+    // never used. Supersession is not a verdict on the toolchain either, so
+    // re-run the check against the current inventory within the same deadline.
+    // Each attempt needs its own successful probe (or a newer current verdict);
+    // genuine failures, lifecycle and endpoint changes and timeouts return at
+    // once, and the last superseded attempt still refuses.
+    let mut attempt = 1;
+    loop {
+        let result =
+            coalesced_toolchain_preflight_until(worker, toolchain_name, deadline, |endpoint| {
+                probe(endpoint, deadline)
+            })
+            .await;
+        if result.as_deref() != Some(TOOLCHAIN_PREFLIGHT_SUPERSEDED)
+            || attempt >= TOOLCHAIN_PREFLIGHT_SUPERSEDED_ATTEMPTS
+        {
+            return result;
+        }
+        attempt += 1;
+        let worker_id = worker.config.read().await.id.clone();
+        debug!(
+            worker = %worker_id,
+            toolchain = %toolchain_name,
+            attempt,
+            max_attempts = TOOLCHAIN_PREFLIGHT_SUPERSEDED_ATTEMPTS,
+            "Toolchain preflight superseded by a capability refresh or reload; re-running it"
+        );
+    }
 }
 
 /// A cold cache is one shared observation, not one mutually superseding SSH
@@ -4611,7 +4647,7 @@ where
                             probe,
                         ))
                         .await
-                        .unwrap_or_else(|| Some("toolchain_preflight_superseded".to_string()));
+                        .unwrap_or_else(|| Some(TOOLCHAIN_PREFLIGHT_SUPERSEDED.to_string()));
                 }
             }
         }
@@ -4727,7 +4763,7 @@ where
                         .unwrap_or_else(|| "cached_toolchain_unusable".to_string())
                 });
             }
-            return Some("toolchain_preflight_superseded".to_string());
+            return Some(TOOLCHAIN_PREFLIGHT_SUPERSEDED.to_string());
         }
         if let Some(reason) = &reason {
             warn!(
@@ -10238,12 +10274,19 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
             let calls = Arc::new(AtomicUsize::new(0));
             let observed_calls = Arc::clone(&calls);
             let (release, completion) = tokio::sync::oneshot::channel();
+            // The probe must be re-callable for a superseded re-run; nothing
+            // supersedes this one, so a second call would fail the test.
+            let mut completion = Some(completion);
             let mut owner = Box::pin(coalesced_toolchain_preflight_with(
                 &worker,
                 "nightly",
-                |_, _| async move {
-                    observed_calls.fetch_add(1, Ordering::SeqCst);
-                    completion.await.unwrap()
+                |_, _| {
+                    let observed_calls = Arc::clone(&observed_calls);
+                    let completion = completion.take().expect("one shared probe");
+                    async move {
+                        observed_calls.fetch_add(1, Ordering::SeqCst);
+                        completion.await.unwrap()
+                    }
                 },
             ));
             assert_toolchain_probe_pending(owner.as_mut()).await;
@@ -10908,6 +10951,216 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
                 );
             }
         }
+    }
+
+    /// bd-i9x3f: every successful health probe publishes capabilities, which
+    /// revokes an in-flight toolchain preflight. The revoked attempt's result
+    /// (success or failure) is still never used, but the selection re-runs the
+    /// probe against the new inventory and is decided by that run instead of
+    /// refusing a healthy worker as `toolchain_preflight_superseded`.
+    #[tokio::test]
+    async fn capability_refresh_during_toolchain_preflight_reruns_instead_of_refusing() {
+        let _guard = test_guard!();
+        let rerun_failure = "toolchain_preflight_command_failed:1:removed by the refresh";
+        for stale_success in [false, true] {
+            for rerun_success in [false, true] {
+                let pool = WorkerPool::new();
+                let worker = make_worker("refreshed-mid-preflight", 8, 50.0);
+                worker
+                    .set_capabilities(WorkerCapabilities::mock_with_rust())
+                    .await;
+                pool.add_worker_state(worker).await;
+                let selector = budgeted_fixture_selector(&pool, WorkerSelector::default()).await;
+                let worker = pool
+                    .get(&WorkerId::new("refreshed-mid-preflight"))
+                    .await
+                    .unwrap();
+                let mut request = tool_gate_request();
+                request.job_mode = false;
+                request.command = Some("cargo build".into());
+                request.required_runtime = RequiredRuntime::Rust;
+                request.toolchain = Some(ToolchainInfo::new(
+                    "nightly",
+                    Some("2026-11-11".into()),
+                    "nightly-2026-11-11",
+                ));
+                let requirements = ExecutionRequirements::new(&request);
+                let cache_key = requirements.preflight_cache_key().unwrap();
+
+                let probes = std::cell::Cell::new(0_usize);
+                let (release_stale, stale) = tokio::sync::oneshot::channel::<Result<(), String>>();
+                let mut stale = Some(stale);
+                let mut preflight = Box::pin(coalesced_toolchain_preflight_with(
+                    &worker,
+                    cache_key,
+                    |_, _| {
+                        probes.set(probes.get() + 1);
+                        let stale = stale.take();
+                        async move {
+                            match stale {
+                                // Computed against the inventory the refresh replaced.
+                                Some(stale) => stale.await.unwrap(),
+                                None if rerun_success => Ok(()),
+                                None => Err(rerun_failure.to_owned()),
+                            }
+                        }
+                    },
+                ));
+                assert_toolchain_probe_pending(preflight.as_mut()).await;
+                assert_eq!(probes.get(), 1);
+                // A routine health refresh republishes an unchanged inventory.
+                worker.set_capabilities(worker.capabilities().await).await;
+                release_stale
+                    .send(if stale_success {
+                        Ok(())
+                    } else {
+                        Err("toolchain_preflight_command_failed:1:stale failure".into())
+                    })
+                    .unwrap();
+                let result = preflight.await;
+                let case = format!("stale_success={stale_success} rerun_success={rerun_success}");
+                assert_eq!(
+                    probes.get(),
+                    2,
+                    "exactly one re-run against the new inventory: {case}"
+                );
+                assert_eq!(
+                    result.as_deref(),
+                    (!rerun_success).then_some(rerun_failure),
+                    "{case}"
+                );
+                let cached = worker.toolchain_preflight_status(cache_key).await.unwrap();
+                assert_eq!(cached.usable, rerun_success, "{case}");
+                assert_eq!(cached.reason.as_deref(), result.as_deref(), "{case}");
+
+                // The selection is decided by the re-run's current verdict.
+                let selected = selector.select(&pool, &request).await;
+                if rerun_success {
+                    assert_eq!(selected.reason, SelectionReason::Success, "{case}");
+                    assert!(Arc::ptr_eq(&worker, selected.worker.as_ref().unwrap()));
+                    assert!(
+                        worker
+                            .reserve_slots_for_selection(
+                                1,
+                                &worker.endpoint_snapshot().await,
+                                &requirements,
+                                selected.circuit_permit.as_ref(),
+                            )
+                            .await
+                            .is_some(),
+                        "{case}"
+                    );
+                    worker.release_slots(1).await;
+                } else {
+                    assert!(selected.worker.is_none(), "{case}");
+                    assert_eq!(
+                        selected.reason,
+                        SelectionReason::AllWorkersFailedPreflight,
+                        "{case}"
+                    );
+                }
+                assert_eq!(worker.used_slots(), 0, "{case}");
+            }
+        }
+    }
+
+    /// bd-i9x3f: re-running is bounded. When every attempt is superseded, the
+    /// selection still refuses: as `toolchain_preflight_superseded` once its
+    /// few attempts are spent, or as `toolchain_preflight_timeout` when its
+    /// original deadline passes first. A superseded success is never used and
+    /// nothing is cached. A lifecycle change is not supersession: no re-run.
+    #[tokio::test(start_paused = true)]
+    async fn toolchain_preflight_superseded_on_every_rerun_refuses_at_its_bound_or_deadline() {
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
+
+        for deadline_first in [false, true] {
+            let worker = make_worker("refresh-storm", 8, 50.0);
+            let deadline = toolchain_preflight_deadline().unwrap();
+            let probes = std::cell::Cell::new(0_usize);
+            let in_flight = std::cell::RefCell::new(None);
+            let mut preflight = Box::pin(coalesced_toolchain_preflight_with(
+                &worker,
+                "nightly",
+                |_, probe_deadline| {
+                    assert_eq!(
+                        probe_deadline, deadline,
+                        "a re-run never renews the selection's deadline"
+                    );
+                    probes.set(probes.get() + 1);
+                    let (release, completion) =
+                        tokio::sync::oneshot::channel::<Result<(), String>>();
+                    *in_flight.borrow_mut() = Some(release);
+                    async move { completion.await.unwrap() }
+                },
+            ));
+            let result = loop {
+                if let Poll::Ready(result) =
+                    poll_fn(|context| Poll::Ready(preflight.as_mut().poll(context))).await
+                {
+                    break result;
+                }
+                if deadline_first {
+                    if probes.get() == 2 {
+                        // The re-run is still in flight when the deadline passes.
+                        tokio::time::advance(Duration::from_millis(1)).await;
+                        continue;
+                    }
+                    tokio::time::advance(
+                        deadline.duration_since(tokio::time::Instant::now())
+                            - Duration::from_millis(1),
+                    )
+                    .await;
+                }
+                worker
+                    .set_capabilities(WorkerCapabilities::mock_with_rust())
+                    .await;
+                // The superseded attempt reports success. That proves nothing
+                // about the newly published inventory.
+                in_flight
+                    .borrow_mut()
+                    .take()
+                    .expect("an attempt is in flight")
+                    .send(Ok(()))
+                    .unwrap();
+            };
+            if deadline_first {
+                assert_eq!(result.as_deref(), Some("toolchain_preflight_timeout"));
+                assert_eq!(probes.get(), 2);
+                assert_eq!(tokio::time::Instant::now(), deadline);
+            } else {
+                assert_eq!(result.as_deref(), Some("toolchain_preflight_superseded"));
+                assert_eq!(probes.get(), TOOLCHAIN_PREFLIGHT_SUPERSEDED_ATTEMPTS);
+                assert!(tokio::time::Instant::now() < deadline);
+            }
+            assert!(worker.toolchain_preflight_status("nightly").await.is_none());
+            assert!(
+                coalesced_toolchain_preflight_with(&worker, "nightly", |_, _| {
+                    std::future::ready(Ok(()))
+                })
+                .await
+                .is_none(),
+                "a later selection recovers once the refreshes stop"
+            );
+        }
+
+        let worker = make_worker("disabled-mid-preflight", 8, 50.0);
+        let probes = std::cell::Cell::new(0_usize);
+        let mut preflight = Box::pin(coalesced_toolchain_preflight_with(
+            &worker,
+            "nightly",
+            |_, _| {
+                probes.set(probes.get() + 1);
+                std::future::pending::<Result<(), String>>()
+            },
+        ));
+        assert_toolchain_probe_pending(preflight.as_mut()).await;
+        worker.disable(Some("operator request".to_owned())).await;
+        assert_eq!(
+            preflight.await.as_deref(),
+            Some("toolchain_preflight_lifecycle_changed")
+        );
+        assert_eq!(probes.get(), 1);
     }
 
     #[tokio::test]

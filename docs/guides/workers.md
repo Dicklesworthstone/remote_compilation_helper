@@ -280,6 +280,13 @@ listing a toolchain or its components alone does not authorize execution.
 Repeated builds may reuse the new definitive verdict for up to ten minutes,
 unless another refresh or lifecycle change invalidates it first.
 
+The daemon also publishes capabilities after every successful health check.
+If that happens while a build's preflight is still running, the daemon
+discards that preflight's result and runs it again against the new
+inventory, up to three attempts within the original preflight deadline.
+The worker is refused only if a rerun fails, all three attempts are
+discarded this way, or the deadline passes.
+
 `workers probe` collects its direct report and asks the running daemon to
 refresh the same worker independently. JSON output reports that separate
 result in `daemon_refresh`: `live: true` means the daemon accepted fresh

@@ -396,11 +396,12 @@ class DaemonFixture:
         """Hold 3 slots on "offline" through the real toolchain preflight.
 
         Since 736ee75c/518762cb a capability publication revokes in-flight
-        toolchain preflights and the superseded selection fails closed
-        (bd-i9x3f). Every successful health probe here publishes capabilities
-        about once a second, so a single attempt races it, and on a loaded
-        host several attempts in a row can lose. Retry only that refusal, for
-        up to the preflight's own 21s budget; each attempt still needs its own
+        toolchain preflights. rchd re-runs a superseded preflight, up to three
+        attempts within its deadline, before it refuses (bd-i9x3f). Every
+        successful health probe here publishes capabilities about once a
+        second, faster than a loaded host may finish a fake-SSH preflight, so
+        all three attempts can still lose. Retry only that refusal, for up to
+        the preflight's own 21s budget; each attempt still needs its own
         fresh, successful preflight.
         """
         toolchain = quote(json.dumps({"channel": "stable", "date": None,
