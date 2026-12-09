@@ -13,8 +13,9 @@ treated as passing assertions. All fixtures, logs and measurements remain under
 --output for diagnosis.
 """
 
-import argparse
-from concurrent.futures import ThreadPoolExecutor
+# The fake SSH below runs this file once per dial, control check and command,
+# inside the daemon's probe budget. argparse and concurrent.futures were most
+# of its import time, so only the fixture driver imports them.
 import datetime
 import hashlib
 import itertools
@@ -190,8 +191,14 @@ def wait_until(predicate, timeout, message):
 
 
 class DaemonFixture:
+    # worker_timeout is the whole health-probe budget. A fresh connection
+    # starts four or more fake-SSH Python processes, each 0.3-0.85s on a
+    # loaded worker (trj, load 25). At load ~16, v2.1.37 missed a 1s budget
+    # as often as this tree, so the fixture failed on host load alone. 3s
+    # matches the recovery cadence: probes never overlap, and the dial
+    # spacing, dial count and down-marking windows still hold.
     def __init__(self, binary, root, *, openssh=False, recovery=3, cooldown=0,
-                 health_interval=1, worker_timeout=1, modes=None, pooling=True):
+                 health_interval=1, worker_timeout=3, modes=None, pooling=True):
         self.binary = Path(binary).resolve()
         self.root = root.resolve()
         self.root.mkdir(parents=True)
@@ -385,6 +392,29 @@ class DaemonFixture:
             self.request(release)
         return selected
 
+    def reserve_with_toolchain(self, project):
+        """Hold 3 slots on "offline" through the real toolchain preflight.
+
+        Since 736ee75c/518762cb a capability publication revokes in-flight
+        toolchain preflights and the superseded selection fails closed
+        (bd-i9x3f). Every successful health probe here publishes capabilities
+        about once a second, so a single attempt races it, and on a loaded
+        host several attempts in a row can lose. Retry only that refusal, for
+        up to the preflight's own 21s budget; each attempt still needs its own
+        fresh, successful preflight.
+        """
+        toolchain = quote(json.dumps({"channel": "stable", "date": None,
+                                     "full_version": "rustc 1.100.0"}))
+        query = (f"GET /select-worker?project={project}&cores=3&runtime=none&worker=offline"
+                 f"&hook_pid={os.getpid()}&toolchain={toolchain}")
+        deadline = time.monotonic() + 21
+        while True:
+            reservation = self.request(query)
+            if (reservation.get("worker") or time.monotonic() >= deadline
+                    or reservation.get("reason") != "all_workers_failed_preflight"):
+                return reservation
+            time.sleep(0.05)
+
     def observe(self, seconds, worker):
         started = time.monotonic()
         cpu_start = process_stats(self.process.pid)[0]
@@ -464,8 +494,9 @@ def run_idle_measurement(binary, root, openssh, seconds):
 
 
 def run_saturated_fleet(binary, root, openssh):
+    from concurrent.futures import ThreadPoolExecutor
     blackholes = {f"blackhole-{index:02}": "blackhole" for index in range(14)}
-    fixture = DaemonFixture(binary, root, openssh=openssh, worker_timeout=3,
+    fixture = DaemonFixture(binary, root, openssh=openssh, worker_timeout=5,
                             modes={**blackholes, "healthy": "healthy"})
     stop_sampling = threading.Event()
 
@@ -487,9 +518,12 @@ def run_saturated_fleet(binary, root, openssh):
         with ThreadPoolExecutor(max_workers=1) as sampler:
             occupancy = sampler.submit(sample_occupancy)
             try:
-                # A 3s deadline keeps saturation observable long enough to
-                # exercise concurrent admissions. Other cases retain their
-                # stricter 1s deadline; recovery cadence remains 3s here.
+                # The deadline must keep 12 blackhole probes in flight until
+                # the admission burst has been sampled. With 3s a loaded host
+                # (v2.1.37 too) often sampled after they expired: (12, 1).
+                # It must also free a recovery permit for the healthy
+                # worker's first (one-shot) probe well within 8s. Other cases
+                # retain their stricter 3s deadline; recovery cadence is 3s.
                 wait_until(lambda: fixture.status("healthy")["total_slots"] > 0,
                            8, "healthy worker behind a saturated recovery queue")
                 wait_until(lambda: live_blackholes() == 12, 8, "all 12 recovery permits occupied")
@@ -510,7 +544,7 @@ def run_saturated_fleet(binary, root, openssh):
         assert peak_blackholes == 12, {"peak_blackhole_transports": peak_blackholes}
         durations = sorted(fixture.selection_durations)
         return {
-            "blackhole_workers": len(blackholes), "probe_deadline_seconds": 3,
+            "blackhole_workers": len(blackholes), "probe_deadline_seconds": 5,
             "sampled_peak_blackhole_transports": peak_blackholes,
             # Healthy warm telemetry/capability sessions are separate from
             # the health scheduler's 12 recovery permits.
@@ -527,6 +561,7 @@ def run_saturated_fleet(binary, root, openssh):
 
 
 def run_warm_transport_freeze(binary, root, openssh):
+    from concurrent.futures import ThreadPoolExecutor
     fixture = DaemonFixture(binary, root, openssh=openssh,
                             modes={"offline": "healthy", "healthy": "healthy"})
     try:
@@ -537,11 +572,7 @@ def run_warm_transport_freeze(binary, root, openssh):
         # Capability discovery shares the health pool. Warm the separate
         # background pool through selection's real toolchain preflight rather
         # than waiting for telemetry's first eligible 30-second poll.
-        toolchain = quote(json.dumps({"channel": "stable", "date": None,
-                                     "full_version": "rustc 1.100.0"}))
-        reservation = fixture.request(
-            "GET /select-worker?project=warm-freeze-owned-reservation&cores=3"
-            f"&runtime=none&worker=offline&hook_pid={os.getpid()}&toolchain={toolchain}")
+        reservation = fixture.reserve_with_toolchain("warm-freeze-owned-reservation")
         selected = reservation.get("worker")
         assert selected and selected["id"] == "offline", reservation
         build_id = reservation.get("build_id") or selected.get("build_id")
@@ -626,11 +657,7 @@ def run_disabled_worker_reload(binary, root, openssh):
         for worker in ("offline", "healthy"):
             wait_until(lambda: fixture.status(worker)["status"].lower() == "healthy"
                        and fixture.status(worker)["total_slots"] > 0, 8, f"warm {worker}")
-        toolchain = quote(json.dumps({"channel": "stable", "date": None,
-                                     "full_version": "rustc 1.100.0"}))
-        reservation = fixture.request(
-            "GET /select-worker?project=disabled-reload-owned-reservation&cores=3"
-            f"&runtime=none&worker=offline&hook_pid={os.getpid()}&toolchain={toolchain}")
+        reservation = fixture.reserve_with_toolchain("disabled-reload-owned-reservation")
         selected = reservation.get("worker")
         assert selected and selected["id"] == "offline", reservation
         build_id = reservation.get("build_id") or selected.get("build_id")
@@ -781,6 +808,7 @@ def run_disabled_worker_reload(binary, root, openssh):
 
 
 def run_regressions(binary, root, openssh):
+    from concurrent.futures import ThreadPoolExecutor
     results = {}
     fixture = DaemonFixture(binary, root / "recovery", openssh=openssh)
     try:
@@ -935,6 +963,7 @@ def main():
                 break
         worker_reply(root, worker, command)
         return 0
+    import argparse
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument("--before", type=Path)

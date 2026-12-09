@@ -150,6 +150,15 @@ mod ssh_guardian_integration {
                  total_slots = 1\n",
             )
             .unwrap();
+            // Since 7f375ef7 a monitored worker's first health probe runs on a
+            // one-shot connection; pooled probes start one interval later. At
+            // the 30 s default no pooled session existed within this fixture's
+            // 20 s deadline, so probe every second.
+            std::fs::write(
+                root.path().join("config/daemon.toml"),
+                "health_check_interval_secs = 1\n",
+            )
+            .unwrap();
             let ssh = root.path().join("bin/ssh");
             std::fs::write(
                 &ssh,
@@ -184,6 +193,10 @@ case "$operation" in
                 printf '%s\n' "$socket" >> "$root/connected"
                 printf 'health_check\n'
                 ;;
+            # The pool's liveness probe before every reuse. Answer it as a
+            # worker shell does, or each reuse replaces the master that just
+            # ran the health command.
+            *"echo ok"*) printf 'ok\n' ;;
             *) printf '{}\n' ;;
         esac
         ;;
@@ -251,13 +264,18 @@ esac
                 let masters = self.masters();
                 let connected =
                     std::fs::read_to_string(self.root.path().join("connected")).unwrap_or_default();
+                // The first probe's one-shot master closes right after its
+                // command (7f375ef7). Only the warm pooled master serves
+                // later probes too, and only it must outlive them.
                 let established: Vec<_> = masters
                     .into_iter()
                     .filter(|master| {
                         master.processes_exist()
                             && connected
                                 .lines()
-                                .any(|path| Path::new(path) == master.socket)
+                                .filter(|path| Path::new(path) == master.socket)
+                                .count()
+                                >= 2
                     })
                     .collect();
                 if !established.is_empty() {

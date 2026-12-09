@@ -18,7 +18,13 @@ import tempfile
 import time
 import unittest
 
-SCRIPT = (Path(__file__).resolve().parents[1] / "src" / "remote_process.sh").read_text()
+# Load the protocol functions as production composes them (LAUNCH_SOURCE in
+# remote_scoped_launch.rs): wkr_locate.sh, then remote_process.sh. Since
+# 88b5c8fb a missing cgroup component needs rch_path_absent, which locates the
+# worker binary with rch_wkr_locate. remote_process.sh alone leaves that helper
+# undefined, so every absence observation failed closed (state 2).
+SOURCE = Path(__file__).resolve().parents[1] / "src"
+SCRIPT = (SOURCE / "wkr_locate.sh").read_text() + "\n" + (SOURCE / "remote_process.sh").read_text()
 BOOT = Path("/proc/sys/kernel/random/boot_id").read_text().strip() if sys.platform == "linux" else ""
 INVOCATION = "1234567890abcdef1234567890abcdef"
 TEST_SHELL = os.environ.get("RCH_SCOPE_TEST_SHELL", "/bin/sh")
