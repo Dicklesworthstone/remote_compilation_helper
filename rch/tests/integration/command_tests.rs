@@ -3166,12 +3166,20 @@ impl FallbackDaemonServer {
                         panic!("unexpected fallback fixture request: {route}");
                     };
                     let body = body.to_string();
-                    write!(
+                    // The request is already recorded. Like rchd, tolerate a
+                    // client that hung up first: rch exec exits, aborting its
+                    // heartbeat and lease-maintenance tasks, without waiting
+                    // for their in-flight replies.
+                    if let Err(error) = write!(
                         reader.get_mut(),
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
                         body.len()
-                    )
-                    .unwrap();
+                    ) && !matches!(
+                        error.kind(),
+                        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                    ) {
+                        panic!("reply to {route}: {error}");
+                    }
                 }
                 requests
             })),
