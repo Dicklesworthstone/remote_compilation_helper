@@ -322,11 +322,6 @@ pub(super) fn validate_profile(
             )?;
         }
     }
-    require(
-        command != CompilationCommand::Nextest
-            || profile.get("incremental") != Some(&Value::Bool(true)),
-        "worker nextest delivers its complete target tree and does not support private incremental projection",
-    )?;
     if let Some(grant) = profile.get("jobserver_grant") {
         require(
             grant
@@ -450,9 +445,15 @@ fn path_text(path: &Path) -> io::Result<&str> {
 
 fn specification(profile: &Map<String, Value>, options: &Options) -> io::Result<Value> {
     let (command, selection) = selected(options)?;
+    let incremental = profile.get("incremental") == Some(&Value::Bool(true));
     let nextest = (command == CompilationCommand::Nextest)
         .then(|| {
-            NextestTree::new(
+            let constructor = if incremental {
+                NextestTree::new_private_incremental
+            } else {
+                NextestTree::new
+            };
+            constructor(
                 manifest(profile)?.to_owned(),
                 selection.clone(),
                 profile
@@ -486,7 +487,6 @@ fn specification(profile: &Map<String, Value>, options: &Options) -> io::Result<
         .iter()
         .map(|(key, value)| (key.clone(), Value::String(value.clone())))
         .collect();
-    let incremental = profile.get("incremental") == Some(&Value::Bool(true));
     let execution = matches!(
         command,
         CompilationCommand::Test | CompilationCommand::Run | CompilationCommand::Bench
@@ -1148,7 +1148,22 @@ mod tests {
         );
 
         set(&mut profile, "incremental", json!(true));
-        assert!(validate_profile(&profile, &options).is_err());
+        validate_profile(&profile, &options).unwrap();
+        let private = specification(&profile, &options).unwrap();
+        assert_eq!(private["args"], default["args"]);
+        assert_eq!(private["command_context"]["env"]["CARGO_INCREMENTAL"], "1");
+        assert_eq!(
+            private["artifacts"]["cargo"]["version"],
+            rabs_sandbox::cargo_artifacts::nextest::PRIVATE_INCREMENTAL_VERSION
+        );
+        assert_eq!(
+            requested(&private).unwrap(),
+            Some(CargoArtifactMode::NextestExecution)
+        );
+        assert_eq!(
+            rabs_sandbox::cargo_artifacts::private_incremental_roots(&private).unwrap(),
+            Some(vec!["release/incremental".into()])
+        );
         set(&mut profile, "incremental", json!(false));
         fs::set_permissions(
             root.join("sdk/bin/cargo-nextest"),

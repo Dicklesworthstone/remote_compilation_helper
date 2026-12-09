@@ -378,9 +378,20 @@ operation and result without running the tests again. Historical
 their original request bytes and remain recoverable without the new execution
 capability.
 
-Worker nextest refuses `incremental: true` until a private incremental output
-projection is qualified for this runner. Its complete-tree contract grants no
-test-result cache authority. `nextest list`, arbitrary configuration overrides,
+Setting `incremental: true` in a worker profile selects the distinct
+`nextest-private-incremental-tree-v1` contract and `CARGO_INCREMENTAL=1`.
+The worker retains compiler state for its existing private target reuse while
+delivery omits only the exact Cargo profile's `incremental` directory and, when
+an explicit supported Linux target is selected, that target's matching state
+directory. Both endpoints reconstruct these roots from the captured Cargo build
+selection. Nextest's runner profile, filters, partitions and harness arguments
+do not select compiler-state roots. Build-script outputs, test data and other
+directories merely named `incremental` remain deliverable. The complete private
+tree is still checked for unsafe entries before capture, including inside the
+omitted roots. Older endpoints refuse the new contract instead of executing a
+weaker request; existing `nextest-tree-v1` retained results remain unchanged.
+Every new nextest invocation still runs its selected tests, and neither contract
+grants test-result cache authority. `nextest list`, arbitrary configuration overrides,
 user-selected manifests/output roots and machine-output overrides are outside
 this bounded frontend.
 
@@ -1496,7 +1507,7 @@ The explicit `artifacts.cargo` contract augments `tree-files-v1`:
 | Test | `cargo-test-json-v1` | `cargo-private-incremental-test-json-v1` |
 | Run | `cargo-run-json-v1` | `cargo-private-incremental-run-json-v1` |
 | Bench | `cargo-bench-json-v1` | `cargo-private-incremental-bench-json-v1` |
-| Nextest run or `--no-run` | `nextest-tree-v1` object | Unavailable; `incremental: true` refuses |
+| Nextest run or `--no-run` | `nextest-tree-v1` object | `nextest-private-incremental-tree-v1` object |
 
 The launcher selects the private column for supported commands with
 `incremental: true`. Each contract requires matching native support; older

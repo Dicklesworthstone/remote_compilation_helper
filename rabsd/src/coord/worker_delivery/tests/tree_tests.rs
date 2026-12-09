@@ -124,6 +124,90 @@ fn nextest_request() -> Value {
     request
 }
 
+fn private_nextest_request() -> Value {
+    use cargo_artifacts::nextest::NextestTree;
+    let mut request = nextest_request();
+    let original: NextestTree =
+        serde_json::from_value(request["artifacts"]["cargo"].clone()).unwrap();
+    let contract = NextestTree::new_private_incremental(
+        original.manifest,
+        original.selection,
+        original.build_jobs,
+    )
+    .unwrap();
+    request["artifacts"]["cargo"] = json!(contract);
+    request["command_context"]["env"]["CARGO_INCREMENTAL"] = json!("1");
+    request
+}
+
+#[test]
+fn nextest_private_incremental_delivery_and_recovery_keep_opaque_current_run_results() {
+    let request = private_nextest_request();
+    let owner = tempfile::tempdir().unwrap();
+    let destination = owner.path().join("nextest-private-state");
+    let stdout = b"{\"reason\":\"compiler-artifact\",\"filenames\":[\"/__rabs/out/cargo/debug/incremental/fake\"]}\n\0\xffcurrent test output";
+    let mut peer = cargo_fixture(&destination, stdout);
+    peer.replies[0]["nextest_admission_versions"] =
+        json!([cargo_artifacts::nextest::RUNTIME_ADMISSION_VERSION]);
+    let delivery = receive_execution(&mut peer, &request, "worker", &destination).unwrap();
+    assert!(delivery.acknowledgments_confirmed);
+    assert_eq!(
+        fs::read(destination.join("diagnostics/stdout")).unwrap(),
+        stdout
+    );
+    assert_eq!(delivery.receipt["publication_authorized"], false);
+    assert_eq!(
+        peer.sent
+            .iter()
+            .filter(|frame| frame["kind"] == "canonical-exec")
+            .count(),
+        1
+    );
+    let recovered =
+        recover_existing_delivery(&request, "worker", &destination, DeliveryTrust::Loopback)
+            .unwrap()
+            .unwrap();
+    assert_eq!(recovered.receipt, delivery.receipt);
+    assert_eq!(recovered.receipt["reexecute"], false);
+}
+
+#[test]
+fn nextest_private_incremental_receiver_refuses_leaked_state_and_contract_downgrades() {
+    let request = private_nextest_request();
+    let owner = tempfile::tempdir().unwrap();
+    let destination = owner.path().join("nextest-private-state-refused");
+    let mut peer = cargo_fixture(&destination, b"opaque test output");
+    peer.replies[0]["nextest_admission_versions"] =
+        json!([cargo_artifacts::nextest::RUNTIME_ADMISSION_VERSION]);
+    let manifest = &mut peer.replies[1]["artifact_manifest"];
+    manifest["files"][0]["name"] = json!("debug/incremental/pkg/query-cache.bin");
+    refresh_manifest(manifest);
+    assert!(verified_artifact_names(&nextest_request(), manifest).is_ok());
+    assert!(verified_artifact_names(&request, manifest).is_err());
+    let failure = receive_execution(&mut peer, &request, "worker", &destination).unwrap_err();
+    assert!(failure.execution_may_have_run);
+    assert!(
+        failure.detail.contains("private incremental state"),
+        "{}",
+        failure.detail
+    );
+    assert!(no_ack(&peer));
+    assert!(
+        !peer
+            .sent
+            .iter()
+            .any(|frame| frame["kind"] == "artifact-read")
+    );
+    assert!(!destination.join("delivery.json").exists());
+
+    let mut downgrade = request.clone();
+    downgrade["artifacts"]["cargo"]["version"] = json!(cargo_artifacts::nextest::VERSION);
+    assert!(validate_request(&downgrade).is_err());
+    let mut required = request;
+    required["artifacts"]["files"] = json!(["debug/incremental/pkg/query-cache.bin"]);
+    assert!(declaration(&required).is_err());
+}
+
 fn cargo_runtime_request(command: &str, private_incremental: bool) -> Value {
     let mut request = cargo_request();
     request["args"] = json!([

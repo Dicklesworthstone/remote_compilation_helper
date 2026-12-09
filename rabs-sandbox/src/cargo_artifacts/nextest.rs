@@ -1,4 +1,4 @@
-//! An explicit complete-tree contract for the captured nextest runner.
+//! Explicit output-tree contracts for the captured nextest runner.
 //!
 //! The shared Cargo selection produces the only accepted argv. Nextest's
 //! transcript is opaque, and its native process exit decides the current run.
@@ -13,6 +13,9 @@ use std::io;
 use std::path::Path;
 
 pub const VERSION: &str = "nextest-tree-v1";
+/// Only the precisely reconstructed Cargo incremental roots remain private.
+/// A distinct version makes old endpoints refuse before running the command.
+pub const PRIVATE_INCREMENTAL_VERSION: &str = "nextest-private-incremental-tree-v1";
 pub const PROGRAM: &str = "/__rabs/toolchain/bin/cargo-nextest";
 /// Fresh execution reserves both compiler and runner concurrency.
 pub const RUNTIME_ADMISSION_VERSION: &str = "nextest-runtime-admission-v1";
@@ -94,6 +97,34 @@ impl NextestTree {
         Ok(contract)
     }
 
+    /// Keep compiler state on the worker while delivering the remaining tree.
+    /// This selects an output projection, never authority to skip test bodies.
+    pub fn new_private_incremental(
+        manifest: String,
+        selection: CompilationSelection,
+        build_jobs: u32,
+    ) -> io::Result<Self> {
+        let mut contract = Self::new(manifest, selection, build_jobs)?;
+        contract.version = PRIVATE_INCREMENTAL_VERSION.to_owned();
+        contract.arguments()?;
+        Ok(contract)
+    }
+
+    /// Reconstruct compiler-state locations from Cargo's build selection.
+    /// Nextest's runner profile, filters, partitions and harness tail cannot
+    /// select a Cargo output directory. Both peers derive the same projection.
+    pub(super) fn private_incremental_roots(&self) -> io::Result<Option<Vec<String>>> {
+        if self.version != PRIVATE_INCREMENTAL_VERSION {
+            return Ok(None);
+        }
+        let arguments = self
+            .selection
+            .nextest_build_selection()?
+            .cargo_arguments(CompilationCommand::Test)?;
+        let arguments: Vec<_> = arguments.iter().map(String::as_str).collect();
+        super::derive_private_incremental_roots(&arguments).map(Some)
+    }
+
     /// Fresh execution policy is separate from the exact retained argv.
     pub fn execution_slots(&self) -> io::Result<u32> {
         self.arguments()?;
@@ -101,7 +132,7 @@ impl NextestTree {
     }
 
     pub fn arguments(&self) -> io::Result<Vec<String>> {
-        if self.version != VERSION
+        if !matches!(self.version.as_str(), VERSION | PRIVATE_INCREMENTAL_VERSION)
             || !(1..=4096).contains(&self.build_jobs)
             || self.manifest.is_empty()
             || self.manifest.len() > 1024
@@ -117,6 +148,7 @@ impl NextestTree {
                 "invalid nextest tree version, manifest or build-job bound",
             ));
         }
+        self.private_incremental_roots()?;
         let mut args = self
             .selection
             .cargo_arguments(CompilationCommand::Nextest)?;
@@ -149,6 +181,8 @@ pub(super) fn requested(request: &Value) -> io::Result<CargoArtifactMode> {
         .ok_or_else(|| invalid("nextest manifest parent missing"))?;
     let context = &request["command_context"];
     let env = &context["env"];
+    let private_roots = contract.private_incremental_roots()?;
+    let incremental = if private_roots.is_some() { "1" } else { "0" };
     if request["program"] != PROGRAM
         || request["args"] != serde_json::to_value(args)?
         || request["jobserver_grant"].as_u64() != Some(u64::from(contract.build_jobs))
@@ -159,13 +193,29 @@ pub(super) fn requested(request: &Value) -> io::Result<CargoArtifactMode> {
         || context["cwd"] != cwd
         || env["CARGO"] != "/__rabs/toolchain/bin/cargo"
         || env["RUSTC"] != "/__rabs/toolchain/bin/rustc"
-        || env["CARGO_INCREMENTAL"] != "0"
+        || env["CARGO_INCREMENTAL"] != incremental
         || env.get("CARGO_TARGET_DIR").is_some()
         || env.get("RUSTDOC").is_some()
     {
         return Err(invalid(
             "nextest execution differs from its captured full-tree contract",
         ));
+    }
+    if let Some(roots) = private_roots {
+        super::validate_private_incremental_environment(request)?;
+        if request["artifacts"]["files"]
+            .as_array()
+            .is_some_and(|files| {
+                files.iter().any(|file| {
+                    file.as_str()
+                        .is_some_and(|name| super::is_private_incremental_file(&roots, name))
+                })
+            })
+        {
+            return Err(invalid(
+                "nextest required output overlaps private incremental state",
+            ));
+        }
     }
     Ok(if contract.selection.no_run {
         CargoArtifactMode::NextestCompilation
@@ -191,6 +241,138 @@ mod tests {
                     "RUSTC":"/__rabs/toolchain/bin/rustc", "CARGO_INCREMENTAL":"0"}},
             "artifacts":{"unit":"cargo", "tree":TREE_FILES_VERSION, "files":[], "cargo":contract},
         })
+    }
+
+    fn private_request(selection: CompilationSelection) -> Value {
+        let contract =
+            NextestTree::new_private_incremental("nested/Cargo.toml".into(), selection.clone(), 3)
+                .unwrap();
+        let mut request = request(selection);
+        request["artifacts"]["cargo"] = json!(contract);
+        request["command_context"]["env"]["CARGO_INCREMENTAL"] = json!("1");
+        request
+    }
+
+    #[test]
+    fn private_incremental_projection_uses_cargo_profiles_and_preserves_runner_semantics() {
+        for (profile, directory) in [
+            (None, "debug"),
+            (Some("test"), "debug"),
+            (Some("release"), "release"),
+            (Some("bench"), "release"),
+            (Some("incremental"), "incremental"),
+        ] {
+            for no_run in [false, true] {
+                let selection = CompilationSelection {
+                    profile: profile.map(str::to_owned),
+                    target: vec!["aarch64-unknown-linux-gnu".into()],
+                    runner_profile: Some("other-runner-profile".into()),
+                    test_threads: Some(7),
+                    retries: Some(2),
+                    partition: Some("hash:2/3".into()),
+                    filtersets: vec!["test(roundtrip)".into()],
+                    no_run,
+                    test_args: vec!["--exact".into(), "--profile=unrelated-tail".into()],
+                    ..Default::default()
+                };
+                let original = request(selection.clone());
+                let private = private_request(selection);
+                assert_eq!(private["args"], original["args"]);
+                let mode = requested(&private).unwrap();
+                assert!(mode.is_nextest());
+                assert_eq!(mode.is_execution(), !no_run);
+                assert_eq!(
+                    fresh_execution_slots(&private).unwrap(),
+                    Some(if no_run { 3 } else { 7 })
+                );
+                let roots = super::super::private_incremental_roots(&private)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    roots,
+                    [
+                        format!("aarch64-unknown-linux-gnu/{directory}/incremental"),
+                        format!("{directory}/incremental"),
+                    ]
+                );
+                for public in [
+                    format!("{directory}/deps/test-app"),
+                    format!("{directory}/build/pkg/out/incremental/data"),
+                    format!("{directory}/incremental-data/file"),
+                    "other-runner-profile/incremental/file".into(),
+                ] {
+                    assert!(
+                        !super::super::is_private_incremental_file(&roots, &public),
+                        "{public}"
+                    );
+                }
+                assert_eq!(
+                    super::super::private_incremental_roots(&original).unwrap(),
+                    None
+                );
+            }
+        }
+        let release = private_request(CompilationSelection {
+            release: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            super::super::private_incremental_roots(&release).unwrap(),
+            Some(vec!["release/incremental".into()])
+        );
+    }
+
+    #[test]
+    fn private_incremental_contract_refuses_mismatched_versions_hidden_outputs_and_ambient_layout()
+    {
+        let original = private_request(CompilationSelection {
+            test_threads: Some(1),
+            ..Default::default()
+        });
+        for (field, value) in [
+            ("CARGO_INCREMENTAL", "0"),
+            ("CARGO_TARGET_DIR", "/__rabs/out/cargo"),
+            ("CARGO_BUILD_BUILD_DIR", "/__rabs/out/cargo/elsewhere"),
+            ("CARGO_BUILD_TARGET", "aarch64-unknown-linux-gnu"),
+            ("CARGO_PROFILE_DEV_INCREMENTAL", "false"),
+            ("RUSTFLAGS", "-Cincremental=/tmp/private"),
+            ("RUSTDOCFLAGS", "-Cincremental=/tmp/private"),
+            ("RUSTC_WRAPPER", "/__rabs/workspace/wrapper"),
+            ("RUSTC_WORKSPACE_WRAPPER", "/__rabs/workspace/wrapper"),
+        ] {
+            let mut changed = original.clone();
+            changed["command_context"]["env"][field] = json!(value);
+            assert!(requested(&changed).is_err(), "{field}");
+            assert!(
+                super::super::private_incremental_roots(&changed).is_err(),
+                "{field}"
+            );
+        }
+        for version in [VERSION, "nextest-private-incremental-tree-v2"] {
+            let mut changed = original.clone();
+            changed["artifacts"]["cargo"]["version"] = json!(version);
+            assert!(requested(&changed).is_err());
+        }
+        let mut required = original.clone();
+        required["artifacts"]["files"] = json!(["debug/incremental/pkg/query-cache.bin"]);
+        assert!(requested(&required).is_err());
+        let mut wrong_profile = original;
+        wrong_profile["artifacts"]["cargo"]["selection"]["profile"] = json!("release");
+        assert!(requested(&wrong_profile).is_err());
+        for target in ["host-tuple", "wasm32-unknown-unknown"] {
+            assert!(
+                NextestTree::new_private_incremental(
+                    "Cargo.toml".into(),
+                    CompilationSelection {
+                        target: vec![target.into()],
+                        ..Default::default()
+                    },
+                    1,
+                )
+                .is_err(),
+                "{target}"
+            );
+        }
     }
 
     #[test]

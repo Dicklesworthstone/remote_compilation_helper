@@ -359,7 +359,8 @@ impl PreparedArtifacts {
         }
         if mode.is_nextest() {
             // Nextest's own report format is not Cargo artifact JSON. The
-            // versioned contract promises the complete, settled target tree;
+            // versioned contract promises the settled target tree, with only
+            // independently derived incremental state omitted when selected;
             // native execution status was checked before entering capture.
             let mut resolved = self.plan.clone();
             resolved.cargo = None;
@@ -2131,6 +2132,96 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nextest_private_incremental_capture_retains_state_and_validates_omitted_tree_custody() {
+        use rabs_sandbox::cargo_artifacts::nextest::{NextestTree, PROGRAM};
+        use rabs_sandbox::cargo_check::CompilationSelection;
+
+        let contract = NextestTree::new_private_incremental(
+            "Cargo.toml".into(),
+            CompilationSelection {
+                profile: Some("incremental".into()),
+                runner_profile: Some("ci".into()),
+                target: vec!["aarch64-unknown-linux-gnu".into()],
+                test_threads: Some(1),
+                ..Default::default()
+            },
+            1,
+        )
+        .unwrap();
+        let request = serde_json::json!({
+            "program":PROGRAM,"args":contract.arguments().unwrap(),"jobserver_grant":1,
+            "command_context":{"version":"env-cwd-v1","cwd":"/__rabs/workspace",
+                "env":{"CARGO":"/__rabs/toolchain/bin/cargo","RUSTC":"/__rabs/toolchain/bin/rustc","CARGO_INCREMENTAL":"1"}},
+            "artifacts":{"unit":"cargo","tree":TREE_FILES_VERSION,"files":[],"cargo":contract},
+        });
+        let plan = parse_plan(&request).unwrap().unwrap();
+        assert!(plan.cargo.unwrap().is_execution());
+        assert_eq!(
+            plan.private_incremental_roots().unwrap(),
+            [
+                "aarch64-unknown-linux-gnu/incremental/incremental",
+                "incremental/incremental",
+            ]
+        );
+        let public = [
+            "aarch64-unknown-linux-gnu/incremental/deps/test-app",
+            "incremental/build/pkg/out/incremental/test-data",
+            "incremental/incremental-data/ordinary",
+            "ci/incremental/runner-output",
+        ];
+        let state = [
+            "incremental/incremental/host/query-cache.bin",
+            "aarch64-unknown-linux-gnu/incremental/incremental/target/work-products.bin",
+        ];
+        for case in 0..4 {
+            let prepared = PreparedArtifacts::new(plan.clone()).unwrap();
+            for name in public.into_iter().chain(state) {
+                let path = prepared.backing().join(name);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, name.as_bytes()).unwrap();
+            }
+            let outside = tempfile::tempdir().unwrap();
+            let unowned = outside.path().join("state");
+            fs::write(&unowned, b"unowned state").unwrap();
+            let hidden = prepared
+                .backing()
+                .join("incremental/incremental/host/unsafe");
+            if case == 1 {
+                std::os::unix::fs::symlink(&unowned, &hidden).unwrap();
+            } else if case == 2 {
+                fs::hard_link(&unowned, &hidden).unwrap();
+            }
+            let captured = prepared.capture_with_cargo_output(
+                None,
+                b"{not Cargo JSON}\n\0\xffactual test output".as_slice(),
+                || case == 3,
+            );
+            if case == 0 {
+                let captured = captured.unwrap();
+                assert_eq!(
+                    captured.manifest()["files"].as_array().unwrap().len(),
+                    public.len()
+                );
+                for name in public {
+                    assert!(captured.file_identity(name).is_some(), "{name}");
+                }
+                for name in state {
+                    assert!(captured.file_identity(name).is_none(), "{name}");
+                    assert!(prepared.backing().join(name).is_file(), "retained {name}");
+                }
+                assert_eq!(captured.plan(), &plan);
+            } else {
+                assert!(captured.is_err(), "unsafe or cancelled case {case}");
+            }
+        }
+        let mut old_version = request;
+        old_version["artifacts"]["cargo"]["version"] =
+            serde_json::json!(cargo_artifacts::nextest::VERSION);
+        assert!(parse_plan(&old_version).is_err());
     }
 
     #[cfg(target_os = "linux")]

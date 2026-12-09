@@ -328,7 +328,15 @@ fn validate_private_incremental_environment(request: &Value) -> io::Result<()> {
 /// request. Receivers call this independently; no worker-supplied exclusion
 /// list grants authority. Legacy Cargo contracts retain their complete trees.
 pub fn private_incremental_roots(request: &Value) -> io::Result<Option<Vec<String>>> {
-    if requested(request)?.is_none() || !private_incremental_contract(request) {
+    if requested(request)?.is_none() {
+        return Ok(None);
+    }
+    if request["artifacts"]["cargo"].is_object() {
+        let contract: nextest::NextestTree =
+            serde_json::from_value(request["artifacts"]["cargo"].clone())?;
+        return contract.private_incremental_roots();
+    }
+    if !private_incremental_contract(request) {
         return Ok(None);
     }
     let args = request["args"]

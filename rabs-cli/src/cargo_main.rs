@@ -59,7 +59,9 @@ environment and physical roots remain explicit profile settings. With no
 command, retain the profile's command and selection. An explicit command
 replaces both, including an empty selection for ordinary Cargo defaults.
 Nextest requires captured bin/cargo-nextest. Direct workers use nextest-tree-v1
-to deliver the complete target tree; private incremental projection is refused.
+to deliver the complete target tree. A worker profile with incremental: true
+uses nextest-private-incremental-tree-v1 to retain compiler state privately and
+deliver the remaining tree; both peers derive the exact Cargo incremental roots.
 --cargo-profile selects compilation; --profile selects the nextest runner.
 Nextest execution requires explicit --test-threads/--jobs/-j concurrency;
 --no-run may omit it. Local/remote profile jobs and worker jobserver_grant control
