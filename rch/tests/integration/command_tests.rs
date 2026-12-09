@@ -1461,6 +1461,18 @@ fn gc_timeout_streams_progress_reaps_ssh_and_emits_one_machine_response() {
     // This executable is an explicit protocol/transport fixture. It does not
     // contact an SSH server or execute a collection command on any worker.
     // Apply-mode replies are synthetic metrics, not evidence of real removal.
+    //
+    // It answers the per-worker sequence `rch gc` sends today:
+    // - source-root discovery first (2ee0d25e), answered at once with no
+    //   extra roots so the slow worker's deadline lands in the phase under
+    //   test, not in discovery;
+    // - with --apply, enumeration and every collection batch run inside the
+    //   rch-wkr recovery reserve (62d085da), whose payload is packed. The
+    //   fixture cannot read it, so it answers wrapped calls in order:
+    //   enumerate (101 entries), batch one (100 confirmed removals), then
+    //   batch two hangs until the worker deadline.
+    // Programs over the inline limit arrive on stdin (`sh -s`), so the
+    // request is argv plus stdin.
     let temp = tempfile::tempdir().unwrap();
     let bin = temp.path().join("bin");
     let config = temp.path().join("config");
@@ -1470,39 +1482,49 @@ fn gc_timeout_streams_progress_reaps_ssh_and_emits_one_machine_response() {
     std::fs::write(
         &ssh,
         "#!/bin/sh\n\
-         for arg do\n\
-           case \"$arg\" in\n\
-             *fixture-slow*)\n\
-               if [ \"$RCH_GC_FIXTURE_APPLY\" = 1 ]; then\n\
-                 case \"$*\" in\n\
-                   *RCH_TARGET_ENTRY*)\n\
-                     printf 'RCH_GC_ROOT resolved /tmp\\nRCH_GC_ROOT tmp /tmp\\nRCH_GC_GATES handles=1 handles_source=proc procs=1\\n'\n\
-                     i=0\n\
-                     while [ \"$i\" -le 100 ]; do\n\
-                       printf 'RCH_TARGET_ENTRY 1 10 free free /tmp/rch_target_fixture_%s\\n' \"$i\"\n\
-                       i=$((i + 1))\n\
-                     done\n\
-                     exit 0\n\
-                     ;;\n\
-                 esac\n\
-                 if [ ! -e \"$RCH_GC_FIXTURE_BATCH\" ]; then\n\
-                   printf 'completed\\n' > \"$RCH_GC_FIXTURE_BATCH\"\n\
-                   i=0\n\
-                   while [ \"$i\" -lt 100 ]; do\n\
-                     printf 'RCH_REAP_RM 10 ttl /tmp/rch_target_fixture_%s\\n' \"$i\"\n\
-                     i=$((i + 1))\n\
-                   done\n\
-                   printf 'RCH_WORKER_REAP_METRICS removed=100 freed_kb=1000\\n'\n\
-                   exit 0\n\
-                 fi\n\
+         request=\"$* $(cat)\"\n\
+         case \"$request\" in\n\
+           *fixture-slow*) ;;\n\
+           *)\n\
+             printf 'controlled SSH connection failure\\n' >&2\n\
+             exit 255\n\
+             ;;\n\
+         esac\n\
+         case \"$request\" in\n\
+           *'source-claim-roots inventory'*)\n\
+             printf '{\"schema_version\":1,\"roots\":[]}\\n'\n\
+             exit 0\n\
+             ;;\n\
+         esac\n\
+         if [ \"$RCH_GC_FIXTURE_APPLY\" = 1 ]; then\n\
+           case \"$request\" in\n\
+             *'recovery-reserve gc '*)\n\
+               calls=0\n\
+               if [ -e \"$RCH_GC_FIXTURE_BATCH\" ]; then calls=$(cat \"$RCH_GC_FIXTURE_BATCH\"); fi\n\
+               printf '%s\\n' \"$((calls + 1))\" > \"$RCH_GC_FIXTURE_BATCH\"\n\
+               if [ \"$calls\" = 0 ]; then\n\
+                 printf 'RCH_GC_ROOT resolved /tmp\\nRCH_GC_ROOT tmp /tmp\\nRCH_GC_GATES handles=1 handles_source=proc procs=1\\n'\n\
+                 i=0\n\
+                 while [ \"$i\" -le 100 ]; do\n\
+                   printf 'RCH_TARGET_ENTRY 1 10 free free /tmp/rch_target_fixture_%s\\n' \"$i\"\n\
+                   i=$((i + 1))\n\
+                 done\n\
+                 exit 0\n\
                fi\n\
-               printf '%s\\n' \"$$\" > \"$RCH_GC_FIXTURE_PID_FILE\"\n\
-               exec /bin/sleep 6\n\
+               if [ \"$calls\" = 1 ]; then\n\
+                 i=0\n\
+                 while [ \"$i\" -lt 100 ]; do\n\
+                   printf 'RCH_REAP_RM 10 ttl /tmp/rch_target_fixture_%s\\n' \"$i\"\n\
+                   i=$((i + 1))\n\
+                 done\n\
+                 printf 'RCH_WORKER_REAP_METRICS removed=100 freed_kb=1000\\n'\n\
+                 exit 0\n\
+               fi\n\
                ;;\n\
            esac\n\
-         done\n\
-         printf 'controlled SSH connection failure\\n' >&2\n\
-         exit 255\n",
+         fi\n\
+         printf '%s\\n' \"$$\" > \"$RCH_GC_FIXTURE_PID_FILE\"\n\
+         exec /bin/sleep 6\n",
     )
     .unwrap();
     std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -3078,32 +3100,67 @@ impl FallbackDaemonServer {
                     } else if let Some(query) = route.strip_prefix("GET /builds/42?") {
                         let wrapper = query.strip_prefix("local_wrapper_id=").unwrap();
                         let wrapper = urlencoding::decode(wrapper).unwrap();
-                        let FallbackDaemonFixture::TransferSkipped { completion_exit } = fixture
-                        else {
-                            panic!("unexpected completion query for {fixture:?}");
-                        };
-                        match completion_exit {
-                            Some(exit_code) => json!({
-                                "status": "completed",
-                                "local_wrapper_id": wrapper,
-                                "record": {
-                                    "id": 42,
-                                    "worker_id": "preflight-worker",
-                                    "exit_code": exit_code,
-                                    "cancellation": (exit_code == 130).then(|| json!({
-                                        "operation_id": "cancel-42",
-                                        "origin": "user",
-                                        "reason_code": "user_cancelled",
-                                        "escalation_stage": "term",
-                                        "escalation_count": 0,
-                                        "remote_kill_attempted": false,
-                                        "cleanup_ok": true,
-                                        "history_cancelled": true,
-                                        "final_state": "completed",
-                                    })),
-                                },
-                            }),
-                            None => json!({"status": "running", "local_wrapper_id": wrapper}),
+                        match fixture {
+                            // The durable lease's maintenance loop reads this
+                            // build's status on every heartbeat tick (37d488cb).
+                            // Answer as rchd's build-status route does: active
+                            // until the wrapper releases its reservation, then
+                            // the terminal record that release wrote.
+                            FallbackDaemonFixture::MockCompletedJob { .. } => {
+                                let release = requests.iter().find_map(|request| {
+                                    request.strip_prefix("POST /release-worker?")
+                                });
+                                match release {
+                                    None => json!({
+                                        "status": "active",
+                                        "active": {
+                                            "id": 42,
+                                            "worker_id": "mock-job-worker",
+                                            "local_wrapper_id": wrapper,
+                                        },
+                                    }),
+                                    Some(release) => json!({
+                                        "status": "completed",
+                                        "local_wrapper_id": wrapper,
+                                        "record": {
+                                            "id": 42,
+                                            "worker_id": "mock-job-worker",
+                                            "exit_code": release
+                                                .split('&')
+                                                .find_map(|pair| pair.strip_prefix("exit_code="))
+                                                .and_then(|code| code.parse::<i32>().ok()),
+                                        },
+                                    }),
+                                }
+                            }
+                            FallbackDaemonFixture::TransferSkipped { completion_exit } => {
+                                match completion_exit {
+                                    Some(exit_code) => json!({
+                                        "status": "completed",
+                                        "local_wrapper_id": wrapper,
+                                        "record": {
+                                            "id": 42,
+                                            "worker_id": "preflight-worker",
+                                            "exit_code": exit_code,
+                                            "cancellation": (exit_code == 130).then(|| json!({
+                                                "operation_id": "cancel-42",
+                                                "origin": "user",
+                                                "reason_code": "user_cancelled",
+                                                "escalation_stage": "term",
+                                                "escalation_count": 0,
+                                                "remote_kill_attempted": false,
+                                                "cleanup_ok": true,
+                                                "history_cancelled": true,
+                                                "final_state": "completed",
+                                            })),
+                                        },
+                                    }),
+                                    None => {
+                                        json!({"status": "running", "local_wrapper_id": wrapper})
+                                    }
+                                }
+                            }
+                            _ => panic!("unexpected completion query for {fixture:?}"),
                         }
                     } else {
                         panic!("unexpected fallback fixture request: {route}");
@@ -3520,7 +3577,15 @@ fn exec_transfer_skip_confirms_release_before_local_fallback() {
         assert_eq!(lease.exit_code, Some(1), "the daemon's prelaunch refusal");
         if expected_exit == 0 {
             assert_eq!(run.lease_at_local_start.as_ref(), Some(lease));
-            assert!(run.envelope()["remote_exit_code"].is_null());
+            // The envelope reports the local command's own exit, never the
+            // daemon's prelaunch refusal (1) kept in the lease. A local
+            // completion carries its exit in `remote_exit_code`, as every
+            // local completion has since bd-uoh4x (bce79efb; documented in
+            // docs/extending/integration-hooks.md).
+            let envelope = run.envelope();
+            assert_eq!(envelope["outcome"], "completed", "{envelope}");
+            assert_eq!(envelope["location"], "local", "{envelope}");
+            assert_eq!(envelope["remote_exit_code"], 0, "{envelope}");
         }
     }
 }
@@ -4188,8 +4253,13 @@ fn completed_jobs_preserve_signal_exits_and_result_collection_without_replay() {
         let result = &envelope["result_dirs"][0];
         assert_eq!(result["path"], "reports", "{context}");
         assert_eq!(result["status"], "ok", "{context}");
-        assert_eq!(result["files"], 3, "{context}");
-        assert_eq!(result["bytes"], 128, "{context}");
+        // A mock result-dir retrieval runs through the mock artifact path,
+        // which reports half the files and twice the bytes of a mock sync
+        // (rch-common/src/mock.rs `retrieve_artifacts`): 3/2 files, 2*128
+        // bytes. These differ from the sync-up's 3 files and 128 bytes, so
+        // they prove the envelope carries the result-dir collection's stats.
+        assert_eq!(result["files"], 1, "{context}");
+        assert_eq!(result["bytes"], 256, "{context}");
         assert_eq!(
             run.daemon_requests
                 .iter()

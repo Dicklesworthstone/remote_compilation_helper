@@ -6109,9 +6109,13 @@ pub async fn run_exec(
         // Authenticate automatic SIGILL health reports before release retires
         // this admitted owner. Recovery is a temporary health obligation;
         // administrative disable and the workload's release proof stay separate.
-        if result
-            .as_ref()
-            .is_ok_and(remote_result_requires_runtime_recovery)
+        // A job's SIGILL is the arbitrary workload's own exit, not evidence
+        // about the worker: like the signal retry arms (2fcf6f46), it must not
+        // put the worker under a recovery obligation.
+        if !job
+            && result
+                .as_ref()
+                .is_ok_and(remote_result_requires_runtime_recovery)
             && let Err(error) = daemon_ipc::report_runtime_execution_failure(
                 &config.general.socket_path,
                 &worker.id,
