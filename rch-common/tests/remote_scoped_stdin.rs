@@ -12,6 +12,7 @@ fn scoped_launch_preserves_workload_stdin() {
         .arg(root.join("tests/remote_scoped_stdin.py"))
         .env("RCH_TEST_PROTOCOL_SCRIPT", &script)
         .env("RCH_TEST_SHELL", "/bin/sh")
+        .env("RCH_WKR_BIN", rch_common::testing::worker_binary())
         .output()
         .expect("execute native stdin and cancellation tests");
     assert!(

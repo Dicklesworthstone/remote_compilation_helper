@@ -15,6 +15,7 @@ fn previous_boot_recovery_never_signals_current_boot_processes() {
             "/tests/remote_reboot_recovery.py"
         ))
         .env("RCH_TEST_PROTOCOL_SCRIPT", &script)
+        .env("RCH_WKR_BIN", rch_common::testing::worker_binary())
         .output()
         .expect("run native boot-bound recovery tests");
     assert!(

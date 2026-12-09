@@ -12,6 +12,7 @@ fn worker_control_deadlines() {
             "/tests/control_deadlines.py"
         ))
         .env("RCH_CONTROL_TEST_PROTOCOL", &protocol)
+        .env("RCH_WKR_BIN", rch_common::testing::worker_binary())
         .status()
         .expect("run control deadline regressions (requires Python 3)");
     assert!(status.success(), "control deadline regressions failed");

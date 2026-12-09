@@ -13,6 +13,7 @@ fn terminal_diagnostics_preserve_status_and_release_inherited_descriptors() {
             "/tests/remote_scoped_backpressure.py"
         ))
         .env("RCH_TEST_PROTOCOL_SCRIPT", &protocol)
+        .env("RCH_WKR_BIN", rch_common::testing::worker_binary())
         .output()
         .expect("run native supervisor backpressure suite");
     assert!(

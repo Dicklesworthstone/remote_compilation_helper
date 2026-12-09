@@ -19,6 +19,7 @@ fn live_threads_behind_zombie_leaders_never_authorize_cleanup_success() {
         .arg("-I")
         .arg(fixture)
         .arg(protocol)
+        .env("RCH_WKR_BIN", rch_common::testing::worker_binary())
         .stdin(Stdio::null())
         .output()
         .expect("run native thread ownership regressions");

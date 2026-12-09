@@ -14,6 +14,7 @@ fn retained_execution_identity_is_never_a_new_launch_grant() {
             "/tests/remote_launch_once.py"
         ))
         .env("RCH_TEST_PROTOCOL_SCRIPT", &script)
+        .env("RCH_WKR_BIN", rch_common::testing::worker_binary())
         .output()
         .expect("run native single-launch tests");
     assert!(
