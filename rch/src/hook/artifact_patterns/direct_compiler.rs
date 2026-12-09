@@ -144,7 +144,10 @@ pub(crate) fn native_output_contract(
         }
         rch_common::CompilationKind::Rustc if posix_defaults => {
             let selection = rustc_output_selection(command)?;
-            if !selection.supported_output_target() || selection.needs_debug_host_query() {
+            if !selection.supported_output_target()
+                || selection.needs_debug_host_query()
+                || selection.needs_packed_debug_link_query()
+            {
                 return None;
             }
             NativeOutputContract::from_paths(selection.explicit_paths()?)
@@ -467,8 +470,9 @@ fn rustc_value_option(option: &str) -> bool {
 }
 
 /// Raw linker/LLVM options and split-debug/temporary-output switches can add
-/// files or even override the linker destination. Embedded debug information
-/// needs a known Linux target; unmodeled sidecars retain the legacy policy.
+/// files or even override the linker destination. Debug information needs a
+/// known Linux target. Packed split debug outputs are resolved by the worker
+/// compiler; unpacked codegen-unit sidecars retain the legacy policy.
 fn named_output_codegen(value: &str) -> bool {
     let key = value.split_once('=').map_or(value, |(key, _)| key);
     matches!(
@@ -491,7 +495,13 @@ fn named_output_codegen(value: &str) -> bool {
             | "strip"
             | "symbol-mangling-version"
     ) || rustc_debuginfo(value).is_some()
-        || matches!(value, "split-debuginfo=off" | "codegen-units=1")
+        || matches!(
+            value,
+            "split-debuginfo=off"
+                | "split-debuginfo=packed"
+                | "split-debuginfo=unpacked"
+                | "codegen-units=1"
+        )
 }
 
 /// Nonzero debug levels need an identified Linux target: Darwin's default
@@ -557,6 +567,7 @@ struct RustcOutputSelection {
     extra_filename: String,
     explicit_target: Option<String>,
     debug_info: bool,
+    packed_debug_info: bool,
     query_arguments: Vec<String>,
 }
 
@@ -578,6 +589,10 @@ impl RustcOutputSelection {
 
     fn needs_debug_host_query(&self) -> bool {
         self.debug_info && self.explicit_target.is_none()
+    }
+
+    fn needs_packed_debug_link_query(&self) -> bool {
+        self.packed_debug_info && self.emissions.contains_key("link")
     }
 
     fn explicit_paths(&self) -> Option<Vec<String>> {
@@ -617,17 +632,19 @@ impl RustcOutputDiscovery {
         let selection = rustc_output_selection(command)?;
         let explicit_paths = selection.explicit_paths();
         if !selection.supported_output_target()
-            || explicit_paths.is_some() && !selection.needs_debug_host_query()
+            || explicit_paths.is_some()
+                && !selection.needs_debug_host_query()
+                && !selection.needs_packed_debug_link_query()
         {
             // Named paths have their own contract. Other targets can add
             // import libraries and linker sidecars absent from this query;
             // a POSIX worker alone does not prove the target's output layout.
             return None;
         }
-        if let Some(paths) = explicit_paths {
-            if paths.is_empty() {
-                return None;
-            }
+        if explicit_paths.as_ref().is_some_and(Vec::is_empty) {
+            return None;
+        }
+        if explicit_paths.is_some() && !selection.needs_packed_debug_link_query() {
             // Fully named debug outputs still need a target witness. No
             // source, output or emission option is needed to learn the exact
             // selected compiler's native target, so this query cannot emit
@@ -645,7 +662,15 @@ impl RustcOutputDiscovery {
                 query: super::super::join_exec_command(&words),
             });
         }
-        if let Some(output) = &selection.output {
+        // Fully named packed link outputs still need the compiler's selected
+        // crate kinds: a user-chosen .rlib filename can contain an executable,
+        // and crate-type attributes can select archives or shared libraries.
+        // Strip -o in this case so --print reports unambiguous default names.
+        let adapted_output = explicit_paths
+            .is_none()
+            .then_some(selection.output.as_ref())
+            .flatten();
+        if let Some(output) = adapted_output {
             // Two unnamed emissions make rustc adapt -o rather than use it
             // literally. Keep the compiler's own linked-filename decision,
             // and derive only its documented non-link extension mapping.
@@ -670,7 +695,8 @@ impl RustcOutputDiscovery {
             {
                 return None;
             }
-        } else if let Some(directory) = &selection.output_dir
+        } else if explicit_paths.is_none()
+            && let Some(directory) = &selection.output_dir
             && (directory.is_empty()
                 || directory.chars().any(char::is_control)
                 || !Path::new(directory)
@@ -689,7 +715,7 @@ impl RustcOutputDiscovery {
         let options =
             compiler + 1 + usize::from(args.first().is_some_and(|arg| arg.starts_with('+')));
         let mut query_options = vec!["--print=file-names".into(), "--print=crate-name".into()];
-        if let Some(output) = &selection.output {
+        if let Some(output) = adapted_output {
             // Preserve -o adaptation without the caller's dep-info request:
             // --print may still write dep-info, whereas these two emissions
             // stop before codegen and never create output files/directories.
@@ -727,7 +753,9 @@ impl RustcOutputDiscovery {
                 rustc_linux_target(host),
                 "rustc debug outputs require a supported Linux native target: {host}"
             );
-            if let Some(paths) = self.selection.explicit_paths() {
+            if !self.selection.needs_packed_debug_link_query()
+                && let Some(paths) = self.selection.explicit_paths()
+            {
                 anyhow::ensure!(names.is_empty(), "unexpected rustc native target response");
                 return NativeOutputContract::from_paths(paths)
                     .context("rustc debug outputs escape the project or are empty");
@@ -750,7 +778,12 @@ impl RustcOutputDiscovery {
         // Query output is a filename, not a directory path. rustc's print
         // mode omits placement. Adapted -o uses its own parent and ignores
         // --out-dir; otherwise apply --out-dir once. KIND=PATH ignores both.
-        let adapted_output = self.selection.output.as_deref().map(Path::new);
+        let explicit_paths = self.selection.explicit_paths();
+        let adapted_output = explicit_paths
+            .is_none()
+            .then_some(self.selection.output.as_deref())
+            .flatten()
+            .map(Path::new);
         let directory = adapted_output
             .and_then(Path::parent)
             .unwrap_or_else(|| Path::new(self.selection.output_dir.as_deref().unwrap_or(".")));
@@ -761,15 +794,75 @@ impl RustcOutputDiscovery {
                 .context("rustc adapted output has no valid filename stem")?,
             None => crate_name,
         };
+        // These exact default filenames identify supported Linux crate kinds
+        // using the compiler's own crate-name/type decision, including source
+        // attributes and --test. Do not classify a custom -o by its extension.
+        // Refuse ambiguous adapted names and unknown layouts instead of
+        // claiming a required sidecar that the compiler may never produce.
+        let packed_link_names = if self.selection.needs_packed_debug_link_query() {
+            let executable =
+                PathBuf::from(format!("{ordinary_stem}{}", self.selection.extra_filename))
+                    .with_extension("");
+            let library_stem = format!("lib{crate_name}{}", self.selection.extra_filename);
+            let dynamic = format!("{library_stem}.so");
+            let rlib = format!("{library_stem}.rlib");
+            let staticlib = format!("{library_stem}.a");
+            let mut packed = BTreeSet::new();
+            for name in &names {
+                let kinds = [
+                    Path::new(name) == executable,
+                    *name == dynamic,
+                    *name == rlib,
+                    *name == staticlib,
+                ];
+                anyhow::ensure!(
+                    kinds.iter().filter(|matched| **matched).count() == 1,
+                    "ambiguous or unsupported rustc packed-debug output: {name}"
+                );
+                if kinds[0] || kinds[1] {
+                    packed.insert(*name);
+                }
+            }
+            packed
+        } else {
+            BTreeSet::new()
+        };
+        if let Some(mut paths) = explicit_paths {
+            if !packed_link_names.is_empty() {
+                let link = self
+                    .selection
+                    .emissions
+                    .get("link")
+                    .and_then(Option::as_deref)
+                    .or(self.selection.output.as_deref())
+                    .context("rustc packed link output has no filename")?;
+                anyhow::ensure!(link != "-", "rustc packed debug output cannot use stdout");
+                paths.push(format!("{link}.dwp"));
+            }
+            return NativeOutputContract::from_paths(paths)
+                .context("rustc debug outputs escape the project or are empty");
+        }
         let mut paths = Vec::new();
         for (kind, path) in &self.selection.emissions {
             if let Some(path) = path {
                 if path != "-" {
                     paths.push(path.clone());
                 }
+                if kind == "link" && !packed_link_names.is_empty() {
+                    anyhow::ensure!(path != "-", "rustc packed debug output cannot use stdout");
+                    paths.push(format!("{path}.dwp"));
+                }
             } else if kind == "link" {
                 for name in &names {
                     paths.push(directory.join(name).to_string_lossy().into_owned());
+                    if packed_link_names.contains(name) {
+                        paths.push(
+                            directory
+                                .join(format!("{name}.dwp"))
+                                .to_string_lossy()
+                                .into_owned(),
+                        );
+                    }
                 }
             } else {
                 let suffix = match kind.as_str() {
@@ -813,6 +906,7 @@ pub(super) fn rustc_patterns(command: &str) -> Option<Vec<String>> {
     let selection = rustc_output_selection(command)?;
     if selection.debug_info
         && (selection.needs_debug_host_query() || !selection.supported_output_target())
+        || selection.needs_packed_debug_link_query()
     {
         return None;
     }
@@ -841,6 +935,7 @@ fn rustc_output_selection(command: &str) -> Option<RustcOutputSelection> {
     let mut extra_filename = String::new();
     let mut explicit_target = None;
     let mut debug_info = false;
+    let mut split_debuginfo = None;
     let mut emits = BTreeMap::new();
     let mut sources = 0;
     while let Some(arg) = iter.next() {
@@ -909,7 +1004,12 @@ fn rustc_output_selection(command: &str) -> Option<RustcOutputSelection> {
             if let Some(value) = value.strip_prefix("extra-filename=") {
                 extra_filename = value.to_owned();
             }
-            debug_info |= rustc_debuginfo(value).unwrap_or(false);
+            if let Some(enabled) = rustc_debuginfo(value) {
+                debug_info = enabled;
+            }
+            if let Some(mode) = value.strip_prefix("split-debuginfo=") {
+                split_debuginfo = Some(mode);
+            }
         } else if let Some(value) = arg
             .strip_prefix("-C")
             .or_else(|| arg.strip_prefix("--codegen="))
@@ -920,7 +1020,12 @@ fn rustc_output_selection(command: &str) -> Option<RustcOutputSelection> {
             if let Some(value) = value.strip_prefix("extra-filename=") {
                 extra_filename = value.to_owned();
             }
-            debug_info |= rustc_debuginfo(value).unwrap_or(false);
+            if let Some(enabled) = rustc_debuginfo(value) {
+                debug_info = enabled;
+            }
+            if let Some(mode) = value.strip_prefix("split-debuginfo=") {
+                split_debuginfo = Some(mode);
+            }
         } else if rustc_value_option(arg) {
             iter.next()?;
         } else if arg
@@ -941,7 +1046,7 @@ fn rustc_output_selection(command: &str) -> Option<RustcOutputSelection> {
             query_arguments.extend_from_slice(&args[start..args.len() - iter.len()]);
         }
     }
-    if sources != 1 {
+    if sources != 1 || split_debuginfo == Some("unpacked") {
         return None;
     }
     if emits.is_empty() {
@@ -955,6 +1060,7 @@ fn rustc_output_selection(command: &str) -> Option<RustcOutputSelection> {
         extra_filename,
         explicit_target,
         debug_info,
+        packed_debug_info: debug_info && split_debuginfo == Some("packed"),
         query_arguments,
     })
 }
@@ -2727,7 +2833,6 @@ mod tests {
             "-Cdebuginfo=line-directives-only",
             "-Cdebuginfo=line-tables-only -Csplit-debuginfo=off",
             "-Cdebuginfo=0 -g",
-            "-g -Cdebuginfo=0",
         ] {
             let command = format!(
                 "env RUST_BACKTRACE=1 rustc +nightly main.rs {debug} --crate-type=rlib \
@@ -2847,7 +2952,12 @@ mod tests {
             rustc_patterns(&explicit).unwrap(),
             contract.patterns().unwrap()
         );
-        for debug in ["-Cdebuginfo=0", "--codegen=debuginfo=none"] {
+        for debug in [
+            "-Cdebuginfo=0",
+            "--codegen=debuginfo=none",
+            "-g -Cdebuginfo=0",
+            "-g -Csplit-debuginfo=packed --codegen=debuginfo=none",
+        ] {
             let command = format!("rustc main.rs {debug} -o products/app");
             assert_eq!(rustc_patterns(&command).unwrap(), ["products/app"]);
             assert!(RustcOutputDiscovery::for_command(&command).is_none());
@@ -2857,8 +2967,9 @@ mod tests {
     #[test]
     fn rustc_debug_contract_refuses_unmodeled_sidecars_and_targets() {
         for options in [
-            "-g -Csplit-debuginfo=packed",
             "-g -Csplit-debuginfo=unpacked",
+            "-g -Csplit-debuginfo=packed -Csplit-debuginfo=unpacked",
+            "-g -Csplit-debuginfo=invalid",
             "-g -Csave-temps",
             "-g -Ccodegen-units=4 --emit=obj",
             "-Cdebuginfo=invalid",
@@ -2886,6 +2997,216 @@ mod tests {
                 "{command}"
             );
         }
+    }
+
+    #[test]
+    fn rustc_packed_debug_contract_uses_compiler_selected_crate_kinds() {
+        for split in [
+            "-g -Csplit-debuginfo=packed",
+            "-Cdebuginfo=none --codegen split-debuginfo=unpacked -g --codegen=split-debuginfo=packed",
+            "-Cdebuginfo=line-tables-only -Csplit-debuginfo=packed -Cstrip=debuginfo",
+            "-Cdebuginfo=limited -Csplit-debuginfo=packed -Cstrip=symbols",
+        ] {
+            let command = format!(
+                "env RUST_BACKTRACE=1 rustc +nightly main.rs {split} \
+                 --emit=link,metadata,dep-info --out-dir 'debug products' -Cextra-filename=-v2"
+            );
+            let discovery = RustcOutputDiscovery::for_command(&command).unwrap();
+            let query = shell_words::split(discovery.query()).unwrap();
+            assert_eq!(
+                &query[..4],
+                ["env", "RUST_BACKTRACE=1", "rustc", "+nightly"]
+            );
+            assert!(query.contains(&"--print=host-tuple".to_owned()));
+            assert!(!query.iter().any(|word| word.contains("dep-info")));
+            let contract = discovery
+                .resolve(b"libattribute_name-v2.rlib\nlibattribute_name-v2.so\nattribute_name\nx86_64-unknown-linux-gnu\n")
+                .unwrap();
+            assert_eq!(
+                contract.required_files,
+                BTreeSet::from([
+                    PathBuf::from("debug products/libattribute_name-v2.rlib"),
+                    PathBuf::from("debug products/libattribute_name-v2.so"),
+                    PathBuf::from("debug products/libattribute_name-v2.so.dwp"),
+                    PathBuf::from("debug products/libattribute_name-v2.rmeta"),
+                    PathBuf::from("debug products/attribute_name-v2.d"),
+                ])
+            );
+            for response in [
+                b"unknown-layout\nattribute_name\nx86_64-unknown-linux-gnu\n".as_slice(),
+                b"attribute_name-v2\nattribute_name\naarch64-apple-darwin\n",
+                b"attribute_name-v2\nattribute_name\n",
+            ] {
+                assert!(discovery.resolve(response).is_err(), "{response:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn rustc_packed_debug_named_link_outputs_require_a_crate_kind_query() {
+        let command = "rustc main.rs -g -Csplit-debuginfo=packed \
+                       --target=x86_64-unknown-linux-gnu \
+                       --emit=link=products/custom.rlib,dep-info=products/input.d";
+        assert!(rustc_patterns(command).is_none());
+        assert!(
+            native_output_contract(
+                Some(rch_common::CompilationKind::Rustc),
+                command,
+                NativeOutputPlatform::Linux,
+            )
+            .is_none()
+        );
+        let discovery = RustcOutputDiscovery::for_command(command).unwrap();
+        let query = shell_words::split(discovery.query()).unwrap();
+        assert!(query.contains(&"main.rs".to_owned()));
+        assert!(query.contains(&"--print=file-names".to_owned()));
+        assert!(!query.iter().any(|word| word.contains("products/")));
+        assert!(!query.contains(&"--print=host-tuple".to_owned()));
+        for (response, sidecar) in [
+            ("attribute_name\nattribute_name\n", true),
+            ("libattribute_name.so\nattribute_name\n", true),
+            ("libattribute_name.rlib\nattribute_name\n", false),
+            ("libattribute_name.a\nattribute_name\n", false),
+            (
+                "libattribute_name.rlib\nlibattribute_name.so\nattribute_name\n",
+                true,
+            ),
+        ] {
+            let contract = discovery.resolve(response.as_bytes()).unwrap();
+            let mut expected = BTreeSet::from([
+                PathBuf::from("products/custom.rlib"),
+                PathBuf::from("products/input.d"),
+            ]);
+            if sidecar {
+                expected.insert(PathBuf::from("products/custom.rlib.dwp"));
+            }
+            assert_eq!(contract.required_files, expected, "{response}");
+        }
+        let output = RustcOutputDiscovery::for_command(
+            "rustc main.rs -g -Csplit-debuginfo=packed -o products/app.rlib",
+        )
+        .unwrap();
+        let query = shell_words::split(output.query()).unwrap();
+        assert!(!query.contains(&"-o".to_owned()));
+        assert_eq!(
+            output
+                .resolve(b"actual_crate\nactual_crate\nx86_64-unknown-linux-gnu\n")
+                .unwrap()
+                .required_files,
+            BTreeSet::from([
+                PathBuf::from("products/app.rlib"),
+                PathBuf::from("products/app.rlib.dwp"),
+            ])
+        );
+    }
+
+    #[test]
+    fn rustc_packed_debug_follows_adapted_and_explicit_link_destinations() {
+        for (link, response, expected) in [
+            (
+                "link",
+                "app\nidentity\nx86_64-unknown-linux-gnu\n",
+                vec!["products/app", "products/app.dwp"],
+            ),
+            (
+                "link",
+                "libidentity.so\nidentity\nx86_64-unknown-linux-gnu\n",
+                vec!["products/libidentity.so", "products/libidentity.so.dwp"],
+            ),
+            (
+                "link=chosen/lib.bin",
+                "app\nidentity\nx86_64-unknown-linux-gnu\n",
+                vec!["chosen/lib.bin", "chosen/lib.bin.dwp"],
+            ),
+        ] {
+            let command = format!(
+                "rustc main.rs -g -Csplit-debuginfo=packed --emit={link},obj,dep-info -o products/app.stage.bin"
+            );
+            let discovery = RustcOutputDiscovery::for_command(&command).unwrap();
+            let mut expected: BTreeSet<PathBuf> = expected.into_iter().map(PathBuf::from).collect();
+            expected.extend([
+                PathBuf::from("products/app.o"),
+                PathBuf::from("products/app.d"),
+            ]);
+            assert_eq!(
+                discovery
+                    .resolve(response.as_bytes())
+                    .unwrap()
+                    .required_files,
+                expected
+            );
+        }
+        let ambiguous = RustcOutputDiscovery::for_command(
+            "rustc main.rs -g -Csplit-debuginfo=packed --emit=link,obj \
+             -o products/libidentity.so.extra.bin",
+        )
+        .unwrap();
+        assert!(
+            ambiguous
+                .resolve(b"libidentity.so\nidentity\nx86_64-unknown-linux-gnu\n")
+                .is_err(),
+            "an adapted executable name must not be mistaken for a shared-library witness"
+        );
+        let stdout = RustcOutputDiscovery::for_command(
+            "rustc main.rs -g -Csplit-debuginfo=packed --emit=link=-,dep-info=products/main.d",
+        )
+        .unwrap();
+        assert!(
+            stdout
+                .resolve(b"main\nmain\nx86_64-unknown-linux-gnu\n")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn rustc_packed_debug_has_no_sidecar_without_link_or_effective_debug() {
+        for options in [
+            "-g -Csplit-debuginfo=packed --emit=obj",
+            "-g -Csplit-debuginfo=packed --emit=metadata",
+            "-g -Csplit-debuginfo=packed -Csplit-debuginfo=off",
+        ] {
+            let command = format!("rustc main.rs {options} -o products/result");
+            let discovery = RustcOutputDiscovery::for_command(&command).unwrap();
+            assert_eq!(
+                shell_words::split(discovery.query()).unwrap(),
+                ["rustc", "--print=host-tuple"]
+            );
+            assert_eq!(
+                discovery
+                    .resolve(b"x86_64-unknown-linux-gnu\n")
+                    .unwrap()
+                    .required_files,
+                BTreeSet::from([PathBuf::from("products/result")])
+            );
+        }
+        for options in [
+            "-Csplit-debuginfo=packed",
+            "-g -Csplit-debuginfo=packed -Cdebuginfo=0",
+            "-Cdebuginfo=full -Csplit-debuginfo=packed --codegen debuginfo=none",
+        ] {
+            let command = format!("rustc main.rs {options} -o products/result");
+            assert!(RustcOutputDiscovery::for_command(&command).is_none());
+            assert_eq!(rustc_patterns(&command).unwrap(), ["products/result"]);
+        }
+    }
+
+    #[test]
+    fn rustc_packed_debug_sidecar_is_required_before_publication() {
+        let discovery =
+            RustcOutputDiscovery::for_command("rustc main.rs -g -Csplit-debuginfo=packed -o app")
+                .unwrap();
+        let contract = discovery
+            .resolve(b"main\nmain\nx86_64-unknown-linux-gnu\n")
+            .unwrap();
+        let stage = tempfile::tempdir().unwrap();
+        std::fs::write(stage.path().join("app"), b"linked executable").unwrap();
+        assert!(
+            contract.verify_staged(stage.path()).is_err(),
+            "an executable alone cannot satisfy its required packed debug output"
+        );
+        std::fs::write(stage.path().join("app.dwp"), b"packed debug information").unwrap();
+        contract.verify_staged(stage.path()).unwrap();
+        assert_eq!(contract.patterns().unwrap(), ["app", "app.dwp"]);
     }
 
     #[test]
@@ -3228,17 +3549,49 @@ mod tests {
             "rustc main.rs --crate-type=rlib,cdylib --out-dir products -Cdebuginfo=line-tables-only".to_owned(),
             format!("rustc main.rs --target={host} -g -Csplit-debuginfo=off --emit=asm,obj,llvm-ir,metadata,dep-info --out-dir products"),
             "rustc main.rs -Cdebuginfo=line-directives-only --emit=obj,dep-info --out-dir products".to_owned(),
+            "rustc main.rs -g -Csplit-debuginfo=packed --out-dir products".to_owned(),
+            "rustc main.rs -g -Csplit-debuginfo=packed --cfg=source_rlib --out-dir products".to_owned(),
+            "rustc main.rs -g -Csplit-debuginfo=packed --cfg=source_cdylib --out-dir products".to_owned(),
+            "rustc main.rs -g -Csplit-debuginfo=packed --cfg=source_proc_macro --out-dir products".to_owned(),
+            "rustc main.rs -g -Csplit-debuginfo=packed --crate-type=rlib,cdylib --out-dir products -Cextra-filename=-v2".to_owned(),
+            "rustc main.rs -g -Csplit-debuginfo=packed -o 'products/custom[1].rlib'".to_owned(),
+            format!("rustc main.rs --target={host} -g -Csplit-debuginfo=packed --emit=link=products/custom,dep-info=products/custom.d"),
+            "rustc main.rs -g -Csplit-debuginfo=packed --crate-type=rlib,cdylib -o products/custom".to_owned(),
+            "rustc main.rs -g -Csplit-debuginfo=packed --emit=link,obj,dep-info -o products/app.stage.bin".to_owned(),
+            "rustc main.rs -g -Csplit-debuginfo=packed --emit=link=products/custom,obj,dep-info -o products/app.stage.bin".to_owned(),
+            "rustc main.rs -g -Csplit-debuginfo=packed --emit=obj,metadata,dep-info --out-dir products".to_owned(),
+            "rustc main.rs -g -Csplit-debuginfo=packed -Cdebuginfo=none --out-dir products".to_owned(),
+            "rustc main.rs -Cdebuginfo=none -Csplit-debuginfo=packed -g --out-dir products".to_owned(),
+            "rustc main.rs -g -Csplit-debuginfo=packed -Csplit-debuginfo=off --out-dir products".to_owned(),
+            "rustc main.rs -g -Csplit-debuginfo=unpacked -Csplit-debuginfo=packed -Cstrip=symbols --out-dir products".to_owned(),
+            "rustc main.rs -g -Csplit-debuginfo=packed -Cstrip=debuginfo --cfg=source_cdylib --cfg=empty_crate --out-dir products".to_owned(),
+            "rustc main.rs -g -Csplit-debuginfo=packed --out-dir products -Cextra-filename=-v1.2".to_owned(),
+            "rustc main.rs -g -Csplit-debuginfo=packed --crate-type=rlib,cdylib --out-dir products -Cextra-filename=-v1.2".to_owned(),
+            "rustc main.rs -g -Csplit-debuginfo=packed --emit=link,obj,dep-info -o products/app.stage.bin -Cextra-filename=-v1.2".to_owned(),
+            "rustc main.rs -g -Csplit-debuginfo=packed --crate-type=staticlib --out-dir products".to_owned(),
+            "rustc main.rs -g -Csplit-debuginfo=packed --test --cfg=source_rlib --out-dir products".to_owned(),
         ];
         let owner = tempfile::tempdir().unwrap();
         for (index, command) in cases.iter().enumerate() {
             let root = owner.path().join(index.to_string());
             std::fs::create_dir(&root).unwrap();
             let source = format!(
-                "#![crate_name = \"attribute_name\"]\n{}pub fn value() -> u32 {{ 37 }}\nfn main() {{ println!(\"{{}}\", value()); }}\n",
-                if index == 1 {
+                "#![crate_name = \"attribute_name\"]\n{}{}",
+                if index == 1 || command.contains("--cfg=source_rlib") {
                     "#![crate_type = \"rlib\"]\n"
+                } else if command.contains("--cfg=source_cdylib") {
+                    "#![crate_type = \"cdylib\"]\n"
+                } else if command.contains("--cfg=source_proc_macro") {
+                    "#![crate_type = \"proc-macro\"]\n"
                 } else {
                     ""
+                },
+                if command.contains("--cfg=empty_crate")
+                    || command.contains("--cfg=source_proc_macro")
+                {
+                    ""
+                } else {
+                    "pub fn value() -> u32 { 37 }\nfn main() { println!(\"{}\", value()); }\n"
                 },
             );
             std::fs::write(root.join("main.rs"), &source).unwrap();
