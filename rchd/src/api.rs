@@ -136,6 +136,9 @@ enum ApiRequest {
         dry_run: bool,
         /// Resume only an identity-matched durable queue row from a prior daemon.
         resume_queued: bool,
+        /// A job's `cores` is only the client's configured default
+        /// (`job_mode=1&cores_default=1`); see `fitted_default_job_cores`.
+        default_job_cores: bool,
     },
     ReleaseWorker(Box<ReleaseRequest>),
     RecordBuild {
@@ -894,14 +897,17 @@ async fn handle_connection_with_metrics(
             queue_wait,
             dry_run,
             resume_queued,
+            default_job_cores,
         }) => {
             metrics::inc_requests("select-worker");
             let response = if dry_run {
+                let request = fit_default_job_cores(&ctx.pool, &request, default_job_cores).await;
                 handle_select_worker_dry_run(&ctx, &request).await
             } else {
-                handle_select_worker_mode(
+                handle_select_worker_request(
                     &ctx,
                     request,
+                    default_job_cores,
                     wait_for_worker,
                     queue_wait,
                     local_wrapper_id,
@@ -2294,6 +2300,7 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
     let mut disk_observation_version = None;
     let mut wait_for_worker = false;
     let mut job_mode = false;
+    let mut cores_default = false;
     let mut wait_timeout_value = None;
     let mut batch_wait = false;
     let mut toolchain = None;
@@ -2393,6 +2400,9 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
             }
             "job_mode" => {
                 job_mode = value == "1" || value.eq_ignore_ascii_case("true");
+            }
+            "cores_default" => {
+                cores_default = value == "1" || value.eq_ignore_ascii_case("true");
             }
             // Repeatable `&require_tool=NAME`. Duplicates are collapsed; the
             // gate itself is order-independent, and an empty value is dropped
@@ -2503,6 +2513,9 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
         local_wrapper_id,
         dry_run,
         resume_queued,
+        // Only a job's estimate may be a default; a compilation keeps its
+        // existing refusal on an undersized pin (rch#35).
+        default_job_cores: cores_default && job_mode,
     })
 }
 
@@ -3093,9 +3106,86 @@ fn queue_selection_digest(
     Ok(digest.finalize().into())
 }
 
+/// The core count to select with for a job whose estimate is only the
+/// client's configured default, or `None` to keep the request's own count.
+///
+/// `rch exec --job` sizes a job from a Cargo job count in the job's own argv,
+/// and otherwise from the dispatcher's `build_slots` default: a script's
+/// payload is never read (1baf41db). Selection refuses an explicitly requested
+/// worker whose total slots are below the estimate (an undersized pin stays
+/// terminal), so a default of 4 made `--job --worker W` unrunnable on every
+/// 2-3 slot W, with advice to "pass -j 3" that a job cannot follow
+/// (bd-8csrs). A default says nothing about the job, so cap it at the largest
+/// requested worker's current capacity. The job then reserves that whole
+/// worker, which never oversubscribes it, and the worker's `CARGO_BUILD_JOBS`
+/// follows the reservation. A count the job states (`cargo test -j 8`) is not
+/// a default and is never capped: that pin is still refused. Unpinned jobs
+/// keep selection's capacity-degraded path, which already admits a smaller
+/// worker with free slots.
+async fn fitted_default_job_cores(
+    pool: &crate::workers::WorkerPool,
+    request: &SelectionRequest,
+) -> Option<u32> {
+    if !request.job_mode || request.preferred_workers.is_empty() {
+        return None;
+    }
+    let mut largest = 0;
+    for id in &request.preferred_workers {
+        if let Some(worker) = pool.get(id).await {
+            largest = largest.max(worker.effective_total_slots().await);
+        }
+    }
+    // A requested worker derated to zero slots keeps its own refusal.
+    (largest > 0 && largest < request.estimated_cores).then_some(largest)
+}
+
+async fn fit_default_job_cores<'a>(
+    pool: &crate::workers::WorkerPool,
+    request: &'a SelectionRequest,
+    default_job_cores: bool,
+) -> std::borrow::Cow<'a, SelectionRequest> {
+    if !default_job_cores {
+        return std::borrow::Cow::Borrowed(request);
+    }
+    match fitted_default_job_cores(pool, request).await {
+        Some(estimated_cores) => std::borrow::Cow::Owned(SelectionRequest {
+            estimated_cores,
+            ..request.clone()
+        }),
+        None => std::borrow::Cow::Borrowed(request),
+    }
+}
+
+#[cfg(test)]
 async fn handle_select_worker_mode(
     ctx: &DaemonContext,
     request: SelectionRequest,
+    wait_for_worker: bool,
+    wait: impl Into<QueueWait>,
+    local_wrapper_id: Option<String>,
+    resume_queued: bool,
+) -> Result<SelectionResponse> {
+    handle_select_worker_request(
+        ctx,
+        request,
+        false,
+        wait_for_worker,
+        wait,
+        local_wrapper_id,
+        resume_queued,
+    )
+    .await
+}
+
+/// Select (or queue for) a worker. With `default_job_cores`, every selection
+/// attempt fits the job's default estimate to the requested workers as they
+/// are at that moment (`fit_default_job_cores`); the queue identity and its
+/// resume digest keep the count the client sent, so a restart that has not yet
+/// measured a worker's capacity cannot orphan a queued job.
+async fn handle_select_worker_request(
+    ctx: &DaemonContext,
+    request: SelectionRequest,
+    default_job_cores: bool,
     wait_for_worker: bool,
     wait: impl Into<QueueWait>,
     local_wrapper_id: Option<String>,
@@ -3183,11 +3273,15 @@ async fn handle_select_worker_mode(
     async fn attempt_select_and_reserve(
         ctx: &DaemonContext,
         request: &SelectionRequest,
+        default_job_cores: bool,
         local_wrapper_id: Option<String>,
         waiter: Option<&QueuedWaiterClaim>,
         queue_candidates: &mut std::collections::HashSet<String>,
     ) -> Result<SelectionResponse> {
         queue_candidates.clear();
+        // Selection, its diagnostics and the reservation all see the fitted
+        // count, so a busy fitted pin queues instead of being refused.
+        let request = &*fit_default_job_cores(&ctx.pool, request, default_job_cores).await;
         let requested_topology = ctx.worker_selector.source_topology_for(request);
         requested_topology.validate().map_err(anyhow::Error::msg)?;
         if request.isolated_source {
@@ -3579,6 +3673,7 @@ async fn handle_select_worker_mode(
         attempt_select_and_reserve(
             ctx,
             &request,
+            default_job_cores,
             local_wrapper_id.clone(),
             None,
             &mut queue_candidates,
@@ -3769,6 +3864,7 @@ async fn handle_select_worker_mode(
         let response = attempt_select_and_reserve(
             ctx,
             &request,
+            default_job_cores,
             local_wrapper_id.clone(),
             Some(&waiter),
             &mut queue_candidates,
@@ -9642,6 +9738,105 @@ mod tests {
             SelectionReason::NoAdmissibleWorkers(ref summary)
                 if summary.contains("insufficient_total_slots=1")
         ));
+    }
+
+    async fn select_over_socket(ctx: &DaemonContext, query: &str) -> SelectionResponse {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let (shutdown_tx, _) = tokio::sync::mpsc::channel(1);
+        let connection = tokio::spawn(handle_connection(server, ctx.clone(), shutdown_tx));
+        client
+            .write_all(format!("GET /select-worker?{query}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            client.read_to_string(&mut response),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        connection.await.unwrap().unwrap();
+        assert!(response.starts_with("HTTP/1.0 200"), "{response}");
+        serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+    }
+
+    /// bd-8csrs (2.1.39 canary, fmd): with the default `build_slots = 4`,
+    /// `rch exec --job --worker hz4 -- sh -c '...'` was refused because hz4
+    /// has 3 slots ("estimated at 4 core(s); pass -j 3"), and so was every
+    /// other worker in fmd's pool. A job whose estimate is only that default
+    /// (`cores_default=1`) now reserves the whole smaller worker it pinned. A
+    /// job without the marker (a stated count, or a client that predates it)
+    /// and a compilation keep the refusal.
+    #[tokio::test]
+    async fn pinned_job_with_a_default_estimate_reserves_the_whole_smaller_worker() {
+        let _guard = test_guard!();
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("small", 3)).await;
+        pool.add_worker(make_test_worker("big", 8)).await;
+        // A job carries a disk budget, so admission needs measured build disk.
+        set_test_build_disk(&pool, "small", 190.0).await;
+        set_test_build_disk(&pool, "big", 190.0).await;
+        let ctx = make_test_context(pool);
+        let small = ctx.pool.get(&WorkerId::new("small")).await.unwrap();
+        let job = "command=sh%20-c%20gate&cores=4&worker=small&runtime=none&job_mode=1";
+
+        for refused in [
+            format!("project=stated&{job}"),
+            "project=compile&command=cargo%20build&cores=4&worker=small&runtime=none&cores_default=1"
+                .to_string(),
+        ] {
+            let response = select_over_socket(&ctx, &refused).await;
+            assert!(response.worker.is_none(), "{refused}");
+            assert!(
+                matches!(
+                    response.reason,
+                    SelectionReason::NoAdmissibleWorkers(ref summary)
+                        if summary.contains("insufficient_total_slots=1")
+                ),
+                "{refused}: {:?}",
+                response.reason
+            );
+            let diagnostics = response.diagnostics.expect("refusal diagnostics");
+            assert_eq!(diagnostics.estimated_cores, 4, "{refused}");
+        }
+
+        let preview = select_over_socket(
+            &ctx,
+            &format!("project=preview&{job}&cores_default=1&dry_run=1"),
+        )
+        .await;
+        assert_eq!(preview.worker.expect("fitted preview").id.as_str(), "small");
+        assert_eq!(small.available_slots().await, 3);
+
+        let admitted =
+            select_over_socket(&ctx, &format!("project=defaulted&{job}&cores_default=1")).await;
+        let worker = admitted
+            .worker
+            .expect("defaulted job fits the pinned worker");
+        assert_eq!(worker.id.as_str(), "small");
+        assert_eq!(worker.reserved_slots, Some(3));
+        assert!(admitted.build_id.is_some());
+        assert_eq!(small.available_slots().await, 0);
+
+        // The fitted pin is now merely busy: it queues for the same worker
+        // instead of being refused as too small.
+        let busy = select_over_socket(&ctx, &format!("project=busy&{job}&cores_default=1")).await;
+        assert!(busy.worker.is_none());
+        assert_eq!(busy.reason, SelectionReason::AllWorkersBusy);
+        let release = small.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            release.release_slots(3).await;
+        });
+        let queued = select_over_socket(
+            &ctx,
+            &format!("project=queued&{job}&cores_default=1&wait=1&wait_timeout_secs=5"),
+        )
+        .await;
+        let worker = queued.worker.expect("queued fitted job gets its worker");
+        assert_eq!(worker.id.as_str(), "small");
+        assert_eq!(worker.reserved_slots, Some(3));
     }
 
     #[tokio::test]

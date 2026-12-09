@@ -3697,6 +3697,77 @@ fn exec_reports_its_classification_time_and_none_for_jobs() {
     );
 }
 
+/// bd-8csrs: with the default `build_slots`, a pinned `rch exec --job` was
+/// refused on every 2-3 slot worker, because a job's payload never sizes it
+/// (`sh -c 'cargo test -j 1'` is estimated at the default). The client now
+/// marks such a default `cores_default=1` so rchd can fit it to the pinned
+/// worker. A job that is itself a Cargo command stating `-j`, and every
+/// compilation, keep an unmarked count that rchd never fits.
+#[cfg(unix)]
+#[test]
+fn exec_marks_only_a_defaulted_job_estimate_as_fittable() {
+    fn selection(run: &FallbackGateRun) -> std::collections::BTreeMap<String, String> {
+        let request = run
+            .daemon_requests
+            .iter()
+            .find(|request| request.starts_with("GET /select-worker?"))
+            .unwrap_or_else(|| panic!("no selection: {:?}; {}", run.daemon_requests, run.stderr));
+        request
+            .split_once('?')
+            .unwrap()
+            .1
+            .split('&')
+            .map(|parameter| {
+                let (key, value) = parameter.split_once('=').unwrap();
+                (key.to_owned(), value.to_owned())
+            })
+            .collect()
+    }
+
+    let default = rch_common::CompilationConfig::default()
+        .build_slots
+        .to_string();
+    // The canary's payload shape. A script that is only a Cargo command is
+    // refused before selection (RCH-E301, shell-wrapped cargo).
+    let shell_job = [
+        "--job",
+        "--worker",
+        "small",
+        "--",
+        "sh",
+        "-c",
+        "mkdir -p out && cargo test -j 1 > out/test.txt 2>&1; echo rc=$? >> out/test.txt",
+    ];
+    let cargo_job = [
+        "--job", "--worker", "small", "--", "cargo", "test", "-j", "3",
+    ];
+    let compilation = ["--worker", "small", "--", "cargo", "build"];
+    for (args, cores, job, marked) in [
+        (&shell_job[..], default.as_str(), true, true),
+        (&cargo_job[..], "3", true, false),
+        (&compilation[..], default.as_str(), false, false),
+    ] {
+        let run = run_isolated_exec_with_socket(
+            "",
+            false,
+            true,
+            true,
+            args,
+            FallbackDaemonFixture::UnconfirmedSelection,
+        );
+        let query = selection(&run);
+        let context = format!("{args:?}: {query:?}");
+        assert_eq!(query.get("worker"), Some(&"small".to_owned()), "{context}");
+        assert_eq!(query.get("cores"), Some(&cores.to_owned()), "{context}");
+        assert_eq!(query.contains_key("job_mode"), job, "{context}");
+        assert_eq!(
+            query.get("cores_default").map(String::as_str),
+            marked.then_some("1"),
+            "{context}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn exec_allow_local_fallback_false_refuses_every_remote_failure_exit() {

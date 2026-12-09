@@ -2048,7 +2048,7 @@ async fn try_retry_on_bigger_worker(
     fault: &RetryableRemoteFault,
     socket_path: &str,
     project: &str,
-    estimated_cores: u32,
+    estimated_cores: impl Into<daemon_ipc::CoreRequest>,
     disk_headroom_gib: u32,
     remote_command: &str,
     toolchain: Option<&ToolchainInfo>,
@@ -2064,6 +2064,7 @@ async fn try_retry_on_bigger_worker(
     release_acknowledged: bool,
     reporter: &HookReporter,
 ) -> anyhow::Result<RetryWorkerSelection> {
+    let estimated_cores = estimated_cores.into();
     let Some(next_attempt) = budget.next_attempt(fault) else {
         return Ok(RetryWorkerSelection::Exhausted);
     };
@@ -5451,6 +5452,13 @@ pub async fn run_exec(
     // Estimate cores needed
     let estimated_cores =
         estimate_cores_for_command(classification.kind, &command, &config.compilation);
+    // Only a job sized by the configured default may be capped at a smaller
+    // explicitly requested worker; a stated job count never is (bd-8csrs).
+    let core_request = daemon_ipc::CoreRequest {
+        cores: estimated_cores,
+        job_default: classification.kind == Some(CompilationKind::Job)
+            && command_parsing::job_estimate_is_default(&command),
+    };
     // Detect toolchain — ONLY for Rust kinds.
     //
     // `detect_toolchain` returns the ambient rustup toolchain (e.g. from
@@ -5586,7 +5594,7 @@ pub async fn run_exec(
     let response = match query_daemon(
         &config.general.socket_path,
         &selection_project,
-        estimated_cores,
+        core_request,
         config.compilation.disk_headroom_gib,
         &remote_command,
         toolchain.as_ref(),
@@ -5657,7 +5665,7 @@ pub async fn run_exec(
                 match query_daemon(
                     &config.general.socket_path,
                     &selection_project,
-                    estimated_cores,
+                    core_request,
                     config.compilation.disk_headroom_gib,
                     &remote_command,
                     toolchain.as_ref(),
@@ -5786,7 +5794,7 @@ pub async fn run_exec(
         response = match query_daemon(
             &config.general.socket_path,
             &selection_project,
-            estimated_cores,
+            core_request,
             config.compilation.disk_headroom_gib,
             &remote_command,
             toolchain.as_ref(),
@@ -6242,7 +6250,7 @@ pub async fn run_exec(
                     daemon_ipc::query_daemon_cold(
                         &config.general.socket_path,
                         &selection_project,
-                        estimated_cores,
+                        core_request,
                         cold_gib.max(config.compilation.disk_headroom_gib),
                         &remote_command,
                         toolchain.as_ref(),
@@ -6879,7 +6887,7 @@ pub async fn run_exec(
             &fault,
             &config.general.socket_path,
             &selection_project,
-            estimated_cores,
+            core_request,
             config.compilation.disk_headroom_gib,
             &remote_command,
             toolchain.as_ref(),

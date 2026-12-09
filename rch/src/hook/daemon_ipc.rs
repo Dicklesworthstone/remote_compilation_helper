@@ -399,6 +399,28 @@ enum SelectionQueryIntent {
     Preview,
 }
 
+/// The core count a selection asks the daemon to reserve.
+///
+/// `job_default` marks a job estimate that is only the configured
+/// `build_slots` default ([`super::command_parsing::job_estimate_is_default`]).
+/// It is sent as `cores_default=1`, which lets rchd cap the default at an
+/// explicitly requested worker's size instead of refusing that worker
+/// (bd-8csrs). A plain count, and every non-job request, is never capped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CoreRequest {
+    pub(crate) cores: u32,
+    pub(crate) job_default: bool,
+}
+
+impl From<u32> for CoreRequest {
+    fn from(cores: u32) -> Self {
+        Self {
+            cores,
+            job_default: false,
+        }
+    }
+}
+
 /// A measured classification time as the `classification_us` a selection
 /// reports: microseconds rounded up, so a measurement is never 0. Releases
 /// before bd-bjk4l sent `classification_us=0` with every selection without
@@ -418,7 +440,7 @@ pub(crate) fn reported_classification_us(elapsed: Duration) -> u64 {
 pub(crate) async fn query_daemon(
     socket_path: &str,
     project: &str,
-    cores: u32,
+    cores: impl Into<CoreRequest>,
     disk_headroom_gib: u32,
     command: &str,
     toolchain: Option<&ToolchainInfo>,
@@ -464,7 +486,7 @@ pub(crate) async fn query_daemon(
 pub(crate) async fn query_daemon_cold(
     socket_path: &str,
     project: &str,
-    cores: u32,
+    cores: impl Into<CoreRequest>,
     disk_headroom_gib: u32,
     command: &str,
     toolchain: Option<&ToolchainInfo>,
@@ -580,7 +602,7 @@ pub(crate) async fn query_admission_preview(
 async fn query_daemon_with_mode(
     socket_path: &str,
     project: &str,
-    cores: u32,
+    cores: impl Into<CoreRequest>,
     disk_headroom_gib: u32,
     command: &str,
     toolchain: Option<&ToolchainInfo>,
@@ -597,6 +619,10 @@ async fn query_daemon_with_mode(
     source_topology: Option<&rch_common::SourceTopology>,
     isolated_source: bool,
 ) -> anyhow::Result<SelectionResponse> {
+    let CoreRequest {
+        cores,
+        job_default: cores_job_default,
+    } = cores.into();
     let dry_run = intent == SelectionQueryIntent::Preview;
     if let Some(topology) = source_topology {
         topology
@@ -722,6 +748,10 @@ async fn query_daemon_with_mode(
     // Job-mode admissions (bd-g7rpy) may queue on active-project exclusion.
     if job_mode {
         query.push_str("&job_mode=1");
+        // Older daemons ignore the key and keep refusing an undersized pin.
+        if cores_job_default {
+            query.push_str("&cores_default=1");
+        }
     }
 
     // Verified named-tool requirements are valid for compilation and jobs.
@@ -2283,6 +2313,114 @@ mod bounded_ipc_tests {
                 "{request}"
             );
             assert_eq!(request.contains("&dry_run=1"), index >= 4, "{request}");
+        }
+    }
+
+    /// bd-8csrs: only a job whose estimate is the configured default asks
+    /// rchd to fit it to the requested worker, on first admission and on the
+    /// cold retry that pins the same worker. A stated count, a plain count
+    /// and a compilation never do.
+    #[tokio::test]
+    async fn only_a_default_job_estimate_is_sent_as_fittable() {
+        let root = rch_common::testing::short_socket_dir();
+        let path = root.path().join("job-default-cores.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let default_job = CoreRequest {
+            cores: 4,
+            job_default: true,
+        };
+        let stated_job = CoreRequest {
+            cores: 4,
+            job_default: false,
+        };
+        // (cores, job_mode, cold retry, marked)
+        let cases = [
+            (default_job, true, false, true),
+            (default_job, true, true, true),
+            (stated_job, true, false, false),
+            (CoreRequest::from(4), true, false, false),
+            (default_job, false, false, false),
+        ];
+        let server = async {
+            let mut observed = Vec::new();
+            for _ in 0..cases.len() {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (reader, mut writer) = stream.into_split();
+                let mut request = String::new();
+                BufReader::new(reader)
+                    .read_line(&mut request)
+                    .await
+                    .unwrap();
+                observed.push(request);
+                writer
+                    .write_all(b"HTTP/1.1 200 OK\r\n\r\n{\"worker\":null,\"reason\":\"no_workers_configured\"}")
+                    .await
+                    .unwrap();
+            }
+            observed
+        };
+        let pin = [WorkerId::new("small")];
+        let client = async {
+            for (cores, job_mode, cold, _) in cases {
+                let response = if cold {
+                    query_daemon_cold(
+                        path.to_str().unwrap(),
+                        "project",
+                        cores,
+                        0,
+                        "sh -c 'cargo test -j 1'",
+                        None,
+                        RequiredRuntime::None,
+                        CommandPriority::Normal,
+                        None,
+                        None,
+                        None,
+                        false,
+                        &pin,
+                        job_mode,
+                        &[],
+                        None,
+                        false,
+                    )
+                    .await
+                } else {
+                    query_daemon(
+                        path.to_str().unwrap(),
+                        "project",
+                        cores,
+                        0,
+                        "sh -c 'cargo test -j 1'",
+                        None,
+                        RequiredRuntime::None,
+                        CommandPriority::Normal,
+                        None,
+                        None,
+                        None,
+                        false,
+                        &pin,
+                        job_mode,
+                        &[],
+                        None,
+                        false,
+                    )
+                    .await
+                };
+                assert_eq!(
+                    response.unwrap().reason,
+                    SelectionReason::NoWorkersConfigured
+                );
+            }
+        };
+        let (observed, ()) = timeout(Duration::from_secs(3), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .unwrap();
+        for (request, (_, job_mode, _, marked)) in observed.iter().zip(cases) {
+            assert!(request.contains("&cores=4&"), "{request}");
+            assert!(request.contains("&worker=small"), "{request}");
+            assert_eq!(request.contains("&job_mode=1"), job_mode, "{request}");
+            assert_eq!(request.contains("&cores_default=1"), marked, "{request}");
         }
     }
 

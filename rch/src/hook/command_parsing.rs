@@ -1113,6 +1113,28 @@ pub(crate) fn estimate_cores_for_command(
     }
 }
 
+/// Whether `rch exec --job`'s core estimate is only the configured
+/// `build_slots` default rather than a job count the job states itself.
+///
+/// [`estimate_cores_for_command`] sizes a job from a Cargo job count in the
+/// job's own Cargo argv (`rch exec --job -- cargo test -j 3`) and otherwise from
+/// the default: a script or shell payload is never read, so `sh -c 'cargo test
+/// -j 1'` is sized at the default. rchd may cap only a default at the size of
+/// an explicitly requested worker (bd-8csrs). Any Cargo job control counts as
+/// stated, including one rch cannot resolve (`-j -1`, `CARGO_BUILD_JOBS=bad`,
+/// `env -u CARGO_BUILD_JOBS`): it overrides the `CARGO_BUILD_JOBS` the worker
+/// derives from the reservation, so fitting it could oversubscribe the worker.
+pub(crate) fn job_estimate_is_default(command: &str) -> bool {
+    let Some((tokens, cargo_index, inline_jobs)) = cargo_scheduling_tokens(command) else {
+        return true;
+    };
+    inline_jobs.is_none()
+        && !tokens[..cargo_index]
+            .iter()
+            .any(|word| word.contains("CARGO_BUILD_JOBS"))
+        && cargo_jobs_from_args(&tokens[cargo_index + 1..]) == Some(None)
+}
+
 // --- Preferred-worker env selection (moved verbatim from hook.rs, bd-86oa1) ---
 
 const RCH_WORKER_ENV: &str = "RCH_WORKER";

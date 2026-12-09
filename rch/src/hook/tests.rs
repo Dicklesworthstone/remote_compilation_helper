@@ -17,7 +17,7 @@ use super::cargo_target_dir::{
 };
 use super::command_parsing::{
     cargo_custom_profile_output_dir, has_exact_flag, has_ignored_only_flag,
-    is_filtered_test_command, parse_jobs_flag, parse_test_threads,
+    is_filtered_test_command, job_estimate_is_default, parse_jobs_flag, parse_test_threads,
 };
 use super::daemon_ipc::{
     DEFAULT_DAEMON_RESPONSE_TIMEOUT_SECS, DEFAULT_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS,
@@ -4398,6 +4398,47 @@ fn cargo_reservations_ignore_payload_controls_and_track_effective_build_jobs() {
         assert_eq!(
             estimate_cores_for_command(Some(kind), command, &config),
             expected,
+            "{command}"
+        );
+    }
+}
+
+/// bd-8csrs: a job is sized by a Cargo job count in its own Cargo argv, and
+/// otherwise by the configured default. rchd may cap only that default at a
+/// smaller requested worker, so every stated control must read as stated,
+/// including one rch cannot resolve: Cargo still obeys it.
+#[test]
+fn job_estimate_is_default_only_when_the_job_states_no_cargo_job_count() {
+    let config = rch_common::CompilationConfig {
+        build_slots: 4,
+        test_slots: 8,
+        check_slots: 2,
+        ..Default::default()
+    };
+    for (command, defaulted, estimate) in [
+        // The 2.1.39 canary command: a shell payload's -j is never read.
+        (
+            "sh -c 'mkdir -p out && cargo test -j 1 > out/test.txt 2>&1'",
+            true,
+            4,
+        ),
+        ("./scripts/gate.sh -j 2", true, 4),
+        ("cargo test", true, 4),
+        ("cargo run -- -j 8", true, 4),
+        ("cargo test -- --test-threads 2", true, 4),
+        ("cargo test -j 3", false, 3),
+        ("cargo test --jobs=8", false, 8),
+        ("CARGO_BUILD_JOBS=2 cargo test", false, 2),
+        ("env CARGO_BUILD_JOBS=6 cargo build", false, 6),
+        ("cargo build -j -1", false, 4),
+        ("cargo build --jobs default", false, 4),
+        ("CARGO_BUILD_JOBS=bad cargo build", false, 4),
+        ("env -u CARGO_BUILD_JOBS cargo build", false, 4),
+    ] {
+        assert_eq!(job_estimate_is_default(command), defaulted, "{command}");
+        assert_eq!(
+            estimate_cores_for_command(Some(CompilationKind::Job), command, &config),
+            estimate,
             "{command}"
         );
     }
