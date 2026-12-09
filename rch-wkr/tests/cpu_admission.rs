@@ -5,9 +5,9 @@
 //! The workers share a registry private to this test (a debug-build
 //! injection), not the UID-wide `/var/tmp/rch-build-disk-<uid>`. On a fleet
 //! worker that ledger always holds live jobs of the same user, the build that
-//! runs this test among them, and an unknown-concurrency (legacy) owner counts
-//! as the whole pool (4a664536), so a whole-pool request there can never be
-//! admitted while the test runs.
+//! runs this test among them, and an unknown-concurrency (legacy) owner is
+//! charged up to eight slots (`LEGACY_CPU_SLOTS`), so a whole-pool request
+//! there can never be admitted while the test runs.
 
 #![cfg(unix)]
 

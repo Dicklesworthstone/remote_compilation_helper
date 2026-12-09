@@ -1368,7 +1368,9 @@ worker before starting the command. Independent dispatchers using the same SSH
 user share one locked process ledger across all staging and output filesystems.
 Admission uses the worker's available parallelism and the smallest capacity
 recorded by its active reservations. A live legacy reservation without slot
-metadata consumes the whole capacity for this check. Dead reservations become
+metadata (from a 2.1.36 or 2.1.37 dispatcher) is charged eight slots, the old
+clients' default `CARGO_BUILD_JOBS` ceiling, or the whole capacity on a smaller
+worker. Dead reservations become
 reusable only after a complete process census; live descendants keep their
 slots even after their original leader exits.
 

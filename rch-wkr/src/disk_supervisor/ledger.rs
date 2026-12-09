@@ -597,6 +597,32 @@ fn fits(records: &[Entry], reservation: &Reservation, free: &Samples) -> bool {
         })
 }
 
+/// CPU slots charged to a live ledger entry without CPU fields, capped at the
+/// pool. Such entries come from 2.1.36/2.1.37 dispatchers, whose Python disk
+/// monitor writes this same per-UID ledger but predates CPU admission
+/// (`v2.1.37:rch-common/build_disk_monitor.py:454-548`; 4a664536, first in
+/// v2.1.38).
+///
+/// Those clients' default `compilation.remote_build_jobs = "auto"`
+/// (`v2.1.37:rch-common/src/types.rs:3088-3096`) exports
+/// `CARGO_BUILD_JOBS = clamp(MemTotal_GiB / 8, 2, min(nproc, 8))`, capped by
+/// `REMOTE_BUILD_JOBS_AUTO_MAX = 8` (`v2.1.37:rch/src/transfer.rs:1871`,
+/// `:1893-1921`; identical in v2.1.36). Eight is a default, not a bound. The
+/// fragment yields to a `CARGO_BUILD_JOBS` already in the worker session
+/// (`/etc/environment`) or the command, to `-j`, and to a project's
+/// `[build] jobs`. `off` or a fixed count above eight lifts it, and it exports
+/// nothing when the worker's cores or memory cannot be read. The worker sees
+/// none of that in an old entry.
+///
+/// Charging the whole pool covered those cases, but one live old build then
+/// refused every new build on its worker (exit 120 for upgraded dispatchers
+/// throughout a mixed-version roll). Eight charges an old build like the
+/// largest default build, the same ceiling current clients apply to their own
+/// `auto` builds. An old build that overrides it can still oversubscribe its
+/// worker, as every build could under 2.1.37, which had no CPU admission. The
+/// charge does nothing once no old dispatcher remains.
+const LEGACY_CPU_SLOTS: u32 = 8;
+
 fn cpu_admission(records: &[Entry], reservation: &Reservation) -> Option<CpuRefusal> {
     let cpu = reservation.cpu?;
     // A lower worker observation remains binding while its owners live. Disk
@@ -605,11 +631,13 @@ fn cpu_admission(records: &[Entry], reservation: &Reservation) -> Option<CpuRefu
         .iter()
         .filter_map(|entry| entry.cpu_capacity)
         .fold(cpu.capacity, u32::min);
+    // Legacy owners have unknown concurrency, not zero concurrency: charge the
+    // old default ceiling, never more than the pool. Only the existing complete
+    // process census may prove they no longer count.
+    let legacy = LEGACY_CPU_SLOTS.min(capacity);
     let reserved = records
         .iter()
-        // Legacy owners have unknown concurrency, not zero concurrency. Only
-        // the existing complete process census may prove they no longer count.
-        .map(|entry| u64::from(entry.cpu_slots.unwrap_or(capacity)))
+        .map(|entry| u64::from(entry.cpu_slots.unwrap_or(legacy)))
         .sum();
     Some(CpuRefusal {
         requested_slots: cpu.slots,
@@ -1162,6 +1190,138 @@ mod tests {
                 assert_eq!(fixture.bytes(), before);
             }
         }
+    }
+
+    /// An entry as a 2.1.36/2.1.37 dispatcher's Python monitor writes it: no
+    /// CPU fields.
+    fn legacy_entry(group: u64) -> Entry {
+        let mut entry = Entry::from(&request(GIB, 0, &[2]));
+        entry.group = group;
+        assert_eq!((entry.cpu_slots, entry.cpu_capacity), (None, None));
+        entry
+    }
+
+    #[test]
+    fn a_live_legacy_entry_is_charged_the_old_default_job_ceiling_not_the_pool() {
+        // 2.1.37's default `CARGO_BUILD_JOBS` ceiling is 8, so a 64- or 10-slot
+        // worker keeps its remaining slots for new builds beside one old build.
+        for (capacity, remaining) in [(64, 56), (10, 2)] {
+            let fixture = Fixture::new();
+            let before = fixture.write_entries(vec![legacy_entry(600)]);
+            let failure = fixture
+                .registry
+                .admit_with(
+                    &cpu_request(remaining + 1, capacity, &[1]),
+                    &mut || Ok((BTreeMap::from([(1, 20 * GIB)]), Instant::now())),
+                    &mut || Ok(()),
+                    |_| Ok(census(&[500, 600])),
+                )
+                .err()
+                .unwrap();
+            assert_eq!(failure.reason, "capacity_busy");
+            let cpu = failure.cpu.unwrap();
+            assert_eq!(cpu.capacity_slots, capacity);
+            assert_eq!(cpu.reserved_slots, 8);
+            assert_eq!(cpu.requested_slots, remaining + 1);
+            assert_eq!(fixture.bytes(), before, "refusal must not publish");
+
+            fixture
+                .registry
+                .admit_with(
+                    &cpu_request(remaining, capacity, &[1]),
+                    &mut || Ok((BTreeMap::from([(1, 20 * GIB)]), Instant::now())),
+                    &mut || Ok(()),
+                    |_| panic!("capacity minus the legacy charge fits without a census"),
+                )
+                .unwrap();
+            let (entries, _) = fixture.registry.read().unwrap();
+            assert_eq!(entries.len(), 2);
+            assert_eq!((entries[0].group, entries[0].cpu_slots), (600, None));
+            assert_eq!(entries[1].cpu_slots, Some(remaining));
+            assert_eq!(entries[1].cpu_capacity, Some(capacity));
+        }
+    }
+
+    #[test]
+    fn legacy_charges_add_up_and_only_the_census_retires_them() {
+        let fixture = Fixture::new();
+        let before = fixture.write_entries(vec![legacy_entry(600), legacy_entry(700)]);
+        // Two old builds on a 10-slot worker are charged 16: nothing fits.
+        let failure = fixture
+            .registry
+            .admit_with(
+                &cpu_request(1, 10, &[1]),
+                &mut || Ok((BTreeMap::from([(1, 20 * GIB)]), Instant::now())),
+                &mut || Ok(()),
+                |_| Ok(census(&[500, 600, 700])),
+            )
+            .err()
+            .unwrap();
+        assert_eq!(failure.reason, "capacity_busy");
+        let cpu = failure.cpu.unwrap();
+        assert_eq!(cpu.capacity_slots, 10);
+        assert_eq!(cpu.reserved_slots, 16);
+        assert_eq!(fixture.bytes(), before, "refusal must not publish");
+
+        // Once the census proves one dead, the other's charge leaves 2 slots.
+        fixture
+            .registry
+            .admit_with(
+                &cpu_request(2, 10, &[1]),
+                &mut || Ok((BTreeMap::from([(1, 20 * GIB)]), Instant::now())),
+                &mut || Ok(()),
+                |_| Ok(census(&[500, 600])),
+            )
+            .unwrap();
+        let (entries, _) = fixture.registry.read().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!((entries[0].group, entries[0].cpu_slots), (600, None));
+        assert_eq!(entries[1].cpu_slots, Some(2));
+    }
+
+    #[test]
+    fn new_format_entries_are_charged_their_exact_grant_beside_legacy_ones() {
+        let fixture = Fixture::new();
+        // An exact grant above the legacy charge is not clamped to it.
+        let mut granted = Entry::from(&cpu_request(12, 64, &[2]));
+        granted.group = 700;
+        let mut small = Entry::from(&cpu_request(3, 64, &[2]));
+        small.group = 800;
+        let before = fixture.write_entries(vec![legacy_entry(600), granted, small]);
+        // 8 (legacy) + 12 + 3 = 23 of 64 reserved.
+        let failure = fixture
+            .registry
+            .admit_with(
+                &cpu_request(42, 64, &[1]),
+                &mut || Ok((BTreeMap::from([(1, 20 * GIB)]), Instant::now())),
+                &mut || Ok(()),
+                |_| Ok(census(&[500, 600, 700, 800])),
+            )
+            .err()
+            .unwrap();
+        assert_eq!(failure.reason, "capacity_busy");
+        let cpu = failure.cpu.unwrap();
+        assert_eq!(cpu.capacity_slots, 64);
+        assert_eq!(cpu.reserved_slots, 23);
+        assert_eq!(fixture.bytes(), before, "refusal must not publish");
+
+        fixture
+            .registry
+            .admit_with(
+                &cpu_request(41, 64, &[1]),
+                &mut || Ok((BTreeMap::from([(1, 20 * GIB)]), Instant::now())),
+                &mut || Ok(()),
+                |_| panic!("the exact remainder fits without a census"),
+            )
+            .unwrap();
+        let (entries, _) = fixture.registry.read().unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.cpu_slots)
+                .collect::<Vec<_>>(),
+            [None, Some(12), Some(3), Some(41)]
+        );
     }
 
     #[test]
