@@ -274,8 +274,8 @@ These address problems seen on the fleet since the 2.1.36 rollout. None of the f
 
 ### Fixed before release
 
-The release gate found two regressions in code that is new since 2.1.37, which no published version had, and a
-deadline gap that 2.1.37 also has. All three are fixed here.
+The release gate found four regressions in code that is new since 2.1.37, which no published version had, and a
+deadline gap that 2.1.37 also has. All five are fixed here.
 
 - **Publications work under umask 002** (`bd-03vwh`). 2.1.38 writes each publication journal next to its job lease and
   refuses a directory that group or others can write
@@ -307,6 +307,27 @@ deadline gap that 2.1.37 also has. All three are fixed here.
   nested children ran past the deadline. rch now prefers `gnutimeout`, then `gtimeout`, then `timeout` on this path, the
   order its group timeout already used. A host with only uutils `timeout` still kills just the direct child
   ([`8d4cdab8`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/8d4cdab8af7c774a5c22fffc87f4f04668ea8be3)).
+- **A job's own SIGILL no longer takes its worker out of placement** (`bd-qlxhh`). Since
+  [`97e2c90d`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/97e2c90db839b69e022f6c5799c0d42159ded4c1) a remote SIGILL is
+  reported to `rchd` as a possible worker runtime fault, which puts the worker under a recovery obligation until a
+  probe passes. That report also went out for `rch exec --job`, so a job whose own program crashed with SIGILL kept the
+  worker from taking builds, against the rule that a job's crash never quarantines its worker. Jobs no longer send it;
+  builds still do
+  ([`686d069d`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/686d069d298f744d0f996c7981810170dbd83a18)).
+- **A capability refresh during a toolchain preflight re-runs the preflight instead of refusing the worker**
+  (`bd-i9x3f`). Every successful health probe publishes the worker's capabilities, and a publication cancels any
+  toolchain preflight in flight, so a stale result is never trusted. The selection that ran that preflight then
+  refused the worker as a preflight failure (`all_workers_failed_preflight`), so on a slow host a toolchain-pinned
+  build could fall back locally or exit 103 although the worker was healthy. A superseded preflight now re-runs against
+  the new capabilities, at most three attempts within the selection's original deadline; real preflight failures,
+  lifecycle changes and timeouts still refuse at once
+  ([`96659d58`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/96659d58f909ca88edc79bc59adbf93ebd8d93a9)).
+- **Windows uploads refuse names that would collide on NTFS** (`bd-qorrj`). The whole Windows source selection is
+  checked before anything is hashed or sent: Win32 device names, names that differ only in ASCII case, trailing dots or
+  spaces, duplicate members and file/link parent collisions are refused, and rsync's filename escapes are decoded once
+  so Unicode names bind the real source bytes
+  ([`5359e880`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/5359e8801e249e5a1f4091509871c514c0f6d90b)).
+  It has not yet run against a live Windows worker.
 
 ### More builds run remotely and return complete outputs
 
@@ -412,8 +433,6 @@ part of the release archives
 - `bd-rqyhi`: failed-exit and pre-receipt job leases are still kept forever; only successful ones are reaped.
 - `bd-styed`: an unconfirmable cancel of a finished build can quarantine its worker for up to 6 hours;
   `rch jobs recover` reconciles it at once.
-- `bd-qorrj`: Windows uploads do not check Windows path rules, so a tree with both `src/File.rs` and `src/file.rs`
-  collides silently on NTFS.
 - `bd-0m1np`: the clean-overlay Git archive cache is still bypassed when a parent of the worker's source pool is owned
   by another user or is group-writable without the sticky bit (`/data` on root logins, `/data/tmp/rch` at 0775). Jobs
   on those workers upload the full archive every time; results are unaffected.
