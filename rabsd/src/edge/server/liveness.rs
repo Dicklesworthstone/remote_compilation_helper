@@ -485,6 +485,8 @@ mod tests {
         on_drop: Box<dyn Fn() + Send + Sync>,
     }
 
+    // Not Waker::noop(): these tests observe the waker's destruction through Drop.
+    #[allow(clippy::manual_noop_waker)]
     impl Wake for DropWake {
         fn wake(self: Arc<Self>) {}
     }
@@ -574,7 +576,10 @@ mod tests {
         assert!(task.poll(&mut Context::from_waker(&waker)).is_pending());
         drop(waker); // Only Completion retains the original executor handle.
         let replacement = Waker::from(Arc::new(ThreadWake(std::thread::current())));
-        assert!(task.poll(&mut Context::from_waker(&replacement)).is_pending());
+        assert!(
+            task.poll(&mut Context::from_waker(&replacement))
+                .is_pending()
+        );
         // Always release the real worker before asserting, including on the
         // regression path, so its owned join cannot hide a failed assertion.
         release.send(23).unwrap();

@@ -2596,7 +2596,7 @@ mod tests {
         let alias = paths[0].with_file_name("libunreadable-alias.rmeta");
         std::fs::hard_link(&paths[0], &alias).unwrap();
         let digest = digest_stable(&paths[0]).unwrap().1;
-        std::fs::set_permissions(&paths[0], std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(&paths[0], std::fs::Permissions::from_mode(0o000)).unwrap();
         if std::fs::File::open(&alias).is_ok() {
             // Root/CAP_DAC_OVERRIDE can bypass this ordinary DAC denial.
             eprintln!("unreadable alias check requires an unprivileged test user");

@@ -349,10 +349,8 @@ impl Fixture {
             DurabilityPolicy::FULL,
         )
         .unwrap();
-        let (
-            PutOutcome::Stored { path: primary }
-            | PutOutcome::IdempotentDuplicate { path: primary }
-        ) = outcome;
+        let (PutOutcome::Stored { path: primary }
+        | PutOutcome::IdempotentDuplicate { path: primary }) = outcome;
         for (location, encoding, _) in locations {
             if encoding != RAW_PROFILE_V1 {
                 store
@@ -749,9 +747,7 @@ fn transcript_store_read_failure_revokes_preview_without_destination_writes() {
 
 #[test]
 fn live_capture_packs_small_metadata_reuses_it_and_replays_exactly() {
-    if run_with_fixed_sampling(
-        "live_capture_packs_small_metadata_reuses_it_and_replays_exactly",
-    ) {
+    if run_with_fixed_sampling("live_capture_packs_small_metadata_reuses_it_and_replays_exactly") {
         return;
     }
     let (fixture, report, transcript) = Fixture::replayable();

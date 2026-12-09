@@ -4780,8 +4780,11 @@ impl<E: SqlEngine> RabsMetadataStore for SqlMetadataStore<E> {
                 std::collections::BTreeMap::new();
             let mut members = Vec::new();
             for row in locations {
-                let [SqlValue::Text(object), SqlValue::Text(path), SqlValue::Text(encoding)] =
-                    row.as_slice()
+                let [
+                    SqlValue::Text(object),
+                    SqlValue::Text(path),
+                    SqlValue::Text(encoding),
+                ] = row.as_slice()
                 else {
                     return Err(StoreError::Corruption("GC location shape".into()));
                 };
@@ -4792,9 +4795,10 @@ impl<E: SqlEngine> RabsMetadataStore for SqlMetadataStore<E> {
                         .or_default()
                         .push(object.clone());
                 } else if encoding == crate::pack::PACK_PROFILE_V1 {
-                    let (backing, _) = crate::pack::parse_member_location(path).ok_or_else(|| {
-                        StoreError::Corruption("malformed pack member location".into())
-                    })?;
+                    let (backing, _) =
+                        crate::pack::parse_member_location(path).ok_or_else(|| {
+                            StoreError::Corruption("malformed pack member location".into())
+                        })?;
                     members.push((object.clone(), backing.to_owned()));
                 }
             }

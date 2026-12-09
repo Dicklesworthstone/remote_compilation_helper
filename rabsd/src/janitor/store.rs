@@ -874,12 +874,17 @@ mod tests {
             let packed = put_packed_members(
                 cas.layout(),
                 &mut *store,
-                &[(member.clone(), bytes.as_slice()), (other, companion.as_slice())],
+                &[
+                    (member.clone(), bytes.as_slice()),
+                    (other, companion.as_slice()),
+                ],
                 DurabilityPolicy::FULL,
             )
             .unwrap();
             store
-                .create_pin(81, &member, "restart", "result", None, None, true, "retained")
+                .create_pin(
+                    81, &member, "restart", "result", None, None, true, "retained",
+                )
                 .unwrap();
             let locations = store.object_locations(&member).unwrap();
             (packed, locations)

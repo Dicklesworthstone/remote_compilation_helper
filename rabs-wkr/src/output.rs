@@ -44,7 +44,10 @@ impl PreparedChunk {
     /// from the retained snapshot, including the valid empty range at EOF.
     pub fn read_frame(self, mut frame: serde_json::Value) -> io::Result<String> {
         if !frame.is_object() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "chunk routing must be an object"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "chunk routing must be an object",
+            ));
         }
         let bytes = read_range(&self.file, self.position, self.count)?;
         let next_offset = self.offset + bytes.len() as u64;
@@ -464,10 +467,11 @@ mod tests {
             .cycle()
             .take(2 * MAX_OUTPUT_CHUNK_BYTES + 37)
             .collect();
-        let mut stream =
-            CapturedStream::from_reader(bytes.as_slice(), bytes.len() as u64).unwrap();
+        let mut stream = CapturedStream::from_reader(bytes.as_slice(), bytes.len() as u64).unwrap();
         let first = stream.prepare_chunk(19, MAX_OUTPUT_CHUNK_BYTES).unwrap();
-        let second = stream.prepare_chunk(MAX_OUTPUT_CHUNK_BYTES as u64 + 7, 23).unwrap();
+        let second = stream
+            .prepare_chunk(MAX_OUTPUT_CHUNK_BYTES as u64 + 7, 23)
+            .unwrap();
         let empty = stream.prepare_chunk(bytes.len() as u64, 1).unwrap();
         // The original owner and all duplicate handles may share a cursor.
         stream.file.seek(SeekFrom::Start(113)).unwrap();
@@ -495,7 +499,10 @@ mod tests {
             assert_eq!(frame["next_offset"], offset + count);
             assert_eq!(frame["total_bytes"], bytes.len());
             assert_eq!(frame["eof"], offset + count == bytes.len());
-            assert_eq!(frame["data_hex"], rabs_protocol::raw_bytes::encode_hex(expected));
+            assert_eq!(
+                frame["data_hex"],
+                rabs_protocol::raw_bytes::encode_hex(expected)
+            );
             assert_eq!(frame["chunk_sha256"], crate::session::sha256_hex(expected));
             assert_eq!(frame["sha256"], crate::session::sha256_hex(&bytes));
             assert_eq!(frame["request_id"], 42);

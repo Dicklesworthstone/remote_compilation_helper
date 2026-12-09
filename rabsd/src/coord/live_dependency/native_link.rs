@@ -5115,7 +5115,7 @@ mod tests {
         // Bind child_prep.action_key to a parent build-script action key BEFORE child commits!
         let parent_key = compute("rabs.action-key.sha256.v1", b"parent-sys-build-script-v1");
         coord
-            .bind_native_children(&parent_key, &[child_prep.action_key.clone()])
+            .bind_native_children(&parent_key, std::slice::from_ref(&child_prep.action_key))
             .expect("bind native child to parent build script");
 
         // Prepare a valid parent offer and confirm `commit_offer` FAILS CLOSED

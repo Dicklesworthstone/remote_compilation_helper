@@ -643,7 +643,10 @@ mod tests {
         let packed = put_packed_members(
             &layout,
             &mut store,
-            &[(member.clone(), bytes.as_slice()), (companion, other.as_slice())],
+            &[
+                (member.clone(), bytes.as_slice()),
+                (companion, other.as_slice()),
+            ],
             DurabilityPolicy::FULL,
         )
         .unwrap();
@@ -702,7 +705,13 @@ mod tests {
         execute_gc(&mut store, &unpinned).unwrap();
         assert!(!store.object_located(&member).unwrap());
         assert!(!store.object_located(&backing).unwrap());
-        assert!(store.gc_snapshot(4).unwrap().storage_dependencies.is_empty());
+        assert!(
+            store
+                .gc_snapshot(4)
+                .unwrap()
+                .storage_dependencies
+                .is_empty()
+        );
     }
 
     #[test]
@@ -723,7 +732,10 @@ mod tests {
                     ProtectionReason::ActiveBuild
                 }
                 1 => {
-                    world.protections.materializations.insert(member_key.clone());
+                    world
+                        .protections
+                        .materializations
+                        .insert(member_key.clone());
                     ProtectionReason::Materialization
                 }
                 2 => {
@@ -744,7 +756,10 @@ mod tests {
                             PolicyClass::ProvisionalStaging,
                             ProtectionReason::AwaitingReconciliation,
                         ),
-                        6 => (PolicyClass::HotDependency, ProtectionReason::RetainedByPolicy),
+                        6 => (
+                            PolicyClass::HotDependency,
+                            ProtectionReason::RetainedByPolicy,
+                        ),
                         _ => (PolicyClass::Toolchain, ProtectionReason::RetainedByPolicy),
                     };
                     world.policies.insert(

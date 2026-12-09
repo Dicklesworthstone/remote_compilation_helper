@@ -451,9 +451,10 @@ impl NormalizedRustcInvocation {
             .str_seq(&self.lib_search)
             .str_seq(&self.native_libs)
             .opt_str(self.out_dir.as_deref());
-        if self.passthrough_options().any(|option| {
-            option.argument == option.name && passthrough_takes_value(option.name)
-        }) {
+        if self
+            .passthrough_options()
+            .any(|option| option.argument == option.name && passthrough_takes_value(option.name))
+        {
             // Old parsing could strip a flag-shaped operand into another
             // field, aliasing a different command with the remaining tokens.
             // Fence every split passthrough shape in all key lanes. This

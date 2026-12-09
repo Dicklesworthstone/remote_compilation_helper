@@ -254,7 +254,7 @@ mod tests {
     fn table(archive: &mut Vec<u8>, name: &str, bytes: &[u8]) {
         header(archive, name, bytes.len());
         archive.extend_from_slice(bytes);
-        if bytes.len() % 2 != 0 {
+        if !bytes.len().is_multiple_of(2) {
             archive.push(b'\n');
         }
     }

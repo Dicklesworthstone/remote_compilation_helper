@@ -5164,20 +5164,18 @@ mod tests {
                     // Second task on worker-1: wait for CoordinatorFrame::Cancel!
                     if let Ok(Some(WorkerReceivedCommand::DispatchAttempt { .. })) =
                         worker.next_command().await
-                    {
-                        if let Ok(Some(WorkerReceivedCommand::CancelAttempt {
+                        && let Ok(Some(WorkerReceivedCommand::CancelAttempt {
                             action_key_hex,
                             reason,
                             ..
                         })) = worker.next_command().await
-                        {
-                            assert_eq!(reason, "last-subscriber-cancelled");
-                            got_cancel.store(true, Ordering::SeqCst);
-                            worker
-                                .ack_cancelled(&action_key_hex)
-                                .await
-                                .expect("ack cancel");
-                        }
+                    {
+                        assert_eq!(reason, "last-subscriber-cancelled");
+                        got_cancel.store(true, Ordering::SeqCst);
+                        worker
+                            .ack_cancelled(&action_key_hex)
+                            .await
+                            .expect("ack cancel");
                     }
                     let _ = worker.shutdown().await;
                 });

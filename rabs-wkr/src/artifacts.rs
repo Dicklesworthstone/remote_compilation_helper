@@ -789,12 +789,7 @@ impl CapturedArtifacts {
 
     /// Retain exactly one captured extent for the session's blocking I/O task.
     /// Its descriptor stays valid independently of the bundle's ownership.
-    pub fn prepare_chunk(
-        &self,
-        name: &str,
-        offset: u64,
-        size: usize,
-    ) -> io::Result<PreparedChunk> {
+    pub fn prepare_chunk(&self, name: &str, offset: u64, size: usize) -> io::Result<PreparedChunk> {
         self.files
             .get(name)
             .ok_or_else(|| invalid("unknown artifact"))?
@@ -1068,10 +1063,13 @@ impl ArtifactTransferState {
             .prepare_chunk(name, offset, size)
             .map_err(|error| error.to_string())?;
         let (_, _, executable) = bundle.file_identity(name).ok_or("unknown artifact")?;
-        Ok((chunk, serde_json::json!({
-            "kind": "artifact-chunk", "request_id": identity.request_id, "name": name,
-            "executable": executable, "manifest_sha256": identity.manifest_sha256,
-        })))
+        Ok((
+            chunk,
+            serde_json::json!({
+                "kind": "artifact-chunk", "request_id": identity.request_id, "name": name,
+                "executable": executable, "manifest_sha256": identity.manifest_sha256,
+            }),
+        ))
     }
 
     /// Release only an exactly acknowledged bundle. The last ACK may be retried
@@ -1110,7 +1108,11 @@ mod tests {
     #[test]
     fn prepared_artifact_range_retains_only_its_original_extent_and_identity() {
         let prepared = PreparedArtifacts::new(plan(&["a.rlib", "z.rmeta"])).unwrap();
-        std::fs::write(prepared.backing().join("a.rlib"), b"earlier artifact extent").unwrap();
+        std::fs::write(
+            prepared.backing().join("a.rlib"),
+            b"earlier artifact extent",
+        )
+        .unwrap();
         std::fs::write(prepared.backing().join("z.rmeta"), b"metadata\0\xff").unwrap();
         let captured = prepared.capture(|| false).unwrap();
         let manifest = captured.manifest();
@@ -1128,15 +1130,25 @@ mod tests {
         });
         state.acknowledge(&ack).unwrap();
         assert!(!state.is_pending());
-        assert!(state.prepare_read_frame(&serde_json::json!({
-            "kind":"artifact-read", "request_id":42, "name":"z.rmeta",
-            "offset":0, "max_bytes":6
-        })).is_err());
+        assert!(
+            state
+                .prepare_read_frame(&serde_json::json!({
+                    "kind":"artifact-read", "request_id":42, "name":"z.rmeta",
+                    "offset":0, "max_bytes":6
+                }))
+                .is_err()
+        );
         let frame = range.read_frame(routing).unwrap();
         let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
         assert_eq!(frame["data_hex"], crate::source_transfer::hex(b"adata\0"));
-        assert_eq!(frame["sha256"], crate::session::sha256_hex(b"metadata\0\xff"));
-        assert_eq!(frame["chunk_sha256"], crate::session::sha256_hex(b"adata\0"));
+        assert_eq!(
+            frame["sha256"],
+            crate::session::sha256_hex(b"metadata\0\xff")
+        );
+        assert_eq!(
+            frame["chunk_sha256"],
+            crate::session::sha256_hex(b"adata\0")
+        );
         assert_eq!(frame["manifest_sha256"], manifest["manifest_sha256"]);
         assert_eq!(frame["name"], "z.rmeta");
         assert_eq!(frame["offset"], 3);

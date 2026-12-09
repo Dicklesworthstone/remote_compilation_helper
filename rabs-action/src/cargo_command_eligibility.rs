@@ -340,15 +340,28 @@ fn build_exports_artifacts(args: &[String]) -> bool {
 
         // A value-taking short option may follow a group of valueless flags.
         // Attached operands (e.g. -Ffoo) consume no further word.
-        let short = word.strip_prefix('-').map(|flags| {
-            flags.trim_start_matches(['q', 'v', 'r', 'n', 'l', 'h', 'V'])
-        });
+        let short = word
+            .strip_prefix('-')
+            .map(|flags| flags.trim_start_matches(['q', 'v', 'r', 'n', 'l', 'h', 'V']));
         if matches!(short, Some("m" | "p" | "F" | "j" | "Z" | "C"))
             || matches!(
                 word,
-                "--config" | "--manifest-path" | "--lockfile-path" | "--package" | "--exclude"
-                    | "--features" | "--target" | "--target-dir" | "--build-dir" | "--profile"
-                    | "--bin" | "--example" | "--test" | "--bench" | "--jobs" | "--color"
+                "--config"
+                    | "--manifest-path"
+                    | "--lockfile-path"
+                    | "--package"
+                    | "--exclude"
+                    | "--features"
+                    | "--target"
+                    | "--target-dir"
+                    | "--build-dir"
+                    | "--profile"
+                    | "--bin"
+                    | "--example"
+                    | "--test"
+                    | "--bench"
+                    | "--jobs"
+                    | "--color"
                     | "--message-format"
             )
         {
