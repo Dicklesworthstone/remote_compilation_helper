@@ -279,8 +279,7 @@ mod imp {
             Arc::new(AtomicBool::new(false)),
         )?;
 
-        let (receipt_read, receipt_write) =
-            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?;
+        let (receipt_read, receipt_write) = crate::pipe_cloexec(false)?;
         let inherited_receipt = rustix::io::fcntl_dupfd_cloexec(&receipt_write, 64)?;
         rustix::io::fcntl_setfd(&inherited_receipt, FdFlags::empty())?;
         // Only this known anonymous pipe is reopened by the monitor. Inherited

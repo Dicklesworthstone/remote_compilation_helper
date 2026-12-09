@@ -378,10 +378,11 @@ fn cleanup_pair_ignores_even_valid_cancellation_until_exact_explicit_release() {
 fn unread_diagnostics_cannot_delay_cancellation_lock_yield() {
     let fixture = Fixture::new();
     fixture.record("cancelled", "claim");
-    let (reader, writer) = rustix::pipe::pipe_with(
-        rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK,
-    )
-    .unwrap();
+    // std's pipe is close-on-exec on every Unix (rustix has no pipe_with on
+    // Apple targets); only the writer needs O_NONBLOCK while it is filled.
+    let (reader, writer) = std::io::pipe().unwrap();
+    let flags = rustix::fs::fcntl_getfl(&writer).unwrap();
+    rustix::fs::fcntl_setfl(&writer, flags | rustix::fs::OFlags::NONBLOCK).unwrap();
     let block = [b'x'; 4096];
     loop {
         match rustix::io::write(&writer, &block) {

@@ -497,6 +497,108 @@ pub(crate) fn native_worker_executable() -> std::io::Result<std::path::PathBuf> 
     }
 }
 
+/// An anonymous pipe `(read, write)` with `FD_CLOEXEC` on both ends and, when
+/// `nonblock` is set, `O_NONBLOCK` on both ends: exactly what
+/// `pipe2(O_CLOEXEC[ | O_NONBLOCK])` creates.
+///
+/// Targets with `pipe2` make that one atomic call (rustix's `pipe_with`).
+/// Apple targets have no `pipe2`, and rustix omits `pipe_with`/`PipeFlags`
+/// there, so they use `pipe_then_set_flags`: `pipe()`, then `fcntl` on each
+/// end. A failed step returns its error, and dropping the `OwnedFd`s closes
+/// both ends.
+///
+/// That fallback is not atomic: a child forked by another thread between
+/// `pipe()` and the `F_SETFD` calls inherits both descriptors across its exec.
+/// std's own macOS anonymous pipe (`std::sys::pipe::unix::pipe`, behind
+/// `std::io::pipe` and `Stdio::piped`) has the same window. No current caller
+/// is exposed to it: the control-capture observer, the disk-supervise guardian
+/// and the source-lock observer each create their pipes from the synchronous
+/// entry point, before the process has any other thread, and spawn their child
+/// afterwards on that same thread. A caller that runs while other threads may
+/// fork would have to accept that window on macOS.
+#[cfg(unix)]
+pub(crate) fn pipe_cloexec(
+    nonblock: bool,
+) -> rustix::io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let mut flags = rustix::pipe::PipeFlags::CLOEXEC;
+        if nonblock {
+            flags |= rustix::pipe::PipeFlags::NONBLOCK;
+        }
+        rustix::pipe::pipe_with(flags)
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        pipe_then_set_flags(nonblock)
+    }
+}
+
+/// The non-atomic `pipe()` + `fcntl` path of [`pipe_cloexec`]. Test builds
+/// compile it on every Unix target so Linux runs cover the path macOS ships.
+#[cfg(all(unix, any(target_vendor = "apple", test)))]
+fn pipe_then_set_flags(
+    nonblock: bool,
+) -> rustix::io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+    let (reader, writer) = rustix::pipe::pipe()?;
+    for end in [&reader, &writer] {
+        // A new descriptor has no descriptor flags; FD_CLOEXEC is the only one.
+        rustix::io::fcntl_setfd(end, rustix::io::FdFlags::CLOEXEC)?;
+        if nonblock {
+            let flags = rustix::fs::fcntl_getfl(end)?;
+            rustix::fs::fcntl_setfl(end, flags | rustix::fs::OFlags::NONBLOCK)?;
+        }
+    }
+    Ok((reader, writer))
+}
+
+#[cfg(all(test, unix))]
+mod pipe_cloexec_tests {
+    use super::{pipe_cloexec, pipe_then_set_flags};
+    use rustix::fs::OFlags;
+    use rustix::io::{Errno, FdFlags};
+    use std::os::fd::OwnedFd;
+
+    fn assert_pipe((reader, writer): (OwnedFd, OwnedFd), nonblock: bool) {
+        for end in [&reader, &writer] {
+            assert!(
+                rustix::io::fcntl_getfd(end)
+                    .unwrap()
+                    .contains(FdFlags::CLOEXEC),
+                "FD_CLOEXEC missing on {end:?}"
+            );
+            assert_eq!(
+                rustix::fs::fcntl_getfl(end)
+                    .unwrap()
+                    .contains(OFlags::NONBLOCK),
+                nonblock,
+                "O_NONBLOCK on {end:?}"
+            );
+        }
+        // Callers rely on the (read, write) order.
+        assert_eq!(rustix::io::write(&writer, b"x"), Ok(1));
+        let mut byte = [0_u8; 1];
+        assert_eq!(rustix::io::read(&reader, &mut byte[..]), Ok(1));
+        assert_eq!(byte, *b"x");
+        if nonblock {
+            // An empty nonblocking pipe refuses to wait for its writer.
+            assert_eq!(rustix::io::read(&reader, &mut byte[..]), Err(Errno::AGAIN));
+        }
+    }
+
+    #[test]
+    fn pipe_cloexec_sets_cloexec_on_both_ends() {
+        assert_pipe(pipe_cloexec(false).unwrap(), false);
+        assert_pipe(pipe_then_set_flags(false).unwrap(), false);
+    }
+
+    #[test]
+    fn pipe_cloexec_sets_nonblock_on_both_ends_when_asked() {
+        assert_pipe(pipe_cloexec(true).unwrap(), true);
+        assert_pipe(pipe_then_set_flags(true).unwrap(), true);
+    }
+}
+
 fn main() -> Result<()> {
     exit_quietly_when_stdout_reader_is_gone();
     let cli = Cli::parse();

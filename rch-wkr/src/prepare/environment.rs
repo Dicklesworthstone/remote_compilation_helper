@@ -1831,12 +1831,24 @@ mod tests {
         use std::os::unix::fs::symlink;
         let mut fixture = ConfigFixture::new();
         let fifo = fixture.project.join("configuration-fifo");
+        #[cfg(not(target_vendor = "apple"))]
         rustix::fs::mkfifoat(
             rustix::fs::CWD,
             &fifo,
             rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
         )
         .unwrap();
+        // rustix has no mkfifoat on Apple targets: make the same FIFO with the
+        // native utility.
+        #[cfg(target_vendor = "apple")]
+        assert!(
+            std::process::Command::new("/usr/bin/mkfifo")
+                .args(["-m", "600"])
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
         fixture.set("npm_config_userconfig", &fifo);
         assert!(
             fixture

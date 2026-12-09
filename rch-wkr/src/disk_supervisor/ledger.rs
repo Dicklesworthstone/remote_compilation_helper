@@ -1685,6 +1685,7 @@ mod tests {
                 match kind {
                     "symlink" => symlink(&victim, &path).unwrap(),
                     "hardlink" => fs::hard_link(&victim, &path).unwrap(),
+                    #[cfg(not(target_vendor = "apple"))]
                     "fifo" => rustix::fs::mknodat(
                         rustix::fs::CWD,
                         &path,
@@ -1693,6 +1694,17 @@ mod tests {
                         0,
                     )
                     .unwrap(),
+                    // rustix has no mknodat on Apple targets: make the same
+                    // FIFO with the native utility.
+                    #[cfg(target_vendor = "apple")]
+                    "fifo" => assert!(
+                        std::process::Command::new("/usr/bin/mkfifo")
+                            .args(["-m", "600"])
+                            .arg(&path)
+                            .status()
+                            .unwrap()
+                            .success()
+                    ),
                     _ => {
                         fs::write(&path, b"private protocol is unavailable").unwrap();
                         fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();

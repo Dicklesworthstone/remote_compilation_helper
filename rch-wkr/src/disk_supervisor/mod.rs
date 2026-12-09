@@ -463,12 +463,8 @@ mod unix {
         let group = own_group()?;
         let parent = rustix::process::getppid();
         let signals = SignalState::new()?;
-        let (progress_read, progress_write) = rustix::pipe::pipe_with(
-            rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK,
-        )?;
-        let (owner_read, owner_write) = rustix::pipe::pipe_with(
-            rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK,
-        )?;
+        let (progress_read, progress_write) = crate::pipe_cloexec(true)?;
+        let (owner_read, owner_write) = crate::pipe_cloexec(true)?;
         let inherited_progress = inherit(&progress_write)?;
         let inherited_owner = inherit(&owner_read)?;
         let mut child = Command::new(crate::native_worker_executable()?)

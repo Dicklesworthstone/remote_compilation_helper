@@ -372,7 +372,7 @@ fn capture(arguments: &[OsString]) -> std::io::Result<i32> {
     // closes only our private descriptors; inherited witnesses such as fd 8
     // retain their original open descriptions in the command. No process_group
     // or setsid call may move either process outside the enclosing timeout.
-    let (reader, writer) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?;
+    let (reader, writer) = crate::pipe_cloexec(false)?;
     let mut child = Command::new(program)
         .args(&arguments[2..])
         .stdin(Stdio::null())

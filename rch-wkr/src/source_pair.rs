@@ -662,6 +662,7 @@ mod unix {
                         .unwrap();
                     }
                     "directory" => std::fs::create_dir(&fixture.owner).unwrap(),
+                    #[cfg(not(target_vendor = "apple"))]
                     "fifo" => rustix::fs::mknodat(
                         CWD,
                         &fixture.owner,
@@ -670,6 +671,17 @@ mod unix {
                         0,
                     )
                     .unwrap(),
+                    // rustix has no mknodat on Apple targets: make the same
+                    // FIFO with the native utility.
+                    #[cfg(target_vendor = "apple")]
+                    "fifo" => assert!(
+                        std::process::Command::new("/usr/bin/mkfifo")
+                            .args(["-m", "600"])
+                            .arg(&fixture.owner)
+                            .status()
+                            .unwrap()
+                            .success()
+                    ),
                     _ => unreachable!(),
                 }
                 assert!(fixture.execute("claim", "aaa").is_err(), "{kind}");

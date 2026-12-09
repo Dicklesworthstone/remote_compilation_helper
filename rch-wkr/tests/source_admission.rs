@@ -3,13 +3,14 @@
 #![forbid(unsafe_code)]
 
 use std::fs::File;
+#[cfg(target_os = "linux")]
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use rustix::fs::{FlockOperation, Mode};
+use rustix::fs::FlockOperation;
 
 const WORKER: &str = env!("CARGO_BIN_EXE_rch-wkr");
 
@@ -257,14 +258,26 @@ fn unsafe_lock_entries_are_rejected_without_changing_their_inodes_or_backing() {
                     std::fs::hard_link(&backing, &fixture.lock).unwrap();
                 }
             }
+            #[cfg(not(target_vendor = "apple"))]
             "fifo" => rustix::fs::mknodat(
                 rustix::fs::CWD,
                 &fixture.lock,
                 rustix::fs::FileType::Fifo,
-                Mode::RUSR | Mode::WUSR,
+                rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
                 0,
             )
             .unwrap(),
+            // rustix has no mknodat on Apple targets: make the same FIFO with
+            // the native utility.
+            #[cfg(target_vendor = "apple")]
+            "fifo" => assert!(
+                Command::new("/usr/bin/mkfifo")
+                    .args(["-m", "600"])
+                    .arg(&fixture.lock)
+                    .status()
+                    .unwrap()
+                    .success()
+            ),
             _ => std::fs::create_dir(&fixture.lock).unwrap(),
         }
         let before = std::fs::symlink_metadata(&fixture.lock).unwrap();

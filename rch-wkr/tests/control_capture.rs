@@ -1415,7 +1415,7 @@ fn refused_operations_do_not_wait_for_inherited_diagnostic_pipe_capacity() {
                 .arg(&release);
             command
         };
-        let (reader, writer) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).unwrap();
+        let (mut reader, writer) = std::io::pipe().unwrap();
         let original_flags = rustix::fs::fcntl_getfl(&writer).unwrap();
         rustix::fs::fcntl_setfl(&writer, original_flags | rustix::fs::OFlags::NONBLOCK).unwrap();
         let mut filled = 0;
@@ -1473,9 +1473,7 @@ fn refused_operations_do_not_wait_for_inherited_diagnostic_pipe_capacity() {
         );
         drop(writer);
         let mut preserved = Vec::new();
-        std::fs::File::from(reader)
-            .read_to_end(&mut preserved)
-            .unwrap();
+        reader.read_to_end(&mut preserved).unwrap();
         assert_eq!(preserved, vec![b'x'; filled]);
     }
 }
