@@ -552,11 +552,21 @@ mod source_topology_cli {
                         panic!("unexpected fixture request {route}");
                     };
                     drop(state);
-                    write!(
+                    // The request is already recorded. Like rchd, tolerate a
+                    // client that hung up first: dropping an attempt's
+                    // BuildHeartbeatLoop aborts its heartbeat and lease-status
+                    // tasks without waiting for their in-flight replies. A
+                    // panic here would drop the listener and refuse every
+                    // later request of the run.
+                    if let Err(error) = write!(
                         reader.get_mut(),
                         "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{reply}\n"
-                    )
-                    .unwrap();
+                    ) && !matches!(
+                        error.kind(),
+                        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                    ) {
+                        panic!("reply to {route}: {error}");
+                    }
                 }
             });
             Self {
