@@ -5,7 +5,7 @@ Compilation Helper): the PreToolUse hook + CLI (`rch`), the local daemon (`rchd`
 worker agent (`rch-wkr`), the RABS build sidecar (`rabs-*`, `rabsd`), and the fleet
 dashboard (`dashboard/`).
 
-Scope window: project inception (`v0.1.0`, 2026-01-25) through `v2.1.38` (2026-12-09).
+Scope window: project inception (`v0.1.0`, 2026-01-25) through `v2.1.39` (2026-12-09).
 
 This document was rebuilt from git history (`git log --no-merges` per tag range, `git show`
 on representative commits), version tags (`git for-each-ref`), GitHub release metadata
@@ -29,7 +29,12 @@ but those particular links will 404.
 
 Repository: <https://github.com/Dicklesworthstone/remote_compilation_helper>
 
-## 2.1.38 — 2026-12-09
+## 2.1.39 — 2026-12-09
+
+`v2.1.38` was tagged at
+[`53ac9629`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/53ac96296cc84551e3c5c4d6230338349867f897)
+but never released, because `rch-wkr` did not build for macOS. 2.1.39 is that release plus the macOS fix listed under
+"Fixed before release"; no 2.1.38 binaries were published, so this section describes everything since 2.1.36 as 2.1.39.
 
 The first release cut from main since 2.1.36 (2026-11-05), about 700 commits later. 2.1.37 (2026-11-20) was a one-fix
 release cut from the `v2.1.36` tag on a side branch, so nearly everything below reaches the fleet for the first time.
@@ -48,7 +53,7 @@ report what happened, and returns complete outputs for more build families (Go, 
 the commits are RABS work, which stays opt-in.
 
 **Upgrade order (required): upgrade `rch-wkr` on every worker before, or together with, `rch` and `rchd` on the
-dispatchers.** The 2.1.38 client and daemon run cancellation, scoped launches, control capture, source custody, staging
+dispatchers.** The 2.1.39 client and daemon run cancellation, scoped launches, control capture, source custody, staging
 cleanup and disk supervision through new `rch-wkr` subcommands (`scoped-launch`, `control-capture`, `control-clock`,
 `source-control`, `source-pair`, `source-upload`, `source-settlement`, `staging-gc`, `disk-supervise` and others). No
 earlier `rch-wkr` has them, and an old or missing worker binary is refused; there is no fallback to the old embedded
@@ -63,10 +68,10 @@ Against a 2.1.37 `rch-wkr`:
 
 - a tracked `rch exec` job exits 255 with `RCH_SCOPED_COMPLETION_UNCONFIRMED` (`bd-xh2i1`);
 - other worker scripts fail with `unrecognized subcommand 'scoped-launch'` or `'staging-gc'` (`bd-dsdo9`);
-- a 2.1.38 `rchd` keeps abandoned reservations it cannot prove released. Cancellation now accepts a missing process
+- a 2.1.39 `rchd` keeps abandoned reservations it cannot prove released. Cancellation now accepts a missing process
   record only with proof from `rch-wkr scoped-launch path-absent`
   ([`f630b1a5`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/f630b1a5ae32342e353bd50354067067d535ad51)),
-  which 2.1.37 lacks, so the build and its reservations stay held for retry until the worker runs the 2.1.38
+  which 2.1.37 lacks, so the build and its reservations stay held for retry until the worker runs the 2.1.39
   `rch-wkr`.
 
 **Replace every copy of `rch-wkr` on a worker.** Scripts run the first of `RCH_WKR_BIN`, `/usr/local/bin/rch-wkr` and
@@ -277,7 +282,7 @@ These address problems seen on the fleet since the 2.1.36 rollout. None of the f
 The release gate found four regressions in code that is new since 2.1.37, which no published version had, and a
 deadline gap that 2.1.37 also has. All five are fixed here.
 
-- **Publications work under umask 002** (`bd-03vwh`). 2.1.38 writes each publication journal next to its job lease and
+- **Publications work under umask 002** (`bd-03vwh`). 2.1.39 writes each publication journal next to its job lease and
   refuses a directory that group or others can write
   ([`aa4fa6d8`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/aa4fa6d8590f4ff62213642ce74e7d5477c6d085)).
   The lease directory was created with the caller's umask, so under the fleet's default umask 002
@@ -298,7 +303,7 @@ deadline gap that 2.1.37 also has. All five are fixed here.
   never rewritten. In `rchd`, a health probe whose only refusal is reserve-lock contention is now a retryable
   `RCH_RECOVERY_RESERVE_BUSY` that leaves the worker Degraded; before, it counted as an unwritable source registry and
   marked the worker Unreachable at once. The lock and repair changes are in `rch-wkr` and take effect once a worker
-  runs the 2.1.38 `rch-wkr`
+  runs the 2.1.39 `rch-wkr`
   ([`e40f6dd8`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/e40f6dd89c9a407c6d5522f7ac174b14688f38e8)).
 - **A large standalone command stops with all its children at its deadline.** Since
   [`ccf6c81d`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/ccf6c81d9bb0dfb6f125ade7a81be62d33285cf2),
@@ -328,6 +333,17 @@ deadline gap that 2.1.37 also has. All five are fixed here.
   so Unicode names bind the real source bytes
   ([`5359e880`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/5359e8801e249e5a1f4091509871c514c0f6d90b)).
   It has not yet run against a live Windows worker.
+- **`rch-wkr` builds for macOS again.** Found after the `v2.1.38` tag: control capture
+  ([`6b216f08`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/6b216f0843fb72a7c2cd1afd6f87527ca023e455)),
+  the disk supervisor's guardian
+  ([`e5de4682`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/e5de4682d24fedf620960a69d5cdcf9388f03fef))
+  and the source-lock observer
+  ([`d5a3bbb5`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/d5a3bbb541ab71948b8940e126b4127015f4dc7a))
+  created their pipes with `pipe2`, which macOS does not have, so `rch-wkr` did not compile for `aarch64-apple-darwin`
+  and no 2.1.38 release could be built. The three now share one helper: on Linux it is the same single
+  `pipe2(O_CLOEXEC[|O_NONBLOCK])` call as before; on macOS it is `pipe()` followed by `fcntl` on both ends, as Rust's
+  standard library does there
+  ([`83db49df`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/83db49df385225c7dc883810e52307df0decb3d8)).
 
 ### More builds run remotely and return complete outputs
 
@@ -439,7 +455,7 @@ part of the release archives
 - Much of this release was committed with `[skip ci]`, and most of it has not yet run on the fleet. `bd-t0gc7`,
   `bd-wqr0x`, `bd-fwc2h` and `bd-n9ffd` stay open until the fleet re-check.
 
-Scope window: `v2.1.36..v2.1.38`.
+Scope window: `v2.1.36..v2.1.39`.
 
 ## 2.1.37 — 2026-11-20
 
