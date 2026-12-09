@@ -279,8 +279,8 @@ These address problems seen on the fleet since the 2.1.36 rollout. None of the f
 
 ### Fixed before release
 
-The release gate found four regressions in code that is new since 2.1.37, which no published version had, and a
-deadline gap that 2.1.37 also has. All five are fixed here.
+The release gate and the first release build found these problems before anything was published. Most are in code
+that is new since 2.1.37; the deadline gap is also in 2.1.37. All of them are fixed here.
 
 - **Publications work under umask 002** (`bd-03vwh`). 2.1.39 writes each publication journal next to its job lease and
   refuses a directory that group or others can write
