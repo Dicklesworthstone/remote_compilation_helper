@@ -10,7 +10,8 @@ Scope window: project inception (`v0.1.0`, 2026-01-25) through `v2.1.40` (2026-1
 This document was rebuilt from git history (`git log --no-merges` per tag range, `git show`
 on representative commits), version tags (`git for-each-ref`), GitHub release metadata
 (`gh release list`/`view` — a **release** is a published GitHub Release; **tag only** means
-no release was ever published for the tag; one **draft** was never published), and the
+no release was ever published for the tag; a **draft** was never published: `v1.0.50`, and `v2.1.39`, whose
+draft was stopped by its release canary), and the
 checked-in issue tracker (`.beads/issues.jsonl`, queried with `jq`). Where sources
 disagreed, git history won. Two tags have no successor number (`v1.0.32`, `v1.0.48` were
 never cut) and one orphan tag (`rch-local-superseded-20260710`) lives only on local backup
