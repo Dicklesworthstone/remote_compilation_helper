@@ -11,6 +11,7 @@
 //! - [`rabs_key::native_wrappers`]: `CC`/`CXX`/`AR` wrapper injection plans
 //!   preserving user tool overrides via sidecar variables.
 
+mod control_inputs;
 mod script_inputs;
 mod thin_archive;
 
@@ -541,6 +542,9 @@ pub struct PreparedNativeLink {
     mappings: Vec<(String, String)>,
     /// Input file generation witnesses revalidated before install.
     input_generations: Vec<(PathBuf, FileSig)>,
+    /// Original lookup routes for symbol-only and symbol-selection inputs.
+    /// Resolving an alias once must not hide a later route change.
+    control_input_routes: Vec<(PathBuf, PathBuf)>,
     /// Original lookup routes for thin archives, their external members and
     /// the response files or scripts that discover them.
     /// Their meaning must not change through a newly introduced symlink.
@@ -679,6 +683,7 @@ impl PreparedNativeLink {
         let mut script_roots = Vec::new();
         let mut script_input_routes = response_input_routes;
         let mut thin_input_routes = Vec::new();
+        let mut control_input_routes = Vec::new();
 
         // Flatten `-Wl,a,b,c` and `-Xlinker <arg>` when invoked via a cc driver.
         let mut flat_args: Vec<String> = Vec::with_capacity(expanded.len());
@@ -709,6 +714,24 @@ impl PreparedNativeLink {
         let mut i = 0;
         while i < flat_args.len() {
             let arg = flat_args[i].as_str();
+            if let Some(input) = control_inputs::parse(&flat_args, i).map_err(link_error)? {
+                if !linker_profile.version_line.starts_with("GNU ld ") {
+                    return Err(link_error(
+                        "symbol control-file closure requires GNU ld semantics",
+                    ));
+                }
+                let vpath = register_linker_control_input(
+                    input,
+                    &workspace_canon,
+                    req.canonical_paths.as_deref(),
+                    &mut file_map,
+                    &mut closure,
+                    &mut control_input_routes,
+                )?;
+                parse_tokens.push(format!("{}={vpath}", input.kind.flag()));
+                i += input.consumed;
+                continue;
+            }
             match arg {
                 "-o" => {
                     let next = flat_args
@@ -1520,6 +1543,7 @@ impl PreparedNativeLink {
             snapshot,
             mappings,
             input_generations,
+            control_input_routes,
             thin_input_routes,
             negative_physical_paths,
             _staging: staging,
@@ -1569,6 +1593,13 @@ impl PreparedNativeLink {
                     "underlying linker binary changed before install: {}",
                     ld_path.display()
                 )));
+            }
+        }
+        for (route, expected) in &self.control_input_routes {
+            if std::fs::canonicalize(route).map_err(link_error)? != *expected {
+                return Err(link_error(
+                    "linker control-file lookup route changed before install",
+                ));
             }
         }
         for (route, expected) in &self.thin_input_routes {
@@ -2224,6 +2255,61 @@ impl LinkerScriptCapture<'_> {
             dependency.path, root.path
         )))
     }
+}
+
+fn register_linker_control_input(
+    input: control_inputs::ControlInput<'_>,
+    workspace: &Path,
+    canonical_paths: Option<&canonical::CanonicalPaths>,
+    files: &mut BTreeMap<String, CapturedLinkFile>,
+    closure: &mut LinkerImplicitSearchClosure,
+    routes: &mut Vec<(PathBuf, PathBuf)>,
+) -> Result<String, String> {
+    let route = physical_input_route(input.path, workspace, canonical_paths)?;
+    let (vpath, physical) =
+        canonicalize_under_root(Path::new(input.path), workspace, canonical_paths)?;
+    let physical = physical.ok_or_else(|| link_error("missing control-file backing path"))?;
+    // This bounded lane accepts an explicitly present file. A missing path
+    // may make GNU ld search other directories, and `-R <directory>` means
+    // rpath instead: neither is a symbol-file closure proven by these bytes.
+    if std::fs::canonicalize(&route).map_err(link_error)? != physical {
+        return Err(link_error(
+            "linker control-file route changed during capture",
+        ));
+    }
+    let limit = match input.kind {
+        control_inputs::Kind::SymbolsOnly => MAX_LINK_INPUT_BYTES,
+        control_inputs::Kind::RetainSymbols | control_inputs::Kind::ExportDynamicSymbols => {
+            MAX_RESPONSE_FILE_BYTES
+        }
+    };
+    let (signature, bytes) = read_stable(&physical, limit).map_err(link_error)?;
+    if input.kind == control_inputs::Kind::SymbolsOnly
+        && !control_inputs::ordinary_symbol_object(&bytes)
+    {
+        return Err(link_error(
+            "symbol-only input is not an ordinary ELF object; scripts, archives and LTO need additional closure",
+        ));
+    }
+    let object = ObjectId(object_id(&bytes)?);
+    if let Some((_, captured_signature, captured_object, _)) = files.get(&vpath) {
+        if *captured_signature != signature || captured_object != &object {
+            return Err(link_error("linker control file changed during capture"));
+        }
+    } else {
+        files.insert(
+            vpath.clone(),
+            (physical.clone(), signature, object.clone(), bytes),
+        );
+    }
+    closure.resolved_libraries.push(ResolvedLinkerSearchItem {
+        requested_name: format!("control:{}", input.kind.flag()),
+        selected_virtual_path: vpath.clone(),
+        object,
+        earlier_missed_paths: Vec::new(),
+    });
+    routes.push((route, physical));
+    Ok(vpath)
 }
 
 fn register_linker_script(
@@ -3014,6 +3100,380 @@ mod tests {
             .stderr(Stdio::piped())
             .output()
             .expect("spawn native tool")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn prepare_control_link(
+        worktree: &Path,
+        argv: &[String],
+    ) -> Result<PreparedNativeLink, String> {
+        PreparedNativeLink::prepare(NativeLinkRequest {
+            argv,
+            cwd: worktree.to_str().unwrap(),
+            env: &[
+                ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+                ("LC_ALL".to_owned(), "C".to_owned()),
+            ],
+            canonical_paths: None,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn build_control_fixture(worktree: &Path) {
+        std::fs::write(
+            worktree.join("input.c"),
+            "extern int absolute_value;\n\
+             int *symbol_location(void) { return &absolute_value; }\n\
+             int retained_first(void) { return 7; }\n\
+             int retained_second(void) { return 11; }\n\
+             int listed_first(void) { return 17; }\n\
+             int listed_second(void) { return 19; }\n\
+             int calls(void) { return retained_first() + retained_second(); }\n",
+        )
+        .unwrap();
+        let compiled = run_real_command(
+            "/usr/bin/cc",
+            &["-O0", "-g0", "-fPIC", "-c", "input.c", "-o", "input.o"],
+            worktree,
+        );
+        assert!(
+            compiled.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn real_symbol_only_control_inputs_invalidate_keys_and_keep_driver_forms() {
+        let wt = crate::test_util::private_tempdir();
+        build_control_fixture(wt.path());
+        std::fs::write(
+            wt.path().join("symbol-source.c"),
+            "void symbol_source(void) {}\n",
+        )
+        .unwrap();
+        let compiled = run_real_command(
+            "/usr/bin/cc",
+            &["-c", "symbol-source.c", "-o", "symbol-source.o"],
+            wt.path(),
+        );
+        assert!(compiled.status.success());
+        let build_symbols = |value| {
+            let defsym = format!("--defsym=absolute_value={value}");
+            let linked = run_real_command(
+                "/usr/bin/ld",
+                &[
+                    "--build-id=none",
+                    "--entry=symbol_source",
+                    &defsym,
+                    "symbol-source.o",
+                    "-o",
+                    "symbols.elf",
+                ],
+                wt.path(),
+            );
+            assert!(linked.status.success());
+        };
+        build_symbols(7);
+        let direct = |option: &[&str]| {
+            ["/usr/bin/ld", "--entry=calls", "--build-id=none", "input.o"]
+                .into_iter()
+                .chain(option.iter().copied())
+                .chain(["-o", "combined.o"])
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let argv = direct(&["--just-symbols=symbols.elf"]);
+        let original = prepare_control_link(wt.path(), &argv).unwrap();
+        let relocated = crate::test_util::private_tempdir();
+        for name in ["input.o", "symbols.elf"] {
+            std::fs::copy(wt.path().join(name), relocated.path().join(name)).unwrap();
+        }
+        assert_eq!(
+            original.action_key,
+            prepare_control_link(relocated.path(), &argv)
+                .unwrap()
+                .action_key,
+            "equal canonical inputs must reuse across physical worktrees"
+        );
+        assert!(
+            original
+                .inputs
+                .inputs
+                .iter()
+                .any(|input| { input.virtual_path.as_bytes() == b"/__rabs/workspace/symbols.elf" })
+        );
+        for option in [
+            vec!["--just-symbols", "symbols.elf"],
+            vec!["-just-symbols=symbols.elf"],
+            vec!["-just-symbols", "symbols.elf"],
+            vec!["-Rsymbols.elf"],
+            vec!["-R", "symbols.elf"],
+        ] {
+            assert_eq!(
+                original.action_key,
+                prepare_control_link(wt.path(), &direct(&option))
+                    .unwrap()
+                    .action_key,
+                "{option:?}"
+            );
+        }
+        let mut reordered = argv.clone();
+        reordered.swap(3, 4);
+        assert_ne!(
+            original.action_key,
+            prepare_control_link(wt.path(), &reordered)
+                .unwrap()
+                .action_key,
+            "symbol-only operands retain their position among other inputs"
+        );
+        std::fs::copy(
+            wt.path().join("symbols.elf"),
+            wt.path().join("=symbols.elf"),
+        )
+        .unwrap();
+        let equals_argv = direct(&["--just-symbols=./=symbols.elf"]);
+        let equals_original = prepare_control_link(wt.path(), &equals_argv).unwrap();
+        for sysroot_option in ["-R=symbols.elf", "--just-symbols==symbols.elf"] {
+            assert!(
+                prepare_control_link(wt.path(), &direct(&[sysroot_option]))
+                    .unwrap_err()
+                    .contains("sysroot")
+            );
+        }
+
+        let driver = |option: &[&str]| {
+            ["/usr/bin/cc", "-nostdlib", "-Wl,--entry=calls", "input.o"]
+                .into_iter()
+                .chain(option.iter().copied())
+                .chain(["-o", "combined.o"])
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let forwarded = driver(&["-Wl,--just-symbols,symbols.elf"]);
+        let split = driver(&["-Xlinker", "--just-symbols", "-Xlinker", "symbols.elf"]);
+        let driver_original = prepare_control_link(wt.path(), &forwarded).unwrap();
+        assert_eq!(
+            driver_original.action_key,
+            prepare_control_link(wt.path(), &split).unwrap().action_key
+        );
+        let run = || {
+            let args = argv[1..].iter().map(String::as_str).collect::<Vec<_>>();
+            let result = run_real_command(&argv[0], &args, wt.path());
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            std::fs::read(wt.path().join("combined.o")).unwrap()
+        };
+        let before = run();
+        build_symbols(11);
+        assert_ne!(run(), before, "stock ld consumes symbol-file contents");
+        assert_ne!(
+            prepare_control_link(wt.path(), &argv).unwrap().action_key,
+            original.action_key
+        );
+        assert_ne!(
+            prepare_control_link(wt.path(), &forwarded)
+                .unwrap()
+                .action_key,
+            driver_original.action_key
+        );
+        assert!(original.verify_unchanged().is_err());
+        assert!(driver_original.verify_unchanged().is_err());
+        assert_eq!(
+            equals_original.action_key,
+            prepare_control_link(wt.path(), &equals_argv)
+                .unwrap()
+                .action_key,
+            "an explicit ./=symbols.elf route reads the literal file"
+        );
+        let equals_args = equals_argv[1..]
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        let result = run_real_command(&equals_argv[0], &equals_args, wt.path());
+        assert!(result.status.success());
+        assert_eq!(std::fs::read(wt.path().join("combined.o")).unwrap(), before);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn real_symbol_selection_control_files_invalidate_artifacts_and_keys() {
+        let wt = crate::test_util::private_tempdir();
+        build_control_fixture(wt.path());
+        let relocated = crate::test_util::private_tempdir();
+        std::fs::copy(wt.path().join("input.o"), relocated.path().join("input.o")).unwrap();
+        for (flag, modes, first, second) in [
+            (
+                "--retain-symbols-file",
+                vec!["-r"],
+                "listed_first\n",
+                "listed_second\n",
+            ),
+            (
+                "--export-dynamic-symbol-list",
+                vec!["-shared", "-Bsymbolic"],
+                "{ retained_first; };\n",
+                "{ retained_second; };\n",
+            ),
+        ] {
+            std::fs::write(wt.path().join("symbols.list"), first).unwrap();
+            let option = format!("{flag}=symbols.list");
+            let argv = ["/usr/bin/ld", "--build-id=none"]
+                .into_iter()
+                .chain(modes.iter().copied())
+                .chain(["input.o", &option, "-o", "combined.o"])
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            let original = prepare_control_link(wt.path(), &argv).unwrap();
+            std::fs::write(relocated.path().join("symbols.list"), first).unwrap();
+            assert_eq!(
+                original.action_key,
+                prepare_control_link(relocated.path(), &argv)
+                    .unwrap()
+                    .action_key
+            );
+            assert!(original.inputs.inputs.iter().any(|input| {
+                input.virtual_path.as_bytes() == b"/__rabs/workspace/symbols.list"
+            }));
+            let mut split = argv.clone();
+            let linker_option_index = 3 + modes.len();
+            split[linker_option_index] = flag.to_owned();
+            split.insert(linker_option_index + 1, "symbols.list".into());
+            assert_eq!(
+                original.action_key,
+                prepare_control_link(wt.path(), &split).unwrap().action_key
+            );
+            let forwarded_option = format!("-Wl,{flag},symbols.list");
+            let forwarded = ["/usr/bin/cc", "-nostdlib", "-Wl,--build-id=none"]
+                .into_iter()
+                .chain(modes.iter().map(|mode| match *mode {
+                    "-Bsymbolic" => "-Wl,-Bsymbolic",
+                    other => other,
+                }))
+                .chain(["input.o", &forwarded_option, "-o", "combined.o"])
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            let driver_original = prepare_control_link(wt.path(), &forwarded).unwrap();
+            let mut split_driver = forwarded.clone();
+            let driver_option_index = 4 + modes.len();
+            split_driver.splice(
+                driver_option_index..=driver_option_index,
+                ["-Xlinker", flag, "-Xlinker", "symbols.list"]
+                    .into_iter()
+                    .map(str::to_owned),
+            );
+            assert_eq!(
+                driver_original.action_key,
+                prepare_control_link(wt.path(), &split_driver)
+                    .unwrap()
+                    .action_key
+            );
+            split[linker_option_index] = flag[1..].to_owned();
+            if flag == "--export-dynamic-symbol-list" {
+                assert!(
+                    prepare_control_link(wt.path(), &split)
+                        .unwrap_err()
+                        .contains("single-dash")
+                );
+            } else {
+                assert_eq!(
+                    original.action_key,
+                    prepare_control_link(wt.path(), &split).unwrap().action_key
+                );
+            }
+            let run = || {
+                let args = argv[1..].iter().map(String::as_str).collect::<Vec<_>>();
+                let result = run_real_command(&argv[0], &args, wt.path());
+                assert!(
+                    result.status.success(),
+                    "{flag}: {}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+                std::fs::read(wt.path().join("combined.o")).unwrap()
+            };
+            let before = run();
+            std::fs::write(wt.path().join("symbols.list"), second).unwrap();
+            assert_ne!(run(), before, "stock ld must read {flag}'s file");
+            assert_ne!(
+                prepare_control_link(wt.path(), &argv).unwrap().action_key,
+                original.action_key
+            );
+            assert_ne!(
+                prepare_control_link(wt.path(), &forwarded)
+                    .unwrap()
+                    .action_key,
+                driver_original.action_key
+            );
+            assert!(original.verify_unchanged().is_err());
+            assert!(driver_original.verify_unchanged().is_err());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linker_control_file_routes_and_symbol_input_types_are_revalidated() {
+        let wt = crate::test_util::private_tempdir();
+        build_control_fixture(wt.path());
+        for name in ["first.list", "second.list"] {
+            std::fs::write(wt.path().join(name), "retained_first\n").unwrap();
+        }
+        std::os::unix::fs::symlink("first.list", wt.path().join("selected.list")).unwrap();
+        let argv = [
+            "/usr/bin/ld",
+            "-r",
+            "input.o",
+            "--retain-symbols-file=selected.list",
+            "-o",
+            "combined.o",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+        let original = prepare_control_link(wt.path(), &argv).unwrap();
+        std::os::unix::fs::symlink("second.list", wt.path().join("replacement.list")).unwrap();
+        std::fs::rename(
+            wt.path().join("replacement.list"),
+            wt.path().join("selected.list"),
+        )
+        .unwrap();
+        assert!(
+            original
+                .verify_unchanged()
+                .unwrap_err()
+                .contains("lookup route changed")
+        );
+        assert_ne!(
+            original.action_key,
+            prepare_control_link(wt.path(), &argv).unwrap().action_key,
+            "equal bytes reached through a different retained path must not erase path identity"
+        );
+
+        let symbol_args = |path: &str| {
+            [
+                "/usr/bin/ld",
+                "-r",
+                "input.o",
+                "-R",
+                path,
+                "-o",
+                "combined.o",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+        };
+        std::fs::copy(wt.path().join("input.o"), wt.path().join("symbols.o")).unwrap();
+        let symbol_request = prepare_control_link(wt.path(), &symbol_args("symbols.o")).unwrap();
+        std::fs::rename(wt.path().join("symbols.o"), wt.path().join("saved.o")).unwrap();
+        std::fs::create_dir(wt.path().join("symbols.o")).unwrap();
+        assert!(symbol_request.verify_unchanged().is_err());
+        assert!(prepare_control_link(wt.path(), &symbol_args("symbols.o")).is_err());
+        assert!(prepare_control_link(wt.path(), &symbol_args("missing.o")).is_err());
+        assert!(prepare_control_link(wt.path(), &symbol_args("first.list")).is_err());
     }
 
     /// Build a real `-sys`-style C fixture (transitive headers `outer.h` -> `inner.h`,
