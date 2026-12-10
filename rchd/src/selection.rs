@@ -2547,6 +2547,10 @@ impl WorkerSelector {
         // and are structurally too small to *ever* clear it, but do have free
         // capacity right now. See `capacity_degraded` handling below.
         let mut capacity_degraded: Vec<(Arc<WorkerState>, CircuitState)> = Vec::new();
+        // Fully checked undersized workers whose existing owners must drain.
+        // Keep these separate from full-size waiters: they must not prevent
+        // using another undersized worker that already has free capacity.
+        let mut capacity_degraded_waiters = 0usize;
         let mut filtered_by_health = 0usize;
         let mut filtered_by_hard_preflight = 0usize;
         let mut filtered_by_disk_headroom = 0usize;
@@ -2696,14 +2700,14 @@ impl WorkerSelector {
 
             // Filter by slot availability
             //
-            // `undersized_but_free` defers the decision to the END of this loop
+            // `undersized_capacity` defers the decision to the END of this loop
             // instead of `continue`ing here. Routing a worker into
             // `capacity_degraded` at THIS point would skip every check below —
             // topology preflight, repo convergence, disk/memory pressure and
             // reliability quarantine — and critical pressure in particular is a
             // hard exclusion that must not reach even the fail-open lists. A
             // degraded candidate has to earn its place like any other.
-            let mut undersized_but_free = false;
+            let mut undersized_capacity = false;
             let mut waiting_for_slots = false;
             let total_slots = worker.effective_total_slots().await;
             let available_slots = worker.available_slots().await;
@@ -2744,12 +2748,13 @@ impl WorkerSelector {
                     // compiled everything locally while reporting a bogus OS-gate
                     // reason, with 13 healthy idle workers sitting right there.
                     //
-                    // Keep such a worker as a degraded candidate when it has real
-                    // free capacity now. This never oversubscribes (we still
-                    // require a free slot) and is strictly better than running on
-                    // the orchestrator, which has no slot accounting at all.
-                    if available_slots > 0 {
-                        undersized_but_free = true;
+                    // A free slot permits degraded execution. A fully occupied
+                    // worker can offer that same slot after its owner finishes,
+                    // so automatic requests may wait after all remaining gates
+                    // pass (bd-7lyue). Zero capacity and undersized explicit pins
+                    // cannot become admissible merely by releasing slots.
+                    if available_slots > 0 || (total_slots > 0 && !has_preferred) {
+                        undersized_capacity = true;
                     } else {
                         filtered_by_capacity += 1;
                         debug!(
@@ -3044,10 +3049,7 @@ impl WorkerSelector {
                 // or reliability checks, nor enter any fail-open candidate
                 // list. Structural slot insufficiency remains terminal for
                 // explicit pins, just as it is without a disk reservation.
-                if total_slots == 0
-                    || (total_slots < request.estimated_cores
-                        && (has_preferred || available_slots == 0))
-                {
+                if total_slots == 0 || (total_slots < request.estimated_cores && has_preferred) {
                     filtered_by_capacity += 1;
                 } else if !passes_preflight {
                     filtered_by_disk_headroom += 1;
@@ -3055,7 +3057,11 @@ impl WorkerSelector {
                 } else if self.health_score(&worker).await < self.config.min_success_rate {
                     filtered_by_health += 1;
                 } else {
-                    filtered_by_disk_contention += 1;
+                    if total_slots < request.estimated_cores {
+                        capacity_degraded_waiters += 1;
+                    } else {
+                        filtered_by_disk_contention += 1;
+                    }
                     self.queue_candidates
                         .lock()
                         .unwrap_or_else(|error| error.into_inner())
@@ -3070,7 +3076,7 @@ impl WorkerSelector {
                 // unhealthy. An undersized one cannot, and before the degraded
                 // path existed the slot filter dropped it here outright — keep
                 // that behaviour rather than promoting it into fail-open.
-                if undersized_but_free {
+                if undersized_capacity {
                     filtered_by_capacity += 1;
                     continue;
                 }
@@ -3090,7 +3096,7 @@ impl WorkerSelector {
                 );
                 // Same reasoning as the preflight branch: an undersized worker
                 // never enters a fail-open list.
-                if !undersized_but_free
+                if !undersized_capacity
                     && success_rate >= self.config.affinity.fallback_min_success_rate
                 {
                     if has_preferred && preferred_set.contains(worker_id.as_str()) {
@@ -3103,11 +3109,20 @@ impl WorkerSelector {
             }
 
             // Survived every admission check but cannot meet the core
-            // estimate. Count it as capacity-filtered (so diagnostics still say
-            // `insufficient_total_slots`) and hold it as a last-resort
-            // candidate. Deliberately NOT added to `preferred`: an explicit pin
-            // on a too-small worker stays terminal.
-            if undersized_but_free {
+            // estimate. A full worker is a future degraded candidate, not a
+            // terminal refusal. Register only this fully checked worker for a
+            // queue hold; neither selection nor waiting reserves its slots.
+            // Deliberately NOT added to `preferred`: an explicit pin on a
+            // too-small worker stays terminal.
+            if undersized_capacity && available_slots == 0 {
+                capacity_degraded_waiters += 1;
+                self.queue_candidates
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .insert(worker_id.as_str().to_owned());
+                continue;
+            }
+            if undersized_capacity {
                 filtered_by_capacity += 1;
                 debug!(
                     "Worker {} held as degraded candidate: passes admission but total slots {} < requested {}",
@@ -3150,6 +3165,7 @@ impl WorkerSelector {
             + filtered_by_disk_contention
             + filtered_by_pressure
             + filtered_by_slots
+            + capacity_degraded_waiters
             + filtered_by_capacity
             + filtered_by_active_project
             + filtered_by_convergence
@@ -3322,7 +3338,8 @@ impl WorkerSelector {
         }
 
         // A worker that passed every gate up to slot accounting and is merely
-        // BUSY will satisfy this request once it drains, so the pool is
+        // BUSY will satisfy this request once it drains, possibly under the
+        // existing degraded-capacity policy, so the pool is
         // queueable. Report it as busy (an empty set maps to AllWorkersBusy),
         // which lets RCH_QUEUE_WHEN_BUSY wait instead of refusing on the spot.
         // Before this, one critical-pressure or active-project exclusion
@@ -3333,16 +3350,19 @@ impl WorkerSelector {
         // Each queue poll re-runs full selection, so a busy worker that turns
         // critical or unhealthy while we wait is re-filtered, not trusted.
         if !has_preferred
-            && (filtered_by_slots > 0 || filtered_by_disk_contention > 0)
+            && (filtered_by_slots > 0
+                || filtered_by_disk_contention > 0
+                || capacity_degraded_waiters > 0)
             && eligible.is_empty()
             && preferred.is_empty()
             && eligible_without_health.is_empty()
             && preferred_without_health.is_empty()
         {
             debug!(
-                "No worker admissible now but {} worker(s) have slot contention and {} have disk contention; \
+                "No worker admissible now but {} worker(s) have slot contention, {} have disk contention, \
+                 and {} await degraded capacity; \
                  reporting the pool as busy so the request can queue",
-                filtered_by_slots, filtered_by_disk_contention
+                filtered_by_slots, filtered_by_disk_contention, capacity_degraded_waiters
             );
             return Ok(Vec::new());
         }
@@ -9931,6 +9951,194 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
                 result.worker.unwrap().config.read().await.id.as_str(),
                 "capable-busy"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn capacity_degraded_full_pool_waits_then_uses_released_slot() {
+        for job_mode in [false, true] {
+            for existing_waiter in [false, true] {
+                let (pool, selector, mut request) = active_project_capacity_fixture().await;
+                request.job_mode = job_mode;
+                for worker in pool.all_workers().await {
+                    assert!(worker.reserve_slots(3).await);
+                }
+                let excluded = HashSet::new();
+                let (waiting, candidates) = selector
+                    .select_with_queue_candidates(&pool, &request, &excluded, existing_waiter)
+                    .await;
+                assert!(waiting.worker.is_none());
+                assert_eq!(waiting.reason, SelectionReason::AllWorkersBusy);
+                assert_eq!(
+                    candidates,
+                    HashSet::from(["active-project".to_string(), "free-small".to_string()]),
+                    "a full undersized pool must supply real queue-hold candidates"
+                );
+                let preview = selector
+                    .preview_with_exclusions(&pool, &request, &excluded)
+                    .await;
+                assert!(preview.worker.is_none());
+                assert_eq!(preview.reason, SelectionReason::AllWorkersBusy);
+                for worker in pool.all_workers().await {
+                    assert_eq!(worker.used_slots(), 3, "waiting must not alter ownership");
+                }
+
+                // One released slot suffices for the existing degraded policy.
+                // The other undersized worker is still full and must not force
+                // this useful capacity to remain idle (bd-7lyue).
+                let small = pool.get(&WorkerId::new("free-small")).await.unwrap();
+                small.release_slots(1).await;
+                let (selected, candidates) = selector
+                    .select_with_queue_candidates(&pool, &request, &excluded, existing_waiter)
+                    .await;
+                assert_eq!(candidates, HashSet::from(["active-project".to_string()]));
+                for result in [
+                    selector
+                        .preview_with_exclusions(&pool, &request, &excluded)
+                        .await,
+                    selected,
+                ] {
+                    let worker = result.worker.expect("released degraded capacity is usable");
+                    assert_eq!(worker.config.read().await.id.as_str(), "free-small");
+                    assert_eq!(worker.available_slots().await, 1);
+                    assert_eq!(worker.used_slots(), 2, "selection does not reserve slots");
+                }
+                assert_eq!(
+                    pool.get(&WorkerId::new("active-project"))
+                        .await
+                        .unwrap()
+                        .used_slots(),
+                    3
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn capacity_degraded_full_pool_rechecks_gates_before_queueing() {
+        for job_mode in [false, true] {
+            for blocker in [
+                "critical", "topology", "runtime", "tool", "health", "zero", "pin",
+            ] {
+                let (pool, selector, mut request) = active_project_capacity_fixture().await;
+                request.job_mode = job_mode;
+                for worker in pool.all_workers().await {
+                    assert!(worker.reserve_slots(3).await);
+                }
+                let excluded = HashSet::new();
+                let (waiting, candidates) = selector
+                    .select_with_queue_candidates(&pool, &request, &excluded, true)
+                    .await;
+                assert_eq!(waiting.reason, SelectionReason::AllWorkersBusy);
+                assert_eq!(candidates.len(), 2);
+
+                for worker in pool.all_workers().await {
+                    match blocker {
+                        "critical" => {
+                            let mut pressure = worker.pressure_assessment().await;
+                            pressure.state = PressureState::Critical;
+                            pressure.memory_pressure = Some(95.0);
+                            worker.set_pressure_assessment(pressure).await;
+                        }
+                        "topology" | "runtime" => {
+                            let mut capabilities = worker.capabilities().await;
+                            if blocker == "topology" {
+                                capabilities.projects_root_ok = Some(false);
+                            } else {
+                                capabilities.rustc_version = None;
+                            }
+                            worker.set_capabilities(capabilities).await;
+                        }
+                        "health" => worker.record_failure(None).await,
+                        "zero" => worker.config.write().await.total_slots = 0,
+                        "tool" => request.required_tools = vec!["missing-tool".into()],
+                        "pin" => request.preferred_workers = vec![WorkerId::new("free-small")],
+                        _ => unreachable!(),
+                    }
+                }
+
+                let (refused, candidates) = selector
+                    .select_with_queue_candidates(&pool, &request, &excluded, true)
+                    .await;
+                assert!(
+                    candidates.is_empty(),
+                    "a changed admission gate must discard the prior wait evidence: {blocker}"
+                );
+                for result in [
+                    selector
+                        .preview_with_exclusions(&pool, &request, &excluded)
+                        .await,
+                    refused,
+                ] {
+                    assert!(result.worker.is_none(), "{blocker}");
+                    assert_ne!(result.reason, SelectionReason::AllWorkersBusy, "{blocker}");
+                }
+                for worker in pool.all_workers().await {
+                    assert_eq!(worker.used_slots(), 3, "{blocker}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn capacity_degraded_full_pool_with_disk_contention_can_wait() {
+        for job_mode in [false, true] {
+            let (pool, mut selector, mut request) = active_project_capacity_fixture().await;
+            request.job_mode = job_mode;
+            request.disk_headroom_gib = 64;
+            let history = Arc::new(crate::history::BuildHistory::new(10));
+            selector.set_build_history(Arc::clone(&history));
+            for worker in pool.all_workers().await {
+                assert!(worker.reserve_slots(3).await);
+            }
+            let small = pool.get(&WorkerId::new("free-small")).await.unwrap();
+            history
+                .try_start_active_build_with_waiter(
+                    "different-project".into(),
+                    "free-small".into(),
+                    "cargo test".into(),
+                    0,
+                    Some("degraded-disk-owner".into()),
+                    3,
+                    rch_common::BuildLocation::Remote,
+                    None,
+                    DiskHeadroomAdmission {
+                        requested_gib: 64,
+                        floor_gib: 10,
+                        warm_policy: None,
+                        capacity: small.disk_capacity_observation().await,
+                    },
+                    Some(small.endpoint_snapshot().await),
+                )
+                .unwrap()
+                .unwrap();
+            let excluded = HashSet::new();
+            let (waiting, candidates) = selector
+                .select_with_queue_candidates(&pool, &request, &excluded, true)
+                .await;
+            assert!(waiting.worker.is_none());
+            assert_eq!(waiting.reason, SelectionReason::AllWorkersBusy);
+            assert_eq!(
+                candidates,
+                HashSet::from(["active-project".to_string(), "free-small".to_string()])
+            );
+
+            // A fully checked undersized disk waiter must not block another
+            // undersized worker that now has both free slots and enough disk.
+            let peer = pool.get(&WorkerId::new("active-project")).await.unwrap();
+            peer.release_slots(1).await;
+            let (selected, candidates) = selector
+                .select_with_queue_candidates(&pool, &request, &excluded, true)
+                .await;
+            assert_eq!(
+                selected.worker.unwrap().config.read().await.id.as_str(),
+                "active-project"
+            );
+            assert_eq!(candidates, HashSet::from(["free-small".to_string()]));
+            assert_eq!(history.reserved_disk_headroom_gib("free-small"), 64);
+            assert_eq!(history.active_builds().len(), 1);
+            assert_eq!(small.used_slots(), 3);
+            assert_eq!(peer.used_slots(), 2);
         }
     }
 
