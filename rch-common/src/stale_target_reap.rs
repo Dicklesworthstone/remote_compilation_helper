@@ -4855,7 +4855,9 @@ exec /usr/bin/find "$@"
         // default target under its own (floored) window, feeding the same
         // counters.
         let cmd = worker_sweep_command("/data/projects", 720, Some(168 * 60), None);
-        assert!(cmd.contains("-name \".rch-target-*-pool-*\" -o -name \".rch-target\" \\) -prune"));
+        assert!(
+            cmd.contains("-name \".rch-target-*-pool-*\" -o -name \".rch-target\" >> \"$__all\"")
+        );
         assert!(
             cmd.contains("-mmin -10080"),
             "pooled window must reach the predicate"
