@@ -35,6 +35,7 @@ use rch_common::fleet_provenance::{
 };
 use rch_common::fleet_smoke_profile::{SmokeProfileEvent, SmokeScenario};
 use rch_common::ssh_utils::shell_escape_path_with_home;
+use rch_common::wkr_locate::WKR_LOCATE_SHELL;
 use rch_common::{IncidentReasonCode, WorkerCapabilities, WorkerConfig, WorkerId};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -1712,6 +1713,89 @@ fn classify_capabilities_handshake(
     }
 }
 
+/// Build the post-deploy runtime-locator shadow check command (bd-btvr7).
+///
+/// Runtime worker scripts resolve `rch-wkr` via `WKR_LOCATE_SHELL`, which
+/// checks `/usr/local/bin/rch-wkr` BEFORE `~/.local/bin/rch-wkr`. When a host
+/// still has an older `/usr/local/bin/rch-wkr`, deploying and validating
+/// `~/.local/bin/rch-wkr` alone reports a false-positive success while live
+/// builds keep executing the stale shadowed binary.
+fn post_deploy_shadow_check_command(remote_path: &str) -> Result<String> {
+    let p = remote_shell_path(remote_path)?;
+    Ok(format!(
+        "{WKR_LOCATE_SHELL}\n\
+         if ! rch_wkr_locate; then\n\
+           printf 'SHADOW_UNRESOLVED\\n'\n\
+           exit 127\n\
+         fi\n\
+         __rch_deployed={p}\n\
+         if [ \"$RCH_WKR\" = \"$__rch_deployed\" ]; then\n\
+           printf 'SHADOW_CLEAR:%s\\n' \"$RCH_WKR\"\n\
+           exit 0\n\
+         fi\n\
+         if cmp -s \"$RCH_WKR\" \"$__rch_deployed\" 2>/dev/null; then\n\
+           printf 'SHADOW_IDENTICAL:%s\\n' \"$RCH_WKR\"\n\
+           exit 0\n\
+         fi\n\
+         __rch_shadow_ver=$(\"$RCH_WKR\" --version 2>&1 | head -n 1 || true)\n\
+         __rch_deployed_ver=$(\"$__rch_deployed\" --version 2>&1 | head -n 1 || true)\n\
+         printf 'SHADOW_MISMATCH:%s|%s|%s|%s\\n' \"$RCH_WKR\" \"$__rch_deployed\" \"$__rch_shadow_ver\" \"$__rch_deployed_ver\"\n\
+         exit 86"
+    ))
+}
+
+/// Classify the result of [`post_deploy_shadow_check_command`].
+fn classify_shadow_check(exit_code: i32, stdout: &str, stderr: &str) -> PostDeployEligibility {
+    let line = stdout
+        .lines()
+        .find(|l| l.starts_with("SHADOW_"))
+        .unwrap_or("")
+        .trim();
+
+    if exit_code == 0
+        && (line.starts_with("SHADOW_CLEAR:") || line.starts_with("SHADOW_IDENTICAL:"))
+    {
+        return PostDeployEligibility::Eligible;
+    }
+
+    if let Some(rest) = line.strip_prefix("SHADOW_MISMATCH:") {
+        let mut parts = rest.splitn(4, '|');
+        let resolved = parts.next().unwrap_or("<unknown>");
+        let deployed = parts.next().unwrap_or(REMOTE_WORKER_BINARY);
+        let resolved_ver = parts.next().unwrap_or("unknown");
+        let deployed_ver = parts.next().unwrap_or("unknown");
+        return PostDeployEligibility::NotEligible {
+            reason_code: "worker_binary_shadowed",
+            detail: format!(
+                "deployed rch-wkr at {deployed} ({deployed_ver}) is shadowed by \
+                 runtime-selected {resolved} ({resolved_ver}); replace or remove \
+                 {resolved} so live RCH scripts execute the newly deployed binary"
+            ),
+        };
+    }
+
+    if exit_code == 127 || line == "SHADOW_UNRESOLVED" {
+        return PostDeployEligibility::NotEligible {
+            reason_code: "worker_binary_unresolved",
+            detail: format!(
+                "WKR_LOCATE_SHELL could not resolve an executable rch-wkr after deploy \
+                 (exit {exit_code}: {})",
+                stderr.trim()
+            ),
+        };
+    }
+
+    PostDeployEligibility::NotEligible {
+        reason_code: "shadow_check_failed",
+        detail: format!(
+            "post-deploy shadow check returned unexpected status (exit {exit_code}, \
+             stdout={:?}, stderr={:?})",
+            stdout.trim(),
+            stderr.trim()
+        ),
+    }
+}
+
 async fn verify_installation(worker: &WorkerConfig) -> Result<()> {
     let ssh = SshExecutor::new(worker);
     let worker_id = worker.id.as_str();
@@ -1791,9 +1875,29 @@ async fn verify_installation(worker: &WorkerConfig) -> Result<()> {
         return Err(ineligible("capabilities_handshake", reason_code, detail));
     }
 
+    // 4. Runtime-locator shadow check (bd-btvr7): verify that WKR_LOCATE_SHELL
+    //    actually resolves to the newly deployed binary (or a byte-identical
+    //    copy at /usr/local/bin/rch-wkr), never a stale shadowing binary.
+    let shadow_cmd = post_deploy_shadow_check_command(REMOTE_WORKER_BINARY)?;
+    let shadow = ssh
+        .run_command(&shadow_cmd)
+        .await
+        .map_err(|e| anyhow::anyhow!("post-deploy shadow check failed: {}", e))?;
+    if let PostDeployEligibility::NotEligible {
+        reason_code,
+        detail,
+    } = classify_shadow_check(shadow.exit_code, &shadow.stdout, &shadow.stderr)
+    {
+        return Err(ineligible(
+            "runtime_locator_shadow_check",
+            reason_code,
+            detail,
+        ));
+    }
+
     info!(
         worker = worker_id,
-        "post-deploy validation passed (exact-path version, health, capabilities handshake)"
+        "post-deploy validation passed (exact-path version, health, capabilities handshake, shadow check)"
     );
     Ok(())
 }
@@ -2698,6 +2802,126 @@ mod tests {
             }
             other => panic!("expected NotEligible(post_deploy_validation_failed), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn shadow_check_command_embeds_wkr_locate_shell_and_exact_path() -> Result<()> {
+        let cmd = post_deploy_shadow_check_command(REMOTE_WORKER_BINARY)?;
+        assert!(cmd.contains("rch_wkr_locate()"));
+        assert!(cmd.contains("/usr/local/bin/rch-wkr"));
+        assert!(cmd.contains("\"$HOME/.local/bin/rch-wkr\""));
+        Ok(())
+    }
+
+    #[test]
+    fn classify_shadow_check_handles_clear_identical_mismatch_and_unresolved() {
+        assert_eq!(
+            classify_shadow_check(0, "SHADOW_CLEAR:/home/u/.local/bin/rch-wkr\n", ""),
+            PostDeployEligibility::Eligible
+        );
+        assert_eq!(
+            classify_shadow_check(0, "SHADOW_IDENTICAL:/usr/local/bin/rch-wkr\n", ""),
+            PostDeployEligibility::Eligible
+        );
+        match classify_shadow_check(
+            86,
+            "SHADOW_MISMATCH:/usr/local/bin/rch-wkr|/home/u/.local/bin/rch-wkr|rch-wkr 2.1.37|rch-wkr 2.1.40\n",
+            "",
+        ) {
+            PostDeployEligibility::NotEligible {
+                reason_code,
+                detail,
+            } => {
+                assert_eq!(reason_code, "worker_binary_shadowed");
+                assert!(detail.contains("/usr/local/bin/rch-wkr"));
+                assert!(detail.contains("2.1.37"));
+                assert!(detail.contains("2.1.40"));
+            }
+            other => panic!("expected worker_binary_shadowed, got {other:?}"),
+        }
+        match classify_shadow_check(127, "SHADOW_UNRESOLVED\n", "") {
+            PostDeployEligibility::NotEligible { reason_code, .. } => {
+                assert_eq!(reason_code, "worker_binary_unresolved");
+            }
+            other => panic!("expected worker_binary_unresolved, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shadow_check_real_shell_detects_stale_shadow_and_accepts_identical_or_clear() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let dir = tempfile::tempdir()?;
+        let deployed = dir.path().join("deployed-rch-wkr");
+        let stale_shadow = dir.path().join("shadow-rch-wkr");
+        let identical_shadow = dir.path().join("identical-rch-wkr");
+
+        let new_script = "#!/bin/sh\necho 'rch-wkr 2.1.41'\n";
+        let old_script = "#!/bin/sh\necho 'rch-wkr 2.1.37'\n";
+        std::fs::write(&deployed, new_script)?;
+        std::fs::write(&stale_shadow, old_script)?;
+        std::fs::write(&identical_shadow, new_script)?;
+        for path in [&deployed, &stale_shadow, &identical_shadow] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+        }
+
+        let cmd = post_deploy_shadow_check_command(deployed.to_str().unwrap())?;
+
+        // 1. Runtime resolves to deployed path directly -> Eligible (SHADOW_CLEAR).
+        let out_clear = Command::new("sh")
+            .arg("-c")
+            .arg(&cmd)
+            .env("RCH_WKR_BIN", &deployed)
+            .output()?;
+        assert_eq!(
+            classify_shadow_check(
+                out_clear.status.code().unwrap_or(-1),
+                &String::from_utf8_lossy(&out_clear.stdout),
+                &String::from_utf8_lossy(&out_clear.stderr),
+            ),
+            PostDeployEligibility::Eligible
+        );
+
+        // 2. Runtime resolves to a different path with identical bytes -> Eligible (SHADOW_IDENTICAL).
+        let out_identical = Command::new("sh")
+            .arg("-c")
+            .arg(&cmd)
+            .env("RCH_WKR_BIN", &identical_shadow)
+            .output()?;
+        assert_eq!(
+            classify_shadow_check(
+                out_identical.status.code().unwrap_or(-1),
+                &String::from_utf8_lossy(&out_identical.stdout),
+                &String::from_utf8_lossy(&out_identical.stderr),
+            ),
+            PostDeployEligibility::Eligible
+        );
+
+        // 3. Planted negative: runtime resolves to stale shadowing binary -> NotEligible(worker_binary_shadowed).
+        let out_shadow = Command::new("sh")
+            .arg("-c")
+            .arg(&cmd)
+            .env("RCH_WKR_BIN", &stale_shadow)
+            .output()?;
+        match classify_shadow_check(
+            out_shadow.status.code().unwrap_or(-1),
+            &String::from_utf8_lossy(&out_shadow.stdout),
+            &String::from_utf8_lossy(&out_shadow.stderr),
+        ) {
+            PostDeployEligibility::NotEligible {
+                reason_code,
+                detail,
+            } => {
+                assert_eq!(reason_code, "worker_binary_shadowed");
+                assert!(detail.contains("rch-wkr 2.1.37"), "detail={detail}");
+                assert!(detail.contains("rch-wkr 2.1.41"), "detail={detail}");
+            }
+            other => panic!("expected worker_binary_shadowed, got {other:?}"),
+        }
+
+        Ok(())
     }
 
     #[test]
