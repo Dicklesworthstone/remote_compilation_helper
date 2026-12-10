@@ -280,14 +280,16 @@ fn crate_binary_targets(root: &Path, krate: &str) -> BTreeSet<String> {
     if let Ok(entries) = fs::read_dir(crate_dir.join("src/bin")) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("rs") {
-                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                    bins.insert(stem.to_owned());
-                }
-            } else if path.is_dir() && path.join("main.rs").is_file() {
-                if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-                    bins.insert(name.to_owned());
-                }
+            if path.is_file()
+                && path.extension().and_then(|s| s.to_str()) == Some("rs")
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+            {
+                bins.insert(stem.to_owned());
+            } else if path.is_dir()
+                && path.join("main.rs").is_file()
+                && let Some(name) = path.file_name().and_then(|s| s.to_str())
+            {
+                bins.insert(name.to_owned());
             }
         }
     }
