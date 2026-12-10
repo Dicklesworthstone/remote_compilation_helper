@@ -251,3 +251,156 @@ fn only_rch_library_dependencies_among_rabs_crates_are_publishable() {
         }
     }
 }
+
+fn crate_binary_targets(root: &Path, krate: &str) -> BTreeSet<String> {
+    let crate_dir = root.join(krate);
+    let manifest_path = crate_dir.join("Cargo.toml");
+    let manifest: toml::Value = toml::from_str(
+        &fs::read_to_string(&manifest_path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", manifest_path.display())),
+    )
+    .expect("valid crate Cargo.toml");
+
+    let mut bins = BTreeSet::new();
+    if let Some(entries) = manifest.get("bin").and_then(toml::Value::as_array) {
+        for entry in entries {
+            if let Some(name) = entry.get("name").and_then(toml::Value::as_str) {
+                bins.insert(name.to_owned());
+            }
+        }
+    }
+    if crate_dir.join("src/main.rs").is_file() {
+        let pkg_name = manifest
+            .get("package")
+            .and_then(|p| p.get("name"))
+            .and_then(toml::Value::as_str)
+            .unwrap_or(krate);
+        bins.insert(pkg_name.to_owned());
+    }
+    if let Ok(entries) = fs::read_dir(crate_dir.join("src/bin")) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    bins.insert(stem.to_owned());
+                }
+            } else if path.is_dir() && path.join("main.rs").is_file() {
+                if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                    bins.insert(name.to_owned());
+                }
+            }
+        }
+    }
+    bins
+}
+
+fn validate_dsr_profile_build_command(
+    root: &Path,
+    profile_name: &str,
+    declared_binaries: &BTreeSet<String>,
+    build_command: &str,
+) -> Result<(), String> {
+    // Strip line continuations so tokens parse cleanly across multiline commands.
+    let collapsed = build_command.replace("\\\n", " ");
+    let tokens: Vec<&str> = collapsed.split_whitespace().collect();
+
+    let mut current_pkg: Option<&str> = None;
+    let mut built_bins = BTreeSet::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        match tokens[i] {
+            "-p" | "--package" => {
+                let pkg = tokens
+                    .get(i + 1)
+                    .ok_or_else(|| format!("{profile_name}: dangling -p flag"))?;
+                current_pkg = Some(pkg);
+                i += 2;
+            }
+            "--bin" => {
+                let bin = tokens
+                    .get(i + 1)
+                    .ok_or_else(|| format!("{profile_name}: dangling --bin flag"))?;
+                let pkg = current_pkg.ok_or_else(|| {
+                    format!("{profile_name}: --bin {bin} appears before any -p <package>")
+                })?;
+                let actual = crate_binary_targets(root, pkg);
+                if !actual.contains(*bin) {
+                    return Err(format!(
+                        "{profile_name}: --bin `{bin}` is listed under `-p {pkg}`, \
+                         which only owns {actual:?}"
+                    ));
+                }
+                built_bins.insert((*bin).to_owned());
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+
+    if &built_bins != declared_binaries {
+        return Err(format!(
+            "{profile_name}: build_command binaries {built_bins:?} do not match \
+             declared binaries {declared_binaries:?}"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn dsr_split_profile_recipe_matches_workspace_binary_ownership() {
+    let root = workspace_root();
+    let recipe_path = root.join("packaging/rabs/dsr-split-profile.toml");
+    let recipe: toml::Value = toml::from_str(
+        &fs::read_to_string(&recipe_path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", recipe_path.display())),
+    )
+    .expect("valid dsr-split-profile.toml");
+
+    let profiles = recipe
+        .get("profiles")
+        .and_then(toml::Value::as_table)
+        .expect("[profiles] table in dsr-split-profile.toml");
+    assert!(
+        profiles.contains_key("wrapper_release") && profiles.contains_key("daemon_release"),
+        "expected both wrapper_release and daemon_release profiles"
+    );
+
+    for (profile_name, table) in profiles {
+        let declared: BTreeSet<String> = table
+            .get("binaries")
+            .and_then(toml::Value::as_array)
+            .unwrap_or_else(|| panic!("{profile_name}: missing binaries array"))
+            .iter()
+            .map(|v| v.as_str().expect("binary string").to_owned())
+            .collect();
+        let build_command = table
+            .get("build_command")
+            .and_then(toml::Value::as_str)
+            .unwrap_or_else(|| panic!("{profile_name}: missing build_command"));
+
+        validate_dsr_profile_build_command(&root, profile_name, &declared, build_command)
+            .unwrap_or_else(|err| panic!("invalid DSR split-profile recipe: {err}"));
+    }
+}
+
+#[test]
+fn dsr_split_profile_validator_rejects_mismatched_package_bin() {
+    let root = workspace_root();
+    let declared: BTreeSet<String> = ["rabsd", "rabs-wkr", "rabs-cargo-root", "rabs-delivery-cas"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    // Exact regression from bd-5ogau: rabs-cargo-root and rabs-delivery-cas placed under -p rabs-cli.
+    let broken = r#"
+cargo build --profile daemon-release \
+  -p rabsd --bin rabsd \
+  -p rabs-wkr --bin rabs-wkr \
+  -p rabs-cli --bin rabs-cargo-root --bin rabs-delivery-cas
+"#;
+    let err = validate_dsr_profile_build_command(&root, "daemon_release", &declared, broken)
+        .expect_err("must reject binaries assigned to the wrong crate");
+    assert!(
+        err.contains("rabs-cargo-root") && err.contains("rabs-cli"),
+        "unexpected error message: {err}"
+    );
+}
