@@ -3139,7 +3139,7 @@ async fn fitted_default_job_cores(
     (largest > 0 && largest < request.estimated_cores).then_some(largest)
 }
 
-async fn fit_default_job_cores<'a>(
+pub(crate) async fn fit_default_job_cores<'a>(
     pool: &crate::workers::WorkerPool,
     request: &'a SelectionRequest,
     default_job_cores: bool,
@@ -3982,23 +3982,42 @@ impl Drop for QueueHoldRelease<'_> {
 
 /// Hold only a worker that this selection round checked for suitability.
 /// Multi-slot jobs can drain CPU capacity; disk contention also qualifies
-/// single-slot jobs. Keep an existing hold across the required post-completion
-/// capacity probe, but never start a new hold from stale capacity alone.
+/// single-slot jobs. An undersized worker needs only one released slot for
+/// degraded admission, but never takes a hold away from a full-size candidate.
+/// Keep an existing hold across the required post-completion capacity probe,
+/// but never start a new hold from stale capacity alone.
 fn queue_hold_candidate(
     diagnostics: &rch_common::SelectionDiagnostics,
     queue_candidates: &std::collections::HashSet<String>,
     current: Option<&str>,
 ) -> Option<String> {
-    let candidates = diagnostics.workers.iter().filter(|worker| {
+    let can_hold = |worker: &rch_common::WorkerSelectionDiagnostic| {
         queue_candidates.contains(worker.worker_id.as_str())
-            && worker.total_slots >= diagnostics.estimated_cores
+            && worker.total_slots > 0
             && worker.reason_codes.len() == 1
             && match worker.reason_codes[0].as_str() {
-                "slots.insufficient" => diagnostics.estimated_cores > 1,
+                "slots.insufficient" => {
+                    worker.total_slots >= diagnostics.estimated_cores
+                        && diagnostics.estimated_cores > 1
+                }
+                "slots.request_exceeds_capacity" => {
+                    worker.total_slots < diagnostics.estimated_cores && worker.available_slots == 0
+                }
                 "disk_headroom_reserved" => true,
                 "disk_headroom_awaiting_probe" => current == Some(worker.worker_id.as_str()),
                 _ => false,
             }
+    };
+    // Selection waits for a suitable full-size worker before using degraded
+    // capacity. Holding a smaller worker while that candidate remains busy
+    // cannot advance this request and would only starve younger work.
+    let has_full_size_waiter = diagnostics.workers.iter().any(|worker| {
+        queue_candidates.contains(worker.worker_id.as_str())
+            && worker.total_slots >= diagnostics.estimated_cores
+    });
+    let candidates = diagnostics.workers.iter().filter(|worker| {
+        can_hold(worker)
+            && (!has_full_size_waiter || worker.total_slots >= diagnostics.estimated_cores)
     });
     let mut best: Option<&rch_common::WorkerSelectionDiagnostic> = None;
     for worker in candidates {
@@ -9986,6 +10005,118 @@ mod tests {
         assert_eq!(selected.id.as_str(), "requested");
     }
 
+    /// bd-7lyue: exercise the socket, durable queue and real reservation path.
+    /// A fleet smaller than the estimate must wait while full, then reserve
+    /// just the capacity that actually becomes free without changing owners
+    /// of the remaining slots.
+    #[tokio::test]
+    async fn undersized_full_pool_socket_queue_promotes_a_released_slot() {
+        let _guard = test_guard!();
+        for job_mode in [false, true] {
+            let pool = WorkerPool::new();
+            for (id, slots) in [("small-a", 2), ("small-b", 3)] {
+                pool.add_worker(make_test_worker(id, slots)).await;
+                set_test_build_disk(&pool, id, 100.0).await;
+                assert!(
+                    pool.get(&WorkerId::new(id))
+                        .await
+                        .unwrap()
+                        .reserve_slots(slots)
+                        .await
+                );
+            }
+            let tmp = tempfile::TempDir::new().unwrap();
+            let path = tmp.path().join("history.jsonl");
+            let mut ctx = make_test_context(pool);
+            replace_test_history(
+                &mut ctx,
+                BuildHistory::new(10).with_persistence(path.clone()),
+            );
+            let wrapper = format!("rchw-{}", Uuid::new_v4());
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let (shutdown_tx, _) = tokio::sync::mpsc::channel(1);
+            let connection = tokio::spawn(handle_connection(server, ctx.clone(), shutdown_tx));
+            client
+                .write_all(
+                    format!(
+                        "GET /select-worker?project=undersized-queue&command=cargo%20check&cores=4&runtime=none&job_mode={}&hook_pid={}&local_wrapper_id={wrapper}&wait=1&wait_timeout_secs=5\n",
+                        u8::from(job_mode),
+                        crate::history::observable_test_process_id(),
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let queued = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Some(queued) = ctx.history.queued_builds().into_iter().next() {
+                        break queued;
+                    }
+                    assert!(
+                        !connection.is_finished(),
+                        "the all-undersized busy request returned without queueing"
+                    );
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the full undersized fleet must enter the durable queue");
+            assert_eq!(queued.slots_needed, 4);
+            assert_eq!(queued.local_wrapper_id.as_deref(), Some(wrapper.as_str()));
+            assert!(ctx.history.active_builds().is_empty());
+            assert!(
+                BuildHistory::load_from_file(&path, 10)
+                    .unwrap()
+                    .queued_build(queued.id)
+                    .is_some(),
+                "the waiting request must survive a daemon restart"
+            );
+
+            let small_a = ctx.pool.get(&WorkerId::new("small-a")).await.unwrap();
+            let small_b = ctx.pool.get(&WorkerId::new("small-b")).await.unwrap();
+            assert_eq!(small_a.used_slots(), 2);
+            assert_eq!(small_b.used_slots(), 3);
+            small_b.release_slots(1).await;
+            let mut response = String::new();
+            tokio::time::timeout(Duration::from_secs(3), client.read_to_string(&mut response))
+                .await
+                .unwrap()
+                .unwrap();
+            connection.await.unwrap().unwrap();
+            assert!(response.starts_with("HTTP/1.0 200"), "{response}");
+            let response: SelectionResponse =
+                serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+            let selected = response
+                .worker
+                .expect("a released slot must promote the waiter");
+            assert_eq!(selected.id.as_str(), "small-b");
+            assert_eq!(selected.reserved_slots, Some(1));
+            assert_eq!(small_a.used_slots(), 2);
+            assert_eq!(small_b.used_slots(), 3);
+            assert_eq!(ctx.history.queue_depth(), 0);
+            let build_id = response.build_id.unwrap();
+            let restored = BuildHistory::load_from_file(&path, 10).unwrap();
+            assert!(restored.queued_build(queued.id).is_none());
+            let active = restored.active_build(build_id).unwrap();
+            assert_eq!(active.slots, 1);
+            assert_eq!(active.local_wrapper_id.as_deref(), Some(wrapper.as_str()));
+
+            let ApiRequest::ReleaseWorker(release) = parse_request(&format!(
+                "POST /release-worker?worker=small-b&build_id={build_id}&local_wrapper_id={wrapper}&exit_code=0"
+            ))
+            .unwrap() else {
+                panic!("release expected")
+            };
+            handle_release_worker(&ctx, *release).await.unwrap();
+            assert_eq!(small_a.used_slots(), 2);
+            assert_eq!(
+                small_b.used_slots(),
+                2,
+                "only the new owner's slot is released"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_handle_select_worker_impossible_requested_capacity_never_queues() {
         let pool = WorkerPool::new();
@@ -12859,6 +12990,93 @@ mod tests {
             queue_hold_candidate(&diagnostics, &std::collections::HashSet::new(), None),
             None,
             "a diagnostic alone does not prove the later suitability gates passed"
+        );
+    }
+
+    #[test]
+    fn undersized_queue_hold_requires_vetted_nonzero_occupied_capacity() {
+        let mut diagnostics = rch_common::SelectionDiagnostics {
+            required_runtime: RequiredRuntime::default(),
+            estimated_cores: 4,
+            min_success_rate: 0.0,
+            fallback_min_success_rate: 0.0,
+            active_project_exclusion_count: 0,
+            workers: vec![
+                hold_diagnostic("small", 0, 3, &["slots.request_exceeds_capacity"]),
+                hold_diagnostic("free", 1, 3, &["slots.request_exceeds_capacity"]),
+                hold_diagnostic("zero", 0, 0, &["slots.request_exceeds_capacity"]),
+                hold_diagnostic(
+                    "critical",
+                    0,
+                    3,
+                    &["slots.request_exceeds_capacity", "pressure.critical"],
+                ),
+            ],
+        };
+        let checked = std::collections::HashSet::from([
+            "small".into(),
+            "free".into(),
+            "zero".into(),
+            "critical".into(),
+        ]);
+        assert_eq!(
+            queue_hold_candidate(&diagnostics, &checked, None).as_deref(),
+            Some("small")
+        );
+        assert_eq!(
+            queue_hold_candidate(
+                &diagnostics,
+                &std::collections::HashSet::new(),
+                Some("small")
+            ),
+            None,
+            "capacity diagnostics cannot authorize a hold without the admission checks"
+        );
+        diagnostics.workers[0].available_slots = 1;
+        assert_eq!(
+            queue_hold_candidate(&diagnostics, &checked, Some("small")),
+            None,
+            "degraded execution needs one free slot, not a full worker drain"
+        );
+    }
+
+    #[test]
+    fn full_size_queue_waiter_takes_priority_over_degraded_hold() {
+        let mut diagnostics = rch_common::SelectionDiagnostics {
+            required_runtime: RequiredRuntime::default(),
+            estimated_cores: 4,
+            min_success_rate: 0.0,
+            fallback_min_success_rate: 0.0,
+            active_project_exclusion_count: 0,
+            workers: vec![
+                hold_diagnostic("small", 2, 3, &["disk_headroom_reserved"]),
+                hold_diagnostic("full-size", 0, 8, &["slots.insufficient"]),
+            ],
+        };
+        let checked = std::collections::HashSet::from(["small".into(), "full-size".into()]);
+        assert_eq!(
+            queue_hold_candidate(&diagnostics, &checked, Some("small")).as_deref(),
+            Some("full-size"),
+            "selection cannot use degraded capacity while a suitable full-size worker waits"
+        );
+        // A new hold cannot start from a stale sample, but that full-size
+        // waiter still prevents a useless hold on the undersized worker.
+        diagnostics.workers[1].reason_codes = vec!["disk_headroom_awaiting_probe".into()];
+        assert_eq!(
+            queue_hold_candidate(&diagnostics, &checked, Some("small")),
+            None
+        );
+        let checked = std::collections::HashSet::from(["small".into()]);
+        assert_eq!(
+            queue_hold_candidate(&diagnostics, &checked, None).as_deref(),
+            Some("small"),
+            "without an admissible full-size waiter, undersized disk contention may drain"
+        );
+        diagnostics.workers[0].reason_codes = vec!["disk_headroom_awaiting_probe".into()];
+        assert_eq!(queue_hold_candidate(&diagnostics, &checked, None), None);
+        assert_eq!(
+            queue_hold_candidate(&diagnostics, &checked, Some("small")).as_deref(),
+            Some("small")
         );
     }
 

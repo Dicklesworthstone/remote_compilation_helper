@@ -108,6 +108,16 @@ RULE 1 applies, so list it for JE with the exact `git rm` command instead of del
 
 ---
 
+## NO GITHUB ACTIONS — EVER, FOR ANYTHING (USE `/dsr` ONLY)
+
+**We NEVER use GitHub Actions for CI, releases, Dependabot automerge, scheduled jobs, or ANYTHING ELSE. We ONLY ever use `/dsr` (doodlestein_self_releaser).**
+
+- **NEVER** enable, create, edit-to-activate, or dispatch any GitHub Actions workflow (`gh workflow run`, `gh workflow enable`, `workflow_dispatch`, etc.), including as a fallback for unavailable build capacity.
+- **ALL** CI, verification, and release builds run locally / via RCH workers / via **`/dsr`** exclusively.
+- Any legacy `.github/workflows/*.yml` files still in the repo are inert historical remnants (do not delete them without explicit RULE 1 user permission, and never rely on or trigger them).
+
+---
+
 ## Toolchain: Rust & Cargo
 
 We only use **Cargo** in this project, NEVER any other package manager.
@@ -193,9 +203,8 @@ We do not care about backwards compatibility—we're in early development with n
 
 ## Compiler Checks (CRITICAL)
 
-**CI and releases use DSR exclusively (user directive, November 1, 2026).**
-Never enable or dispatch GitHub Actions, including as a fallback for unavailable
-build capacity. This overrides the historical workflow and automerge descriptions below.
+**NEVER use GitHub Actions for CI, releases, or ANYTHING ELSE — we ONLY ever use `/dsr`.**
+Never enable or dispatch GitHub Actions, including as a fallback for unavailable build capacity.
 
 **After any substantive code changes, you MUST verify no errors were introduced:**
 
@@ -626,21 +635,10 @@ Key principles:
 - Always provide remediation steps
 - Support graceful degradation to plain text
 
-### Dependabot — Update + Automerge Policy
+### Dependency Updates (DSR-Only — No GitHub Actions)
 
-Dependabot is configured in `.github/dependabot.yml` to open weekly update PRs for:
-- GitHub Actions (grouped)
-- Cargo workspace dependencies (grouped; core deps like `tokio*`, `serde*`, `hyper*` are separated)
-- npm dependencies under `/dashboard` (grouped dev vs prod)
-
-Automerge is handled by `.github/workflows/dependabot-automerge.yml`:
-- **Auto-merge GitHub Actions PRs** (after CI passes)
-- **Auto-merge semver patch PRs** (after CI passes)
-- Minor/major updates are **not** auto-merged and require review.
-
-Agent guidance:
-- Treat Dependabot PRs like normal code: fix CI failures rather than merging around them.
-- If you change deps manually, keep `Cargo.lock` changes in the same commit.
+- We **NEVER** use GitHub Actions (including Dependabot automerge workflows) for CI, releases, or anything else — we **ONLY** ever use `/dsr`.
+- When updating dependencies manually, keep `Cargo.lock` changes in the same commit and verify via `rch exec` / `/dsr`.
 
 ### Key Design Decisions
 

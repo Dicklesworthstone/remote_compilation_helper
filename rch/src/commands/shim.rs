@@ -742,7 +742,11 @@ fn cargo_interception_in(path: &std::ffi::OsStr, shim: &Path, cwd: &Path) -> Int
 /// before bypassing `$SHIM` when `$SHIM` is installed, so a bare caller-set
 /// `RCH_CARGO_WRAPPER_BYPASS=1` on an absolute toolchain cargo still passes
 /// through `$SHIM`'s `RCH_REQUIRE_REMOTE` gate (bd-h6y17).
-const TOOLCHAIN_WRAP_VERSION: &str = "4";
+///
+/// `5` resolves symlinked entry points before locating the preserved Cargo.
+/// `/usr/local/bin/cargo` may link into a wrapped toolchain, whose real Cargo
+/// remains beside the resolved wrapper rather than beside that public link.
+const TOOLCHAIN_WRAP_VERSION: &str = "5";
 
 /// Marker identifying an rch-managed toolchain wrapper (vs. the real binary).
 const TOOLCHAIN_MARKER: &str = "# rch-toolchain-wrap-version:";
@@ -777,8 +781,8 @@ fn toolchain_cargos() -> Vec<PathBuf> {
 
 /// Render the toolchain wrapper.
 ///
-/// `$0` is the toolchain's own `bin/cargo`, so the wrapper can find its sibling
-/// `cargo-rch-real` without hardcoding a toolchain name. Exporting
+/// Resolve `$0` to the toolchain's own `bin/cargo`, so entry-point symlinks do
+/// not change which sibling `cargo-rch-real` is selected. Exporting
 /// `RCH_SHIM_REAL_CARGO` preserves *toolchain identity* through any local
 /// fallback — otherwise rch's fallback would silently build with the rustup
 /// default toolchain instead of the one the caller explicitly asked for.
@@ -791,7 +795,31 @@ fn toolchain_wrap_body() -> String {
 # Routes ABSOLUTE-path toolchain cargo calls through the canonical rch shim.
 # Scripts/Makefiles/agents invoking ~/.rustup/toolchains/<tc>/bin/cargo directly
 # bypass PATH; this is the one layer they cannot dodge.
-SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+SELF="$0"
+SELF_LINKS=0
+while :; do
+  # Resolve directory aliases before interpreting a relative symlink target.
+  SELF_DIR=$(CDPATH= cd -P -- "$(dirname -- "$SELF")" && pwd -P) || {{
+    echo "rch toolchain wrapper: cannot resolve Cargo's directory" >&2
+    exit 127
+  }}
+  SELF="$SELF_DIR/${{SELF##*/}}"
+  [ -L "$SELF" ] || break
+  if [ "$SELF_LINKS" -ge 40 ]; then
+    echo "rch toolchain wrapper: too many Cargo symlinks" >&2
+    exit 127
+  fi
+  SELF_TARGET=$(readlink "$SELF") || {{
+    echo "rch toolchain wrapper: cannot read Cargo symlink" >&2
+    exit 127
+  }}
+  case "$SELF_TARGET" in
+    /*) SELF="$SELF_TARGET" ;;
+    ?*) SELF="$SELF_DIR/$SELF_TARGET" ;;
+    *) echo "rch toolchain wrapper: empty Cargo symlink target" >&2; exit 127 ;;
+  esac
+  SELF_LINKS=$((SELF_LINKS + 1))
+done
 REAL="$SELF_DIR/{real}"
 SHIM="$HOME/.rch/shims/cargo"
 # Same local-parallelism cap as the cargo shim: this path runs the real toolchain
@@ -3658,8 +3686,9 @@ esac
         // rebuild with the rustup default rather than the requested toolchain.
         assert!(body.contains("RCH_SHIM_REAL_CARGO=\"$REAL\""));
         assert!(body.contains("export RCH_SHIM_REAL_CARGO"));
-        // Resolves its sibling real binary relative to $0, not a hardcoded path.
-        assert!(body.contains(r#"SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"#));
+        // Resolves its sibling relative to the physical wrapper, including
+        // symlinked entry points, without hardcoding a toolchain path.
+        assert!(body.contains(r#"SELF_DIR=$(CDPATH= cd -P -- "$(dirname -- "$SELF")" && pwd -P)"#));
         assert!(body.contains(REAL_CARGO_NAME));
         // Its own local fallback must put the toolchain bin FIRST on PATH so
         // the bypassed build's rustc/clippy-driver come from THAT toolchain
@@ -3675,6 +3704,7 @@ esac
     fn installed_toolchain_output(
         args: &[&str],
         environment: &[(&str, &str)],
+        symlinked: bool,
     ) -> (std::process::Output, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join(".rustup/toolchains/test 'toolchain/bin");
@@ -3697,7 +3727,26 @@ esac
                 "exit \"${STUB_CARGO_STATUS:-0}\"\n",
             ),
         );
-        let mut cmd = std::process::Command::new(bin.join("cargo"));
+        let entry = if symlinked {
+            use std::os::unix::fs::symlink;
+
+            // The public entry follows a relative link, an absolute link,
+            // and a directory alias before reaching the wrapped toolchain.
+            // None of those link directories contains a real Cargo.
+            let public_bin = dir.path().join("usr/local/bin");
+            let links = dir.path().join("links");
+            let alias = dir.path().join("toolchain alias");
+            std::fs::create_dir_all(&public_bin).unwrap();
+            std::fs::create_dir_all(&links).unwrap();
+            symlink(".rustup/toolchains/test 'toolchain", &alias).unwrap();
+            symlink(alias.join("bin/cargo"), links.join("cargo")).unwrap();
+            symlink("../../../links/cargo", public_bin.join("cargo")).unwrap();
+            public_bin.join("cargo")
+        } else {
+            bin.join("cargo")
+        };
+        let bin = bin.canonicalize().unwrap();
+        let mut cmd = std::process::Command::new(entry);
         cmd.args(args).env_clear().env("HOME", dir.path()).env(
             "PATH",
             format!("{}:{}:/usr/bin:/bin", shims.display(), dir.path().display()),
@@ -3719,7 +3768,12 @@ esac
             "line\nbreak",
             "",
         ];
-        for require_remote in [None, Some("1")] {
+        for (symlinked, require_remote) in [
+            (false, None),
+            (false, Some("1")),
+            (true, None),
+            (true, Some("1")),
+        ] {
             for (status, expected_status) in [("0", 0), ("101", 101)] {
                 let mut environment = vec![
                     ("RCH_CARGO_WRAPPER_BYPASS", "1"),
@@ -3729,7 +3783,7 @@ esac
                 if let Some(value) = require_remote {
                     environment.push(("RCH_REQUIRE_REMOTE", value));
                 }
-                let (out, bin) = installed_toolchain_output(&args, &environment);
+                let (out, bin) = installed_toolchain_output(&args, &environment, symlinked);
                 assert_eq!(out.status.code(), Some(expected_status), "{:?}", out.stderr);
                 let mut expected = vec!["TC-REAL", "1", "rch", "8", bin.to_str().unwrap()];
                 expected.extend_from_slice(&args);
@@ -3743,7 +3797,12 @@ esac
     #[cfg(unix)]
     #[test]
     fn installed_toolchain_wrapper_cannot_bypass_strict_shim_with_unpaired_markers() {
-        for require_remote in [None, Some("1")] {
+        for (symlinked, require_remote) in [
+            (false, None),
+            (false, Some("1")),
+            (true, None),
+            (true, Some("1")),
+        ] {
             for origin in [
                 None,
                 Some(""),
@@ -3759,7 +3818,7 @@ esac
                     if let Some(value) = origin {
                         environment.push(("RCH_CARGO_WRAPPER_ORIGIN", value));
                     }
-                    let (out, _) = installed_toolchain_output(&args, &environment);
+                    let (out, _) = installed_toolchain_output(&args, &environment, symlinked);
                     assert_eq!(
                         out.status.code(),
                         Some(1),
@@ -3777,7 +3836,14 @@ esac
 
         // The origin alone is not enough, including on the absolute-path
         // entry point: ordinary builds must still reach RCH admission.
-        for bypass in [None, Some("0"), Some("true")] {
+        for (symlinked, bypass) in [
+            (false, None),
+            (false, Some("0")),
+            (false, Some("true")),
+            (true, None),
+            (true, Some("0")),
+            (true, Some("true")),
+        ] {
             let mut environment = vec![
                 ("RCH_CARGO_WRAPPER_ORIGIN", "rch"),
                 ("RCH_REQUIRE_REMOTE", "1"),
@@ -3785,9 +3851,28 @@ esac
             if let Some(value) = bypass {
                 environment.push(("RCH_CARGO_WRAPPER_BYPASS", value));
             }
-            let (out, _) = installed_toolchain_output(&["test"], &environment);
+            let (out, _) = installed_toolchain_output(&["test"], &environment, symlinked);
             assert!(out.status.success(), "{:?}", out.stderr);
             assert_eq!(out.stdout, b"OFFLOAD\0exec\0--\0cargo\0test\0");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_toolchain_metadata_keeps_the_selected_cargo() {
+        for symlinked in [false, true] {
+            let args = ["metadata", "--format-version", "1", "--no-deps"];
+            let (out, bin) = installed_toolchain_output(
+                &args,
+                &[("RCH_REQUIRE_REMOTE", "1"), ("STUB_CARGO_STATUS", "17")],
+                symlinked,
+            );
+            assert_eq!(out.status.code(), Some(17), "{:?}", out.stderr);
+            let mut expected = vec!["TC-REAL", "unset", "unset", "8", bin.to_str().unwrap()];
+            expected.extend_from_slice(&args);
+            expected.push("");
+            assert_eq!(out.stdout, expected.join("\0").as_bytes());
+            assert!(out.stderr.is_empty());
         }
     }
 
@@ -3849,6 +3934,62 @@ esac
         assert!(!real.exists());
         // Unwrapping an already-plain cargo is a no-op, not an error.
         assert!(!unwrap_toolchain_cargo(&cargo).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refreshing_symlink_aware_wrapper_preserves_the_real_cargo_inode() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("toolchain/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let cargo = bin.join("cargo");
+        let original = "#!/bin/sh\nprintf 'preserved-cargo\\n'\n";
+        write_exe(&cargo, original);
+        wrap_toolchain_cargo(&cargo).unwrap();
+        let real = bin.join(REAL_CARGO_NAME);
+        let before = std::fs::metadata(&real).unwrap();
+
+        // A supported reinstall must update the old wrapper, leaving its
+        // preserved binary and public entry-point symlink untouched.
+        write_exe(
+            &cargo,
+            "#!/bin/sh\n# rch-toolchain-wrap-version: 4\nexit 99\n",
+        );
+        let public = dir.path().join("cargo");
+        symlink("toolchain/bin/cargo", &public).unwrap();
+        assert_eq!(
+            wrap_toolchain_cargo(&cargo).unwrap(),
+            WrapOutcome::Refreshed
+        );
+        assert_eq!(
+            toolchain_wrap_version(&public).as_deref(),
+            Some(TOOLCHAIN_WRAP_VERSION)
+        );
+        assert_eq!(
+            std::fs::read_link(&public).unwrap(),
+            Path::new("toolchain/bin/cargo")
+        );
+        assert_eq!(std::fs::read(&real).unwrap(), original.as_bytes());
+        let after = std::fs::metadata(&real).unwrap();
+        assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+        assert_eq!(
+            wrap_toolchain_cargo(&cargo).unwrap(),
+            WrapOutcome::AlreadyCurrent
+        );
+
+        let output = output_retrying_text_busy(
+            std::process::Command::new(&public)
+                .env_clear()
+                .env("HOME", dir.path())
+                .env("PATH", "/usr/bin:/bin")
+                .env("RCH_CARGO_WRAPPER_BYPASS", "1")
+                .env("RCH_CARGO_WRAPPER_ORIGIN", "rch"),
+        );
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"preserved-cargo\n");
+        assert!(output.stderr.is_empty());
     }
 
     #[cfg(unix)]

@@ -49,9 +49,8 @@ binaries = [
 ]
 build_command = """
 RCH_BUILD_SOURCE="${COMMIT_SHA}" cargo build --profile daemon-release --target "${TARGET}" \
-  -p rabsd --bin rabsd \
-  -p rabs-wkr --bin rabs-wkr \
-  -p rabs-cli --bin rabs-cargo-root --bin rabs-delivery-cas
+  -p rabsd --bin rabsd --bin rabs-delivery-cas \
+  -p rabs-wkr --bin rabs-wkr --bin rabs-cargo-root
 """
 
 [packaging]

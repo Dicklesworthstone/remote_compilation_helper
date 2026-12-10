@@ -598,7 +598,7 @@ fn fits(records: &[Entry], reservation: &Reservation, free: &Samples) -> bool {
 }
 
 /// CPU slots charged to a live ledger entry without CPU fields, capped at the
-/// pool. Such entries come from 2.1.36/2.1.37 dispatchers, whose Python disk
+/// pool. Such entries come from 2.1.36/2.1.37 dispatchers, whose legacy disk
 /// monitor writes this same per-UID ledger but predates CPU admission
 /// (`v2.1.37:rch-common/build_disk_monitor.py:454-548`; 4a664536, first in
 /// v2.1.38).
@@ -1192,7 +1192,7 @@ mod tests {
         }
     }
 
-    /// An entry as a 2.1.36/2.1.37 dispatcher's Python monitor writes it: no
+    /// An entry as a 2.1.36/2.1.37 dispatcher's legacy monitor writes it: no
     /// CPU fields.
     fn legacy_entry(group: u64) -> Entry {
         let mut entry = Entry::from(&request(GIB, 0, &[2]));
