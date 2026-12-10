@@ -650,8 +650,9 @@ mod tests {
         // fixed depth-2 `for proj in "$base"/*` glob (which would miss nested
         // workspace-member per-job dirs).
         assert!(cmd.contains(
-            "find \"$__rt\" -maxdepth 8 -type d \\( -name \".rch-target-*-job-*\" -o -name \".rch-target-*-pid-*\" \\) -prune"
+            "__gc_walk \"$__rt\" 8 -name \".rch-target-*-job-*\" -o -name \".rch-target-*-pid-*\" >> \"$__all\""
         ));
+        assert!(cmd.contains("-type d \\( \\( \"$@\" \\) -prune"));
         assert!(!cmd.contains("for proj in \"$base\"/*"));
         // Base is canonicalized with `cd … && pwd -P` (defensive vs symlinks).
         // 40d410c8 captures it behind a sentinel byte so `$(…)` cannot trim
@@ -671,7 +672,7 @@ mod tests {
         let depth_guard = "case \"$__rt\" in */*/*) ;; *)";
         assert!(cmd.contains(depth_guard));
         // Every guard runs before the walk of the resolved root.
-        let walk = cmd.find("find \"$__rt\" -maxdepth 8").unwrap();
+        let walk = cmd.find("__gc_walk \"$__rt\" 8 ").unwrap();
         for guard in [canonicalize, same_dir, depth_guard] {
             assert!(
                 cmd.find(guard).unwrap() < walk,
@@ -731,16 +732,17 @@ mod tests {
         ));
         assert!(cmd.contains("case \"$__tmpscan\" in /*/*) ;; *) __tmpscan=\"\";; esac"));
         assert!(cmd.contains(
-            "if [ -n \"$__tmpscan\" ]; then if ! find \"$__tmpscan\" -maxdepth 1 -type d -name \"rch_target_*\" -prune"
+            "if [ -n \"$__tmpscan\" ]; then if ! __gc_walk \"$__tmpscan\" 1 -name \"rch_target_*\" >> \"$__all\""
         ));
         // The staged per-job/per-pid trees below the tmp base are scanned
         // through the same resolved root (a second, deeper find).
         assert!(
-            cmd.matches("find \"$__tmpscan\" -maxdepth ").count() >= 2,
+            cmd.matches("__gc_walk \"$__tmpscan\" ").count() >= 2,
             "legacy and staged tmp-base passes must both use the resolved root: {cmd}"
         );
         // Never the unresolved, unguarded spelling.
         assert!(!cmd.contains("find \"$__tmpbase\""));
+        assert!(!cmd.contains("__gc_walk \"$__tmpbase\""));
         assert!(!cmd.contains("-name \"rch_target_*\" -prune 2>/dev/null | "));
         assert!(cmd.contains("done < \"$__tmpf\""));
         assert!(!cmd.contains("-prune 2>/dev/null | \\\n"));

@@ -981,6 +981,37 @@ for candidate do
     printf "%s\n" "$candidate" || exit 1
 done'; "#;
 
+/// `__gc_walk <root> <maxdepth> <find name expression>...` writes the
+/// validated record of every matching directory under one scan root.
+///
+/// A non-root GC login meets directories it can neither list nor enter: a
+/// root-owned `lost+found` or quarantine, another user's 0700 tree, a test
+/// fixture left at mode 000. Nothing below one can be enumerated, measured or
+/// removed by this login, yet a single one made find exit 1, and that aborted
+/// every collection on the worker (RCH_GC_DISCOVERY_INCOMPLETE on hz2-4,
+/// ovh-a, ts1 and trj since 40d410c8, bd-8wgjb). GNU find therefore prunes
+/// a directory this login cannot both list and search instead of reporting
+/// it. A candidate-named directory is still matched before that test, as
+/// before. The root itself must be listable, every other walk failure still
+/// aborts, and a find without `-readable`/`-executable` (BSD) keeps the
+/// strict walk.
+const DISCOVERY_WALK: &str = r#"__gc_prune_denied=0
+if find / -maxdepth 0 -readable -executable -prune >/dev/null 2>&1; then __gc_prune_denied=1; fi
+__gc_walk() {
+  __gc_walk_root=$1; __gc_walk_depth=$2; shift 2
+  if [ ! -r "$__gc_walk_root" ] || [ ! -x "$__gc_walk_root" ]; then
+    printf 'RCH_GC_DISCOVERY_UNREADABLE_ROOT\n' >&2; return 1
+  fi
+  if [ "$__gc_prune_denied" -eq 1 ]; then
+    find "$__gc_walk_root" -maxdepth "$__gc_walk_depth" -type d \( \( "$@" \) -prune \
+      -exec sh -c "$__discover" RCH_GC_DISCOVERY_INVALID_PATH {} + \
+      -o \( ! -readable -o ! -executable \) -prune \)
+  else
+    find "$__gc_walk_root" -maxdepth "$__gc_walk_depth" -type d \( "$@" \) -prune \
+      -exec sh -c "$__discover" RCH_GC_DISCOVERY_INVALID_PATH {} +
+  fi
+}; "#;
+
 /// `names` is every directory basename ANY pass of this script will look at.
 /// The tree is walked once for all of them (bd-2bsz0): a depth-8 walk of a
 /// worker's mirror root took 350-440 s with a cold dentry cache, and the
@@ -1019,6 +1050,7 @@ fn candidate_discovery_preamble(bases: &[&str], on_guard_exit: &str, names: &[&s
            rm -f \"$__all\" \"$__gc_roots\"; {cleanup}exit 1; \
          }}; \
          {DISCOVERY_PATH_RECORDS}\
+         {DISCOVERY_WALK}\
          __gc_select_root=\"\"; \
          for base in {bases}; do \
            printf 'RCH_GC_ROOT base %s\\n' \"$base\"; \
@@ -1037,17 +1069,14 @@ fn candidate_discovery_preamble(bases: &[&str], on_guard_exit: &str, names: &[&s
            done < \"$__gc_roots\"; \
            [ \"$__gc_seen\" -eq 0 ] || continue; \
            printf '%s\\n' \"$__rt\" >> \"$__gc_roots\" || __gc_discovery_failed; \
-           if ! find \"$__rt\" -maxdepth 8 -type d \\( {name_alternatives} \\) -prune \
-             -exec sh -c \"$__discover\" RCH_GC_DISCOVERY_INVALID_PATH {{}} + >> \"$__all\"; \
+           if ! __gc_walk \"$__rt\" 8 {name_alternatives} >> \"$__all\"; \
            then __gc_discovery_failed; fi; \
          done; \
          printf 'RCH_GC_ROOT tmp %s\\n' \"$__tmpscan\"; \
          if [ -n \"$__tmpscan\" ]; then \
-           if ! find \"$__tmpscan\" -maxdepth 1 -type d -name \"rch_target_*\" -prune \
-             -exec sh -c \"$__discover\" RCH_GC_DISCOVERY_INVALID_PATH {{}} + >> \"$__all\"; \
+           if ! __gc_walk \"$__tmpscan\" 1 -name \"rch_target_*\" >> \"$__all\"; \
            then __gc_discovery_failed; fi; \
-           if ! find \"$__tmpscan\" -maxdepth {TMPBASE_MAXDEPTH} -type d \\( {name_alternatives} \\) -prune \
-             -exec sh -c \"$__discover\" RCH_GC_DISCOVERY_INVALID_PATH {{}} + >> \"$__all\"; \
+           if ! __gc_walk \"$__tmpscan\" {TMPBASE_MAXDEPTH} {name_alternatives} >> \"$__all\"; \
            then __gc_discovery_failed; fi; \
          fi; \
          {dedup}\
@@ -3603,6 +3632,100 @@ exec /usr/bin/find "$@"
         }
     }
 
+    /// A non-root GC login meets directories it can neither list nor enter:
+    /// another user's `lost+found` or quarantine, or a test fixture left at
+    /// mode 000. On hz2-4, ovh-a, ts1 and trj one of them made every walk exit
+    /// 1, so every `rch gc` and periodic sweep there aborted with
+    /// RCH_GC_DISCOVERY_INCOMPLETE and reclaimed nothing. This login can never
+    /// enumerate or remove anything below such a directory, so the walk must
+    /// skip it and list the rest. An unlistable scan root still fails closed.
+    /// GNU find's `-readable`/`-executable` express "this login can enter it";
+    /// BSD find keeps the strict walk, so this is a Linux test.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn posix_inventory_skips_subtrees_the_login_cannot_enter_but_not_its_roots() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        struct Restore(Vec<std::path::PathBuf>);
+        impl Drop for Restore {
+            // A mode-000 tree left behind is exactly what broke these workers.
+            fn drop(&mut self) {
+                for path in &self.0 {
+                    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+                }
+            }
+        }
+
+        let fixture = posix_inventory_fixture();
+        let root = fixture.path();
+        let base = root.join("projects");
+        let temp = root.join("worker-temp");
+        let candidates = [
+            base.join("repo/.rch-target-worker-job-1"),
+            temp.join("rch_target_legacy"),
+            temp.join("rch/project/hash/.rch-target-worker-pool-key"),
+        ];
+        // Neither listable nor searchable, listable only, searchable only: one
+        // in each walk (configured root, then the temp base's two walks).
+        let denied = [
+            (base.join("repo/.rch-tmp/.tmpA/unreadable"), 0o000),
+            (base.join("other/unsearchable"), 0o400),
+            (temp.join("lost+found"), 0o300),
+        ];
+        for candidate in &candidates {
+            fs::create_dir_all(candidate).unwrap();
+            fs::write(candidate.join("artifact"), b"preserved").unwrap();
+        }
+        for (directory, _) in &denied {
+            fs::create_dir_all(directory.join(".rch-target-worker-job-hidden")).unwrap();
+        }
+        let _restore = Restore(
+            denied
+                .iter()
+                .map(|(directory, _)| directory.clone())
+                .chain([base.clone(), temp.clone()])
+                .collect(),
+        );
+        for (directory, mode) in &denied {
+            fs::set_permissions(directory, fs::Permissions::from_mode(*mode)).unwrap();
+        }
+        if fs::read_dir(&denied[0].0).is_ok() {
+            eprintln!(
+                "skipping: this login reads mode-000 directories; run as an unprivileged user"
+            );
+            return;
+        }
+
+        let output = posix_inventory_fixture_output(root, &base, &temp, None);
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let entries = parse_target_entries(&stdout);
+        assert_eq!(entries.len(), candidates.len(), "{entries:?}");
+        for candidate in &candidates {
+            let physical = fs::canonicalize(candidate).unwrap();
+            assert!(
+                entries
+                    .iter()
+                    .any(|entry| entry.path == physical.to_str().unwrap()),
+                "{stdout}"
+            );
+            assert_eq!(fs::read(candidate.join("artifact")).unwrap(), b"preserved");
+        }
+
+        // A scan root this login cannot list is never reported as empty.
+        for unlistable in [&base, &temp] {
+            fs::set_permissions(unlistable, fs::Permissions::from_mode(0o300)).unwrap();
+            let output = posix_inventory_fixture_output(root, &base, &temp, None);
+            fs::set_permissions(unlistable, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(!output.status.success(), "{output:?}");
+            assert!(parse_target_entries(&String::from_utf8_lossy(&output.stdout)).is_empty());
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("RCH_GC_DISCOVERY_INCOMPLETE")
+            );
+        }
+    }
+
     /// The glob gc enumerates with must stay welded to the prefix the creator
     /// uses; a rename on one side is exactly how these dirs went unscanned.
     #[test]
@@ -4577,10 +4700,10 @@ exec /usr/bin/find "$@"
         // The one discovery walk reaches the tmp base for every name an
         // enabled pass selects, not just depth-1 `rch_target_*`.
         assert!(cmd.contains(&format!(
-            "find \"$__tmpscan\" -maxdepth {TMPBASE_MAXDEPTH} -type d \\( -name \".rch-target-*-job-*\" -o -name \".rch-target-*-pid-*\" -o -name \".rch-target-*-pool-*\" -o -name \".rch-target\" \\)"
+            "__gc_walk \"$__tmpscan\" {TMPBASE_MAXDEPTH} -name \".rch-target-*-job-*\" -o -name \".rch-target-*-pid-*\" -o -name \".rch-target-*-pool-*\" -o -name \".rch-target\" >> \"$__all\""
         )));
         // The legacy depth-1 pass is retained, not replaced.
-        assert!(cmd.contains("-maxdepth 1 -type d -name \"rch_target_*\""));
+        assert!(cmd.contains("__gc_walk \"$__tmpscan\" 1 -name \"rch_target_*\" >> \"$__all\""));
         // Each pass selects its own names from that list.
         for selection in [
             "__gc_select \"$__tmpf\" \".rch-target-*-job-*\" \".rch-target-*-pid-*\" \"rch_target_*\";",
@@ -4590,7 +4713,7 @@ exec /usr/bin/find "$@"
             assert!(cmd.contains(selection), "missing {selection}");
         }
         // The walk happens once per root, however many passes are enabled.
-        assert_eq!(cmd.matches("find \"$__rt\" -maxdepth 8").count(), 1);
+        assert_eq!(cmd.matches("__gc_walk \"$__rt\" 8 ").count(), 1);
         // A base that is also under the tmp base can list a dir twice; dedup
         // of the one list keeps the byte-cap pass's total_kb honest.
         assert!(cmd.contains("sort -u \"$__all\" -o \"$__ded\""));
@@ -4627,11 +4750,11 @@ exec /usr/bin/find "$@"
         // Every tmp-base scan must sit behind the resolved, guarded variable —
         // never scan `$__tmpbase` directly, which is only the mktemp location.
         assert!(
-            !cmd.contains("find \"$__tmpbase\""),
+            !cmd.contains("find \"$__tmpbase\"") && !cmd.contains("__gc_walk \"$__tmpbase\""),
             "tmp-base scans must use the resolved $__tmpscan, not $__tmpbase"
         );
         // ...and each such scan is gated on it being non-empty.
-        let scans = cmd.matches("find \"$__tmpscan\"").count();
+        let scans = cmd.matches("__gc_walk \"$__tmpscan\"").count();
         let gates = cmd.matches("if [ -n \"$__tmpscan\" ]; then").count();
         assert_eq!(
             scans, 2,
@@ -4774,12 +4897,14 @@ exec /usr/bin/find "$@"
         // Per-job discovery is depth-bounded, pruned, and job/pid-only (pooled
         // dirs are reused and never swept).
         assert!(cmd.contains(
-            "find \"$__rt\" -maxdepth 8 -type d \\( -name \".rch-target-*-job-*\" -o -name \".rch-target-*-pid-*\" \\) -prune"
+            "__gc_walk \"$__rt\" 8 -name \".rch-target-*-job-*\" -o -name \".rch-target-*-pid-*\" >> \"$__all\""
         ));
+        assert!(cmd.contains("-type d \\( \\( \"$@\" \\) -prune"));
+        assert!(cmd.contains("-type d \\( \"$@\" \\) -prune"));
         assert!(!cmd.contains("sweep-pool"));
         // 6dj11: the legacy tmp-base pass, depth-guarded so /tmp is never swept.
         assert!(cmd.contains(
-            "if [ -n \"$__tmpscan\" ]; then if ! find \"$__tmpscan\" -maxdepth 1 -type d -name \"rch_target_*\" -prune"
+            "if [ -n \"$__tmpscan\" ]; then if ! __gc_walk \"$__tmpscan\" 1 -name \"rch_target_*\" >> \"$__all\""
         ));
         // Metrics survive the loop: no `find | while` pipe subshell.
         assert!(cmd.contains("done < \"$__tmpf\""));
@@ -4796,7 +4921,7 @@ exec /usr/bin/find "$@"
         // Cargo caches, in one pass: what the dry run lists is what the sweep
         // acts on.
         assert!(cmd.contains(
-            "-o -name \".rch-target-*-pool-*\" -o -name \".rch-target\" -o -name \"rch-cargo-cache-*\" \\) -prune"
+            "-o -name \".rch-target-*-pool-*\" -o -name \".rch-target\" -o -name \"rch-cargo-cache-*\" >> \"$__all\""
         ));
         assert!(cmd.contains(
             "__gc_select \"$__tmpf\" \".rch-target-*-pool-*\" \".rch-target\" \"rch-cargo-cache-*\";"
