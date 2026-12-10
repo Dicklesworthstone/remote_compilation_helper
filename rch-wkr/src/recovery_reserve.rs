@@ -1211,8 +1211,58 @@ mod imp {
             .or_else(|| value.as_u64().map(i128::from))
     }
 
+    /// The `[device, inode]` identities a header's immutable block binds.
+    const IDENTITIES: [&str; 4] = ["file", "private", "registry", "scratch"];
+
+    /// The `(recorded, live)` device numbers when `recorded` differs from
+    /// `expected` only because the reserve's filesystem was renumbered: the
+    /// same fields, an identical version, uid, capacity and every inode, and
+    /// one recorded device for all four identities where the live one differs.
+    ///
+    /// `st_dev` is a mount-time number, not a persistent identity. macOS
+    /// numbers APFS volumes in mount order at each boot, and Linux gives btrfs
+    /// subvolumes and other anonymous-device filesystems theirs at mount, so a
+    /// reboot can renumber an unchanged reserve (bd-pz6t4). Its inodes still
+    /// bind the header to this file and these directories, and `validate`
+    /// proves from live `stat`s that all of them are on the registry's
+    /// filesystem now. A header naming two devices, or any other difference,
+    /// is still a foreign header.
+    fn renumbered<'a>(recorded: &'a Value, expected: &'a Value) -> Option<(&'a Value, &'a Value)> {
+        let (recorded, expected) = (recorded.as_object()?, expected.as_object()?);
+        if recorded.len() != expected.len() {
+            return None;
+        }
+        let mut devices = None;
+        for (key, live) in expected {
+            let held = recorded.get(key)?;
+            if !IDENTITIES.contains(&key.as_str()) {
+                if held != live {
+                    return None;
+                }
+                continue;
+            }
+            let (Some([old, inode]), Some([now, live_inode])) = (
+                held.as_array().map(Vec::as_slice),
+                live.as_array().map(Vec::as_slice),
+            ) else {
+                return None;
+            };
+            if !is_int(old)
+                || old == now
+                || inode != live_inode
+                || *devices.get_or_insert((old, now)) != (old, now)
+            {
+                return None;
+            }
+        }
+        devices
+    }
+
     /// Validate one header slot exactly as the original implementation did,
-    /// including which defect wins when several are present.
+    /// including which defect wins when several are present. One exception: a
+    /// header written before its filesystem was renumbered (see `renumbered`)
+    /// is this reserve's header, and its body comes back rebased onto the live
+    /// device, so the next header write records the live number.
     pub(super) fn parse_slot(data: &[u8], immutable: &Value) -> Result<(i128, Value), SlotError> {
         use SlotError::{Incomplete, Unsafe};
         let envelope: Value = serde_json::from_slice(data).map_err(|_| Incomplete)?;
@@ -1227,9 +1277,13 @@ mod imp {
         }
         let fields = body.as_object().ok_or(Incomplete)?;
         let field = |name: &str| fields.get(name).ok_or(Incomplete);
-        if field("immutable")? != immutable {
-            return Err(Unsafe("reserve header identity mismatch"));
-        }
+        let renumbering = match field("immutable")? {
+            recorded if recorded == immutable => None,
+            recorded => Some(
+                renumbered(recorded, immutable)
+                    .ok_or(Unsafe("reserve header identity mismatch"))?,
+            ),
+        };
         let sequence = field("sequence")?;
         let sequence = match as_int(sequence) {
             Some(value) if is_int(sequence) && value > 0 => value,
@@ -1269,7 +1323,23 @@ mod imp {
                 return Err(Unsafe("invalid reserve claim binding"));
             }
         }
-        Ok((sequence, body.clone()))
+        let Some((old, live)) = renumbering else {
+            return Ok((sequence, body.clone()));
+        };
+        // A bound claim record lives on its reserve's filesystem, so it was
+        // renumbered with it. One recorded on any other device is foreign.
+        let mut body = body.clone();
+        if let Some(file) = body
+            .get_mut("claim")
+            .and_then(|claim| claim.get_mut("file"))
+        {
+            if file[0] != *old {
+                return Err(Unsafe("reserve header identity mismatch"));
+            }
+            file[0] = live.clone();
+        }
+        body["immutable"] = immutable.clone();
+        Ok((sequence, body))
     }
 
     fn callback(reserve: &mut Reserve, operation: &str, name: &str) -> Result<(), Failure> {
@@ -1596,8 +1666,8 @@ mod tests {
 
     #[cfg(unix)]
     mod posix {
-        use super::super::Failure;
         use super::super::imp::{Reserve, SlotError, normalize, parse_slot, split};
+        use super::super::{Failure, canonical};
         use super::{CLAIM, GOLDEN_DARWIN, GOLDEN_ENVELOPE, golden_immutable, golden_immutable_on};
         use std::os::unix::fs::PermissionsExt as _;
         use std::path::{Path, PathBuf};
@@ -1685,6 +1755,223 @@ mod tests {
                 parse_slot(GOLDEN_DARWIN.as_bytes(), &other),
                 Err(SlotError::Unsafe("reserve header identity mismatch"))
             ));
+        }
+
+        /// bd-pz6t4: mminiold's header named device 16777234 after a reboot
+        /// renumbered its APFS Data volume to 16777233. Every inode, the uid
+        /// and the capacity still matched. The same reserve on the new number
+        /// is accepted, with its devices (the bound claim's too) rebased onto
+        /// the live one.
+        #[test]
+        fn golden_darwin_header_survives_its_volume_being_renumbered() {
+            let live = golden_immutable_on(16_777_233);
+            let (sequence, body) = parse_slot(GOLDEN_DARWIN.as_bytes(), &live).ok().unwrap();
+            assert_eq!(sequence, 7);
+            assert_eq!(body["immutable"], live);
+            assert_eq!(body["claim"]["file"], serde_json::json!([16_777_233, 99]));
+            assert_eq!(body["claim"]["name"], CLAIM);
+            // Any difference besides one uniform device number is still foreign.
+            let mut other_file = live.clone();
+            other_file["file"][1] = 124.into();
+            let mut two_devices = golden_immutable_on(16_777_234);
+            two_devices["registry"][0] = 16_777_233.into();
+            let mut other_user = live.clone();
+            other_user["uid"] = 502.into();
+            let mut other_capacity = live.clone();
+            other_capacity["capacity"] = 1.into();
+            for (case, expected) in [
+                ("other file", other_file),
+                ("two devices", two_devices),
+                ("other user", other_user),
+                ("other capacity", other_capacity),
+            ] {
+                assert!(
+                    matches!(
+                        parse_slot(GOLDEN_DARWIN.as_bytes(), &expected),
+                        Err(SlotError::Unsafe("reserve header identity mismatch"))
+                    ),
+                    "{case}"
+                );
+            }
+        }
+
+        /// Rewrite both header slots through `edit`, with valid checksums.
+        fn rewrite_header(registry: &Path, edit: impl Fn(&mut serde_json::Value)) {
+            use sha2::Digest as _;
+            use std::os::unix::fs::FileExt as _;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(reserve_file(registry))
+                .unwrap();
+            for offset in [0, 2048] {
+                let mut slot = vec![0u8; 2048];
+                file.read_exact_at(&mut slot, offset).unwrap();
+                let length = slot
+                    .iter()
+                    .rposition(|byte| *byte != 0)
+                    .map_or(0, |last| last + 1);
+                let mut envelope: serde_json::Value =
+                    serde_json::from_slice(&slot[..length]).unwrap();
+                edit(&mut envelope["body"]);
+                let digest: String = sha2::Sha256::digest(canonical(&envelope["body"]).as_bytes())
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect();
+                envelope["sha256"] = digest.into();
+                let mut data = canonical(&envelope).into_bytes();
+                data.resize(2048, 0);
+                file.write_all_at(&data, offset).unwrap();
+            }
+        }
+
+        /// Name `device` everywhere the header names the reserve's filesystem,
+        /// as a header written before a reboot renumbered that filesystem.
+        fn on_device(body: &mut serde_json::Value, device: i64) {
+            for key in ["file", "private", "registry", "scratch"] {
+                body["immutable"][key][0] = device.into();
+            }
+            if body["claim"].is_object() {
+                body["claim"]["file"][0] = device.into();
+            }
+        }
+
+        /// The device number the reserve's newest header slot records.
+        fn recorded_device(registry: &Path) -> i64 {
+            let header = std::fs::read(reserve_file(registry)).unwrap();
+            let newest = header[..4096]
+                .chunks(2048)
+                .map(|slot| {
+                    let length = slot.iter().rposition(|byte| *byte != 0).unwrap();
+                    let envelope: serde_json::Value =
+                        serde_json::from_slice(&slot[..=length]).unwrap();
+                    envelope["body"].clone()
+                })
+                .max_by_key(|body| body["sequence"].as_i64().unwrap())
+                .unwrap();
+            newest["immutable"]["registry"][0].as_i64().unwrap()
+        }
+
+        /// A spent reserve whose generation has bound a GC claim record.
+        fn bound(registry: &Path) -> String {
+            let mut reserve = provisioned(registry);
+            reserve.lock(true).unwrap();
+            reserve.spend().unwrap();
+            let name = write_claim(registry, b"gc owner\n", 0o600);
+            let claim = reserve.claim(&name, false).unwrap();
+            let epoch = reserve_epoch(&reserve);
+            reserve.write(Some(&epoch), Some(claim), None).unwrap();
+            name
+        }
+
+        /// bd-pz6t4: macOS numbers APFS volumes in mount order at boot and
+        /// Linux gives btrfs subvolumes anonymous device numbers at mount, so
+        /// a reboot can renumber the filesystem under an unchanged reserve.
+        #[test]
+        fn a_reserve_renumbered_by_a_reboot_is_still_the_same_reserve() {
+            let fixture = fixture();
+            drop(provisioned(&fixture.registry));
+            let live = recorded_device(&fixture.registry);
+            rewrite_header(&fixture.registry, |body| on_device(body, live + 1));
+            let path = reserve_file(&fixture.registry);
+            let before = std::fs::read(&path).unwrap();
+            let mut joined = open(&fixture.registry, true, 0).unwrap();
+            joined.lock(false).unwrap();
+            joined.initialize().unwrap();
+            assert!(joined.ready().unwrap());
+            drop(joined);
+            // Using it takes no header write: a full disk's recovery can.
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            let mut recovering = open(&fixture.registry, false, 0).unwrap();
+            recovering.lock(true).unwrap();
+            recovering.load().unwrap();
+            recovering.spend().unwrap();
+            drop(recovering);
+            // Its next header records the live number again.
+            assert_eq!(recorded_device(&fixture.registry), live);
+            let mut refill = open(&fixture.registry, true, 0).unwrap();
+            refill.lock(true).unwrap();
+            refill.initialize().unwrap();
+            refill.replenish().unwrap();
+            assert!(refill.ready().unwrap());
+        }
+
+        /// A claim bound before the reboot is rebased with its reserve: refill
+        /// still waits for that exact record's same-inode receipt.
+        #[test]
+        fn a_renumbered_bound_claim_still_gates_refill_until_its_receipt() {
+            let fixture = fixture();
+            let name = bound(&fixture.registry);
+            let live = recorded_device(&fixture.registry);
+            rewrite_header(&fixture.registry, |body| on_device(body, live + 1));
+            let mut reserve = open(&fixture.registry, true, 0).unwrap();
+            reserve.lock(true).unwrap();
+            reserve.initialize().unwrap();
+            assert!(!reserve.reconcile_receipt().unwrap());
+            assert_eq!(
+                message(reserve.replenish().unwrap_err()),
+                "pressure: recovery-pending"
+            );
+            let released = fixture.registry.join("released");
+            std::fs::create_dir(&released).unwrap();
+            std::fs::set_permissions(&released, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::rename(fixture.registry.join(&name), released.join(&name)).unwrap();
+            assert!(reserve.reconcile_receipt().unwrap());
+            reserve.replenish().unwrap();
+            assert!(reserve.ready().unwrap());
+        }
+
+        /// Only one uniform renumbering is the same reserve. Two filesystems in
+        /// one header, a claim on another filesystem, or any other identity
+        /// difference still refuses, and nothing rewrites that header.
+        #[test]
+        fn renumbering_never_admits_a_foreign_or_inconsistent_header() {
+            /// Edit a header body, given the live device number.
+            type Edit = fn(&mut serde_json::Value, i64);
+            let cases: [(&str, Edit); 4] = [
+                ("two filesystems", |body, live| {
+                    body["immutable"]["registry"][0] = (live + 1).into();
+                }),
+                ("claim on another filesystem", |body, live| {
+                    on_device(body, live + 1);
+                    if body["claim"].is_object() {
+                        body["claim"]["file"][0] = (live + 2).into();
+                    }
+                }),
+                ("another file", |body, live| {
+                    on_device(body, live + 1);
+                    let inode = body["immutable"]["file"][1].as_u64().unwrap();
+                    body["immutable"]["file"][1] = (inode + 1).into();
+                }),
+                ("another user", |body, live| {
+                    on_device(body, live + 1);
+                    let uid = body["immutable"]["uid"].as_u64().unwrap();
+                    body["immutable"]["uid"] = (uid + 1).into();
+                }),
+            ];
+            for (case, edit) in cases {
+                let fixture = fixture();
+                bound(&fixture.registry);
+                let live = recorded_device(&fixture.registry);
+                rewrite_header(&fixture.registry, |body| edit(body, live));
+                let path = reserve_file(&fixture.registry);
+                let before = std::fs::read(&path).unwrap();
+                let mut opener = open(&fixture.registry, true, 0).unwrap();
+                opener.lock(false).unwrap();
+                assert_eq!(
+                    message(opener.initialize().unwrap_err()),
+                    "reserve header identity mismatch",
+                    "{case}"
+                );
+                drop(opener);
+                let mut recovering = open(&fixture.registry, false, 0).unwrap();
+                assert_eq!(
+                    message(recovering.load().unwrap_err()),
+                    "reserve header identity mismatch",
+                    "{case}"
+                );
+                assert_eq!(std::fs::read(&path).unwrap(), before, "{case}");
+            }
         }
 
         #[test]

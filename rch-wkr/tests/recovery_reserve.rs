@@ -400,6 +400,95 @@ fn corrupt_headers_refuse_admission() {
     assert!(!fixture.marker().exists());
 }
 
+/// Rewrite both header slots of `reserve` with the device number in each of
+/// the named identities replaced, and a valid checksum. Headers are canonical
+/// JSON, so a device number appears exactly as `"<name>":[<device>,`.
+fn renumber(reserve: &Path, names: &[&str], from: u64, to: u64) {
+    use sha2::Digest as _;
+    use std::os::unix::fs::FileExt as _;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(reserve)
+        .unwrap();
+    for offset in [0, 2048] {
+        let mut slot = vec![0u8; 2048];
+        file.read_exact_at(&mut slot, offset).unwrap();
+        let length = slot.iter().rposition(|byte| *byte != 0).unwrap() + 1;
+        let envelope = std::str::from_utf8(&slot[..length]).unwrap();
+        let (body, _) = envelope
+            .strip_prefix("{\"body\":")
+            .and_then(|rest| rest.rsplit_once(",\"sha256\":"))
+            .unwrap();
+        let mut body = body.to_owned();
+        for name in names {
+            let (old, new) = (format!("\"{name}\":[{from},"), format!("\"{name}\":[{to},"));
+            assert_eq!(body.matches(&old).count(), 1, "{name} in {body}");
+            body = body.replace(&old, &new);
+        }
+        let digest: String = sha2::Sha256::digest(body.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let mut data = format!("{{\"body\":{body},\"sha256\":\"{digest}\"}}").into_bytes();
+        data.resize(2048, 0);
+        file.write_all_at(&data, offset).unwrap();
+    }
+}
+
+/// bd-pz6t4: a reboot renumbered mminiold's APFS Data volume (16777234 to
+/// 16777233) under an unchanged reserve. Its header still named the old
+/// number, so every readiness probe refused it with "reserve header identity
+/// mismatch" and every 2.1.38+ dispatcher excluded the worker. Linux btrfs
+/// subvolumes get their device numbers at mount time too.
+#[test]
+fn a_reserve_renumbered_by_a_reboot_still_probes_admits_and_recovers() {
+    let fixture = Fixture::new();
+    let ready = run(&readiness_command(fixture.registry()), b"");
+    assert!(ready.status.success(), "{}", stderr(&ready));
+    let live = std::fs::metadata(fixture.reserve()).unwrap().dev();
+    let all = ["file", "private", "registry", "scratch"];
+    renumber(&fixture.reserve(), &all, live, live + 1);
+    let header = std::fs::read(fixture.reserve()).unwrap();
+    let probe = run(&readiness_command(fixture.registry()), b"");
+    assert!(probe.status.success(), "{}", stderr(&probe));
+    let admitted = run(
+        &admission_command(fixture.registry(), &fixture.touch_marker()),
+        b"",
+    );
+    assert!(admitted.status.success(), "{}", stderr(&admitted));
+    assert!(fixture.marker().exists());
+    let recovered = run(
+        &recovery_command(
+            fixture.registry(),
+            "test \"$RCH_RECOVERY_RESERVE_MODE\" = shared && printf recovered",
+        ),
+        b"",
+    );
+    assert!(recovered.status.success(), "{}", stderr(&recovered));
+    assert_eq!(recovered.stdout, b"recovered");
+    // None of them needed to write: a full disk's recovery can use it as is.
+    assert_eq!(std::fs::read(fixture.reserve()).unwrap(), header);
+
+    // A header that names two filesystems is still foreign, and recovery
+    // refuses it without running its payload.
+    renumber(&fixture.reserve(), &["registry"], live + 1, live);
+    let probe = run(&readiness_command(fixture.registry()), b"");
+    assert_eq!(probe.status.code(), Some(74), "{}", stderr(&probe));
+    assert!(
+        stderr(&probe).contains("reserve header identity mismatch"),
+        "{}",
+        stderr(&probe)
+    );
+    let blocked = fixture.registry.parent().unwrap().join("blocked");
+    let refused = run(
+        &recovery_command(fixture.registry(), &format!("touch {}", blocked.display())),
+        b"",
+    );
+    assert_eq!(refused.status.code(), Some(74), "{}", stderr(&refused));
+    assert!(!blocked.exists());
+}
+
 fn write_claim(directory: &Path, content: &[u8]) -> String {
     use sha2::Digest as _;
     let digest: String = sha2::Sha256::digest(content)
