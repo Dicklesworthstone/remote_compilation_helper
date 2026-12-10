@@ -2220,6 +2220,7 @@ wait
             workers_config_path: None,
             client_lease_dir: crate::test_client_lease_directory(),
             client_lease_scans: Arc::new(tokio::sync::Semaphore::new(1)),
+            client_lease_census: Default::default(),
             admission_barrier: Arc::new(tokio::sync::RwLock::new(
                 crate::restart_admission::RestartAdmissionState::default(),
             )),

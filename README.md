@@ -816,18 +816,30 @@ not create locks or change files. `--apply` rechecks each journal under its
 exclusive ownership lock. Only acknowledged terminal journals with no recovery
 recipe, or with a valid explicit release of their exact evidence, are eligible.
 A dead wrapper alone does not authorize deletion: unfinished, unacknowledged,
-legacy, unknown and recoverable evidence remains. Persistent recovery-lock
-inodes also remain because replacing them could split journal ownership.
-Unreleased predecessor snapshots, source trees, staging and caller outputs are
-not pruned.
+legacy, unknown and recoverable evidence remains. Prune keeps recovery-lock
+files, including those of the journals it removes; the daemon later removes
+old ones whose journal is gone (see below). Unreleased predecessor snapshots,
+source trees, staging and caller outputs are not pruned.
 
 The daemon also reclaims eligible history older than one hour every minute.
 Each pass attempts at most 64 jobs, with separate 64 MiB allowances for journal
 documents and released payloads. It resumes after the previous pass's last
 attempt, so busy locks or damaged evidence cannot indefinitely prevent cleanup
 of other jobs. Maintenance retains unreadable entries and continues checking
-their neighbors. Restart readiness uses an independent, read-only scan and
-still refuses to confirm quiescence if any journal cannot be inspected.
+their neighbors. Each pass also removes up to 1,024 empty recovery-lock files
+that are over an hour old and whose journal is gone. It holds each lock while
+removing it, and every owner checks after locking that the name still refers
+to its file, so a later owner locks a new file instead of sharing the old one.
+
+Restart readiness uses an independent, read-only scan and still refuses to
+confirm quiescence if any journal it reads cannot be inspected. It does not
+reread settled history. Every writer publishes a journal by renaming a new
+file over it, so while the directory lists the same inode, a terminal,
+acknowledged journal, or an unfinished one whose recorded owner process is
+provably gone, keeps the verdict the daemon read from it. Every other journal
+is read on each check, so a check costs one directory listing plus the live
+journals, not the whole history. A first check that overruns its 3-second
+budget keeps running in the background, and later checks reuse what it read.
 Journal reads are capped at 64 MiB, including files that grow during a read;
 oversized evidence is preserved and reported as unreadable.
 

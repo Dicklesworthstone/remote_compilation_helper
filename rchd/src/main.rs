@@ -297,6 +297,7 @@ pub(crate) fn test_daemon_context(pool: workers::WorkerPool) -> DaemonContext {
         workers_config_path: None,
         client_lease_dir: test_client_lease_directory(),
         client_lease_scans: Arc::new(tokio::sync::Semaphore::new(1)),
+        client_lease_census: Default::default(),
         admission_barrier: Arc::new(tokio::sync::RwLock::new(
             restart_admission::RestartAdmissionState::default(),
         )),
@@ -361,6 +362,8 @@ pub struct DaemonContext {
     pub client_lease_dir: std::path::PathBuf,
     /// One census per daemon; clones share the permit through scan completion.
     pub client_lease_scans: Arc<tokio::sync::Semaphore>,
+    /// Settled journal verdicts shared by every census for the daemon's life.
+    pub(crate) client_lease_census: Arc<api::ClientLeaseCensus>,
     /// Stops new worker selection while a restart remediator proves quiescence.
     /// This is shared with the socket API so check-and-close admission occurs
     /// in the daemon rather than in a racy CLI preflight.
@@ -1711,6 +1714,7 @@ async fn async_main() -> Result<()> {
         workers_config_path: cli.workers_config.clone(),
         client_lease_dir: rch_common::job_identity::default_job_lease_directory(),
         client_lease_scans: Arc::new(tokio::sync::Semaphore::new(1)),
+        client_lease_census: Default::default(),
         admission_barrier: Arc::new(RwLock::new(
             restart_admission::RestartAdmissionState::default(),
         )),
@@ -3105,6 +3109,7 @@ mod tests {
             workers_config_path: None,
             client_lease_dir: test_client_lease_directory(),
             client_lease_scans: Arc::new(tokio::sync::Semaphore::new(1)),
+            client_lease_census: Default::default(),
             admission_barrier: Arc::new(RwLock::new(
                 restart_admission::RestartAdmissionState::default(),
             )),
@@ -3165,6 +3170,7 @@ mod tests {
             workers_config_path: None,
             client_lease_dir: test_client_lease_directory(),
             client_lease_scans: Arc::new(tokio::sync::Semaphore::new(1)),
+            client_lease_census: Default::default(),
             admission_barrier: Arc::new(RwLock::new(
                 restart_admission::RestartAdmissionState::default(),
             )),
@@ -3225,6 +3231,7 @@ mod tests {
             workers_config_path: None,
             client_lease_dir: test_client_lease_directory(),
             client_lease_scans: Arc::new(tokio::sync::Semaphore::new(1)),
+            client_lease_census: Default::default(),
             admission_barrier: Arc::new(RwLock::new(
                 restart_admission::RestartAdmissionState::default(),
             )),
@@ -3268,6 +3275,7 @@ mod tests {
             workers_config_path: None,
             client_lease_dir: test_client_lease_directory(),
             client_lease_scans: Arc::new(tokio::sync::Semaphore::new(1)),
+            client_lease_census: Default::default(),
             admission_barrier: Arc::new(RwLock::new(
                 restart_admission::RestartAdmissionState::default(),
             )),
@@ -3332,6 +3340,7 @@ mod tests {
             workers_config_path: None,
             client_lease_dir: test_client_lease_directory(),
             client_lease_scans: Arc::new(tokio::sync::Semaphore::new(1)),
+            client_lease_census: Default::default(),
             admission_barrier: Arc::new(RwLock::new(
                 restart_admission::RestartAdmissionState::default(),
             )),
@@ -3394,6 +3403,7 @@ mod tests {
             workers_config_path: None,
             client_lease_dir: test_client_lease_directory(),
             client_lease_scans: Arc::new(tokio::sync::Semaphore::new(1)),
+            client_lease_census: Default::default(),
             admission_barrier: Arc::new(RwLock::new(
                 restart_admission::RestartAdmissionState::default(),
             )),

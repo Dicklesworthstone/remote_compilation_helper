@@ -60,7 +60,9 @@ pub fn default_job_lease_directory() -> PathBuf {
 }
 
 /// Descriptor-bound journal ownership shared by live writers, recovery and
-/// the daemon's history reaper. The persistent lock inode is never unlinked.
+/// the daemon's history reaper. The persistent lock inode outlives its
+/// journal's writers; only an old, empty lock whose journal is gone is ever
+/// unlinked, under its own lock ([`journal::JobJournalGate::remove_orphaned_gate`]).
 #[cfg(unix)]
 pub mod journal {
     use super::{
@@ -199,18 +201,39 @@ pub mod journal {
         /// Only direct child names are accepted. Symlinks and special files
         /// are rejected by the same nonblocking reader as single-lease reads.
         pub fn read_lease_bytes(&self, name: &OsStr) -> Result<Vec<u8>> {
+            self.read_lease_bytes_with_inode(name)
+                .map(|(_, bytes)| bytes)
+        }
+
+        /// Like [`Self::read_lease_bytes`], plus the inode the bytes were read
+        /// from. Every rch writer publishes a journal by renaming a complete
+        /// private temporary over its name, so a published inode's bytes never
+        /// change and each later publication names a different inode.
+        pub fn read_lease_bytes_with_inode(&self, name: &OsStr) -> Result<(u64, Vec<u8>)> {
             ensure!(
                 Path::new(name).file_name() == Some(name),
                 "lease census requires a direct child name"
             );
             let name = CString::new(name.as_bytes())?;
-            read_regular_at(self.directory.as_fd(), &name).map(|(_, bytes)| bytes)
+            let (file, bytes) = read_regular_at(self.directory.as_fd(), &name)?;
+            Ok((file.metadata()?.ino(), bytes))
         }
 
         /// Enumerate the same directory descriptor used to read journals. A
         /// separate path-based `read_dir` could race directory replacement and
         /// enumerate one inode while inspecting another, missing live leases.
         pub fn entries(&self) -> Result<impl Iterator<Item = std::io::Result<OsString>>> {
+            Ok(self
+                .entries_with_inodes()?
+                .map(|entry| entry.map(|(name, _)| name)))
+        }
+
+        /// [`Self::entries`] with the inode number each directory entry
+        /// reports. Nothing is opened or stat'ed: on a large, busy history
+        /// directory one stat per journal costs as much as reading it.
+        pub fn entries_with_inodes(
+            &self,
+        ) -> Result<impl Iterator<Item = std::io::Result<(OsString, u64)>>> {
             let mut entries =
                 rustix::fs::Dir::read_from(&self.directory).map_err(std::io::Error::from)?;
             Ok(std::iter::from_fn(move || {
@@ -219,13 +242,19 @@ pub mod journal {
                         Ok(entry) => {
                             let name = entry.file_name().to_bytes();
                             if name != b"." && name != b".." {
-                                return Some(Ok(OsStr::from_bytes(name).to_owned()));
+                                return Some(Ok((OsStr::from_bytes(name).to_owned(), entry.ino())));
                             }
                         }
                         Err(error) => return Some(Err(std::io::Error::from(error))),
                     }
                 }
             }))
+        }
+
+        /// Device and inode of the held directory, for state bound to it.
+        pub fn identity(&self) -> Result<(u64, u64)> {
+            let metadata = self.directory.metadata()?;
+            Ok((metadata.dev(), metadata.ino()))
         }
 
         pub fn verify(&self) -> Result<()> {
@@ -1096,6 +1125,59 @@ pub mod journal {
             let _ = self.directory.sync_all();
             Ok(true)
         }
+
+        /// Unlink this held gate once its journal is gone. Only the empty,
+        /// private lock of a canonical wrapper journal whose inode is at least
+        /// `min_age` old qualifies, so a wrapper that has just created its
+        /// gate and not yet published its journal keeps it. The unlink happens
+        /// while this handle holds the exclusive lock: a process that opened
+        /// the inode earlier and locks it after the release fails `verify` in
+        /// `try_acquire`, because the name no longer names that inode, so it
+        /// can never share ownership with a gate created later under the same
+        /// name. Without a directory sync a crash can bring the empty lock
+        /// back, which a later pass removes again.
+        pub fn remove_orphaned_gate(&self, min_age: Duration) -> Result<bool> {
+            let canonical = self
+                .journal_name
+                .to_str()
+                .ok()
+                .and_then(|name| name.strip_suffix(".json"))
+                .is_some_and(canonical_wrapper);
+            if !canonical {
+                return Ok(false);
+            }
+            self.verify()?;
+            match rustix::fs::statat(
+                self.directory.as_fd(),
+                self.journal_name.as_c_str(),
+                rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+            ) {
+                Ok(_) => return Ok(false),
+                Err(rustix::io::Errno::NOENT) => {}
+                Err(error) => return Err(std::io::Error::from(error).into()),
+            }
+            let metadata = self.gate.metadata()?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .context("system time is before the Unix epoch")?
+                .as_secs();
+            let settled = |seconds: i64| {
+                u64::try_from(seconds)
+                    .ok()
+                    .and_then(|seconds| now.checked_sub(seconds))
+                    .is_some_and(|age| age >= min_age.as_secs())
+            };
+            if metadata.len() != 0 || !settled(metadata.mtime()) || !settled(metadata.ctime()) {
+                return Ok(false);
+            }
+            self.verify()?;
+            Ok(rustix::fs::unlinkat(
+                self.directory.as_fd(),
+                self.gate_name.as_c_str(),
+                rustix::fs::AtFlags::empty(),
+            )
+            .is_ok())
+        }
     }
 
     fn publish_snapshot_name(
@@ -1333,6 +1415,92 @@ pub mod journal {
             let path = directory.join(format!("{}.json", lease.identity.local_wrapper_id));
             write_private(&path, &serde_json::to_vec(&lease).unwrap());
             (lease, path)
+        }
+
+        #[test]
+        fn census_inodes_match_the_read_journal_and_change_on_republication() {
+            let root = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let (lease, path) = prunable_history(root.path());
+            let name = path.file_name().unwrap().to_owned();
+            let directory = JobLeaseDirectory::open(root.path()).unwrap();
+            let enumerated = |directory: &JobLeaseDirectory| {
+                directory
+                    .entries_with_inodes()
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .find(|(entry, _)| *entry == name)
+                    .unwrap()
+                    .1
+            };
+            let (read, bytes) = directory.read_lease_bytes_with_inode(&name).unwrap();
+            assert_eq!(bytes, serde_json::to_vec(&lease).unwrap());
+            assert_eq!(read, std::fs::metadata(&path).unwrap().ino());
+            assert_eq!(enumerated(&directory), read);
+            assert_eq!(
+                directory.identity().unwrap(),
+                (
+                    std::fs::metadata(root.path()).unwrap().dev(),
+                    std::fs::metadata(root.path()).unwrap().ino()
+                )
+            );
+
+            // Writers publish by renaming a complete temporary over the name.
+            let temporary = root.path().join(".republished.tmp");
+            write_private(&temporary, b"{}");
+            std::fs::rename(&temporary, &path).unwrap();
+            let (republished, bytes) = directory.read_lease_bytes_with_inode(&name).unwrap();
+            assert_eq!(bytes, b"{}");
+            assert_ne!(republished, read);
+            assert_eq!(enumerated(&directory), republished);
+        }
+
+        #[test]
+        fn orphaned_gate_removal_requires_an_old_empty_gate_without_its_journal() {
+            let root = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let (_, path) = prunable_history(root.path());
+            let lock = path.with_extension("recovery.lock");
+            let gate = JobJournalGate::try_acquire(&path).unwrap().unwrap();
+            // A gate whose journal still exists is never an orphan.
+            assert!(!gate.remove_orphaned_gate(Duration::ZERO).unwrap());
+            assert!(lock.is_file());
+            std::fs::rename(&path, root.path().join("moved-away")).unwrap();
+            // A recent gate may belong to a wrapper about to publish.
+            assert!(
+                !gate
+                    .remove_orphaned_gate(Duration::from_secs(3600))
+                    .unwrap()
+            );
+            assert!(lock.is_file());
+            // A lock with bytes is not one this gate created.
+            std::fs::write(&lock, b"x").unwrap();
+            assert!(!gate.remove_orphaned_gate(Duration::ZERO).unwrap());
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&lock)
+                .unwrap()
+                .set_len(0)
+                .unwrap();
+            assert!(gate.remove_orphaned_gate(Duration::ZERO).unwrap());
+            assert!(!lock.exists());
+            drop(gate);
+
+            // The next owner creates a new gate and owns it exclusively.
+            let next = JobJournalGate::try_acquire(&path).unwrap().unwrap();
+            assert!(lock.is_file());
+            assert!(JobJournalGate::try_acquire(&path).unwrap().is_none());
+            drop(next);
+
+            // Only canonical wrapper journals qualify.
+            let foreign = root.path().join("lease.json");
+            let gate = JobJournalGate::try_acquire(&foreign).unwrap().unwrap();
+            assert!(!gate.remove_orphaned_gate(Duration::ZERO).unwrap());
+            assert!(foreign.with_extension("recovery.lock").is_file());
         }
 
         #[test]

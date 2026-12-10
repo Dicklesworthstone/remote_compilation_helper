@@ -4152,14 +4152,22 @@ async fn maintain_client_leases(
 async fn bounded_client_lease_scan(ctx: &DaemonContext) -> Result<Vec<String>> {
     // Retain the permit inside the blocking task even if a caller times out.
     // A stuck filesystem therefore cannot create an unbounded pile of scans.
+    // A timed-out census keeps settling verdicts into the shared cache, so a
+    // first census over a large history completes over several polls.
     let lease_dir = ctx.client_lease_dir.clone();
-    run_bounded_client_lease_scan(
+    let census = ctx.client_lease_census.clone();
+    run_reported_client_lease_scan(
         ctx.client_lease_scans.clone(),
+        Some(census.clone()),
         Duration::from_secs(3),
         move |progress| {
-            inspect_client_leases(&lease_dir, ClientLeaseScanMode::Admission, progress, |_| {
-                Ok(())
-            })
+            inspect_client_leases(
+                &lease_dir,
+                ClientLeaseScanMode::Admission,
+                &census,
+                progress,
+                |_| Ok(()),
+            )
         },
     )
     .await
@@ -4171,6 +4179,7 @@ async fn bounded_client_lease_maintenance(
     before_reap: impl FnMut(&std::path::Path) -> Result<()> + Send + 'static,
 ) -> Result<Vec<String>> {
     let lease_dir = ctx.client_lease_dir.clone();
+    let census = ctx.client_lease_census.clone();
     run_bounded_client_lease_scan(
         maintenance.scans.clone(),
         Duration::from_secs(3),
@@ -4178,6 +4187,7 @@ async fn bounded_client_lease_maintenance(
             inspect_client_leases(
                 &lease_dir,
                 ClientLeaseScanMode::Maintenance(maintenance),
+                &census,
                 progress,
                 before_reap,
             )
@@ -4191,27 +4201,49 @@ async fn run_bounded_client_lease_scan(
     timeout: Duration,
     scan: impl FnOnce(&ClientLeaseScanProgress) -> Result<Vec<String>> + Send + 'static,
 ) -> Result<Vec<String>> {
-    let permit = scans
-        .try_acquire_owned()
-        .map_err(|_| anyhow!("client lease scan already in progress"))?;
+    run_reported_client_lease_scan(scans, None, timeout, scan).await
+}
+
+/// `in_flight` publishes this census's progress while it holds the permit, so
+/// a caller refused as "already in progress" can tell a slow scan from a stuck one.
+async fn run_reported_client_lease_scan(
+    scans: std::sync::Arc<tokio::sync::Semaphore>,
+    in_flight: Option<Arc<ClientLeaseCensus>>,
+    timeout: Duration,
+    scan: impl FnOnce(&ClientLeaseScanProgress) -> Result<Vec<String>> + Send + 'static,
+) -> Result<Vec<String>> {
+    let Ok(permit) = scans.try_acquire_owned() else {
+        let running = in_flight.as_ref().and_then(|census| census.in_flight());
+        return Err(match running {
+            Some(progress) => anyhow!(
+                "client lease scan already in progress: {}",
+                progress.describe()
+            ),
+            None => anyhow!("client lease scan already in progress"),
+        });
+    };
     let progress = std::sync::Arc::new(ClientLeaseScanProgress::default());
     let task_progress = progress.clone();
+    if let Some(census) = &in_flight {
+        census.set_in_flight(Some(progress.clone()));
+    }
     tokio::time::timeout(
         timeout,
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            scan(&task_progress)
+            let result = scan(&task_progress);
+            // Clear before the permit is released; the next holder sets its own.
+            if let Some(census) = &in_flight {
+                census.set_in_flight(None);
+            }
+            result
         }),
     )
     .await
     .map_err(|_| {
-        let enumeration_complete = progress.enumeration_complete.load(Ordering::Acquire);
         anyhow!(
-            "client lease scan timed out: inspected {} of {} lease journals among {} directory entries{}; quiescence is unknown. Preview safe reclamation with `rch jobs prune --older-than 1h`",
-            progress.inspected.load(Ordering::Relaxed),
-            progress.journals.load(Ordering::Relaxed),
-            progress.entries.load(Ordering::Relaxed),
-            if enumeration_complete { "" } else { " discovered so far (enumeration incomplete)" },
+            "client lease scan timed out: {}; quiescence is unknown. Preview safe reclamation with `rch jobs prune --older-than 1h`",
+            progress.describe()
         )
     })?
     .map_err(|error| anyhow!("client lease scan task failed: {error}"))?
@@ -4438,6 +4470,9 @@ struct ClientLeaseMaintenance {
     // Scheduling only, never deletion authority. Keep it in the blocking
     // owner's state so progress survives a timed-out or cancelled caller.
     resume_after: Mutex<Option<std::ffi::OsString>>,
+    // The same rotation over orphaned journal gates.
+    gates_resume_after: Mutex<Option<String>>,
+    orphaned_gate_retention: Duration,
 }
 
 impl Default for ClientLeaseMaintenance {
@@ -4445,7 +4480,117 @@ impl Default for ClientLeaseMaintenance {
         Self {
             scans: Arc::new(tokio::sync::Semaphore::new(1)),
             resume_after: Mutex::new(None),
+            gates_resume_after: Mutex::new(None),
+            orphaned_gate_retention: ORPHANED_GATE_RETENTION,
         }
+    }
+}
+
+/// Restart-readiness verdicts that cannot change while their journal inode is
+/// unchanged, shared by every census this daemon runs (bd-rjxo0).
+///
+/// Every rch writer publishes a journal by renaming a complete private
+/// temporary over its name, so a published inode's bytes never change and
+/// each new publication names a new inode. Enumerating the directory reports
+/// every child's inode at no extra cost, while one stat per journal costs
+/// about as much as reading it on a large, busy directory (55,886 journals on
+/// a dispatcher at load ~95: 0.8 s to enumerate, 13-15 s to stat, 36 s to
+/// read). A census therefore reopens only journals whose enumerated inode is
+/// not the one a settled verdict was read from, so its cost follows live work
+/// rather than history; a census that times out keeps settling verdicts, and
+/// the next one resumes from them.
+///
+/// Only verdicts that stay non-blocking for fixed bytes are kept: a terminal,
+/// acknowledged journal, which no writer moves out of that state, and an
+/// unfinished journal whose heartbeat is stale and whose recorded process
+/// identity is provably absent (that process cannot come back, and only it
+/// writes fresh heartbeats). Blocking, unknown-owner, waiting, unreadable,
+/// malformed and torn journals are reread by every census. A rewrite in place
+/// that keeps the inode is not observed; no rch writer rewrites in place.
+#[derive(Default)]
+pub(crate) struct ClientLeaseCensus {
+    settled: Mutex<SettledClientLeases>,
+    /// The admission census holding the permit, for callers refused meanwhile.
+    in_flight: Mutex<Option<Arc<ClientLeaseScanProgress>>>,
+}
+
+#[derive(Default)]
+struct SettledClientLeases {
+    /// Device and inode of the lease directory the verdicts were read from.
+    directory: Option<(u64, u64)>,
+    journals: std::collections::HashMap<std::ffi::OsString, SettledClientLease>,
+}
+
+#[derive(Clone, Copy)]
+struct SettledClientLease {
+    inode: u64,
+    /// Age alone can make it a reap candidate, so maintenance still reads it.
+    reclaimable: bool,
+}
+
+impl ClientLeaseCensus {
+    fn settled(&self) -> std::sync::MutexGuard<'_, SettledClientLeases> {
+        self.settled
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn in_flight(&self) -> Option<Arc<ClientLeaseScanProgress>> {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn set_in_flight(&self, progress: Option<Arc<ClientLeaseScanProgress>>) {
+        *self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = progress;
+    }
+
+    /// Bind the verdicts to the directory just enumerated and forget names it
+    /// no longer holds. A different directory starts from nothing.
+    fn retain_enumerated(
+        &self,
+        directory: (u64, u64),
+        present: &std::collections::HashSet<&std::ffi::OsStr>,
+    ) {
+        let mut settled = self.settled();
+        if settled.directory != Some(directory) {
+            settled.journals.clear();
+            settled.directory = Some(directory);
+        }
+        settled
+            .journals
+            .retain(|name, _| present.contains(name.as_os_str()));
+    }
+
+    /// Whether a census may skip this enumerated journal without reading it.
+    fn reuse(
+        &self,
+        directory: (u64, u64),
+        name: &std::ffi::OsStr,
+        inode: u64,
+        maintenance: bool,
+    ) -> bool {
+        let settled = self.settled();
+        inode != 0
+            && settled.directory == Some(directory)
+            && settled.journals.get(name).is_some_and(|verdict| {
+                verdict.inode == inode && !(maintenance && verdict.reclaimable)
+            })
+    }
+
+    fn remember(&self, directory: (u64, u64), name: &std::ffi::OsStr, verdict: SettledClientLease) {
+        let mut settled = self.settled();
+        if verdict.inode != 0 && settled.directory == Some(directory) {
+            settled.journals.insert(name.to_owned(), verdict);
+        }
+    }
+
+    fn forget(&self, name: &std::ffi::OsStr) {
+        self.settled().journals.remove(name);
     }
 }
 
@@ -4461,10 +4606,33 @@ struct ClientLeaseScanProgress {
     entries: AtomicUsize,
     journals: AtomicUsize,
     inspected: AtomicUsize,
+    /// Inspected journals settled by an unchanged inode, without a read.
+    reused: AtomicUsize,
     enumeration_complete: AtomicBool,
 }
 
+impl ClientLeaseScanProgress {
+    fn describe(&self) -> String {
+        let enumeration_complete = self.enumeration_complete.load(Ordering::Acquire);
+        format!(
+            "inspected {} of {} lease journals among {} directory entries{} ({} settled without a read)",
+            self.inspected.load(Ordering::Relaxed),
+            self.journals.load(Ordering::Relaxed),
+            self.entries.load(Ordering::Relaxed),
+            if enumeration_complete {
+                ""
+            } else {
+                " discovered so far (enumeration incomplete)"
+            },
+            self.reused.load(Ordering::Relaxed),
+        )
+    }
+}
+
 const CLIENT_LEASE_CLEANUP_JOBS: usize = 64;
+
+/// Orphaned journal gates one maintenance pass may try to remove.
+const CLIENT_LEASE_ORPHAN_GATES: usize = 1024;
 
 /// Readiness never spends its deadline on optional history cleanup. A malformed
 /// journal still fails closed, including after a large nonblocking prefix.
@@ -4473,6 +4641,7 @@ fn scan_client_leases(lease_dir: &std::path::Path) -> Result<Vec<String>> {
     inspect_client_leases(
         lease_dir,
         ClientLeaseScanMode::Admission,
+        &ClientLeaseCensus::default(),
         &ClientLeaseScanProgress::default(),
         |_| Ok(()),
     )
@@ -4491,6 +4660,7 @@ fn reap_client_leases_with(
     inspect_client_leases(
         lease_dir,
         ClientLeaseScanMode::Maintenance(Arc::new(ClientLeaseMaintenance::default())),
+        &ClientLeaseCensus::default(),
         &ClientLeaseScanProgress::default(),
         before_reap,
     )
@@ -4499,6 +4669,7 @@ fn reap_client_leases_with(
 fn inspect_client_leases(
     lease_dir: &std::path::Path,
     mode: ClientLeaseScanMode,
+    census: &ClientLeaseCensus,
     progress: &ClientLeaseScanProgress,
     mut before_reap: impl FnMut(&std::path::Path) -> Result<()>,
 ) -> Result<Vec<String>> {
@@ -4507,30 +4678,53 @@ fn inspect_client_leases(
         Ok(None) => return Ok(Vec::new()),
         Err(error) => return Err(anyhow!("cannot inspect {}: {error:#}", lease_dir.display())),
     };
-    let entries = directory.entries()?;
+    let maintenance = match &mode {
+        ClientLeaseScanMode::Admission => None,
+        ClientLeaseScanMode::Maintenance(maintenance) => Some(maintenance),
+    };
+    let entries = directory.entries_with_inodes()?;
     let mut journals = Vec::new();
+    let mut gates = Vec::new();
     // Enumerate once before opening journals, so slow reads can name both the
     // complete directory size and the journal progress in a timeout. Sidecars
-    // and persistent gates count toward directory size but are never opened.
+    // and persistent gates count toward directory size; only maintenance ever
+    // opens a gate, and only one whose journal is gone.
     for entry in entries {
-        let name =
+        let (name, inode) =
             entry.map_err(|error| anyhow!("cannot enumerate {}: {error}", lease_dir.display()))?;
         progress.entries.fetch_add(1, Ordering::Relaxed);
         if std::path::Path::new(&name)
             .extension()
             .is_some_and(|extension| extension == "json")
         {
-            journals.push(name);
+            journals.push((name, inode));
             progress.journals.fetch_add(1, Ordering::Relaxed);
+        } else if maintenance.is_some() && name.as_encoded_bytes().ends_with(b".recovery.lock") {
+            gates.push(name);
         }
     }
     directory.verify()?;
     progress.enumeration_complete.store(true, Ordering::Release);
 
-    let maintenance = match &mode {
-        ClientLeaseScanMode::Admission => None,
-        ClientLeaseScanMode::Maintenance(maintenance) => Some(maintenance),
-    };
+    let census_directory = directory.identity()?;
+    let present: std::collections::HashSet<&std::ffi::OsStr> =
+        journals.iter().map(|(name, _)| name.as_os_str()).collect();
+    census.retain_enumerated(census_directory, &present);
+    // Gates of canonical journals that this enumeration did not see. Each is
+    // checked again under its own lock before anything is removed.
+    let orphaned_gates: Vec<String> = gates
+        .iter()
+        .filter_map(|gate| {
+            let wrapper = gate.to_str()?.strip_suffix(".recovery.lock")?;
+            let canonical = wrapper
+                .strip_prefix(LOCAL_WRAPPER_ID_PREFIX)
+                .is_some_and(|id| Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id));
+            let journal = format!("{wrapper}.json");
+            (canonical && !present.contains(std::ffi::OsStr::new(&journal))).then_some(journal)
+        })
+        .collect();
+    drop(present);
+
     if let Some(maintenance) = maintenance {
         journals.sort();
         let resume_after = maintenance
@@ -4539,7 +4733,7 @@ fn inspect_client_leases(
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         if let Some(resume_after) = resume_after {
-            let first = journals.partition_point(|name| name <= &resume_after);
+            let first = journals.partition_point(|(name, _)| name <= &resume_after);
             journals.rotate_left(first);
         }
     }
@@ -4553,20 +4747,27 @@ fn inspect_client_leases(
     // journal. Keep independent quotas rather than silently excluding it.
     let mut cleanup_payload_bytes = rch_common::job_identity::JOB_CUSTODY_RELEASE_MAX_BYTES;
     let mut cleanup_journal_bytes = rch_common::job_identity::MAX_JOB_LEASE_JOURNAL_BYTES;
-    for name in journals {
+    for (name, inode) in journals {
+        if census.reuse(census_directory, &name, inode, maintenance.is_some()) {
+            progress.inspected.fetch_add(1, Ordering::Relaxed);
+            progress.reused.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
         let path = lease_dir.join(&name);
-        let bytes = match directory.read_lease_bytes(&name) {
-            Ok(bytes) => bytes,
+        let (read_inode, bytes) = match directory.read_lease_bytes_with_inode(&name) {
+            Ok(read) => read,
             Err(error) if lease_journal_not_found(&error) => {
                 // A concurrent supported prune may remove a finished journal
                 // after enumeration. The held parent must still be current;
                 // a renamed/disappeared directory is not proof of quiescence.
                 directory.verify()?;
+                census.forget(&name);
                 progress.inspected.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             Err(error) if maintenance.is_some() => {
                 directory.verify()?;
+                census.forget(&name);
                 progress.inspected.fetch_add(1, Ordering::Relaxed);
                 debug!(path = %path.display(), error = %format!("{error:#}"), "Retaining unreadable lease; continuing optional maintenance");
                 continue;
@@ -4577,25 +4778,53 @@ fn inspect_client_leases(
         };
         progress.inspected.fetch_add(1, Ordering::Relaxed);
         if torn_legacy_lease(&path, &bytes) {
+            census.forget(&name);
             continue;
         }
         let lease: DurableJobLease = match serde_json::from_slice(&bytes) {
             Ok(lease) => lease,
             Err(error) if maintenance.is_some() => {
                 directory.verify()?;
+                census.forget(&name);
                 debug!(path = %path.display(), %error, "Retaining malformed lease; continuing optional maintenance");
                 continue;
             }
             Err(error) => return Err(anyhow!("cannot parse {}: {error}", path.display())),
         };
+        let mut presence = None;
         if lease_blocks_restart(&lease, now_unix_ms, || {
-            owner_presence(lease.wrapper_pid, lease.owner_identity().as_ref())
+            let observed = owner_presence(lease.wrapper_pid, lease.owner_identity().as_ref());
+            presence = Some(observed);
+            observed
         }) {
+            census.forget(&name);
             blocked.push(lease.identity.local_wrapper_id);
-        } else if let Some(maintenance) = maintenance
+            continue;
+        }
+        // Eligible once old enough: the time-independent half of reaping.
+        let reclaimable = lease_reap_candidate(&path, &lease, lease.heartbeat_unix_ms, 0)
+            && lease_bytes_fully_modeled(&bytes, &lease);
+        // A heartbeat from a future clock stops counting as stale once the
+        // clock reaches it, so only a heartbeat already in the past settles.
+        let settled = (lease.state.is_terminal() && lease.terminal_acknowledged)
+            || (presence == Some(OwnerPresence::Absent)
+                && lease.owner_identity().is_some()
+                && lease.heartbeat_unix_ms <= now_unix_ms);
+        // The descriptor read must be the inode enumeration reported, or a
+        // later census could not recognize these bytes from enumeration alone.
+        if settled && read_inode == inode {
+            census.remember(
+                census_directory,
+                &name,
+                SettledClientLease { inode, reclaimable },
+            );
+        } else {
+            census.forget(&name);
+        }
+        if let Some(maintenance) = maintenance
             && cleanup_jobs > 0
+            && reclaimable
             && lease_reap_candidate(&path, &lease, now_unix_ms, LEASE_REAP_RETENTION_MS)
-            && lease_bytes_fully_modeled(&bytes, &lease)
         {
             let payload_bytes = lease.custody_release.as_ref().map_or(0, |release| {
                 release
@@ -4625,7 +4854,10 @@ fn inspect_client_leases(
                 reap_client_lease(&directory, &path, &lease, &bytes, now_unix_ms)
             });
             match result {
-                Ok(Some(wrapper)) => blocked.push(wrapper),
+                Ok(Some(wrapper)) => {
+                    census.forget(&name);
+                    blocked.push(wrapper);
+                }
                 Ok(None) => {}
                 Err(error) => {
                     // Optional cleanup cannot make restart readiness fail.
@@ -4635,9 +4867,61 @@ fn inspect_client_leases(
             }
         }
     }
+    if let Some(maintenance) = maintenance {
+        reap_orphaned_gates(&directory, lease_dir, maintenance, orphaned_gates);
+    }
     directory.verify()?;
     blocked.sort();
     Ok(blocked)
+}
+
+/// How long a journal gate must have existed before it may be removed once
+/// its journal is gone. A wrapper publishes its journal right after creating
+/// its gate; a journal is reaped only an hour after its final heartbeat.
+const ORPHANED_GATE_RETENTION: Duration = Duration::from_millis(LEASE_REAP_RETENTION_MS);
+
+/// Remove a bounded, rotating batch of old empty gates whose journal is gone
+/// (mac-studio held 74,063 of them beside 55,884 journals). Each removal is
+/// decided under the gate's own exclusive lock, bound to the inspected
+/// directory; busy, young, nonempty or unsafe gates are kept.
+fn reap_orphaned_gates(
+    directory: &JobLeaseDirectory,
+    lease_dir: &std::path::Path,
+    maintenance: &ClientLeaseMaintenance,
+    mut journals: Vec<String>,
+) {
+    // Acquisition opens the gate by path; never create gates in a directory
+    // that replaced the one just inspected.
+    if journals.is_empty() || directory.verify().is_err() {
+        return;
+    }
+    journals.sort();
+    let resume_after = maintenance
+        .gates_resume_after
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some(resume_after) = resume_after {
+        let first = journals.partition_point(|name| *name <= resume_after);
+        journals.rotate_left(first);
+    }
+    for journal in journals.into_iter().take(CLIENT_LEASE_ORPHAN_GATES) {
+        let path = lease_dir.join(&journal);
+        *maintenance
+            .gates_resume_after
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(journal);
+        let result = JobJournalGate::try_acquire(&path).and_then(|gate| {
+            let Some(gate) = gate else {
+                return Ok(false);
+            };
+            directory.verify_gate(&gate)?;
+            gate.remove_orphaned_gate(maintenance.orphaned_gate_retention)
+        });
+        if let Err(error) = result {
+            debug!(path = %path.display(), %error, "Orphaned journal gate retained");
+        }
+    }
 }
 
 fn lease_journal_not_found(error: &anyhow::Error) -> bool {
@@ -6602,6 +6886,7 @@ mod tests {
             workers_config_path: None,
             client_lease_dir: crate::test_client_lease_directory(),
             client_lease_scans: Arc::new(tokio::sync::Semaphore::new(1)),
+            client_lease_census: Default::default(),
             admission_barrier: Arc::new(tokio::sync::RwLock::new(RestartAdmissionState::default())),
         }
     }
@@ -9966,6 +10251,7 @@ mod tests {
         let blocked = inspect_client_leases(
             directory.path(),
             ClientLeaseScanMode::Admission,
+            &ClientLeaseCensus::default(),
             &progress,
             |_| panic!("restart readiness must never attempt optional cleanup"),
         )
@@ -10148,6 +10434,7 @@ mod tests {
                 let blocked = inspect_client_leases(
                     directory.path(),
                     ClientLeaseScanMode::Maintenance(maintenance.clone()),
+                    &ClientLeaseCensus::default(),
                     &progress,
                     |_| {
                         attempts += 1;
@@ -10376,6 +10663,7 @@ mod tests {
                 inspect_client_leases(
                     directory.path(),
                     ClientLeaseScanMode::Maintenance(maintenance.clone()),
+                    &ClientLeaseCensus::default(),
                     &ClientLeaseScanProgress::default(),
                     |_| {
                         attempts += 1;
@@ -10447,6 +10735,7 @@ mod tests {
                     let blocked = inspect_client_leases(
                         &lease_dir,
                         ClientLeaseScanMode::Admission,
+                        &ClientLeaseCensus::default(),
                         progress,
                         |_| panic!("large read-only censuses must not attempt cleanup"),
                     )?;
@@ -10474,6 +10763,341 @@ mod tests {
             );
             assert!(active_path.exists());
         }
+    }
+
+    /// Every rch writer publishes a journal by renaming a complete private
+    /// temporary over its name, so each publication is a new inode.
+    fn publish_test_journal(path: &std::path::Path, bytes: &[u8]) {
+        let temporary = path.with_extension(format!("{}.tmp", Uuid::new_v4().simple()));
+        write_private_test_journal(&temporary, bytes);
+        std::fs::rename(&temporary, path).unwrap();
+    }
+
+    /// Poll readiness the way `rch daemon restart --drain` does: a census that
+    /// times out or is still running means "not idle yet", so poll again.
+    async fn drain_poll(ctx: &DaemonContext) -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            match bounded_client_lease_scan(ctx).await {
+                Ok(blocked) => return blocked,
+                Err(error)
+                    if Instant::now() < deadline
+                        && (error.to_string().contains("timed out")
+                            || error.to_string().contains("already in progress")) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(error) => panic!("drain poll failed: {error:#}"),
+            }
+        }
+    }
+
+    /// bd-rjxo0: every drain poll reread and reparsed the dispatcher's whole
+    /// journal history. With 55,385 journals that took 22 s or more, past the
+    /// 3 s census bound, so `rch daemon restart --drain` could never finish.
+    #[tokio::test]
+    async fn drain_polls_reuse_settled_history_and_still_track_live_leases() {
+        const SETTLED: usize = 20_000;
+        let ctx = make_test_context(WorkerPool::new());
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        let stale = now - LEASE_REAP_RETENTION_MS - 1;
+        let mut history = make_test_lease(stale, std::process::id());
+        history.acknowledge_terminal(stale);
+        // Successful builds before receipts kept their spent recipe, so this
+        // history is never reclaimed; it only ever grows.
+        history.recovery = Some(serde_json::json!({"retired": true}));
+        let mut settled = Vec::new();
+        for index in 0..SETTLED {
+            history.identity.local_wrapper_id = format!("rchw-{}", Uuid::from_u128(index as u128));
+            let path = ctx
+                .client_lease_dir
+                .join(format!("{}.json", history.identity.local_wrapper_id));
+            write_private_test_journal(&path, &serde_json::to_vec(&history).unwrap());
+            settled.push((path, history.clone()));
+        }
+        let mut live = make_test_lease(now, std::process::id());
+        let live_path = ctx
+            .client_lease_dir
+            .join(format!("{}.json", live.identity.local_wrapper_id));
+        write_private_test_journal(&live_path, &serde_json::to_vec(&live).unwrap());
+        let live_id = vec![live.identity.local_wrapper_id.clone()];
+
+        assert_eq!(drain_poll(&ctx).await, live_id);
+
+        // Garble a settled journal in place, keeping its inode (no rch writer
+        // does this). A poll that reread history would now fail closed on
+        // it; a poll that trusts the settled verdict of an unchanged inode
+        // does not open the journal at all.
+        let (garbled, garbled_lease) = &settled[0];
+        std::fs::write(garbled, b"{").unwrap();
+        let started = Instant::now();
+        let warm = bounded_client_lease_scan(&ctx)
+            .await
+            .expect("a warm drain poll must not reread settled history");
+        assert_eq!(warm, live_id);
+        assert!(started.elapsed() < Duration::from_secs(3));
+
+        // A republished journal is a new inode and is read again: the same
+        // garbled bytes now fail the census closed, and a valid
+        // republication settles it again.
+        publish_test_journal(garbled, b"{");
+        let error = bounded_client_lease_scan(&ctx).await.unwrap_err();
+        assert!(error.to_string().contains("cannot parse"), "{error:#}");
+        publish_test_journal(garbled, &serde_json::to_vec(garbled_lease).unwrap());
+        assert_eq!(drain_poll(&ctx).await, live_id);
+
+        // A settled name that is republished as live blocks the next poll.
+        let (revived, revived_lease) = &settled[1];
+        let mut running = revived_lease.clone();
+        running.state = rch_common::job_identity::JobLifecycleState::Running;
+        running.terminal_acknowledged = false;
+        running.heartbeat_unix_ms = now;
+        publish_test_journal(revived, &serde_json::to_vec(&running).unwrap());
+        let mut both = vec![
+            live.identity.local_wrapper_id.clone(),
+            running.identity.local_wrapper_id.clone(),
+        ];
+        both.sort();
+        assert_eq!(drain_poll(&ctx).await, both);
+        publish_test_journal(revived, &serde_json::to_vec(revived_lease).unwrap());
+
+        // A closed barrier waits for the live build, then reaches quiescence.
+        let _fence = acquire_test_maintenance(&ctx).await;
+        let draining = restart_admission_snapshot(&ctx, true).await;
+        assert!(draining.client_lease_scan_error.is_none());
+        assert_eq!(draining.client_lease_ids, live_id);
+        assert!(!draining.restart_permitted);
+        live.acknowledge_terminal(now);
+        publish_test_journal(&live_path, &serde_json::to_vec(&live).unwrap());
+        assert!(drain_poll(&ctx).await.is_empty());
+        let idle = restart_admission_snapshot(&ctx, true).await;
+        assert!(idle.client_lease_scan_error.is_none());
+        assert!(idle.client_lease_ids.is_empty());
+        assert!(idle.restart_permitted);
+    }
+
+    #[test]
+    fn settled_lease_verdicts_skip_only_unchanged_inodes_of_this_directory() {
+        use rch_common::process_identity::{ProcessIdentity, ProcessStart};
+
+        let root = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let directory = root.path().join("jobs");
+        std::fs::create_dir(&directory).unwrap();
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        let stale = now - LEASE_REAP_RETENTION_MS - 1;
+        // No process can have this PID, so these owners are absent.
+        let gone = i32::MAX.unsigned_abs();
+        let write = |lease: &DurableJobLease| {
+            let path = directory.join(format!("{}.json", lease.identity.local_wrapper_id));
+            write_private_test_journal(&path, &serde_json::to_vec(lease).unwrap());
+            path
+        };
+        let mut finished = make_test_lease(stale, std::process::id());
+        finished.acknowledge_terminal(stale);
+        finished.recovery = Some(serde_json::json!({"retired": true}));
+        let finished_path = write(&finished);
+        // A recorded identity from another boot is provably gone for good.
+        let mut abandoned = make_test_lease(stale, gone);
+        abandoned.process_birth = Some(ProcessIdentity {
+            boot_id: "6a5a0649-d23a-4d74-b542-85f5e69de721".into(),
+            start: ProcessStart::Linux { ticks: 10 },
+        });
+        write(&abandoned);
+        // A heartbeat from a future clock becomes fresh again later: reread.
+        let mut skewed = abandoned.clone();
+        skewed.identity.local_wrapper_id = rch_common::job_identity::new_local_wrapper_id();
+        skewed.heartbeat_unix_ms = now + LEASE_REAP_RETENTION_MS;
+        write(&skewed);
+        // Without an identity, a later process can take the PID: reread.
+        let anonymous = make_test_lease(stale, gone);
+        write(&anonymous);
+        let live = make_test_lease(now, std::process::id());
+        write(&live);
+        let mut waiting = make_test_lease(now, std::process::id());
+        waiting.state = rch_common::job_identity::JobLifecycleState::Queued;
+        waiting.identity.remote_build_id = None;
+        waiting.worker_id = None;
+        waiting.phase = "restart_admission_wait".into();
+        write(&waiting);
+
+        let census = ClientLeaseCensus::default();
+        let scan = |census: &ClientLeaseCensus, directory: &std::path::Path| {
+            let progress = ClientLeaseScanProgress::default();
+            let blocked = inspect_client_leases(
+                directory,
+                ClientLeaseScanMode::Admission,
+                census,
+                &progress,
+                |_| panic!("restart readiness must never attempt optional cleanup"),
+            )
+            .unwrap();
+            assert_eq!(blocked, vec![live.identity.local_wrapper_id.clone()]);
+            assert_eq!(progress.inspected.load(Ordering::Relaxed), 6);
+            progress.reused.load(Ordering::Relaxed)
+        };
+        assert_eq!(scan(&census, &directory), 0);
+        // Only the finished and the abandoned verdicts are settled.
+        assert_eq!(scan(&census, &directory), 2);
+        publish_test_journal(&finished_path, &serde_json::to_vec(&finished).unwrap());
+        assert_eq!(scan(&census, &directory), 1);
+        assert_eq!(scan(&census, &directory), 2);
+        // A new daemon starts from nothing.
+        assert_eq!(scan(&ClientLeaseCensus::default(), &directory), 0);
+
+        // A replacement directory never inherits verdicts, even for names
+        // whose inodes it shares.
+        let replacement = root.path().join("replacement");
+        std::fs::create_dir(&replacement).unwrap();
+        for entry in std::fs::read_dir(&directory).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::hard_link(entry.path(), replacement.join(entry.file_name())).unwrap();
+        }
+        std::fs::rename(&directory, root.path().join("previous")).unwrap();
+        std::fs::rename(&replacement, &directory).unwrap();
+        assert_eq!(scan(&census, &directory), 0);
+        assert_eq!(scan(&census, &directory), 2);
+    }
+
+    #[test]
+    fn lease_maintenance_skips_settled_history_and_removes_orphaned_gates() {
+        let directory = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        let stale = now - LEASE_REAP_RETENTION_MS - 1;
+        let write = |lease: &DurableJobLease| {
+            let path = directory
+                .path()
+                .join(format!("{}.json", lease.identity.local_wrapper_id));
+            write_private_test_journal(&path, &serde_json::to_vec(lease).unwrap());
+            path
+        };
+        let mut retained = make_test_lease(stale, std::process::id());
+        retained.acknowledge_terminal(stale);
+        retained.recovery = Some(serde_json::json!({"retired": true}));
+        let retained_path = write(&retained);
+        drop(
+            JobJournalGate::try_acquire(&retained_path)
+                .unwrap()
+                .unwrap(),
+        );
+        let mut expired = make_test_lease(stale, std::process::id());
+        expired.acknowledge_terminal(stale);
+        let expired_path = write(&expired);
+        // Reclaimable once old enough, so maintenance keeps reading it.
+        let mut recent = make_test_lease(now, std::process::id());
+        recent.acknowledge_terminal(now);
+        let recent_path = write(&recent);
+        let gate = |name: String| directory.path().join(format!("{name}.recovery.lock"));
+        let orphan = gate(rch_common::job_identity::new_local_wrapper_id());
+        write_private_test_journal(&orphan, b"");
+        let nonempty = gate(rch_common::job_identity::new_local_wrapper_id());
+        write_private_test_journal(&nonempty, b"not a gate");
+        let foreign = gate("sidecar".into());
+        write_private_test_journal(&foreign, b"");
+        let busy_wrapper = rch_common::job_identity::new_local_wrapper_id();
+        let busy =
+            JobJournalGate::try_acquire(&directory.path().join(format!("{busy_wrapper}.json")))
+                .unwrap()
+                .unwrap();
+
+        let census = ClientLeaseCensus::default();
+        let maintenance = Arc::new(ClientLeaseMaintenance {
+            orphaned_gate_retention: Duration::ZERO,
+            ..ClientLeaseMaintenance::default()
+        });
+        let pass = || {
+            let progress = ClientLeaseScanProgress::default();
+            assert!(
+                inspect_client_leases(
+                    directory.path(),
+                    ClientLeaseScanMode::Maintenance(maintenance.clone()),
+                    &census,
+                    &progress,
+                    |_| Ok(()),
+                )
+                .unwrap()
+                .is_empty()
+            );
+            progress.reused.load(Ordering::Relaxed)
+        };
+        assert_eq!(pass(), 0);
+        assert!(!expired_path.exists());
+        assert!(expired_path.with_extension("recovery.lock").is_file());
+        assert!(!orphan.exists());
+        for kept in [
+            &nonempty,
+            &foreign,
+            &retained_path.with_extension("recovery.lock"),
+        ] {
+            assert!(kept.is_file(), "removed {}", kept.display());
+        }
+        assert!(gate(busy_wrapper.clone()).is_file());
+        // The retained history is settled for good; the recent journal may
+        // still become reclaimable, so maintenance keeps reading it. The
+        // reaped journal's gate is now an orphan.
+        assert_eq!(pass(), 1);
+        assert!(!expired_path.with_extension("recovery.lock").exists());
+        assert!(retained_path.is_file() && recent_path.is_file());
+        drop(busy);
+        // A sibling test that forks keeps a dropped lock until its child
+        // execs, so the released gate may stay busy for a moment.
+        let released = Instant::now();
+        while gate(busy_wrapper.clone()).exists() {
+            assert!(
+                released.elapsed() < Duration::from_secs(10),
+                "a released orphaned gate must be removed"
+            );
+            pass();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // In production a gate must first outlive the journal reap delay.
+        let young = gate(rch_common::job_identity::new_local_wrapper_id());
+        write_private_test_journal(&young, b"");
+        reap_client_leases(directory.path()).unwrap();
+        assert!(young.is_file());
+    }
+
+    #[tokio::test]
+    async fn refused_admission_census_reports_the_running_census_progress() {
+        let scans = Arc::new(tokio::sync::Semaphore::new(1));
+        let census = Arc::new(ClientLeaseCensus::default());
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let running = tokio::spawn(run_reported_client_lease_scan(
+            scans.clone(),
+            Some(census.clone()),
+            Duration::from_secs(60),
+            move |progress| {
+                progress.journals.store(7, Ordering::Relaxed);
+                progress.inspected.store(3, Ordering::Relaxed);
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+                Ok(Vec::new())
+            },
+        ));
+        started_rx.await.unwrap();
+        let refused = run_reported_client_lease_scan(
+            scans.clone(),
+            Some(census.clone()),
+            Duration::from_secs(5),
+            |_| panic!("a running census must not start another"),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            refused.contains("already in progress: inspected 3 of 7 lease journals"),
+            "{refused}"
+        );
+        release_tx.send(()).unwrap();
+        assert!(running.await.unwrap().unwrap().is_empty());
+        assert!(census.in_flight().is_none());
     }
 
     #[test]
