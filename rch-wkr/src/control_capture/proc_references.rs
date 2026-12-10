@@ -142,10 +142,21 @@ impl<W: Write> References<W> {
         Ok(())
     }
 
+    // A listed descriptor that answers ENOENT was closed, but its number can
+    // be reused before the confirming lstat lists it again. cass on csd opens
+    // and closes files on many threads, and its 78 tasks share one table, so
+    // every rescan of the whole process met another such reuse until the
+    // census refused a live process (bd-vajtd). Read that descriptor again:
+    // an open one yields its current target (evidence is only added), and
+    // only two agreeing absences skip it. One that never settles refuses.
     fn descriptor(&mut self, path: &Path) -> io::Result<()> {
-        match self.link(path) {
-            Err(error) if vanished_entry(path, &error) => Ok(()),
-            result => result,
+        let mut rereads = DESCRIPTOR_REREADS;
+        loop {
+            match self.link(path) {
+                Err(error) if vanished_entry(path, &error) => return Ok(()),
+                Err(error) if disappeared(&error) && rereads > 0 => rereads -= 1,
+                result => return result,
+            }
         }
     }
 }
@@ -165,6 +176,9 @@ fn scan_task<W: Write>(task: &Path, paths: &mut References<W>) -> io::Result<()>
 // complete evidence or confirmed absence, so rescan before refusing. A gap
 // that outlasts this budget, such as a real permission denial, still refuses.
 const SETTLE_DELAYS_MS: [u64; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+
+// Immediate rereads of one listed descriptor whose number was reused.
+const DESCRIPTOR_REREADS: u32 = 8;
 
 fn scan_process<W: Write>(
     process: &Path,
@@ -382,6 +396,102 @@ mod tests {
             (0..300).try_for_each(|_| scan_process(&process, pid, &mut references(), |_| false));
         stop.store(true, Ordering::Relaxed);
         churn.join().unwrap();
+        result.unwrap();
+    }
+
+    // A process that keeps opening and closing files (cass on csd: 78 threads
+    // sharing one descriptor table) closes a listed descriptor before readlink
+    // and reuses its number before the confirming lstat. Model that race in
+    // every scan: the first read of fd 12 after each cwd read finds it closed.
+    thread_local! {
+        static REOPENED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    fn closed_then_reopened(link: &Path) -> io::Result<PathBuf> {
+        if link.ends_with("cwd") {
+            REOPENED.set(true);
+        } else if link.ends_with("fd/12") && REOPENED.replace(false) {
+            return Err(io::Error::from_raw_os_error(nix::libc::ENOENT));
+        }
+        fs::read_link(link)
+    }
+
+    #[test]
+    fn a_descriptor_number_reused_after_its_close_is_read_again() {
+        let root = tempfile::tempdir().unwrap();
+        let leader = task(root.path(), 10);
+        symlink("/job/reopened", leader.join("fd/12")).unwrap();
+        let mut paths = References {
+            read_link: closed_then_reopened,
+            ..references()
+        };
+        scan_process(root.path(), 10, &mut paths, |_| false).unwrap();
+        let output = String::from_utf8(paths.output).unwrap();
+        assert!(
+            output.lines().any(|line| line == "/job/reopened"),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn a_descriptor_that_never_settles_still_refuses() {
+        // Listed by every lstat, closed at every readlink: never confirmed
+        // absent, so never free.
+        fn always_closed(link: &Path) -> io::Result<PathBuf> {
+            if link.ends_with("fd/12") {
+                return Err(io::Error::from_raw_os_error(nix::libc::ENOENT));
+            }
+            fs::read_link(link)
+        }
+        let root = tempfile::tempdir().unwrap();
+        let leader = task(root.path(), 10);
+        symlink("/job/held", leader.join("fd/12")).unwrap();
+        let mut paths = References {
+            read_link: always_closed,
+            ..references()
+        };
+        assert_eq!(
+            scan_process(root.path(), 10, &mut paths, |_| false).map_err(|error| error.kind()),
+            Err(io::ErrorKind::NotFound)
+        );
+    }
+
+    #[test]
+    fn live_descriptor_reuse_does_not_refuse_the_census() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        // Like cass on csd: many idle threads share one descriptor table, so
+        // every scan reads it once per task, while other threads keep closing
+        // descriptors and reopening their numbers.
+        let stop = Arc::new(AtomicBool::new(false));
+        let idle = 64;
+        let release = Arc::new(Barrier::new(idle + 1));
+        let mut threads: Vec<_> = (0..idle)
+            .map(|_| {
+                let release = Arc::clone(&release);
+                std::thread::spawn(move || {
+                    release.wait();
+                })
+            })
+            .collect();
+        threads.extend((0..4).map(|_| {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    drop(fs::File::open("/dev/null").unwrap());
+                }
+            })
+        }));
+        let pid = std::process::id();
+        let process = Path::new("/proc").join(pid.to_string());
+        let result =
+            (0..100).try_for_each(|_| scan_process(&process, pid, &mut references(), |_| false));
+        stop.store(true, Ordering::Relaxed);
+        release.wait();
+        for thread in threads {
+            thread.join().unwrap();
+        }
         result.unwrap();
     }
 
