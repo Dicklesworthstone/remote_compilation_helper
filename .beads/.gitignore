@@ -43,8 +43,9 @@ sync_base.jsonl
 # The JSONL files (issues.jsonl, interactions.jsonl) and config files
 # are tracked by git by default since no pattern above ignores them.
 
-# Local history backups
+# Local history backups and SQLite schema-migration recovery logs
 .br_history/
+.br_recovery/
 
 # bv (beads viewer) lock file
 .bv.lock

@@ -80,20 +80,31 @@ RULE 1 applies, so list it for JE with the exact `git rm` command instead of del
 
 ---
 
-## Git Branch: ONLY Use `main`, NEVER `master`
+## Git Branch: ONLY Use `main`, NEVER `master` (and NEVER Use Worktrees)
 
-**The default branch is `main`. The `master` branch exists only for legacy URL compatibility.**
+**The default and ONLY working branch is `main`. The `master` branch exists only for legacy URL compatibility.**
 
-- **All work happens on `main`** — commits, PRs, feature branches all merge to `main`
-- **Never reference `master` in code or docs** — if you see `master` anywhere, it's a bug that needs fixing
-- **The `master` branch must stay synchronized with `main`** — after pushing to `main`, also push to `master`:
+- **All work happens directly on `main`** — never create or work on feature branches, and never use git worktrees.
+- **Never reference `master` in code or docs** — if you see `master` anywhere, it's a bug that needs fixing.
+- **The `master` branch must stay synchronized with `main`** — after pushing to `main`, also update local `master` and push to remote `master`:
   ```bash
+  git push origin main
+  git fetch . main:master
   git push origin main:master
   ```
 
 **If you see `master` referenced anywhere:**
 1. Update it to `main`
 2. Ensure `master` is synchronized: `git push origin main:master`
+
+### NO GIT WORKTREES — EVER, FOR ANY REASON
+
+**NEVER create, enter, or use git worktrees (`git worktree add`, Claude/Codex worktree isolation, subagent `worktree` modes, etc.) in this repository for ANY reason.**
+
+- All agents work directly in the single canonical checkout (`/data/projects/remote_compilation_helper`) on `main`.
+- Worktrees fragment incremental/accretive progress across disconnected trees, cause confusion and stranded edits, and break single-branch canonicality.
+- If a tool or harness offers worktree isolation, decline/disable it and work directly on `main` in this checkout instead.
+- If you ever discover a stray worktree for this project, harmonize any unique accretive changes into `main` first (never discard work silently) and ask/follow operator instructions to remove the worktree.
 
 ---
 
