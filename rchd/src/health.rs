@@ -7,7 +7,9 @@
 use crate::alerts::AlertManager;
 use crate::metrics;
 use crate::ui::workers::WorkerStatusPanel;
-use crate::workers::{RegistryStoragePressure, WorkerPool, WorkerState};
+use crate::workers::{
+    RegistryStoragePressure, ToolchainVerdictRevocation, WorkerPool, WorkerState,
+};
 use rch_common::mock::{self, MockConfig, MockSshClient};
 use rch_common::timing::scale_duration;
 use rch_common::{
@@ -852,8 +854,12 @@ impl HealthMonitor {
             // timeout and aborted on the closed pipe (2026-10-15).
             if !worker.is_disabled().await {
                 tokio::spawn(async move {
-                    let _ = probe_worker_capabilities(&worker_clone, timeout, probe_pool.as_ref())
-                        .await;
+                    let _ = refresh_capabilities_after_heartbeat(
+                        &worker_clone,
+                        timeout,
+                        probe_pool.as_ref(),
+                    )
+                    .await;
                 });
             }
         } else if !was_down || previous_effective_status != effective_status {
@@ -1460,6 +1466,42 @@ pub async fn probe_worker_capabilities(
     timeout: Duration,
     ssh_pool: Option<&Arc<rch_common::SshPool>>,
 ) -> Option<rch_common::WorkerCapabilities> {
+    probe_worker_capabilities_with(
+        worker,
+        timeout,
+        ssh_pool,
+        ToolchainVerdictRevocation::Always,
+    )
+    .await
+}
+
+/// The capability refresh that follows every successful heartbeat. It repeats
+/// every `check_interval`, so only a changed rustc/rustup inventory revokes
+/// concrete-toolchain verdicts. Revoking on every heartbeat made nearly every
+/// selection re-run those preflights over SSH, serially per candidate, inside
+/// its <10ms budget (bd-vw8ld).
+pub(crate) async fn refresh_capabilities_after_heartbeat(
+    worker: &Arc<WorkerState>,
+    timeout: Duration,
+    ssh_pool: Option<&Arc<rch_common::SshPool>>,
+) -> Option<rch_common::WorkerCapabilities> {
+    probe_worker_capabilities_with(
+        worker,
+        timeout,
+        ssh_pool,
+        ToolchainVerdictRevocation::OnInventoryChange,
+    )
+    .await
+}
+
+/// [`probe_worker_capabilities`] with an explicit effect on cached
+/// concrete-toolchain verdicts.
+async fn probe_worker_capabilities_with(
+    worker: &Arc<WorkerState>,
+    timeout: Duration,
+    ssh_pool: Option<&Arc<rch_common::SshPool>>,
+    toolchain_verdicts: ToolchainVerdictRevocation,
+) -> Option<rch_common::WorkerCapabilities> {
     let timeout = timeout.min(rch_common::timing::MAX_CONTROL_TIMEOUT);
     if timeout.is_zero() {
         return None;
@@ -1472,7 +1514,8 @@ pub async fn probe_worker_capabilities(
         .saturating_add(Duration::from_secs(1))
         .min(rch_common::timing::MAX_CONTROL_TIMEOUT);
     let deadline = tokio::time::Instant::now().checked_add(budget)?;
-    probe_worker_capabilities_until(worker, timeout, ssh_pool, deadline).await
+    probe_worker_capabilities_until_with(worker, timeout, ssh_pool, deadline, toolchain_verdicts)
+        .await
 }
 
 /// Probe and publish within the caller's original response deadline. This is
@@ -1483,6 +1526,23 @@ pub(crate) async fn probe_worker_capabilities_until(
     timeout: Duration,
     ssh_pool: Option<&Arc<rch_common::SshPool>>,
     deadline: tokio::time::Instant,
+) -> Option<rch_common::WorkerCapabilities> {
+    probe_worker_capabilities_until_with(
+        worker,
+        timeout,
+        ssh_pool,
+        deadline,
+        ToolchainVerdictRevocation::Always,
+    )
+    .await
+}
+
+async fn probe_worker_capabilities_until_with(
+    worker: &Arc<WorkerState>,
+    timeout: Duration,
+    ssh_pool: Option<&Arc<rch_common::SshPool>>,
+    deadline: tokio::time::Instant,
+    toolchain_verdicts: ToolchainVerdictRevocation,
 ) -> Option<rch_common::WorkerCapabilities> {
     let timeout = timeout.min(rch_common::timing::MAX_CONTROL_TIMEOUT);
     let now = tokio::time::Instant::now();
@@ -1495,7 +1555,11 @@ pub(crate) async fn probe_worker_capabilities_until(
         let mut permit = worker.background_probe().await?;
         permit
             .run(probe_worker_capabilities_allowed(
-                worker, timeout, ssh_pool, deadline,
+                worker,
+                timeout,
+                ssh_pool,
+                deadline,
+                toolchain_verdicts,
             ))
             .await
             .flatten()
@@ -1518,6 +1582,7 @@ async fn probe_worker_capabilities_allowed(
     timeout: Duration,
     ssh_pool: Option<&Arc<rch_common::SshPool>>,
     deadline: tokio::time::Instant,
+    toolchain_verdicts: ToolchainVerdictRevocation,
 ) -> Option<rch_common::WorkerCapabilities> {
     use rch_common::{SshClient, SshOptions, WorkerCapabilities};
 
@@ -1528,7 +1593,8 @@ async fn probe_worker_capabilities_allowed(
     let context = worker
         .capability_probe_context()
         .await
-        .with_deadline(deadline);
+        .with_deadline(deadline)
+        .with_toolchain_verdicts(toolchain_verdicts);
     let worker_config = &context.config;
     if tokio::time::Instant::now() >= deadline {
         return None;
@@ -4045,6 +4111,209 @@ mod tests {
                 required_gib: 1025,
             })
         );
+    }
+
+    /// Mock transport for this current-thread test only, so the refresh
+    /// publishes the mock inventory (1024 GiB free, no rustup toolchains). A
+    /// global override would also switch concurrently running tests in other
+    /// modules to mock transport.
+    struct ThreadMockGuard;
+
+    impl Drop for ThreadMockGuard {
+        fn drop(&mut self) {
+            rch_common::mock::clear_thread_mock_override();
+        }
+    }
+
+    fn thread_mock_transport() -> ThreadMockGuard {
+        rch_common::mock::set_thread_mock_override(Some(true));
+        ThreadMockGuard
+    }
+
+    async fn publish_heartbeat_refresh(worker: &Arc<WorkerState>) {
+        assert!(
+            refresh_capabilities_after_heartbeat(worker, Duration::from_secs(5), None)
+                .await
+                .is_some(),
+            "the heartbeat's capability refresh must publish"
+        );
+    }
+
+    /// Inventory the mock refresh will replace: same toolchain facts unless
+    /// `installed_toolchain` lists one the refresh no longer reports.
+    fn pre_refresh_capabilities(
+        installed_toolchain: Option<&str>,
+    ) -> rch_common::WorkerCapabilities {
+        rch_common::WorkerCapabilities {
+            build_disk_free_gb: Some(512.0),
+            build_disk_total_gb: Some(2048.0),
+            rustup_toolchains: installed_toolchain
+                .map(|toolchain| vec![format!("{toolchain}-x86_64-unknown-linux-gnu")])
+                .unwrap_or_default(),
+            ..rch_common::WorkerCapabilities::mock_with_rust()
+        }
+    }
+
+    /// bd-vw8ld: every heartbeat's capability refresh revoked every cached
+    /// concrete-toolchain verdict, so the 10-minute verdict TTL lasted one
+    /// heartbeat. The heartbeat now revokes only when the rustc/rustup
+    /// inventory changed; an explicit refresh still revokes an unchanged
+    /// inventory (#137).
+    #[tokio::test]
+    async fn heartbeat_refresh_keeps_toolchain_verdicts_until_rustup_inventory_changes() {
+        let _mock = thread_mock_transport();
+        let installed = "nightly-2026-11-11";
+        let missing = "nightly-2026-07-06";
+        for inventory_changed in [false, true] {
+            let worker = Arc::new(WorkerState::new(WorkerConfig {
+                id: WorkerId::new(format!("heartbeat-verdicts-changed-{inventory_changed}")),
+                total_slots: 4,
+                ..Default::default()
+            }));
+            worker
+                .set_capabilities(pre_refresh_capabilities(
+                    inventory_changed.then_some(installed),
+                ))
+                .await;
+            worker
+                .record_toolchain_preflight(installed.into(), true, None)
+                .await;
+            worker
+                .record_toolchain_preflight(
+                    missing.into(),
+                    false,
+                    Some("toolchain_preflight_command_failed:1:not installed".into()),
+                )
+                .await;
+
+            publish_heartbeat_refresh(&worker).await;
+            assert_eq!(worker.capabilities().await.build_disk_free_gb, Some(1024.0));
+
+            let usable = worker.toolchain_preflight_status(installed).await;
+            let refused = worker.toolchain_preflight_status(missing).await;
+            if inventory_changed {
+                assert!(usable.is_none(), "a removed toolchain must be re-executed");
+                assert!(refused.is_none(), "a changed inventory re-checks refusals");
+                continue;
+            }
+            assert!(
+                usable
+                    .expect("an unchanged inventory keeps execution proof")
+                    .usable,
+                "the heartbeat refresh must not revoke a fresh success"
+            );
+            assert!(
+                !refused
+                    .expect("an unchanged inventory keeps the refusal")
+                    .usable,
+                "the heartbeat refresh must not turn a refusal into admission"
+            );
+
+            // Operator, reload and admission refreshes remain recheck points.
+            assert!(
+                probe_worker_capabilities(&worker, Duration::from_secs(5), None)
+                    .await
+                    .is_some(),
+                "an explicit refresh must publish"
+            );
+            assert!(worker.toolchain_preflight_status(installed).await.is_none());
+            assert!(worker.toolchain_preflight_status(missing).await.is_none());
+        }
+    }
+
+    /// bd-vw8ld: on a dispatcher with 19 workers and ~1 selection/s, the first
+    /// toolchain-pinned selection after each heartbeat spent seconds in
+    /// worker_selection (budget 10ms, panic 50ms) re-running every refreshed
+    /// worker's toolchain preflight over SSH, one candidate after another.
+    /// After a heartbeat refresh of 20 workers with unchanged inventories,
+    /// that selection must reuse every verdict instead of probing.
+    #[tokio::test]
+    async fn heartbeat_refresh_keeps_toolchain_selection_off_ssh() {
+        use crate::selection::WorkerSelector;
+        use rch_common::{
+            CommandPriority, RequiredRuntime, SelectionReason, SelectionRequest, ToolchainInfo,
+        };
+
+        let _mock = thread_mock_transport();
+        let request = SelectionRequest {
+            project: "heartbeat-hot-path".to_string(),
+            command: Some("cargo build".to_string()),
+            command_priority: CommandPriority::Normal,
+            estimated_cores: 1,
+            disk_headroom_gib: 0,
+            disk_observation_version: 0,
+            preferred_workers: Vec::new(),
+            toolchain: Some(ToolchainInfo::new(
+                "nightly",
+                Some("2026-11-11".into()),
+                "nightly-2026-11-11",
+            )),
+            required_runtime: RequiredRuntime::Rust,
+            classification_duration_us: None,
+            job_mode: false,
+            required_tools: Vec::new(),
+            source_topology: None,
+            isolated_source: false,
+            hook_pid: None,
+        };
+        let requirements = crate::admission::ExecutionRequirements::new(&request);
+        let verdict_key = requirements.preflight_cache_key().unwrap().to_owned();
+        // An earlier timestamp than any new probe's, so reuse is observable.
+        let proven_at = i64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap()
+            - 1_000;
+
+        let pool = WorkerPool::new();
+        let mut workers = Vec::new();
+        for index in 0..20 {
+            let id = WorkerId::new(format!("heartbeat-hot-path-{index:02}"));
+            pool.add_worker(WorkerConfig {
+                id: id.clone(),
+                total_slots: 8,
+                ..Default::default()
+            })
+            .await;
+            let worker = pool.get(&id).await.unwrap();
+            worker
+                .set_capabilities(pre_refresh_capabilities(None))
+                .await;
+            worker
+                .record_toolchain_preflight_at(verdict_key.clone(), true, None, proven_at)
+                .await;
+            workers.push(worker);
+        }
+
+        for worker in &workers {
+            publish_heartbeat_refresh(worker).await;
+            assert!(
+                worker
+                    .toolchain_preflight_status(&verdict_key)
+                    .await
+                    .is_some_and(|verdict| verdict.usable),
+                "the heartbeat refresh must not revoke {verdict_key} execution proof"
+            );
+        }
+
+        // A re-probe would replace a verdict's timestamp. Wall time is not
+        // asserted: a debug build under a parallel suite says nothing about
+        // the release selection, which completes in a few milliseconds live.
+        let mut selector = WorkerSelector::new();
+        selector.set_build_history(Arc::new(crate::history::BuildHistory::new(100)));
+        let selected = selector.select(&pool, &request).await;
+        assert_eq!(selected.reason, SelectionReason::Success);
+        for worker in &workers {
+            let verdict = worker.toolchain_preflight_status(&verdict_key).await;
+            assert_eq!(
+                verdict.map(|verdict| verdict.checked_at_unix_ms),
+                Some(proven_at),
+                "selection must reuse the verdict, not re-probe the worker over SSH"
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]

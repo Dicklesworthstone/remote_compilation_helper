@@ -1066,6 +1066,22 @@ pub struct WorkerState {
     disabled_at: AtomicI64,
 }
 
+/// What a successful capability publication does to the worker's cached
+/// concrete-toolchain verdicts (bd-vw8ld).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolchainVerdictRevocation {
+    /// Operator, reload and admission refreshes are explicit recheck points:
+    /// even an unchanged inventory revokes every verdict and probe (#137).
+    Always,
+    /// The periodic health refresh (every `check_interval`) revokes only when
+    /// the rustc/rustup inventory it observed differs from the cached one.
+    /// Revoking on every heartbeat capped the 10-minute verdict TTL at the
+    /// heartbeat interval, so nearly every selection re-ran a serial SSH
+    /// preflight per candidate inside its <10ms budget (seconds on a WAN).
+    /// An install, removal or added target still revokes on the next refresh.
+    OnInventoryChange,
+}
+
 pub(crate) struct CapabilityProbeContext {
     pub config: WorkerConfig,
     started_at: Instant,
@@ -1075,6 +1091,7 @@ pub(crate) struct CapabilityProbeContext {
     current_transport_generation: Arc<AtomicU64>,
     preflight_epoch: Arc<()>,
     deadline: Option<tokio::time::Instant>,
+    toolchain_verdicts: ToolchainVerdictRevocation,
 }
 
 impl CapabilityProbeContext {
@@ -1082,6 +1099,23 @@ impl CapabilityProbeContext {
         self.deadline = Some(deadline);
         self
     }
+
+    pub(crate) fn with_toolchain_verdicts(
+        mut self,
+        revocation: ToolchainVerdictRevocation,
+    ) -> Self {
+        self.toolchain_verdicts = revocation;
+        self
+    }
+}
+
+/// The inventory a concrete-toolchain preflight depends on: the default
+/// compiler, the installed toolchains and their components (which include
+/// installed targets' standard libraries).
+fn same_toolchain_inventory(cached: &WorkerCapabilities, observed: &WorkerCapabilities) -> bool {
+    cached.rustc_version == observed.rustc_version
+        && cached.rustup_toolchains == observed.rustup_toolchains
+        && cached.rustup_components == observed.rustup_components
 }
 
 /// Configuration and identity of the endpoint a network operation actually used.
@@ -2390,6 +2424,7 @@ impl WorkerState {
             current_transport_generation: Arc::clone(&transport.disk_capacity_generation),
             preflight_epoch,
             deadline: None,
+            toolchain_verdicts: ToolchainVerdictRevocation::Always,
         }
     }
 
@@ -2397,7 +2432,9 @@ impl WorkerState {
     /// config lock is held over SSH; this short read lock fences local publish
     /// against retargeting while the snapshots and preflight invalidation are
     /// committed together. Inventory is a reason to recheck execution, never
-    /// a substitute for a successful concrete-toolchain execution probe.
+    /// a substitute for a successful concrete-toolchain execution probe; the
+    /// context's [`ToolchainVerdictRevocation`] says whether an unchanged
+    /// rustc/rustup inventory is such a reason.
     pub(crate) async fn publish_capabilities(
         &self,
         context: CapabilityProbeContext,
@@ -2481,12 +2518,20 @@ impl WorkerState {
             {
                 return false;
             }
+            let revoke_toolchain_verdicts = match context.toolchain_verdicts {
+                ToolchainVerdictRevocation::Always => true,
+                ToolchainVerdictRevocation::OnInventoryChange => {
+                    !same_toolchain_inventory(&cached, &capabilities)
+                }
+            };
             // No await follows the commit. Readers cannot observe a cancelled
             // publication's new disk generation paired with old capabilities.
             *disk = observation;
             *cached = capabilities;
             *pressure = next_pressure;
-            preflight.invalidate();
+            if revoke_toolchain_verdicts {
+                preflight.invalidate();
+            }
             true
         };
         match deadline {
