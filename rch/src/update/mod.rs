@@ -22,7 +22,35 @@ pub use types::{Channel, UpdateCheck};
 use crate::commands;
 use crate::ui::OutputContext;
 use anyhow::{Context, Result};
+use std::io::{BufRead, IsTerminal, Write};
 use types::UpdateError;
+
+fn parse_confirmation_response(response: &str) -> bool {
+    matches!(response.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+fn confirm_update_prompt<R: BufRead, W: Write>(
+    is_tty: bool,
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<bool> {
+    if !is_tty {
+        writeln!(
+            writer,
+            "Non-interactive terminal; pass --yes to confirm update."
+        )?;
+        return Ok(false);
+    }
+    write!(writer, "\nProceed with update? [y/N] ")?;
+    writer.flush()?;
+    let mut input = String::new();
+    let bytes = reader.read_line(&mut input)?;
+    if bytes == 0 || !parse_confirmation_response(&input) {
+        writeln!(writer, "Update cancelled.")?;
+        return Ok(false);
+    }
+    Ok(true)
+}
 
 /// Main entry point for the update command.
 #[allow(clippy::too_many_arguments)]
@@ -84,11 +112,10 @@ pub async fn run_update(
             println!("\nRelease notes:\n{}", notes);
         }
         if !dry_run {
-            println!("\nProceed with update? [y/N]");
-            // In a real implementation, we'd read user input here
-            // For now, require --yes flag
-            if !yes {
-                println!("Use --yes to confirm update");
+            let stdin = std::io::stdin();
+            let mut reader = stdin.lock();
+            let mut stdout = std::io::stdout();
+            if !confirm_update_prompt(stdin.is_terminal(), &mut reader, &mut stdout)? {
                 return Ok(());
             }
         }
@@ -796,5 +823,41 @@ mod tests {
         // Clean up
         set_test_config_dir_override(None);
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_parse_confirmation_response() {
+        assert!(parse_confirmation_response("y"));
+        assert!(parse_confirmation_response("Y"));
+        assert!(parse_confirmation_response("yes"));
+        assert!(parse_confirmation_response("  YES \n"));
+        assert!(!parse_confirmation_response("n"));
+        assert!(!parse_confirmation_response("no"));
+        assert!(!parse_confirmation_response(""));
+        assert!(!parse_confirmation_response("   \n"));
+        assert!(!parse_confirmation_response("yeah"));
+    }
+
+    #[test]
+    fn test_confirm_update_prompt_interactive_and_non_tty() {
+        let mut out = Vec::new();
+        let mut input = std::io::Cursor::new(b"y\n".as_slice());
+        assert!(confirm_update_prompt(true, &mut input, &mut out).unwrap());
+        assert!(String::from_utf8(out).unwrap().contains("Proceed with update? [y/N]"));
+
+        let mut out = Vec::new();
+        let mut input = std::io::Cursor::new(b"n\n".as_slice());
+        assert!(!confirm_update_prompt(true, &mut input, &mut out).unwrap());
+        assert!(String::from_utf8(out).unwrap().contains("Update cancelled."));
+
+        let mut out = Vec::new();
+        let mut input = std::io::Cursor::new(b"".as_slice());
+        assert!(!confirm_update_prompt(true, &mut input, &mut out).unwrap());
+        assert!(String::from_utf8(out).unwrap().contains("Update cancelled."));
+
+        let mut out = Vec::new();
+        let mut input = std::io::Cursor::new(b"yes\n".as_slice());
+        assert!(!confirm_update_prompt(false, &mut input, &mut out).unwrap());
+        assert!(String::from_utf8(out).unwrap().contains("--yes"));
     }
 }

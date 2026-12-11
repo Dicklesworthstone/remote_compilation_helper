@@ -90,7 +90,7 @@ pub enum ConfigError {
     #[error("Configuration migration required: {reason}")]
     #[diagnostic(
         code("RCH-E012"),
-        help("Run 'rch config migrate' to update your configuration")
+        help("Run 'rch config validate' and update ~/.config/rch/config.toml")
     )]
     MigrationRequired { reason: String },
 }

@@ -445,7 +445,7 @@ fn detect_workers_state(issues: &mut Vec<StateIssue>) -> Result<WorkersState> {
             severity: IssueSeverity::Warning,
             component: "workers".to_string(),
             message: "No workers.toml found".to_string(),
-            remediation: "Create ~/.config/rch/workers.toml or run: rch setup workers".to_string(),
+            remediation: "Create ~/.config/rch/workers.toml or run: rch workers init".to_string(),
             exit_code: exit_codes::NO_WORKERS,
         });
     }

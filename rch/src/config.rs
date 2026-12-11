@@ -471,24 +471,43 @@ fn try_write_cache_at(
     };
     // Atomic temp+rename. Unique temp name avoids clobbering a concurrent
     // writer mid-flight; last successful rename wins, readers either see
-    // a valid file or no file (never partial).
+    // a valid file or no file (never partial). The RAII guard ensures any
+    // write failure, partial write, or rename failure removes the temp file
+    // so 0-byte `config.cache.json.tmp.*` orphans cannot accumulate.
+    static CACHE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    struct TempCacheFileGuard {
+        path: PathBuf,
+        armed: bool,
+    }
+    impl Drop for TempCacheFileGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+
     let tmp = path.with_extension(format!(
-        "json.tmp.{}.{}",
+        "json.tmp.{}.{}.{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
-            .unwrap_or(0)
+            .unwrap_or(0),
+        CACHE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
     ));
+    let mut guard = TempCacheFileGuard {
+        path: tmp.clone(),
+        armed: true,
+    };
     if let Err(e) = std::fs::write(&tmp, &bytes) {
         tracing::warn!(target: "rch::hook::config_cache", error = %e, "config.cache.write_failed");
         return;
     }
     if let Err(e) = std::fs::rename(&tmp, path) {
-        // Clean up the temp file if rename failed.
-        let _ = std::fs::remove_file(&tmp);
         tracing::warn!(target: "rch::hook::config_cache", error = %e, "config.cache.write_failed");
     } else {
+        guard.armed = false;
         tracing::debug!(
             target: "rch::hook::config_cache",
             path = %path.display(),
@@ -7719,6 +7738,25 @@ confidence_threshold = 0.80
             super::try_read_cache_at(&path, || vec![super::source_fingerprint(first)]).is_none()
         );
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn test_try_write_cache_cleans_up_temp_file_on_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        // Make the destination path an existing directory so rename fails
+        // deterministically after the temp file has been written.
+        let blocking_dir = directory.path().join("config.cache.json");
+        std::fs::create_dir(&blocking_dir).unwrap();
+        super::try_write_cache_at(&blocking_dir, &RchConfig::default(), vec![], true);
+        let leftover_temps: Vec<_> = std::fs::read_dir(directory.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            leftover_temps.is_empty(),
+            "failed cache write must not leak temp files, found: {leftover_temps:?}"
+        );
     }
 
     #[test]
