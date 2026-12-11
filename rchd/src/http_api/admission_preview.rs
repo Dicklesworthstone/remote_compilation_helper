@@ -522,6 +522,20 @@ mod tests {
         request.job_mode = true;
         request.default_job_cores = true;
         request.estimated_cores = 7;
+        // A preview that selects a worker carries no selection diagnostics
+        // (only refusals and `rch diagnose`'s inventory do), so check the
+        // estimate it selected with through the same fitting helper.
+        let fitted = |request: &PreviewRequest| {
+            let pool = ctx.pool.clone();
+            let default_job_cores = request.default_job_cores;
+            let selection = request.clone().into_selection().unwrap();
+            async move {
+                crate::api::fit_default_job_cores(&pool, &selection, default_job_cores)
+                    .await
+                    .estimated_cores
+            }
+        };
+        assert_eq!(fitted(&request).await, 4);
 
         for post in [false, true] {
             let response = decoded(
@@ -537,7 +551,6 @@ mod tests {
             assert_eq!(selected.slots_available, 4);
             assert!(selected.reserved_slots.is_none());
             assert!(response.selection.build_id.is_none());
-            assert_eq!(response.selection.diagnostics.unwrap().estimated_cores, 4);
             assert_unowned(&ctx, 4).await;
         }
         let response = preview_over_socket(&ctx, &request).await;
@@ -545,7 +558,6 @@ mod tests {
         assert_eq!(selected.id.as_str(), "requested");
         assert_eq!(selected.slots_available, 4);
         assert!(selected.reserved_slots.is_none());
-        assert_eq!(response.selection.diagnostics.unwrap().estimated_cores, 4);
         assert_eq!(ctx.history.reserved_disk_headroom_gib("requested"), 0);
         assert_unowned(&ctx, 4).await;
 
@@ -580,9 +592,9 @@ mod tests {
         request.job_mode = true;
         request.default_job_cores = true;
         request.preferred_workers.clear();
+        assert_eq!(fitted(&request).await, 7);
         let response = preview_over_socket(&ctx, &request).await;
         assert!(response.selection.worker.is_some());
-        assert_eq!(response.selection.diagnostics.unwrap().estimated_cores, 7);
         assert_unowned(&ctx, 4).await;
 
         request.preferred_workers = vec![WorkerId::new("requested")];
