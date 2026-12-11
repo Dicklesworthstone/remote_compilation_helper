@@ -1176,7 +1176,10 @@ mod imp {
                     })
                     .and_then(|text| text.parse::<i32>().ok())
             };
-            if fields.len() != 3 || fields[2].is_empty() || !b"RSDTIUZE".contains(&fields[2][0]) {
+            // macOS prints `?` (or `?E`) for a process still forking or
+            // already exiting. It is valid input and, not being `Z`, still
+            // keeps a matching session non-empty (bd-73pj1).
+            if fields.len() != 3 || fields[2].is_empty() || !b"RSDTIUZE?".contains(&fields[2][0]) {
                 return Err(invalid("invalid process census"));
             }
             let pid = number(fields[0]).ok_or_else(|| invalid("invalid census identity"))?;

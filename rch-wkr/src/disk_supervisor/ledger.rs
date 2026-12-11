@@ -845,24 +845,8 @@ pub(super) fn process_snapshot(heartbeat: &mut impl FnMut() -> Result<()>) -> Re
         let mut result = Snapshot::new();
         for line in output.lines() {
             heartbeat()?;
-            let fields: Vec<_> = line.split_whitespace().collect();
-            if fields.len() != 4 {
-                return Err(Failure::unavailable("invalid process census"));
-            }
-            let number = |index: usize| {
-                fields[index]
-                    .parse::<u32>()
-                    .map_err(|_| Failure::unavailable("invalid process census"))
-            };
-            let pid = number(0)?;
-            let parent = number(1)?;
-            let group = number(2)?;
-            let state = fields[3]
-                .chars()
-                .next()
-                .filter(|state| "RSDTIUZE".contains(*state))
-                .ok_or_else(|| Failure::unavailable("invalid process census"))?;
-            if pid == 0 || result.contains_key(&pid) {
+            let (pid, parent, group, state) = parse_darwin_census_line(line)?;
+            if result.contains_key(&pid) {
                 return Err(Failure::unavailable("invalid process census"));
             }
             // This exact probe has already exited and been reaped. Its own
@@ -892,6 +876,39 @@ pub(super) fn process_snapshot(heartbeat: &mut impl FnMut() -> Result<()>) -> Re
         let _ = child.try_wait();
     }
     result
+}
+
+/// Parse one Darwin `/bin/ps -axo pid=,ppid=,pgid=,stat=` line into
+/// `(pid, ppid, pgid, state)`.
+///
+/// macOS prints `?` as the first state character when a process has no thread
+/// state to report: one that is still forking, or one that has started exiting
+/// (`?E`). Such a line is valid census input, not corruption. Its record stays
+/// alive (`ProcessRecord::is_alive`), so a `?` process inside a build group
+/// still holds that group open (bd-73pj1). Malformed lines still fail closed.
+#[cfg(any(target_os = "macos", test))]
+fn parse_darwin_census_line(line: &str) -> Result<(u32, u32, u32, char)> {
+    let fields: Vec<_> = line.split_whitespace().collect();
+    if fields.len() != 4 {
+        return Err(Failure::unavailable("invalid process census"));
+    }
+    let number = |index: usize| {
+        fields[index]
+            .parse::<u32>()
+            .map_err(|_| Failure::unavailable("invalid process census"))
+    };
+    let pid = number(0)?;
+    let parent = number(1)?;
+    let group = number(2)?;
+    let state = fields[3]
+        .chars()
+        .next()
+        .filter(|state| "RSDTIUZE?".contains(*state))
+        .ok_or_else(|| Failure::unavailable("invalid process census"))?;
+    if pid == 0 {
+        return Err(Failure::unavailable("invalid process census"));
+    }
+    Ok((pid, parent, group, state))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -1093,6 +1110,52 @@ mod tests {
             .iter()
             .map(|group| (*group, record(*group, 'S')))
             .collect()
+    }
+
+    #[test]
+    fn darwin_census_accepts_question_mark_states_and_keeps_them_alive() {
+        // bd-73pj1: macOS ps prints `?` for a process still forking and `?E`
+        // for one that has started exiting. Lines seen on mminiold and
+        // mac-studio; neither may fail the whole census.
+        for (line, expected) in [
+            ("61673   958 61673 ?Es", (61673, 958, 61673, '?')),
+            ("  412   409   409 ?", (412, 409, 409, '?')),
+            ("  413   409   409 ?E", (413, 409, 409, '?')),
+            ("    1     0     1 Ss", (1, 0, 1, 'S')),
+            ("  900     1   900 Z", (900, 1, 900, 'Z')),
+        ] {
+            assert_eq!(
+                parse_darwin_census_line(line).unwrap(),
+                expected,
+                "{line:?}"
+            );
+        }
+        let forking = ProcessRecord {
+            state: '?',
+            ..record(409, 'S')
+        };
+        assert!(
+            forking.is_alive(),
+            "a `?` process still holds its group open"
+        );
+    }
+
+    #[test]
+    fn darwin_census_still_rejects_malformed_lines() {
+        for line in [
+            "",
+            "1 2 3",
+            "1 2 3 S extra",
+            "x 1 1 S",
+            "1 x 1 S",
+            "1 1 x S",
+            "-1 1 1 S",
+            "0 0 0 S",
+            "5 1 5 !",
+            "5 1 5 -",
+        ] {
+            assert!(parse_darwin_census_line(line).is_err(), "{line:?}");
+        }
     }
 
     fn cpu_request(slots: u32, capacity: u32, devices: &[u64]) -> Reservation {
