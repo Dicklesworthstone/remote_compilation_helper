@@ -156,10 +156,11 @@ We only use **Cargo** in this project, NEVER any other package manager.
 
 ### Release Profiles
 
-The workspace defines three release profiles in root `Cargo.toml`:
+The workspace defines four release profiles in root `Cargo.toml`:
 
 - `[profile.release]` — size-optimized (`opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`).
 - `[profile.wrapper-release]` — used for `rch`, `rch-hook`, and `rabs-wrap` (`opt-level = "z"`, `lto = false`, `panic = "unwind"`, `strip = true`; `panic = "unwind"` is non-negotiable for containment).
+- `[profile.hook-release]` — `wrapper-release` under its own name, with no overrides, used only for the `rch-hook` in DSR release archives: DSR runs one Cargo invocation per profile, and a separate profile keeps the frontend from inheriting `rch`'s unified features.
 - `[profile.daemon-release]` — used for `rchd`, `rch-wkr`, `rabsd`, and `rabs-wkr` (`opt-level = 3`, `lto = "thin"`, `panic = "unwind"`, `strip = false` so crashpacks stay debuggable).
 
 ```toml

@@ -204,6 +204,17 @@ panic = "unwind"
 codegen-units = 1
 lto = false
 
+# The rch-hook frontend's release-archive profile: exactly wrapper-release,
+# under its own name. DSR's generated Cargo build runs ONE invocation per
+# profile, and building rch-hook in the same invocation as rch would unify
+# rch's rch-common default features into the frontend's deliberately
+# minimal dependency set (78d248c3). A distinct profile keeps the archive's
+# rch-hook isolated, as packaging/dsr-split-profile.toml and install.sh
+# build it. Do not add overrides here: it must stay byte-for-byte the
+# wrapper-release settings.
+[profile.hook-release]
+inherits = "wrapper-release"
+
 # A021 — daemon/worker profile (rchd, rabsd, rch-wkr, rabs-wkr):
 # sustained throughput over footprint. Symbols are RETAINED
 # (strip=false) so crashpacks stay debuggable per release policy; LTO
