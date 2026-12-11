@@ -47,7 +47,7 @@ pub const NEEDS_SETUP: i32 = 100;
 pub const DAEMON_DOWN: i32 = 101;
 
 /// No workers are configured.
-/// Run: `rch setup workers` or edit `~/.config/rch/workers.toml`.
+/// Run: `rch workers init` or edit `~/.config/rch/workers.toml`.
 pub const NO_WORKERS: i32 = 102;
 
 /// Already at the requested version.
@@ -59,7 +59,7 @@ pub const ALREADY_CURRENT: i32 = 103;
 pub const LOCKED: i32 = 104;
 
 /// Configuration file needs migration to a newer version.
-/// Run: `rch config migrate` to upgrade.
+/// Run: `rch config validate` to inspect and update.
 pub const NEEDS_MIGRATION: i32 = 105;
 
 /// Convert an exit code to a human-readable message.
@@ -79,11 +79,11 @@ pub fn message(code: i32) -> &'static str {
         USAGE => "Invalid command line usage",
         CONFIG => "Configuration error",
         NEEDS_SETUP => "RCH needs initial setup (run: rch setup)",
-        DAEMON_DOWN => "RCH daemon is not running (run: rchd start)",
-        NO_WORKERS => "No workers configured (run: rch setup workers)",
+        DAEMON_DOWN => "RCH daemon is not running (run: rch daemon start)",
+        NO_WORKERS => "No workers configured (run: rch workers init)",
         ALREADY_CURRENT => "Already at requested version",
         LOCKED => "Operation locked by another process",
-        NEEDS_MIGRATION => "Config needs migration (run: rch config migrate)",
+        NEEDS_MIGRATION => "Config needs migration (run: rch config validate)",
         _ => "Unknown error",
     }
 }
@@ -134,9 +134,10 @@ mod tests {
     fn test_message() {
         log_test_start("test_message");
         assert_eq!(message(OK), "Success");
-        assert!(message(NEEDS_SETUP).contains("setup"));
-        assert!(message(DAEMON_DOWN).contains("daemon"));
-        assert!(message(NO_WORKERS).contains("workers"));
+        assert!(message(NEEDS_SETUP).contains("rch setup"));
+        assert!(message(DAEMON_DOWN).contains("rch daemon start"));
+        assert!(message(NO_WORKERS).contains("rch workers init"));
+        assert!(message(NEEDS_MIGRATION).contains("rch config validate"));
         assert_eq!(message(999), "Unknown error");
         log_test_pass("test_message");
     }

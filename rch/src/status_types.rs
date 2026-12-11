@@ -769,10 +769,7 @@ pub fn generate_convergence_remediations(
                     reason_code: "convergence_drifting".into(),
                     severity: "warning".into(),
                     message: format!("Worker {} repos drifting{}", w.worker_id, missing),
-                    suggested_action: format!(
-                        "rch repo-convergence repair --worker {}",
-                        w.worker_id
-                    ),
+                    suggested_action: format!("rch sync --force --worker {}", w.worker_id),
                     worker_id: Some(w.worker_id.clone()),
                 });
             }
@@ -784,10 +781,7 @@ pub fn generate_convergence_remediations(
                         "Worker {} convergence failed (budget: {} attempts, {}ms remaining)",
                         w.worker_id, w.attempt_budget_remaining, w.time_budget_remaining_ms
                     ),
-                    suggested_action: format!(
-                        "rch repo-convergence repair --worker {} --force",
-                        w.worker_id
-                    ),
+                    suggested_action: format!("rch sync --force --worker {}", w.worker_id),
                     worker_id: Some(w.worker_id.clone()),
                 });
             }
@@ -796,10 +790,7 @@ pub fn generate_convergence_remediations(
                     reason_code: "convergence_stale".into(),
                     severity: "info".into(),
                     message: format!("Worker {} convergence data stale", w.worker_id),
-                    suggested_action: format!(
-                        "rch repo-convergence dry-run --worker {}",
-                        w.worker_id
-                    ),
+                    suggested_action: format!("rch sync --dry-run --worker {}", w.worker_id),
                     worker_id: Some(w.worker_id.clone()),
                 });
             }
@@ -2262,7 +2253,7 @@ mod tests {
         assert_eq!(drift.len(), 1);
         assert_eq!(drift[0].severity, "warning");
         assert!(drift[0].message.contains("repo-a"));
-        assert!(drift[0].suggested_action.contains("repair"));
+        assert_eq!(drift[0].suggested_action, "rch sync --force --worker w1");
     }
 
     #[test]
@@ -2299,7 +2290,7 @@ mod tests {
             .collect();
         assert_eq!(failed.len(), 1);
         assert_eq!(failed[0].severity, "critical");
-        assert!(failed[0].suggested_action.contains("--force"));
+        assert_eq!(failed[0].suggested_action, "rch sync --force --worker w2");
     }
 
     #[test]
@@ -2336,7 +2327,7 @@ mod tests {
             .collect();
         assert_eq!(stale.len(), 1);
         assert_eq!(stale[0].severity, "info");
-        assert!(stale[0].suggested_action.contains("dry-run"));
+        assert_eq!(stale[0].suggested_action, "rch sync --dry-run --worker w3");
     }
 
     #[test]

@@ -837,7 +837,7 @@ impl ErrorCode {
                 "Update worker toolchain configuration",
             ],
             Self::WorkerStateError => &[
-                "Restart the RCH daemon: rchd restart",
+                "Restart the RCH daemon: rch daemon restart",
                 "Check for stale lock files",
                 "Review daemon logs for details",
             ],
@@ -1124,17 +1124,17 @@ impl ErrorCode {
 
             // Internal
             Self::InternalDaemonSocket => &[
-                "Start the daemon: rchd start",
+                "Start the daemon: rch daemon start",
                 "Check socket path permissions",
                 "Verify no stale socket file exists",
             ],
             Self::InternalDaemonProtocol => &[
-                "Restart the daemon: rchd restart",
+                "Restart the daemon: rch daemon restart",
                 "Check for version mismatch between rch and rchd",
                 "Review daemon logs for details",
             ],
             Self::InternalDaemonNotRunning => &[
-                "Start the daemon: rchd start",
+                "Start the daemon: rch daemon start",
                 "Check if daemon crashed: journalctl -u rchd",
                 "Verify daemon configuration",
             ],
