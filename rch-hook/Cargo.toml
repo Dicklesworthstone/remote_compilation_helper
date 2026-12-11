@@ -33,7 +33,9 @@ toml = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+flate2 = { workspace = true }
 shell-words = "1.1.0"
+tar = { workspace = true }
 tempfile = "3.25.0"
 
 [lints.rust]

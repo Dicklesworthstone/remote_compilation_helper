@@ -13191,11 +13191,8 @@ mod tests {
     fn capabilities_cover_every_required_runtime_and_categorize_all_commands() {
         let _guard = test_guard!();
         let output = build_capabilities_output();
-        let runtime_names: std::collections::BTreeSet<&str> = output
-            .runtimes
-            .iter()
-            .map(|rt| rt.name.as_str())
-            .collect();
+        let runtime_names: std::collections::BTreeSet<&str> =
+            output.runtimes.iter().map(|rt| rt.name.as_str()).collect();
 
         // Keep an exhaustive match on RequiredRuntime so any newly added
         // runtime fails compilation here unless capabilities advertise it.

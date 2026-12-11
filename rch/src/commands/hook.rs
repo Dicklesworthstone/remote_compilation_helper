@@ -5,166 +5,42 @@
 
 use anyhow::{Context, Result};
 use chrono::Utc;
+use rch_common::hooks::claude_code_settings_path;
+pub(crate) use rch_common::hooks::{
+    install_rch_hook_in_settings, uninstall_rch_hook_from_settings,
+};
 use rch_common::{ApiError, ApiResponse, ErrorCode};
+#[cfg(test)]
 use serde_json::Value;
-use std::path::PathBuf;
 use std::process::Stdio;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
+#[cfg(test)]
+use crate::agent::is_rch_hook_command;
+use crate::agent::{preferred_hook_command, preferred_hook_executable};
 use crate::state::primitives::atomic_write;
 use crate::ui::context::OutputContext;
 use crate::ui::theme::StatusIndicator;
 
 use super::types::HookActionResponse;
 
-fn is_rch_hook_command(command: &str) -> bool {
-    let first_token = shell_words::split(command)
-        .ok()
-        .and_then(|tokens| tokens.into_iter().next())
-        .unwrap_or_else(|| {
-            command
-                .split_whitespace()
-                .next()
-                .unwrap_or(command)
-                .to_string()
-        });
-
-    let basename = std::path::Path::new(&first_token)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(&first_token);
-
-    matches!(basename, "rch")
-}
-
+#[cfg(test)]
 fn hook_command_is_rch(hook: &Value) -> bool {
     hook.get("command")
         .and_then(|command| command.as_str())
         .is_some_and(is_rch_hook_command)
 }
 
-fn entry_has_nested_rch_hook(entry: &Value) -> bool {
-    entry
-        .get("hooks")
-        .and_then(|hooks| hooks.as_array())
-        .is_some_and(|hooks| hooks.iter().any(hook_command_is_rch))
-}
-
+#[cfg(test)]
 fn entry_is_bash_matcher(entry: &Value) -> bool {
     entry.get("matcher").and_then(|matcher| matcher.as_str()) == Some("Bash")
 }
 
-fn entry_has_current_rch_hook(entry: &Value) -> bool {
-    entry_is_bash_matcher(entry) && entry_has_nested_rch_hook(entry)
-}
-
+#[cfg(test)]
 fn is_standalone_rch_hook_entry(entry: &Value) -> bool {
     entry.as_str().is_some_and(is_rch_hook_command)
         || (hook_command_is_rch(entry) && entry.get("hooks").is_none())
-}
-
-fn install_rch_hook_in_settings(settings: &mut Value, rch_hook: Value) -> Result<bool> {
-    let hooks = settings
-        .as_object_mut()
-        .context("Settings must be an object")?
-        .entry("hooks")
-        .or_insert(serde_json::json!({}));
-
-    let hooks_obj = hooks.as_object_mut().context("Hooks must be an object")?;
-
-    let pre_tool_use = hooks_obj
-        .entry("PreToolUse")
-        .or_insert(serde_json::json!([]));
-
-    let pre_tool_use_arr = pre_tool_use
-        .as_array_mut()
-        .context("PreToolUse must be an array")?;
-
-    let already_has_current_hook = pre_tool_use_arr.iter().any(entry_has_current_rch_hook);
-    let original_len = pre_tool_use_arr.len();
-    pre_tool_use_arr.retain(|entry| !is_standalone_rch_hook_entry(entry));
-    let removed_obsolete_hook = pre_tool_use_arr.len() != original_len;
-
-    if already_has_current_hook {
-        return Ok(removed_obsolete_hook);
-    }
-
-    if let Some(bash_entry) = pre_tool_use_arr
-        .iter_mut()
-        .find(|entry| entry_is_bash_matcher(entry))
-    {
-        match bash_entry
-            .get_mut("hooks")
-            .and_then(|hooks| hooks.as_array_mut())
-        {
-            Some(hooks) => hooks.push(rch_hook),
-            None => {
-                bash_entry
-                    .as_object_mut()
-                    .context("Bash matcher entry must be an object")?
-                    .insert("hooks".to_string(), serde_json::json!([rch_hook]));
-            }
-        }
-    } else {
-        pre_tool_use_arr.push(serde_json::json!({
-            "matcher": "Bash",
-            "hooks": [rch_hook]
-        }));
-    }
-
-    Ok(true)
-}
-
-fn uninstall_rch_hook_from_settings(settings: &mut Value) -> bool {
-    let Some(hooks_obj) = settings
-        .get_mut("hooks")
-        .and_then(|hooks| hooks.as_object_mut())
-    else {
-        return false;
-    };
-
-    let mut removed = false;
-    let remove_pre_tool_use = if let Some(pre_tool_use_arr) = hooks_obj
-        .get_mut("PreToolUse")
-        .and_then(|pre_tool_use| pre_tool_use.as_array_mut())
-    {
-        let original_len = pre_tool_use_arr.len();
-        pre_tool_use_arr.retain(|entry| !is_standalone_rch_hook_entry(entry));
-        removed |= pre_tool_use_arr.len() != original_len;
-
-        for entry in pre_tool_use_arr.iter_mut() {
-            if let Some(hooks_arr) = entry
-                .get_mut("hooks")
-                .and_then(|hooks| hooks.as_array_mut())
-            {
-                let original_len = hooks_arr.len();
-                hooks_arr.retain(|hook| !hook_command_is_rch(hook));
-                removed |= hooks_arr.len() != original_len;
-            }
-        }
-
-        pre_tool_use_arr.retain(|entry| {
-            if entry_is_bash_matcher(entry) {
-                entry
-                    .get("hooks")
-                    .and_then(|hooks| hooks.as_array())
-                    .is_some_and(|hooks| !hooks.is_empty())
-            } else {
-                true
-            }
-        });
-
-        pre_tool_use_arr.is_empty()
-    } else {
-        false
-    };
-
-    if remove_pre_tool_use {
-        hooks_obj.remove("PreToolUse");
-    }
-
-    removed
 }
 
 // =============================================================================
@@ -178,20 +54,16 @@ fn uninstall_rch_hook_from_settings(settings: &mut Value) -> bool {
 pub fn hook_install(ctx: &OutputContext) -> Result<()> {
     let style = ctx.theme();
 
-    // Claude Code hooks are configured in ~/.claude/settings.json
-    let claude_config_dir = dirs::home_dir()
-        .map(|h| h.join(".claude"))
-        .context("Could not find home directory")?;
-
-    let settings_path = claude_config_dir.join("settings.json");
+    let settings_path = claude_code_settings_path().context("Could not find home directory")?;
+    let claude_config_dir = settings_path
+        .parent()
+        .context("Settings path has no parent")?;
 
     if !ctx.is_json() {
         println!("Installing RCH hook for Claude Code...\n");
     }
 
-    // Find the rch binary path
-    let rch_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("rch"));
-    let rch_path_str = rch_path.to_string_lossy().to_string();
+    let hook_command = preferred_hook_command();
 
     // Create or update settings.json
     let settings_existed = settings_path.exists();
@@ -199,11 +71,11 @@ pub fn hook_install(ctx: &OutputContext) -> Result<()> {
         let content = std::fs::read_to_string(&settings_path)?;
         serde_json::from_str(&content).unwrap_or(serde_json::json!({}))
     } else {
-        std::fs::create_dir_all(&claude_config_dir)?;
+        std::fs::create_dir_all(claude_config_dir)?;
         serde_json::json!({})
     };
 
-    let rch_hook = serde_json::json!({"type": "command", "command": rch_path_str});
+    let rch_hook = serde_json::json!({"type": "command", "command": hook_command});
 
     if !install_rch_hook_in_settings(&mut settings, rch_hook)? {
         // Already installed - return early without modifying the file
@@ -294,11 +166,10 @@ pub fn hook_uninstall(skip_confirm: bool, ctx: &OutputContext) -> Result<()> {
 
     let style = ctx.theme();
 
-    let claude_config_dir = dirs::home_dir()
-        .map(|h| h.join(".claude"))
-        .context("Could not find home directory")?;
-
-    let settings_path = claude_config_dir.join("settings.json");
+    let settings_path = claude_code_settings_path().context("Could not find home directory")?;
+    let claude_config_dir = settings_path
+        .parent()
+        .context("Settings path has no parent")?;
 
     if !settings_path.exists() {
         if ctx.is_json() {
@@ -457,7 +328,7 @@ pub fn hook_status(ctx: &OutputContext) -> Result<()> {
 
 /// Test the hook with a sample 'cargo build' command.
 ///
-/// This spawns `rch` in hook mode (no arguments) and passes a sample
+/// This spawns the preferred installed hook (no arguments) and passes a sample
 /// PreToolUse hook input, showing what the hook would do in response.
 pub async fn hook_test(ctx: &OutputContext) -> Result<()> {
     let style = ctx.theme();
@@ -491,7 +362,7 @@ pub async fn hook_test(ctx: &OutputContext) -> Result<()> {
     // process keeps running detached, which for a hook test means leaking
     // a process that may also have taken its own slot reservation on the
     // daemon. Force a SIGKILL when the future drops.
-    let mut child = Command::new("rch")
+    let mut child = Command::new(preferred_hook_executable())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

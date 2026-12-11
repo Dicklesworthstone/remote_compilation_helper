@@ -1,0 +1,101 @@
+# Core RCH release recipe for DSR. Register on the release builder alongside
+# packaging/rabs/dsr-split-profile.toml when publishing the optional RABS suite.
+# The frontend and CLI ship together: hook configuration prefers the executable
+# rch-hook adjacent to rch, while build rewrites continue to use rch exec.
+schema = 1
+kind = "rch-dsr-split-profile-recipe"
+repository = "remote_compilation_helper"
+branch = "main"
+
+[profiles.wrapper_release]
+cargo_profile = "wrapper-release"
+panic = "unwind"
+opt_level = "z"
+strip = true
+lto = false
+binaries = ["rch", "rch-hook"]
+build_command = """
+set -eu
+export RCH_BUILD_SOURCE="${COMMIT_SHA}"
+# Keep the frontend's dependency features isolated from the full CLI.
+for binary in rch rch-hook; do
+  case "${TARGET}" in
+    *-unknown-linux-gnu)
+      cargo zigbuild --locked --profile wrapper-release --target "${TARGET}.2.28" \
+        -p "$binary" --bin "$binary" ;;
+    aarch64-apple-darwin)
+      cargo build --locked --profile wrapper-release --target "${TARGET}" \
+        -p "$binary" --bin "$binary" ;;
+    *) echo "Unsupported core release target: ${TARGET}" >&2; exit 1 ;;
+  esac
+done
+"""
+
+[profiles.daemon_release]
+cargo_profile = "daemon-release"
+panic = "unwind"
+opt_level = 3
+strip = false
+lto = "thin"
+binaries = ["rchd", "rch-wkr"]
+build_command = """
+set -eu
+export RCH_BUILD_SOURCE="${COMMIT_SHA}"
+case "${TARGET}" in
+  *-unknown-linux-gnu)
+    cargo zigbuild --locked --profile daemon-release --target "${TARGET}.2.28" \
+      -p rchd -p rch-wkr --bin rchd --bin rch-wkr ;;
+  aarch64-apple-darwin)
+    cargo build --locked --profile daemon-release --target "${TARGET}" \
+      -p rchd -p rch-wkr --bin rchd --bin rch-wkr ;;
+  *) echo "Unsupported core release target: ${TARGET}" >&2; exit 1 ;;
+esac
+"""
+
+[packaging]
+# A fresh, retained stage prevents an old target/release binary from filling
+# in a missing profile output. This recipe does not publish or create tags.
+package_command = """
+set -eu
+mkdir -p "${DIST_DIR}"
+stage=$(mktemp -d "${DIST_DIR}/rch-package.XXXXXXXX")
+for binary in rch rch-hook; do
+  source="target/${TARGET}/wrapper-release/${binary}"
+  if test ! -f "$source" || test ! -s "$source" || test ! -x "$source" || test -L "$source"; then
+    echo "Unusable wrapper binary: $source" >&2
+    exit 1
+  fi
+  cp -p "$source" "$stage/$binary"
+done
+for binary in rchd rch-wkr; do
+  source="target/${TARGET}/daemon-release/${binary}"
+  if test ! -f "$source" || test ! -s "$source" || test ! -x "$source" || test -L "$source"; then
+    echo "Unusable daemon/worker binary: $source" >&2
+    exit 1
+  fi
+  cp -p "$source" "$stage/$binary"
+done
+tar -czf "${DIST_DIR}/rch-${TAG}-${TARGET}.tar.gz" -C "$stage" rch rch-hook rchd rch-wkr
+"""
+sha256_command = """
+set -eu
+cd "${DIST_DIR}"
+archive="rch-${TAG}-${TARGET}.tar.gz"
+if command -v sha256sum >/dev/null 2>&1; then
+  sha256sum "$archive" > "$archive.sha256"
+else
+  shasum -a 256 "$archive" > "$archive.sha256"
+fi
+"""
+
+[[targets]]
+triple = "x86_64-unknown-linux-gnu"
+required = true
+
+[[targets]]
+triple = "aarch64-unknown-linux-gnu"
+required = true
+
+[[targets]]
+triple = "aarch64-apple-darwin"
+required = true

@@ -411,3 +411,106 @@ fn incumbent_and_frontend_have_identical_wire_decisions() {
         }
     }
 }
+
+/// Run on a quiet host with the production frontend feature set:
+/// `cargo test -p rch-hook --profile wrapper-release --test protocol
+/// subprocess_latency_stays_within_hook_budgets -- --ignored --exact --nocapture`.
+/// This is an absolute wall-clock regression gate, not an incumbent comparison.
+#[test]
+#[ignore = "requires a quiet performance host and a separately built wrapper-release rch-hook"]
+fn subprocess_latency_stays_within_hook_budgets() {
+    use std::time::{Duration, Instant};
+
+    const WARMUPS: usize = 10;
+    const SAMPLES: usize = 101;
+    let binary = Path::new(env!("CARGO_BIN_EXE_rch-hook"));
+    let version = Command::new(binary).arg("--version").output().unwrap();
+    assert!(version.status.success());
+    let version = String::from_utf8(version.stdout).unwrap();
+    println!(
+        "{}",
+        json!({
+            "test": "hook_subprocess_latency",
+            "binary": binary,
+            "version": version.trim(),
+            "binary_size_bytes": std::fs::metadata(binary).unwrap().len(),
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "warmups": WARMUPS,
+            "samples_per_case": SAMPLES,
+            "percentile_method": "nearest_rank",
+            "reference_comparison": false,
+            "measurement": "before process setup/spawn through stdin, stdout, stderr and exit"
+        })
+    );
+
+    let fixture = Fixture::new();
+    fixture.configure("");
+    let mut failures = Vec::new();
+    for (name, command, p50_budget_ms, p95_budget_ms) in [
+        ("ordinary", "git status --short", 1_u64, 5_u64),
+        ("compilation", "cargo check", 5_u64, 10_u64),
+    ] {
+        let input = request(command);
+        let check_response = |output: &Output| {
+            if name == "ordinary" {
+                assert!(output.stdout.is_empty(), "{output:?}");
+            } else {
+                assert_eq!(
+                    response(output),
+                    json!({
+                        "hookSpecificOutput": {
+                            "hookEventName": "PreToolUse",
+                            "permissionDecision": "allow",
+                            "updatedInput": {"command": "rch exec -- cargo check"}
+                        }
+                    })
+                );
+            }
+        };
+        for _ in 0..WARMUPS {
+            check_response(&fixture.run(input.as_bytes(), &[]));
+        }
+
+        let mut samples = Vec::with_capacity(SAMPLES);
+        let mut response_bytes = 0;
+        for _ in 0..SAMPLES {
+            let started = Instant::now();
+            let output = fixture.run(input.as_bytes(), &[]);
+            samples.push(started.elapsed());
+            // Semantic assertions and reporting are outside the measured
+            // roundtrip. Every invocation is checked and every sample kept.
+            check_response(&output);
+            response_bytes = output.stdout.len();
+        }
+        let mut ordered = samples.clone();
+        ordered.sort_unstable();
+        let p50 = ordered[(SAMPLES * 50).div_ceil(100) - 1];
+        let p95 = ordered[(SAMPLES * 95).div_ceil(100) - 1];
+        let passed = p50 < Duration::from_millis(p50_budget_ms)
+            && p95 < Duration::from_millis(p95_budget_ms);
+        println!(
+            "{}",
+            json!({
+                "test": "hook_subprocess_latency",
+                "case": name,
+                "command": command,
+                "request_bytes": input.len(),
+                "response_bytes": response_bytes,
+                "p50_ms": p50.as_secs_f64() * 1000.0,
+                "p95_ms": p95.as_secs_f64() * 1000.0,
+                "p50_budget_ms_exclusive": p50_budget_ms,
+                "p95_budget_ms_exclusive": p95_budget_ms,
+                "samples_ns": samples.iter().map(Duration::as_nanos).collect::<Vec<_>>(),
+                "passed": passed
+            })
+        );
+        if !passed {
+            failures.push(format!(
+                "{name}: p50={p50:?} (must be <{p50_budget_ms}ms), \
+                 p95={p95:?} (must be <{p95_budget_ms}ms)"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("; "));
+}

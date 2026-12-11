@@ -60,6 +60,7 @@ RUNTIME_DIR="${RCH_RUNTIME_DIR:-}"
 
 # Binaries
 HOOK_BIN="rch"
+HOOK_FRONTEND_BIN="rch-hook"
 DAEMON_BIN="rchd"
 WORKER_BIN="rch-wkr"
 
@@ -70,6 +71,7 @@ TEMP_DIR=""
 # An upgrading client must not restart its daemon until the new sibling daemon
 # has been installed. The old client remains in place until that drain succeeds.
 DAEMON_BINARY_INSTALLED=false
+SOURCE_HAS_HOOK_FRONTEND=false
 # A source installation keeps its freshly built native installer through the
 # final launch checks. Release archives still select their bundled installer.
 RABS_NATIVE_INSTALLER=""
@@ -671,6 +673,15 @@ validate_archive_binaries() {
     local binaries=("$WORKER_BIN")
     if [[ "$MODE" != "worker" ]]; then
         binaries=("$DAEMON_BIN" "$WORKER_BIN" "$HOOK_BIN")
+        # Old releases predate the separate frontend. Validate a bundled
+        # frontend before replacing any binary, and never retain an older
+        # frontend beside a newly installed CLI from an incomplete archive.
+        if [[ -e "$archive_dir/$HOOK_FRONTEND_BIN" || -L "$archive_dir/$HOOK_FRONTEND_BIN" ]]; then
+            binaries+=("$HOOK_FRONTEND_BIN")
+        elif [[ -e "$INSTALL_DIR/$HOOK_FRONTEND_BIN" || -L "$INSTALL_DIR/$HOOK_FRONTEND_BIN" ]]; then
+            error "Archive omits $HOOK_FRONTEND_BIN but one is already installed; use a complete matching release"
+            return 1
+        fi
     fi
     for binary in "${binaries[@]}"; do
         source_path="$archive_dir/$binary"
@@ -730,10 +741,16 @@ validate_split_binaries() {
     local binaries=("$WORKER_BIN")
     if [[ "$MODE" != "worker" ]]; then
         binaries=("$DAEMON_BIN" "$WORKER_BIN" "$HOOK_BIN")
+        if [[ "$SOURCE_HAS_HOOK_FRONTEND" == "true" ]]; then
+            binaries+=("$HOOK_FRONTEND_BIN")
+        elif [[ -e "$INSTALL_DIR/$HOOK_FRONTEND_BIN" || -L "$INSTALL_DIR/$HOOK_FRONTEND_BIN" ]]; then
+            error "Source release omits $HOOK_FRONTEND_BIN but one is already installed; use a complete matching release"
+            return 1
+        fi
     fi
     for binary in "${binaries[@]}"; do
         profile=daemon-release
-        if [[ "$binary" == "$HOOK_BIN" ]]; then
+        if [[ "$binary" == "$HOOK_BIN" || "$binary" == "$HOOK_FRONTEND_BIN" ]]; then
             profile=wrapper-release
         fi
         source_path="$TARGET_DIR/$profile/$binary"
@@ -795,6 +812,10 @@ install_rabs_toolset() {
 # while an older executable remains at the installer's guessed profile path.
 configure_source_build_layout() {
     local project_dir="$1" compiler_version line host_fields=0
+    SOURCE_HAS_HOOK_FRONTEND=false
+    if [[ -f "$project_dir/rch-hook/Cargo.toml" ]]; then
+        SOURCE_HAS_HOOK_FRONTEND=true
+    fi
     SOURCE_BUILD_HOST=""
     if ! compiler_version=$(rustc -vV); then
         error "Cannot determine native Rust host; source build refused before replacing binaries"
@@ -819,6 +840,18 @@ configure_source_build_layout() {
     # --target places final artifacts beneath the triple, even for the host.
     # Keep the base separate so repeated source setup never nests the triple.
     TARGET_DIR="${SOURCE_BUILD_TARGET_DIR%/}/$SOURCE_BUILD_HOST"
+}
+
+build_hook_frontend() {
+    [[ "$SOURCE_HAS_HOOK_FRONTEND" == "true" && "$MODE" != "worker" ]] || return 0
+    # A separate Cargo invocation prevents the CLI's rich-ui/miette features
+    # from being unified into the dedicated frontend's qualified dependency set.
+    info "Building lightweight rch-hook (wrapper-release profile)..."
+    if ! cargo build --locked --profile wrapper-release -p rch-hook --bin rch-hook \
+        --target-dir "$SOURCE_BUILD_TARGET_DIR" --target "$SOURCE_BUILD_HOST"; then
+        error "RCH hook build failed; existing binaries were not replaced"
+        return 1
+    fi
 }
 
 build_rabs_toolset() {
@@ -892,6 +925,7 @@ build_from_source() {
         fi
     fi
 
+    build_hook_frontend || return 1
     validate_split_binaries || return 1
     build_rabs_toolset "$project_dir" || return 1
 
@@ -904,6 +938,9 @@ build_from_source() {
         install_split_binary "$DAEMON_BIN" "daemon-release" required || return 1
         install_split_binary "$WORKER_BIN" "daemon-release" required || return 1
         install_split_binary "$HOOK_BIN" "wrapper-release" required || return 1
+        if [[ "$SOURCE_HAS_HOOK_FRONTEND" == "true" ]]; then
+            install_split_binary "$HOOK_FRONTEND_BIN" "wrapper-release" required || return 1
+        fi
     fi
 
     success "Build complete"
@@ -1081,12 +1118,14 @@ download_binaries() {
             return
         fi
     else
-        for binary in "$DAEMON_BIN" "$WORKER_BIN" "$HOOK_BIN"; do
+        for binary in "$DAEMON_BIN" "$WORKER_BIN" "$HOOK_BIN" "$HOOK_FRONTEND_BIN"; do
             if [[ -f "$TEMP_DIR/$binary" ]]; then
                 install_binary_file "$TEMP_DIR/$binary" "$INSTALL_DIR/$binary" || return 1
                 success "Installed $binary"
             elif [[ "$binary" == "$WORKER_BIN" && "${RCH_SKIP_FLEET_SYNC:-}" == "1" ]]; then
                 warn "Worker binary not in release (fleet sync disabled)"
+            elif [[ "$binary" == "$HOOK_FRONTEND_BIN" ]]; then
+                info "Legacy release uses the rch hook entry point"
             else
                 error "Validated binary disappeared from release: $binary; installation stopped"
                 return 1
@@ -1155,6 +1194,7 @@ clone_and_build_from_source() {
         fi
     fi
 
+    build_hook_frontend || return 1
     validate_split_binaries || return 1
     build_rabs_toolset "$TEMP_DIR/rch" || return 1
 
@@ -1164,6 +1204,9 @@ clone_and_build_from_source() {
         install_split_binary "$DAEMON_BIN" "daemon-release" required || return 1
         install_split_binary "$WORKER_BIN" "daemon-release" required || return 1
         install_split_binary "$HOOK_BIN" "wrapper-release" required || return 1
+        if [[ "$SOURCE_HAS_HOOK_FRONTEND" == "true" ]]; then
+            install_split_binary "$HOOK_FRONTEND_BIN" "wrapper-release" required || return 1
+        fi
     fi
 
     success "Build from source complete"
@@ -1898,7 +1941,7 @@ install_from_tarball() {
             die "Worker binary not found in tarball"
         fi
     else
-        for binary in "$DAEMON_BIN" "$WORKER_BIN" "$HOOK_BIN"; do
+        for binary in "$DAEMON_BIN" "$WORKER_BIN" "$HOOK_BIN" "$HOOK_FRONTEND_BIN"; do
             if [[ -f "$TEMP_DIR/$binary" ]]; then
                 install_binary_file "$TEMP_DIR/$binary" "$INSTALL_DIR/$binary" || return 1
                 success "Installed $binary"
@@ -1908,6 +1951,8 @@ install_from_tarball() {
                 else
                     die "Worker binary not found in tarball (required for fleet deploy)"
                 fi
+            elif [[ "$binary" == "$HOOK_FRONTEND_BIN" ]]; then
+                info "Legacy tarball uses the rch hook entry point"
             else
                 error "Validated binary disappeared from tarball: $binary; installation stopped"
                 return 1
@@ -2048,6 +2093,14 @@ configure_claude_hook() {
     mkdir -p "$settings_dir"
 
     local hook_path="$INSTALL_DIR/$HOOK_BIN"
+    if [[ -x "$INSTALL_DIR/$HOOK_FRONTEND_BIN" ]]; then
+        hook_path="$INSTALL_DIR/$HOOK_FRONTEND_BIN"
+        # The native merger shares this settings-path selection and understands
+        # both entry points, quoting, and other tools' hook settings.
+        "$INSTALL_DIR/$HOOK_BIN" --json --no-self-healing hook install || return 1
+        success "Claude Code hook configured at $settings_path"
+        return 0
+    fi
 
     if command_exists jq; then
         configure_hook_with_jq "$settings_path" "$hook_path"
@@ -2832,6 +2885,7 @@ uninstall() {
 
     # Remove binaries
     rm -f "$INSTALL_DIR/$HOOK_BIN"
+    rm -f "$INSTALL_DIR/$HOOK_FRONTEND_BIN"
     rm -f "$INSTALL_DIR/$DAEMON_BIN"
     rm -f "$INSTALL_DIR/$WORKER_BIN"
 
@@ -2884,6 +2938,20 @@ verify_installation() {
                 failed=$((failed + 1))
             fi
         done
+
+        if [[ -e "$INSTALL_DIR/$HOOK_FRONTEND_BIN" ]]; then
+            if [[ -x "$INSTALL_DIR/$HOOK_FRONTEND_BIN" ]]; then
+                local hook_version
+                hook_version=$("$INSTALL_DIR/$HOOK_FRONTEND_BIN" --version 2>/dev/null) || {
+                    error "$HOOK_FRONTEND_BIN: version probe failed"
+                    failed=$((failed + 1))
+                }
+                [[ -z "$hook_version" ]] || success "$HOOK_FRONTEND_BIN: $hook_version"
+            else
+                error "$HOOK_FRONTEND_BIN: not executable"
+                failed=$((failed + 1))
+            fi
+        fi
 
         if [[ -x "$INSTALL_DIR/$WORKER_BIN" ]]; then
             local worker_version

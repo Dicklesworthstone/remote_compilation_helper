@@ -6,7 +6,7 @@
 # release target or nothing, so a target that does not compile is otherwise
 # found only after the tag is pushed, and a pushed tag cannot move: v2.1.38's
 # rch-wkr did not compile for aarch64-apple-darwin and the release had to become
-# v2.1.39. This gate builds the three shipped binaries for all three release
+# v2.1.39. This gate builds the four shipped binaries for all three release
 # targets at the exact commit about to be tagged. Any FAIL is NO-GO.
 #
 #   scripts/release_target_gate.sh <commit> [--linux-builder HOST] [--skip-linux] [--skip-darwin]
@@ -56,7 +56,7 @@ version=$(git -C "$repo" show "$sha:Cargo.toml" |
     awk '/^\[workspace\.package\]/{p=1; next} /^\[/{p=0} p && /^version *=/{gsub(/[" ]/, "", $0); sub(/^version=/, ""); print; exit}')
 channel=$(git -C "$repo" show "$sha:rust-toolchain.toml" | sed -n 's/^channel *= *"\(.*\)"/\1/p')
 [ -n "$version" ] && [ -n "$channel" ] || { echo "cannot read version/toolchain at $short" >&2; exit 2; }
-packages=(-p rch -p rchd -p rch-wkr)
+daemon_packages=(-p rchd -p rch-wkr)
 results=()
 status=0
 
@@ -93,18 +93,22 @@ gate_darwin() {
                 CARGO_TARGET_DIR="$root/target" RCH_BUILD_SOURCE="$sha" CARGO_INCREMENTAL=0 &&
             { [ -n "${SDKROOT:-}" ] || SDKROOT=$(xcrun --show-sdk-path 2>/dev/null); } &&
             export SDKROOT &&
-            nice -n 10 "$cargo" build --locked --release "${packages[@]}" &&
+            nice -n 10 "$cargo" build --locked --profile wrapper-release -p rch &&
+            nice -n 10 "$cargo" build --locked --profile wrapper-release -p rch-hook &&
+            nice -n 10 "$cargo" build --locked --profile daemon-release "${daemon_packages[@]}" &&
             nice -n 10 "$cargo" clippy --locked -p rch-wkr --all-targets -- -D warnings
     ) >"$log" 2>&1; then
         record darwin/arm64 FAIL "build or rch-wkr clippy failed: tail $log"
         return
     fi
-    local bin
-    for bin in rch rchd rch-wkr; do
-        version_ok "$root/target/release/$bin" ||
+    local bin profile
+    for bin in rch rch-hook rchd rch-wkr; do
+        profile=daemon-release
+        case "$bin" in rch|rch-hook) profile=wrapper-release ;; esac
+        version_ok "$root/target/$profile/$bin" ||
             { record darwin/arm64 FAIL "$bin --version lacks $version/$short"; return; }
     done
-    record darwin/arm64 PASS "3 binaries, --version ok, rch-wkr clippy --all-targets clean"
+    record darwin/arm64 PASS "4 binaries, split profiles, --version ok, rch-wkr clippy --all-targets clean"
 }
 
 gate_linux() {
@@ -132,14 +136,22 @@ export PATH="$tc/bin:/usr/local/bin:/usr/bin:/bin" RUSTC="$tc/bin/rustc" \
     RCH_BUILD_SOURCE="$sha" CARGO_INCREMENTAL=0 RCH_CARGO_WRAPPER_BYPASS=1
 for pair in linux/amd64:x86_64-unknown-linux-gnu linux/arm64:aarch64-unknown-linux-gnu; do
     name=${pair%%:*} triple=${pair#*:} log="$root/build-$short-$triple.log"
-    if ! nice -n 10 "$cargo" zigbuild --locked --release --target "$triple.2.28" \
-        -p rch -p rchd -p rch-wkr >"$log" 2>&1; then
+    if ! {
+        nice -n 10 "$cargo" zigbuild --locked --profile wrapper-release --target "$triple.2.28" \
+            -p rch &&
+        nice -n 10 "$cargo" zigbuild --locked --profile wrapper-release --target "$triple.2.28" \
+            -p rch-hook &&
+        nice -n 10 "$cargo" zigbuild --locked --profile daemon-release --target "$triple.2.28" \
+            -p rchd -p rch-wkr
+    } >"$log" 2>&1; then
         echo "$name FAIL build failed: tail $log on the builder"
         continue
     fi
-    out="$root/target/$triple/release"
     bad=""
-    for bin in rch rchd rch-wkr; do
+    for bin in rch rch-hook rchd rch-wkr; do
+        profile=daemon-release
+        case "$bin" in rch|rch-hook) profile=wrapper-release ;; esac
+        out="$root/target/$triple/$profile"
         [ -x "$out/$bin" ] || { bad="$bin missing"; break; }
         if [ "$triple" = x86_64-unknown-linux-gnu ]; then
             case "$("$out/$bin" --version 2>&1)" in
@@ -151,11 +163,11 @@ for pair in linux/amd64:x86_64-unknown-linux-gnu linux/arm64:aarch64-unknown-lin
         fi
     done
     if [ -z "$bad" ] && [ "$triple" = x86_64-unknown-linux-gnu ]; then
-        floor=$(objdump -T "$out/rch" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)
+        floor=$(objdump -T "$root/target/$triple/wrapper-release/rch" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)
         [ "$(printf '%s\n' "$floor" GLIBC_2.28 | sort -V | tail -1)" = GLIBC_2.28 ] ||
             bad="rch needs $floor (> GLIBC_2.28)"
     fi
-    if [ -n "$bad" ]; then echo "$name FAIL $bad"; else echo "$name PASS 3 binaries ok"; fi
+    if [ -n "$bad" ]; then echo "$name FAIL $bad"; else echo "$name PASS 4 binaries, split profiles ok"; fi
 done
 REMOTE
     ) || true

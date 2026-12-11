@@ -298,7 +298,7 @@ async fn inspect_installation(
         .context("installed client has no parent directory")?;
     let mut components = Vec::new();
     let mut absent = Vec::new();
-    for name in ["rch", "rchd", "rch-wkr"] {
+    for name in ["rch", "rchd", "rch-wkr", "rch-hook"] {
         let path = if name == "rch" {
             executable.to_owned()
         } else {
@@ -649,7 +649,7 @@ mod tests {
     #[tokio::test]
     async fn installation_verification_checks_every_installed_sibling_without_mutation() {
         let directory = tempfile::tempdir().unwrap();
-        for name in ["rch", "rchd", "rch-wkr"] {
+        for name in ["rch", "rchd", "rch-wkr", "rch-hook"] {
             installed_fixture(
                 directory.path(),
                 name,
@@ -664,7 +664,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(report["components"].as_array().unwrap().len(), 3);
+        assert_eq!(report["components"].as_array().unwrap().len(), 4);
         assert_eq!(report["absent_optional_components"], serde_json::json!([]));
         assert_eq!(report["verification_scope"], "installed_binary_versions");
         assert_eq!(report["cryptographic_verification"], false);
@@ -682,7 +682,7 @@ mod tests {
         assert_eq!(report["components"].as_array().unwrap().len(), 1);
         assert_eq!(
             report["absent_optional_components"],
-            serde_json::json!(["rchd", "rch-wkr"])
+            serde_json::json!(["rchd", "rch-wkr", "rch-hook"])
         );
     }
 
@@ -843,17 +843,29 @@ mod tests {
         let mut out = Vec::new();
         let mut input = std::io::Cursor::new(b"y\n".as_slice());
         assert!(confirm_update_prompt(true, &mut input, &mut out).unwrap());
-        assert!(String::from_utf8(out).unwrap().contains("Proceed with update? [y/N]"));
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .contains("Proceed with update? [y/N]")
+        );
 
         let mut out = Vec::new();
         let mut input = std::io::Cursor::new(b"n\n".as_slice());
         assert!(!confirm_update_prompt(true, &mut input, &mut out).unwrap());
-        assert!(String::from_utf8(out).unwrap().contains("Update cancelled."));
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .contains("Update cancelled.")
+        );
 
         let mut out = Vec::new();
         let mut input = std::io::Cursor::new(b"".as_slice());
         assert!(!confirm_update_prompt(true, &mut input, &mut out).unwrap());
-        assert!(String::from_utf8(out).unwrap().contains("Update cancelled."));
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .contains("Update cancelled.")
+        );
 
         let mut out = Vec::new();
         let mut input = std::io::Cursor::new(b"yes\n".as_slice());

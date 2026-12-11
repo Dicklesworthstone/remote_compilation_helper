@@ -363,6 +363,28 @@ rch check
 rch status --workers --jobs
 ```
 
+Installations that include `rch-hook` use that small synchronous executable for
+PreToolUse. It shares the CLI's classifier, project configuration, configured
+job rules, and strict remote policy; build commands still rewrite to `rch exec`.
+Running `rch hook install` upgrades ordinary legacy `rch` hook entries while
+preserving custom arguments and other tools' hooks. An installation without an
+executable sibling `rch-hook` continues to use `rch`.
+
+Dispatcher source installs build both frontends with `wrapper-release`
+(including panic unwinding), using separate Cargo invocations so the CLI's UI
+features do not enter the lean frontend. For direct builds, run
+`cargo build --profile wrapper-release -p rch` followed by
+`cargo build --profile wrapper-release -p rch-hook`. The core DSR archive recipe is
+[`packaging/dsr-split-profile.toml`](packaging/dsr-split-profile.toml); it packages
+`rch`, `rch-hook`, `rchd`, and `rch-wkr` from their respective profiles.
+
+An older `rch update` executable only installs the three binaries it already
+knows. To adopt `rch-hook` from such an installation, use the current installer
+or install the separately built sibling once, then run `rch hook install`.
+The updated updater includes the frontend in installation, backup, rollback,
+and version checks; daemon hook self-healing also upgrades ordinary legacy
+registrations when the sibling frontend is present.
+
 ---
 
 ## Command Surface

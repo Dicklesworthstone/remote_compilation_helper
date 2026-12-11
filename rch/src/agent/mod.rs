@@ -34,4 +34,7 @@ mod types;
 
 pub use detect::{detect_agents, detect_single_agent};
 pub use hook::{HookStatus, check_hook_status, install_hook, uninstall_hook};
+#[cfg(test)]
+pub(crate) use rch_common::hooks::is_rch_hook_command;
+pub(crate) use rch_common::hooks::{preferred_hook_command, preferred_hook_executable};
 pub use types::{AgentKind, DetectedAgent, HookSupport};

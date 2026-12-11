@@ -3930,18 +3930,13 @@ pub fn run_quick_check() -> QuickCheckResult {
 
     // Check hook
     let hook_installed = {
-        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
-        let settings_path = home.join(".claude").join("settings.json");
+        let settings_path = rch_common::hooks::claude_code_settings_path()
+            .unwrap_or_else(|| PathBuf::from("/tmp/.claude/settings.json"));
         if settings_path.exists() {
             read_config_capped(&settings_path)
                 .ok()
                 .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
-                .map(|settings| {
-                    settings
-                        .get("hooks")
-                        .and_then(|h| h.get("PreToolUse"))
-                        .is_some()
-                })
+                .map(|settings| rch_common::hooks::rch_pretooluse_hook_command(&settings).is_some())
                 .unwrap_or(false)
         } else {
             false
@@ -6001,8 +5996,8 @@ fn check_hooks(
 }
 
 fn check_claude_code_hook() -> CheckResult {
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
-    let settings_path = home.join(".claude").join("settings.json");
+    let settings_path = rch_common::hooks::claude_code_settings_path()
+        .unwrap_or_else(|| PathBuf::from("/tmp/.claude/settings.json"));
 
     if !settings_path.exists() {
         return CheckResult {
@@ -6021,10 +6016,7 @@ fn check_claude_code_hook() -> CheckResult {
     match read_config_capped(&settings_path) {
         Ok(content) => match serde_json::from_str::<serde_json::Value>(&content) {
             Ok(settings) => {
-                let has_hook = settings
-                    .get("hooks")
-                    .and_then(|h| h.get("PreToolUse"))
-                    .is_some();
+                let has_hook = rch_common::hooks::rch_pretooluse_hook_command(&settings).is_some();
 
                 if has_hook {
                     CheckResult {
@@ -6997,6 +6989,36 @@ mod tests {
             reliability_severity_token(ReliabilitySeverity::Critical),
             "critical"
         );
+    }
+
+    #[test]
+    fn hook_consistency_distinguishes_lean_entry_from_unrelated_pretooluse_hooks() {
+        for (command, expected) in [
+            ("'/opt/RCH Tools/rch-hook'", ReliabilitySeverity::Pass),
+            ("archive --record", ReliabilitySeverity::Warning),
+        ] {
+            let settings = serde_json::json!({
+                "hooks": {"PreToolUse": [{
+                    "matcher": "Bash",
+                    "hooks": [{"type": "command", "command": command}]
+                }]}
+            });
+            let installed = rch_common::hooks::rch_pretooluse_hook_command(&settings);
+            let diagnostics = reliability_hook_consistency_diagnostics(
+                installed.as_deref(),
+                Some("/c/rch.sock"),
+                "/c/rch.sock",
+            );
+            assert_eq!(
+                diagnostics
+                    .iter()
+                    .find(|diagnostic| diagnostic.check_name == "hook_installed")
+                    .unwrap()
+                    .severity,
+                expected,
+                "command: {command}"
+            );
+        }
     }
 
     #[test]

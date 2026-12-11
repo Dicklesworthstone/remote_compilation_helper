@@ -16,9 +16,9 @@ use std::process::Command;
 mod daemon_shutdown;
 
 #[cfg(not(windows))]
-const UPDATE_BINARIES: &[&str] = &["rch", "rchd", "rch-wkr"];
+const UPDATE_BINARIES: &[&str] = &["rch", "rchd", "rch-wkr", "rch-hook"];
 #[cfg(windows)]
-const UPDATE_BINARIES: &[&str] = &["rch.exe", "rchd.exe", "rch-wkr.exe"];
+const UPDATE_BINARIES: &[&str] = &["rch.exe", "rchd.exe", "rch-wkr.exe", "rch-hook.exe"];
 
 #[cfg(not(windows))]
 const REQUIRED_UPDATE_BINARY: &str = "rch";

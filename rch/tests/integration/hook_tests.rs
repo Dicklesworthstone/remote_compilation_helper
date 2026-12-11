@@ -214,3 +214,172 @@ result_dirs = ["reports"]
         "rch exec -- cargo build --release"
     );
 }
+
+#[cfg(unix)]
+struct HookInstallFixture {
+    root: tempfile::TempDir,
+    rch: std::path::PathBuf,
+    frontend: std::path::PathBuf,
+    settings: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl HookInstallFixture {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let install = root.path().join("install bin's");
+        let home = root.path().join("home");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        let rch = install.join("rch");
+        std::fs::copy(env!("CARGO_BIN_EXE_rch"), &rch).unwrap();
+        Self {
+            frontend: install.join("rch-hook"),
+            settings: home.join(".claude/settings.json"),
+            rch,
+            root,
+        }
+    }
+
+    fn frontend(&self, executable: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        // Selection must not execute the frontend during configuration.
+        std::fs::write(&self.frontend, "#!/bin/sh\nexit 75\n").unwrap();
+        let mode = if executable { 0o755 } else { 0o644 };
+        std::fs::set_permissions(&self.frontend, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn run(&self, action: &str) -> serde_json::Value {
+        let home = self.root.path().join("home");
+        let mut command = Command::new(&self.rch);
+        command
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", "/usr/bin:/bin")
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("XDG_CACHE_HOME", home.join("cache"))
+            .env("RCH_NO_SELF_HEALING", "1")
+            .current_dir(self.root.path())
+            .args(["--json", "--no-self-healing", "hook", action]);
+        if action == "uninstall" {
+            command.arg("--yes");
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{action}: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&std::fs::read(&self.settings).unwrap()).unwrap()
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn lean_hook_install_migrates_plain_entries_preserves_other_hooks_and_uninstalls() {
+    let fixture = HookInstallFixture::new();
+    fixture.frontend(true);
+    let original = serde_json::json!({
+        "custom": {"retained": true},
+        "hooks": {
+            "PreToolUse": [{"matcher": "Bash", "hooks": [
+                {"type": "command", "command": "search", "timeout": 4},
+                {"type": "command", "command": "'/old install/rch'", "timeout": 7},
+                {"type": "command", "command": "rch --custom-operator-argument", "timeout": 9}
+            ]}],
+            "PostToolUse": [{"command": "rch"}]
+        }
+    });
+    std::fs::write(&fixture.settings, original.to_string()).unwrap();
+    let installed = fixture.run("install");
+    let hooks = installed["hooks"]["PreToolUse"][0]["hooks"]
+        .as_array()
+        .unwrap();
+    assert_eq!(hooks.len(), 3);
+    assert_eq!(hooks[0], original["hooks"]["PreToolUse"][0]["hooks"][0]);
+    assert_eq!(hooks[1]["timeout"], 7);
+    assert_eq!(
+        shell_words::split(hooks[1]["command"].as_str().unwrap()).unwrap(),
+        [fixture.frontend.to_string_lossy().to_string()]
+    );
+    assert_eq!(hooks[2], original["hooks"]["PreToolUse"][0]["hooks"][2]);
+    assert_eq!(installed["custom"], original["custom"]);
+    assert_eq!(
+        fixture.run("install"),
+        installed,
+        "installation must be idempotent"
+    );
+    let removed = fixture.run("uninstall");
+    assert_eq!(
+        removed["hooks"]["PreToolUse"][0]["hooks"],
+        serde_json::json!([hooks[0]])
+    );
+    assert_eq!(
+        removed["hooks"]["PostToolUse"],
+        original["hooks"]["PostToolUse"]
+    );
+    assert_eq!(removed["custom"], original["custom"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn lean_hook_install_repairs_a_default_frontend_when_its_sibling_is_not_executable() {
+    let fixture = HookInstallFixture::new();
+    fixture.frontend(false);
+    std::fs::write(
+        &fixture.settings,
+        serde_json::json!({
+            "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
+                {"type": "command", "command": "rch-hook"}
+            ]}]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let installed = fixture.run("install");
+    let command = installed["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        shell_words::split(command).unwrap(),
+        [fixture.rch.to_string_lossy().to_string()]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn lean_hook_install_migrates_existing_alternate_claude_settings_in_place() {
+    for relative in [
+        ".config/claude/settings.json",
+        "Library/Application Support/Claude/settings.json",
+    ] {
+        let mut fixture = HookInstallFixture::new();
+        let default_settings = fixture.settings.clone();
+        fixture.settings = fixture.root.path().join("home").join(relative);
+        std::fs::create_dir_all(fixture.settings.parent().unwrap()).unwrap();
+        fixture.frontend(true);
+        let original = serde_json::json!({
+            "other_setting": ["keep", 17],
+            "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
+                {"type": "command", "command": "search", "timeout": 3},
+                {"type": "command", "command": "'/older installation/rch'", "timeout": 11}
+            ]}]}
+        });
+        std::fs::write(&fixture.settings, original.to_string()).unwrap();
+        let installed = fixture.run("install");
+        assert!(
+            !default_settings.exists(),
+            "must not strand settings at {relative}"
+        );
+        assert_eq!(installed["other_setting"], original["other_setting"]);
+        let hooks = &installed["hooks"]["PreToolUse"][0]["hooks"];
+        assert_eq!(hooks[0], original["hooks"]["PreToolUse"][0]["hooks"][0]);
+        assert_eq!(hooks[1]["timeout"], 11);
+        assert_eq!(
+            shell_words::split(hooks[1]["command"].as_str().unwrap()).unwrap(),
+            [fixture.frontend.to_string_lossy().to_string()]
+        );
+        assert_eq!(fixture.run("install"), installed);
+    }
+}

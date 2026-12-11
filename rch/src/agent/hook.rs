@@ -6,26 +6,10 @@ use super::types::AgentKind;
 use crate::error::HookError;
 use crate::state::primitives::{IdempotentResult, atomic_write, create_backup};
 use anyhow::{Context, Result};
+use rch_common::hooks::{is_rch_hook_command, preferred_hook_command};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
-
-/// Return true when the given command-line invokes the `rch` binary.
-///
-/// We match against the basename of the first whitespace-separated
-/// token, not a naive `contains("rch")`. The substring test was prone
-/// to false positives across any path or arg containing "rch" in its
-/// name — for example `search`, `archive`, `rearchive`, `rch-wkr`, or
-/// `my-rchwrapper` — which in `uninstall_hook` would silently *delete*
-/// legitimate unrelated hooks from the user's settings.
-fn is_rch_hook_command(cmd: &str) -> bool {
-    let first_token = cmd.split_whitespace().next().unwrap_or(cmd);
-    let basename = std::path::Path::new(first_token)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(first_token);
-    basename == "rch"
-}
 
 /// Status of RCH hook for an agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,7 +102,7 @@ pub fn uninstall_hook(kind: AgentKind, dry_run: bool) -> Result<IdempotentResult
 // === Claude Code Hook ===
 
 fn claude_code_settings_path() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join(".claude").join("settings.json"))
+    rch_common::hooks::claude_code_settings_path()
 }
 
 fn check_claude_code_hook() -> Result<HookStatus> {
@@ -215,72 +199,16 @@ fn install_claude_code_hook_at_path(
         serde_json::json!({})
     };
 
-    // Check if already installed (correctly)
-    let current_status = check_claude_code_hook_at_path(settings_path)?;
-    if current_status == HookStatus::Installed {
+    if !crate::commands::hook::install_rch_hook_in_settings(
+        &mut settings,
+        serde_json::json!({"type": "command", "command": preferred_hook_command()}),
+    )? {
         return Ok(IdempotentResult::Unchanged);
     }
 
     // Create backup
     if settings_path.exists() {
         create_backup(settings_path)?;
-    }
-
-    // If obsolete format exists, we need to remove it first
-    if current_status == HookStatus::NeedsUpdate {
-        // Remove obsolete entries before adding correct one
-        if let Some(hooks) = settings.get_mut("hooks")
-            && let Some(pre_tool_use) = hooks.get_mut("PreToolUse")
-            && let Some(arr) = pre_tool_use.as_array_mut()
-        {
-            arr.retain(|hook| {
-                // Keep entries that don't have obsolete rch format
-                let is_obsolete_rch = hook
-                    .get("command")
-                    .and_then(|c| c.as_str())
-                    .map(is_rch_hook_command)
-                    .unwrap_or(false)
-                    && hook.get("matcher").is_none();
-                !is_obsolete_rch
-            });
-        }
-    }
-
-    // Get the rch binary path (prefer full path if available)
-    let hook_path = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("rch")))
-        .filter(|p| p.exists())
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|| "rch".to_string());
-
-    // Add the hook in the correct format
-    let hook_entry = serde_json::json!({
-        "matcher": "Bash",
-        "hooks": [
-            {
-                "type": "command",
-                "command": hook_path
-            }
-        ]
-    });
-
-    let hooks = settings
-        .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("Settings is not an object"))?
-        .entry("hooks")
-        .or_insert_with(|| serde_json::json!({}));
-
-    let hooks_obj = hooks
-        .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("Hooks is not an object"))?;
-
-    let pre_tool_use = hooks_obj
-        .entry("PreToolUse")
-        .or_insert_with(|| serde_json::json!([]));
-
-    if let Some(arr) = pre_tool_use.as_array_mut() {
-        arr.push(hook_entry);
     }
 
     // Write settings atomically
@@ -308,41 +236,12 @@ fn uninstall_claude_code_hook(dry_run: bool) -> Result<IdempotentResult> {
     let content = std::fs::read_to_string(&settings_path)?;
     let mut settings: Value = serde_json::from_str(&content)?;
 
-    // Check if hook exists (either correct or obsolete format)
-    let status = check_claude_code_hook()?;
-    if status == HookStatus::NotInstalled || status == HookStatus::NotSupported {
+    if !crate::commands::hook::uninstall_rch_hook_from_settings(&mut settings) {
         return Ok(IdempotentResult::Unchanged);
     }
 
     // Create backup
     create_backup(&settings_path)?;
-
-    // Remove the hook (handle both old and new formats)
-    if let Some(hooks) = settings.get_mut("hooks")
-        && let Some(pre_tool_use) = hooks.get_mut("PreToolUse")
-        && let Some(arr) = pre_tool_use.as_array_mut()
-    {
-        arr.retain(|hook| {
-            // Check correct format: { "matcher": "Bash", "hooks": [{ "command": "rch" }] }
-            if let Some(inner_hooks) = hook.get("hooks").and_then(|h| h.as_array()) {
-                for inner in inner_hooks {
-                    if let Some(cmd) = inner.get("command").and_then(|c| c.as_str())
-                        && is_rch_hook_command(cmd)
-                    {
-                        return false; // Remove this entry
-                    }
-                }
-            }
-            // Check obsolete format: { "command": "rch", ... }
-            if let Some(cmd) = hook.get("command").and_then(|c| c.as_str())
-                && is_rch_hook_command(cmd)
-                && hook.get("matcher").is_none()
-            {
-                return false; // Remove this entry
-            }
-            true // Keep other entries
-        });
-    }
 
     // Write settings atomically
     let content = serde_json::to_string_pretty(&settings)?;
@@ -419,7 +318,7 @@ fn install_gemini_cli_hook(dry_run: bool) -> Result<IdempotentResult> {
     }
 
     let hook_entry = serde_json::json!({
-        "command": "rch",
+        "command": preferred_hook_command(),
         "description": "Remote Compilation Helper"
     });
 
@@ -546,6 +445,10 @@ fn install_codex_cli_hook(dry_run: bool) -> Result<IdempotentResult> {
         String::new()
     };
     let mut lines: Vec<String> = content.lines().map(|line| line.to_string()).collect();
+    let hook_assignment = format!(
+        "pre_tool_use = {}",
+        toml::Value::String(preferred_hook_command())
+    );
 
     let mut changed = false;
     if let Some((start, end)) = find_toml_section_range(
@@ -557,7 +460,7 @@ fn install_codex_cli_hook(dry_run: bool) -> Result<IdempotentResult> {
         for line in &mut lines[start + 1..end] {
             if is_pre_tool_use_line(line) {
                 if !is_pre_tool_use_rch(line) {
-                    *line = "pre_tool_use = \"rch\"".to_string();
+                    *line = hook_assignment.clone();
                     changed = true;
                 }
                 found = true;
@@ -566,7 +469,7 @@ fn install_codex_cli_hook(dry_run: bool) -> Result<IdempotentResult> {
         }
 
         if !found {
-            lines.insert(end, "pre_tool_use = \"rch\"".to_string());
+            lines.insert(end, hook_assignment.clone());
             changed = true;
         }
     } else {
@@ -574,7 +477,7 @@ fn install_codex_cli_hook(dry_run: bool) -> Result<IdempotentResult> {
             lines.push(String::new());
         }
         lines.push("[hooks]".to_string());
-        lines.push("pre_tool_use = \"rch\"".to_string());
+        lines.push(hook_assignment);
         changed = true;
     }
 
@@ -674,6 +577,18 @@ fn is_pre_tool_use_line(line: &str) -> bool {
 }
 
 fn is_pre_tool_use_rch(line: &str) -> bool {
+    if let Ok(table) = toml::from_str::<toml::Table>(line) {
+        return match table.get("pre_tool_use") {
+            Some(toml::Value::String(command)) => is_rch_hook_command(command),
+            Some(toml::Value::Array(commands)) => commands
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .any(is_rch_hook_command),
+            _ => false,
+        };
+    }
+    // Retain compatibility with legacy bare-word assignments, but never treat
+    // malformed quoted TOML as a command that is safe to remove or replace.
     let stripped = line.split('#').next().unwrap_or("").trim();
     if !has_pre_tool_use_key(stripped) {
         return false;
@@ -685,19 +600,8 @@ fn is_pre_tool_use_rch(line: &str) -> bool {
 
     let value = value.trim();
 
-    // Handle string format: pre_tool_use = "rch" or "/abs/path/to/rch"
-    if value.starts_with('"') || value.starts_with('\'') {
-        let unquoted = value.trim_matches('"').trim_matches('\'');
-        return is_rch_hook_command(unquoted);
-    }
-
-    // Handle array format: pre_tool_use = ["rch", "other"] or ["/abs/path/to/rch", ...]
-    if value.starts_with('[') && value.ends_with(']') {
-        let inner = &value[1..value.len() - 1];
-        return inner.split(',').any(|item| {
-            let item = item.trim().trim_matches('"').trim_matches('\'');
-            is_rch_hook_command(item)
-        });
+    if value.starts_with(['"', '\'', '[']) {
+        return false;
     }
 
     // Bare word (unlikely but handle it)
@@ -779,7 +683,10 @@ fn install_continue_dev_hook(dry_run: bool) -> Result<IdempotentResult> {
         .or_insert_with(|| serde_json::json!({}));
 
     if let Some(exp_obj) = experimental.as_object_mut() {
-        exp_obj.insert("preCompileCommand".to_string(), serde_json::json!("rch"));
+        exp_obj.insert(
+            "preCompileCommand".to_string(),
+            serde_json::json!(preferred_hook_command()),
+        );
     }
 
     let content = serde_json::to_string_pretty(&config)?;
@@ -1343,8 +1250,8 @@ mod tests {
         eprintln!("TEST START: test_claude_code_settings_path");
         let path = claude_code_settings_path();
         if let Some(p) = &path {
-            assert!(p.to_string_lossy().contains(".claude"));
-            assert!(p.to_string_lossy().contains("settings.json"));
+            assert_eq!(p.file_name().unwrap(), "settings.json");
+            assert_eq!(path, rch_common::hooks::claude_code_settings_path());
             eprintln!("  Path: {:?}", p);
         } else {
             eprintln!("  Path: None (HOME not set)");
@@ -1436,6 +1343,48 @@ mod tests {
                 .expect("Failed to read settings.json");
             serde_json::from_str(&content).expect("Failed to parse settings.json")
         }
+    }
+
+    #[test]
+    fn claude_status_recognizes_quoted_lean_hook_and_preserves_customized_entry() {
+        let env = TestEnv::new();
+        env.create_claude_dir();
+        let settings = serde_json::json!({
+            "theme": "dark",
+            "hooks": {"PreToolUse": [{
+                "matcher": "Bash",
+                "hooks": [
+                    {"type": "command", "command": "archive --record", "timeout": 7},
+                    {"type": "command", "command": "'/opt/RCH Tools/rch-hook' --quiet", "timeout": 4}
+                ]
+            }]}
+        });
+        env.write_settings_json(&settings);
+        assert_eq!(
+            check_claude_code_hook_at_path(&env.settings_path()).unwrap(),
+            HookStatus::Installed
+        );
+        assert_eq!(
+            install_claude_code_hook_at_path(&env.settings_path(), false).unwrap(),
+            IdempotentResult::Unchanged
+        );
+        assert_eq!(env.read_settings_json(), settings);
+    }
+
+    #[test]
+    fn codex_hook_decodes_toml_then_shell_quoting_for_lean_binary() {
+        let command = shell_words::quote("/opt/user's tools,#1/rch-hook").into_owned();
+        assert!(is_pre_tool_use_rch(&format!(
+            "pre_tool_use = {}",
+            toml::Value::String(command.clone())
+        )));
+        assert!(is_pre_tool_use_rch(&format!(
+            "pre_tool_use = {}",
+            toml::Value::Array(vec![toml::Value::String(command)])
+        )));
+        assert!(!is_pre_tool_use_rch("pre_tool_use = \"rch-hook"));
+        assert!(!is_pre_tool_use_rch("pre_tool_use = [\"rch-hook\""));
+        assert!(!is_pre_tool_use_rch("pre_tool_use = \"rch-hook-helper\""));
     }
 
     /// CRITICAL TEST: When ~/.claude directory doesn't exist, return NotApplicable

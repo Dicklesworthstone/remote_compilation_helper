@@ -16,7 +16,7 @@ mod config_init;
 pub(crate) mod daemon;
 pub mod footprints;
 mod helpers;
-mod hook;
+pub(crate) mod hook;
 mod init;
 pub mod jobs;
 mod queue;

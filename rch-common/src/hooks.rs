@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -36,36 +36,107 @@ impl std::fmt::Display for HookResult {
     }
 }
 
-/// Gets the path to Claude Code settings.json.
-fn claude_code_settings_path() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join(".claude").join("settings.json"))
+/// Resolve Claude Code settings using the same location precedence as the installer.
+#[must_use]
+pub fn claude_code_settings_path() -> Option<PathBuf> {
+    dirs::home_dir().map(|home| claude_code_settings_path_in(&home))
 }
 
-/// Return true when the given command-line invokes the `rch` binary.
-///
-/// Matches against the basename of the first whitespace-separated token,
-/// not a naive `contains("rch")`. The substring test was prone to false
-/// positives on any path or arg containing "rch" in its name — `search`,
-/// `archive`, `rearchive`, `rch-wkr`, `rchd`, `myrchwrapper` — which
-/// would have made the daemon's self-healing check falsely report that
-/// the user's Claude Code settings already contained the RCH hook.
-fn is_rch_hook_command(cmd: &str) -> bool {
-    let first_token = cmd.split_whitespace().next().unwrap_or(cmd);
-    let basename = std::path::Path::new(first_token)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(first_token);
-    basename == "rch"
+fn claude_code_settings_path_in(home: &Path) -> PathBuf {
+    let candidates = [
+        home.join(".claude/settings.json"),
+        home.join(".config/claude/settings.json"),
+        home.join("Library/Application Support/Claude/settings.json"),
+    ];
+    candidates
+        .iter()
+        .find(|path| path.is_file())
+        .unwrap_or(&candidates[0])
+        .to_path_buf()
 }
 
-/// Gets the path to the .claude directory.
+/// Recognize an exact RCH hook executable, including quoted paths and the lean frontend.
+#[must_use]
+pub fn is_rch_hook_command(command: &str) -> bool {
+    let Ok(argv) = shell_words::split(command) else {
+        return false;
+    };
+    argv.first().is_some_and(|program| {
+        matches!(
+            program.rsplit(['/', '\\']).next(),
+            Some("rch" | "rch-hook" | "rch.exe" | "rch-hook.exe")
+        )
+    })
+}
+
+fn executable_file(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn preferred_hook_executable_near(executable: &Path) -> PathBuf {
+    if let Some(directory) = executable.parent() {
+        for name in [
+            format!("rch-hook{}", std::env::consts::EXE_SUFFIX),
+            format!("rch{}", std::env::consts::EXE_SUFFIX),
+        ] {
+            let candidate = directory.join(name);
+            if executable_file(&candidate) {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from(format!("rch{}", std::env::consts::EXE_SUFFIX))
+}
+
+/// Prefer a usable frontend beside this installation, falling back to the full CLI.
+#[must_use]
+pub fn preferred_hook_executable() -> PathBuf {
+    std::env::current_exe()
+        .map(|path| preferred_hook_executable_near(&path))
+        .unwrap_or_else(|_| PathBuf::from(format!("rch{}", std::env::consts::EXE_SUFFIX)))
+}
+
+fn hook_command_for_path(path: &Path) -> String {
+    let Some(program) = path.to_str() else {
+        return format!("rch{}", std::env::consts::EXE_SUFFIX);
+    };
+    #[cfg(unix)]
+    {
+        shell_words::quote(program).into_owned()
+    }
+    #[cfg(not(unix))]
+    {
+        format!("\"{program}\"")
+    }
+}
+
+/// A shell-safe command for the preferred installed hook executable.
+#[must_use]
+pub fn preferred_hook_command() -> String {
+    hook_command_for_path(&preferred_hook_executable())
+}
+
+/// Gets the directory containing the selected Claude Code settings.
 fn claude_code_dir() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join(".claude"))
+    claude_code_settings_path().and_then(|path| path.parent().map(Path::to_path_buf))
 }
 
 /// Checks if Claude Code appears to be installed.
 ///
-/// Returns true if the ~/.claude directory exists.
+/// Returns true if the selected Claude Code configuration directory exists.
 pub fn is_claude_code_installed() -> bool {
     claude_code_dir().map(|p| p.exists()).unwrap_or(false)
 }
@@ -123,24 +194,214 @@ pub fn installed_rch_hook_command() -> Option<String> {
     rch_pretooluse_hook_command(&settings)
 }
 
-/// Checks if the RCH hook is installed in Claude Code settings.
-fn check_claude_code_hook_installed() -> Result<bool> {
-    let settings_path = match claude_code_settings_path() {
-        Some(p) => p,
-        None => return Ok(false),
-    };
+fn hook_command_is_rch(hook: &Value) -> bool {
+    hook.get("command")
+        .and_then(Value::as_str)
+        .is_some_and(is_rch_hook_command)
+}
 
-    if !settings_path.exists() {
-        return Ok(false);
+fn plain_hook_program(command: &str) -> Option<String> {
+    shell_words::split(command)
+        .ok()
+        .filter(|argv| argv.len() == 1)
+        .and_then(|argv| argv.into_iter().next())
+}
+
+fn is_plain_lean_hook_command(command: &str) -> bool {
+    plain_hook_program(command).is_some_and(|program| {
+        matches!(
+            program.rsplit(['/', '\\']).next(),
+            Some("rch-hook" | "rch-hook.exe")
+        )
+    })
+}
+
+fn is_plain_legacy_hook_command(command: &str) -> bool {
+    plain_hook_program(command).is_some_and(|program| {
+        matches!(program.rsplit(['/', '\\']).next(), Some("rch" | "rch.exe"))
+    })
+}
+
+fn entry_is_bash_matcher(entry: &Value) -> bool {
+    entry.get("matcher").and_then(Value::as_str) == Some("Bash")
+}
+
+fn entry_has_current_rch_hook(entry: &Value) -> bool {
+    entry_is_bash_matcher(entry)
+        && entry
+            .get("hooks")
+            .and_then(Value::as_array)
+            .is_some_and(|hooks| hooks.iter().any(hook_command_is_rch))
+}
+
+fn is_standalone_rch_hook_entry(entry: &Value) -> bool {
+    entry.as_str().is_some_and(is_rch_hook_command)
+        || (hook_command_is_rch(entry) && entry.get("hooks").is_none())
+}
+
+/// Normalize legacy hooks without dropping customized arguments or hook metadata.
+fn normalize_standalone_rch_hooks(entries: &mut Vec<Value>) -> Result<bool> {
+    let mut standalone = Vec::new();
+    let mut retained = Vec::with_capacity(entries.len());
+    for entry in std::mem::take(entries) {
+        if is_standalone_rch_hook_entry(&entry) {
+            standalone.push(entry);
+        } else {
+            retained.push(entry);
+        }
+    }
+    *entries = retained;
+    let changed = !standalone.is_empty();
+    for entry in standalone {
+        let (matcher, hook) = if let Some(command) = entry.as_str() {
+            (
+                serde_json::json!("Bash"),
+                serde_json::json!({"type": "command", "command": command}),
+            )
+        } else {
+            let mut hook = entry;
+            let object = hook.as_object_mut().context("Hook must be an object")?;
+            let matcher = object
+                .remove("matcher")
+                .unwrap_or_else(|| serde_json::json!("Bash"));
+            object
+                .entry("type")
+                .or_insert_with(|| serde_json::json!("command"));
+            (matcher, hook)
+        };
+        if entries.iter().any(|entry| {
+            entry.get("matcher") == Some(&matcher)
+                && entry
+                    .get("hooks")
+                    .and_then(Value::as_array)
+                    .is_some_and(|hooks| hooks.contains(&hook))
+        }) {
+            continue;
+        }
+        if let Some(hooks) = entries
+            .iter_mut()
+            .find(|entry| entry.get("matcher") == Some(&matcher) && entry["hooks"].is_array())
+            .and_then(|entry| entry.get_mut("hooks"))
+            .and_then(Value::as_array_mut)
+        {
+            hooks.push(hook);
+        } else {
+            entries.push(serde_json::json!({"matcher": matcher, "hooks": [hook]}));
+        }
+    }
+    Ok(changed)
+}
+
+/// Merge an RCH Bash hook, upgrading plain legacy commands to the lean frontend.
+/// Existing command arguments, pinned lean paths, metadata, and unrelated hooks survive.
+pub fn install_rch_hook_in_settings(settings: &mut Value, rch_hook: Value) -> Result<bool> {
+    let hooks = settings
+        .as_object_mut()
+        .context("Settings must be an object")?
+        .entry("hooks")
+        .or_insert(serde_json::json!({}));
+    let hooks_obj = hooks.as_object_mut().context("Hooks must be an object")?;
+    let pre_tool_use = hooks_obj
+        .entry("PreToolUse")
+        .or_insert(serde_json::json!([]));
+    let entries = pre_tool_use
+        .as_array_mut()
+        .context("PreToolUse must be an array")?;
+    let mut changed = normalize_standalone_rch_hooks(entries)?;
+
+    if entries.iter().any(entry_has_current_rch_hook) {
+        let desired_command = rch_hook.get("command").and_then(Value::as_str);
+        let desired_is_lean = desired_command.is_some_and(is_plain_lean_hook_command);
+        let desired_program = desired_command.and_then(plain_hook_program);
+        for entry in entries
+            .iter_mut()
+            .filter(|entry| entry_is_bash_matcher(entry))
+        {
+            if let Some(hooks) = entry.get_mut("hooks").and_then(Value::as_array_mut) {
+                for hook in hooks.iter_mut().filter(|hook| hook_command_is_rch(hook)) {
+                    let command = hook.get("command").and_then(Value::as_str);
+                    let program = command.and_then(plain_hook_program);
+                    let current_is_lean = command.is_some_and(is_plain_lean_hook_command);
+                    let repair_adjacent_lean = !desired_is_lean
+                        && current_is_lean
+                        && program.as_ref().is_some_and(|program| {
+                            matches!(program.as_str(), "rch-hook" | "rch-hook.exe")
+                                || desired_program.as_ref().is_some_and(|desired| {
+                                    let name = if desired.ends_with(".exe") {
+                                        "rch-hook.exe"
+                                    } else {
+                                        "rch-hook"
+                                    };
+                                    Path::new(desired).with_file_name(name) == Path::new(program)
+                                })
+                        });
+                    if program.is_some()
+                        && ((desired_is_lean && !current_is_lean) || repair_adjacent_lean)
+                        && command != desired_command
+                    {
+                        hook["command"] = rch_hook["command"].clone();
+                        changed = true;
+                    }
+                }
+            }
+        }
+        return Ok(changed);
     }
 
-    let content =
-        fs::read_to_string(&settings_path).context("Failed to read Claude Code settings")?;
+    if let Some(entry) = entries
+        .iter_mut()
+        .find(|entry| entry_is_bash_matcher(entry))
+    {
+        match entry.get_mut("hooks").and_then(Value::as_array_mut) {
+            Some(hooks) => hooks.push(rch_hook),
+            None => {
+                entry
+                    .as_object_mut()
+                    .context("Bash matcher entry must be an object")?
+                    .insert("hooks".to_string(), serde_json::json!([rch_hook]));
+            }
+        }
+    } else {
+        entries.push(serde_json::json!({"matcher": "Bash", "hooks": [rch_hook]}));
+    }
+    Ok(true)
+}
 
-    let settings: Value =
-        serde_json::from_str(&content).context("Failed to parse Claude Code settings")?;
-
-    Ok(rch_pretooluse_hook_command(&settings).is_some())
+/// Remove only RCH PreToolUse commands, preserving sibling hooks and other events.
+pub fn uninstall_rch_hook_from_settings(settings: &mut Value) -> bool {
+    let Some(hooks_obj) = settings.get_mut("hooks").and_then(Value::as_object_mut) else {
+        return false;
+    };
+    let mut removed = false;
+    let remove_pre_tool_use = if let Some(entries) = hooks_obj
+        .get_mut("PreToolUse")
+        .and_then(Value::as_array_mut)
+    {
+        let original_len = entries.len();
+        entries.retain(|entry| !is_standalone_rch_hook_entry(entry));
+        removed |= entries.len() != original_len;
+        for entry in entries.iter_mut() {
+            if let Some(hooks) = entry.get_mut("hooks").and_then(Value::as_array_mut) {
+                let original_len = hooks.len();
+                hooks.retain(|hook| !hook_command_is_rch(hook));
+                removed |= hooks.len() != original_len;
+            }
+        }
+        entries.retain(|entry| {
+            !entry_is_bash_matcher(entry)
+                || entry
+                    .get("hooks")
+                    .and_then(Value::as_array)
+                    .is_some_and(|hooks| !hooks.is_empty())
+        });
+        entries.is_empty()
+    } else {
+        false
+    };
+    if remove_pre_tool_use {
+        hooks_obj.remove("PreToolUse");
+    }
+    removed
 }
 
 /// Writes content to a file atomically using a temporary file.
@@ -205,9 +466,9 @@ fn create_backup(path: &PathBuf) -> Result<PathBuf> {
 /// Verifies and installs the RCH hook in Claude Code settings.
 ///
 /// This is the main entry point for daemon hook self-healing. It:
-/// 1. Checks if Claude Code is installed (~/.claude exists)
-/// 2. Checks if the hook is already installed
-/// 3. Installs the hook if needed
+/// 1. Checks whether a Claude Code configuration directory exists
+/// 2. Upgrades an owned plain legacy hook when the lean frontend is installed
+/// 3. Installs the hook if it is missing
 ///
 /// # Returns
 ///
@@ -220,50 +481,64 @@ fn create_backup(path: &PathBuf) -> Result<PathBuf> {
 ///
 /// Returns an error if file operations fail (read/write/parse).
 pub fn verify_and_install_claude_code_hook() -> Result<HookResult> {
-    // Check if Claude Code is installed
-    let claude_dir = match claude_code_dir() {
-        Some(dir) => dir,
+    let settings_path = match claude_code_settings_path() {
+        Some(path) => path,
         None => {
             debug!("Could not determine home directory");
             return Ok(HookResult::NotApplicable);
         }
     };
+    verify_and_install_claude_code_hook_at_path(&settings_path, &preferred_hook_command())
+}
 
-    if !claude_dir.exists() {
-        debug!("Claude Code not installed (~/.claude does not exist)");
+fn settings_has_upgradable_legacy_hook(settings: &Value) -> bool {
+    settings
+        .get("hooks")
+        .and_then(|hooks| hooks.get("PreToolUse"))
+        .and_then(Value::as_array)
+        .is_some_and(|entries| {
+            entries.iter().any(|entry| {
+                if entry.as_str().is_some_and(is_plain_legacy_hook_command) {
+                    return true;
+                }
+                if entry.get("matcher").is_some() && !entry_is_bash_matcher(entry) {
+                    return false;
+                }
+                if entry
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_plain_legacy_hook_command)
+                    && entry.get("hooks").is_none()
+                {
+                    return true;
+                }
+                entry_is_bash_matcher(entry)
+                    && entry
+                        .get("hooks")
+                        .and_then(Value::as_array)
+                        .is_some_and(|hooks| {
+                            hooks.iter().any(|hook| {
+                                hook.get("command")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(is_plain_legacy_hook_command)
+                            })
+                        })
+            })
+        })
+}
+
+fn verify_and_install_claude_code_hook_at_path(
+    settings_path: &PathBuf,
+    hook_command: &str,
+) -> Result<HookResult> {
+    if !settings_path.parent().is_some_and(Path::is_dir) {
+        debug!("Claude Code configuration directory does not exist");
         return Ok(HookResult::NotApplicable);
-    }
-
-    // Check if hook is already installed
-    match check_claude_code_hook_installed() {
-        Ok(true) => {
-            debug!("Claude Code hook already installed");
-            return Ok(HookResult::AlreadyInstalled);
-        }
-        Ok(false) => {
-            // Proceed with installation
-        }
-        Err(e) => {
-            // If we can't check, log warning but try to install anyway
-            warn!(
-                "Could not check hook status: {}, attempting installation",
-                e
-            );
-        }
-    }
-
-    // Install the hook
-    let settings_path = claude_code_settings_path()
-        .ok_or_else(|| anyhow::anyhow!("Could not determine home directory"))?;
-
-    // Ensure .claude directory exists
-    if let Some(parent) = settings_path.parent() {
-        fs::create_dir_all(parent)?;
     }
 
     // Read existing settings or create new
     let mut settings: Value = if settings_path.exists() {
-        let content = fs::read_to_string(&settings_path)?;
+        let content = fs::read_to_string(settings_path)?;
         match serde_json::from_str(&content) {
             Ok(v) => v,
             Err(e) => {
@@ -278,50 +553,42 @@ pub fn verify_and_install_claude_code_hook() -> Result<HookResult> {
         serde_json::json!({})
     };
 
+    let had_hook = rch_pretooluse_hook_command(&settings).is_some();
+    if had_hook
+        && (!is_plain_lean_hook_command(hook_command)
+            || !settings_has_upgradable_legacy_hook(&settings))
+    {
+        debug!("Claude Code hook already installed");
+        return Ok(HookResult::AlreadyInstalled);
+    }
+
+    // Preserve the daemon's existing recovery behavior for a malformed hook array.
+    if !had_hook
+        && let Some(pre_tool_use) = settings
+            .get_mut("hooks")
+            .and_then(|hooks| hooks.get_mut("PreToolUse"))
+        && !pre_tool_use.is_array()
+    {
+        *pre_tool_use = serde_json::json!([]);
+    }
+    if !install_rch_hook_in_settings(
+        &mut settings,
+        serde_json::json!({"type": "command", "command": hook_command}),
+    )? {
+        return Ok(HookResult::AlreadyInstalled);
+    }
+
     // Create backup if file exists
     if settings_path.exists()
-        && let Err(e) = create_backup(&settings_path)
+        && let Err(e) = create_backup(settings_path)
     {
         warn!("Could not create backup: {}", e);
         // Continue anyway - the backup is nice to have but not critical
     }
 
-    // Add the hook using the new Claude Code hooks format
-    let hook_entry = serde_json::json!({
-        "matcher": "Bash",
-        "hooks": [
-            {
-                "type": "command",
-                "command": "rch"
-            }
-        ]
-    });
-
-    let hooks = settings
-        .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("Settings is not an object"))?
-        .entry("hooks")
-        .or_insert_with(|| serde_json::json!({}));
-
-    let hooks_obj = hooks
-        .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("Hooks is not an object"))?;
-
-    let pre_tool_use = hooks_obj
-        .entry("PreToolUse")
-        .or_insert_with(|| serde_json::json!([]));
-
-    if !pre_tool_use.is_array() {
-        *pre_tool_use = serde_json::json!([]);
-    }
-    pre_tool_use
-        .as_array_mut()
-        .ok_or_else(|| anyhow::anyhow!("PreToolUse should be an array after initialization"))?
-        .push(hook_entry);
-
     // Write settings atomically
     let content = serde_json::to_string_pretty(&settings)?;
-    atomic_write(&settings_path, content.as_bytes())?;
+    atomic_write(settings_path, content.as_bytes())?;
 
     info!("Installed RCH hook in Claude Code settings");
     Ok(HookResult::Installed)
@@ -407,6 +674,273 @@ mod tests {
     use serde_json::json;
     use tempfile::TempDir;
 
+    #[test]
+    fn claude_settings_resolution_matches_installer_precedence() {
+        let home = TempDir::new().unwrap();
+        let standard = home.path().join(".claude/settings.json");
+        let xdg = home.path().join(".config/claude/settings.json");
+        let mac = home
+            .path()
+            .join("Library/Application Support/Claude/settings.json");
+        assert_eq!(claude_code_settings_path_in(home.path()), standard);
+        for candidate in [&mac, &xdg, &standard] {
+            fs::create_dir_all(candidate.parent().unwrap()).unwrap();
+            fs::write(candidate, "{}").unwrap();
+            assert_eq!(claude_code_settings_path_in(home.path()), *candidate);
+        }
+        let other = TempDir::new().unwrap();
+        fs::create_dir_all(other.path().join(".claude/settings.json")).unwrap();
+        let xdg = other.path().join(".config/claude/settings.json");
+        fs::create_dir_all(xdg.parent().unwrap()).unwrap();
+        fs::write(&xdg, "{}").unwrap();
+        assert_eq!(claude_code_settings_path_in(other.path()), xdg);
+    }
+
+    #[test]
+    fn preferred_hook_requires_a_usable_adjacent_binary() {
+        let temp = TempDir::new().unwrap();
+        let directory = temp.path().join("RCH Tools");
+        fs::create_dir(&directory).unwrap();
+        let suffix = std::env::consts::EXE_SUFFIX;
+        let daemon = directory.join(format!("rchd{suffix}"));
+        let legacy = directory.join(format!("rch{suffix}"));
+        let lean = directory.join(format!("rch-hook{suffix}"));
+        assert_eq!(
+            preferred_hook_executable_near(&daemon),
+            PathBuf::from(format!("rch{suffix}"))
+        );
+        fs::write(&legacy, "legacy").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&legacy, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(preferred_hook_executable_near(&daemon), legacy);
+        fs::write(&lean, "lean").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&lean, fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(preferred_hook_executable_near(&daemon), legacy);
+            fs::set_permissions(&lean, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(preferred_hook_executable_near(&daemon), lean);
+        assert_eq!(preferred_hook_executable_near(&legacy), lean);
+        assert!(!executable_file(&directory));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn installed_hook_command_preserves_spaces_quotes_and_shell_metacharacters() {
+        let path = Path::new("/opt/RCH user's tools/$literal/rch-hook");
+        let command = hook_command_for_path(path);
+        assert_eq!(
+            shell_words::split(&command).unwrap(),
+            [path.to_str().unwrap()]
+        );
+        assert!(is_rch_hook_command(&command));
+    }
+
+    #[test]
+    fn merge_lean_hook_upgrades_plain_legacy_and_preserves_metadata_and_peers() {
+        let mut settings = json!({
+            "theme": "dark",
+            "hooks": {
+                "PreToolUse": [{"matcher": "Bash", "statusMessage": "checking", "hooks": [
+                    {"type": "command", "command": "archive --record", "timeout": 7},
+                    {"type": "command", "command": "'/opt/old RCH/rch'", "timeout": 4},
+                    {"type": "command", "command": "rch --quiet", "custom": true}
+                ]}],
+                "PostToolUse": [{"command": "rch"}]
+            }
+        });
+        let mut expected = settings.clone();
+        expected["hooks"]["PreToolUse"][0]["hooks"][1]["command"] =
+            json!("'/opt/new RCH/rch-hook'");
+        let desired = json!({"type": "command", "command": "'/opt/new RCH/rch-hook'"});
+        assert!(install_rch_hook_in_settings(&mut settings, desired.clone()).unwrap());
+        assert_eq!(settings, expected);
+        assert!(!install_rch_hook_in_settings(&mut settings, desired).unwrap());
+    }
+
+    #[test]
+    fn merge_lean_hook_normalizes_flat_and_string_commands_without_losing_customization() {
+        let mut settings = json!({"hooks": {"PreToolUse": [
+            {"command": "rch --quiet", "timeout": 9, "description": "custom"},
+            "'/opt/user tools/rch' --verbose",
+            {"matcher": "Bash", "hooks": [{"command": "archive --record"}]},
+            {"matcher": "Edit", "command": "rch --edit", "timeout": 2}
+        ]}});
+        let desired = json!({"type": "command", "command": "/opt/rch-hook"});
+        assert!(install_rch_hook_in_settings(&mut settings, desired.clone()).unwrap());
+        let entries = settings["hooks"]["PreToolUse"].as_array().unwrap();
+        assert!(
+            entries
+                .iter()
+                .all(|entry| !is_standalone_rch_hook_entry(entry))
+        );
+        let bash_hooks = entries
+            .iter()
+            .find(|entry| entry_is_bash_matcher(entry))
+            .unwrap()["hooks"]
+            .as_array()
+            .unwrap();
+        assert!(bash_hooks.contains(&json!({
+            "type": "command", "command": "rch --quiet", "timeout": 9, "description": "custom"
+        })));
+        assert!(bash_hooks.contains(&json!({
+            "type": "command", "command": "'/opt/user tools/rch' --verbose"
+        })));
+        assert!(bash_hooks.contains(&json!({"command": "archive --record"})));
+        assert_eq!(
+            entries[1],
+            json!({"matcher": "Edit", "hooks": [
+                {"type": "command", "command": "rch --edit", "timeout": 2}
+            ]})
+        );
+        assert!(!install_rch_hook_in_settings(&mut settings, desired).unwrap());
+    }
+
+    #[test]
+    fn merge_lean_hook_preserves_pinned_frontends_and_repairs_only_adjacent_fallback() {
+        for (current, desired, expected, changed) in [
+            (
+                "/pinned/rch-hook",
+                "/new/rch-hook",
+                "/pinned/rch-hook",
+                false,
+            ),
+            ("/pinned/rch-hook", "/new/rch", "/pinned/rch-hook", false),
+            (
+                "/new/rch-hook --quiet",
+                "/new/rch",
+                "/new/rch-hook --quiet",
+                false,
+            ),
+            ("rch-hook", "/new/rch", "/new/rch", true),
+            ("/new/rch-hook", "/new/rch", "/new/rch", true),
+        ] {
+            let mut settings = json!({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
+                {"type": "command", "command": current, "timeout": 3}
+            ]}]}});
+            assert_eq!(
+                install_rch_hook_in_settings(
+                    &mut settings,
+                    json!({"type": "command", "command": desired})
+                )
+                .unwrap(),
+                changed,
+                "current: {current}; desired: {desired}"
+            );
+            assert_eq!(
+                settings["hooks"]["PreToolUse"][0]["hooks"][0],
+                json!({
+                    "type": "command", "command": expected, "timeout": 3
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn daemon_activates_installed_frontend_for_owned_legacy_hook_atomically() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("settings.json");
+        let settings = json!({"theme": "dark", "hooks": {"PreToolUse": [{
+            "matcher": "Bash", "hooks": [
+                {"command": "rch", "type": "command", "timeout": 5},
+                {"command": "archive --record", "timeout": 2}
+            ]
+        }]}});
+        fs::write(&path, serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(
+            verify_and_install_claude_code_hook_at_path(&path, "'/opt/RCH Tools/rch-hook'")
+                .unwrap(),
+            HookResult::Installed
+        );
+        let written = fs::read(&path).unwrap();
+        let mut expected = settings;
+        expected["hooks"]["PreToolUse"][0]["hooks"][0]["command"] =
+            json!("'/opt/RCH Tools/rch-hook'");
+        assert_eq!(serde_json::from_slice::<Value>(&written).unwrap(), expected);
+        assert_eq!(
+            verify_and_install_claude_code_hook_at_path(&path, "'/opt/RCH Tools/rch-hook'")
+                .unwrap(),
+            HookResult::AlreadyInstalled
+        );
+        assert_eq!(fs::read(&path).unwrap(), written);
+        assert_eq!(
+            fs::read_dir(directory.path()).unwrap().count(),
+            2,
+            "settings and one backup; no transient files"
+        );
+    }
+
+    #[test]
+    fn daemon_leaves_custom_pinned_and_non_bash_hooks_byte_for_byte_unchanged() {
+        for entry in [
+            json!({"matcher": "Bash", "hooks": [{"command": "rch --quiet"}]}),
+            json!({"matcher": "Bash", "hooks": [{"command": "/pinned/rch-hook"}]}),
+            json!({"matcher": "Edit", "hooks": [{"command": "rch"}]}),
+            json!({"command": "rch --quiet", "timeout": 7}),
+            json!("rch --quiet"),
+        ] {
+            let directory = TempDir::new().unwrap();
+            let path = directory.path().join("settings.json");
+            let bytes = serde_json::to_vec(&json!({"hooks": {"PreToolUse": [entry]}})).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            assert_eq!(
+                verify_and_install_claude_code_hook_at_path(&path, "/new/rch-hook").unwrap(),
+                HookResult::AlreadyInstalled
+            );
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn daemon_hook_upgrade_retains_missing_directory_policy_and_repairs_malformed_array() {
+        let directory = TempDir::new().unwrap();
+        let absent = directory.path().join("absent/settings.json");
+        assert_eq!(
+            verify_and_install_claude_code_hook_at_path(&absent, "/new/rch-hook").unwrap(),
+            HookResult::NotApplicable
+        );
+        assert!(!absent.parent().unwrap().exists());
+        let path = directory.path().join("settings.json");
+        fs::write(&path, r#"{"theme":"dark","hooks":{"PreToolUse":false}}"#).unwrap();
+        assert_eq!(
+            verify_and_install_claude_code_hook_at_path(&path, "/new/rch-hook").unwrap(),
+            HookResult::Installed
+        );
+        let settings: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(settings["theme"], "dark");
+        assert_eq!(
+            rch_pretooluse_hook_command(&settings).as_deref(),
+            Some("/new/rch-hook")
+        );
+    }
+
+    #[test]
+    fn uninstall_lean_hook_keeps_peers_and_other_events() {
+        let mut settings = json!({"hooks": {
+            "PreToolUse": [{"matcher": "Bash", "statusMessage": "checking", "hooks": [
+                {"command": "'/opt/RCH Tools/rch-hook'", "timeout": 5},
+                {"command": "archive --record", "timeout": 2}
+            ]}],
+            "PostToolUse": [{"command": "rch-hook"}]
+        }});
+        assert!(uninstall_rch_hook_from_settings(&mut settings));
+        assert_eq!(
+            settings,
+            json!({"hooks": {
+                "PreToolUse": [{"matcher": "Bash", "statusMessage": "checking", "hooks": [
+                    {"command": "archive --record", "timeout": 2}
+                ]}],
+                "PostToolUse": [{"command": "rch-hook"}]
+            }})
+        );
+    }
+
     // =========================================================================
     // rch_pretooluse_hook_command — pure hook extractor for startup checks
     // =========================================================================
@@ -423,6 +957,18 @@ mod tests {
         assert_eq!(
             rch_pretooluse_hook_command(&settings).as_deref(),
             Some("/usr/local/bin/rch")
+        );
+    }
+
+    #[test]
+    fn pretooluse_hook_command_recognizes_quoted_lean_entry_without_foreign_matches() {
+        let settings = json!({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
+            {"command": "rch-hook-helper"},
+            {"command": "'/opt/RCH Tools/rch-hook' --quiet"}
+        ]}]}});
+        assert_eq!(
+            rch_pretooluse_hook_command(&settings).as_deref(),
+            Some("'/opt/RCH Tools/rch-hook' --quiet")
         );
     }
 
@@ -461,6 +1007,12 @@ mod tests {
         assert!(is_rch_hook_command("/usr/local/bin/rch"));
         assert!(is_rch_hook_command("rch --some-flag"));
         assert!(is_rch_hook_command("/home/user/.local/bin/rch arg1 arg2"));
+        assert!(is_rch_hook_command("rch-hook"));
+        assert!(is_rch_hook_command("'/opt/RCH Tools/rch-hook' --quiet"));
+        assert!(is_rch_hook_command(
+            r#""C:\Program Files\RCH\rch-hook.exe" --quiet"#
+        ));
+        assert!(is_rch_hook_command("rch.exe"));
     }
 
     #[test]
@@ -476,6 +1028,10 @@ mod tests {
         assert!(!is_rch_hook_command("rch-wkr"));
         assert!(!is_rch_hook_command("rchd"));
         assert!(!is_rch_hook_command("myrchwrapper"));
+        assert!(!is_rch_hook_command("rch-hook-helper"));
+        assert!(!is_rch_hook_command("echo rch-hook"));
+        assert!(!is_rch_hook_command("'rch-hook"));
+        assert!(!is_rch_hook_command(""));
     }
 
     // =========================================================================
