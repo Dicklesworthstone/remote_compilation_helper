@@ -186,6 +186,10 @@ fn process_start_ticks(pid: u32) -> u64 {
 fn write_lease(path: &Path, lease: &DurableJobLease) {
     let staged = path.with_extension("pending");
     fs::write(&staged, serde_json::to_vec(lease).unwrap()).unwrap();
+    // The product writes journals 0600 and history reaping refuses a group-
+    // or world-writable one. Under the fleet's umask 002 a bare fs::write
+    // leaves 0664, so pin the product's mode (bd-t19ig).
+    fs::set_permissions(&staged, fs::Permissions::from_mode(0o600)).unwrap();
     fs::rename(staged, path).unwrap();
 }
 
