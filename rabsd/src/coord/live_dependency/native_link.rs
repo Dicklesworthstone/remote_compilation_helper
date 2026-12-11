@@ -210,6 +210,259 @@ fn is_cc_driver_name(program: &str) -> bool {
         || base.ends_with("-clang++")
 }
 
+/// These raw driver selectors can change the executable performing the link,
+/// but are not represented by the supported GNU driver's linker query.
+fn unmodeled_driver_tool_selector(arg: &str) -> bool {
+    let option = arg.split_once('=').map_or(arg, |(option, _)| option);
+    arg.starts_with("-B")
+        || matches!(
+            option,
+            "--ld-path"
+                | "--gcc-toolchain"
+                | "-gcc-toolchain"
+                | "--gcc-install-dir"
+                | "-gcc-install-dir"
+                | "-target"
+                | "--target"
+                | "-arch"
+                | "-wrapper"
+                | "--wrapper"
+        )
+}
+
+fn forwarded_tool_selector(arg: &str) -> bool {
+    arg.starts_with("-plugin") || arg.starts_with("--plugin") || arg.starts_with("-fuse-ld")
+}
+
+fn driver_linker_selector(args: &[String]) -> Result<(Option<String>, Vec<String>), String> {
+    let mut fuse_ld = None;
+    let mut probe_args = Vec::new();
+    let mut forwarded = false;
+    for arg in args {
+        if forwarded {
+            forwarded = false;
+            if forwarded_tool_selector(arg) {
+                return Err(link_error("unmodeled forwarded linker tool selector"));
+            }
+            continue;
+        }
+        if arg == "-Xlinker" {
+            forwarded = true;
+            continue;
+        }
+        if let Some(flags) = arg.strip_prefix("-Wl,") {
+            if flags.split(',').any(forwarded_tool_selector) {
+                return Err(link_error("unmodeled forwarded linker tool selector"));
+            }
+            continue;
+        }
+        if unmodeled_driver_tool_selector(arg) {
+            return Err(link_error("unmodeled compiler-driver tool selector"));
+        }
+        if let Some(ld) = arg.strip_prefix("-fuse-ld=") {
+            if ld.is_empty() || (ld.contains('/') && !Path::new(ld).is_absolute()) {
+                return Err(link_error(
+                    "unmodeled relative compiler-driver linker selector",
+                ));
+            }
+            // The last raw selector wins; a forwarded linker operand does not
+            // select a driver tool. -Wl,... is likewise left untouched.
+            fuse_ld = Some(ld.to_owned());
+            probe_args.push(arg.clone());
+        } else if arg.starts_with("-m")
+            || arg.starts_with("-flto=")
+            || matches!(
+                arg.as_str(),
+                "-fuse-linker-plugin"
+                    | "-fno-use-linker-plugin"
+                    | "-flto"
+                    | "-fno-lto"
+                    | "-r"
+                    | "-shared"
+                    | "-static"
+                    | "-pie"
+                    | "-no-pie"
+                    | "-static-pie"
+                    | "-nostdlib"
+                    | "-nodefaultlibs"
+                    | "-nostartfiles"
+            )
+        {
+            // Preserve machine/multilib, link-mode and plugin choices in the
+            // diagnostic. No user input or output pathname is passed to it.
+            probe_args.push(arg.clone());
+        }
+    }
+    Ok((fuse_ld, probe_args))
+}
+
+fn supported_gnu_driver_banner(banner: &str) -> bool {
+    // GCC prints its invoked alias, so its basename is not an implementation
+    // identifier. Require its actual GNU copyright notice and reject Clang's
+    // banner even through cc/gcc aliases. Unknown/localized banners decline
+    // caching rather than inheriting unproved GNU lookup semantics.
+    banner.contains("Free Software Foundation, Inc.")
+        && !banner.to_ascii_lowercase().contains("clang")
+}
+
+fn require_supported_gnu_driver(
+    driver: &Path,
+    env: &[(String, String)],
+    cwd: &Path,
+) -> Result<(), String> {
+    let out = Command::new(driver)
+        .arg("--version")
+        .current_dir(cwd)
+        .env_clear()
+        .envs(env.iter().map(|(name, value)| (name, value)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|_| link_error("cannot identify compiler driver for linker lookup"))?;
+    if out.status.success()
+        && std::str::from_utf8(&out.stdout).is_ok_and(supported_gnu_driver_banner)
+    {
+        Ok(())
+    } else {
+        // Clang's -print-prog-name is a named program lookup, not necessarily
+        // its actual default/target/config-selected linker. An absolute fuse
+        // option is also insufficient when a config supplies --ld-path.
+        Err(link_error(
+            "unsupported compiler-driver linker lookup; execute locally",
+        ))
+    }
+}
+
+struct ResolvedDriverLinkTools {
+    linker_route: PathBuf,
+    collect2_route: PathBuf,
+    version_line: String,
+}
+
+struct LinkToolWitness {
+    route: PathBuf,
+    canonical: PathBuf,
+    sig: FileSig,
+}
+
+/// Observe collect2's actual linker selection. A named `ld` query misses
+/// real-ld, collect-ld, configured defaults, and plugin-specific precedence.
+fn resolve_driver_link_tools(
+    driver: &Path,
+    probe_args: &[String],
+    env: &[(String, String)],
+    cwd: &Path,
+) -> Result<ResolvedDriverLinkTools, String> {
+    if [driver, cwd].iter().any(|path| {
+        path.as_os_str()
+            .as_bytes()
+            .iter()
+            .any(|byte| matches!(*byte, b'\r' | b'\n' | b'\0'))
+    }) || probe_args
+        .iter()
+        .any(|arg| arg.contains(['\r', '\n', '\0']))
+        || env.iter().any(|(name, value)| {
+            matches!(name.as_str(), "PATH" | "COMPILER_PATH" | "GCC_EXEC_PREFIX")
+                && value.contains(['\r', '\n', '\0'])
+        })
+    {
+        return Err(link_error(
+            "control character in compiler tool lookup context",
+        ));
+    }
+    let out = Command::new(driver)
+        .args(probe_args)
+        .arg("-print-prog-name=collect2")
+        .current_dir(cwd)
+        .env_clear()
+        .envs(env.iter().map(|(name, value)| (name, value)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|_| link_error("cannot query driver-selected collect2"))?;
+    if !out.status.success() {
+        return Err(link_error("driver-selected collect2 query failed"));
+    }
+    let output = std::str::from_utf8(&out.stdout)
+        .map_err(|_| link_error("non-UTF-8 driver-selected collect2"))?;
+    // Remove only the Unix record terminator. Trimming whitespace or CR can
+    // silently turn one executable's filename into a different lookup route.
+    let line = output.strip_suffix('\n').unwrap_or(output);
+    if line.is_empty()
+        || line
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '\'' | '"' | '\\'))
+    {
+        // GCC's verbose helper command is unquoted. Its path therefore needs
+        // this narrower boundary; the whole-line ld marker preserves spaces.
+        return Err(link_error("ambiguous driver-selected collect2 route"));
+    }
+    let collect2_route = resolve_executable(Path::new(line), env, cwd)?;
+    let helper_prefix = format!(" {line} ");
+    let diagnostic = Command::new(driver)
+        .args(probe_args)
+        .args(["-v", "-Wl,-debug,--version"])
+        .current_dir(cwd)
+        .env_clear()
+        .envs(env.iter().map(|(name, value)| (name, value)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|_| link_error("cannot observe driver-selected linker"))?;
+    if !diagnostic.status.success() {
+        return Err(link_error("driver linker diagnostic failed"));
+    }
+    let trace = std::str::from_utf8(&diagnostic.stderr)
+        .map_err(|_| link_error("non-UTF-8 driver linker diagnostic"))?;
+    if trace
+        .split('\n')
+        .filter(|line| line.starts_with(&helper_prefix))
+        .count()
+        != 1
+    {
+        return Err(link_error("unwitnessed driver-selected collect2 command"));
+    }
+    let mut selected = None;
+    for line in trace.split('\n') {
+        if line.starts_with("ld_file_name") {
+            let route = line
+                .strip_prefix("ld_file_name        = ")
+                .filter(|route| !route.is_empty() && !route.chars().any(char::is_control))
+                .ok_or_else(|| link_error("ambiguous driver-selected linker record"))?;
+            if selected.replace(route).is_some() {
+                return Err(link_error("duplicate driver-selected linker record"));
+            }
+        }
+    }
+    let selected = selected.ok_or_else(|| link_error("missing driver-selected linker record"))?;
+    let linker_prefix = format!("{selected} ");
+    if trace
+        .split('\n')
+        .filter(|line| line.starts_with(&linker_prefix))
+        .count()
+        != 1
+    {
+        return Err(link_error("unwitnessed driver-selected linker command"));
+    }
+    let linker_route = resolve_executable(Path::new(selected), env, cwd)?;
+    let version = std::str::from_utf8(&diagnostic.stdout)
+        .map_err(|_| link_error("non-UTF-8 selected linker version"))?;
+    let version_line = version
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .ok_or_else(|| link_error("missing selected linker version"))?
+        .trim()
+        .to_owned();
+    Ok(ResolvedDriverLinkTools {
+        linker_route,
+        collect2_route,
+        version_line,
+    })
+}
+
 /// Returns `true` if a positional path names a raw source or assembly file
 /// that would trigger preprocessing/compilation inside a `cc` driver link
 /// command (bypassing native header closure capture).
@@ -243,12 +496,15 @@ struct ProbedLinker {
     driver_style: DriverStyle,
     driver_sig: FileSig,
     underlying_linker: Option<(PathBuf, FileSig)>,
+    underlying_linker_route: Option<PathBuf>,
+    collect2: Option<LinkToolWitness>,
+    driver_probe_args: Vec<String>,
 }
 
 fn probe_linker_profile_with_env(
     program: &str,
     linker_path: &Path,
-    fuse_ld: Option<&str>,
+    args: &[String],
     env: &[(String, String)],
     cwd: &Path,
 ) -> Result<ProbedLinker, String> {
@@ -262,98 +518,49 @@ fn probe_linker_profile_with_env(
     } else {
         DriverStyle::DirectLinker
     };
+    let (fuse_ld, driver_probe_args) = if driver_style == DriverStyle::CcDriver {
+        driver_linker_selector(args)?
+    } else {
+        (None, Vec::new())
+    };
     let (driver_sig, driver_digest) = hash_file_digest_with_sig(&canonical, LINKER_BINARY_DOMAIN)?;
-    let probe_path = env
-        .iter()
-        .find(|(name, _)| name == "PATH")
-        .map_or("/usr/bin:/bin", |(_, value)| value.as_str());
 
     let mut version_line = String::new();
     let mut underlying_linker: Option<(PathBuf, FileSig)> = None;
+    let mut underlying_linker_route = None;
+    let mut collect2 = None;
     let mut binary_digest = driver_digest.clone();
 
     if driver_style == DriverStyle::CcDriver {
-        // Resolve the actual underlying linker binary (`ld` / `ld.lld` / `ld.wild`)
-        // under the complete invocation environment: GCC's COMPILER_PATH and
-        // GCC_EXEC_PREFIX can override PATH. Upgrading the selected linker must
-        // invalidate cached links even when `/usr/bin/cc` itself did not change.
-        let ld_prog = match fuse_ld {
-            Some(ld) if ld.starts_with('/') => ld.to_owned(),
-            Some(ld) => format!("ld.{ld}"),
-            None => "ld".to_owned(),
-        };
-        let resolved_ld = if ld_prog.starts_with('/') {
-            let p = PathBuf::from(&ld_prog);
-            p.is_file().then_some(p)
-        } else {
-            Command::new(linker_path)
-                .arg(format!("-print-prog-name={ld_prog}"))
-                .current_dir(cwd)
-                .env_clear()
-                .envs(env.iter().map(|(name, value)| (name, value)))
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .output()
-                .ok()
-                .filter(|out| out.status.success())
-                .and_then(|out| {
-                    let line = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-                    if line.is_empty() {
-                        return None;
-                    }
-                    let candidate = PathBuf::from(&line);
-                    if candidate.is_absolute() {
-                        candidate.is_file().then_some(candidate)
-                    } else if line.contains('/') {
-                        let candidate = cwd.join(candidate);
-                        candidate.is_file().then_some(candidate)
-                    } else {
-                        probe_path
-                            .split(':')
-                            .map(|directory| cwd.join(directory).join(&line))
-                            .find(|p| p.is_file())
-                    }
-                })
-        };
-        if let Some(ld_path) = resolved_ld
-            && let Ok(ld_canon) = std::fs::canonicalize(&ld_path)
-            && ld_canon != canonical
-            && let Ok((ld_sig, ld_digest)) =
-                hash_file_digest_with_sig(&ld_canon, LINKER_BINARY_DOMAIN)
-        {
-            let mut enc = CanonicalEncoder::new();
-            enc.str(driver_digest.domain)
-                .bytes(&driver_digest.bytes)
-                .str(ld_digest.domain)
-                .bytes(&ld_digest.bytes);
-            binary_digest = compute(LINKER_BINARY_DOMAIN, &enc.finish());
-            underlying_linker = Some((ld_canon, ld_sig));
+        require_supported_gnu_driver(linker_path, env, cwd)?;
+        let resolved = resolve_driver_link_tools(linker_path, &driver_probe_args, env, cwd)?;
+        let ld_path = resolved.linker_route;
+        let ld_canon = std::fs::canonicalize(&ld_path)
+            .map_err(|_| link_error("cannot canonicalize driver-selected linker"))?;
+        if ld_canon == canonical {
+            return Err(link_error("driver-selected linker resolves to the driver"));
         }
-
-        // Ask the driver for the underlying linker version under the same
-        // environment so `-fuse-ld=lld` / `-fuse-ld=wild` classifies accurately.
-        let mut cmd = Command::new(linker_path);
-        if let Some(ld) = fuse_ld {
-            cmd.arg(format!("-fuse-ld={ld}"));
-        }
-        cmd.arg("-Wl,--version")
-            .current_dir(cwd)
-            .env_clear()
-            .envs(env.iter().map(|(name, value)| (name, value)))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if let Ok(out) = cmd.output() {
-            let text = if !out.stdout.is_empty() {
-                String::from_utf8_lossy(&out.stdout).into_owned()
-            } else {
-                String::from_utf8_lossy(&out.stderr).into_owned()
-            };
-            if let Some(first) = text.lines().find(|line| !line.trim().is_empty()) {
-                version_line = first.trim().to_owned();
-            }
-        }
+        let (ld_sig, ld_digest) = hash_file_digest_with_sig(&ld_canon, LINKER_BINARY_DOMAIN)?;
+        let helper_canon = std::fs::canonicalize(&resolved.collect2_route)
+            .map_err(|_| link_error("cannot canonicalize driver-selected collect2"))?;
+        let (helper_sig, helper_digest) =
+            hash_file_digest_with_sig(&helper_canon, LINKER_BINARY_DOMAIN)?;
+        let mut enc = CanonicalEncoder::new();
+        enc.str(driver_digest.domain)
+            .bytes(&driver_digest.bytes)
+            .str(helper_digest.domain)
+            .bytes(&helper_digest.bytes)
+            .str(ld_digest.domain)
+            .bytes(&ld_digest.bytes);
+        binary_digest = compute(LINKER_BINARY_DOMAIN, &enc.finish());
+        underlying_linker = Some((ld_canon, ld_sig));
+        underlying_linker_route = Some(ld_path);
+        collect2 = Some(LinkToolWitness {
+            route: resolved.collect2_route,
+            canonical: helper_canon,
+            sig: helper_sig,
+        });
+        version_line = resolved.version_line;
     }
     if version_line.is_empty() {
         let out = Command::new(linker_path)
@@ -383,7 +590,7 @@ fn probe_linker_profile_with_env(
             .trim()
             .to_owned();
     }
-    if let Some(ld) = fuse_ld {
+    if let Some(ld) = &fuse_ld {
         version_line = format!("{version_line} [fuse-ld={ld}]");
     }
     Ok(ProbedLinker {
@@ -391,6 +598,9 @@ fn probe_linker_profile_with_env(
         driver_style,
         driver_sig,
         underlying_linker,
+        underlying_linker_route,
+        collect2,
+        driver_probe_args,
     })
 }
 
@@ -412,10 +622,14 @@ pub fn probe_linker_profile(
     ];
     let cwd = std::env::current_dir()
         .map_err(|err| link_error(format!("probe working directory: {err}")))?;
+    let args = fuse_ld
+        .map(|ld| format!("-fuse-ld={ld}"))
+        .into_iter()
+        .collect::<Vec<_>>();
     probe_linker_profile_with_env(
         &linker_path.to_string_lossy(),
         linker_path,
-        fuse_ld,
+        &args,
         &env,
         &cwd,
     )
@@ -599,9 +813,12 @@ pub struct PreparedNativeLink {
     linker_program: PathBuf,
     linker_route: PathBuf,
     linker_cwd: PathBuf,
+    collect2: Option<LinkToolWitness>,
+    driver_probe_args: Vec<String>,
     /// Optional resolved underlying linker binary (`ld`/`ld.lld`/`ld.wild`)
     /// when invoked through a compiler driver (`cc`/`clang`/`gcc`).
     underlying_linker: Option<(PathBuf, FileSig)>,
+    underlying_linker_route: Option<PathBuf>,
     /// Physical output path.
     pub physical_output: PathBuf,
     /// Physical output parent directory.
@@ -726,21 +943,15 @@ impl PreparedNativeLink {
         // 2. Detect driver style & optional `-fuse-ld=...`, then probe the
         //    real linker binary (and underlying `ld`/`lld`/`wild` for CC drivers)
         //    using its exact environment with zero TOCTOU between stat & hash.
-        let fuse_ld = expanded
-            .iter()
-            .find_map(|a| a.strip_prefix("-fuse-ld="))
-            .map(str::to_owned);
-        let probed = probe_linker_profile_with_env(
-            tool,
-            &linker_route,
-            fuse_ld.as_deref(),
-            &env,
-            &workspace_canon,
-        )?;
+        let probed =
+            probe_linker_profile_with_env(tool, &linker_route, &expanded, &env, &workspace_canon)?;
         let style = probed.driver_style;
         let linker_profile = probed.profile;
         let linker_sig = probed.driver_sig;
         let underlying_linker = probed.underlying_linker;
+        let underlying_linker_route = probed.underlying_linker_route;
+        let collect2 = probed.collect2;
+        let driver_probe_args = probed.driver_probe_args;
 
         // 3. First pass: normalize driver flags (`-Wl,...`, `-Xlinker`, `-o`,
         //    `-T`, `-L`, `-l`, two-token flags, positional object/archive files)
@@ -1571,11 +1782,22 @@ impl PreparedNativeLink {
         // routes until those path-sensitive defaults have their own closure.
         let mut execution = CanonicalEncoder::new();
         execution
-            .str("deterministic-link-bundle-verified-primary-route-v1")
+            .str("deterministic-link-bundle-verified-tool-routes-v1")
             .str(tool)
             .bytes(linker_program.as_os_str().as_bytes())
             .bytes(linker_route.as_os_str().as_bytes())
             .bytes(physical_linker.as_os_str().as_bytes());
+        if let Some(route) = &underlying_linker_route {
+            execution.bytes(route.as_os_str().as_bytes());
+        }
+        if let Some((path, _)) = &underlying_linker {
+            execution.bytes(path.as_os_str().as_bytes());
+        }
+        if let Some(helper) = &collect2 {
+            execution
+                .bytes(helper.route.as_os_str().as_bytes())
+                .bytes(helper.canonical.as_os_str().as_bytes());
+        }
         let descriptor = ActionDescriptor {
             action_class: ActionClass::Link,
             key_epoch: 1,
@@ -1596,7 +1818,7 @@ impl PreparedNativeLink {
                 "rabs.link-path-policy.v1",
                 b"canonical-workspace-root-v1",
             ),
-            execution_semantics: compute("rabs.link-exec-semantics.v2", &execution.finish()),
+            execution_semantics: compute("rabs.link-exec-semantics.v3", &execution.finish()),
             output_declarations: compute("rabs.link-outputs.v1", &out_enc.finish()),
         };
         let action_key = compute_action_key(&descriptor).final_key;
@@ -1615,7 +1837,10 @@ impl PreparedNativeLink {
             linker_program,
             linker_route,
             linker_cwd: workspace_canon,
+            collect2,
+            driver_probe_args,
             underlying_linker,
+            underlying_linker_route,
             physical_output,
             physical_output_dir,
             output_name,
@@ -1668,6 +1893,20 @@ impl PreparedNativeLink {
             )));
         }
         if let Some((ld_path, expected_ld_sig)) = &self.underlying_linker {
+            let resolved = resolve_driver_link_tools(
+                &linker_route,
+                &self.driver_probe_args,
+                &self.env,
+                &self.linker_cwd,
+            )?;
+            let ld_route = resolved.linker_route;
+            if self.underlying_linker_route.as_ref() != Some(&ld_route)
+                || std::fs::canonicalize(&ld_route).map_err(link_error)? != *ld_path
+            {
+                return Err(link_error(
+                    "underlying linker lookup route changed before install",
+                ));
+            }
             let ld_meta = std::fs::symlink_metadata(ld_path).map_err(|err| {
                 link_error(format!(
                     "stat underlying linker {}: {err}",
@@ -1679,6 +1918,20 @@ impl PreparedNativeLink {
                     "underlying linker binary changed before install: {}",
                     ld_path.display()
                 )));
+            }
+            let helper = self
+                .collect2
+                .as_ref()
+                .ok_or_else(|| link_error("missing collect2 lookup witness"))?;
+            if resolved.collect2_route != helper.route
+                || std::fs::canonicalize(&resolved.collect2_route).map_err(link_error)?
+                    != helper.canonical
+            {
+                return Err(link_error("collect2 lookup route changed before install"));
+            }
+            let metadata = std::fs::symlink_metadata(&helper.canonical).map_err(link_error)?;
+            if !metadata.is_file() || FileSig::of(&metadata) != helper.sig {
+                return Err(link_error("collect2 binary changed before install"));
             }
         }
         for (route, expected) in &self.control_input_routes {
@@ -3642,7 +3895,7 @@ mod tests {
         let before = run_exact_link(worktree.path(), &argv, &original);
         assert_eq!(
             original.descriptor.execution_semantics.domain,
-            "rabs.link-exec-semantics.v2"
+            "rabs.link-exec-semantics.v3"
         );
 
         std::os::unix::fs::symlink(&first, worktree.path().join("alternate-ld")).unwrap();
@@ -3778,6 +4031,14 @@ mod tests {
         std::fs::copy("/usr/bin/gcc", worktree.path().join("compiler-identity")).unwrap();
         std::os::unix::fs::symlink("compiler-identity", worktree.path().join("gcc")).unwrap();
         std::os::unix::fs::symlink("/usr/bin/gcc", worktree.path().join("opaque-alias")).unwrap();
+        let helper_dir = worktree.path().join("helper-tools");
+        std::fs::create_dir(&helper_dir).unwrap();
+        install_real_collect2(worktree.path(), &helper_dir);
+        let env = [
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("LC_ALL".into(), "C".into()),
+            ("COMPILER_PATH".into(), "helper-tools".into()),
+        ];
         for program in ["./gcc", "./opaque-alias"] {
             let argv = [
                 program,
@@ -3790,12 +4051,543 @@ mod tests {
                 "combined.o",
             ]
             .map(str::to_owned);
-            let prepared = prepare_control_link(worktree.path(), &argv).unwrap();
+            let prepared = PreparedNativeLink::prepare(NativeLinkRequest {
+                argv: &argv,
+                cwd: worktree.path().to_str().unwrap(),
+                env: &env,
+                canonical_paths: None,
+            })
+            .unwrap();
             assert_eq!(prepared.normalized.style, DriverStyle::CcDriver);
             assert!(prepared.underlying_linker.is_some());
             prepared.verify_unchanged().unwrap();
             assert!(!run_exact_link(worktree.path(), &argv, &prepared).is_empty());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn install_real_collect2(worktree: &Path, directory: &Path) -> PathBuf {
+        let out = run_real_command("/usr/bin/gcc", &["-print-prog-name=collect2"], worktree);
+        assert!(out.status.success());
+        let reported = std::str::from_utf8(&out.stdout)
+            .unwrap()
+            .strip_suffix('\n')
+            .unwrap();
+        let route = resolve_executable(
+            Path::new(reported),
+            &[("PATH".into(), "/usr/bin:/bin".into())],
+            worktree,
+        )
+        .unwrap();
+        let canonical = std::fs::canonicalize(route).unwrap();
+        std::os::unix::fs::symlink(&canonical, directory.join("collect2")).unwrap();
+        canonical
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn real_gcc_compiler_path_routes_are_revalidated() {
+        let worktree = crate::test_util::private_tempdir();
+        build_control_fixture(worktree.path());
+        let (first, second) = distinct_real_linkers(worktree.path());
+        let argv = [
+            "/usr/bin/gcc",
+            "-nostdlib",
+            "-r",
+            "-Wl,--build-id=none",
+            "input.o",
+            "-o",
+            "combined.o",
+        ]
+        .map(str::to_owned);
+        for (index, absolute) in [false, true].into_iter().enumerate() {
+            // Leading spaces in the relative route must survive the driver's
+            // output parsing; trimming would select a different filename.
+            let early_name = format!(" early-{index}");
+            let late_name = format!(" late-{index}");
+            let early = worktree.path().join(&early_name);
+            let late = worktree.path().join(&late_name);
+            std::fs::create_dir(&early).unwrap();
+            std::fs::create_dir(&late).unwrap();
+            std::os::unix::fs::symlink(&first, late.join("ld")).unwrap();
+            let compiler_path = if absolute {
+                format!("{}:{}", early.display(), late.display())
+            } else {
+                format!("{early_name}:{late_name}")
+            };
+            let env = [
+                ("PATH".into(), "/usr/bin:/bin".into()),
+                (
+                    "LC_ALL".into(),
+                    if absolute { "fr_FR.utf8" } else { "C" }.into(),
+                ),
+                ("COMPILER_PATH".into(), compiler_path),
+            ];
+            let prepare = || {
+                PreparedNativeLink::prepare(NativeLinkRequest {
+                    argv: &argv,
+                    cwd: worktree.path().to_str().unwrap(),
+                    env: &env,
+                    canonical_paths: None,
+                })
+                .unwrap()
+            };
+            let original = prepare();
+            assert_eq!(original.underlying_linker.as_ref().unwrap().0, first);
+            assert_eq!(
+                original.underlying_linker_route.as_ref().unwrap(),
+                &late.join("ld")
+            );
+            original.verify_unchanged().unwrap();
+            let before = run_exact_link(worktree.path(), &argv, &original);
+            std::os::unix::fs::symlink(&second, late.join("replacement-ld")).unwrap();
+            std::fs::rename(late.join("replacement-ld"), late.join("ld")).unwrap();
+            assert_eq!(
+                FileSig::of(&std::fs::metadata(&first).unwrap()),
+                original.underlying_linker.as_ref().unwrap().1,
+            );
+            assert!(
+                original
+                    .verify_unchanged()
+                    .unwrap_err()
+                    .contains("underlying linker lookup route changed")
+            );
+            let retargeted = prepare();
+            assert_eq!(
+                original.descriptor.environment,
+                retargeted.descriptor.environment
+            );
+            assert_ne!(
+                original.descriptor.toolchain,
+                retargeted.descriptor.toolchain
+            );
+            assert_ne!(original.action_key, retargeted.action_key);
+            retargeted.verify_unchanged().unwrap();
+            assert_eq!(run_exact_link(worktree.path(), &argv, &retargeted), before);
+
+            std::os::unix::fs::symlink(&first, early.join("ld")).unwrap();
+            assert_eq!(
+                FileSig::of(&std::fs::metadata(&second).unwrap()),
+                retargeted.underlying_linker.as_ref().unwrap().1,
+            );
+            assert!(
+                retargeted
+                    .verify_unchanged()
+                    .unwrap_err()
+                    .contains("underlying linker lookup route changed")
+            );
+            let earlier = prepare();
+            assert_ne!(retargeted.action_key, earlier.action_key);
+            assert_eq!(original.descriptor.toolchain, earlier.descriptor.toolchain);
+            assert_eq!(
+                original.descriptor.environment,
+                earlier.descriptor.environment
+            );
+            assert_ne!(
+                original.descriptor.execution_semantics,
+                earlier.descriptor.execution_semantics
+            );
+            assert_ne!(original.action_key, earlier.action_key);
+            earlier.verify_unchanged().unwrap();
+            assert_eq!(run_exact_link(worktree.path(), &argv, &earlier), before);
+
+            // collect2 searches real-ld before any plain ld, including an ld
+            // earlier in COMPILER_PATH. The named ld query misses this route.
+            std::os::unix::fs::symlink(&second, late.join("real-ld")).unwrap();
+            assert!(
+                earlier
+                    .verify_unchanged()
+                    .unwrap_err()
+                    .contains("underlying linker lookup route changed")
+            );
+            let real_ld = prepare();
+            assert_eq!(
+                real_ld.underlying_linker_route.as_ref().unwrap(),
+                &late.join("real-ld")
+            );
+            assert_eq!(real_ld.underlying_linker.as_ref().unwrap().0, second);
+            assert_ne!(earlier.action_key, real_ld.action_key);
+            real_ld.verify_unchanged().unwrap();
+            assert_eq!(run_exact_link(worktree.path(), &argv, &real_ld), before);
+            std::os::unix::fs::symlink(&first, late.join("replacement-real-ld")).unwrap();
+            std::fs::rename(late.join("replacement-real-ld"), late.join("real-ld")).unwrap();
+            assert!(
+                real_ld
+                    .verify_unchanged()
+                    .unwrap_err()
+                    .contains("underlying linker lookup route changed")
+            );
+            let retargeted_real = prepare();
+            assert_ne!(real_ld.action_key, retargeted_real.action_key);
+            assert_eq!(
+                run_exact_link(worktree.path(), &argv, &retargeted_real),
+                before
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn real_collect2_route_and_binary_are_revalidated() {
+        use std::io::Write as _;
+
+        let worktree = crate::test_util::private_tempdir();
+        build_control_fixture(worktree.path());
+        let helpers = worktree.path().join("helper-tools");
+        std::fs::create_dir(&helpers).unwrap();
+        let original_binary = install_real_collect2(worktree.path(), &helpers);
+        let replacement_binary = worktree.path().join("replacement-collect2");
+        std::fs::copy(&original_binary, &replacement_binary).unwrap();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&replacement_binary)
+            .unwrap()
+            .write_all(b"\nrabs collect2 replacement identity\n")
+            .unwrap();
+        let argv = [
+            "/usr/bin/gcc",
+            "-nostdlib",
+            "-fno-use-linker-plugin",
+            "-r",
+            "-Wl,--build-id=none",
+            "input.o",
+            "-o",
+            "combined.o",
+        ]
+        .map(str::to_owned);
+        let env = [
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("LC_ALL".into(), "C".into()),
+            ("COMPILER_PATH".into(), "helper-tools".into()),
+        ];
+        let prepare = || {
+            PreparedNativeLink::prepare(NativeLinkRequest {
+                argv: &argv,
+                cwd: worktree.path().to_str().unwrap(),
+                env: &env,
+                canonical_paths: None,
+            })
+            .unwrap()
+        };
+        let original = prepare();
+        original.verify_unchanged().unwrap();
+        let before = run_exact_link(worktree.path(), &argv, &original);
+        std::os::unix::fs::symlink(&replacement_binary, helpers.join("replacement")).unwrap();
+        std::fs::rename(helpers.join("replacement"), helpers.join("collect2")).unwrap();
+        assert_eq!(
+            FileSig::of(&std::fs::metadata(&original_binary).unwrap()),
+            original.collect2.as_ref().unwrap().sig
+        );
+        assert!(
+            original
+                .verify_unchanged()
+                .unwrap_err()
+                .contains("collect2 lookup route changed")
+        );
+        let changed = prepare();
+        assert_eq!(original.underlying_linker, changed.underlying_linker);
+        assert_eq!(
+            original.descriptor.environment,
+            changed.descriptor.environment
+        );
+        assert_ne!(original.descriptor.toolchain, changed.descriptor.toolchain);
+        assert_ne!(original.action_key, changed.action_key);
+        changed.verify_unchanged().unwrap();
+        assert_eq!(run_exact_link(worktree.path(), &argv, &changed), before);
+
+        // Changing only collect2 bytes matters even when its selected ld and
+        // every invocation route remain unchanged.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&replacement_binary)
+            .unwrap()
+            .write_all(b"\nrabs collect2 second identity\n")
+            .unwrap();
+        assert!(
+            changed
+                .verify_unchanged()
+                .unwrap_err()
+                .contains("collect2 binary changed")
+        );
+        let refreshed = prepare();
+        assert_eq!(changed.underlying_linker, refreshed.underlying_linker);
+        assert_ne!(changed.descriptor.toolchain, refreshed.descriptor.toolchain);
+        assert_ne!(changed.action_key, refreshed.action_key);
+        refreshed.verify_unchanged().unwrap();
+        assert_eq!(run_exact_link(worktree.path(), &argv, &refreshed), before);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn real_gcc_line_break_lookup_paths_cannot_truncate_the_linker_witness() {
+        let worktree = crate::test_util::private_tempdir();
+        let lookup = worktree.path().join("selected\ncontinued");
+        std::fs::create_dir(&lookup).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/ld", lookup.join("ld")).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/ld", worktree.path().join("selected")).unwrap();
+        let env = [
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("LC_ALL".into(), "C".into()),
+            ("COMPILER_PATH".into(), lookup.to_str().unwrap().to_owned()),
+        ];
+        let diagnostic = Command::new("/usr/bin/gcc")
+            .args(["-nostdlib", "-r", "-v", "-Wl,-debug,--version"])
+            .current_dir(worktree.path())
+            .env_clear()
+            .envs(env.iter().map(|(name, value)| (name, value)))
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            diagnostic.status.success(),
+            "{}",
+            String::from_utf8_lossy(&diagnostic.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&diagnostic.stderr)
+                .contains(&format!("ld_file_name        = {}/ld\n", lookup.display()))
+        );
+        let error =
+            resolve_driver_link_tools(Path::new("/usr/bin/gcc"), &[], &env, worktree.path())
+                .err()
+                .unwrap();
+        assert_eq!(
+            error,
+            "native-link: control character in compiler tool lookup context"
+        );
+        for name in ["PATH", "COMPILER_PATH", "GCC_EXEC_PREFIX"] {
+            for value in ["private\nlookup", "private\rlookup", "private\0lookup"] {
+                let bindings = [(name.to_owned(), value.to_owned())];
+                assert_eq!(
+                    resolve_driver_link_tools(
+                        Path::new("/usr/bin/gcc"),
+                        &[],
+                        &bindings,
+                        worktree.path()
+                    )
+                    .err()
+                    .unwrap(),
+                    error
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn real_gcc_requires_a_witnessed_linker_without_guessing_a_default_path() {
+        let worktree = crate::test_util::private_tempdir();
+        build_control_fixture(worktree.path());
+        let argv = [
+            "/usr/bin/gcc",
+            "-nostdlib",
+            "-r",
+            "-Wl,--build-id=none",
+            "input.o",
+            "-o",
+            "combined.o",
+        ]
+        .map(str::to_owned);
+        let prepare = |env: &[(String, String)]| {
+            PreparedNativeLink::prepare(NativeLinkRequest {
+                argv: &argv,
+                cwd: worktree.path().to_str().unwrap(),
+                env,
+                canonical_paths: None,
+            })
+        };
+        // Some GCC configurations find a concrete installed linker without
+        // PATH. Admission must follow that observed route, not a Debian-only
+        // assumption that absent/empty PATH always makes stock linking fail.
+        for env in [Vec::new(), vec![("PATH".to_owned(), String::new())]] {
+            let stock = Command::new(&argv[0])
+                .args(&argv[1..])
+                .current_dir(worktree.path())
+                .env_clear()
+                .envs(env.iter().map(|(name, value)| (name, value)))
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            match prepare(&env) {
+                Ok(witnessed) => {
+                    assert!(
+                        stock.status.success(),
+                        "{}",
+                        String::from_utf8_lossy(&stock.stderr)
+                    );
+                    assert!(witnessed.collect2.is_some());
+                    witnessed.verify_unchanged().unwrap();
+                    let before = std::fs::read(&witnessed.physical_output).unwrap();
+                    assert_eq!(run_exact_link(worktree.path(), &argv, &witnessed), before);
+                }
+                Err(error) => {
+                    assert!(
+                        [
+                            "requires an explicit PATH",
+                            "not found on presented PATH",
+                            "driver linker diagnostic failed",
+                            "unwitnessed driver-selected collect2 command",
+                            "missing driver-selected linker record",
+                            "ambiguous driver-selected collect2 route",
+                        ]
+                        .iter()
+                        .any(|reason| error.contains(reason)),
+                        "{error}"
+                    );
+                    // The real invocation above still ran under the original
+                    // environment even when this cache boundary declined it.
+                }
+            }
+        }
+
+        let helpers = worktree.path().join("helper-tools");
+        std::fs::create_dir(&helpers).unwrap();
+        install_real_collect2(worktree.path(), &helpers);
+        let empty_path = [
+            ("PATH".into(), String::new()),
+            ("COMPILER_PATH".into(), "helper-tools".into()),
+        ];
+        std::os::unix::fs::symlink("/usr/bin/ld", worktree.path().join("ld")).unwrap();
+        let witnessed_empty = prepare(&empty_path).unwrap();
+        witnessed_empty.verify_unchanged().unwrap();
+        let before = run_exact_link(worktree.path(), &argv, &witnessed_empty);
+        // A concrete driver-selected path needs no guessed PATH at all.
+        std::fs::create_dir(worktree.path().join("selected-tools")).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/ld", worktree.path().join("selected-tools/ld"))
+            .unwrap();
+        let no_path = [("COMPILER_PATH".into(), "helper-tools:selected-tools".into())];
+        let witnessed_absent = prepare(&no_path).unwrap();
+        witnessed_absent.verify_unchanged().unwrap();
+        assert_eq!(
+            run_exact_link(worktree.path(), &argv, &witnessed_absent),
+            before
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn compiler_tool_selectors_refuse_caching_but_forwarded_linker_flags_remain_valid() {
+        let worktree = crate::test_util::private_tempdir();
+        build_control_fixture(worktree.path());
+        let base = [
+            "/usr/bin/gcc",
+            "-nostdlib",
+            "-r",
+            "input.o",
+            "-o",
+            "combined.o",
+        ]
+        .map(str::to_owned);
+        for selector in [
+            vec!["-Bselected-tools"],
+            vec!["-B", "selected-tools"],
+            vec!["-Bstatic"],
+            vec!["--ld-path=selected-tools/ld"],
+            vec!["--ld-path", "selected-tools/ld"],
+            vec!["--gcc-toolchain=selected-tools"],
+            vec!["--gcc-toolchain", "selected-tools"],
+            vec!["-gcc-toolchain=selected-tools"],
+            vec!["-gcc-toolchain", "selected-tools"],
+            vec!["--gcc-install-dir=selected-tools"],
+            vec!["--gcc-install-dir", "selected-tools"],
+            vec!["-gcc-install-dir=selected-tools"],
+            vec!["-target=wasm32-unknown-unknown"],
+            vec!["-target", "wasm32-unknown-unknown"],
+            vec!["--target=wasm32-unknown-unknown"],
+            vec!["--target", "wasm32-unknown-unknown"],
+            vec!["-arch=x86_64"],
+            vec!["-arch", "x86_64"],
+            vec!["-wrapper", "/usr/bin/env"],
+            vec!["--wrapper=/usr/bin/env"],
+        ] {
+            let mut argv = base.to_vec();
+            argv.extend(selector.into_iter().map(str::to_owned));
+            assert!(
+                prepare_control_link(worktree.path(), &argv)
+                    .unwrap_err()
+                    .contains("unmodeled compiler-driver tool selector")
+            );
+        }
+        for selector in ["-fuse-ld=selected-tools/ld", "-fuse-ld="] {
+            let mut argv = base.to_vec();
+            argv.push(selector.into());
+            assert!(
+                prepare_control_link(worktree.path(), &argv)
+                    .unwrap_err()
+                    .contains("unmodeled relative compiler-driver linker selector")
+            );
+        }
+        let mut repeated = base.to_vec();
+        repeated.extend(["-fuse-ld=gold", "-fuse-ld=bfd"].map(str::to_owned));
+        let selected = prepare_control_link(worktree.path(), &repeated).unwrap();
+        assert_eq!(
+            selected.driver_probe_args.last().map(String::as_str),
+            Some("-fuse-ld=bfd")
+        );
+        selected.verify_unchanged().unwrap();
+        assert!(!run_exact_link(worktree.path(), &repeated, &selected).is_empty());
+        let mut reversed = base.to_vec();
+        reversed.extend(["-fuse-ld=bfd", "-fuse-ld=gold"].map(str::to_owned));
+        match prepare_control_link(worktree.path(), &reversed) {
+            Ok(gold) => {
+                assert_eq!(
+                    gold.driver_probe_args.last().map(String::as_str),
+                    Some("-fuse-ld=gold")
+                );
+                assert_ne!(selected.action_key, gold.action_key);
+                gold.verify_unchanged().unwrap();
+                assert!(!run_exact_link(worktree.path(), &reversed, &gold).is_empty());
+            }
+            Err(error) => {
+                assert!(error.contains("driver linker diagnostic failed"));
+                let args = reversed[1..].iter().map(String::as_str).collect::<Vec<_>>();
+                let stock = run_real_command(&reversed[0], &args, worktree.path());
+                assert!(
+                    !stock.status.success(),
+                    "an unavailable gold must also fail in the real driver"
+                );
+            }
+        }
+        for flags in [
+            vec!["-Wl,-fuse-ld=bfd"],
+            vec!["-Xlinker", "-fuse-ld=bfd"],
+            vec!["-Wl,-plugin,plugin.so"],
+            vec!["-Xlinker", "--plugin=plugin.so"],
+        ] {
+            let mut argv = base.to_vec();
+            argv.extend(flags.into_iter().map(str::to_owned));
+            assert!(
+                prepare_control_link(worktree.path(), &argv)
+                    .unwrap_err()
+                    .contains("unmodeled forwarded linker tool selector")
+            );
+        }
+        for flags in [vec!["-Wl,-Bstatic"], vec!["-Xlinker", "-Bstatic"]] {
+            let mut argv = base.to_vec();
+            argv.extend(flags.into_iter().map(str::to_owned));
+            let prepared = prepare_control_link(worktree.path(), &argv).unwrap();
+            prepared.verify_unchanged().unwrap();
+            assert!(!run_exact_link(worktree.path(), &argv, &prepared).is_empty());
+        }
+    }
+
+    #[test]
+    fn driver_banner_boundary_does_not_infer_gcc_from_an_alias() {
+        for alias in ["gcc", "cc", "opaque-alias"] {
+            assert!(supported_gnu_driver_banner(&format!(
+                "{alias} (Debian 14.2.0-19) 14.2.0\nCopyright (C) 2024 Free Software Foundation, Inc.\n"
+            )));
+            assert!(!supported_gnu_driver_banner(&format!(
+                "{alias}: clang version 19.1.0\nTarget: x86_64-unknown-linux-gnu\n"
+            )));
+            assert!(!supported_gnu_driver_banner(&format!(
+                "{alias} (unknown compiler) 1.0\n"
+            )));
+        }
+        assert!(!supported_gnu_driver_banner("Apple clang version 16.0.0\n"));
+        assert!(!supported_gnu_driver_banner(
+            "gcc (unrecognized localized banner)\n"
+        ));
     }
 
     #[cfg(target_os = "linux")]
