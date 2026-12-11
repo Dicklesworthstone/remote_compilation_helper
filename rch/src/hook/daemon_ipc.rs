@@ -1794,6 +1794,7 @@ mod bounded_ipc_tests {
             toolchain: None,
             required_runtime: RequiredRuntime::None,
             job_mode: true,
+            default_job_cores: true,
             required_tools: vec!["clang".into()],
             source_topology: None,
             isolated_source: false,

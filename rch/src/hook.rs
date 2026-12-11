@@ -7399,7 +7399,7 @@ use daemon_ipc::{
 mod command_parsing;
 pub(crate) use command_parsing::{
     cargo_job_count_for_command, estimate_cores_for_command, extract_project_name,
-    extract_project_name_with_policy, preferred_workers,
+    extract_project_name_with_policy, job_estimate_is_default, preferred_workers,
 };
 
 // Human-facing job-output rendering (compile-summary panel, job banner, and the

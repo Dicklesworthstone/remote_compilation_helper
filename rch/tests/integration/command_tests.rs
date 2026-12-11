@@ -129,15 +129,13 @@ fn execution_diagnose_and_admit_use_the_same_command_toolchain() {
                     } else if path == "GET /select-worker" {
                         json!({
                             "toolchain": parameters.get("toolchain").map(|value| serde_json::from_str::<Value>(value).unwrap()),
+                            "default_job_cores": parameters.get("cores_default").is_some_and(|value| value == "1"),
                         })
                     } else {
                         Value::Null
                     };
                     if !request.is_null() {
-                        observed
-                            .lock()
-                            .unwrap()
-                            .push((path.into(), request["toolchain"].clone()));
+                        observed.lock().unwrap().push((path.into(), request));
                     }
                 }
                 let (status, body) = if route == "GET /health" {
@@ -161,8 +159,8 @@ fn execution_diagnose_and_admit_use_the_same_command_toolchain() {
         })),
     };
 
-    let cases: &[(&[&str], &str)] = &[
-        (&["cargo", "+1.80.0", "check"], "1.80.0"),
+    let cases: &[(&[&str], &str, bool)] = &[
+        (&["cargo", "+1.80.0", "check"], "1.80.0", true),
         (
             &[
                 "env",
@@ -172,6 +170,7 @@ fn execution_diagnose_and_admit_use_the_same_command_toolchain() {
                 "clippy",
             ],
             "nightly-2026-08-25",
+            true,
         ),
         (
             &[
@@ -182,10 +181,17 @@ fn execution_diagnose_and_admit_use_the_same_command_toolchain() {
                 "check",
             ],
             "1.81.0",
+            true,
         ),
-        (&["cargo", "check"], "1.85.0"),
+        (&["cargo", "check"], "1.85.0", true),
+        (&["cargo", "check", "-j", "3"], "1.85.0", false),
+        (
+            &["env", "CARGO_BUILD_JOBS=3", "cargo", "check"],
+            "1.85.0",
+            false,
+        ),
     ];
-    for (case, (arguments, expected)) in cases.iter().enumerate() {
+    for (case, (arguments, expected, default_job_cores)) in cases.iter().enumerate() {
         for (mode, subcommand) in [
             &["exec"][..],
             &["diagnose"],
@@ -242,7 +248,7 @@ fn execution_diagnose_and_admit_use_the_same_command_toolchain() {
                 std::fs::read_to_string(&stdout).unwrap(),
                 std::fs::read_to_string(&stderr).unwrap(),
             );
-            for (route, toolchain) in observed.iter() {
+            for (route, request) in observed.iter() {
                 assert_eq!(
                     route,
                     if subcommand[0] == "admit" {
@@ -252,11 +258,16 @@ fn execution_diagnose_and_admit_use_the_same_command_toolchain() {
                     },
                 );
                 let toolchain: rch_common::ToolchainInfo =
-                    serde_json::from_value(toolchain.clone()).unwrap();
+                    serde_json::from_value(request["toolchain"].clone()).unwrap();
                 assert_eq!(
                     toolchain.rustup_toolchain(),
                     *expected,
                     "{subcommand:?} {arguments:?}",
+                );
+                assert_eq!(
+                    request["default_job_cores"].as_bool().unwrap_or(false),
+                    *default_job_cores && subcommand.contains(&"--job"),
+                    "job estimate origin: {subcommand:?} {arguments:?}: {request}",
                 );
             }
             assert!(
