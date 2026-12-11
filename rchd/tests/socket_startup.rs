@@ -213,6 +213,37 @@ fn socket_startup_invalid_config_or_empty_canonical_refuses_before_binding() {
     }
 }
 
+/// A daemon started from Cargo's build directory is not an installation, so it leaves the user's Claude Code
+/// settings alone even with hook self-healing on. On 2026-12-11 rchd test runs on two fleet workers rewrote the real
+/// registration to a debug `rch-hook` in a worker target pool, which the target reaper later deleted.
+#[test]
+fn daemon_from_cargo_build_output_leaves_claude_settings_alone() {
+    let root = fixture();
+    let claude = root.join("home/.claude");
+    fs::create_dir_all(&claude).unwrap();
+    let original = "{\n  \"hooks\": {\n    \"PreToolUse\": []\n  }\n}\n";
+    fs::write(claude.join("settings.json"), original).unwrap();
+    let mut command = daemon_command(&root);
+    command
+        .env_remove("RCH_NO_SELF_HEALING")
+        .env("RCH_DAEMON_INSTALLS_HOOKS", "1");
+    let mut child = OwnedDaemon(command.spawn().unwrap());
+    // The accept loop starts after startup hook self-healing, so a served request means it already ran.
+    assert_serving(&mut child, &root.join("runtime/rch.sock"), &root);
+    drop(child);
+    assert_eq!(
+        fs::read_to_string(claude.join("settings.json")).unwrap(),
+        original,
+        "fixture={root:?}"
+    );
+    let others: Vec<_> = fs::read_dir(&claude)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name != "settings.json")
+        .collect();
+    assert!(others.is_empty(), "{others:?}; fixture={root:?}");
+}
+
 /// Levels of the JSON log events the daemon wrote to stdout.
 fn logged_levels(root: &Path) -> Vec<String> {
     fs::read_to_string(root.join("daemon.stdout"))
