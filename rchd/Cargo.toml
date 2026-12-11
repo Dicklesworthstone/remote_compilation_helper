@@ -16,7 +16,7 @@ path = "src/main.rs"
 required-features = ["unix-sockets"]
 
 [dependencies]
-rch-common = { workspace = true, features = ["rich-ui"] }
+rch-common = { workspace = true, features = ["full", "rich-ui"] }
 rch-telemetry = { path = "../rch-telemetry", version = "2.1.0" }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -86,7 +86,7 @@ tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3.25.0"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 whoami = "2.1.3"
-rch-common = { workspace = true, features = ["rich-ui"] }
+rch-common = { workspace = true, features = ["full", "rich-ui"] }
 proptest = "1.11.0"
 serial_test = "4.0.1"
 

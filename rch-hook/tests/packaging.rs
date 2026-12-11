@@ -849,3 +849,59 @@ uninstall
         assert!(!installed.join(bin).exists(), "{bin} must be removed");
     }
 }
+
+#[test]
+fn rch_hook_dep_cone_excludes_heavy_runtime_and_ui_crates() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    // Use `cargo tree -p rch-hook` so feature resolution matches the isolated
+    // `-p rch-hook` build used by DSR (`packaging/dsr-split-profile.toml` and
+    // `[profile.hook-release]`) instead of workspace-unified features from `rch`.
+    let output = Command::new("cargo")
+        .args([
+            "tree", "-p", "rch-hook", "--edges", "normal", "--prefix", "none", "--format", "{p}",
+            "--locked",
+        ])
+        .current_dir(repo_root)
+        .output()
+        .expect("run cargo tree");
+    assert!(
+        output.status.success(),
+        "cargo tree failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let normal_crate_names: std::collections::BTreeSet<String> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .map(ToOwned::to_owned)
+        .collect();
+    assert!(
+        normal_crate_names.contains("rch-hook") && normal_crate_names.contains("rch-common"),
+        "unexpected cargo tree output: {normal_crate_names:?}"
+    );
+
+    let forbidden = [
+        "tokio",
+        "openssh",
+        "ftui",
+        "rich_rust",
+        "schemars",
+        "object",
+        "flate2",
+        "serde_yaml_ng",
+        "tracing-subscriber",
+        "tracing-appender",
+        "tempfile",
+        "miette",
+        "chrono",
+        "rand",
+    ];
+    let present: Vec<&str> = forbidden
+        .into_iter()
+        .filter(|crate_name| normal_crate_names.contains(*crate_name))
+        .collect();
+    assert!(
+        present.is_empty(),
+        "rch-hook normal dependency cone must exclude heavy runtime/UI/schema crates, found: {present:?}"
+    );
+}

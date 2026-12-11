@@ -185,31 +185,77 @@ impl Reporter {
     }
 }
 
+fn env_is_verbose() -> bool {
+    std::env::var("RCH_VISIBILITY")
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("verbose"))
+}
+
 /// Decide a valid hook request using the same five-tier classifier and config
 /// loader as `rch`. A config read error allows ordinary commands but preserves
 /// an inline strict-remote refusal. No async or rich-UI initialization is needed.
 pub fn process_hook(
     input: HookInput,
+    load_config: impl FnMut() -> anyhow::Result<RchConfig>,
+) -> HookOutput {
+    process_hook_with_jobs_hint(input, || true, load_config)
+}
+
+/// Decide a valid hook request with a fast-path hint indicating whether on-disk
+/// configuration could possibly enable `[jobs]` interception.
+///
+/// Guarantees:
+/// - Non-Bash tools invoke neither `may_have_job_rules` nor `load_config`.
+/// - Plain non-compilation Bash commands invoke `load_config` **0 times** when
+///   `may_have_job_rules()` is `false` and the command was not declined due to
+///   shell structure.
+/// - Every other Bash command invokes `load_config` **at most once**.
+pub fn process_hook_with_jobs_hint(
+    input: HookInput,
+    may_have_job_rules: impl FnOnce() -> bool,
     mut load_config: impl FnMut() -> anyhow::Result<RchConfig>,
 ) -> HookOutput {
     if input.tool_name != "Bash" {
         return HookOutput::allow();
     }
     let command = &input.tool_input.command;
+    let trimmed = command.trim();
     let classify_start = Instant::now();
-    let classification = classify_command(command.trim());
+    let classification = classify_command(trimmed);
     let classification_duration = classify_start.elapsed();
 
     if !classification.is_compilation {
-        if let Ok(config) = load_config() {
-            match configured_job_command(command, &config) {
+        let structure_reason =
+            crate::patterns::declined_compilation_due_to_structure_for_non_compilation(trimmed);
+        let needs_job_check = may_have_job_rules();
+
+        // Fast-path: plain non-compilation commands with no configured job rules
+        // skip full config parsing completely.
+        if !needs_job_check && structure_reason.is_none() {
+            let duration_ms = classify_start.elapsed().as_secs_f64() * 1000.0;
+            if duration_ms > 1.0 {
+                warn!("Non-compilation decision exceeded 1ms budget: {duration_ms:.3}ms");
+            }
+            return local_fallback(command);
+        }
+
+        // Load configuration at most once and reuse across job-rule matching and
+        // structure-decline reporting.
+        let loaded_config = load_config().ok();
+        if needs_job_check && let Some(config) = loaded_config.as_ref() {
+            match configured_job_command(command, config) {
                 Ok(Some(modified)) => {
                     Reporter(config.output.visibility)
                         .verbose("[RCH] delegating configured job to rch exec --job");
                     return HookOutput::rewrite_with_permission_check(modified);
                 }
                 Ok(None) => {}
-                Err(error) => warn!("Configured job interception declined: {error}"),
+                Err(error) => {
+                    warn!("Configured job interception declined: {error}");
+                    if config.output.visibility == OutputVisibility::Verbose || env_is_verbose() {
+                        eprintln!("[RCH] configured job interception declined: {error}");
+                    }
+                }
             }
         }
 
@@ -217,12 +263,11 @@ pub fn process_hook(
         if duration_ms > 1.0 {
             warn!("Non-compilation decision exceeded 1ms budget: {duration_ms:.3}ms");
         }
-        if let Some(structure_reason) = declined_compilation_due_to_structure(command) {
-            let config = load_config().ok();
-            let force_remote = config
+        if let Some(structure_reason) = structure_reason {
+            let force_remote = loaded_config
                 .as_ref()
                 .is_some_and(|config| config.general.force_remote);
-            let visibility = config
+            let visibility = loaded_config
                 .as_ref()
                 .map_or(OutputVisibility::Summary, |config| config.output.visibility);
             Reporter(visibility).summary(&format!("[RCH] local ({structure_reason})"));
@@ -231,6 +276,12 @@ pub fn process_hook(
                     "RCH declined a compilation command due to shell structure ({structure_reason}) \
                      while force_remote=true; run it as a bare command to offload"
                 );
+                if visibility == OutputVisibility::Verbose || env_is_verbose() {
+                    eprintln!(
+                        "[RCH] warning: declined compilation command due to shell structure \
+                         ({structure_reason}) while force_remote=true; run it as a bare command to offload"
+                    );
+                }
             }
         }
         return local_fallback(command);
@@ -240,6 +291,11 @@ pub fn process_hook(
         Ok(config) => config,
         Err(error) => {
             warn!("Failed to load config: {error}, allowing local execution");
+            if env_is_verbose() {
+                eprintln!(
+                    "[RCH] warning: failed to load config ({error}), allowing local execution"
+                );
+            }
             return local_fallback(command);
         }
     };
@@ -417,5 +473,74 @@ mod tests {
                 "{command}"
             );
         }
+    }
+
+    #[test]
+    fn non_compilation_declined_due_to_structure_loads_config_at_most_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = AtomicUsize::new(0);
+        let output = process_hook(request("Bash", "cargo build ; cargo test"), || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(RchConfig::default())
+        });
+        assert!(matches!(output, HookOutput::Allow(_)));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "process_hook must never call load_config twice on structure-declined commands"
+        );
+    }
+
+    #[test]
+    fn non_compilation_with_no_job_rules_hint_skips_config_load_completely() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Non-Bash tool invokes neither may_have_job_rules nor load_config.
+        let non_bash_hint_calls = AtomicUsize::new(0);
+        let non_bash_load_calls = AtomicUsize::new(0);
+        let non_bash = process_hook_with_jobs_hint(
+            request("Read", "cargo build"),
+            || {
+                non_bash_hint_calls.fetch_add(1, Ordering::SeqCst);
+                true
+            },
+            || {
+                non_bash_load_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(RchConfig::default())
+            },
+        );
+        assert!(matches!(non_bash, HookOutput::Allow(_)));
+        assert_eq!(non_bash_hint_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(non_bash_load_calls.load(Ordering::SeqCst), 0);
+
+        let calls = AtomicUsize::new(0);
+        let output = process_hook_with_jobs_hint(
+            request("Bash", "git status --short"),
+            || false,
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(RchConfig::default())
+            },
+        );
+        assert!(matches!(output, HookOutput::Allow(_)));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "ordinary non-compilation command with no job rules must not call load_config"
+        );
+
+        // Structure-declined compilation still loads config once for visibility/force_remote.
+        let declined_calls = AtomicUsize::new(0);
+        let declined = process_hook_with_jobs_hint(
+            request("Bash", "cargo check || echo failed"),
+            || false,
+            || {
+                declined_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(RchConfig::default())
+            },
+        );
+        assert!(matches!(declined, HookOutput::Allow(_)));
+        assert_eq!(declined_calls.load(Ordering::SeqCst), 1);
     }
 }

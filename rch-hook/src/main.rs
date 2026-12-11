@@ -58,14 +58,44 @@ fn main() -> ExitCode {
 }
 
 fn run_hook() {
-    let mut input = String::new();
-    if std::io::stdin()
-        .take(HOOK_INPUT_LIMIT)
-        .read_to_string(&mut input)
-        .is_err()
-    {
-        return;
+    let mut stdin = std::io::stdin().lock();
+    let mut stack_buf = [0u8; 4096];
+    let mut filled = 0usize;
+    let mut overflow: Option<Vec<u8>> = None;
+    loop {
+        if let Some(ref mut buf) = overflow {
+            let remaining = (HOOK_INPUT_LIMIT as usize).saturating_sub(buf.len());
+            if remaining == 0 {
+                break;
+            }
+            if stdin
+                .by_ref()
+                .take(remaining as u64)
+                .read_to_end(buf)
+                .is_err()
+            {
+                return;
+            }
+            break;
+        }
+        match stdin.read(&mut stack_buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                filled += n;
+                if filled == stack_buf.len() {
+                    let mut buf = Vec::with_capacity(stack_buf.len() * 2);
+                    buf.extend_from_slice(&stack_buf);
+                    overflow = Some(buf);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return,
+        }
     }
+    let bytes = overflow.as_deref().unwrap_or(&stack_buf[..filled]);
+    let Ok(input) = std::str::from_utf8(bytes) else {
+        return;
+    };
 
     // Non-Unix clients deliberately have a passive hook: they cannot use the
     // Unix daemon transport. Keep that policy even for strict-looking input.
@@ -86,7 +116,11 @@ fn write_decision(input: &str) {
     let Ok(request) = serde_json::from_str::<HookInput>(input) else {
         return;
     };
-    let output = rch_common::hook_decision::process_hook(request, config::load_config);
+    let output = rch_common::hook_decision::process_hook_with_jobs_hint(
+        request,
+        config::may_have_configured_job_rules,
+        config::load_config,
+    );
     if matches!(output, HookOutput::Allow(_)) {
         return;
     }

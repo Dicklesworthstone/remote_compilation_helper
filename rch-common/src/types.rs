@@ -1,7 +1,9 @@
 //! Common types used across RCH components.
 
 use crate::{CompilationKind, toolchain::ToolchainInfo};
+#[cfg(feature = "full")]
 use rand::RngExt;
+#[cfg(feature = "schema")]
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -9,7 +11,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// Unique identifier for a worker in the fleet.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct WorkerId(pub String);
 
 impl WorkerId {
@@ -76,7 +79,8 @@ pub enum CircuitState {
 }
 
 /// Required runtime for command execution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum RequiredRuntime {
     /// No specific runtime required (default).
@@ -107,7 +111,8 @@ impl RequiredRuntime {
 ///
 /// This is an *input hint* from the caller (typically the hook) and should not
 /// change default behavior when omitted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum CommandPriority {
     Low,
@@ -210,7 +215,8 @@ pub struct SelectionRequest {
 /// The logical roots a worker must resolve to the same physical directory.
 /// These identify placement eligibility, never source ownership or permission
 /// to repair a worker's filesystem.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SourceTopology {
     pub canonical_root: String,
@@ -297,7 +303,8 @@ impl SourceTopology {
 
 /// A confirmed, deterministic namespace refusal. Detail is limited to the
 /// requested/physical paths and corrective action; it contains no source data.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SourceTopologyMismatch {
     pub topology: SourceTopology,
@@ -325,7 +332,8 @@ fn disk_headroom_disabled(gib: &u32) -> bool {
 ///
 /// Provides context when no worker is available, enabling informative
 /// fallback messages in the hook.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SelectionReason {
     /// Worker assigned successfully.
@@ -786,7 +794,8 @@ fn default_fallback_min_success_rate() -> f64 {
 /// Physical identity and exact retained state of one managed Cargo target.
 /// The worker computes both digests from bounded scans, without trusting a
 /// pathname or a directory's byte count as proof that its artifacts survived.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct BuildDiskPool {
     pub identity: [u8; 32],
@@ -802,7 +811,8 @@ impl BuildDiskPool {
 
 /// Additional allocations observed without subtracting concurrent cleanup.
 /// Only a complete, exit-status-bound supervisor receipt may supply this.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct BuildDiskObservation {
     pub version: u32,
@@ -844,7 +854,8 @@ impl BuildDiskObservation {
 /// A warm allowance is conditional on one of these exact pool snapshots.
 /// Eight proofs cover bounded project lanes without an unbounded wire/ledger
 /// payload. A mismatch requires a new cold reservation before execution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct BuildDiskWarmPolicy {
     pub cold_growth_bytes: u64,
@@ -874,7 +885,8 @@ impl BuildDiskWarmPolicy {
 ///
 /// The daemon reserves growth atomically; the worker enforces these byte limits
 /// against fresh filesystem observations for the lifetime of the execution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct BuildDiskBudget {
     pub max_growth_bytes: u64,
     pub min_free_bytes: u64,
@@ -981,7 +993,8 @@ impl BuildDiskBudget {
 }
 
 /// Details about a selected worker for remote compilation.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct SelectedWorker {
     /// Selected worker ID.
     pub id: WorkerId,
@@ -1045,7 +1058,8 @@ pub struct SelectionResponse {
 }
 
 /// Final selector decision for a worker considered during routing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum WorkerSelectionDiagnosticDecision {
     /// Worker passed hard gates and normal health threshold.
@@ -1057,7 +1071,8 @@ pub enum WorkerSelectionDiagnosticDecision {
 }
 
 /// Per-worker selector facts captured at worker-selection time.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct WorkerSelectionDiagnostic {
     /// Worker ID.
     pub worker_id: WorkerId,
@@ -1097,7 +1112,8 @@ pub struct WorkerSelectionDiagnostic {
 }
 
 /// Machine-readable worker selector diagnostics for a selection request.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct SelectionDiagnostics {
     /// Required runtime for this command.
     pub required_runtime: RequiredRuntime,
@@ -1218,7 +1234,8 @@ pub struct ReleaseRequest {
 }
 
 /// Build execution phase for daemon heartbeat tracking.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum BuildHeartbeatPhase {
     /// Uploading sources/dependencies to the worker.
@@ -1232,7 +1249,8 @@ pub enum BuildHeartbeatPhase {
 }
 
 /// Request to update liveness/progress for an active build.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct BuildHeartbeatRequest {
     /// Active build identifier assigned by the daemon.
     pub build_id: u64,
@@ -1373,7 +1391,8 @@ impl Default for WorkerConfig {
 
 /// Evidence from fixed native build-tool probes, separate from operator aliases.
 /// Every name is the actual PATH executable tested with `--version`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct NativeToolCapabilities {
     /// Executables whose fixed probe completed successfully before its deadline.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1412,7 +1431,8 @@ impl NativeToolCapabilities {
 /// Disk evidence for the exact worker-local staging root requested by a probe.
 /// The root remains present when measurement fails, so an unavailable staging
 /// volume cannot silently inherit capacity from the canonical projects mount.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct StagingDiskProbe {
     /// Normalized literal path requested by the dispatcher.
     pub root: String,
@@ -1449,7 +1469,8 @@ fn valid_build_disk_gb(free: Option<f64>, total: Option<f64>) -> Option<(f64, f6
 /// These are probed during health checks and cached for routing decisions.
 /// Commands requiring specific runtimes (e.g., `bun test`) can be routed
 /// only to workers with the corresponding capability.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct WorkerCapabilities {
     /// Rust compiler version (from `rustc --version`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2401,7 +2422,8 @@ impl Default for GeneralConfig {
 }
 
 /// Visibility level for hook output.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum OutputVisibility {
     #[default]
@@ -3695,7 +3717,8 @@ pub const LAYER0_PACK_VERSION: &str = "2";
 /// user-owned `.cargo/config.toml`. Verification lanes (`--clean-overlay`,
 /// `--source-content-receipt`) build exactly what the project declares and
 /// never receive the pack.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(default)]
 pub struct Layer0Config {
     /// Master switch: nothing is injected unless this is on.
@@ -4230,6 +4253,7 @@ impl RetryConfig {
     /// Calculate delay for a given attempt number (0-indexed).
     ///
     /// Uses exponential backoff with optional jitter.
+    #[cfg(feature = "full")]
     pub fn delay_for_attempt(&self, attempt: u32) -> std::time::Duration {
         if attempt == 0 {
             return std::time::Duration::ZERO;
@@ -4763,8 +4787,11 @@ pub struct SavedTimeStats {
 // Compilation Timing and Metrics
 // ============================================================================
 
+#[cfg(feature = "full")]
 use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(feature = "full")]
+use std::time::Instant;
 
 /// Breakdown of timing for each compilation phase.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -4832,6 +4859,7 @@ mod duration_millis {
 }
 
 /// Comprehensive metrics for a single compilation.
+#[cfg(feature = "full")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompilationMetrics {
     /// Project identifier (usually directory name or hash).
@@ -4880,6 +4908,7 @@ mod option_duration_millis {
     }
 }
 
+#[cfg(feature = "full")]
 impl CompilationMetrics {
     /// Calculate speedup based on local vs remote build time.
     pub fn calculate_speedup(&mut self) {
@@ -4896,6 +4925,7 @@ impl CompilationMetrics {
     }
 }
 
+#[cfg(feature = "full")]
 impl Default for CompilationMetrics {
     fn default() -> Self {
         Self {
@@ -4928,6 +4958,7 @@ impl Default for CompilationMetrics {
 /// timer.end_rsync_down();
 /// let metrics = timer.finish(0, 100, 1_000_000);
 /// ```
+#[cfg(feature = "full")]
 #[derive(Debug)]
 pub struct CompilationTimer {
     project_id: String,
@@ -4939,6 +4970,7 @@ pub struct CompilationTimer {
     rsync_down: Option<Duration>,
 }
 
+#[cfg(feature = "full")]
 impl CompilationTimer {
     /// Create a new timer for a compilation.
     pub fn new(project_id: &str, worker_id: &str) -> Self {
@@ -5013,12 +5045,14 @@ impl CompilationTimer {
 }
 
 /// Aggregator for compilation metrics with statistics.
+#[cfg(feature = "full")]
 #[derive(Debug)]
 pub struct MetricsAggregator {
     history: VecDeque<CompilationMetrics>,
     max_history: usize,
 }
 
+#[cfg(feature = "full")]
 impl MetricsAggregator {
     /// Create a new aggregator with a maximum history size.
     pub fn new(max_history: usize) -> Self {
@@ -5106,6 +5140,7 @@ impl MetricsAggregator {
     }
 }
 
+#[cfg(feature = "full")]
 impl Default for MetricsAggregator {
     fn default() -> Self {
         Self::new(1000)

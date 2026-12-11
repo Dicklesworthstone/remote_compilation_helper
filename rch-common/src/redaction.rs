@@ -41,7 +41,9 @@
 use std::sync::LazyLock;
 
 use regex::Regex;
+#[cfg(feature = "schema")]
 use schemars::JsonSchema;
+#[cfg(feature = "schema")]
 use schemars::generate::SchemaSettings;
 use serde::{Deserialize, Serialize};
 
@@ -53,7 +55,8 @@ pub use crate::util::mask_sensitive_command;
 pub const REDACTION_SENTINEL: &str = "[REDACTED]";
 
 /// How a class of sensitive data is protected (the information boundary).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RedactionMode {
     /// Replaced by an irreversible blake3 fingerprint: correlatable, not
@@ -69,7 +72,8 @@ pub enum RedactionMode {
 }
 
 /// Categories of sensitive data the policy governs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SensitiveDataCategory {
     /// `KEY=value` environment-variable secrets (tokens, passwords, keys).
@@ -99,7 +103,8 @@ pub enum SensitiveDataCategory {
 }
 
 /// A named rule describing the treatment of one category of sensitive data.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct RedactionRule {
     /// Stable rule identifier for audit trails (`RR-001`…).
     pub id: String,
@@ -128,7 +133,8 @@ impl RedactionRule {
 }
 
 /// The versioned, serializable secret-redaction / privacy policy.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct RedactionPolicy {
     /// Schema version (`SchemaComponent::RedactionPolicy`).
     pub schema_version: String,
@@ -229,6 +235,7 @@ impl RedactionPolicy {
     }
 
     /// The machine-readable JSON Schema for the policy.
+    #[cfg(feature = "schema")]
     #[must_use]
     pub fn schema_json() -> serde_json::Value {
         serde_json::to_value(

@@ -93,10 +93,12 @@ pub fn config_dir() -> Option<PathBuf> {
                 .map(|home| PathBuf::from(home).join(".config"))
         })
         .map(|base| base.join("rch"));
+    if xdg_style.as_deref().is_some_and(Path::is_dir) {
+        return xdg_style;
+    }
     let native = ProjectDirs::from("com", "rch", "rch").map(|dirs| dirs.config_dir().to_path_buf());
-    let xdg_exists = xdg_style.as_deref().is_some_and(Path::is_dir);
     let native_exists = native.as_deref().is_some_and(Path::is_dir);
-    resolve_config_dir_preference(xdg_style, xdg_exists, native, native_exists)
+    resolve_config_dir_preference(xdg_style, false, native, native_exists)
 }
 
 /// Pure preference rule behind [`config_dir`]: existing XDG dir > existing
@@ -120,6 +122,11 @@ fn config_dir_from_env_value(value: Option<&OsStr>) -> Option<PathBuf> {
     let raw = value?;
     if raw.is_empty() {
         return None;
+    }
+    if let Some(s) = raw.to_str()
+        && !s.starts_with('~')
+    {
+        return Some(PathBuf::from(raw));
     }
 
     let expanded = shellexpand::tilde(&raw.to_string_lossy()).into_owned();
@@ -308,10 +315,29 @@ fn project_config_path() -> PathBuf {
 }
 
 fn find_project_config_from(start: &Path) -> Option<PathBuf> {
-    let git_root = start.ancestors().find(|dir| dir.join(".git").exists());
-    find_project_config_within(start, git_root)
+    // Fast path: check `start/.rch/config.toml` directly — it is always the
+    // nearest project config whether or not we are inside a git repository.
+    let direct = start.join(".rch/config.toml");
+    if direct.is_file() {
+        return Some(direct);
+    }
+    // If `start` is itself the git root, do not walk above it.
+    if start.join(".git").exists() {
+        return None;
+    }
+    let git_root = start
+        .ancestors()
+        .skip(1)
+        .find(|dir| dir.join(".git").exists())?;
+    start
+        .ancestors()
+        .skip(1)
+        .take_while(|dir| dir.starts_with(git_root))
+        .map(|dir| dir.join(".rch/config.toml"))
+        .find(|candidate| candidate.is_file())
 }
 
+#[cfg(test)]
 fn find_project_config_within(start: &Path, git_root: Option<&Path>) -> Option<PathBuf> {
     let Some(git_root) = git_root else {
         let candidate = start.join(".rch/config.toml");
@@ -562,6 +588,65 @@ fn load_config_uncached_from_paths(
         .validate_cargo_retrieval_exclude_dirs()
         .map_err(anyhow::Error::msg)?;
     Ok(config)
+}
+
+/// Sound fast-path check for the synchronous hook frontend: return `false` only
+/// when neither the user nor project config file can possibly configure `[jobs]`
+/// interception, allowing ordinary non-compilation commands (`git status`, `ls`,
+/// etc.) to skip full TOML/JSON/env config loading completely.
+pub fn may_have_configured_job_rules() -> bool {
+    #[cfg(test)]
+    if test_config_override()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_some()
+    {
+        return true;
+    }
+
+    let check_file = |path: &Path| -> bool {
+        use std::io::Read;
+
+        let mut file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+            // Any read/permission error falls back to full `load_config()`.
+            Err(_) => return true,
+        };
+        let mut stack_buf = [0u8; 4096];
+        let mut filled = 0usize;
+        loop {
+            match file.read(&mut stack_buf[filled..]) {
+                Ok(0) => {
+                    return filled > 0
+                        && rch_common::job_rules::toml_bytes_may_mention_jobs(
+                            &stack_buf[..filled],
+                        );
+                }
+                Ok(n) => {
+                    filled += n;
+                    if filled == stack_buf.len() {
+                        let mut full = Vec::with_capacity(stack_buf.len() * 2);
+                        full.extend_from_slice(&stack_buf);
+                        return match file.read_to_end(&mut full) {
+                            Ok(_) => rch_common::job_rules::toml_bytes_may_mention_jobs(&full),
+                            Err(_) => true,
+                        };
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return true,
+            }
+        }
+    };
+
+    if let Some(dir) = config_dir()
+        && check_file(&dir.join("config.toml"))
+    {
+        return true;
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    find_project_config_from(&cwd).is_some_and(|path| check_file(&path))
 }
 
 /// Load configuration from all sources.

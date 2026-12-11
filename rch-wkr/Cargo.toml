@@ -26,7 +26,7 @@ path = "src/gc_proc_references.rs"
 required-features = ["gc-census-helper"]
 
 [dependencies]
-rch-common = { workspace = true }
+rch-common = { workspace = true, features = ["full"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml_ng = "0.10.0"

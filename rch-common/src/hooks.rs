@@ -222,6 +222,32 @@ fn is_plain_legacy_hook_command(command: &str) -> bool {
     })
 }
 
+/// Classify the active RCH hook executable referenced by a hook command string.
+#[must_use]
+pub fn hook_command_executable_kind(command: &str) -> &'static str {
+    let Ok(argv) = shell_words::split(command) else {
+        return "unknown";
+    };
+    match argv
+        .first()
+        .and_then(|program| program.rsplit(['/', '\\']).next())
+    {
+        Some("rch-hook" | "rch-hook.exe") => "rch-hook",
+        Some("rch" | "rch.exe") => "rch",
+        _ => "unknown",
+    }
+}
+
+/// Return `true` when an installed hook uses a plain legacy `rch` command while
+/// `desired_command` resolves to the lean `rch-hook` frontend.
+///
+/// Preserves commands with custom arguments (e.g. `rch --flag`) so operator
+/// customizations are never overwritten or flagged as stale.
+#[must_use]
+pub fn hook_command_needs_lean_upgrade(installed_command: &str, desired_command: &str) -> bool {
+    is_plain_legacy_hook_command(installed_command) && is_plain_lean_hook_command(desired_command)
+}
+
 fn entry_is_bash_matcher(entry: &Value) -> bool {
     entry.get("matcher").and_then(Value::as_str) == Some("Bash")
 }

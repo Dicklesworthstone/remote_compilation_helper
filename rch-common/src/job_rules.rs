@@ -10,6 +10,20 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
+/// Sound SIMD byte pre-filter for the synchronous hook fast path.
+///
+/// A TOML config file cannot set `[jobs]` / `jobs.intercept_enabled` /
+/// `[[jobs.rules]]` unless its raw bytes contain the ASCII key `jobs` (or a
+/// TOML Unicode escape `\\u`/`\\U` that could spell it). Returning `false`
+/// proves the file cannot enable job interception without invoking the full
+/// TOML/JSON config loader.
+#[must_use]
+pub fn toml_bytes_may_mention_jobs(bytes: &[u8]) -> bool {
+    memchr::memmem::find(bytes, b"jobs").is_some()
+        || memchr::memmem::find(bytes, b"\\u").is_some()
+        || memchr::memmem::find(bytes, b"\\U").is_some()
+}
+
 /// One operator-authorized job interception rule.
 ///
 /// Unknown fields are errors: a misspelled safety constraint must not silently

@@ -31,9 +31,12 @@
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "schema")]
 use schemars::JsonSchema;
+#[cfg(feature = "schema")]
 use schemars::generate::SchemaSettings;
 
+#[cfg(feature = "full")]
 use crate::incident_ledger::{IncidentLedgerConfig, default_ledger_path};
 use crate::proof_intent::{ReplayConstraints, StaleSourcePolicy};
 // Single source of truth for path masking lives in the shared redaction policy.
@@ -180,7 +183,8 @@ fn default_disk_roots() -> Vec<String> {
 ///
 /// The defaults encode the project's core invariant — ordinary command paths
 /// fail open (run locally) while explicit proof mode fails closed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(default)]
 pub struct RemediationPolicy {
     /// Ordinary hook / `rch exec` paths fall back to local execution on error.
@@ -201,7 +205,8 @@ impl Default for RemediationPolicy {
 // ── Temporary bypass ─────────────────────────────────────────────────────────
 
 /// Temporary-bypass retention and probe backoff knobs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(default)]
 pub struct TemporaryBypassConfig {
     /// Initial backoff window before the first recovery probe (seconds).
@@ -222,7 +227,8 @@ impl Default for TemporaryBypassConfig {
 // ── Auto-rejoin ──────────────────────────────────────────────────────────────
 
 /// Auto-rejoin canary thresholds and recovery-probe dimensions.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(default)]
 pub struct AutoRejoinConfig {
     /// Consecutive successful recovery probes required before a canary build.
@@ -275,7 +281,8 @@ impl Default for AutoRejoinConfig {
 // ── Desired-state reconciliation ─────────────────────────────────────────────
 
 /// Desired-state fleet reconciliation windows and history bounds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(default)]
 pub struct ReconciliationConfig {
     /// Maximum convergence attempts before a worker enters `Failed`.
@@ -308,7 +315,8 @@ impl Default for ReconciliationConfig {
 // ── Proof mode / deferred proof queue ────────────────────────────────────────
 
 /// Proof intent store location and default replay policy.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(default)]
 pub struct ProofConfig {
     /// Override path for the proof-intent JSONL store. `None` resolves under the
@@ -337,7 +345,8 @@ impl Default for ProofConfig {
 // ── Incident ledger ──────────────────────────────────────────────────────────
 
 /// Incident-ledger retention bounds and optional path override.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(default)]
 pub struct IncidentLedgerPolicy {
     /// Override path for the ledger JSONL file. `None` uses the RCH state dir.
@@ -362,7 +371,8 @@ impl Default for IncidentLedgerPolicy {
 // ── Mount-aware build root ───────────────────────────────────────────────────
 
 /// Mount-aware build-root / cargo-home safety thresholds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(default)]
 pub struct BuildRootConfig {
     /// Minimum free bytes a build root must have to be considered safe.
@@ -383,7 +393,8 @@ impl Default for BuildRootConfig {
 // ── Pooled target dirs ───────────────────────────────────────────────────────
 
 /// Pooled target-dir policy and conservative stale reaper.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(default)]
 pub struct PooledTargetConfig {
     /// Whether per-key pooled target dirs are used for remote builds.
@@ -468,7 +479,8 @@ impl Default for PooledTargetConfig {
 /// The freshness model itself ([`crate::telemetry_freshness`]) is adaptive and
 /// pure; this knob is the base maximum age the recovery path treats as "fresh"
 /// when it cannot derive a tighter, observer-aware tolerance.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(default)]
 pub struct TelemetryFreshnessConfig {
     /// Maximum telemetry age that still counts as fresh (seconds).
@@ -486,7 +498,8 @@ impl Default for TelemetryFreshnessConfig {
 // ── Log retention ────────────────────────────────────────────────────────────
 
 /// Daemon log rotation/retention policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(default)]
 pub struct LogRetentionConfig {
     /// Rotate an active log once it exceeds this many bytes.
@@ -513,7 +526,8 @@ impl Default for LogRetentionConfig {
 // ── Disk pressure ────────────────────────────────────────────────────────────
 
 /// Disk-pressure classification thresholds.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(default)]
 pub struct DiskPressureConfig {
     /// Available-percent at/below which pressure is `Warning`.
@@ -540,7 +554,8 @@ impl Default for DiskPressureConfig {
 // ── Real-fleet smoke/soak ────────────────────────────────────────────────────
 
 /// Real-fleet smoke and soak validation defaults.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(default)]
 pub struct SmokeConfig {
     /// Iteration count for the soak workload.
@@ -562,7 +577,8 @@ impl Default for SmokeConfig {
 
 /// The complete remediation config schema: one section per subsystem plus the
 /// top-level failure-mode policy.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(default)]
 pub struct RemediationConfig {
     /// Failure-mode policy (fail-open hook/exec, fail-closed proof mode).
@@ -775,7 +791,7 @@ impl RemediationConfig {
             // The value is embedded in remote shell commands (sweep/enumerate)
             // and in CARGO_TARGET_DIR, so hold it to the same shape as every
             // other reap base: absolute, no traversal, at least two levels.
-            if !crate::stale_target_reap::is_safe_reap_base(store_base) {
+            if !crate::path_topology::is_safe_reap_base(store_base) {
                 issues.push(RemediationIssue::error(
                     "remediation.pooled_target.store_base",
                     format!(
@@ -798,7 +814,7 @@ impl RemediationConfig {
                 root,
                 &mut issues,
             );
-            if !crate::stale_target_reap::is_safe_gc_base(root) {
+            if !crate::path_topology::is_safe_gc_base(root) {
                 issues.push(RemediationIssue::error(
                     "remediation.pooled_target.gc_extra_roots",
                     format!(
@@ -901,6 +917,7 @@ impl RemediationConfig {
     ///
     /// This is the "machine-readable schema" half of the documented-defaults
     /// acceptance criterion; [`RemediationConfig::human_help`] is the human half.
+    #[cfg(feature = "schema")]
     #[must_use]
     pub fn schema_json() -> serde_json::Value {
         serde_json::to_value(
@@ -1053,6 +1070,7 @@ fn check_managed_path(field: &str, path: &str, issues: &mut Vec<RemediationIssue
 // config; drift-guard tests assert each conversion of the *default* config
 // reproduces the runtime struct's own `::default()`.
 
+#[cfg(feature = "full")]
 impl From<&TemporaryBypassConfig> for crate::bypass_record::BypassBackoff {
     fn from(cfg: &TemporaryBypassConfig) -> Self {
         Self {
@@ -1063,6 +1081,7 @@ impl From<&TemporaryBypassConfig> for crate::bypass_record::BypassBackoff {
     }
 }
 
+#[cfg(feature = "full")]
 impl From<&AutoRejoinConfig> for crate::bypass_record::AutoRejoinCriteria {
     fn from(cfg: &AutoRejoinConfig) -> Self {
         Self {
@@ -1072,6 +1091,7 @@ impl From<&AutoRejoinConfig> for crate::bypass_record::AutoRejoinCriteria {
     }
 }
 
+#[cfg(feature = "full")]
 impl From<&IncidentLedgerPolicy> for IncidentLedgerConfig {
     fn from(cfg: &IncidentLedgerPolicy) -> Self {
         Self {
@@ -1091,6 +1111,7 @@ impl From<&IncidentLedgerPolicy> for IncidentLedgerConfig {
     }
 }
 
+#[cfg(feature = "full")]
 impl From<&LogRetentionConfig> for crate::log_retention::LogRetentionPolicy {
     fn from(cfg: &LogRetentionConfig) -> Self {
         Self {
@@ -1102,6 +1123,7 @@ impl From<&LogRetentionConfig> for crate::log_retention::LogRetentionPolicy {
     }
 }
 
+#[cfg(feature = "full")]
 impl From<&DiskPressureConfig> for crate::disk_pressure_report::PressureThresholds {
     fn from(cfg: &DiskPressureConfig) -> Self {
         Self {
@@ -1113,7 +1135,7 @@ impl From<&DiskPressureConfig> for crate::disk_pressure_report::PressureThreshol
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "full"))]
 mod tests {
     use super::*;
     use crate::bypass_record::{AutoRejoinCriteria, BypassBackoff};

@@ -19,7 +19,9 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "schema")]
 use schemars::generate::SchemaSettings;
+#[cfg(feature = "schema")]
 use schemars::{JsonSchema, Schema};
 use serde::{Deserialize, Serialize};
 
@@ -27,7 +29,8 @@ use crate::incident::IncidentReasonCode;
 use crate::schema_versions::{SchemaComponent, current_version};
 
 /// A source file's identity by hash (never its contents).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct SourceFingerprint {
     /// Path relative to the project root.
     pub path: String,
@@ -36,7 +39,8 @@ pub struct SourceFingerprint {
 }
 
 /// How to treat source that changed since the intent was recorded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum StaleSourcePolicy {
     /// Replay only if the source is byte-identical (fingerprints match).
@@ -48,7 +52,8 @@ pub enum StaleSourcePolicy {
 }
 
 /// Constraints that must hold for a stored intent to be replayed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct ReplayConstraints {
     /// Replay only at the same repo revision.
     #[serde(default)]
@@ -62,7 +67,8 @@ pub struct ReplayConstraints {
 }
 
 /// A durable record of a denied proof attempt.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct ProofIntent {
     /// Schema version (`SchemaComponent::ProofIntent`).
     pub schema_version: String,
@@ -97,7 +103,7 @@ pub struct ProofIntent {
     pub requested_profile: Option<String>,
     /// Why the proof was denied (stable incident reason vocabulary).
     /// Serializes as its `RCH-Innn` string; described to schemars as a string.
-    #[schemars(with = "String")]
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub denial_reason: IncidentReasonCode,
     /// Constraints for a future replay.
     pub replay_constraints: ReplayConstraints,
@@ -182,6 +188,7 @@ pub fn proof_intent_schema_version() -> &'static str {
 }
 
 /// Export the JSON Schema for [`ProofIntent`].
+#[cfg(feature = "schema")]
 #[must_use]
 pub fn proof_intent_schema() -> Schema {
     SchemaSettings::draft07()
