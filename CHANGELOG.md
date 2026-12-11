@@ -32,13 +32,18 @@ Repository: <https://github.com/Dicklesworthstone/remote_compilation_helper>
 
 ## 2.1.42 — 2026-12-11
 
-Mac workers could not run a disk-supervised build. One process in the `?` state anywhere on the host failed the guardian's
-process census before the payload started, and a build that did start failed after its payload succeeded, because the
-guardian treated the scoped launch's own watchdog as a background writer it cannot stop on macOS. This release fixes
-both, stops worker selection from paying SSH round trips one by one, fixes a clean-overlay delivery refusal under
-Cargo's new build-dir layout, and ships the GC, admission and status fixes that landed after 2.1.41 was gated.
+`rch-wkr` failed disk-supervised builds on Mac workers in two ways. One process in the `?` state anywhere on the host
+failed the guardian's process census before the payload started, and a build that did start failed after its payload
+succeeded, because the guardian treated the scoped launch's own watchdog as a background writer it cannot stop on macOS.
+This release fixes both in `rch-wkr`; two dispatcher-side fixes Mac workers also need are on `main` but not in this
+release (see Known issues). It also stops worker selection from paying SSH round trips one by one, fixes a clean-overlay
+delivery refusal under Cargo's new build-dir layout, and ships the GC, admission and status fixes that landed after
+2.1.41 was gated.
 
-- **Mac workers run disk-supervised builds again** (`bd-73pj1`, `bd-jp071`).
+(This section was corrected on `main` after the `v2.1.42` tag: the tagged text said Mac workers run disk-supervised
+builds again, which needs the dispatcher-side fixes listed under Known issues as well.)
+
+- **`rch-wkr` no longer fails Mac builds on a `?` process or on the launch watchdog** (`bd-73pj1`, `bd-jp071`).
   - macOS `ps` prints `?` as the first state character for a process that is still forking or already exiting (`?E`).
     Both Darwin process censuses, the disk guardian's and source control's, rejected the whole census on such a line,
     so one such process anywhere on a Mac worker failed every disk-supervised build with `monitor_unavailable`
@@ -95,9 +100,17 @@ fixes take effect when the Mac worker runs the 2.1.42 `rch-wkr`, the selection f
 2.1.42, and the delivery and status fixes when the client is 2.1.42. On non-root workers, rebuild the optional setcap
 census reader from this release.
 
-**Known issues:** Windows workers still refuse every build (`bd-wlkkr`). No Darwin worker is currently admissible in
-this fleet (mac-mini-old is at critical disk pressure; mac-mini-max's `/data` dangles, `bd-226ed`), so the Mac worker
-fixes are proven against mac-studio's own processes, not yet by a fleet build.
+**Known issues:**
+- Mac workers need two more fixes that are on `main` but not in this release
+  ([`39c076bf`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/39c076bf7c6a79415f545f46b70cfca1991a2f89)):
+  the dispatcher's shell-side group census (`rch_group_state`) also rejects a `?` state, and the supervisor's first
+  observation of its setup child can race the child's `setsid()`. Until a release carries them, a Mac worker with a
+  lingering `?` process still cannot confirm that a build or probe completed (mac-mini-old: 0/3 probes before both
+  fixes, 20/20 after).
+- No Darwin worker is currently admissible in this fleet (mac-mini-old is at critical disk pressure; mac-mini-max's
+  `/data` dangles, `bd-226ed`), so the `rch-wkr` Mac fixes are proven against mac-studio's own processes, not yet by a
+  fleet build.
+- Windows workers still refuse every build (`bd-wlkkr`).
 
 Scope window: `v2.1.41..v2.1.42`.
 
