@@ -20,10 +20,11 @@ use crate::admission::{
 use crate::disk_pressure::{
     DiskHeadroomAdmission, DiskHeadroomAvailability, DiskHeadroomRejection, PressureState,
 };
+#[cfg(test)]
+use crate::metrics::selection_reason_label;
 use crate::metrics::{
     self,
     latency::{DecisionTimer, DecisionType},
-    selection_reason_label,
 };
 use crate::ui::workers::{debug_routing_enabled, log_routing_decision};
 use crate::workers::{
@@ -4574,13 +4575,10 @@ fn record_selection_metrics(reason: &SelectionReason, duration: Duration) {
     record_no_worker_outcome(got_worker);
     if !got_worker {
         metrics::inc_local_fallback_for_selection(reason);
-        // Remediation observability (bead 14.5): a non-success selection means
-        // the command falls back to local — record the admission decision by
-        // its normalized reason so dashboards can track fallback pressure.
-        rch_telemetry::remediation::record_admission(
-            rch_telemetry::remediation::AdmissionDecision::Local,
-            selection_reason_label(reason),
-        );
+        // Authoritative `rch_remediation_admission_total` accounting (Remote,
+        // Queued, Refused, Local) lives in `api::handle_select_worker_request`
+        // so retries, non-owning previews, and queued poll rounds do not
+        // double-count or omit non-local outcomes (bd-vw8ld).
         if matches!(reason, SelectionReason::SelectionError(_)) {
             metrics::inc_reliability_error("selection", "selection_error");
         }
