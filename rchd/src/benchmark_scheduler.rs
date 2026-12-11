@@ -1380,13 +1380,22 @@ fn benchmark_ssh_command(
     // skips `timeout` there: depending on which `sh` the session resolves,
     // `timeout` can be System32's pause utility, which rejects `-k 10 N`.
     let script = if rch_common::types::declared_os(&worker.tags).as_deref() == Some("windows") {
-        "~/.local/bin/rch-wkr benchmark --json".to_string()
+        windows_benchmark_script()
     } else {
         remote_benchmark_script(timeout.as_secs().max(1))
     };
     let remote = rch_common::ssh::remote_shell_command(worker, &script);
     cmd.arg(remote.command);
     (cmd, remote.stdin_script)
+}
+
+/// The Windows worker benchmark script, resolving `rch-wkr` / `rch-wkr.exe`
+/// through the shared [`rch_common::wkr_locate::WKR_LOCATE_SHELL`] order.
+fn windows_benchmark_script() -> String {
+    format!(
+        "{}\nrch_wkr_locate || {{ printf '%s\\n' 'RCH_WKR_MISSING: rch-wkr not found' >&2; exit 127; }}\nexec \"$RCH_WKR\" benchmark --json",
+        rch_common::wkr_locate::WKR_LOCATE_SHELL
+    )
 }
 
 /// The worker-side benchmark command, bounded on the worker itself.
@@ -1398,9 +1407,10 @@ fn benchmark_ssh_command(
 /// and falls back to the unbounded call elsewhere (e.g. macOS without coreutils).
 fn remote_benchmark_script(timeout_secs: u64) -> String {
     format!(
-        "if command -v timeout >/dev/null 2>&1; then \
-exec timeout -k 10 {timeout_secs} ~/.local/bin/rch-wkr benchmark --json; \
-else exec ~/.local/bin/rch-wkr benchmark --json; fi"
+        "{}\nrch_wkr_locate || {{ printf '%s\\n' 'RCH_WKR_MISSING: rch-wkr not found' >&2; exit 127; }}\nif command -v timeout >/dev/null 2>&1; then \
+exec timeout -k 10 {timeout_secs} \"$RCH_WKR\" benchmark --json; \
+else exec \"$RCH_WKR\" benchmark --json; fi",
+        rch_common::wkr_locate::WKR_LOCATE_SHELL
     )
 }
 
@@ -1955,21 +1965,18 @@ mod tests {
                     argv.last().copied(),
                     Some(std::ffi::OsStr::new(&remote_benchmark_script(300)))
                 );
-                assert!(
-                    remote_benchmark_script(300)
-                        .contains("timeout -k 10 300 ~/.local/bin/rch-wkr benchmark --json")
-                );
+                let script = remote_benchmark_script(300);
+                assert!(script.contains(rch_common::wkr_locate::WKR_LOCATE_SHELL));
+                assert!(script.contains("rch_wkr_locate"));
+                assert!(script.contains("timeout -k 10 300 \"$RCH_WKR\" benchmark --json"));
                 assert!(input.is_none());
             } else {
                 assert_eq!(argv.last().copied(), Some(std::ffi::OsStr::new("sh -s")));
-                assert!(
-                    input
-                        .as_deref()
-                        .unwrap()
-                        .contains("rch-wkr benchmark --json")
-                );
+                let script = input.as_deref().unwrap();
+                assert!(script.contains("rch_wkr_locate"));
+                assert!(script.contains("\"$RCH_WKR\" benchmark --json"));
                 // Windows keeps the plain call: `timeout` may be System32's.
-                assert!(!input.as_deref().unwrap().contains("timeout"));
+                assert!(!script.contains("timeout"));
                 assert!(
                     argv.iter()
                         .all(|arg| !arg.to_string_lossy().contains("rch-wkr"))
@@ -2073,7 +2080,8 @@ mod tests {
             shell
                 .arg("-c")
                 .arg(ssh.as_std().get_args().last().unwrap())
-                .env("HOME", home.path());
+                .env("HOME", home.path())
+                .env("RCH_WKR_BIN", &worker_program);
             let (score, _) = execute_benchmark_process(shell, input, Duration::from_secs(5))
                 .await
                 .unwrap();
@@ -2106,6 +2114,7 @@ mod tests {
             .arg("-c")
             .arg(remote_benchmark_script(1))
             .env("HOME", home.path())
+            .env("RCH_WKR_BIN", &worker_program)
             .stdin(std::process::Stdio::null())
             .status()
             .unwrap();
@@ -2115,6 +2124,63 @@ mod tests {
             "worker-side deadline did not fire: {:?}",
             start.elapsed()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_remote_benchmark_script_uses_wkr_locate_shell() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let unix_script = remote_benchmark_script(60);
+        let win_script = windows_benchmark_script();
+        for script in [&unix_script, &win_script] {
+            assert!(script.contains(rch_common::wkr_locate::WKR_LOCATE_SHELL));
+            assert!(script.contains("rch_wkr_locate"));
+            assert!(script.contains("RCH_WKR_MISSING"));
+            assert!(
+                !script.contains("~/.local/bin/rch-wkr"),
+                "benchmark script must locate rch-wkr via WKR_LOCATE_SHELL, not hardcode ~/.local/bin/rch-wkr"
+            );
+        }
+
+        // Missing RCH_WKR_BIN refuses with exit 127 + marker instead of falling back.
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing-rch-wkr");
+        let missing_output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&unix_script)
+            .env("HOME", dir.path())
+            .env("RCH_WKR_BIN", &missing)
+            .output()
+            .unwrap();
+        assert_eq!(missing_output.status.code(), Some(127));
+        assert!(
+            String::from_utf8_lossy(&missing_output.stderr).contains("RCH_WKR_MISSING"),
+            "stderr={}",
+            String::from_utf8_lossy(&missing_output.stderr)
+        );
+
+        // Custom executable path outside ~/.local/bin resolves via WKR_LOCATE_SHELL.
+        let custom = dir.path().join("custom-wkr");
+        std::fs::write(
+            &custom,
+            "#!/bin/sh\nprintf '%s\\n' '{\"score\":55.0,\"components\":{\"cpu\":55,\"memory\":55,\"disk\":55,\"network\":55,\"compilation\":55}}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&custom, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ok_output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&unix_script)
+            .env("HOME", dir.path())
+            .env("RCH_WKR_BIN", &custom)
+            .output()
+            .unwrap();
+        assert!(
+            ok_output.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&ok_output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&ok_output.stdout).contains("\"score\":55.0"));
     }
 
     #[cfg(unix)]

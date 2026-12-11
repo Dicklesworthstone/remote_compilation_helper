@@ -477,9 +477,10 @@ pub fn observe_build_duration(location: &str, duration_secs: f64) {
         .observe(duration_secs);
 }
 
-/// Set build queue depth.
+/// Set build queue depth on both the daemon and remediation Prometheus gauges.
 pub fn set_build_queue_depth(depth: usize) {
     BUILD_QUEUE_DEPTH.set(depth as f64);
+    rch_telemetry::remediation::set_queue_depth(depth);
 }
 
 // ============================================================================
@@ -1057,5 +1058,75 @@ mod tests {
         let before = counted();
         inc_local_fallback_queue_timeout();
         assert!(counted() >= before + 1.0);
+    }
+
+    #[test]
+    fn selection_reason_labels_never_collapse_to_other_in_remediation_metrics() {
+        let _guard = test_guard!();
+        let all_reasons = [
+            SelectionReason::Success,
+            SelectionReason::NoWorkersConfigured,
+            SelectionReason::AllWorkersUnreachable,
+            SelectionReason::AllCircuitsOpen,
+            SelectionReason::AllWorkersBusy,
+            SelectionReason::NoWorkersPassedHealth,
+            SelectionReason::AllWorkersFailedPreflight,
+            SelectionReason::SourceTopologyIncompatible,
+            SelectionReason::AllWorkersFailedConvergence,
+            SelectionReason::NoAdmissibleWorkers("disk_headroom".to_string()),
+            SelectionReason::NoMatchingWorkers,
+            SelectionReason::NoWorkersWithRuntime("rust".to_string()),
+            SelectionReason::SelectionError("boom".to_string()),
+            SelectionReason::AffinityPinned,
+            SelectionReason::AffinityFallback,
+        ];
+
+        for reason in &all_reasons {
+            // Exhaustive match ensures any future SelectionReason variant must be
+            // added to this list and verified against FALLBACK_REASON_LABELS.
+            match reason {
+                SelectionReason::Success
+                | SelectionReason::NoWorkersConfigured
+                | SelectionReason::AllWorkersUnreachable
+                | SelectionReason::AllCircuitsOpen
+                | SelectionReason::AllWorkersBusy
+                | SelectionReason::NoWorkersPassedHealth
+                | SelectionReason::AllWorkersFailedPreflight
+                | SelectionReason::SourceTopologyIncompatible
+                | SelectionReason::AllWorkersFailedConvergence
+                | SelectionReason::NoAdmissibleWorkers(_)
+                | SelectionReason::NoMatchingWorkers
+                | SelectionReason::NoWorkersWithRuntime(_)
+                | SelectionReason::SelectionError(_)
+                | SelectionReason::AffinityPinned
+                | SelectionReason::AffinityFallback => {}
+            }
+
+            let label = selection_reason_label(reason);
+            assert!(
+                rch_telemetry::remediation::FALLBACK_REASON_LABELS.contains(&label),
+                "selection_reason_label({reason:?}) = {label:?} missing from FALLBACK_REASON_LABELS"
+            );
+            assert_eq!(
+                rch_telemetry::remediation::normalize_fallback_reason(label),
+                label,
+                "selection_reason_label({reason:?}) = {label:?} collapsed during normalization"
+            );
+            assert_ne!(label, "other");
+        }
+    }
+
+    #[test]
+    fn set_build_queue_depth_keeps_remediation_queue_depth_in_sync() {
+        let _guard = test_guard!();
+        let remediation = rch_telemetry::remediation::init_global(
+            rch_telemetry::remediation::RemediationMetrics::new().unwrap(),
+        );
+
+        for depth in [0usize, 1, 4, 2, 0] {
+            set_build_queue_depth(depth);
+            assert_eq!(BUILD_QUEUE_DEPTH.get(), depth as f64);
+            assert_eq!(remediation.queue_depth(), depth as f64);
+        }
     }
 }

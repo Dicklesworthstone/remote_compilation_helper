@@ -932,6 +932,12 @@ impl RemediationMetrics {
         self.queue_depth.set(depth as f64);
     }
 
+    /// Current capacity-queue depth gauge value.
+    #[must_use]
+    pub fn queue_depth(&self) -> f64 {
+        self.queue_depth.get()
+    }
+
     /// Observe how long a placement waited in the queue.
     pub fn observe_queue_wait(&self, seconds: f64) {
         self.queue_wait_seconds.observe(sanitize_seconds(seconds));

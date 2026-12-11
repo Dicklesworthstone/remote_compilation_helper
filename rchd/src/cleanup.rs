@@ -91,7 +91,7 @@ impl RecoveredQueueCleanup {
         }
         if changed {
             context.history.update_queue_estimates();
-            rch_telemetry::remediation::set_queue_depth(context.history.queue_depth());
+            crate::metrics::set_build_queue_depth(context.history.queue_depth());
         }
     }
 }

@@ -20,13 +20,11 @@ use rch_common::{
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
-use tokio::fs::OpenOptions as AsyncOpenOptions;
-use tokio::io::AsyncWriteExt;
 use tracing::{debug, warn};
 
 #[derive(Serialize, Deserialize)]
@@ -287,6 +285,10 @@ pub(crate) fn observable_test_process_id() -> u32 {
 }
 /// Default maximum number of builds to retain.
 const DEFAULT_CAPACITY: usize = 100;
+/// Compact `history.jsonl` when its on-disk size exceeds 4 MiB.
+const HISTORY_COMPACT_MAX_BYTES: u64 = 4 * 1024 * 1024;
+/// Monotonic sequence for unique compaction temp file names.
+static COMPACT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the recorded command completed successfully.
 ///
@@ -528,6 +530,16 @@ pub struct BuildHistory {
     next_waiter_claim: AtomicU64,
     /// Persistence path (optional).
     persistence_path: Option<PathBuf>,
+    /// Serializes JSONL appends with atomic compaction renames.
+    history_io_lock: Arc<Mutex<()>>,
+    /// Monotonic sequence assigned to each recorded build under `records`.
+    next_record_seq: AtomicU64,
+    /// Highest sequence reflected in `records`.
+    latest_record_seq: AtomicU64,
+    /// Highest sequence durably included in the latest compacted `history.jsonl`.
+    compacted_through_seq: Arc<AtomicU64>,
+    /// Count of JSONL records appended (or inherited on load) since last compaction.
+    appends_since_compaction: AtomicUsize,
     /// Terminal receipts share the atomic ownership commit, not the JSONL log.
     terminal: RwLock<HashMap<u64, TerminalOwnership>>,
     /// Never evict an intent while a delayed same-identity admission can arrive.
@@ -575,6 +587,11 @@ impl BuildHistory {
             next_queue_id: AtomicU64::new(QUEUE_ID_NAMESPACE | initial_id),
             next_waiter_claim: AtomicU64::new(1),
             persistence_path: None,
+            history_io_lock: Arc::new(Mutex::new(())),
+            next_record_seq: AtomicU64::new(0),
+            latest_record_seq: AtomicU64::new(0),
+            compacted_through_seq: Arc::new(AtomicU64::new(0)),
+            appends_since_compaction: AtomicUsize::new(0),
             terminal: RwLock::new(HashMap::new()),
             cancelled_wrappers: RwLock::new(HashSet::new()),
             heartbeat_persisted: Mutex::new(HashMap::new()),
@@ -643,7 +660,7 @@ impl BuildHistory {
             .map(|path| (path.clone(), record.clone()));
 
         // Update memory state under lock
-        {
+        let seq = {
             let mut records = self.records.write().unwrap_or_else(|e| e.into_inner());
 
             // Evict oldest if at capacity
@@ -652,12 +669,22 @@ impl BuildHistory {
             }
 
             records.push_back(record);
-        }
+            let seq = self.next_record_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            self.latest_record_seq.store(seq, Ordering::Release);
+            self.appends_since_compaction
+                .fetch_add(1, Ordering::Relaxed);
+            seq
+        };
 
-        // Persist asynchronously (fire and forget or awaitable)
+        // Persist asynchronously on the blocking pool so appends serialize cleanly
+        // with atomic compaction without stalling Tokio worker threads.
         if let Some((path, record)) = persistence_task {
-            Some(tokio::spawn(async move {
-                if let Err(e) = Self::persist_record_async(&path, &record).await {
+            let io_lock = Arc::clone(&self.history_io_lock);
+            let compacted_through_seq = Arc::clone(&self.compacted_through_seq);
+            Some(tokio::task::spawn_blocking(move || {
+                if let Err(e) =
+                    Self::persist_record_sync(&path, &record, seq, &io_lock, &compacted_through_seq)
+                {
                     warn!("Failed to persist build record: {}", e);
                 }
             }))
@@ -1082,6 +1109,78 @@ impl BuildHistory {
     pub(crate) fn reserved_disk_headroom_gib(&self, worker_id: &str) -> u64 {
         let active = self.active.read().unwrap_or_else(|e| e.into_inner());
         reserved_disk_headroom(&active, worker_id)
+    }
+
+    /// Snapshot effective disk reservations (in GiB) held by active remote builds
+    /// on a specific worker, combining authoritative `disk_headroom_gib` (and
+    /// recovered-build priors) with any larger pending learned footprint.
+    pub(crate) fn active_disk_reservations_for_worker(
+        &self,
+        worker_id: &str,
+    ) -> Vec<(u64, f64, String)> {
+        self.active_disk_reservations_filtered(Some(worker_id))
+            .into_iter()
+            .map(|(build_id, _worker_id, reserved_gb, project_id)| {
+                (build_id, reserved_gb, project_id)
+            })
+            .collect()
+    }
+
+    /// Snapshot effective disk reservations (in GiB) held by active remote builds
+    /// across all workers: `(build_id, worker_id, reserved_gb, project_id)`.
+    pub(crate) fn active_disk_reservations(&self) -> Vec<(u64, String, f64, String)> {
+        self.active_disk_reservations_filtered(None)
+    }
+
+    fn active_disk_reservations_filtered(
+        &self,
+        worker_filter: Option<&str>,
+    ) -> Vec<(u64, String, f64, String)> {
+        let active_rows: Vec<(u64, String, String, String, f64, f64)> = self
+            .active
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|state| {
+                state.location == BuildLocation::Remote
+                    && worker_filter.is_none_or(|worker_id| state.worker_id == worker_id)
+            })
+            .map(|state| {
+                let authoritative = active_disk_reservation_gib(state) as f64;
+                let grown = match (state.disk_free_start_gib, state.disk_free_min_gib) {
+                    (Some(start), Some(min)) => start.saturating_sub(min) as f64,
+                    _ => 0.0,
+                };
+                (
+                    state.id,
+                    state.worker_id.clone(),
+                    state.project_id.clone(),
+                    state.command.clone(),
+                    authoritative,
+                    grown,
+                )
+            })
+            .collect();
+
+        if active_rows.is_empty() {
+            return Vec::new();
+        }
+
+        let now = Utc::now().timestamp();
+        let book = self.footprints.lock().unwrap_or_else(|e| e.into_inner());
+        active_rows
+            .into_iter()
+            .filter_map(
+                |(build_id, worker_id, project_id, command, authoritative, grown)| {
+                    let pending =
+                        Self::learned_footprint_from_book(&book, &project_id, &command, now)
+                            .map(|footprint| (footprint - grown).max(0.0))
+                            .unwrap_or(0.0);
+                    let reserved_gb = authoritative.max(pending);
+                    (reserved_gb > 0.0).then_some((build_id, worker_id, reserved_gb, project_id))
+                },
+            )
+            .collect()
     }
 
     /// Feed one worker build-disk probe into every remote build running there.
@@ -2780,6 +2879,7 @@ impl BuildHistory {
 
         let mut records = VecDeque::with_capacity(capacity);
         let mut max_id = 0u64;
+        let mut lines_on_disk = 0usize;
 
         // Split on raw bytes: `lines()` turns one invalid UTF-8 sequence (a
         // short append cut through a multi-byte char on disk-full or crash)
@@ -2794,6 +2894,7 @@ impl BuildHistory {
             if line.trim_ascii().is_empty() {
                 continue;
             }
+            lines_on_disk = lines_on_disk.saturating_add(1);
 
             match serde_json::from_slice::<BuildRecord>(&line) {
                 Ok(record) => {
@@ -3096,6 +3197,7 @@ impl BuildHistory {
             .collect();
         prune_terminal_receipts(&mut terminal, Utc::now(), &queue_predecessors);
 
+        let excess_on_disk = lines_on_disk.saturating_sub(records.len());
         let history = Self {
             records: RwLock::new(records),
             active: RwLock::new(active),
@@ -3112,6 +3214,11 @@ impl BuildHistory {
             next_queue_id: AtomicU64::new(next_queue_id),
             next_waiter_claim: AtomicU64::new(1),
             persistence_path: Some(path.to_path_buf()),
+            history_io_lock: Arc::new(Mutex::new(())),
+            next_record_seq: AtomicU64::new(0),
+            latest_record_seq: AtomicU64::new(0),
+            compacted_through_seq: Arc::new(AtomicU64::new(0)),
+            appends_since_compaction: AtomicUsize::new(excess_on_disk),
             terminal: RwLock::new(terminal),
             cancelled_wrappers: RwLock::new(cancelled_wrappers),
             heartbeat_persisted: Mutex::new(HashMap::new()),
@@ -3137,52 +3244,136 @@ impl BuildHistory {
         Ok(history)
     }
 
-    /// Persist a single record to the JSONL file (append mode).
-    ///
-    /// Each completed build spawns its own task that calls this function,
-    /// so multiple concurrent writers are normal. We rely on POSIX
-    /// `O_APPEND` to serialize writes at the end of the file — but that
-    /// guarantee only holds for a single `write()` syscall. The previous
-    /// implementation split the record into two writes (JSON bytes, then
-    /// `\n`) and two racing writers could produce
-    /// `{record_a}{record_b}\n\n` instead of `{record_a}\n{record_b}\n`,
-    /// corrupting the JSONL stream and breaking history recovery on
-    /// daemon restart. Assemble the whole line in one buffer so a single
-    /// `write_all` (which for <PIPE_BUF-sized payloads is a single
-    /// syscall on Linux) keeps each line intact under concurrent append.
-    async fn persist_record_async(path: &Path, record: &BuildRecord) -> std::io::Result<()> {
-        let mut file = AsyncOpenOptions::new()
+    /// Persist a single record to the JSONL file (append mode), serialized
+    /// against atomic [`Self::compact`] renames so no write lands on an
+    /// unlinked inode or duplicates a record already included in a snapshot.
+    fn persist_record_sync(
+        path: &Path,
+        record: &BuildRecord,
+        seq: u64,
+        io_lock: &Mutex<()>,
+        compacted_through_seq: &AtomicU64,
+    ) -> std::io::Result<()> {
+        let _io_guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if seq <= compacted_through_seq.load(Ordering::Acquire) {
+            return Ok(());
+        }
+
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let mut file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(path)
-            .await?;
+            .open(path)?;
 
         let mut line = serde_json::to_vec(record)?;
         line.push(b'\n');
-        file.write_all(&line).await?;
-        file.flush().await?;
+        file.write_all(&line)?;
+        file.flush()?;
         Ok(())
     }
 
-    /// Compact the persistence file to only contain current records.
-    #[allow(dead_code)] // May be used for maintenance operations
+    fn compaction_append_threshold(&self) -> usize {
+        self.capacity.saturating_mul(2).max(200)
+    }
+
+    /// Return `true` when the on-disk `history.jsonl` has accumulated enough
+    /// appended lines or bytes to warrant atomic compaction.
+    pub fn needs_compaction(&self) -> bool {
+        let Some(ref path) = self.persistence_path else {
+            return false;
+        };
+        if self.appends_since_compaction.load(Ordering::Relaxed)
+            >= self.compaction_append_threshold()
+        {
+            return true;
+        }
+        std::fs::metadata(path).is_ok_and(|meta| meta.len() > HISTORY_COMPACT_MAX_BYTES)
+    }
+
+    /// Compact `history.jsonl` if [`Self::needs_compaction`] reports excess growth.
+    pub fn compact_if_needed(&self) -> std::io::Result<bool> {
+        if !self.needs_compaction() {
+            return Ok(false);
+        }
+        self.compact()?;
+        Ok(true)
+    }
+
+    /// Compact the persistence file atomically to contain only the current
+    /// bounded ring-buffer records (unique temp file + `fsync` + atomic rename).
     pub fn compact(&self) -> std::io::Result<()> {
+        struct TempFileCleanup(Option<PathBuf>);
+        impl Drop for TempFileCleanup {
+            fn drop(&mut self) {
+                if let Some(path) = self.0.take() {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+
         let Some(ref path) = self.persistence_path else {
             return Ok(());
         };
 
-        let records = self.records.read().unwrap_or_else(|e| e.into_inner());
-        let temp_path = path.with_extension("tmp");
+        let _io_guard = self
+            .history_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (snapshot, snapshot_seq) = {
+            let records = self.records.read().unwrap_or_else(|e| e.into_inner());
+            (
+                records.iter().cloned().collect::<Vec<_>>(),
+                self.latest_record_seq.load(Ordering::Acquire),
+            )
+        };
+
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        std::fs::create_dir_all(parent)?;
+
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("history.jsonl");
+        let seq = COMPACT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp_path = parent.join(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
+        let mut cleanup = TempFileCleanup(Some(temp_path.clone()));
 
         {
-            let mut file = File::create(&temp_path)?;
-            for record in records.iter() {
-                writeln!(file, "{}", serde_json::to_string(record)?)?;
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp_path)?;
+            let mut writer = BufWriter::new(file);
+            for record in &snapshot {
+                serde_json::to_writer(&mut writer, record)?;
+                writer.write_all(b"\n")?;
             }
+            let file = writer.into_inner().map_err(|e| e.into_error())?;
+            file.sync_all()?;
         }
 
-        std::fs::rename(temp_path, path)?;
-        debug!("Compacted history file: {:?}", path);
+        std::fs::rename(&temp_path, path)?;
+        cleanup.0 = None;
+
+        #[cfg(unix)]
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+
+        self.compacted_through_seq
+            .store(snapshot_seq, Ordering::Release);
+        self.appends_since_compaction.store(0, Ordering::Relaxed);
+        debug!(
+            records = snapshot.len(),
+            path = ?path,
+            "Atomically compacted history file"
+        );
 
         Ok(())
     }
@@ -9520,6 +9711,81 @@ mod tests {
         // Verify file only has 2 records
         let loaded = BuildHistory::load_from_file(&path, 10).unwrap();
         assert_eq!(loaded.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_compaction_bounds_15000_records_atomically_preserving_newest() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("history.jsonl");
+        let capacity = 500usize;
+        let seeded_total = 15_000u64;
+
+        // Seed 15,000 appended records on disk simulating an uncompacted daemon log.
+        {
+            let file = File::create(&path).unwrap();
+            let mut writer = BufWriter::new(file);
+            for id in 1..=seeded_total {
+                serde_json::to_writer(&mut writer, &make_build_record(id)).unwrap();
+                writer.write_all(b"\n").unwrap();
+            }
+            writer.flush().unwrap();
+        }
+
+        let history = BuildHistory::load_from_file(&path, capacity).unwrap();
+        assert_eq!(history.len(), capacity);
+        assert!(
+            history.needs_compaction(),
+            "loading 15,000 lines with capacity 500 must schedule compaction"
+        );
+
+        // Append 50 more records live while competing with compaction.
+        let mut handles = Vec::new();
+        for id in (seeded_total + 1)..=(seeded_total + 50) {
+            if let Some(handle) = history.record(make_build_record(id)) {
+                handles.push(handle);
+            }
+            if id == seeded_total + 25 {
+                assert!(history.compact_if_needed().unwrap());
+            }
+        }
+        for handle in handles {
+            handle.await.unwrap();
+        }
+
+        history.compact().unwrap();
+        assert!(!history.needs_compaction());
+
+        // Verify the on-disk file is bounded to exactly `capacity` records and
+        // preserves the newest 500 build IDs (14,551..=15,050) without duplicates.
+        let raw_lines: Vec<String> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(raw_lines.len(), capacity);
+
+        let loaded = BuildHistory::load_from_file(&path, 10_000).unwrap();
+        assert_eq!(loaded.len(), capacity);
+        let ids: Vec<u64> = loaded
+            .recent(capacity)
+            .into_iter()
+            .rev()
+            .map(|r| r.id)
+            .collect();
+        let expected_first = seeded_total + 50 - (capacity as u64) + 1;
+        let expected: Vec<u64> = (expected_first..=(seeded_total + 50)).collect();
+        assert_eq!(ids, expected);
+
+        // No temporary compaction artifacts may remain in the directory.
+        let leftover_temps: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            leftover_temps.is_empty(),
+            "leftover temp files after compaction: {leftover_temps:?}"
+        );
     }
 
     #[test]

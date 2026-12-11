@@ -1816,4 +1816,73 @@ mod tests {
         assert!(verdict.is_admitted());
         assert!((verdict.pressure_penalty() - 0.15).abs() < f64::EPSILON);
     }
+
+    #[tokio::test]
+    async fn admission_gate_rejects_overlapping_build_when_active_history_reserves_headroom() {
+        let _guard = test_guard!();
+        let history = Arc::new(BuildHistory::new(10));
+
+        // Seed a 32 GiB learned footprint so an active build holds pending footprint in BuildHistory.
+        let seeded = history.start_active_build(
+            "proj-heavy".to_string(),
+            "w1".to_string(),
+            "cargo test".to_string(),
+            100,
+            4,
+            BuildLocation::Remote,
+        );
+        history.record_test_remote_execution(&seeded);
+        let _ = history
+            .complete_durable(
+                seeded.id,
+                "w1",
+                None,
+                crate::history::BuildCompletion {
+                    exit_code: 0,
+                    duration_ms: Some(1_000),
+                    bytes_transferred: None,
+                    disk_peak_output_bytes: Some(32 * rch_common::BuildDiskBudget::GIB),
+                    disk_peak_growth_bytes: None,
+                    disk_observation: Some(crate::headroom::cold_footprint_observation(32)),
+                    timing: None,
+                    cancellation: None,
+                },
+            )
+            .unwrap();
+
+        let gate = make_gate(history.clone());
+        let worker = make_worker("w1", make_assessment(PressureState::Healthy, Some(38.0))).await;
+
+        // Baseline: with no active build, 38GB free has ample headroom and admits.
+        let baseline = gate.evaluate(&worker, "w1", "proj-next").await;
+        assert!(
+            baseline.is_admitted(),
+            "baseline should admit: {baseline:?}"
+        );
+
+        // Now start an active remote build holding >=32GB pending footprint in BuildHistory.
+        let active = history.start_active_build(
+            "proj-heavy".to_string(),
+            "w1".to_string(),
+            "cargo test".to_string(),
+            101,
+            4,
+            BuildLocation::Remote,
+        );
+        assert!(history.pending_footprint_gib("w1") >= 32.0);
+
+        // Effective free is <= 38 - 32 = 6GB; default required = 7.5 + 10 = 17.5GB;
+        // headroom_score = (6/17.5)/2 = 0.171 < min_headroom_score (0.2) -> reject!
+        let overlapping = gate.evaluate(&worker, "w1", "proj-next").await;
+        assert!(
+            matches!(
+                overlapping,
+                AdmissionVerdict::Reject { ref reason_code, .. }
+                if reason_code == "admission_insufficient_headroom"
+            ),
+            "overlapping build must be rejected due to active BuildHistory headroom reservation, got {overlapping:?}"
+        );
+
+        let _ = history.finish_active_build(active.id, 0, Some(500), None, None);
+    }
 }

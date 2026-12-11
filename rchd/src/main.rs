@@ -1852,8 +1852,9 @@ async fn async_main() -> Result<()> {
         }
     }));
 
-    // Start background cleanup for drained workers
+    // Start background cleanup for drained workers and periodic history compaction
     let cleanup_pool = worker_pool.clone();
+    let cleanup_history = context.history.clone();
     let mut cleanup_handle: Option<tokio::task::JoinHandle<()>> = Some(tokio::spawn(async move {
         // Check every minute
         let mut ticker = interval(Duration::from_secs(60));
@@ -1862,6 +1863,23 @@ async fn async_main() -> Result<()> {
             let pruned = cleanup_pool.prune_drained().await;
             if pruned > 0 {
                 info!("Background cleanup: pruned {} drained workers", pruned);
+            }
+            if cleanup_history.needs_compaction() {
+                let history_for_compact = Arc::clone(&cleanup_history);
+                match tokio::task::spawn_blocking(move || history_for_compact.compact_if_needed())
+                    .await
+                {
+                    Ok(Ok(true)) => {
+                        info!("Background cleanup: compacted build history log");
+                    }
+                    Ok(Ok(false)) => {}
+                    Ok(Err(error)) => {
+                        warn!(%error, "Background cleanup: failed to compact build history");
+                    }
+                    Err(error) => {
+                        warn!(%error, "Background cleanup: history compaction task panicked");
+                    }
+                }
             }
         }
     }));
