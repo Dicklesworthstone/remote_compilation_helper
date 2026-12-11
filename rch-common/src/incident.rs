@@ -20,6 +20,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "full")]
 use crate::errors::ErrorCode;
 use crate::schema_versions::{SchemaComponent, current_version};
 
@@ -150,6 +151,7 @@ impl IncidentReasonCode {
     /// Mapped AGENTS-style [`ErrorCode`] where the catalog already has a
     /// matching concept. `None` for policy/operational reasons (e.g. local
     /// fallback, proof refusal) that are incident-only by design.
+    #[cfg(feature = "full")]
     #[must_use]
     pub fn error_code(self) -> Option<ErrorCode> {
         Some(match self {

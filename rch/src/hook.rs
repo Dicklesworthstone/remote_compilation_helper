@@ -7283,7 +7283,11 @@ fn emit_first_run_message(worker: &SelectedWorker, remote_ms: u64, local_ms: Opt
 
 /// Process a hook request and return the output.
 async fn process_hook(input: HookInput) -> HookOutput {
-    rch_common::hook_decision::process_hook(input, load_config)
+    rch_common::hook_decision::process_hook_with_jobs_hint(
+        input,
+        crate::config::may_have_configured_job_rules,
+        load_config,
+    )
 }
 
 fn selection_cancelled_before_start(response: &SelectionResponse) -> bool {

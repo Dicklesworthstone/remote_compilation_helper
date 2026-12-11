@@ -10,6 +10,7 @@ use std::ops::Range;
 use crate::ssh_utils::is_valid_env_key;
 use crate::types::ColorMode;
 
+#[cfg(feature = "full")]
 mod worker_cache;
 
 /// Detected Rust toolchain information.
@@ -355,7 +356,11 @@ fn literal_shell_word(word: &str) -> Option<Cow<'_, str>> {
 /// after environment prefixes, preserving the original toolchain runner and
 /// Cargo executable selection. No preparation runs on the dispatcher.
 pub fn wrap_command_with_toolchain(command: &str, toolchain: Option<&ToolchainInfo>) -> String {
-    wrap_command_with_toolchain_policy(command, toolchain, worker_cache::enabled())
+    #[cfg(feature = "full")]
+    let worker_cache = worker_cache::enabled();
+    #[cfg(not(feature = "full"))]
+    let worker_cache = false;
+    wrap_command_with_toolchain_policy(command, toolchain, worker_cache)
 }
 
 fn wrap_command_with_toolchain_policy(
@@ -392,9 +397,15 @@ fn wrap_command_with_toolchain_policy(
     } else {
         Cow::Borrowed(command)
     };
+    #[cfg(feature = "full")]
     let cache_runner = worker_cache
         .then(|| worker_cache::runner_for(&command))
         .flatten();
+    #[cfg(not(feature = "full"))]
+    let cache_runner: Option<String> = {
+        let _ = worker_cache;
+        None
+    };
     if let Some(cache_runner) = cache_runner {
         let runner = match selected {
             Some(name) => format!(

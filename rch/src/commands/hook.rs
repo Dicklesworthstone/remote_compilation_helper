@@ -274,9 +274,14 @@ pub fn hook_uninstall(skip_confirm: bool, ctx: &OutputContext) -> Result<()> {
 
 /// Display hook installation status.
 pub fn hook_status(ctx: &OutputContext) -> Result<()> {
-    use crate::agent::{AgentKind, HookStatus, check_hook_status};
+    use crate::agent::{
+        AgentKind, HookStatus, check_hook_status, installed_hook_command, preferred_hook_command,
+    };
+    use rch_common::hooks::{hook_command_executable_kind, hook_command_needs_lean_upgrade};
 
     let style = ctx.theme();
+    let preferred_cmd = preferred_hook_command();
+    let preferred_kind = hook_command_executable_kind(&preferred_cmd);
 
     if !ctx.is_json() {
         println!("{}", style.format_header("Hook Status"));
@@ -294,6 +299,11 @@ pub fn hook_status(ctx: &OutputContext) -> Result<()> {
     let mut statuses = Vec::new();
     for kind in &supported_agents {
         let status = check_hook_status(*kind).unwrap_or(HookStatus::NotSupported);
+        let command = installed_hook_command(*kind);
+        let executable = command.as_deref().map(hook_command_executable_kind);
+        let upgrade_available = command
+            .as_deref()
+            .is_some_and(|cmd| hook_command_needs_lean_upgrade(cmd, &preferred_cmd));
         if !ctx.is_json() {
             let indicator = match status {
                 HookStatus::Installed => StatusIndicator::Success,
@@ -301,16 +311,28 @@ pub fn hook_status(ctx: &OutputContext) -> Result<()> {
                 HookStatus::NotInstalled => StatusIndicator::Info,
                 HookStatus::NotSupported => StatusIndicator::Pending,
             };
+            let detail = match (executable, command.as_deref(), upgrade_available) {
+                (Some(exec_kind), Some(cmd), true) => format!(
+                    " (legacy {exec_kind}: {cmd}; run 'rch hook install' to upgrade to {preferred_kind})"
+                ),
+                (Some(exec_kind), Some(cmd), false) => format!(" ({exec_kind}: {cmd})"),
+                _ => String::new(),
+            };
             println!(
-                "  {} {}: {}",
+                "  {} {}: {}{}",
                 indicator.display(style),
                 style.key(&format!("{:?}", kind)),
-                status
+                status,
+                detail
             );
         }
         statuses.push(serde_json::json!({
             "agent": format!("{:?}", kind),
             "status": status.to_string(),
+            "executable": executable,
+            "command": command,
+            "preferred_executable": preferred_kind,
+            "upgrade_available": upgrade_available,
         }));
     }
 
@@ -318,6 +340,7 @@ pub fn hook_status(ctx: &OutputContext) -> Result<()> {
         let _ = ctx.json(&ApiResponse::ok(
             "hook status",
             serde_json::json!({
+                "preferred_executable": preferred_kind,
                 "agents": statuses,
             }),
         ));

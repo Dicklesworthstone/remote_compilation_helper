@@ -7,6 +7,7 @@
 //! - Tier 3: Negative pattern check
 //! - Tier 4: Full classification with confidence
 
+#[cfg(feature = "schema")]
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -124,7 +125,8 @@ pub static NEVER_INTERCEPT: &[&str] = &[
 ];
 
 /// Result of command classification.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct Classification {
     /// Whether this is a compilation command.
     pub is_compilation: bool,
@@ -145,7 +147,8 @@ pub struct Classification {
 }
 
 /// Decision outcome for a classification tier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum TierDecision {
     Pass,
@@ -153,7 +156,8 @@ pub enum TierDecision {
 }
 
 /// Detailed result for a single classification tier.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct ClassificationTier {
     /// Tier index (0-4).
     pub tier: u8,
@@ -166,7 +170,8 @@ pub struct ClassificationTier {
 }
 
 /// Detailed classification results with per-tier decisions.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct ClassificationDetails {
     /// Original command string.
     pub original: String,
@@ -229,7 +234,8 @@ impl Classification {
 }
 
 /// Kind of compilation command detected.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum CompilationKind {
     // Rust commands
@@ -458,6 +464,17 @@ pub fn declined_compilation_due_to_structure(cmd: &str) -> Option<&'static str> 
     // If the full classifier already accepts (and will offload) it, there is no
     // decline to report.
     if classify_command(trimmed).is_compilation {
+        return None;
+    }
+    declined_compilation_due_to_structure_for_non_compilation(trimmed)
+}
+
+/// Fast path for callers that already classified `trimmed` as non-compilation.
+#[must_use]
+pub(crate) fn declined_compilation_due_to_structure_for_non_compilation(
+    trimmed: &str,
+) -> Option<&'static str> {
+    if trimmed.is_empty() {
         return None;
     }
     // Only report when Tier 1 structure analysis is the reason AND the leading

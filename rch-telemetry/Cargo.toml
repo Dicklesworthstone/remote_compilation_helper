@@ -21,7 +21,7 @@ tempfile = "3.25.0"
 tokio = { workspace = true }
 fastrand = "2.4.1"
 shellexpand = "3.1.1"
-rch-common = { workspace = true }
+rch-common = { workspace = true, features = ["full"] }
 prometheus = { workspace = true }
 opentelemetry = { workspace = true }
 opentelemetry_sdk = { workspace = true }

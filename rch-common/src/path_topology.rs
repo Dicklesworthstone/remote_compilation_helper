@@ -565,6 +565,75 @@ fn try_map_alias_directory_entry(
     Ok(Some(canonical_input))
 }
 
+/// Whether `s` is safe to use as a `cd` target / `find` root of a reap script:
+/// absolute, at least two path segments deep (never `/` or a bare top-level dir),
+/// no `..`, and composed only of unambiguous path characters (no shell
+/// metacharacters, quotes, spaces, or globs).
+///
+/// This is the security boundary: reap inputs are embedded into a generated shell
+/// command (inside double quotes), so anything that could break out of that
+/// context, escape the intended scope, or traverse upward is rejected.
+pub fn is_safe_reap_path(s: &str) -> bool {
+    s.starts_with('/')
+        && s.matches('/').count() >= 2
+        && !s.contains("..")
+        && s.len() <= 4096
+        && s.chars().all(is_safe_reap_char)
+}
+
+/// Whether `s` is safe to use as a *base* directory of a reap script (the
+/// worker's `remote_base`, e.g. `/tmp/rch`). Looser than [`is_safe_reap_path`]
+/// only in that it permits a single path segment (e.g. `/srv`), but still rejects
+/// the filesystem root, `..`, and shell metacharacters.
+pub fn is_safe_reap_base(s: &str) -> bool {
+    s.starts_with('/')
+        && s.matches('/').count() >= 1
+        && s.trim_end_matches('/').len() > 1
+        && !s.contains("..")
+        && s.len() <= 4096
+        && s.chars().all(is_safe_reap_char)
+}
+
+/// A literal root for the worker-wide GC builders, which quote every operand.
+/// Keep the legacy reap predicates above for builders that interpolate raw
+/// ASCII paths. No normalization may turn a different spelling into authority.
+#[must_use]
+pub fn is_safe_gc_base(path: &str) -> bool {
+    path.starts_with('/')
+        && path.len() > 1
+        && path.len() <= 4096
+        && !path.contains("..")
+        && !path.chars().any(char::is_control)
+        && path
+            .split('/')
+            .skip(1)
+            .all(|part| !part.is_empty() && part != ".")
+}
+
+/// A literal GC candidate must additionally be below a top-level directory.
+#[must_use]
+pub fn is_safe_gc_path(path: &str) -> bool {
+    is_safe_gc_base(path) && path.matches('/').count() >= 2
+}
+
+/// Whether `s` is safe to embed as a directory basename token in a reap script
+/// (e.g. the current job's dir name, used to exclude it from reaping).
+pub fn is_safe_reap_token(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && !s.contains('/')
+        && s.len() <= 255
+        && s.chars().all(is_safe_reap_char)
+}
+
+/// The only characters permitted in reap-script path inputs. Excludes every shell
+/// metacharacter (quotes, `$`, backtick, `*`, spaces, `;`, `|`, `&`, …) so the
+/// inputs cannot break out of their double-quoted context.
+pub fn is_safe_reap_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
