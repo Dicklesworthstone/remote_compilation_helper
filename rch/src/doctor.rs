@@ -2567,7 +2567,38 @@ fn reliability_mirror_ownership_diagnostics(
         .filter_map(|(worker, probe)| {
             let worker_id = worker.id.to_string();
             match probe {
-                crate::hook::ssh::MirrorOwnershipProbe::Skipped => None,
+                crate::hook::ssh::MirrorOwnershipProbe::Skipped {
+                    reason: "ssh_user_is_root",
+                } => Some(
+                    ReliabilityDiagnostic::new(
+                        ReliabilityCategory::MirrorOwnership,
+                        "mirror_ownership",
+                        ReliabilitySeverity::Info,
+                        "Skipped mirror ownership check because SSH user is root",
+                        ReliabilityReasonCode::WorkerMirrorOwnershipSkippedRootUser,
+                    )
+                    .with_worker(worker_id)
+                    .with_details("reason=ssh_user_is_root"),
+                ),
+                crate::hook::ssh::MirrorOwnershipProbe::Skipped { .. } => None,
+                crate::hook::ssh::MirrorOwnershipProbe::BoundedPartial { count, scanned } => Some(
+                    ReliabilityDiagnostic::new(
+                        ReliabilityCategory::MirrorOwnership,
+                        "mirror_ownership",
+                        ReliabilitySeverity::Warning,
+                        format!(
+                            "Mirror ownership scan hit its entry/time ceiling after {scanned} entries \
+                             ({count} root-owned entr{} observed so far)",
+                            if *count == 1 { "y" } else { "ies" }
+                        ),
+                        ReliabilityReasonCode::WorkerMirrorOwnershipPartial,
+                    )
+                    .with_worker(worker_id)
+                    .with_details(format!(
+                        "drift_count={count}; scanned_entries={scanned}; bounded_scan_limit_reached=true"
+                    ))
+                    .with_remediation("rch workers probe --all", validation),
+                ),
                 crate::hook::ssh::MirrorOwnershipProbe::Healthy => Some(
                     ReliabilityDiagnostic::new(
                         ReliabilityCategory::MirrorOwnership,
@@ -6801,13 +6832,24 @@ mod tests {
             ownership_worker("w-sudo"),
             ownership_worker("w-dead"),
             ownership_worker("w-mock"),
+            ownership_worker("w-root"),
+            ownership_worker("w-partial"),
         ];
         let results = vec![
             crate::hook::ssh::MirrorOwnershipProbe::Healthy,
             crate::hook::ssh::MirrorOwnershipProbe::Drift { count: 3 },
             crate::hook::ssh::MirrorOwnershipProbe::CheckUnavailable,
             crate::hook::ssh::MirrorOwnershipProbe::Unprobeable("ssh refused".to_string()),
-            crate::hook::ssh::MirrorOwnershipProbe::Skipped,
+            crate::hook::ssh::MirrorOwnershipProbe::Skipped {
+                reason: "mock_or_local_preflight_skipped",
+            },
+            crate::hook::ssh::MirrorOwnershipProbe::Skipped {
+                reason: "ssh_user_is_root",
+            },
+            crate::hook::ssh::MirrorOwnershipProbe::BoundedPartial {
+                count: 2,
+                scanned: 100_000,
+            },
         ];
 
         let diags = reliability_mirror_ownership_diagnostics(
@@ -6845,8 +6887,18 @@ mod tests {
         let dead = by_code(ReliabilityReasonCode::WorkerMirrorOwnershipUnprobeable);
         assert_eq!(dead.len(), 1);
         assert_eq!(dead[0].worker_id.as_deref(), Some("w-dead"));
-        // Skipped workers emit nothing; total = healthy + drift + sudo + dead.
-        assert_eq!(diags.len(), 4);
+        let root_skipped = by_code(ReliabilityReasonCode::WorkerMirrorOwnershipSkippedRootUser);
+        assert_eq!(root_skipped.len(), 1);
+        assert_eq!(root_skipped[0].severity, ReliabilitySeverity::Info);
+        assert_eq!(root_skipped[0].worker_id.as_deref(), Some("w-root"));
+
+        let partial = by_code(ReliabilityReasonCode::WorkerMirrorOwnershipPartial);
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial[0].severity, ReliabilitySeverity::Warning);
+        assert_eq!(partial[0].worker_id.as_deref(), Some("w-partial"));
+
+        // Mock-skipped workers emit nothing; total = healthy + drift + sudo + dead + root_skipped + partial.
+        assert_eq!(diags.len(), 6);
     }
 
     #[test]

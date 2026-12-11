@@ -216,6 +216,12 @@ pub enum ReliabilityReasonCode {
     /// No workers are configured, so there is nothing to probe (Info;
     /// the topology probe reports this condition as its own code).
     MirrorOwnershipNoWorkers,
+    /// Worker SSH login is `root`, so root-owned mirror entries are expected
+    /// and the root-ownership drift probe is intentionally skipped (Info).
+    WorkerMirrorOwnershipSkippedRootUser,
+    /// Bounded mirror-ownership walk reached its wall-clock or entry ceiling
+    /// before scanning the entire mirror tree.
+    WorkerMirrorOwnershipPartial,
 }
 
 impl ReliabilityReasonCode {
@@ -283,6 +289,8 @@ impl ReliabilityReasonCode {
             Self::WorkerMirrorOwnershipCheckUnavailable => "WorkerMirrorOwnershipCheckUnavailable",
             Self::WorkerMirrorOwnershipUnprobeable => "WorkerMirrorOwnershipUnprobeable",
             Self::MirrorOwnershipNoWorkers => "MirrorOwnershipNoWorkers",
+            Self::WorkerMirrorOwnershipSkippedRootUser => "WorkerMirrorOwnershipSkippedRootUser",
+            Self::WorkerMirrorOwnershipPartial => "WorkerMirrorOwnershipPartial",
         }
     }
 
@@ -363,6 +371,8 @@ impl ReliabilityReasonCode {
             Self::WorkerMirrorOwnershipCheckUnavailable => "RCH-R702",
             Self::WorkerMirrorOwnershipUnprobeable => "RCH-R703",
             Self::MirrorOwnershipNoWorkers => "RCH-R704",
+            Self::WorkerMirrorOwnershipSkippedRootUser => "RCH-R705",
+            Self::WorkerMirrorOwnershipPartial => "RCH-R706",
         }
     }
 
@@ -434,7 +444,9 @@ impl ReliabilityReasonCode {
             | Self::WorkerMirrorOwnershipDrift
             | Self::WorkerMirrorOwnershipCheckUnavailable
             | Self::WorkerMirrorOwnershipUnprobeable
-            | Self::MirrorOwnershipNoWorkers => C::MirrorOwnership,
+            | Self::MirrorOwnershipNoWorkers
+            | Self::WorkerMirrorOwnershipSkippedRootUser
+            | Self::WorkerMirrorOwnershipPartial => C::MirrorOwnership,
         }
     }
 
@@ -523,7 +535,9 @@ impl ReliabilityReasonCode {
             | Self::WorkerMirrorOwnershipDrift
             | Self::WorkerMirrorOwnershipCheckUnavailable
             | Self::WorkerMirrorOwnershipUnprobeable
-            | Self::MirrorOwnershipNoWorkers => false,
+            | Self::MirrorOwnershipNoWorkers
+            | Self::WorkerMirrorOwnershipSkippedRootUser
+            | Self::WorkerMirrorOwnershipPartial => false,
         }
     }
 
@@ -648,6 +662,12 @@ impl ReliabilityReasonCode {
                  the worker over SSH."
             }
             Self::MirrorOwnershipNoWorkers => "No action needed.",
+            Self::WorkerMirrorOwnershipSkippedRootUser => {
+                "Worker connects via SSH as root; root-owned mirror entries are expected."
+            }
+            Self::WorkerMirrorOwnershipPartial => {
+                "Mirror ownership scan hit its entry/time ceiling; prune stale mirror trees or inspect specific project roots."
+            }
         }
     }
 
@@ -711,6 +731,8 @@ impl ReliabilityReasonCode {
         Self::WorkerMirrorOwnershipCheckUnavailable,
         Self::WorkerMirrorOwnershipUnprobeable,
         Self::MirrorOwnershipNoWorkers,
+        Self::WorkerMirrorOwnershipSkippedRootUser,
+        Self::WorkerMirrorOwnershipPartial,
     ];
 }
 
@@ -1343,6 +1365,11 @@ mod tests {
             false,
         ),
         (ReliabilityReasonCode::MirrorOwnershipNoWorkers, false),
+        (
+            ReliabilityReasonCode::WorkerMirrorOwnershipSkippedRootUser,
+            false,
+        ),
+        (ReliabilityReasonCode::WorkerMirrorOwnershipPartial, false),
     ];
 
     #[test]
