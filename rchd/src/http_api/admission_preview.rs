@@ -458,14 +458,9 @@ mod tests {
         }
     }
 
-    /// `rch admit` sends this exact line over the Unix socket and parses this
-    /// exact response. Before this route existed, the daemon closed the
-    /// connection and admit could only report "unknown".
-    #[tokio::test]
-    async fn unix_socket_answers_the_preview_without_admitting_a_build() {
+    async fn preview_over_socket(ctx: &DaemonContext, input: &PreviewRequest) -> PreviewResponse {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let (ctx, _router) = fixture().await;
         let (mut client, server) = tokio::net::UnixStream::pair().unwrap();
         let (shutdown_tx, _shutdown_rx) = tokio::sync::mpsc::channel(1);
         let handler = tokio::spawn(crate::api::handle_connection(
@@ -474,7 +469,7 @@ mod tests {
             shutdown_tx,
         ));
         client
-            .write_all(input().request_line().unwrap().as_bytes())
+            .write_all(input.request_line().unwrap().as_bytes())
             .await
             .unwrap();
         let mut response = String::new();
@@ -485,6 +480,16 @@ mod tests {
         assert!(headers.starts_with("HTTP/1.0 200"), "{headers}");
         let preview: PreviewResponse = serde_json::from_str(body).unwrap();
         preview.validate().unwrap();
+        preview
+    }
+
+    /// `rch admit` sends this exact line over the Unix socket and parses this
+    /// exact response. Before this route existed, the daemon closed the
+    /// connection and admit could only report "unknown".
+    #[tokio::test]
+    async fn unix_socket_answers_the_preview_without_admitting_a_build() {
+        let (ctx, _router) = fixture().await;
+        let preview = preview_over_socket(&ctx, &input()).await;
         let selected = preview.selection.worker.expect("worker");
         assert_eq!(selected.id.as_str(), "requested");
         assert_eq!(
@@ -506,6 +511,114 @@ mod tests {
                 .await,
             4,
         );
+    }
+
+    #[tokio::test]
+    async fn default_job_previews_fit_the_pinned_worker_without_acquiring_ownership() {
+        let _guard = rch_common::test_guard!();
+        let (ctx, router) = fixture().await;
+        let worker = ctx.pool.get(&WorkerId::new("requested")).await.unwrap();
+        let mut request = input();
+        request.job_mode = true;
+        request.default_job_cores = true;
+        request.estimated_cores = 7;
+
+        for post in [false, true] {
+            let response = decoded(
+                router
+                    .clone()
+                    .oneshot(http_request(&request, post, Some("fixture-token")))
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            let selected = response.selection.worker.unwrap();
+            assert_eq!(selected.id.as_str(), "requested");
+            assert_eq!(selected.slots_available, 4);
+            assert!(selected.reserved_slots.is_none());
+            assert!(response.selection.build_id.is_none());
+            assert_eq!(response.selection.diagnostics.unwrap().estimated_cores, 4);
+            assert_unowned(&ctx, 4).await;
+        }
+        let response = preview_over_socket(&ctx, &request).await;
+        let selected = response.selection.worker.unwrap();
+        assert_eq!(selected.id.as_str(), "requested");
+        assert_eq!(selected.slots_available, 4);
+        assert!(selected.reserved_slots.is_none());
+        assert_eq!(response.selection.diagnostics.unwrap().estimated_cores, 4);
+        assert_eq!(ctx.history.reserved_disk_headroom_gib("requested"), 0);
+        assert_unowned(&ctx, 4).await;
+
+        // A stated Cargo count, or an ordinary compilation estimate, keeps
+        // the pin's capacity refusal. The marker is never inferred server-side.
+        request.default_job_cores = false;
+        for job_mode in [true, false] {
+            request.job_mode = job_mode;
+            for post in [false, true] {
+                let response = decoded(
+                    router
+                        .clone()
+                        .oneshot(http_request(&request, post, Some("fixture-token")))
+                        .await
+                        .unwrap(),
+                )
+                .await;
+                assert!(response.selection.worker.is_none());
+                assert_ne!(response.selection.reason, SelectionReason::AllWorkersBusy);
+                assert_eq!(response.selection.diagnostics.unwrap().estimated_cores, 7);
+                assert_unowned(&ctx, 4).await;
+            }
+            let response = preview_over_socket(&ctx, &request).await;
+            assert!(response.selection.worker.is_none());
+            assert_ne!(response.selection.reason, SelectionReason::AllWorkersBusy);
+            assert_eq!(response.selection.diagnostics.unwrap().estimated_cores, 7);
+            assert_unowned(&ctx, 4).await;
+        }
+
+        // Unpinned defaults retain their original estimate and ordinary
+        // placement. Fitting must neither invent a pin nor bypass hard gates.
+        request.job_mode = true;
+        request.default_job_cores = true;
+        request.preferred_workers.clear();
+        let response = preview_over_socket(&ctx, &request).await;
+        assert!(response.selection.worker.is_some());
+        assert_eq!(response.selection.diagnostics.unwrap().estimated_cores, 7);
+        assert_unowned(&ctx, 4).await;
+
+        request.preferred_workers = vec![WorkerId::new("requested")];
+        request.required_tools.push("missing-job-tool".into());
+        let response = preview_over_socket(&ctx, &request).await;
+        assert!(response.selection.worker.is_none());
+        assert_unowned(&ctx, 4).await;
+        request.required_tools.clear();
+
+        // Fitting the default cannot make a busy pinned worker available or
+        // consume a queue position. Both transports observe the same refusal.
+        request.job_mode = true;
+        request.default_job_cores = true;
+        assert!(worker.reserve_slots(4).await);
+        for post in [false, true] {
+            let response = decoded(
+                router
+                    .clone()
+                    .oneshot(http_request(&request, post, Some("fixture-token")))
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert!(response.selection.worker.is_none());
+            assert_eq!(response.selection.reason, SelectionReason::AllWorkersBusy);
+            assert_eq!(response.selection.diagnostics.unwrap().estimated_cores, 4);
+            assert_unowned(&ctx, 0).await;
+        }
+        let response = preview_over_socket(&ctx, &request).await;
+        assert!(response.selection.worker.is_none());
+        assert_eq!(response.selection.reason, SelectionReason::AllWorkersBusy);
+        assert_eq!(response.selection.diagnostics.unwrap().estimated_cores, 4);
+        assert_eq!(ctx.history.reserved_disk_headroom_gib("requested"), 0);
+        assert_unowned(&ctx, 0).await;
+        worker.release_slots(4).await;
+        assert_unowned(&ctx, 4).await;
     }
 
     #[tokio::test]
@@ -833,72 +946,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn job_preview_fits_only_default_estimates_and_preserves_hard_gates() {
-        let _guard = rch_common::test_guard!();
-        let (ctx, router) = fixture().await;
-        let mut request = input();
-        request.job_mode = true;
-        request.default_job_cores = true;
-        request.estimated_cores = 8;
-
-        // GET, POST, and the native socket all use the same fitting policy as
-        // admission. A default larger than the pinned worker is usable.
-        for post in [false, true] {
-            let response = decoded(
-                router
-                    .clone()
-                    .oneshot(http_request(&request, post, Some("fixture-token")))
-                    .await
-                    .unwrap(),
-            )
-            .await;
-            assert_eq!(response.selection.worker.unwrap().id.as_str(), "requested");
-            assert_eq!(response.selection.diagnostics.unwrap().estimated_cores, 4);
-            assert_unowned(&ctx, 4).await;
-        }
-        let response = observe_on_socket(&ctx, request.clone()).await;
-        assert_eq!(response.selection.worker.unwrap().id.as_str(), "requested");
-        assert_eq!(response.selection.diagnostics.unwrap().estimated_cores, 4);
-        assert_unowned(&ctx, 4).await;
-
-        // An explicitly supplied job count still refuses the same pin. The
-        // flag's absence and an ordinary compilation retain their old policy.
-        request.default_job_cores = false;
-        for job_mode in [true, false] {
-            request.job_mode = job_mode;
-            let response = observe_on_socket(&ctx, request.clone()).await;
-            assert!(response.selection.worker.is_none());
-            assert_eq!(response.selection.diagnostics.unwrap().estimated_cores, 8);
-            assert_unowned(&ctx, 4).await;
-        }
-
-        // Unpinned jobs retain capacity-degraded placement and its original
-        // estimate; fitting a default does not impose an implicit worker pin.
-        request.job_mode = true;
-        request.default_job_cores = true;
-        request.preferred_workers.clear();
-        let response = observe_on_socket(&ctx, request.clone()).await;
-        assert!(response.selection.worker.is_some());
-        assert_eq!(response.selection.diagnostics.unwrap().estimated_cores, 8);
-        assert_unowned(&ctx, 4).await;
-
-        request.preferred_workers = vec![WorkerId::new("requested")];
-        request.required_tools.push("missing-job-tool".into());
-        let response = observe_on_socket(&ctx, request.clone()).await;
-        assert!(response.selection.worker.is_none());
-        assert_unowned(&ctx, 4).await;
-
-        request.required_tools.clear();
-        let worker = ctx.pool.get(&WorkerId::new("requested")).await.unwrap();
-        assert!(worker.reserve_slots(4).await);
-        let response = observe_on_socket(&ctx, request).await;
-        assert!(response.selection.worker.is_none());
-        assert_eq!(response.selection.reason, SelectionReason::AllWorkersBusy);
-        assert_unowned(&ctx, 0).await;
-        worker.release_slots(4).await;
-    }
-
-    #[tokio::test]
     async fn source_fences_tool_requirements_and_unknown_disk_budget_are_not_dropped() {
         let _guard = rch_common::test_guard!();
         for (fence, reason_code) in [
@@ -1077,6 +1124,8 @@ mod tests {
         }
         let mut version = input();
         version.protocol_version += 1;
+        invalid.push(serde_json::to_string(&version).unwrap());
+        version.protocol_version = 0;
         invalid.push(serde_json::to_string(&version).unwrap());
         let mut non_job_default = input();
         non_job_default.default_job_cores = true;

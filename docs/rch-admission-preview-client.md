@@ -6,13 +6,23 @@ not automatically installed and does not replace the Rust `rch admit` command.
 The existing daemon API listener must already be configured. Nothing starts,
 restarts or reconfigures a daemon.
 
-This client supplies the exact versioned `PreviewRequest` implemented in
+This client supplies the original v1 `PreviewRequest` inputs implemented in
 `rch-common/src/admission_preview.rs`. It neither classifies the command nor
 infers execution requirements. The daemon owns worker selection, current
 source exclusions, project-lane observations, maintenance barriers, tool
 verification and capacity policy. Supply the same project identifier and
 requirements that the eventual execution will use: a different project name
 is not evidence that the real project's source exclusions are clear.
+
+The Rust `rch admit --job` client also sends the optional v1
+`default_job_cores: true` marker when its estimate came only from the configured
+job default. The daemon then applies exec's capacity fit for an explicitly
+requested worker; stated Cargo job counts keep their original estimate. Missing
+or false markers retain the original v1 behavior, and false is omitted from
+Rust requests. This standalone client keeps its strict original field set: it
+does not infer or accept default-estimate provenance. An older daemon rejects
+the unfamiliar true marker, so the Rust client reports an unknown observation;
+it never turns that failure into a reservation or execution permission.
 
 ## One observation
 

@@ -310,22 +310,48 @@ mod tests {
     }
 
     #[test]
-    fn preview_preserves_job_estimate_origin_and_rejects_non_job_defaults() {
-        let mut original = request();
-        let legacy = serde_json::to_value(&original).unwrap();
-        assert!(legacy.get("default_job_cores").is_none());
-        assert!(
-            !PreviewRequest::from_query(&encoded_query(&legacy.to_string()))
-                .unwrap()
-                .default_job_cores
-        );
+    fn preview_v1_without_job_provenance_retains_its_original_wire_shape() {
+        let legacy = serde_json::json!({
+            "protocol_version": 1,
+            "project": "project with spaces",
+            "command": "env NOTE='a&b=c+%? λ\\n' cargo +nightly check",
+            "estimated_cores": 7,
+            "disk_headroom_gib": 31,
+            "preferred_workers": ["worker-b"],
+            "toolchain": {
+                "channel": "nightly",
+                "date": null,
+                "full_version": "nightly"
+            },
+            "required_runtime": "rust",
+            "job_mode": true,
+            "required_tools": ["clang", "llvm-ar"]
+        });
+        let decoded = PreviewRequest::from_query(&encoded_query(&legacy.to_string())).unwrap();
+        assert!(!decoded.default_job_cores);
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), legacy);
+        assert_eq!(serde_json::to_value(request()).unwrap(), legacy);
+        assert_eq!(decoded.into_selection().unwrap().estimated_cores, 7);
+    }
 
+    #[test]
+    fn preview_default_job_estimate_is_explicit_and_never_applies_to_compilations() {
+        let mut original = request();
         original.default_job_cores = true;
+        assert_eq!(
+            serde_json::to_value(&original).unwrap()["default_job_cores"],
+            true
+        );
         let line = original.request_line().unwrap();
         let query = line.trim_end_matches('\n').split_once('?').unwrap().1;
         let decoded = PreviewRequest::from_query(query).unwrap();
         assert!(decoded.default_job_cores);
-        assert_eq!(decoded.estimated_cores, 7);
+        assert!(decoded.job_mode);
+        assert_eq!(
+            decoded.into_selection().unwrap().estimated_cores,
+            7,
+            "only the daemon can fit the estimate to current worker capacity"
+        );
 
         original.job_mode = false;
         assert!(matches!(
@@ -334,6 +360,7 @@ mod tests {
                 "default_job_cores requires job_mode"
             ))
         ));
+        assert!(original.request_line().is_err());
         let invalid = serde_json::to_value(original).unwrap();
         assert!(PreviewRequest::from_query(&encoded_query(&invalid.to_string())).is_err());
     }
@@ -420,6 +447,8 @@ mod tests {
         }
         let mut invalid = request();
         invalid.protocol_version += 1;
+        assert!(invalid.request_line().is_err());
+        invalid.protocol_version = 0;
         assert!(invalid.request_line().is_err());
         invalid = request();
         invalid.estimated_cores = 0;
