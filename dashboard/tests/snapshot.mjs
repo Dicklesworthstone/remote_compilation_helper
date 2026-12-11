@@ -994,16 +994,18 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
   // Spec parsing: ssh by name, API by `name=host:port`.
   chk(
     "a bare name is ssh",
-    JSON.stringify(parseDispatcherSpec("css")) === JSON.stringify({ host: "css", api: null }),
+    JSON.stringify(parseDispatcherSpec("dispatcher-a")) ===
+      JSON.stringify({ host: "dispatcher-a", api: null }),
   );
   chk(
     "name=host:port is the API, http-prefixed and unslashed",
-    JSON.stringify(parseDispatcherSpec(" css = 100.90.148.85:9101/ ")) ===
-      JSON.stringify({ host: "css", api: "http://100.90.148.85:9101" }),
+    JSON.stringify(parseDispatcherSpec(" dispatcher-a = 100.64.0.10:9101/ ")) ===
+      JSON.stringify({ host: "dispatcher-a", api: "http://100.64.0.10:9101" }),
   );
   chk(
     "an explicit scheme is kept",
-    parseDispatcherSpec("hz1=https://hz1.tail:9101").api === "https://hz1.tail:9101",
+    parseDispatcherSpec("worker-1=https://worker-1.example.test:9101").api ===
+      "https://worker-1.example.test:9101",
   );
   chk(
     "the local machine can be an API target too",

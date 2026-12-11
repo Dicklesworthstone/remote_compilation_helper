@@ -62,7 +62,7 @@ chk(
       help.kinds.length > 10 &&
       help.kinds.every((k) => k.kind && k.severity && k.fix),
   );
-  chk("help leaks no fleet data", !/vmi\d|hz\d|\d+\.\d+\.\d+\.\d+/.test(r.body));
+  chk("help leaks no fleet data", !/worker-\d+|dispatcher-[a-z]|\d+\.\d+\.\d+\.\d+/.test(r.body));
 }
 r = await call("/api/fleet?view=diagnose");
 chk(
