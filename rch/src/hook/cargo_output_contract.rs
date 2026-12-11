@@ -581,6 +581,24 @@ impl CargoOutputCapture {
                                     // to the admitted output roots.
                                     continue;
                                 }
+                                if library_intermediate
+                                    && private_intermediate
+                                    && matched.is_empty()
+                                    && in_new_layout_build_cache(&relative_output_path(
+                                        filename,
+                                        remote_phase_roots,
+                                    )?)
+                                {
+                                    // The same intermediates under Cargo's new
+                                    // build-dir layout inside the target root:
+                                    // retrieval drops that cache tree except
+                                    // --no-run executables (bd-b7lot), so a
+                                    // dependency's rlib/rmeta there is worker
+                                    // cache, not a missing output (bd-8hb65).
+                                    // A selected target's own outputs are
+                                    // still held to the contract.
+                                    continue;
+                                }
                                 let relative = relative_output_path(filename, remote_phase_roots)?;
                                 let name =
                                     relative.to_str().context("non-UTF-8 Cargo output path")?;
@@ -1192,6 +1210,21 @@ fn relative_output_path(name: &str, roots: &[&Path]) -> Result<PathBuf> {
         })?;
     validate_relative_path(relative)?;
     Ok(relative.to_owned())
+}
+
+/// Whether a target-root-relative path is a unit output inside Cargo's new
+/// build-dir layout cache: `[<triple>/]<profile>/build/<pkg>/<hash>/out/<file>`.
+/// The old layout's build-script directories (`build/<pkg>-<hash>/...`) do not
+/// match, and neither does anything deeper under `out/`.
+fn in_new_layout_build_cache(relative: &Path) -> bool {
+    let components: Vec<_> = relative
+        .components()
+        .map(|component| component.as_os_str())
+        .collect();
+    let Some(cache) = components.len().checked_sub(5) else {
+        return false;
+    };
+    (cache == 1 || cache == 2) && components[cache] == "build" && components[cache + 3] == "out"
 }
 
 #[cfg(test)]
@@ -1948,6 +1981,110 @@ mod tests {
                         Path::new("/target")
                     )
                     .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn cargo_retrieval_keeps_new_layout_dependency_intermediates_private() {
+        // bd-8hb65: a dependency's rlib/rmeta under Cargo's new build-dir
+        // layout inside the target root, as seen live on hz4 for
+        // `cargo build -p rch-wkr` (exit 102, RCH-E309).
+        let capture = retrieval_capture("cargo build -p app");
+        let app = artifact(
+            "bin",
+            "app",
+            &["/target/debug/app"],
+            Some("/target/debug/app"),
+            true,
+        );
+        let dependency = artifact(
+            "lib",
+            "unicode_ident",
+            &[
+                "/target/debug/build/unicode-ident/4bdfee3896c4ec7b/out/libunicode_ident-4bdfee3896c4ec7b.rlib",
+                "/target/debug/build/unicode-ident/4bdfee3896c4ec7b/out/libunicode_ident-4bdfee3896c4ec7b.rmeta",
+            ],
+            None,
+            true,
+        );
+        let cross = artifact(
+            "lib",
+            "cross_dep",
+            &[
+                "/target/x86_64-unknown-linux-gnu/debug/build/cross-dep/0123456789abcdef/out/libcross_dep-0123456789abcdef.rlib",
+            ],
+            None,
+            true,
+        );
+        let contract = capture
+            .parse_receipt(
+                &receipt(&[app.clone(), dependency, cross]),
+                Path::new("/target"),
+            )
+            .unwrap();
+        assert_eq!(
+            contract.required_files,
+            BTreeSet::from([PathBuf::from("debug/app")])
+        );
+
+        // Still refused: a runtime library in that cache, the old layout's
+        // build-script tree, and anything deeper under out/.
+        for refused in [
+            artifact(
+                "cdylib",
+                "plugin",
+                &["/target/debug/build/plugin/0123456789abcdef/out/libplugin.so"],
+                None,
+                true,
+            ),
+            artifact(
+                "lib",
+                "legacy",
+                &["/target/debug/build/legacy-0123456789abcdef/out/liblegacy.rlib"],
+                None,
+                true,
+            ),
+            artifact(
+                "lib",
+                "nested",
+                &["/target/debug/build/nested/0123456789abcdef/out/sub/libnested.rlib"],
+                None,
+                true,
+            ),
+        ] {
+            assert!(
+                capture
+                    .parse_receipt(&receipt(&[app.clone(), refused]), Path::new("/target"))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn new_layout_build_cache_shape_is_exact() {
+        for (path, expected) in [
+            ("debug/build/pkg/0123456789abcdef/out/libpkg.rlib", true),
+            (
+                "aarch64-apple-darwin/release/build/pkg/0123456789abcdef/out/libpkg.rmeta",
+                true,
+            ),
+            ("debug/build/pkg-0123456789abcdef/out/libpkg.rlib", false),
+            (
+                "debug/build/pkg/0123456789abcdef/out/sub/libpkg.rlib",
+                false,
+            ),
+            ("debug/deps/libpkg.rlib", false),
+            ("debug/libpkg.rlib", false),
+            (
+                "a/b/debug/build/pkg/0123456789abcdef/out/libpkg.rlib",
+                false,
+            ),
+        ] {
+            assert_eq!(
+                in_new_layout_build_cache(Path::new(path)),
+                expected,
+                "{path}"
             );
         }
     }
