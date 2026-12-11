@@ -785,6 +785,35 @@ rch_scope_launch_clock() {
         self.assertEqual(list(self.root.glob("rch-process-health.*")), [],
                          "confirmed probe should retire its private scratch receipts")
 
+    def test_health_probe_survives_unavailable_first_child_observations(self) -> None:
+        # Darwin libproc refuses a witness while the setup child's setsid()
+        # moves its group, so the supervisor's first looks can be unavailable
+        # (about 30% of probes on a real Darwin worker). Withhold only those
+        # first observations; launch, admission, execution and the completion
+        # proof stay real, and the observation count proves the retries ran.
+        launch = (SOURCE / "remote_scoped_launch.sh").read_text()
+        self.assertEqual(launch.count("rch_scope_launch_process() {"), 1)
+        adapted = launch.replace(
+            "rch_scope_launch_process() {", "rch_fixture_launch_process() {",
+        ) + r'''
+rch_fixture_unavailable=3
+rch_scope_launch_process() {
+    if [ "$0" = rch-process-health ] && [ "$1" = "${__sl_child:-}" ] &&
+        [ -z "${__sl_child_start:-}" ] && [ "$rch_fixture_unavailable" -gt 0 ]; then
+        rch_fixture_unavailable=$((rch_fixture_unavailable - 1))
+        printf '%s\n' "$rch_fixture_unavailable" > "$RCH_TEST_ROOT/unavailable-left"
+        rch_launch_group= rch_launch_birth=
+        return 2
+    fi
+    rch_fixture_launch_process "$@"
+}
+'''
+        result = self.health_probe(script=replace_protocol_source(protocol(), launch, adapted))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "RCH_PROCESS_HEALTH_V1\n")
+        self.assertEqual((self.root / "unavailable-left").read_text(), "0\n")
+        self.assertEqual(list(self.root.glob("rch-process-health.*")), [])
+
     def test_health_probe_does_not_restore_capacity_after_failed_admission(self) -> None:
         result = self.health_probe(
             {

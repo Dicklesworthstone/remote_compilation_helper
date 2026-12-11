@@ -409,6 +409,13 @@ rch_scope_launch_finish() {
             [ "$rch_launch_birth" = "$__sl_child_start" ] || { __sl_reason=unknown; break; }
         elif [ "$__sl_live" = 1 ]; then
             __sl_reason=exited; break
+        elif [ -z "$__sl_child_start" ]; then
+            # Darwin libproc refuses a first witness racing the child's setsid().
+            # Unbound, unadmitted and unreaped: re-observe until setup deadline.
+            [ "$__sl_cancelled" = 0 ] || { __sl_reason=cancelled; break; }
+            rch_scope_launch_clock && [ "$rch_launch_now" -lt "$__sl_setup_deadline" ] &&
+                sleep 0.1 || { __sl_reason=unknown; break; }
+            continue
         else
             __sl_reason=unknown; break
         fi
