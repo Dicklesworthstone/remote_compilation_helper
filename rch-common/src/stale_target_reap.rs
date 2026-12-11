@@ -4530,6 +4530,7 @@ exit "$TEST_CYGPATH_STATUS"
             .arg("-c")
             .arg(&enumerate)
             .env("TMPDIR", &tmpbase)
+            .env("RCH_WKR_BIN", crate::testing::worker_binary())
             .output()
             .expect("enumerate should execute");
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -4572,6 +4573,7 @@ exit "$TEST_CYGPATH_STATUS"
             .arg("-c")
             .arg(&cmd)
             .env("TMPDIR", &tmpbase)
+            .env("RCH_WKR_BIN", crate::testing::worker_binary())
             .output()
             .expect("collect should execute");
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -4972,6 +4974,7 @@ exit "$TEST_CYGPATH_STATUS"
             .arg("-c")
             .arg(&cmd)
             .env("TMPDIR", &tmpbase)
+            .env("RCH_WKR_BIN", crate::testing::worker_binary())
             .output()
             .expect("sweep should execute");
 
@@ -5798,6 +5801,7 @@ flock -n "$__gc_source_registry/metadata.lock" true;
                 .arg("-c")
                 .arg(command)
                 .env("TMPDIR", &scratch)
+                .env("RCH_WKR_BIN", crate::testing::worker_binary())
                 .output()
                 .unwrap()
         };
@@ -5879,6 +5883,7 @@ flock -n "$__gc_source_registry/metadata.lock" true;
                 )
                 .env("RCH_GC_TEST_READY", &ready)
                 .env("RCH_GC_TEST_RESUME", &resume)
+                .env("RCH_WKR_BIN", crate::testing::worker_binary())
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
@@ -5922,6 +5927,7 @@ flock -n "$__gc_source_registry/metadata.lock" true;
                     !Command::new("sh")
                         .args(["-c", &retry, "gc-retry"])
                         .arg(&candidate)
+                        .env("RCH_WKR_BIN", crate::testing::worker_binary())
                         .status()
                         .unwrap()
                         .success(),
@@ -5937,7 +5943,11 @@ flock -n "$__gc_source_registry/metadata.lock" true;
             let release_claims = || {
                 let script =
                     abandoned_gc_claims_command_with_registry(true, registry.to_str().unwrap(), 0);
-                let output = Command::new("sh").args(["-c", &script]).output().unwrap();
+                let output = Command::new("sh")
+                    .args(["-c", &script])
+                    .env("RCH_WKR_BIN", crate::testing::worker_binary())
+                    .output()
+                    .unwrap();
                 assert!(output.status.success(), "{output:?}");
                 let (status, claims) =
                     parse_gc_claim_reports(&String::from_utf8_lossy(&output.stdout));
@@ -6141,7 +6151,11 @@ esac
                 registry.to_str().unwrap(),
                 min_age,
             );
-            let output = Command::new("sh").args(["-c", &script]).output().unwrap();
+            let output = Command::new("sh")
+                .args(["-c", &script])
+                .env("RCH_WKR_BIN", crate::testing::worker_binary())
+                .output()
+                .unwrap();
             assert!(output.status.success(), "{output:?}");
             let (status, claims) = parse_gc_claim_reports(&String::from_utf8_lossy(&output.stdout));
             assert_eq!(status.as_deref(), Some("ok"), "{output:?}");
