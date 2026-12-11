@@ -2,7 +2,9 @@
 
 ## Status
 
-Accepted
+Accepted (not yet wired in production binaries — see drift note below)
+
+> **2026-12 Status / Drift Note:** No Rust binary in this workspace currently invokes an external `storage_ballast_helper` (`sbh`) CLI adapter. Production worker disk protection is currently implemented natively via `rchd/src/disk_pressure.rs`, `rchd/src/admission.rs`, `rchd/src/cache_cleanup.rs`, `rchd/src/stale_target_reap.rs`, and `rch-wkr`'s native `disk-supervise` / `recovery-reserve` subcommands. The `rchd/src/reclaim.rs` module carries `#![allow(dead_code)]` and is tracked under `bd-vkjgg`.
 
 ## Date
 

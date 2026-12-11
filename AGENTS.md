@@ -154,9 +154,13 @@ We only use **Cargo** in this project, NEVER any other package manager.
 | `chrono` | Time formatting |
 | `toon-rust` | Serialization |
 
-### Release Profile
+### Release Profiles
 
-The release build optimizes for size (lean binary for distribution):
+The workspace defines three release profiles in root `Cargo.toml`:
+
+- `[profile.release]` — size-optimized (`opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`).
+- `[profile.wrapper-release]` — used for `rch`, `rch-hook`, and `rabs-wrap` (`opt-level = "z"`, `lto = false`, `panic = "unwind"`, `strip = true`; `panic = "unwind"` is non-negotiable for containment).
+- `[profile.daemon-release]` — used for `rchd`, `rch-wkr`, `rabsd`, and `rabs-wkr` (`opt-level = 3`, `lto = "thin"`, `panic = "unwind"`, `strip = false` so crashpacks stay debuggable).
 
 ```toml
 [profile.release]
@@ -194,11 +198,11 @@ New files are reserved for **genuinely new functionality** that makes zero sense
 
 ## Backwards Compatibility
 
-We do not care about backwards compatibility—we're in early development with no users. We want to do things the **RIGHT** way with **NO TECH DEBT**.
+Prefer fixing code directly rather than accumulating dead compatibility shims or wrapper functions for deprecated internal APIs. Keep live fleet upgrade compatibility intact across rolling `rch`/`rchd`/`rch-wkr`/`rch-hook` releases (protocols and durable journals are explicitly versioned where mixed-version fleets rely on them).
 
-- Never create "compatibility shims"
-- Never create wrapper functions for deprecated APIs
-- Just fix the code directly
+- Never create ad-hoc "compatibility shims" for internal refactors
+- Never create wrapper functions for deprecated internal APIs
+- Fix the code directly, and bump explicit protocol/schema versions when durable or wire formats change
 
 ---
 
@@ -336,18 +340,21 @@ Claude Code → PreToolUse Hook → RCH
 ```
 remote_compilation_helper/
 ├── Cargo.toml              # Workspace root
-├── rch/                    # Hook CLI binary
+├── rch/                    # Main CLI & execution pipeline binary
+├── rch-hook/               # Lightweight PreToolUse synchronous hook frontend
 ├── rchd/                   # Local daemon
 ├── rch-wkr/                # Worker agent
 ├── rch-common/             # Shared library
-├── rch-telemetry/          # OpenTelemetry integration
-├── rabs-*/ , rabsd/        # RABS build sidecar (experimental; 11 crates: protocol, action,
-│                           #   key, cas, sandbox, wrap, scheduler, replay, asupersync, rabsd, wkr)
+├── rch-telemetry/          # OpenTelemetry + Prometheus integration
+├── rabs-*/ , rabsd/        # RABS build sidecar (12 crates: protocol, action, key, cas,
+│                           #   sandbox, wrap, scheduler, replay, asupersync, cli, rabsd, wkr)
 ├── dashboard/              # Fleet dashboard (Vite/React, encrypted snapshots)
+├── site/                   # Public site (rch-tool.com)
+├── packaging/              # DSR split-profile packaging manifests
 ├── tests/                  # True E2E tests with fixtures
 ├── examples/               # Usage examples
-├── docs/                   # Documentation
-├── scripts/                # Build/test scripts
+├── docs/                   # Documentation & ADRs
+├── scripts/                # Build/test/release-gate scripts
 └── install.sh              # Main installer script
 ```
 
@@ -482,7 +489,7 @@ rch → $XDG_RUNTIME_DIR/rch.sock, else <user cache dir>/rch/rch.sock → rchd
 
 All classification lives in `rch-common/src/patterns.rs`:
 
-1. Add the keyword to the tier-1 quick filter (`COMPILATION_KEYWORDS`).
+1. Add the keyword to the tier-2 SIMD quick filter (`COMPILATION_KEYWORDS`; tier-0 is empty/non-command rejection and tier-1 is structure/pipe/background filtering).
 2. Add a `CompilationKind` variant if the command is a new kind, and the matching
    case in `classify_command` / its per-tool helpers (e.g. `classify_nix`).
 3. Give the kind its artifact policy in `rch/src/hook/artifact_patterns.rs`
@@ -758,7 +765,7 @@ Beads provides a lightweight, dependency-aware issue database and CLI (`br` - be
 
 ## bv — Graph-Aware Triage Engine
 
-bv is a graph-aware triage engine for Beads projects (`.beads/beads.jsonl`). It computes PageRank, betweenness, critical path, cycles, HITS, eigenvector, and k-core metrics deterministically.
+bv is a graph-aware triage engine for Beads projects (`.beads/issues.jsonl`). It computes PageRank, betweenness, critical path, cycles, HITS, eigenvector, and k-core metrics deterministically.
 
 **Scope boundary:** bv handles *what to work on* (triage, priority, planning). For agent-to-agent coordination (messaging, work claiming, file reservations), use MCP Agent Mail.
 
@@ -825,7 +832,7 @@ bv --robot-triage --robot-triage-by-label    # Group by domain
 ### Understanding Robot Output
 
 **All robot JSON includes:**
-- `data_hash` — Fingerprint of source beads.jsonl
+- `data_hash` — Fingerprint of source `.beads/issues.jsonl`
 - `status` — Per-metric state: `computed|approx|timeout|skipped` + elapsed ms
 - `as_of` / `as_of_commit` — Present when using `--as-of`
 

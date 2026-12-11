@@ -2,7 +2,9 @@
 
 ## Status
 
-Accepted
+Accepted — **evolved (see implementation notes below)**
+
+> **2026-12 Status / Drift Note:** The hook now supports both Claude Code and Gemini CLI, emits Claude Code's `hookSpecificOutput` (`PreToolUse`, `permissionDecision: "allow"`, `updatedInput: { command: "rch exec -- ..." }`) to rewrite compilation commands into `rch exec -- ...` rather than executing inside the hook process itself, and ships a dedicated lightweight `rch-hook` frontend binary (`rch-hook/src/main.rs`) alongside the full `rch` CLI to stay within the `<1ms` / `<5ms` startup budget. Non-compilation passthrough prints nothing to stdout.
 
 ## Context
 

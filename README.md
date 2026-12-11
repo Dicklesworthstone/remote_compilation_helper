@@ -416,7 +416,8 @@ rch cancel <id> | --all
 rch footprints show|forget <PROJECT> [--command COMMAND]
 rch gc [--root DIR]... [--workers <id>...]      # PREVIEW stale rch runtime dirs
 rch gc --apply [--root DIR]...                  # ...and actually collect them
-rch cache warm|clean|status [--workers <id>...] # remote source/target caches
+rch cache warm|status [--workers <id>...]       # remote source/target caches
+rch cache clean [--older 24h] [--execute]       # prune stale local staging trees (dry-run by default)
 rch rabs gc plan|run|history [--cas-root DIR] [--mode normal|emergency]
 rch rabs worker|doctor|inventory
 rch rabs worker reconcile <WORKER>
@@ -1821,8 +1822,9 @@ or unverified attempt forces fresh timestamps beyond the pool's artifacts on
 the next invocation. After artifact delivery, the source container moves to
 its recorded `.retained-<attempt>` sibling using Linux no-replace rename. The
 job journal retains both paths before acquisition, so recovery can reconcile
-an interrupted move without replacing an existing retained tree. Python 3 and
-the Linux rename capability are checked before source ownership is acquired.
+an interrupted move without replacing an existing retained tree. The native Rust
+`rch-wkr source-retain` helper and Linux `RENAME_NOREPLACE` capability are
+checked before source ownership is acquired.
 
 This owned route validates Cargo manifests and configuration against the
 captured transfer inventory. Relative and absolute `--manifest-path` and `-m`
@@ -1963,8 +1965,9 @@ only a verified private copy can proceed to extraction. A verified hit skips
 the base archive upload; local archive creation
 and source-content verification still run. The cache admits at most 64 slots
 and 1 GiB including pending publications, and preserves the configured worker
-free-space reserve. Capacity limits or unavailable Python/layout support use
-the ordinary upload path. Partial or corrupt cache files never count as hits.
+free-space reserve. Capacity limits or an older worker binary lacking native
+`rch-wkr git-archive-cache` / layout support fall back to the ordinary upload
+path. Partial or corrupt cache files never count as hits.
 Cache files are excluded from artifact retrieval, including priority includes
 and recovery. Workers without durable paired source/target ownership continue
 to use ordinary archive uploads.
@@ -2066,6 +2069,7 @@ Operational recommendations:
 - Tooling assumptions are strongest for Rust and selected build/test commands.
 - Remote performance gains depend on network + worker capacity + project shape.
 - The fleet dashboard (`dashboard/`) needs Node and a static host (Vercel/Pages); its live path needs a Vercel Blob store and `rchd`'s `[api]` listener on a tailnet.
+- The public documentation / marketing site source lives in `site/` (published at `rch-tool.com`).
 
 ---
 
