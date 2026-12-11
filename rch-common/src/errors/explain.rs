@@ -218,7 +218,7 @@ fn incident_remediation(v: IncidentReasonCode) -> Vec<String> {
         ],
         I::CriticalPressure => &[
             "Inspect pressure with `rch doctor --reliability --scope pressure`.",
-            "Reclaim space with `rch cache clean --older <dur> --execute` (the daemon's reaper protects active builds).",
+            "Preview and reclaim worker targets with `rch gc --workers <id>` (pass `--apply` to remove idle targets; active builds remain protected).",
         ],
         I::InsufficientSlots => &[
             "Queue instead of falling back: keep `RCH_QUEUE_WHEN_BUSY=1` (the default).",
@@ -274,7 +274,7 @@ fn incident_remediation(v: IncidentReasonCode) -> Vec<String> {
             "Clear a wedged build with `rch cancel <id>`; the daemon reattaches recoverable jobs on restart.",
         ],
         I::DiskFull => &[
-            "Reclaim worker disk: `rch cache clean --older <dur> --execute` (the reaper protects active builds).",
+            "Reclaim worker disk: `rch gc --workers <id> --apply` (preview first without `--apply`; active builds remain protected).",
             "Inspect with `rch doctor --reliability --scope pressure`.",
         ],
         I::WrongUserPathWorkerBinary => &[

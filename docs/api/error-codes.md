@@ -339,7 +339,7 @@ This document provides a comprehensive reference for all error codes used in the
 **Message:** Worker state is inconsistent
 
 **Remediation:**
-1. Restart the RCH daemon: `rchd restart`
+1. Restart the RCH daemon: `rch daemon restart`
 2. Check for stale lock files
 3. Review daemon logs for details
 
@@ -373,7 +373,7 @@ This document provides a comprehensive reference for all error codes used in the
 **Message:** Worker disk usage is critically high
 
 **Remediation:**
-1. Clean up old builds: `rch cache clean --worker <id>`
+1. Inspect and reclaim old worker targets: `rch gc --workers <id> --apply`
 2. Check disk usage: `df -h` on worker
 3. Remove unused toolchains or build artifacts
 
@@ -422,7 +422,7 @@ This document provides a comprehensive reference for all error codes used in the
 
 **Remediation:**
 1. Try a different worker with more available headroom
-2. Clean up build artifacts: `rch cache clean --worker <id>`
+2. Inspect and reclaim worker targets: `rch gc --workers <id> --apply`
 3. Review headroom requirements for the current build profile
 
 ### RCH-E217: WorkerReclaimProtected
@@ -669,7 +669,7 @@ This document provides a comprehensive reference for all error codes used in the
 **Message:** Failed to connect to daemon socket
 
 **Remediation:**
-1. Start the daemon: `rchd start`
+1. Start the daemon: `rch daemon start`
 2. Check socket path permissions
 3. Verify no stale socket file exists
 
@@ -677,7 +677,7 @@ This document provides a comprehensive reference for all error codes used in the
 **Message:** Daemon protocol error
 
 **Remediation:**
-1. Restart the daemon: `rchd restart`
+1. Restart the daemon: `rch daemon restart`
 2. Check for version mismatch between rch and rchd
 3. Review daemon logs for details
 
@@ -685,7 +685,7 @@ This document provides a comprehensive reference for all error codes used in the
 **Message:** RCH daemon is not running
 
 **Remediation:**
-1. Start the daemon: `rchd start`
+1. Start the daemon: `rch daemon start`
 2. Check if daemon crashed: `journalctl -u rchd`
 3. Verify daemon configuration
 

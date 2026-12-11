@@ -504,7 +504,7 @@
       "category": "worker",
       "message": "Worker state is inconsistent",
       "remediation": [
-        "Restart the RCH daemon: rchd restart",
+        "Restart the RCH daemon: rch daemon restart",
         "Check for stale lock files",
         "Review daemon logs for details"
       ],
@@ -553,7 +553,7 @@
       "message": "Worker disk usage is critically high",
       "remediation": [
         "Worker disk usage is above 95% — builds will not be scheduled here",
-        "Clean up old build caches: rch cache clean --worker <id>",
+        "Inspect and reclaim old worker targets: rch gc --workers <id> --apply",
         "Check disk usage on worker: ssh <worker> df -h"
       ],
       "doc_url": "https://rch.dev/docs/disk-pressure"
@@ -565,7 +565,7 @@
       "message": "Worker disk usage has exceeded warning threshold",
       "remediation": [
         "Worker disk usage is above 80% — scheduling priority reduced",
-        "Consider cleaning old caches: rch cache clean --worker <id>",
+        "Preview reclaimable worker targets: rch gc --workers <id>",
         "Monitor disk usage trend to prevent critical state"
       ],
       "doc_url": "https://rch.dev/docs/disk-pressure"
@@ -1128,7 +1128,7 @@
       "category": "internal",
       "message": "Failed to connect to daemon socket",
       "remediation": [
-        "Start the daemon: rchd start",
+        "Start the daemon: rch daemon start",
         "Check socket path permissions",
         "Verify no stale socket file exists"
       ],
@@ -1140,7 +1140,7 @@
       "category": "internal",
       "message": "Daemon protocol error",
       "remediation": [
-        "Restart the daemon: rchd restart",
+        "Restart the daemon: rch daemon restart",
         "Check for version mismatch between rch and rchd",
         "Review daemon logs for details"
       ],
@@ -1152,7 +1152,7 @@
       "category": "internal",
       "message": "RCH daemon is not running",
       "remediation": [
-        "Start the daemon: rchd start",
+        "Start the daemon: rch daemon start",
         "Check if daemon crashed: journalctl -u rchd",
         "Verify daemon configuration"
       ],
