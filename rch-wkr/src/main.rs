@@ -14,6 +14,7 @@ mod executor;
 mod file_sync;
 mod git_archive_cache;
 mod job_results;
+mod mirror_ownership;
 mod prepare;
 mod recovery_reserve;
 mod result_probe;
@@ -246,6 +247,12 @@ enum Commands {
     /// Internal source receiver admission under an exact durable source grant.
     #[command(hide = true)]
     SourceUpload {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        arguments: Vec<std::ffi::OsString>,
+    },
+    /// Internal bounded, pruned, read-only mirror-tree ownership probe.
+    #[command(hide = true)]
+    MirrorOwnership {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         arguments: Vec<std::ffi::OsString>,
     },
@@ -718,6 +725,9 @@ fn main() -> Result<()> {
     if let Commands::SourceUpload { arguments } = &cli.command {
         std::process::exit(source_upload::main(arguments));
     }
+    if let Commands::MirrorOwnership { arguments } = &cli.command {
+        std::process::exit(mirror_ownership::main(arguments));
+    }
     if let Commands::SourceAdmission { arguments } = &cli.command {
         std::process::exit(source_admission::main(arguments));
     }
@@ -811,6 +821,9 @@ async fn run_worker(cli: Cli) -> Result<()> {
         }
         Commands::SourceAdmission { .. } => {
             anyhow::bail!("source-admission requires the synchronous worker entry point")
+        }
+        Commands::MirrorOwnership { .. } => {
+            anyhow::bail!("mirror-ownership requires the synchronous worker entry point")
         }
         Commands::ControlCapture { .. } => {
             anyhow::bail!("control-capture requires the synchronous worker entry point")

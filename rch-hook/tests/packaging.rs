@@ -353,3 +353,499 @@ fn dsr_recipe_packages_four_current_binaries_and_rejects_invalid_frontends() {
         assert_eq!(actual, expected);
     }
 }
+
+fn build_tar_gz(dest: &Path, members: &[(&str, &str)]) {
+    let file = std::fs::File::create(dest).unwrap();
+    let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+    let mut builder = tar::Builder::new(encoder);
+    for (name, body) in members {
+        let bytes = body.as_bytes();
+        let mut header = tar::Header::new_gnu();
+        header.set_size(bytes.len() as u64);
+        header.set_mode(0o755);
+        header.set_cksum();
+        builder.append_data(&mut header, *name, bytes).unwrap();
+    }
+    let encoder = builder.into_inner().unwrap();
+    encoder.finish().unwrap();
+}
+
+fn sha256_of_file(path: &Path) -> String {
+    let output = Command::new("sha256sum").arg(path).output().unwrap();
+    assert!(output.status.success(), "sha256sum failed: {output:?}");
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn installer_dsr_parity_test() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let install_sh = std::fs::read_to_string(repo_root.join("install.sh")).unwrap();
+    let core_recipe: toml::Value = toml::from_str(
+        &std::fs::read_to_string(repo_root.join("packaging/dsr-split-profile.toml")).unwrap(),
+    )
+    .unwrap();
+    let rabs_recipe: toml::Value = toml::from_str(
+        &std::fs::read_to_string(repo_root.join("packaging/rabs/dsr-split-profile.toml")).unwrap(),
+    )
+    .unwrap();
+    let release_gate =
+        std::fs::read_to_string(repo_root.join("scripts/release_target_gate.sh")).unwrap();
+    let published_pub =
+        std::fs::read_to_string(repo_root.join(".github/rch-minisign.pub")).unwrap();
+    let updater_verify =
+        std::fs::read_to_string(repo_root.join("rch/src/update/verify.rs")).unwrap();
+
+    // 1. Core binary set agreement across DSR recipe, release gate, and install.sh.
+    let mut core_bins: Vec<&str> = core_recipe["profiles"]["wrapper_release"]["binaries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(
+            core_recipe["profiles"]["daemon_release"]["binaries"]
+                .as_array()
+                .unwrap()
+                .iter(),
+        )
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    core_bins.sort_unstable();
+    assert_eq!(core_bins, ["rch", "rch-hook", "rch-wkr", "rchd"]);
+    assert!(
+        release_gate.contains("for bin in rch rch-hook rchd rch-wkr; do"),
+        "release_target_gate.sh must gate the exact 4 core binaries"
+    );
+    for decl in [
+        "HOOK_BIN=\"rch\"",
+        "HOOK_FRONTEND_BIN=\"rch-hook\"",
+        "DAEMON_BIN=\"rchd\"",
+        "WORKER_BIN=\"rch-wkr\"",
+    ] {
+        assert!(
+            install_sh.contains(decl),
+            "install.sh missing core binary declaration: {decl}"
+        );
+    }
+
+    // 2. RABS binary set agreement across DSR RABS recipe and install.sh.
+    let mut rabs_bins: Vec<&str> = rabs_recipe["profiles"]["wrapper_release"]["binaries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(
+            rabs_recipe["profiles"]["daemon_release"]["binaries"]
+                .as_array()
+                .unwrap()
+                .iter(),
+        )
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    rabs_bins.sort_unstable();
+    assert_eq!(
+        rabs_bins,
+        [
+            "cargo-rabs",
+            "rabs-cargo",
+            "rabs-cargo-root",
+            "rabs-delivery-cas",
+            "rabs-install",
+            "rabs-recover",
+            "rabs-wkr",
+            "rabs-wrap",
+            "rabsd",
+        ]
+    );
+    for bin in &rabs_bins {
+        assert!(
+            install_sh.contains(&format!("--bin {bin}")),
+            "install.sh --from-source RABS build missing --bin {bin}"
+        );
+    }
+
+    // 3. Tarball naming agreement across both DSR recipes and install.sh.
+    assert!(
+        core_recipe["packaging"]["package_command"]
+            .as_str()
+            .unwrap()
+            .contains("rch-${TAG}-${TARGET}.tar.gz")
+    );
+    assert!(
+        rabs_recipe["packaging"]["package_command"]
+            .as_str()
+            .unwrap()
+            .contains("rabs-${TAG}-${TARGET}.tar.gz")
+    );
+    assert!(install_sh.contains("rch-${tag_name}-${candidate_target}.${asset_ext}"));
+    assert!(install_sh.contains("rabs-${tag_name}-${candidate}.tar.gz"));
+
+    // 4. Pinned minisign trust root agreement across .github/rch-minisign.pub,
+    //    rch/src/update/verify.rs, and install.sh.
+    let pub_lines: Vec<&str> = published_pub.lines().collect();
+    assert_eq!(pub_lines.len(), 2, "unexpected .github/rch-minisign.pub");
+    let expected_key_id = pub_lines[0]
+        .strip_prefix("untrusted comment: minisign public key ")
+        .expect("minisign key id comment");
+    let expected_pub_key = pub_lines[1].trim();
+    assert_eq!(expected_key_id, "69B3955C8D2E62A8");
+    assert!(
+        updater_verify.contains(expected_pub_key),
+        "rch/src/update/verify.rs missing pinned minisign public key"
+    );
+    assert!(
+        install_sh.contains(&format!("RELEASE_MINISIGN_KEY_ID=\"{expected_key_id}\"")),
+        "install.sh missing pinned RELEASE_MINISIGN_KEY_ID"
+    );
+    assert!(
+        install_sh.contains(&format!(
+            "RELEASE_MINISIGN_PUBLIC_KEY=\"{expected_pub_key}\""
+        )),
+        "install.sh missing pinned RELEASE_MINISIGN_PUBLIC_KEY"
+    );
+
+    // 5. Wildcard Sigstore verifier flags must never exist in install.sh.
+    assert!(
+        !install_sh.contains("--certificate-identity-regexp=\".*\""),
+        "install.sh must not use wildcard Sigstore identity regexp"
+    );
+    assert!(
+        !install_sh.contains("--certificate-oidc-issuer-regexp=\".*\""),
+        "install.sh must not use wildcard Sigstore issuer regexp"
+    );
+}
+
+#[test]
+fn prebuilt_with_rabs_downloads_separate_rabs_archive_and_enforces_minisign() {
+    let target = "x86_64-unknown-linux-gnu";
+    let tag = "v2.1.43";
+    let core_asset = format!("rch-{tag}-{target}.tar.gz");
+    let rabs_asset = format!("rabs-{tag}-{target}.tar.gz");
+    let pinned_key = "RWSoYi6NXJWzaRs1mJmOwwXrZfPWcq6MXnQlNMLBYKzlIQTLwuVQG6uO";
+
+    let mock_rabs_install = r#"#!/bin/sh
+printf '%s\n' "$@" > "$RCH_TEST_ROOT/rabs-install-argv.txt"
+exit 0
+"#;
+
+    // Mock minisign verifies the exact pinned key and checks that the .minisig
+    // fixture contains `VALID:<sha256>` matching the archive file.
+    let mock_minisign = format!(
+        r#"#!/bin/sh
+pub=""
+msg=""
+sig=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -V|-q) shift ;;
+        -P) pub="$2"; shift 2 ;;
+        -m) msg="$2"; shift 2 ;;
+        -x) sig="$2"; shift 2 ;;
+        *) echo "unexpected minisign arg: $1" >&2; exit 2 ;;
+    esac
+done
+if [ "$pub" != "{pinned_key}" ]; then
+    echo "wrong minisign public key: $pub" >&2
+    exit 1
+fi
+printf '%s|%s\n' "$(basename "$msg")" "$pub" >> "$RCH_TEST_ROOT/minisign-calls.txt"
+actual=$(sha256sum "$msg" | awk '{{print $1}}')
+expected=$(cat "$sig")
+if [ "$expected" != "VALID:$actual" ]; then
+    echo "signature verification failed for $(basename "$msg")" >&2
+    exit 1
+fi
+exit 0
+"#
+    );
+
+    let mock_curl = r#"#!/bin/sh
+out=""
+url=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o) out="$2"; shift 2 ;;
+        -*) shift ;;
+        *) url="$1"; shift ;;
+    esac
+done
+name=$(basename "$url")
+src="$RCH_MOCK_RELEASE/$name"
+if [ ! -f "$src" ]; then
+    exit 22
+fi
+cp "$src" "$out"
+"#;
+
+    for case in [
+        "valid",
+        "tampered_rabs_sig",
+        "tampered_core_sig",
+        "missing_rabs_asset",
+    ] {
+        let root = fixture();
+        let mock_bin = root.join("mock-bin");
+        let release_dir = root.join("release");
+        std::fs::create_dir_all(&release_dir).unwrap();
+        std::fs::create_dir_all(root.join("installed")).unwrap();
+
+        executable(&mock_bin.join("curl"), mock_curl);
+        executable(&mock_bin.join("minisign"), &mock_minisign);
+
+        let core_path = release_dir.join(&core_asset);
+        build_tar_gz(
+            &core_path,
+            &[
+                ("rch", "#!/bin/sh\necho rch\n"),
+                ("rch-hook", "#!/bin/sh\necho rch-hook\n"),
+                ("rchd", "#!/bin/sh\necho rchd\n"),
+                ("rch-wkr", "#!/bin/sh\necho rch-wkr\n"),
+            ],
+        );
+        let core_sha = sha256_of_file(&core_path);
+        std::fs::write(
+            release_dir.join(format!("{core_asset}.sha256")),
+            format!("{core_sha}  {core_asset}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            release_dir.join(format!("{core_asset}.minisig")),
+            if case == "tampered_core_sig" {
+                "TAMPERED:deadbeef".to_string()
+            } else {
+                format!("VALID:{core_sha}")
+            },
+        )
+        .unwrap();
+
+        if case != "missing_rabs_asset" {
+            let rabs_path = release_dir.join(&rabs_asset);
+            build_tar_gz(
+                &rabs_path,
+                &[
+                    ("rabs-install", mock_rabs_install),
+                    ("rabsd", "#!/bin/sh\necho rabsd\n"),
+                ],
+            );
+            let rabs_sha = sha256_of_file(&rabs_path);
+            std::fs::write(
+                release_dir.join(format!("{rabs_asset}.sha256")),
+                format!("{rabs_sha}  {rabs_asset}\n"),
+            )
+            .unwrap();
+            std::fs::write(
+                release_dir.join(format!("{rabs_asset}.minisig")),
+                if case == "tampered_rabs_sig" {
+                    "TAMPERED:badc0ffee".to_string()
+                } else {
+                    format!("VALID:{rabs_sha}")
+                },
+            )
+            .unwrap();
+        }
+
+        let script = format!(
+            r#"
+export PATH="$RCH_TEST_ROOT/mock-bin:/usr/bin:/bin"
+export RCH_MOCK_RELEASE="$RCH_TEST_ROOT/release"
+source "$1"
+MODE=local
+USE_GUM=false
+WITH_RABS=true
+REQUIRE_SIGNATURE=true
+VERSION="{tag}"
+TARGET="{target}"
+RELEASE_ARCHIVE_EXT="tar.gz"
+RELEASE_TARGETS=("{target}")
+download_binaries
+"#
+        );
+        let output = installer(&root, &script);
+        let installed = root.join("installed");
+
+        if case == "valid" {
+            assert!(
+                output.status.success(),
+                "valid prebuilt --with-rabs must succeed: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            for bin in ["rch", "rch-hook", "rchd", "rch-wkr"] {
+                assert!(installed.join(bin).exists(), "missing installed {bin}");
+            }
+            let rabs_argv = std::fs::read_to_string(root.join("rabs-install-argv.txt")).unwrap();
+            assert!(
+                rabs_argv.contains("--from-archive") && rabs_argv.contains(&rabs_asset),
+                "rabs-install must receive the separate rabs archive: {rabs_argv}"
+            );
+            let minisign_calls = std::fs::read_to_string(root.join("minisign-calls.txt")).unwrap();
+            assert!(
+                minisign_calls.contains(&format!("{core_asset}|{pinned_key}")),
+                "core archive must be verified with pinned minisign key: {minisign_calls}"
+            );
+            assert!(
+                minisign_calls.contains(&format!("{rabs_asset}|{pinned_key}")),
+                "rabs archive must be verified with pinned minisign key: {minisign_calls}"
+            );
+        } else {
+            assert!(
+                !output.status.success(),
+                "{case} must fail closed: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            for bin in ["rch", "rch-hook", "rchd", "rch-wkr"] {
+                assert!(
+                    !installed.join(bin).exists(),
+                    "{case} must not install {bin} after verification failure"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn offline_with_rabs_supports_combined_and_companion_split_archives() {
+    let mock_rabs_install = r#"#!/bin/sh
+printf '%s\n' "$@" > "$RCH_TEST_ROOT/offline-rabs-argv.txt"
+exit 0
+"#;
+    for mode in ["combined", "companion_split"] {
+        let root = fixture();
+        std::fs::create_dir_all(root.join("installed")).unwrap();
+        let core_tar = root.join("rch-v2.1.43-x86_64-unknown-linux-gnu.tar.gz");
+        let rabs_tar = root.join("rabs-v2.1.43-x86_64-unknown-linux-gnu.tar.gz");
+
+        if mode == "combined" {
+            build_tar_gz(
+                &core_tar,
+                &[
+                    ("rch", "#!/bin/sh\necho rch\n"),
+                    ("rch-hook", "#!/bin/sh\necho rch-hook\n"),
+                    ("rchd", "#!/bin/sh\necho rchd\n"),
+                    ("rch-wkr", "#!/bin/sh\necho rch-wkr\n"),
+                    ("rabs-install", mock_rabs_install),
+                ],
+            );
+        } else {
+            build_tar_gz(
+                &core_tar,
+                &[
+                    ("rch", "#!/bin/sh\necho rch\n"),
+                    ("rch-hook", "#!/bin/sh\necho rch-hook\n"),
+                    ("rchd", "#!/bin/sh\necho rchd\n"),
+                    ("rch-wkr", "#!/bin/sh\necho rch-wkr\n"),
+                ],
+            );
+            build_tar_gz(
+                &rabs_tar,
+                &[
+                    ("rabs-install", mock_rabs_install),
+                    ("rabsd", "#!/bin/sh\necho rabsd\n"),
+                ],
+            );
+        }
+
+        let script = format!(
+            r#"
+source "$1"
+MODE=local
+USE_GUM=false
+WITH_RABS=true
+install_from_tarball "{}"
+"#,
+            core_tar.display()
+        );
+        let output = installer(&root, &script);
+        assert!(
+            output.status.success(),
+            "offline {mode} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let argv = std::fs::read_to_string(root.join("offline-rabs-argv.txt")).unwrap();
+        let expected_archive = if mode == "combined" {
+            core_tar.to_string_lossy().into_owned()
+        } else {
+            rabs_tar.to_string_lossy().into_owned()
+        };
+        assert!(
+            argv.contains(&expected_archive),
+            "{mode}: expected {expected_archive} in {argv}"
+        );
+    }
+}
+
+#[test]
+fn uninstall_removes_xdg_runtime_cache_and_explicit_sockets() {
+    let root = fixture();
+    let runtime_dir = root.join("xdg-runtime");
+    let cache_dir = root.join("xdg-cache");
+    let explicit_sock = root.join("custom/custom-rch.sock");
+    let installed = root.join("installed");
+
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    std::fs::create_dir_all(cache_dir.join("rch")).unwrap();
+    std::fs::create_dir_all(explicit_sock.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(&installed).unwrap();
+
+    let runtime_sock = runtime_dir.join("rch.sock");
+    let cache_sock = cache_dir.join("rch/rch.sock");
+    let unrelated = runtime_dir.join("other.sock");
+
+    std::fs::write(&runtime_sock, "sock").unwrap();
+    std::fs::write(&cache_sock, "sock").unwrap();
+    std::fs::write(&explicit_sock, "sock").unwrap();
+    std::fs::write(&unrelated, "keep").unwrap();
+    for bin in ["rch", "rch-hook", "rchd", "rch-wkr"] {
+        executable(&installed.join(bin), "#!/bin/sh\nexit 0\n");
+    }
+
+    let script = format!(
+        r#"
+export XDG_RUNTIME_DIR="{}"
+export XDG_CACHE_HOME="{}"
+export RCH_SOCKET_PATH="{}"
+source "$1"
+systemctl() {{ return 0; }}
+resolve_uninstall_socket_paths > "$RCH_TEST_ROOT/resolved-sockets.txt"
+uninstall
+"#,
+        runtime_dir.display(),
+        cache_dir.display(),
+        explicit_sock.display()
+    );
+    let output = installer(&root, &script);
+    assert!(
+        output.status.success(),
+        "uninstall failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let resolved = std::fs::read_to_string(root.join("resolved-sockets.txt")).unwrap();
+    let lines: Vec<&str> = resolved.lines().collect();
+    assert!(
+        lines.contains(&explicit_sock.to_str().unwrap()),
+        "{lines:?}"
+    );
+    assert!(lines.contains(&runtime_sock.to_str().unwrap()), "{lines:?}");
+    assert!(lines.contains(&cache_sock.to_str().unwrap()), "{lines:?}");
+    assert!(lines.contains(&"/tmp/rch.sock"), "{lines:?}");
+
+    assert!(
+        !runtime_sock.exists(),
+        "XDG_RUNTIME_DIR/rch.sock must be removed"
+    );
+    assert!(
+        !cache_sock.exists(),
+        "XDG_CACHE_HOME/rch/rch.sock must be removed"
+    );
+    assert!(!explicit_sock.exists(), "RCH_SOCKET_PATH must be removed");
+    assert!(unrelated.exists(), "unrelated socket must not be removed");
+    for bin in ["rch", "rch-hook", "rchd", "rch-wkr"] {
+        assert!(!installed.join(bin).exists(), "{bin} must be removed");
+    }
+}

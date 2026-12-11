@@ -51,10 +51,52 @@ SKIP_INSTALL_NO_DOWNGRADE=false
 REPO_URL="https://github.com/Dicklesworthstone/remote_compilation_helper"
 GITHUB_REPO="Dicklesworthstone/remote_compilation_helper"
 GITHUB_API="https://api.github.com/repos/${GITHUB_REPO}"
+# Pinned minisign release trust root (matches .github/rch-minisign.pub and rch/src/update/verify.rs)
+RELEASE_MINISIGN_KEY_ID="69B3955C8D2E62A8"
+RELEASE_MINISIGN_PUBLIC_KEY="RWSoYi6NXJWzaRs1mJmOwwXrZfPWcq6MXnQlNMLBYKzlIQTLwuVQG6uO"
+REQUIRE_SIGNATURE="${RCH_REQUIRE_SIGNATURE:-false}"
+
+resolve_default_socket_path() {
+    if [[ -n "${RCH_SOCKET_PATH:-}" ]]; then
+        printf '%s\n' "$RCH_SOCKET_PATH"
+    elif [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
+        printf '%s/rch.sock\n' "$XDG_RUNTIME_DIR"
+    elif [[ "$(uname -s 2>/dev/null || echo "")" == "Darwin" ]]; then
+        printf '%s/Library/Caches/rch/rch.sock\n' "$HOME"
+    else
+        printf '%s/rch/rch.sock\n' "${XDG_CACHE_HOME:-$HOME/.cache}"
+    fi
+}
+
+resolve_uninstall_socket_paths() {
+    local candidates=()
+    if [[ -n "${RCH_SOCKET_PATH:-}" ]]; then
+        candidates+=("$RCH_SOCKET_PATH")
+    fi
+    if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
+        candidates+=("$XDG_RUNTIME_DIR/rch.sock")
+    fi
+    candidates+=("${XDG_CACHE_HOME:-$HOME/.cache}/rch/rch.sock")
+    if [[ "$(uname -s 2>/dev/null || echo "")" == "Darwin" ]]; then
+        candidates+=("$HOME/Library/Caches/rch/rch.sock")
+    fi
+    candidates+=("/tmp/rch.sock")
+
+    local seen=""
+    local path
+    for path in "${candidates[@]}"; do
+        [[ -n "$path" ]] || continue
+        case ":$seen:" in
+            *":$path:"*) continue ;;
+        esac
+        seen="${seen}:$path"
+        printf '%s\n' "$path"
+    done
+}
 
 INSTALL_DIR="${RCH_INSTALL_DIR:-$HOME/.local/bin}"
 CONFIG_DIR="${RCH_CONFIG_DIR:-$HOME/.config/rch}"
-SOCKET_PATH="/tmp/rch.sock"
+SOCKET_PATH="$(resolve_default_socket_path)"
 LOCK_FILE="/tmp/rch-install.lock"
 RUNTIME_DIR="${RCH_RUNTIME_DIR:-}"
 
@@ -991,6 +1033,8 @@ download_binaries() {
 
     # Prefer versioned release artifacts, bound to the one resolved tag.
     local asset_name=""
+    local asset_url=""
+    local matched_target=""
     local checksum_url=""
     local downloaded=false
     local release_info=""
@@ -1026,6 +1070,8 @@ download_binaries() {
             if curl -fsSL ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"} "$versioned_url" -o "$TEMP_DIR/$versioned_asset" 2>/dev/null; then
                 downloaded=true
                 asset_name="$versioned_asset"
+                asset_url="$versioned_url"
+                matched_target="$candidate_target"
                 checksum_url=$(release_download_url "$tag_name" "${versioned_asset}.sha256") || return 1
                 checksum_tag="$tag_name"
                 break
@@ -1042,6 +1088,8 @@ download_binaries() {
             if curl -fsSL ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"} "$version_url" -o "$TEMP_DIR/$unversioned_asset" 2>/dev/null; then
                 downloaded=true
                 asset_name="$unversioned_asset"
+                asset_url="$version_url"
+                matched_target="$candidate_target"
                 checksum_tag="$tag_name"
                 checksum_url=$(release_download_url "$tag_name" "${unversioned_asset}.sha256") || return 1
                 break
@@ -1057,24 +1105,8 @@ download_binaries() {
         return
     fi
 
-    local checksum_file="$TEMP_DIR/SHA256SUMS"
-    local sidecar_file="$TEMP_DIR/${asset_name}.sha256"
-    if curl -fsSL ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"} "$checksum_url" -o "$sidecar_file"; then
-        local expected
-        if ! expected=$(extract_checksum_from_manifest "$(cat "$sidecar_file")" "$asset_name" true); then
-            error "Invalid or ambiguous checksum sidecar for $asset_name"
-            return 1
-        fi
-        printf '%s  %s\n' "$expected" "$asset_name" > "$checksum_file"
-    else
-        local manifest_url
-        manifest_url=$(release_download_url "$checksum_tag" SHA256SUMS) || return 1
-        if ! curl -fsSL ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"} "$manifest_url" -o "$checksum_file"; then
-            error "No checksum available for $asset_name from $checksum_tag; installation refused"
-            return 1
-        fi
-    fi
-    verify_checksum "$TEMP_DIR/$asset_name" "$checksum_file" "$asset_name" || return 1
+    download_and_verify_asset_checksum "$checksum_tag" "$asset_name" "$TEMP_DIR/$asset_name" "$checksum_url" || return 1
+    verify_minisign_signature "$TEMP_DIR/$asset_name" "$asset_url" "$asset_name" || return 1
 
     # Extract and install
     info "Extracting binaries..."
@@ -1104,7 +1136,7 @@ download_binaries() {
     fi
 
     validate_archive_binaries "$TEMP_DIR" || return 1
-    install_rabs_toolset "$TEMP_DIR/rabs-install" --from-archive "$TEMP_DIR/$asset_name"
+    install_prebuilt_rabs_archive "$tag_name" "$matched_target" "$TEMP_DIR/$asset_name" || return 1
 
     if [[ "$MODE" == "worker" ]]; then
         if [[ -f "$TEMP_DIR/$WORKER_BIN" ]]; then
@@ -1238,6 +1270,99 @@ install_rust_toolchain() {
 # ============================================================================
 # Checksum Verification
 # ============================================================================
+
+download_and_verify_asset_checksum() {
+    local tag="$1"
+    local asset_name="$2"
+    local asset_path="$3"
+    local sidecar_url="$4"
+
+    local checksum_file="$TEMP_DIR/${asset_name}.SHA256SUMS"
+    local sidecar_file="$TEMP_DIR/${asset_name}.sha256"
+    if curl -fsSL ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"} "$sidecar_url" -o "$sidecar_file" 2>/dev/null; then
+        local expected
+        if ! expected=$(extract_checksum_from_manifest "$(cat "$sidecar_file")" "$asset_name" true); then
+            error "Invalid or ambiguous checksum sidecar for $asset_name"
+            return 1
+        fi
+        printf '%s  %s\n' "$expected" "$asset_name" > "$checksum_file"
+    else
+        local manifest_url
+        manifest_url=$(release_download_url "$tag" SHA256SUMS) || return 1
+        if ! curl -fsSL ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"} "$manifest_url" -o "$checksum_file" 2>/dev/null; then
+            error "No checksum available for $asset_name from $tag; installation refused"
+            return 1
+        fi
+    fi
+    verify_checksum "$asset_path" "$checksum_file" "$asset_name" || return 1
+}
+
+install_prebuilt_rabs_archive() {
+    [[ "${WITH_RABS:-false}" == "true" ]] || return 0
+    local tag_name="$1"
+    local matched_target="$2"
+    local core_archive="$3"
+
+    # Legacy/custom combined bundles already contain rabs-install beside the core binaries.
+    if [[ -f "$TEMP_DIR/rabs-install" && ! -L "$TEMP_DIR/rabs-install" && -x "$TEMP_DIR/rabs-install" ]]; then
+        install_rabs_toolset "$TEMP_DIR/rabs-install" --from-archive "$core_archive"
+        return 0
+    fi
+
+    # Standard DSR split-profile releases publish RABS separately as
+    # rabs-${tag}-${linux-gnu-target}.tar.gz (packaging/rabs/dsr-split-profile.toml).
+    local rabs_candidates=()
+    if [[ "$matched_target" == *-unknown-linux-gnu ]]; then
+        rabs_candidates+=("$matched_target")
+    fi
+    local candidate
+    for candidate in ${RELEASE_TARGETS[@]+"${RELEASE_TARGETS[@]}"}; do
+        if [[ "$candidate" == *-unknown-linux-gnu && "$candidate" != "$matched_target" ]]; then
+            rabs_candidates+=("$candidate")
+        fi
+    done
+
+    if [[ ${#rabs_candidates[@]} -eq 0 ]]; then
+        error "Prebuilt --with-rabs requires a Linux GNU release target (rabs-${tag_name}-<target>.tar.gz); current target is ${TARGET}"
+        return 1
+    fi
+
+    local rabs_asset="" rabs_url="" rabs_checksum_url=""
+    local rabs_downloaded=false
+    local attempted=""
+    for candidate in "${rabs_candidates[@]}"; do
+        local candidate_asset="rabs-${tag_name}-${candidate}.tar.gz"
+        local candidate_url
+        candidate_url=$(release_download_url "$tag_name" "$candidate_asset") || return 1
+        attempted="${attempted}${attempted:+, }${candidate_asset}"
+        info "Downloading RABS release archive $candidate_asset from $tag_name..."
+        if curl -fsSL ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"} "$candidate_url" -o "$TEMP_DIR/$candidate_asset" 2>/dev/null; then
+            rabs_downloaded=true
+            rabs_asset="$candidate_asset"
+            rabs_url="$candidate_url"
+            rabs_checksum_url=$(release_download_url "$tag_name" "${candidate_asset}.sha256") || return 1
+            break
+        fi
+    done
+
+    if [[ "$rabs_downloaded" != "true" ]]; then
+        error "Requested --with-rabs release archive not found for $tag_name (tried: ${attempted})"
+        return 1
+    fi
+
+    download_and_verify_asset_checksum "$tag_name" "$rabs_asset" "$TEMP_DIR/$rabs_asset" "$rabs_checksum_url" || return 1
+    verify_minisign_signature "$TEMP_DIR/$rabs_asset" "$rabs_url" "$rabs_asset" || return 1
+
+    local rabs_stage="$TEMP_DIR/rabs-stage"
+    mkdir -p "$rabs_stage"
+    info "Extracting RABS release archive..."
+    if ! tar -xzf "$TEMP_DIR/$rabs_asset" -C "$rabs_stage"; then
+        error "Failed to extract RABS release archive: $rabs_asset"
+        return 1
+    fi
+
+    install_rabs_toolset "$rabs_stage/rabs-install" --from-archive "$TEMP_DIR/$rabs_asset"
+}
 
 verify_checksum() {
     local file="$1"
@@ -1467,8 +1592,52 @@ check_existing_install() {
 }
 
 # ============================================================================
-# Sigstore Verification
+# Minisign & Sigstore Signature Verification
 # ============================================================================
+
+verify_minisign_signature() {
+    local file="$1"
+    local artifact_url="$2"
+    local label="${3:-$(basename "$file")}"
+
+    local sig_url="${artifact_url}.minisig"
+    local sig_file="${file}.minisig"
+
+    if ! command_exists minisign; then
+        if [[ "${REQUIRE_SIGNATURE:-false}" == "true" ]]; then
+            error "Signature verification required (--require-signature / RCH_REQUIRE_SIGNATURE=true) but minisign is not installed"
+            return 1
+        fi
+        warn "minisign not installed; verified SHA-256 checksum only for $label (install minisign to verify release key ${RELEASE_MINISIGN_KEY_ID})"
+        return 0
+    fi
+
+    info "Downloading minisign signature for $label..."
+    if ! curl -fsSL ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"} "$sig_url" -o "$sig_file" 2>/dev/null; then
+        rm -f "$sig_file"
+        if [[ "${REQUIRE_SIGNATURE:-false}" == "true" ]]; then
+            error "Signature verification required, but ${label}.minisig could not be downloaded from ${sig_url}"
+            return 1
+        fi
+        warn "No .minisig signature published for $label; verified SHA-256 checksum only"
+        return 0
+    fi
+
+    info "Verifying minisign signature (key ${RELEASE_MINISIGN_KEY_ID})..."
+    local verify_err=""
+    if ! verify_err=$(minisign -V -q -P "$RELEASE_MINISIGN_PUBLIC_KEY" -m "$file" -x "$sig_file" 2>&1); then
+        rm -f "$sig_file"
+        error "Minisign signature verification failed for $label (expected key ${RELEASE_MINISIGN_KEY_ID})!"
+        if [[ -n "$verify_err" ]]; then
+            error "  minisign: $verify_err"
+        fi
+        return 1
+    fi
+
+    rm -f "$sig_file"
+    success "Minisign signature verified (key ${RELEASE_MINISIGN_KEY_ID})"
+    return 0
+}
 
 verify_sigstore_bundle() {
     local file="$1"
@@ -1483,6 +1652,9 @@ verify_sigstore_bundle() {
 
     local bundle_url="${artifact_url}.sigstore.json"
     local bundle_file="${file}.sigstore.json"
+    # Pinned identity and OIDC issuer matching rch/src/update/verify.rs (never wildcards).
+    local expected_identity='^https://github\.com/Dicklesworthstone/remote_compilation_helper/\.github/workflows/release\.yml@refs/.*$'
+    local expected_issuer='https://token.actions.githubusercontent.com'
 
     info "Downloading Sigstore bundle..."
     if ! curl -fsSL ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"} "$bundle_url" -o "$bundle_file" 2>/dev/null; then
@@ -1491,15 +1663,19 @@ verify_sigstore_bundle() {
     fi
 
     info "Verifying Sigstore signature..."
-    if cosign verify-blob --bundle "$bundle_file" \
-        --certificate-identity-regexp=".*" \
-        --certificate-oidc-issuer-regexp=".*" \
-        "$file" 2>/dev/null; then
+    local verify_err=""
+    if verify_err=$(cosign verify-blob --bundle "$bundle_file" \
+        --certificate-identity-regexp="$expected_identity" \
+        --certificate-oidc-issuer="$expected_issuer" \
+        "$file" 2>&1); then
         success "Sigstore signature verified"
         rm -f "$bundle_file"
         return 0
     else
         error "Sigstore signature verification failed!"
+        if [[ -n "$verify_err" ]]; then
+            error "  cosign: $verify_err"
+        fi
         rm -f "$bundle_file"
         return 1
     fi
@@ -1930,7 +2106,36 @@ install_from_tarball() {
     fi
 
     validate_archive_binaries "$TEMP_DIR" || return 1
-    install_rabs_toolset "$TEMP_DIR/rabs-install" --from-archive "$tarball"
+    if [[ "${WITH_RABS:-false}" == "true" ]]; then
+        if [[ -f "$TEMP_DIR/rabs-install" && ! -L "$TEMP_DIR/rabs-install" && -x "$TEMP_DIR/rabs-install" ]]; then
+            install_rabs_toolset "$TEMP_DIR/rabs-install" --from-archive "$tarball"
+        else
+            local offline_rabs="${RCH_OFFLINE_RABS_TARBALL:-}"
+            if [[ -z "$offline_rabs" ]]; then
+                local tarball_dir tarball_base candidate_rabs
+                tarball_dir=$(dirname "$tarball")
+                tarball_base=$(basename "$tarball")
+                if [[ "$tarball_base" == rch-* ]]; then
+                    candidate_rabs="${tarball_dir}/rabs-${tarball_base#rch-}"
+                    if [[ -f "$candidate_rabs" ]]; then
+                        offline_rabs="$candidate_rabs"
+                    fi
+                fi
+            fi
+            if [[ -n "$offline_rabs" && -f "$offline_rabs" ]]; then
+                local rabs_stage="$TEMP_DIR/rabs-stage"
+                mkdir -p "$rabs_stage"
+                info "Extracting companion offline RABS tarball: $offline_rabs"
+                if ! tar -xzf "$offline_rabs" -C "$rabs_stage"; then
+                    error "Offline RABS tarball extraction failed: $offline_rabs"
+                    return 1
+                fi
+                install_rabs_toolset "$rabs_stage/rabs-install" --from-archive "$offline_rabs"
+            else
+                install_rabs_toolset "$TEMP_DIR/rabs-install" --from-archive "$tarball"
+            fi
+        fi
+    fi
 
     # Install binaries from tarball
     if [[ "$MODE" == "worker" ]]; then
@@ -2889,8 +3094,12 @@ uninstall() {
     rm -f "$INSTALL_DIR/$DAEMON_BIN"
     rm -f "$INSTALL_DIR/$WORKER_BIN"
 
-    # Remove socket
-    rm -f "$SOCKET_PATH"
+    # Remove daemon sockets (XDG_RUNTIME_DIR, XDG_CACHE_HOME/~/.cache, Darwin cache, and legacy /tmp/rch.sock)
+    local sock_path
+    while IFS= read -r sock_path; do
+        [[ -n "$sock_path" ]] || continue
+        rm -f "$sock_path"
+    done < <(resolve_uninstall_socket_paths)
 
     success "Binaries removed"
 
@@ -3226,6 +3435,7 @@ Options:
   --worker             Install worker agent only
   --from-source        Build from source (requires Rust)
   --with-rabs          Also install complete opt-in RABS tools (Linux GNU only)
+  --require-signature  Fail closed unless minisign verifies the pinned release key
   --offline <tarball>  Install from local tarball (airgap mode)
   --easy-mode          Configure PATH + detect agents + run doctor
   --verify-only        Verify existing installation
@@ -3240,6 +3450,8 @@ Options:
 Environment:
   RCH_INSTALL_DIR      Installation directory (default: ~/.local/bin)
   RCH_RABS_INSTALL_DIR Separate RABS bin directory (default: RCH_INSTALL_DIR)
+  RCH_OFFLINE_RABS_TARBALL  Optional companion rabs-*.tar.gz for --offline --with-rabs
+  RCH_REQUIRE_SIGNATURE     Set to true to require pinned minisign verification
   RCH_CONFIG_DIR       Config directory (default: ~/.config/rch)
   RCH_NO_HOOK          Skip Claude Code hook setup if set
   RCH_NO_COLOR         Disable colored output
@@ -3315,6 +3527,10 @@ main() {
                 ;;
             --with-rabs)
                 WITH_RABS="true"
+                shift
+                ;;
+            --require-signature)
+                REQUIRE_SIGNATURE="true"
                 shift
                 ;;
             --offline)

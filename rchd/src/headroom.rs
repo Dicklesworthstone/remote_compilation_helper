@@ -319,36 +319,66 @@ impl HeadroomEstimator {
     }
 
     /// Get total reserved space for a specific worker.
+    ///
+    /// Unifies authoritative active build reservations from [`BuildHistory`]
+    /// (explicit `disk_headroom_gib`, recovered-build priors, and pending
+    /// learned footprints) with any non-overlapping manual reservations.
     pub async fn total_reserved_for_worker(&self, worker_id: &WorkerId) -> f64 {
-        self.reservations
+        let mut by_build: HashMap<u64, f64> = self
+            .history
+            .active_disk_reservations_for_worker(worker_id.as_str())
+            .into_iter()
+            .map(|(build_id, reserved_gb, _)| (build_id, reserved_gb))
+            .collect();
+
+        for r in self
+            .reservations
             .read()
             .await
             .values()
             .filter(|r| &r.worker_id == worker_id)
-            .map(|r| r.reserved_gb)
-            .sum()
+        {
+            by_build
+                .entry(r.build_id)
+                .and_modify(|existing| *existing = existing.max(r.reserved_gb))
+                .or_insert(r.reserved_gb);
+        }
+
+        by_build.values().sum()
     }
 
     /// Get all active reservations summary.
     pub async fn reservation_summary(&self) -> Vec<(u64, WorkerId, f64, String)> {
-        self.reservations
-            .read()
-            .await
-            .values()
-            .map(|r| {
+        let mut by_build: HashMap<u64, (WorkerId, f64, String)> = self
+            .history
+            .active_disk_reservations()
+            .into_iter()
+            .map(|(build_id, worker_id, reserved_gb, project_id)| {
                 (
-                    r.build_id,
-                    r.worker_id.clone(),
-                    r.reserved_gb,
-                    r.project_id.clone(),
+                    build_id,
+                    (WorkerId::new(worker_id), reserved_gb, project_id),
                 )
+            })
+            .collect();
+
+        for r in self.reservations.read().await.values() {
+            by_build
+                .entry(r.build_id)
+                .and_modify(|entry| entry.1 = entry.1.max(r.reserved_gb))
+                .or_insert_with(|| (r.worker_id.clone(), r.reserved_gb, r.project_id.clone()));
+        }
+
+        by_build
+            .into_iter()
+            .map(|(build_id, (worker_id, reserved_gb, project_id))| {
+                (build_id, worker_id, reserved_gb, project_id)
             })
             .collect()
     }
 
     /// Get the number of active reservations.
     pub async fn reservation_count(&self) -> usize {
-        self.reservations.read().await.len()
+        self.reservation_summary().await.len()
     }
 
     /// Compute a headroom score for worker selection scoring (0.0-1.0).
@@ -1562,6 +1592,73 @@ mod tests {
 
         let summary = estimator.reservation_summary().await;
         assert_eq!(summary.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn total_reserved_reads_active_build_history_pending_footprint() {
+        let history = Arc::new(BuildHistory::new(10));
+        let wid = WorkerId::new("w1");
+
+        // Seed a learned 32 GiB cold footprint for proj-heavy / cargo test.
+        let seeded = history.start_active_build(
+            "proj-heavy".to_string(),
+            "w1".to_string(),
+            "cargo test".to_string(),
+            42,
+            4,
+            BuildLocation::Remote,
+        );
+        history.record_test_remote_execution(&seeded);
+        let _ = history
+            .complete_durable(
+                seeded.id,
+                "w1",
+                None,
+                crate::history::BuildCompletion {
+                    exit_code: 0,
+                    duration_ms: Some(1_000),
+                    bytes_transferred: None,
+                    disk_peak_output_bytes: Some(32 * rch_common::BuildDiskBudget::GIB),
+                    disk_peak_growth_bytes: None,
+                    disk_observation: Some(cold_footprint_observation(32)),
+                    timing: None,
+                    cancellation: None,
+                },
+            )
+            .unwrap();
+
+        // Start a live concurrent build of proj-heavy on w1 without calling estimator.reserve().
+        let active = history.start_active_build(
+            "proj-heavy".to_string(),
+            "w1".to_string(),
+            "cargo test".to_string(),
+            43,
+            4,
+            BuildLocation::Remote,
+        );
+        assert!(
+            history.pending_footprint_gib("w1") >= 32.0,
+            "expected learned pending footprint in BuildHistory"
+        );
+
+        let estimator = HeadroomEstimator::new(history.clone(), HeadroomConfig::default());
+        let reserved = estimator.total_reserved_for_worker(&wid).await;
+        assert!(
+            reserved >= 32.0,
+            "HeadroomEstimator must see active BuildHistory pending footprint, got {reserved}"
+        );
+        assert_eq!(estimator.reservation_count().await, 1);
+
+        let decision = estimator.check_headroom(&wid, "proj-other", 40.0).await;
+        assert!(
+            !decision.sufficient,
+            "40GB free minus >=32GB reserved leaves <=8GB, which must fail required headroom"
+        );
+        assert!(decision.reserved_gb >= 32.0);
+
+        // Completing the active build releases its headroom reservation automatically.
+        let _ = history.finish_active_build(active.id, 0, Some(500), None, None);
+        assert!((estimator.total_reserved_for_worker(&wid).await - 0.0).abs() < f64::EPSILON);
     }
 
     // =====================================================================

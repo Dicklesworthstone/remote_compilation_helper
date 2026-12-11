@@ -2684,41 +2684,83 @@ fn build_worker_ownership_repair_cmd(roots: &[PathBuf], ssh_user: &str) -> Strin
     )
 }
 
-/// bd-kugfc: detection-only ownership probe command for the canonical
-/// mirror tree. Counts root-owned entries and mutates nothing — the
-/// doctor must stay read-only. Contract mirrors the repair command's
-/// sentinels where meaningful: stdout `RCH_OWNERSHIP_OK` or
-/// `RCH_OWNERSHIP_DRIFT:count=N` (exit 0), stderr
-/// `RCH_OWNERSHIP_CHECK_UNAVAILABLE` when passwordless sudo is
-/// unavailable (also exit 0 — same fail-open posture as dispatch).
+/// bd-kugfc / bd-27k4z: bounded, pruned, read-only ownership probe command
+/// for the canonical mirror tree. Prefers the native `rch-wkr mirror-ownership`
+/// subcommand (located via `WKR_LOCATE_SHELL`), falling back for older deployed
+/// workers to a pruned, `timeout`-bounded POSIX `find` that checks `sudo -n`
+/// and `find` exit codes BEFORE counting lines (never piping `sudo -n find`
+/// into `wc -l`, which masked exit failures as `0` under POSIX sh).
 fn build_worker_ownership_detect_cmd(canonical_root: &Path) -> String {
     let root = shell_escape::escape(canonical_root.display().to_string().into());
+    let locate = rch_common::wkr_locate::WKR_LOCATE_SHELL;
     format!(
-        "set -e; r={root}; \
-         if ! b=$(sudo -n find \"$r\" -xdev -user root -print 2>/dev/null | wc -l); then \
+        "{locate}\n\
+         r={root}; \
+         if [ ! -e \"$r\" ]; then echo RCH_OWNERSHIP_OK; exit 0; fi; \
+         if rch_wkr_locate; then \
+           wkr_out=$(\"$RCH_WKR\" mirror-ownership --root \"$r\" --max-millis 2000 --max-entries 100000 2>&1); \
+           wkr_rc=$?; \
+           case \"$wkr_out\" in \
+             *RCH_OWNERSHIP_OK*|*RCH_OWNERSHIP_DRIFT:count=*|*RCH_OWNERSHIP_PARTIAL:count=*|*RCH_OWNERSHIP_CHECK_UNAVAILABLE*|*RCH_OWNERSHIP_UNREADABLE*) \
+               printf '%s\\n' \"$wkr_out\"; \
+               exit \"$wkr_rc\" ;; \
+           esac; \
+         fi; \
+         if ! sudo -n true 2>/dev/null; then \
            printf 'RCH_OWNERSHIP_CHECK_UNAVAILABLE\\n' >&2; exit 0; \
          fi; \
-         b=$((b + 0)); \
+         has_to=0; command -v timeout >/dev/null 2>&1 && has_to=1; \
+         if [ \"$has_to\" -eq 1 ]; then \
+           d2=$(timeout 2 sudo -n find \"$r\" -xdev -maxdepth 2 \\( -name 'target' -o -name '.git' -o -name 'node_modules' -o -name '.rch-*' -o -name '.venv' -o -name 'venv' -o -name '.cargo' -o -name 'vendor' -o -name '.next' -o -name '.cache' -o -name '__pycache__' \\) -prune -o -user root -print 2>/dev/null); \
+           d2_rc=$?; \
+         else \
+           d2=$(sudo -n find \"$r\" -xdev -maxdepth 2 \\( -name 'target' -o -name '.git' -o -name 'node_modules' -o -name '.rch-*' -o -name '.venv' -o -name 'venv' -o -name '.cargo' -o -name 'vendor' -o -name '.next' -o -name '.cache' -o -name '__pycache__' \\) -prune -o -user root -print 2>/dev/null); \
+           d2_rc=$?; \
+         fi; \
+         d2_c=$(printf '%s\\n' \"$d2\" | awk 'NF{{n++}} END{{print n+0}}'); \
+         if [ \"$d2_rc\" -eq 124 ]; then \
+           printf 'RCH_OWNERSHIP_PARTIAL:count=%s:scanned=0\\n' \"$d2_c\"; \
+           exit 0; \
+         fi; \
+         if [ \"$d2_rc\" -ne 0 ]; then \
+           printf 'RCH_OWNERSHIP_CHECK_UNAVAILABLE\\n' >&2; exit 0; \
+         fi; \
+         if [ \"$has_to\" -eq 1 ]; then \
+           deep=$(timeout 2 sudo -n find \"$r\" -xdev -mindepth 3 \\( -name 'target' -o -name '.git' -o -name 'node_modules' -o -name '.rch-*' -o -name '.venv' -o -name 'venv' -o -name '.cargo' -o -name 'vendor' -o -name '.next' -o -name '.cache' -o -name '__pycache__' \\) -prune -o -user root -print 2>/dev/null); \
+           rc=$?; \
+         else \
+           deep=$(sudo -n find \"$r\" -xdev -mindepth 3 \\( -name 'target' -o -name '.git' -o -name 'node_modules' -o -name '.rch-*' -o -name '.venv' -o -name 'venv' -o -name '.cargo' -o -name 'vendor' -o -name '.next' -o -name '.cache' -o -name '__pycache__' \\) -prune -o -user root -print 2>/dev/null); \
+           rc=$?; \
+         fi; \
+         deep_c=$(printf '%s\\n' \"$deep\" | awk 'NF{{n++}} END{{print n+0}}'); \
+         b=$((d2_c + deep_c)); \
+         if [ \"$rc\" -eq 124 ]; then \
+           printf 'RCH_OWNERSHIP_PARTIAL:count=%s:scanned=0\\n' \"$b\"; \
+           exit 0; \
+         fi; \
+         if [ \"$rc\" -ne 0 ]; then \
+           printf 'RCH_OWNERSHIP_CHECK_UNAVAILABLE\\n' >&2; exit 0; \
+         fi; \
          if [ \"$b\" -eq 0 ]; then echo RCH_OWNERSHIP_OK; \
          else printf 'RCH_OWNERSHIP_DRIFT:count=%s\\n' \"$b\"; fi",
-        root = root,
     )
 }
 
-/// bd-kugfc: outcome of one worker's detection-only mirror-ownership
+/// bd-kugfc / bd-27k4z: outcome of one worker's detection-only mirror-ownership
 /// probe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MirrorOwnershipProbe {
-    /// Probe intentionally not run (mock mode or Windows worker —
-    /// neither has the Unix canonical/alias mirror-tree semantics).
-    Skipped,
+    /// Probe intentionally not run (mock mode, Windows worker, or root SSH user).
+    Skipped { reason: &'static str },
     /// No root-owned entries under the canonical mirror tree.
     Healthy,
     /// Drift detected: N root-owned entries will make rsync-as-ssh-user
     /// fail exit 23 until repaired.
     Drift { count: u64 },
-    /// The worker cannot run the count (passwordless sudo unavailable);
-    /// dispatch-time repair fails open silently in this state too.
+    /// Bounded walk reached its time or entry ceiling before finishing.
+    BoundedPartial { count: u64, scanned: u64 },
+    /// The worker cannot run the check (passwordless sudo or unreadable
+    /// directory); dispatch-time repair fails open silently in this state too.
     CheckUnavailable,
     /// SSH transport failure, timeout, or unrecognized output; drift
     /// state on this worker is unknown.
@@ -2733,24 +2775,33 @@ fn parse_ownership_detect_output(
     stderr: &str,
 ) -> MirrorOwnershipProbe {
     if !status_success {
-        // `set -e` makes any non-zero exit an unexpected shell failure
-        // (the sentinel paths all exit 0 by construction).
         return MirrorOwnershipProbe::Unprobeable(format!(
             "probe exited non-zero: stderr='{}'",
             stderr.trim()
         ));
     }
-    if stderr.contains("RCH_OWNERSHIP_CHECK_UNAVAILABLE") {
+    for line in stdout.lines().map(str::trim) {
+        if let Some(rest) = line.strip_prefix("RCH_OWNERSHIP_PARTIAL:count=")
+            && let Some((count_str, scanned_str)) = rest.split_once(":scanned=")
+            && let (Ok(count), Ok(scanned)) = (count_str.parse::<u64>(), scanned_str.parse::<u64>())
+        {
+            return MirrorOwnershipProbe::BoundedPartial { count, scanned };
+        }
+        if let Some(count) = line
+            .strip_prefix("RCH_OWNERSHIP_DRIFT:count=")
+            .and_then(|value| value.parse::<u64>().ok())
+        {
+            return MirrorOwnershipProbe::Drift { count };
+        }
+    }
+    if stderr.contains("RCH_OWNERSHIP_CHECK_UNAVAILABLE")
+        || stderr.contains("RCH_OWNERSHIP_UNREADABLE")
+        || stdout.contains("RCH_OWNERSHIP_CHECK_UNAVAILABLE")
+        || stdout.contains("RCH_OWNERSHIP_UNREADABLE")
+    {
         return MirrorOwnershipProbe::CheckUnavailable;
     }
-    if let Some(count) = stdout
-        .trim()
-        .strip_prefix("RCH_OWNERSHIP_DRIFT:count=")
-        .and_then(|value| value.parse::<u64>().ok())
-    {
-        return MirrorOwnershipProbe::Drift { count };
-    }
-    if stdout.contains("RCH_OWNERSHIP_OK") {
+    if stdout.lines().any(|line| line.trim() == "RCH_OWNERSHIP_OK") {
         return MirrorOwnershipProbe::Healthy;
     }
     MirrorOwnershipProbe::Unprobeable(format!(
@@ -2760,7 +2811,7 @@ fn parse_ownership_detect_output(
     ))
 }
 
-/// bd-kugfc: run the detection-only ownership probe against one worker.
+/// bd-kugfc / bd-27k4z: run the detection-only ownership probe against one worker.
 /// Read-only by contract — it never chowns, deletes, or otherwise
 /// mutates the worker. Bounded to 8s so the reliability doctor's outer
 /// per-probe ceiling (10s) stays authoritative across the fan-out.
@@ -2768,10 +2819,20 @@ pub(crate) async fn probe_worker_mirror_ownership(
     worker: &WorkerConfig,
     canonical_root: &Path,
 ) -> MirrorOwnershipProbe {
-    if should_skip_remote_preflight(worker)
-        || crate::transfer::WorkerPlatform::from_worker(worker).is_windows()
-    {
-        return MirrorOwnershipProbe::Skipped;
+    if worker.user.trim() == "root" {
+        return MirrorOwnershipProbe::Skipped {
+            reason: "ssh_user_is_root",
+        };
+    }
+    if should_skip_remote_preflight(worker) {
+        return MirrorOwnershipProbe::Skipped {
+            reason: "mock_or_local_preflight_skipped",
+        };
+    }
+    if crate::transfer::WorkerPlatform::from_worker(worker).is_windows() {
+        return MirrorOwnershipProbe::Skipped {
+            reason: "windows_worker",
+        };
     }
     let cmd = build_worker_ownership_detect_cmd(canonical_root);
     match run_offload_ssh_command(worker, &cmd, Duration::from_secs(8)).await {
@@ -8011,8 +8072,26 @@ exec /bin/ln \"$@\"\n",
             parse_ownership_detect_output(true, "", "RCH_OWNERSHIP_CHECK_UNAVAILABLE\n"),
             MirrorOwnershipProbe::CheckUnavailable
         );
-        // Non-zero exit is unprobeable even when a sentinel also appears —
-        // `set -e` means the script never intends a non-zero exit.
+        assert_eq!(
+            parse_ownership_detect_output(
+                true,
+                "RCH_OWNERSHIP_UNREADABLE:dirs=2\nRCH_OWNERSHIP_CHECK_UNAVAILABLE\n",
+                ""
+            ),
+            MirrorOwnershipProbe::CheckUnavailable
+        );
+        assert_eq!(
+            parse_ownership_detect_output(
+                true,
+                "RCH_OWNERSHIP_PARTIAL:count=2:scanned=100000\n",
+                ""
+            ),
+            MirrorOwnershipProbe::BoundedPartial {
+                count: 2,
+                scanned: 100_000,
+            }
+        );
+        // Non-zero exit is unprobeable even when a sentinel also appears.
         assert!(matches!(
             parse_ownership_detect_output(false, "", "boom"),
             MirrorOwnershipProbe::Unprobeable(_)
@@ -8022,6 +8101,29 @@ exec /bin/ln \"$@\"\n",
             parse_ownership_detect_output(true, "hello?", ""),
             MirrorOwnershipProbe::Unprobeable(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn test_probe_worker_mirror_ownership_skips_root_ssh_user() {
+        let _guard = test_guard!();
+        let worker = WorkerConfig {
+            id: WorkerId::new("vmi-root"),
+            host: "198.51.100.10".to_string(),
+            user: "root".to_string(),
+            identity_file: "~/.ssh/id_ed25519".to_string(),
+            total_slots: 4,
+            priority: 80,
+            tags: vec!["rust".to_string()],
+            tools: Vec::new(),
+            remote_base: None,
+        };
+        let probe = probe_worker_mirror_ownership(&worker, Path::new("/data/projects")).await;
+        assert_eq!(
+            probe,
+            MirrorOwnershipProbe::Skipped {
+                reason: "ssh_user_is_root",
+            }
+        );
     }
 
     #[test]
@@ -8040,32 +8142,62 @@ exec /bin/ln \"$@\"\n",
             "detect command must never delete: {cmd}"
         );
         assert!(
-            cmd.contains("sudo -n find \"$r\" -xdev -user root -print"),
-            "detect command must only count root-owned entries: {cmd}"
+            cmd.contains("rch_wkr_locate") && cmd.contains("mirror-ownership"),
+            "detect command must prefer native rch-wkr mirror-ownership via WKR_LOCATE_SHELL: {cmd}"
+        );
+        assert!(
+            !cmd.contains("| wc -l"),
+            "detect command must never pipe sudo/find into wc -l (masks exit code under POSIX sh): {cmd}"
+        );
+        assert!(
+            cmd.contains("-name '.rch-*'") && cmd.contains("-prune"),
+            "POSIX fallback must prune build/cache/VCS noise trees: {cmd}"
         );
         assert!(
             cmd.contains("'\\''"),
             "shell metacharacters in the configured root must be escaped: {cmd}"
         );
 
-        // The generated script must execute as valid shell. Run it against
-        // a tempdir root; depending on whether passwordless sudo exists in
-        // this environment it either reports OK/DRIFT or CHECK_UNAVAILABLE,
-        // but it must always exit 0 (fail-open contract).
-        let scratch = tempfile::tempdir().expect("temp dir");
-        std::fs::write(scratch.path().join("marker"), b"x").expect("write marker");
-        let output = std::process::Command::new("sh")
-            .arg("-lc")
-            .arg(build_worker_ownership_detect_cmd(scratch.path()))
-            .output()
-            .expect("run detect command locally");
-        assert_eq!(
-            output.status.code(),
-            Some(0),
-            "detect command is fail-open; status={:?} stderr={}",
-            output.status.code(),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        // Planted-negative test proving the old `sudo -n find ... | wc -l`
+        // false-healthy bug is fixed: when rch-wkr is absent and `sudo -n`
+        // exits 1, the probe MUST report CheckUnavailable (never Healthy).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let scratch = tempfile::tempdir().expect("temp dir");
+            let fake_bin = scratch.path().join("bin");
+            let mirror = scratch.path().join("mirror");
+            std::fs::create_dir_all(&fake_bin).unwrap();
+            std::fs::create_dir_all(&mirror).unwrap();
+            std::fs::write(mirror.join("marker"), b"x").unwrap();
+
+            let fake_sudo = fake_bin.join("sudo");
+            std::fs::write(&fake_sudo, "#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(&fake_sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let missing_wkr = scratch.path().join("no-such-rch-wkr");
+            let output = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(build_worker_ownership_detect_cmd(&mirror))
+                .env("RCH_WKR_BIN", &missing_wkr)
+                .env("PATH", format!("{}:/usr/bin:/bin", fake_bin.display()))
+                .output()
+                .expect("run detect command locally");
+            assert_eq!(output.status.code(), Some(0));
+            let parsed = parse_ownership_detect_output(
+                output.status.success(),
+                &String::from_utf8_lossy(&output.stdout),
+                &String::from_utf8_lossy(&output.stderr),
+            );
+            assert_eq!(
+                parsed,
+                MirrorOwnershipProbe::CheckUnavailable,
+                "failed sudo -n must yield CheckUnavailable, never Healthy (stdout={:?}, stderr={:?})",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 
     #[cfg(unix)]
