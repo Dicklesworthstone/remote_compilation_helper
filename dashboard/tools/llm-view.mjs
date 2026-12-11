@@ -17,7 +17,7 @@
  */
 
 import { encode as toonEncode } from "@toon-format/toon";
-import { buildProblems, isHookDead, isStalledBuild, PROBLEM_KINDS } from "../src/problems.js";
+import { buildProblems, exactBuildId, isHookDead, isStalledBuild, PROBLEM_KINDS } from "../src/problems.js";
 
 export const STALE_CRIT_SECONDS = 60 * 60;
 
@@ -85,7 +85,7 @@ export function classifyWorker(w, snapshotMs) {
   } else if (staleSeconds != null && staleSeconds > STALE_CRIT_SECONDS) {
     health = "offline";
     reason = `not seen for ${Math.round(staleSeconds / 60)}m`;
-  } else if (p.state === "critical" || (diskUsedPct != null && diskUsedPct >= 95)) {
+  } else if (p.state === "critical" || (!p.state && diskUsedPct != null && diskUsedPct >= 95)) {
     health = "critical";
     reason = pressureReason("critical pressure");
   } else if (st === "draining") {
@@ -94,12 +94,15 @@ export function classifyWorker(w, snapshotMs) {
   } else if (st === "drained") {
     health = "warn";
     reason = "drained — accepting no new jobs";
-  } else if (p.state === "warning" || (diskUsedPct != null && diskUsedPct >= 88)) {
+  } else if (p.state === "warning" || (!p.state && diskUsedPct != null && diskUsedPct >= 88)) {
     health = "warn";
     reason = pressureReason("pressure warning");
   } else if (p.state === "telemetry_gap") {
     health = "warn";
     reason = p.reason ? `pressure: ${p.reason}` : "no pressure telemetry";
+  } else if (p.state && p.state !== "healthy") {
+    health = "warn";
+    reason = `unrecognized pressure state: ${p.state}`;
   } else if (st === "degraded") {
     health = "warn";
     reason = "worker responding slowly";
@@ -167,6 +170,9 @@ export function classifyDev(d) {
     level = "unreachable";
     const first = Array.isArray(d.collection_errors) ? d.collection_errors[0] : undefined;
     reason = first ? `no response from rch — ${first}` : "no response from rch";
+  } else if (d.posture === "admission_closed") {
+    level = "admission-closed";
+    reason = d.posture_description ?? "Daemon admission is closed; new remote builds are waiting or refused";
   } else if (d.posture && d.posture !== "remote_ready") {
     level = d.posture.includes("local") ? "local-only" : "degraded";
     reason = d.posture_description ?? d.posture;
@@ -283,14 +289,15 @@ export function expandIssues(rows) {
     severity: Array.isArray(i) ? (i[0] ?? null) : null,
     summary: Array.isArray(i) ? (i[1] ?? null) : null,
     remediation: Array.isArray(i) ? (i[2] ?? null) : null,
+    ...(Array.isArray(i) && i.length > 3 ? { worker_id: i[3] ?? null } : {}),
   }));
 }
 
 /** Mirror of `expandActive()` in src/derive.ts — keep in sync. */
-export function expandActive(rows) {
+export function expandActive(rows, exactIds = false) {
   if (!Array.isArray(rows)) return [];
   return rows.map((b) => ({
-    id: Array.isArray(b) ? (b[0] ?? null) : null,
+    id: Array.isArray(b) ? exactBuildId(b[0], exactIds) : null,
     project: Array.isArray(b) ? (b[1] ?? null) : null,
     worker_id: Array.isArray(b) ? (b[2] ?? null) : null,
     command: Array.isArray(b) ? (b[3] ?? null) : null,
@@ -311,7 +318,7 @@ export function expandActive(rows) {
 export function expandQueued(rows) {
   if (!Array.isArray(rows)) return [];
   return rows.map((q) => ({
-    id: Array.isArray(q) ? (q[0] ?? null) : null,
+    id: Array.isArray(q) ? exactBuildId(q[0], true) : null,
     project: Array.isArray(q) ? (q[1] ?? null) : null,
     command: Array.isArray(q) ? (q[2] ?? null) : null,
     position: Array.isArray(q) ? (q[3] ?? null) : null,
@@ -485,7 +492,7 @@ export function buildLlmView(snap, opts = {}) {
     remediation_hints: expandHints(d.hints, snap.strings),
     alert_records: expandAlerts(d.alerts),
     issue_records: expandIssues(d.issues),
-    active_records: expandActive(d.active),
+    active_records: expandActive(d.active, d.active_ids_exact === true),
     queued_records: expandQueued(d.queued),
   }));
 
@@ -628,6 +635,8 @@ export function buildLlmView(snap, opts = {}) {
     cores: w.caps?.num_cpus ?? null,
     load: r1(w.caps?.load_avg_1),
     disk_free_gb: Math.round(w.pressure?.disk_free_gb ?? 0),
+    disk_source: w.pressure?.disk_source ?? "",
+    tmp_disk_free_gb: r1(w.caps?.tmp_disk_free_gb),
     disk_pct: r1(w.diskUsedPct),
     speed: r1(w.speed),
     circuit: w.circuit_state ?? "",
@@ -666,6 +675,7 @@ export function buildLlmView(snap, opts = {}) {
       message: a.message ?? "",
     })),
     issues: (d.issue_records ?? []).map((i) => ({
+      worker: i.worker_id ?? "",
       severity: i.severity ?? "",
       summary: i.summary ?? "",
       remediation: i.remediation ?? "",

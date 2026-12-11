@@ -113,9 +113,16 @@ export function WorkerDrawer({ w, onClose, onOpenDev }: Props) {
         <dl style={{ margin: 0 }}>
           <Row k="State" v={p.state ?? "—"} />
           <Row k="Reason" v={p.reason ?? "—"} />
+          <Row k="Disk scope" v={p.disk_source === "build" ? "build filesystem" : p.disk_source === "tightest" ? "tightest filesystem" : "not reported"} />
           <Row k="Disk free" v={fmtGb(p.disk_free_gb, 1)} />
           <Row k="Disk total" v={fmtGb(p.disk_total_gb, 1)} />
           <Row k="Disk used" v={w.diskUsedPct != null ? `${w.diskUsedPct.toFixed(1)}%` : "—"} />
+          {p.disk_source === "build" && (
+            <Row k="Tightest mount free" v={fmtGb(p.tightest_disk_free_gb, 1)} />
+          )}
+          {(w.caps.tmp_disk_free_gb != null || w.caps.tmp_disk_total_gb != null) && (
+            <Row k="/tmp (capability probe)" v={`${fmtGb(w.caps.tmp_disk_free_gb, 1)} free / ${fmtGb(w.caps.tmp_disk_total_gb, 1)}`} />
+          )}
           <Row
             k="Disk IO util"
             v={p.disk_io_util_pct != null ? `${p.disk_io_util_pct.toFixed(0)}%` : "—"}

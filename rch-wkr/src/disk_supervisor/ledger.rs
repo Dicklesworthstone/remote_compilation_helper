@@ -845,24 +845,8 @@ pub(super) fn process_snapshot(heartbeat: &mut impl FnMut() -> Result<()>) -> Re
         let mut result = Snapshot::new();
         for line in output.lines() {
             heartbeat()?;
-            let fields: Vec<_> = line.split_whitespace().collect();
-            if fields.len() != 4 {
-                return Err(Failure::unavailable("invalid process census"));
-            }
-            let number = |index: usize| {
-                fields[index]
-                    .parse::<u32>()
-                    .map_err(|_| Failure::unavailable("invalid process census"))
-            };
-            let pid = number(0)?;
-            let parent = number(1)?;
-            let group = number(2)?;
-            let state = fields[3]
-                .chars()
-                .next()
-                .filter(|state| "RSDTIUZE".contains(*state))
-                .ok_or_else(|| Failure::unavailable("invalid process census"))?;
-            if pid == 0 || result.contains_key(&pid) {
+            let (pid, parent, group, state) = parse_darwin_census_line(line)?;
+            if result.contains_key(&pid) {
                 return Err(Failure::unavailable("invalid process census"));
             }
             // This exact probe has already exited and been reaped. Its own
@@ -892,6 +876,39 @@ pub(super) fn process_snapshot(heartbeat: &mut impl FnMut() -> Result<()>) -> Re
         let _ = child.try_wait();
     }
     result
+}
+
+/// Parse one Darwin `/bin/ps -axo pid=,ppid=,pgid=,stat=` line into
+/// `(pid, ppid, pgid, state)`.
+///
+/// macOS prints `?` as the first state character when a process has no thread
+/// state to report: one that is still forking, or one that has started exiting
+/// (`?E`). Such a line is valid census input, not corruption. Its record stays
+/// alive (`ProcessRecord::is_alive`), so a `?` process inside a build group
+/// still holds that group open (bd-73pj1). Malformed lines still fail closed.
+#[cfg(any(target_os = "macos", test))]
+fn parse_darwin_census_line(line: &str) -> Result<(u32, u32, u32, char)> {
+    let fields: Vec<_> = line.split_whitespace().collect();
+    if fields.len() != 4 {
+        return Err(Failure::unavailable("invalid process census"));
+    }
+    let number = |index: usize| {
+        fields[index]
+            .parse::<u32>()
+            .map_err(|_| Failure::unavailable("invalid process census"))
+    };
+    let pid = number(0)?;
+    let parent = number(1)?;
+    let group = number(2)?;
+    let state = fields[3]
+        .chars()
+        .next()
+        .filter(|state| "RSDTIUZE?".contains(*state))
+        .ok_or_else(|| Failure::unavailable("invalid process census"))?;
+    if pid == 0 {
+        return Err(Failure::unavailable("invalid process census"));
+    }
+    Ok((pid, parent, group, state))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -975,6 +992,58 @@ pub(super) fn check_owner(group: u32, boot: &str, start: &str, parent: u32) -> R
         ));
     }
     Ok(())
+}
+
+/// Launcher scaffolding roots: live build-group members that were already
+/// direct children of a control other than the supervisor when the guardian
+/// started, so before any workload existed (bd-jp071). The scoped launch's
+/// lifecycle watchdog is one: a sibling of the guardian, started by the
+/// launcher shell and armed until the outer supervisor proves cleanup.
+pub(super) fn scaffolding_roots(
+    snapshot: &Snapshot,
+    group: u32,
+    supervisor: u32,
+    controls: &BTreeSet<u32>,
+) -> Snapshot {
+    snapshot
+        .values()
+        .filter(|record| {
+            record.group == group
+                && record.is_alive()
+                && !controls.contains(&record.pid)
+                && record.parent != supervisor
+                && controls.contains(&record.parent)
+        })
+        .map(|record| (record.pid, record.clone()))
+        .collect()
+}
+
+/// Whether `record` is, or descends from, a scaffolding root that keeps its
+/// recorded parent and birth, without passing through the supervisor (the
+/// workload's parent) or leaving the build group. Anything the workload
+/// spawned, an orphan reparented outside the group, and a later child of a
+/// control are never scaffolding, so they remain background writers.
+pub(super) fn is_launcher_scaffolding(
+    record: &ProcessRecord,
+    snapshot: &Snapshot,
+    roots: &Snapshot,
+    group: u32,
+    supervisor: u32,
+) -> bool {
+    let mut current = record;
+    let mut seen = BTreeSet::new();
+    loop {
+        if current.group != group || current.pid == supervisor || !seen.insert(current.pid) {
+            return false;
+        }
+        if let Some(root) = roots.get(&current.pid) {
+            return root.parent == current.parent && root.start == current.start;
+        }
+        let Some(parent) = snapshot.get(&current.parent) else {
+            return false;
+        };
+        current = parent;
+    }
 }
 
 pub(super) fn kill_descendant(record: &ProcessRecord, group: u32) -> Result<()> {
@@ -1093,6 +1162,147 @@ mod tests {
             .iter()
             .map(|group| (*group, record(*group, 'S')))
             .collect()
+    }
+
+    #[test]
+    fn darwin_census_accepts_question_mark_states_and_keeps_them_alive() {
+        // bd-73pj1: macOS ps prints `?` for a process still forking and `?E`
+        // for one that has started exiting. Lines seen on mminiold and
+        // mac-studio; neither may fail the whole census.
+        for (line, expected) in [
+            ("61673   958 61673 ?Es", (61673, 958, 61673, '?')),
+            ("  412   409   409 ?", (412, 409, 409, '?')),
+            ("  413   409   409 ?E", (413, 409, 409, '?')),
+            ("    1     0     1 Ss", (1, 0, 1, 'S')),
+            ("  900     1   900 Z", (900, 1, 900, 'Z')),
+        ] {
+            assert_eq!(
+                parse_darwin_census_line(line).unwrap(),
+                expected,
+                "{line:?}"
+            );
+        }
+        let forking = ProcessRecord {
+            state: '?',
+            ..record(409, 'S')
+        };
+        assert!(
+            forking.is_alive(),
+            "a `?` process still holds its group open"
+        );
+    }
+
+    fn member(pid: u32, parent: u32, group: u32, start: Option<&str>) -> (u32, ProcessRecord) {
+        (
+            pid,
+            ProcessRecord {
+                pid,
+                parent,
+                group,
+                state: 'S',
+                start: start.map(str::to_owned),
+            },
+        )
+    }
+
+    #[test]
+    fn launcher_scaffolding_covers_the_pre_workload_watchdog_tree_only() {
+        // bd-jp071 shape: leader shell 10 -> guardian 11 -> supervisor 12 ->
+        // workload 13; watchdog 20 is the leader's other child, with its
+        // transient `sleep` 21. Group 10 throughout.
+        const GROUP: u32 = 10;
+        const SUPERVISOR: u32 = 12;
+        let controls = BTreeSet::from([12, 11, 10]);
+        let initial: Snapshot = [
+            member(10, 1, GROUP, None),
+            member(11, 10, GROUP, None),
+            member(12, 11, GROUP, None),
+            member(20, 10, GROUP, None),
+            member(21, 20, GROUP, None),
+            member(99, 10, 99, None), // other group: never a root
+        ]
+        .into_iter()
+        .collect();
+        let roots = scaffolding_roots(&initial, GROUP, SUPERVISOR, &controls);
+        assert_eq!(roots.keys().copied().collect::<Vec<_>>(), vec![20]);
+
+        let finished: Snapshot = [
+            member(10, 1, GROUP, None),
+            member(11, 10, GROUP, None),
+            member(12, 11, GROUP, None),
+            member(20, 10, GROUP, None),
+            member(22, 20, GROUP, None), // watchdog's next sleep
+            member(23, 22, GROUP, None), // and anything under it
+            member(14, 1, GROUP, None),  // workload grandchild, orphaned to launchd
+            member(15, 12, GROUP, None), // a late supervisor child
+            member(16, 15, GROUP, None), // workload descendant
+            member(40, 10, GROUP, None), // a later leader child: not pre-workload
+            member(41, 11, GROUP, None), // a later guardian child
+        ]
+        .into_iter()
+        .collect();
+        let scaffolding = |pid: u32| {
+            is_launcher_scaffolding(&finished[&pid], &finished, &roots, GROUP, SUPERVISOR)
+        };
+        for pid in [20, 22, 23] {
+            assert!(scaffolding(pid), "pid {pid} is launcher scaffolding");
+        }
+        for pid in [14, 15, 16, 40, 41] {
+            assert!(!scaffolding(pid), "pid {pid} must stay a background writer");
+        }
+    }
+
+    #[test]
+    fn launcher_scaffolding_requires_the_recorded_root_identity() {
+        const GROUP: u32 = 10;
+        let roots: Snapshot = [member(20, 10, GROUP, Some("birth-a"))]
+            .into_iter()
+            .collect();
+        let check = |record: (u32, ProcessRecord)| {
+            let snapshot: Snapshot = [
+                member(10, 1, GROUP, Some("leader")),
+                member(12, 11, GROUP, Some("supervisor")),
+                record.clone(),
+            ]
+            .into_iter()
+            .collect();
+            is_launcher_scaffolding(&record.1, &snapshot, &roots, GROUP, 12)
+        };
+        assert!(check(member(20, 10, GROUP, Some("birth-a"))));
+        // A reused pid: new birth, or reparented under the supervisor.
+        assert!(!check(member(20, 10, GROUP, Some("birth-b"))));
+        assert!(!check(member(20, 12, GROUP, Some("birth-a"))));
+        // A root that left the build group is no longer scaffolding.
+        assert!(!check(member(20, 10, 77, Some("birth-a"))));
+        // A parent cycle in a torn census terminates and fails closed.
+        let cycle: Snapshot = [member(30, 31, GROUP, None), member(31, 30, GROUP, None)]
+            .into_iter()
+            .collect();
+        assert!(!is_launcher_scaffolding(
+            &cycle[&30],
+            &cycle,
+            &roots,
+            GROUP,
+            12
+        ));
+    }
+
+    #[test]
+    fn darwin_census_still_rejects_malformed_lines() {
+        for line in [
+            "",
+            "1 2 3",
+            "1 2 3 S extra",
+            "x 1 1 S",
+            "1 x 1 S",
+            "1 1 x S",
+            "-1 1 1 S",
+            "0 0 0 S",
+            "5 1 5 !",
+            "5 1 5 -",
+        ] {
+            assert!(parse_darwin_census_line(line).is_err(), "{line:?}");
+        }
     }
 
     fn cpu_request(slots: u32, capacity: u32, devices: &[u64]) -> Reservation {

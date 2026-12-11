@@ -925,6 +925,7 @@ mod tests {
     fn active_build(id: u64, worker_id: &str, command: &str) -> ActiveBuildFromApi {
         ActiveBuildFromApi {
             id,
+            id_text: None,
             project_id: "proj".to_string(),
             worker_id: worker_id.to_string(),
             command: command.to_string(),
@@ -1490,6 +1491,7 @@ mod tests {
         // Create build with invalid timestamp
         let active = vec![ActiveBuildFromApi {
             id: 1,
+            id_text: None,
             project_id: "proj".to_string(),
             worker_id: "worker-1".to_string(),
             command: "cargo build".to_string(),

@@ -1468,6 +1468,7 @@ mod tests {
             ],
             active_builds: vec![ActiveBuildFromApi {
                 id: 1,
+                id_text: None,
                 project_id: "proj".to_string(),
                 worker_id: "worker-a".to_string(),
                 command: "cargo build".to_string(),

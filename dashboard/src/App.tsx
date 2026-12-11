@@ -456,6 +456,7 @@ export default function App() {
 
   const ageSec = (now - new Date(snap.generated_at).getTime()) / 1000;
   const hardProblems = devs.filter((d) => d.level === "local-only" || d.level === "unreachable");
+  const admissionClosed = devs.filter((d) => d.level === "admission-closed");
   // Minutes until the next auto-refresh, for the header countdown. Anchored to
   // when the current snapshot was decrypted, so it survives re-unlocks.
   const autoInMin =
@@ -491,6 +492,14 @@ export default function App() {
           {hardProblems.length} dev machine{hardProblems.length === 1 ? "" : "s"} not offloading:{" "}
           {hardProblems.map((d) => d.id).join(", ")}. Builds there are running locally, or the box
           cannot be reached.
+        </div>
+      )}
+
+      {admissionClosed.length > 0 && (
+        <div className="banner">
+          Admission is closed on {admissionClosed.map((d) => d.id).join(", ")}. New remote builds
+          are waiting or refused. Inspect <code>rch daemon admission status --json</code> on
+          each affected dev machine for the blocker.
         </div>
       )}
 

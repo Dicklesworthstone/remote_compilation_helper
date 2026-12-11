@@ -46,6 +46,7 @@ pub mod fleet_status;
 pub mod footprints;
 pub mod force_resync;
 pub mod gc_roots;
+pub mod hook_decision;
 pub mod hooks;
 pub mod incident;
 pub mod incident_ledger;

@@ -94,6 +94,121 @@ fn readiness_provisions_a_physically_allocated_reserve_once() {
     );
 }
 
+#[tokio::test]
+async fn large_gc_root_inventory_stays_out_of_reserve_and_shell_arguments() {
+    use rch_common::stale_target_reap::{
+        MIN_POOLED_IDLE_MINUTES, enumerate_targets_command_for_roots_with_reserve,
+        parse_scan_root_reports, parse_target_entries, parse_worker_reap_metrics,
+        worker_sweep_command_for_roots_under_pressure_with_registry,
+    };
+    use std::time::Duration;
+
+    let fixture = Fixture::new();
+    let temporary = fixture._root.path().join("worker-temp");
+    std::fs::create_dir_all(&temporary).unwrap();
+    // High-entropy paths defeat compression, unlike repeated padding. This
+    // exceeds both a single Linux argv string and Darwin's total argv budget.
+    // Each component and complete path remains within the real path limits.
+    let roots: Vec<String> = (0..549)
+        .map(|index| {
+            let components = (0..8)
+                .map(|part| {
+                    blake3::hash(format!("gc-root-{index}-{part}").as_bytes())
+                        .to_hex()
+                        .to_string()
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            format!("{}/offroot/{components}", fixture._root.path().display())
+        })
+        .collect();
+    assert!(roots.iter().map(String::len).sum::<usize>() > 256 * 1024);
+    let mut targets = Vec::new();
+    for index in [0, 274, 548] {
+        let target = Path::new(&roots[index]).join(".rch-target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("sentinel"), b"recent build outputs").unwrap();
+        targets.push(target);
+    }
+    let sweep = worker_sweep_command_for_roots_under_pressure_with_registry(
+        &roots,
+        60,
+        Some(MIN_POOLED_IDLE_MINUTES),
+        None,
+        0,
+        fixture.registry(),
+    )
+    .unwrap();
+    let inventory =
+        enumerate_targets_command_for_roots_with_reserve(&roots, fixture.registry()).unwrap();
+    for (operation, command) in [("sweep", sweep), ("inventory", inventory)] {
+        let prepared =
+            rch_common::ssh::remote_shell_command(&rch_common::WorkerConfig::default(), &command);
+        assert_eq!(prepared.command, "sh -s");
+        let script = prepared.stdin_script.unwrap();
+        let mut child = tokio::process::Command::new("sh")
+            .arg("-s")
+            .env("RCH_WKR_BIN", env!("CARGO_BIN_EXE_rch-wkr"))
+            .env_remove("RCH_RECOVERY_RESERVE_FD")
+            .env("TMPDIR", &temporary)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let (written, output) = tokio::time::timeout(Duration::from_secs(90), async {
+            tokio::join!(
+                rch_common::ssh::write_ssh_command_stdin(stdin, &script),
+                child.wait_with_output(),
+            )
+        })
+        .await
+        .expect("complete reserve-backed root command must finish");
+        written.unwrap();
+        let output = output.unwrap();
+        assert!(output.status.success(), "{operation}: {}", stderr(&output));
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let reports = parse_scan_root_reports(&stdout);
+        assert_eq!(
+            reports.len(),
+            roots.len(),
+            "{operation}: no off-root mirror may be lost"
+        );
+        assert_eq!(
+            reports
+                .iter()
+                .map(|report| report.requested.as_deref().unwrap())
+                .collect::<Vec<_>>(),
+            roots.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        if operation == "sweep" {
+            assert_eq!(parse_worker_reap_metrics(&stdout), Some((0, 0)));
+        } else {
+            let entries = parse_target_entries(&stdout);
+            assert_eq!(entries.len(), targets.len());
+            let observed: std::collections::BTreeSet<_> =
+                entries.into_iter().map(|entry| entry.path).collect();
+            let expected: std::collections::BTreeSet<_> = targets
+                .iter()
+                .map(|target| target.canonicalize().unwrap().to_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(observed, expected);
+        }
+        assert_eq!(
+            std::fs::metadata(fixture.reserve()).unwrap().len(),
+            CAPACITY
+        );
+        for target in &targets {
+            assert_eq!(
+                std::fs::read(target.join("sentinel")).unwrap(),
+                b"recent build outputs"
+            );
+        }
+    }
+}
+
 #[test]
 fn admission_wrapper_preserves_piped_roots_and_shared_lease() {
     let fixture = Fixture::new();

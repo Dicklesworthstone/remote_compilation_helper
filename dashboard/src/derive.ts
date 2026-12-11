@@ -22,6 +22,7 @@ import type {
   WorkerSlotPair,
   WorkerView,
 } from "./types";
+import { exactBuildId } from "./problems";
 
 /** Snapshots older than this are called out — stale data is worse than none. */
 export const STALE_WARN_SECONDS = 15 * 60;
@@ -110,7 +111,7 @@ export function classify(w: Worker, snapshotMs: number): WorkerView {
   } else if (staleSeconds != null && staleSeconds > STALE_CRIT_SECONDS) {
     health = "offline";
     healthReason = `not seen for ${Math.round(staleSeconds / 60)}m`;
-  } else if (p.state === "critical" || (diskUsedPct != null && diskUsedPct >= 95)) {
+  } else if (p.state === "critical" || (!p.state && diskUsedPct != null && diskUsedPct >= 95)) {
     health = "critical";
     healthReason = pressureReason("critical pressure");
   } else if (st === "draining") {
@@ -121,7 +122,7 @@ export function classify(w: Worker, snapshotMs: number): WorkerView {
     // to a healthy idle worker on every other surface, which is the trap.
     health = "warn";
     healthReason = "drained — accepting no new jobs";
-  } else if (p.state === "warning" || (diskUsedPct != null && diskUsedPct >= 88)) {
+  } else if (p.state === "warning" || (!p.state && diskUsedPct != null && diskUsedPct >= 88)) {
     health = "warn";
     healthReason = pressureReason("pressure warning");
   } else if (p.state === "telemetry_gap") {
@@ -129,6 +130,9 @@ export function classify(w: Worker, snapshotMs: number): WorkerView {
     // idea how this worker is doing" rendered green.
     health = "warn";
     healthReason = p.reason ? `pressure: ${p.reason}` : "no pressure telemetry";
+  } else if (p.state && p.state !== "healthy") {
+    health = "warn";
+    healthReason = `unrecognized pressure state: ${p.state}`;
   } else if (st === "degraded") {
     health = "warn";
     healthReason = "worker responding slowly";
@@ -441,13 +445,14 @@ export function expandIssues(rows: IssueTuple[] | undefined): Issue[] {
     severity: Array.isArray(i) ? (i[0] ?? null) : null,
     summary: Array.isArray(i) ? (i[1] ?? null) : null,
     remediation: Array.isArray(i) ? (i[2] ?? null) : null,
+    ...(Array.isArray(i) && i.length > 3 ? { worker_id: i[3] ?? null } : {}),
   }));
 }
 
-export function expandActive(rows: ActiveBuildTuple[] | undefined): ActiveBuild[] {
+export function expandActive(rows: ActiveBuildTuple[] | undefined, exactIds = false): ActiveBuild[] {
   if (!Array.isArray(rows)) return [];
   return rows.map((b) => ({
-    id: Array.isArray(b) ? (b[0] ?? null) : null,
+    id: Array.isArray(b) ? exactBuildId(b[0], exactIds) : null,
     project: Array.isArray(b) ? (b[1] ?? null) : null,
     worker_id: Array.isArray(b) ? (b[2] ?? null) : null,
     command: Array.isArray(b) ? (b[3] ?? null) : null,
@@ -467,7 +472,7 @@ export function expandActive(rows: ActiveBuildTuple[] | undefined): ActiveBuild[
 export function expandQueued(rows: QueuedBuildTuple[] | undefined): QueuedBuild[] {
   if (!Array.isArray(rows)) return [];
   return rows.map((q) => ({
-    id: Array.isArray(q) ? (q[0] ?? null) : null,
+    id: Array.isArray(q) ? exactBuildId(q[0], true) : null,
     project: Array.isArray(q) ? (q[1] ?? null) : null,
     command: Array.isArray(q) ? (q[2] ?? null) : null,
     position: Array.isArray(q) ? (q[3] ?? null) : null,
@@ -535,6 +540,9 @@ export function classifyDispatcher(d: Dispatcher, strings?: unknown): Dispatcher
     // used to collapse into one string, and they have three different fixes.
     const first = Array.isArray(d.collection_errors) ? d.collection_errors[0] : undefined;
     levelReason = first ? `no response from rch — ${first}` : "no response from rch";
+  } else if (d.posture === "admission_closed") {
+    level = "admission-closed";
+    levelReason = d.posture_description ?? "Daemon admission is closed; new remote builds are waiting or refused";
   } else if (d.posture && d.posture !== "remote_ready") {
     level = d.posture.includes("local") ? "local-only" : "degraded";
     levelReason = d.posture_description ?? d.posture;
@@ -559,7 +567,7 @@ export function classifyDispatcher(d: Dispatcher, strings?: unknown): Dispatcher
     remediation_hints: expandHints(d.hints, table),
     alert_records: expandAlerts(d.alerts),
     issue_records: expandIssues(d.issues),
-    active_records: expandActive(d.active),
+    active_records: expandActive(d.active, d.active_ids_exact === true),
     queued_records: expandQueued(d.queued),
     level,
     levelReason,
@@ -590,6 +598,7 @@ export function healthRank(h: HealthLevel): number {
 
 export const DEV_ORDER: DevLevel[] = [
   "unreachable",
+  "admission-closed",
   "local-only",
   "degraded",
   "offloading",

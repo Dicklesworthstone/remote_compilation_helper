@@ -7,6 +7,679 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use tracing::{debug, info, warn};
 
+/// Native observation for Windows GC/cache status, before logging or Tokio.
+/// Failure leaves an incomplete observation, never a successful empty scan.
+pub(crate) fn inventory_main(arguments: &[std::ffi::OsString]) -> i32 {
+    match inventory::run(arguments, &mut std::io::stdout().lock()) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("RCH_CACHE_INVENTORY_INCOMPLETE: {error:#}");
+            74
+        }
+    }
+}
+
+/// The former MSYS find/stat pipeline paid Windows POSIX-emulation costs for
+/// every file and sent every size through awk. DirEntry metadata uses native
+/// directory-enumeration facts on Windows; each candidate is walked only once.
+/// These are apparent/logical bytes, matching find `%s` / BSD stat `%z` in the
+/// existing inventory protocol, NOT allocated disk usage or collection proof.
+mod inventory {
+    use anyhow::{Context as _, Result, bail, ensure};
+    use rch_common::stale_target_reap::GcClass;
+    use std::collections::HashSet;
+    use std::ffi::OsString;
+    use std::fs::{self, Metadata, ReadDir};
+    use std::io::Write;
+    use std::path::{Component, Path, PathBuf};
+    use std::time::{Duration, Instant, UNIX_EPOCH};
+
+    const PROBE: &str = "rch-wkr cache-inventory v1\n";
+    const BASE_DEPTH: usize = 8;
+    const TEMP_DEPTH: usize = 6;
+    const MAX_TREE_DEPTH: usize = 256;
+    const MAX_ENTRIES: usize = 5_000_000;
+    const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_DURATION: Duration = Duration::from_secs(120);
+
+    struct Budget {
+        deadline: Instant,
+        entries_left: usize,
+        output_left: usize,
+    }
+
+    impl Default for Budget {
+        fn default() -> Self {
+            Self {
+                deadline: Instant::now() + MAX_DURATION,
+                entries_left: MAX_ENTRIES,
+                output_left: MAX_OUTPUT_BYTES,
+            }
+        }
+    }
+
+    impl Budget {
+        fn check(&self) -> Result<()> {
+            ensure!(Instant::now() < self.deadline, "inventory deadline expired");
+            Ok(())
+        }
+
+        fn entry(&mut self) -> Result<()> {
+            self.check()?;
+            self.entries_left = self
+                .entries_left
+                .checked_sub(1)
+                .context("inventory entry bound exceeded")?;
+            Ok(())
+        }
+
+        fn emit(&mut self, output: &mut impl Write, record: &str) -> Result<()> {
+            self.check()?;
+            self.output_left = self
+                .output_left
+                .checked_sub(record.len())
+                .context("inventory output bound exceeded")?;
+            output.write_all(record.as_bytes())?;
+            // Complete per-candidate records are delivered promptly, without
+            // an unbounded in-memory inventory or worker scratch files.
+            output.flush()?;
+            Ok(())
+        }
+    }
+
+    fn protocol_path(path: &Path) -> Result<String> {
+        let text = path.to_str().context("inventory path is not UTF-8")?;
+        ensure!(
+            !text.is_empty() && text.len() <= 4096 && !text.chars().any(char::is_control),
+            "invalid inventory path"
+        );
+        #[cfg(windows)]
+        {
+            // canonicalize returns a verbatim disk path. Do not send that
+            // spelling to POSIX consumers, nor turn UNC/device paths into a
+            // drive path by guessing. The Windows GC contract admits drives.
+            let text = text.strip_prefix(r"\\?\").unwrap_or(text);
+            let bytes = text.as_bytes();
+            ensure!(
+                bytes.len() > 3
+                    && bytes[0].is_ascii_alphabetic()
+                    && bytes[1] == b':'
+                    && matches!(bytes[2], b'/' | b'\\'),
+                "inventory requires a non-root drive path"
+            );
+            Ok(text.replace('\\', "/"))
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(text.to_owned())
+        }
+    }
+
+    fn validate_root(path: &Path) -> Result<String> {
+        let text = protocol_path(path)?;
+        ensure!(
+            path.is_absolute()
+                && path.file_name().is_some()
+                && !path
+                    .components()
+                    .any(|part| matches!(part, Component::ParentDir)),
+            "inventory root must be an absolute non-root directory"
+        );
+        Ok(text)
+    }
+
+    fn is_link(metadata: &Metadata) -> bool {
+        if metadata.file_type().is_symlink() {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt as _;
+            // Includes junctions and other reparse directories which are not
+            // necessarily reported as symbolic links by FileType.
+            metadata.file_attributes() & 0x400 != 0
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    fn physical_root(path: &Path, missing_ok: bool) -> Result<Option<PathBuf>> {
+        validate_root(path)?;
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if missing_ok && error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error).context("inspect inventory root"),
+        };
+        ensure!(
+            metadata.is_dir() && !is_link(&metadata),
+            "inventory root is not a physical directory"
+        );
+        let physical = path.canonicalize().context("resolve inventory root")?;
+        validate_root(&physical)?;
+        let resolved = fs::symlink_metadata(&physical)?;
+        ensure!(
+            resolved.is_dir() && !is_link(&resolved),
+            "resolved inventory root changed"
+        );
+        Ok(Some(physical))
+    }
+
+    /// Keep a bounded number of directory iterators, not a Vec of all names in
+    /// a potentially huge cache. Neither discovery nor measurement follows a
+    /// descendant symlink/reparse point. I/O failures are never silently skipped.
+    struct Frame {
+        depth: usize,
+        entries: ReadDir,
+    }
+
+    impl Frame {
+        fn open(directory: &Path, depth: usize) -> Result<Self> {
+            ensure!(
+                depth <= MAX_TREE_DEPTH,
+                "inventory tree depth bound exceeded"
+            );
+            let metadata = fs::symlink_metadata(directory)?;
+            ensure!(
+                metadata.is_dir() && !is_link(&metadata),
+                "inventory directory changed"
+            );
+            Ok(Self {
+                depth,
+                entries: fs::read_dir(directory).context("read inventory directory")?,
+            })
+        }
+    }
+
+    fn add_metadata(metadata: &Metadata, bytes: &mut u64, newest: &mut u64) -> Result<()> {
+        *bytes = bytes
+            .checked_add(metadata.len())
+            .context("inventory size overflow")?;
+        let modified = metadata
+            .modified()
+            .context("read inventory modification time")?
+            .duration_since(UNIX_EPOCH)
+            .context("inventory modification time predates epoch")?
+            .as_secs();
+        ensure!(modified > 0, "invalid inventory modification time");
+        *newest = (*newest).max(modified);
+        Ok(())
+    }
+
+    fn measure(root: &Path, metadata: &Metadata, budget: &mut Budget) -> Result<(u64, u64)> {
+        let (mut bytes, mut newest) = (0, 0);
+        add_metadata(metadata, &mut bytes, &mut newest)?;
+        let mut stack = vec![Frame::open(root, 0)?];
+        while let Some(frame) = stack.last_mut() {
+            budget.check()?;
+            let Some(entry) = frame.entries.next() else {
+                stack.pop();
+                continue;
+            };
+            budget.entry()?;
+            let entry = entry.context("read inventory entry")?;
+            let path = entry.path();
+            protocol_path(&path)?;
+            let metadata = entry.metadata().context("inspect inventory entry")?;
+            add_metadata(&metadata, &mut bytes, &mut newest)?;
+            if metadata.is_dir() && !is_link(&metadata) {
+                let next = Frame::open(&path, frame.depth + 1)?;
+                stack.push(next);
+            }
+        }
+        // Measurements are observations of a changing tree, not a frozen
+        // snapshot. At least refuse a final link/type substitution of its root.
+        let current = fs::symlink_metadata(root)?;
+        ensure!(
+            current.is_dir() && !is_link(&current),
+            "inventory candidate changed"
+        );
+        Ok((newest, bytes / 1024))
+    }
+
+    fn candidate(
+        path: &Path,
+        metadata: &Metadata,
+        seen: &mut HashSet<String>,
+        budget: &mut Budget,
+        output: &mut impl Write,
+    ) -> Result<bool> {
+        let text = protocol_path(path)?;
+        if GcClass::from_path(&text) == GcClass::Unrecognized {
+            return Ok(false);
+        }
+        // Physical roots have already been resolved. Overlapping base/temp
+        // walks must not count the same target twice.
+        // Do not case-fold names: Windows can enable case-sensitive directory
+        // entries, so two different targets must not silently collapse.
+        if seen.insert(text.clone()) {
+            let (newest, kb) = measure(path, metadata, budget)?;
+            budget.emit(
+                output,
+                &format!("RCH_TARGET_ENTRY {newest} {kb} unknown unknown {text}\n"),
+            )?;
+        }
+        Ok(true)
+    }
+
+    fn scan(
+        root: &Path,
+        max_depth: usize,
+        seen: &mut HashSet<String>,
+        budget: &mut Budget,
+        output: &mut impl Write,
+    ) -> Result<()> {
+        budget.entry()?;
+        let metadata = fs::symlink_metadata(root)?;
+        if candidate(root, &metadata, seen, budget, output)? {
+            return Ok(());
+        }
+        let mut stack = vec![Frame::open(root, 0)?];
+        while let Some(frame) = stack.last_mut() {
+            budget.check()?;
+            let Some(entry) = frame.entries.next() else {
+                stack.pop();
+                continue;
+            };
+            budget.entry()?;
+            let entry = entry.context("read inventory discovery entry")?;
+            let path = entry.path();
+            protocol_path(&path)?;
+            let metadata = entry
+                .metadata()
+                .context("inspect inventory discovery entry")?;
+            if !metadata.is_dir() || is_link(&metadata) {
+                continue;
+            }
+            if candidate(&path, &metadata, seen, budget, output)? {
+                continue;
+            }
+            let depth = frame.depth + 1;
+            if depth < max_depth {
+                stack.push(Frame::open(&path, depth)?);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn run(arguments: &[OsString], output: &mut impl Write) -> Result<()> {
+        run_with_budget(arguments, output, &mut Budget::default())
+    }
+
+    fn run_with_budget(
+        arguments: &[OsString],
+        output: &mut impl Write,
+        budget: &mut Budget,
+    ) -> Result<()> {
+        if arguments == [OsString::from("probe")] {
+            return budget.emit(output, PROBE);
+        }
+        let (root, temp) = match arguments {
+            [operation, root] if operation == "scan" => (Path::new(root), None),
+            [operation, root, temp] if operation == "scan" => {
+                (Path::new(root), Some(Path::new(temp)))
+            }
+            _ => bail!("expected probe or scan <root> [<temp-root>]"),
+        };
+        // Validate both roots before emitting any records. A missing transfer
+        // root is reported explicitly; it does not hide the worker temp caches.
+        let requested = validate_root(root)?;
+        let root = physical_root(root, true)?;
+        let temp = temp
+            .map(|path| physical_root(path, false))
+            .transpose()?
+            .flatten();
+        budget.emit(output, &format!("RCH_GC_ROOT base {requested}\n"))?;
+        match root.as_ref() {
+            Some(root) => budget.emit(
+                output,
+                &format!("RCH_GC_ROOT resolved {}\n", protocol_path(root)?),
+            )?,
+            None => budget.emit(
+                output,
+                &format!("RCH_GC_ROOT_SKIPPED {requested} missing\n"),
+            )?,
+        }
+        if let Some(temp) = temp.as_ref() {
+            budget.emit(
+                output,
+                &format!("RCH_GC_ROOT tmp {}\n", protocol_path(temp)?),
+            )?;
+        }
+        budget.emit(
+            output,
+            "RCH_GC_GATES handles=0 handles_source=unsupported procs=0\n",
+        )?;
+        let mut seen = HashSet::new();
+        if let Some(root) = root.as_ref() {
+            scan(root, BASE_DEPTH, &mut seen, budget, output)?;
+        }
+        if let Some(temp) = temp.as_ref()
+            && root.as_ref() != Some(temp)
+        {
+            scan(temp, TEMP_DEPTH, &mut seen, budget, output)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use rch_common::stale_target_reap::{
+            GateEvidence, evaluate_windows_gc_candidate, parse_gate_availability,
+            parse_target_entries,
+        };
+
+        fn fixture() -> tempfile::TempDir {
+            tempfile::Builder::new()
+                .prefix("rch-native-cache-inventory-")
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap()
+        }
+
+        fn arguments(root: &Path, temp: Option<&Path>) -> Vec<OsString> {
+            let mut arguments = vec!["scan".into(), root.as_os_str().to_owned()];
+            if let Some(temp) = temp {
+                arguments.push(temp.as_os_str().to_owned());
+            }
+            arguments
+        }
+
+        fn observe(root: &Path, temp: Option<&Path>) -> String {
+            let mut output = Vec::new();
+            run(&arguments(root, temp), &mut output).unwrap();
+            String::from_utf8(output).unwrap()
+        }
+
+        #[test]
+        fn native_inventory_reports_logical_bytes_and_keeps_all_target_classes() {
+            let fixture = fixture();
+            let base = fixture.path().join("base");
+            let temp = fixture.path().join("temp");
+            fs::create_dir(&base).unwrap();
+            fs::create_dir(&temp).unwrap();
+            let mut expected = std::collections::BTreeMap::new();
+            for (root, name) in [
+                (&base, ".rch-target-worker-job-1"),
+                (&base, ".rch-target-worker-pid-2"),
+                (&base, ".rch-target-worker-pool-key"),
+                (&base, ".rch-target"),
+                (&temp, "rch-cargo-cache-worker"),
+                (&temp, "rch_target_legacy"),
+            ] {
+                let target = root.join("project/hash").join(name);
+                fs::create_dir_all(&target).unwrap();
+                let child = target.join("deep");
+                fs::create_dir(&child).unwrap();
+                let artifact = child.join("artifact");
+                let file = fs::File::create_new(&artifact).unwrap();
+                // A sparse file distinguishes logical length from allocated
+                // blocks. This matches the existing find %s byte contract.
+                file.set_len(65_537).unwrap();
+                let kb = (target.symlink_metadata().unwrap().len()
+                    + child.symlink_metadata().unwrap().len()
+                    + artifact.symlink_metadata().unwrap().len())
+                    / 1024;
+                expected.insert(protocol_path(&target.canonicalize().unwrap()).unwrap(), kb);
+            }
+            fs::create_dir_all(base.join("project/hash/target")).unwrap();
+            let output = observe(&base, Some(&temp));
+            let entries = parse_target_entries(&output);
+            let actual: std::collections::BTreeMap<_, _> = entries
+                .iter()
+                .map(|entry| (entry.path.clone(), entry.kb))
+                .collect();
+            assert_eq!(actual, expected, "{output}");
+            assert_eq!(entries.len(), expected.len());
+            assert!(!parse_gate_availability(&output).both());
+            for entry in entries {
+                assert_eq!(entry.open_handles, GateEvidence::Unknown);
+                assert_eq!(entry.live_process, GateEvidence::Unknown);
+                assert!(!evaluate_windows_gc_candidate(&entry).is_collect());
+            }
+        }
+
+        #[test]
+        fn native_inventory_keeps_temp_with_missing_base_and_deduplicates_overlap() {
+            let fixture = fixture();
+            let base = fixture.path().join("base");
+            let temp = base.join("temp");
+            fs::create_dir_all(temp.join("rch-cargo-cache-worker")).unwrap();
+            let output = observe(&fixture.path().join("missing"), Some(&temp));
+            assert!(output.contains("RCH_GC_ROOT_SKIPPED ") && output.contains(" missing\n"));
+            assert_eq!(parse_target_entries(&output).len(), 1);
+            assert_eq!(parse_target_entries(&observe(&base, Some(&temp))).len(), 1);
+            assert_eq!(parse_target_entries(&observe(&base, Some(&base))).len(), 1);
+            assert_eq!(parse_target_entries(&observe(&base, None)).len(), 1);
+        }
+
+        #[test]
+        fn native_inventory_prunes_candidates_and_preserves_discovery_depths() {
+            let fixture = fixture();
+            let base = fixture.path().join("base");
+            let temp = fixture.path().join("temp");
+            let base_target = base.join("1/2/3/4/5/6/7/.rch-target-worker-job-base");
+            let too_deep = base.join("1/2/3/4/5/6/7/8/.rch-target-worker-job-hidden");
+            let temp_target = temp.join("1/2/3/4/5/rch-cargo-cache-seen");
+            let deep_temp = temp.join("1/2/3/4/5/6/rch-cargo-cache-hidden");
+            for path in [&base_target, &too_deep, &temp_target, &deep_temp] {
+                fs::create_dir_all(path).unwrap();
+            }
+            let nested = base_target.join(".rch-target-worker-pool-nested");
+            fs::create_dir(&nested).unwrap();
+            let entries = parse_target_entries(&observe(&base, Some(&temp)));
+            assert_eq!(entries.len(), 2, "{entries:?}");
+            assert!(
+                entries
+                    .iter()
+                    .any(|entry| entry.path.ends_with("-job-base"))
+            );
+            assert!(entries.iter().any(|entry| entry.path.ends_with("-seen")));
+            // A candidate root itself is depth zero and is measured once.
+            assert_eq!(parse_target_entries(&observe(&base_target, None)).len(), 1);
+        }
+
+        #[test]
+        fn native_inventory_refuses_invalid_roots_and_expired_or_exhausted_budgets() {
+            let fixture = fixture();
+            let target = fixture.path().join(".rch-target-worker-job-1");
+            fs::create_dir(&target).unwrap();
+            fs::write(target.join("artifact"), "keep this data").unwrap();
+            for root in [
+                Path::new("/"),
+                Path::new("relative"),
+                Path::new("/tmp/../other"),
+            ] {
+                let mut output = Vec::new();
+                assert!(run(&arguments(root, None), &mut output).is_err());
+                assert!(output.is_empty());
+            }
+            for mut budget in [
+                Budget {
+                    deadline: Instant::now(),
+                    ..Default::default()
+                },
+                Budget {
+                    entries_left: 0,
+                    ..Default::default()
+                },
+                Budget {
+                    output_left: 1,
+                    ..Default::default()
+                },
+            ] {
+                let mut output = Vec::new();
+                assert!(
+                    run_with_budget(&arguments(&target, None), &mut output, &mut budget).is_err()
+                );
+                assert!(parse_target_entries(&String::from_utf8(output).unwrap()).is_empty());
+            }
+            assert_eq!(
+                fs::read(target.join("artifact")).unwrap(),
+                b"keep this data"
+            );
+            let file_root = target.join("artifact");
+            assert!(run(&arguments(&file_root, None), &mut Vec::new()).is_err());
+            assert!(run(&arguments(&target, Some(&file_root)), &mut Vec::new()).is_err());
+        }
+
+        #[test]
+        fn native_inventory_capability_and_arguments_are_exact() {
+            let mut output = Vec::new();
+            run(&["probe".into()], &mut output).unwrap();
+            assert_eq!(output, PROBE.as_bytes());
+            for arguments in [
+                vec![],
+                vec!["probe".into(), "extra".into()],
+                vec!["scan".into()],
+            ] {
+                let mut output = Vec::new();
+                assert!(run(&arguments, &mut output).is_err());
+                assert!(output.is_empty());
+            }
+        }
+
+        #[test]
+        fn native_inventory_refuses_incomplete_metadata_and_excessive_depth() {
+            let fixture = fixture();
+            let target = fixture.path().join(".rch-target-worker-job-1");
+            fs::create_dir(&target).unwrap();
+            let artifact = target.join("artifact");
+            let file = fs::File::create_new(&artifact).unwrap();
+            file.set_len(4096).unwrap();
+            file.set_times(std::fs::FileTimes::new().set_modified(UNIX_EPOCH))
+                .unwrap();
+            let mut output = Vec::new();
+            assert!(run(&arguments(&target, None), &mut output).is_err());
+            assert!(parse_target_entries(&String::from_utf8(output).unwrap()).is_empty());
+            assert_eq!(artifact.metadata().unwrap().len(), 4096);
+            assert!(Frame::open(&target, MAX_TREE_DEPTH + 1).is_err());
+        }
+
+        #[test]
+        fn native_inventory_stops_on_output_failure_and_directory_disappearance() {
+            struct BrokenOutput;
+            impl Write for BrokenOutput {
+                fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                    Err(std::io::ErrorKind::BrokenPipe.into())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            assert!(run(&["probe".into()], &mut BrokenOutput).is_err());
+
+            struct MoveRoot {
+                root: PathBuf,
+                retained: PathBuf,
+                output: Vec<u8>,
+                moved: bool,
+            }
+            impl Write for MoveRoot {
+                fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                    self.output.extend_from_slice(bytes);
+                    if !self.moved && bytes.starts_with(b"RCH_GC_GATES ") {
+                        fs::rename(&self.root, &self.retained)?;
+                        self.moved = true;
+                    }
+                    Ok(bytes.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            let fixture = fixture();
+            let root = fixture.path().join("root");
+            let target = root.join(".rch-target-worker-job-1");
+            fs::create_dir_all(&target).unwrap();
+            fs::write(target.join("artifact"), "retained").unwrap();
+            let mut output = MoveRoot {
+                root: root.clone(),
+                retained: fixture.path().join("retained"),
+                output: Vec::new(),
+                moved: false,
+            };
+            assert!(run(&arguments(&root, None), &mut output).is_err());
+            assert!(parse_target_entries(&String::from_utf8(output.output).unwrap()).is_empty());
+            assert_eq!(
+                fs::read(output.retained.join(".rch-target-worker-job-1/artifact")).unwrap(),
+                b"retained"
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn native_inventory_never_follows_links_and_keeps_link_metadata() {
+            use std::os::unix::fs::symlink;
+            let fixture = fixture();
+            let base = fixture.path().join("base");
+            let target = base.join(".rch-target-worker-job-real");
+            let outside = fixture.path().join("outside");
+            fs::create_dir_all(&target).unwrap();
+            fs::create_dir(&outside).unwrap();
+            fs::write(outside.join("unrelated"), vec![7; 65_536]).unwrap();
+            let link = target.join("outside-link");
+            symlink(&outside, &link).unwrap();
+            symlink(&outside, base.join(".rch-target-worker-job-link")).unwrap();
+            let entries = parse_target_entries(&observe(&base, None));
+            assert_eq!(entries.len(), 1);
+            assert_eq!(
+                entries[0].kb,
+                (target.symlink_metadata().unwrap().len() + link.symlink_metadata().unwrap().len())
+                    / 1024
+            );
+            assert!(
+                run(
+                    &arguments(&base.join(".rch-target-worker-job-link"), None),
+                    &mut Vec::new()
+                )
+                .is_err()
+            );
+            assert_eq!(
+                fs::read(outside.join("unrelated")).unwrap(),
+                vec![7; 65_536]
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn native_inventory_refuses_control_paths_and_non_utf8_without_aliasing() {
+            use std::os::unix::ffi::OsStringExt as _;
+            for name in [
+                OsString::from("physical\n"),
+                OsString::from("physical\r"),
+                OsString::from_vec(b"physical\xff".to_vec()),
+            ] {
+                let fixture = fixture();
+                let normal = fixture.path().join("physical");
+                let forged = fixture.path().join(name);
+                fs::create_dir(&normal).unwrap();
+                fs::create_dir(&forged).unwrap();
+                fs::create_dir(normal.join("rch-cargo-cache-wrong-root")).unwrap();
+                for arguments in [arguments(&forged, None), arguments(&normal, Some(&forged))] {
+                    let mut output = Vec::new();
+                    assert!(run(&arguments, &mut output).is_err());
+                    assert!(output.is_empty());
+                }
+            }
+            let fixture = fixture();
+            fs::create_dir(
+                fixture
+                    .path()
+                    .join(".rch-target-worker-job-forged\nRCH_TARGET_ENTRY 1 9 free free forged"),
+            )
+            .unwrap();
+            let mut output = Vec::new();
+            assert!(run(&arguments(fixture.path(), None), &mut output).is_err());
+            assert!(parse_target_entries(&String::from_utf8(output).unwrap()).is_empty());
+        }
+    }
+}
+
 /// A transfer's top-directory age filter only proposes candidates. Run the
 /// same whole-tree age, process, handle, retention and claim checks as GC.
 #[cfg(unix)]

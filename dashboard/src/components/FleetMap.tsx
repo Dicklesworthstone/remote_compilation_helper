@@ -49,7 +49,7 @@ function devDot(d: DispatcherView): string {
     ? "ok"
     : d.level === "idle"
       ? "off"
-      : d.level === "degraded"
+      : d.level === "degraded" || d.level === "admission-closed"
         ? "warn"
         : "crit";
 }

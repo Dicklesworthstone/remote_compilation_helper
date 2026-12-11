@@ -251,6 +251,7 @@ where
 /// The no-subcommand hook entry point is already known to be hook mode even
 /// when `RCH_HOOK_MODE` is not set, so callers on that path should bypass the
 /// cache directly instead of depending on environment detection.
+#[cfg(test)]
 pub(crate) fn classify_hook_command<F>(command: &str, classify_fn: F) -> Classification
 where
     F: FnOnce(&str) -> Classification,

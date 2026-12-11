@@ -1013,7 +1013,8 @@ button.kv-link:hover .kv-v {
   background: var(--off-dim);
   color: var(--off);
 }
-.pill.dev-degraded {
+.pill.dev-degraded,
+.pill.dev-admission-closed {
   background: var(--warn-dim);
   color: var(--warn);
 }

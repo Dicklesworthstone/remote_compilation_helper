@@ -7,8 +7,8 @@ mod load;
 
 use crate::hook::{
     cargo_job_count_for_command, estimate_cores_for_command, extract_project_name_with_policy,
-    preferred_workers, query_admission_preview, query_daemon_dry_run, required_runtime_for_job,
-    required_runtime_for_kind, resolve_command_toolchain,
+    job_estimate_is_default, preferred_workers, query_admission_preview, query_daemon_dry_run,
+    required_runtime_for_job, required_runtime_for_kind, resolve_command_toolchain,
 };
 use crate::status_types::{
     DaemonFullStatusResponse, IssueFromApi, SelfTestHistoryResponseFromApi,
@@ -872,6 +872,7 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
                 toolchain,
                 required_runtime,
                 job_mode: true,
+                default_job_cores: job_estimate_is_default(command),
                 required_tools: rule.required_tools.clone(),
                 source_topology: Some(source_topology),
                 isolated_source: topology_policy.is_off_root(),
@@ -1798,6 +1799,7 @@ pub async fn admit(
                 toolchain,
                 required_runtime,
                 job_mode: job,
+                default_job_cores: job && job_estimate_is_default(command),
                 required_tools: pf.required.needs_tools.clone(),
                 source_topology: Some(
                     rch_common::SourceTopology::for_worker_namespace(

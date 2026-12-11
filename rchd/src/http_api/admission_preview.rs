@@ -39,10 +39,16 @@ pub(crate) async fn observe_on_socket(
     let Ok(permit) = Arc::clone(&LIMIT).try_acquire_owned() else {
         return refused("admission_preview_capacity_exhausted");
     };
+    let default_job_cores = request.default_job_cores;
     let Ok(request) = request.into_selection() else {
         return refused("invalid_admission_preview_request");
     };
-    match tokio::time::timeout(PREVIEW_TIMEOUT, observe(ctx, request, Arc::new(permit))).await {
+    match tokio::time::timeout(
+        PREVIEW_TIMEOUT,
+        observe(ctx, request, default_job_cores, Arc::new(permit)),
+    )
+    .await
+    {
         Ok(Ok(response)) => response,
         Ok(Err(message)) => refused(message),
         Err(_) => refused("admission_preview_timed_out"),
@@ -156,11 +162,12 @@ async fn preview(
     permit: Arc<OwnedSemaphorePermit>,
     request: PreviewRequest,
 ) -> Response {
+    let default_job_cores = request.default_job_cores;
     let request = match request.into_selection() {
         Ok(request) => request,
         Err(_) => return error(StatusCode::BAD_REQUEST, "invalid admission-preview request"),
     };
-    match observe(&state.ctx, request, permit).await {
+    match observe(&state.ctx, request, default_job_cores, permit).await {
         Ok(response) => no_store(Json(response).into_response()),
         Err(message) => error(StatusCode::SERVICE_UNAVAILABLE, message),
     }
@@ -193,6 +200,7 @@ fn available_project_lane(ctx: &DaemonContext, project: &str, worker: &str) -> O
 async fn observe(
     ctx: &DaemonContext,
     request: SelectionRequest,
+    default_job_cores: bool,
     permit: Arc<OwnedSemaphorePermit>,
 ) -> Result<PreviewResponse, &'static str> {
     // A restart cannot close admission between this check and the observation.
@@ -241,9 +249,15 @@ async fn observe(
     let mut steered_off_hold = false;
     let mut steered_off_full_lanes = false;
     loop {
+        // Preserve the execution path's distinction between a configured job
+        // default and a job count explicitly supplied by the command. Re-fit
+        // on each attempt because requested workers can change capacity while
+        // source/lane exclusion makes the preview choose again.
+        let request =
+            &*crate::api::fit_default_job_cores(&ctx.pool, &request, default_job_cores).await;
         let result = ctx
             .worker_selector
-            .preview_with_exclusions(&ctx.pool, &request, &excluded)
+            .preview_with_exclusions(&ctx.pool, request, &excluded)
             .await;
         let selected = match result.worker {
             Some(worker) => {
@@ -283,7 +297,7 @@ async fn observe(
                     project_lane,
                     disk_budget: ctx
                         .worker_selector
-                        .build_disk_budget_for_endpoint(&request, &endpoint),
+                        .build_disk_budget_for_endpoint(request, &endpoint),
                 })
             }
             None => None,
@@ -339,6 +353,7 @@ mod tests {
             toolchain: None,
             required_runtime: RequiredRuntime::None,
             job_mode: false,
+            default_job_cores: false,
             required_tools: Vec::new(),
         }
     }
@@ -443,14 +458,9 @@ mod tests {
         }
     }
 
-    /// `rch admit` sends this exact line over the Unix socket and parses this
-    /// exact response. Before this route existed, the daemon closed the
-    /// connection and admit could only report "unknown".
-    #[tokio::test]
-    async fn unix_socket_answers_the_preview_without_admitting_a_build() {
+    async fn preview_over_socket(ctx: &DaemonContext, input: &PreviewRequest) -> PreviewResponse {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let (ctx, _router) = fixture().await;
         let (mut client, server) = tokio::net::UnixStream::pair().unwrap();
         let (shutdown_tx, _shutdown_rx) = tokio::sync::mpsc::channel(1);
         let handler = tokio::spawn(crate::api::handle_connection(
@@ -459,7 +469,7 @@ mod tests {
             shutdown_tx,
         ));
         client
-            .write_all(input().request_line().unwrap().as_bytes())
+            .write_all(input.request_line().unwrap().as_bytes())
             .await
             .unwrap();
         let mut response = String::new();
@@ -470,6 +480,16 @@ mod tests {
         assert!(headers.starts_with("HTTP/1.0 200"), "{headers}");
         let preview: PreviewResponse = serde_json::from_str(body).unwrap();
         preview.validate().unwrap();
+        preview
+    }
+
+    /// `rch admit` sends this exact line over the Unix socket and parses this
+    /// exact response. Before this route existed, the daemon closed the
+    /// connection and admit could only report "unknown".
+    #[tokio::test]
+    async fn unix_socket_answers_the_preview_without_admitting_a_build() {
+        let (ctx, _router) = fixture().await;
+        let preview = preview_over_socket(&ctx, &input()).await;
         let selected = preview.selection.worker.expect("worker");
         assert_eq!(selected.id.as_str(), "requested");
         assert_eq!(
@@ -491,6 +511,126 @@ mod tests {
                 .await,
             4,
         );
+    }
+
+    #[tokio::test]
+    async fn default_job_previews_fit_the_pinned_worker_without_acquiring_ownership() {
+        let _guard = rch_common::test_guard!();
+        let (ctx, router) = fixture().await;
+        let worker = ctx.pool.get(&WorkerId::new("requested")).await.unwrap();
+        let mut request = input();
+        request.job_mode = true;
+        request.default_job_cores = true;
+        request.estimated_cores = 7;
+        // A preview that selects a worker carries no selection diagnostics
+        // (only refusals and `rch diagnose`'s inventory do), so check the
+        // estimate it selected with through the same fitting helper.
+        let fitted = |request: &PreviewRequest| {
+            let pool = ctx.pool.clone();
+            let default_job_cores = request.default_job_cores;
+            let selection = request.clone().into_selection().unwrap();
+            async move {
+                crate::api::fit_default_job_cores(&pool, &selection, default_job_cores)
+                    .await
+                    .estimated_cores
+            }
+        };
+        assert_eq!(fitted(&request).await, 4);
+
+        for post in [false, true] {
+            let response = decoded(
+                router
+                    .clone()
+                    .oneshot(http_request(&request, post, Some("fixture-token")))
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            let selected = response.selection.worker.unwrap();
+            assert_eq!(selected.id.as_str(), "requested");
+            assert_eq!(selected.slots_available, 4);
+            assert!(selected.reserved_slots.is_none());
+            assert!(response.selection.build_id.is_none());
+            assert_unowned(&ctx, 4).await;
+        }
+        let response = preview_over_socket(&ctx, &request).await;
+        let selected = response.selection.worker.unwrap();
+        assert_eq!(selected.id.as_str(), "requested");
+        assert_eq!(selected.slots_available, 4);
+        assert!(selected.reserved_slots.is_none());
+        assert_eq!(ctx.history.reserved_disk_headroom_gib("requested"), 0);
+        assert_unowned(&ctx, 4).await;
+
+        // A stated Cargo count, or an ordinary compilation estimate, keeps
+        // the pin's capacity refusal. The marker is never inferred server-side.
+        request.default_job_cores = false;
+        for job_mode in [true, false] {
+            request.job_mode = job_mode;
+            for post in [false, true] {
+                let response = decoded(
+                    router
+                        .clone()
+                        .oneshot(http_request(&request, post, Some("fixture-token")))
+                        .await
+                        .unwrap(),
+                )
+                .await;
+                assert!(response.selection.worker.is_none());
+                assert_ne!(response.selection.reason, SelectionReason::AllWorkersBusy);
+                assert_eq!(response.selection.diagnostics.unwrap().estimated_cores, 7);
+                assert_unowned(&ctx, 4).await;
+            }
+            let response = preview_over_socket(&ctx, &request).await;
+            assert!(response.selection.worker.is_none());
+            assert_ne!(response.selection.reason, SelectionReason::AllWorkersBusy);
+            assert_eq!(response.selection.diagnostics.unwrap().estimated_cores, 7);
+            assert_unowned(&ctx, 4).await;
+        }
+
+        // Unpinned defaults retain their original estimate and ordinary
+        // placement. Fitting must neither invent a pin nor bypass hard gates.
+        request.job_mode = true;
+        request.default_job_cores = true;
+        request.preferred_workers.clear();
+        assert_eq!(fitted(&request).await, 7);
+        let response = preview_over_socket(&ctx, &request).await;
+        assert!(response.selection.worker.is_some());
+        assert_unowned(&ctx, 4).await;
+
+        request.preferred_workers = vec![WorkerId::new("requested")];
+        request.required_tools.push("missing-job-tool".into());
+        let response = preview_over_socket(&ctx, &request).await;
+        assert!(response.selection.worker.is_none());
+        assert_unowned(&ctx, 4).await;
+        request.required_tools.clear();
+
+        // Fitting the default cannot make a busy pinned worker available or
+        // consume a queue position. Both transports observe the same refusal.
+        request.job_mode = true;
+        request.default_job_cores = true;
+        assert!(worker.reserve_slots(4).await);
+        for post in [false, true] {
+            let response = decoded(
+                router
+                    .clone()
+                    .oneshot(http_request(&request, post, Some("fixture-token")))
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert!(response.selection.worker.is_none());
+            assert_eq!(response.selection.reason, SelectionReason::AllWorkersBusy);
+            assert_eq!(response.selection.diagnostics.unwrap().estimated_cores, 4);
+            assert_unowned(&ctx, 0).await;
+        }
+        let response = preview_over_socket(&ctx, &request).await;
+        assert!(response.selection.worker.is_none());
+        assert_eq!(response.selection.reason, SelectionReason::AllWorkersBusy);
+        assert_eq!(response.selection.diagnostics.unwrap().estimated_cores, 4);
+        assert_eq!(ctx.history.reserved_disk_headroom_gib("requested"), 0);
+        assert_unowned(&ctx, 0).await;
+        worker.release_slots(4).await;
+        assert_unowned(&ctx, 4).await;
     }
 
     #[tokio::test]
@@ -997,6 +1137,11 @@ mod tests {
         let mut version = input();
         version.protocol_version += 1;
         invalid.push(serde_json::to_string(&version).unwrap());
+        version.protocol_version = 0;
+        invalid.push(serde_json::to_string(&version).unwrap());
+        let mut non_job_default = input();
+        non_job_default.default_job_cores = true;
+        invalid.push(serde_json::to_string(&non_job_default).unwrap());
         invalid.push(" ".repeat(MAX_REQUEST_BYTES + 1));
         for body in invalid {
             let response = router

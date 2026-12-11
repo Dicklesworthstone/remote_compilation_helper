@@ -21,7 +21,7 @@ mod command_parsing;
 
 pub(crate) use command_parsing::{
     cargo_job_count_for_command, estimate_cores_for_command, extract_project_name,
-    extract_project_name_with_policy, preferred_workers,
+    extract_project_name_with_policy, job_estimate_is_default, preferred_workers,
 };
 
 /// Install the fail-open hook-mode panic handler.
@@ -32,6 +32,23 @@ pub(crate) use command_parsing::{
 /// `main` keeps a single call shape on every platform.
 pub(crate) fn install_hook_mode_panic_handler() {}
 
+/// Match the synchronous frontend's passive non-Unix policy before creating
+/// the CLI runtime. Ordinary CLI and completion invocations continue normally.
+pub(crate) fn try_fast_passthrough() -> bool {
+    use std::io::IsTerminal;
+    if std::env::args_os().len() != 1
+        || std::env::var_os("COMPLETE").is_some()
+        || std::io::stdin().is_terminal()
+    {
+        return false;
+    }
+    let mut input = String::new();
+    let _ = std::io::stdin()
+        .take(rch_common::hook_decision::HOOK_INPUT_LIMIT)
+        .read_to_string(&mut input);
+    true
+}
+
 /// Run the PreToolUse hook.
 ///
 /// On non-Unix platforms, RCH currently cannot talk to `rchd` (Unix sockets),
@@ -40,7 +57,9 @@ pub async fn run_hook() -> anyhow::Result<()> {
     // Consume stdin to avoid surprising callers that expect input to be read,
     // but always fail-open.
     let mut _buf = String::new();
-    let _ = std::io::stdin().read_to_string(&mut _buf);
+    let _ = std::io::stdin()
+        .take(rch_common::hook_decision::HOOK_INPUT_LIMIT)
+        .read_to_string(&mut _buf);
     Ok(())
 }
 

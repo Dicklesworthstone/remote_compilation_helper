@@ -3495,7 +3495,10 @@ pub fn validate_config(path: &Path) -> Result<()> {
     .into())
 }
 
-#[cfg(test)]
+// The frontend compiles this exact production loader by path. Its real-process
+// integration tests cover that entry point; the CLI-only tests below (including
+// config-set commands) stay owned by rch, even under explicit --all-targets.
+#[cfg(all(test, not(rch_hook_frontend)))]
 mod tests {
     use super::*;
     use rch_common::test_guard;

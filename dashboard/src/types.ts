@@ -12,6 +12,9 @@ export interface WorkerCaps {
   go_version: string | null;
   zig_version: string | null;
   projects_root_ok: boolean | null;
+  /** Independent /tmp sample from the worker capability probe. */
+  tmp_disk_free_gb?: number | null;
+  tmp_disk_total_gb?: number | null;
 }
 
 export interface WorkerPressure {
@@ -23,6 +26,10 @@ export interface WorkerPressure {
   policy_rule?: string | null;
   disk_free_gb: number | null;
   disk_total_gb: number | null;
+  /** Capacity disk when separately reported, otherwise the tightest mount. */
+  disk_source?: "build" | "tightest";
+  tightest_disk_free_gb?: number | null;
+  tightest_disk_total_gb?: number | null;
   disk_io_util_pct: number | null;
   memory_pressure: number | null;
   telemetry_age_secs: number | null;
@@ -177,17 +184,19 @@ export interface Alert {
   state: string | null;
 }
 
-/** Wire form of an rchd issue: `[severity, summary, remediation]`. */
+/** Wire form of an rchd issue, with optional typed worker scope. */
 export type IssueTuple = [
   severity: string | null,
   summary: string | null,
   remediation: string | null,
+  worker_id?: string | null,
 ];
 
 export interface Issue {
   severity: string | null;
   summary: string | null;
   remediation: string | null;
+  worker_id?: string | null;
 }
 
 /**
@@ -335,6 +344,8 @@ export interface Dispatcher {
   issues?: IssueTuple[];
   /** Active builds with the daemon's stall detectors — see `ActiveBuildTuple`. */
   active?: ActiveBuildTuple[];
+  /** The collector preserved u64 text instead of stringifying rounded numbers. */
+  active_ids_exact?: boolean;
   /** Queued builds: `[id, project, command, position, slots_needed, wait_time]`. */
   queued?: QueuedBuildTuple[];
   /** Repo convergence as this box sees it; `workers` lists only the NOT-ready ones. */
@@ -493,7 +504,7 @@ export interface WorkerView extends Worker {
 }
 
 /** Derived health for a dev machine. */
-export type DevLevel = "offloading" | "idle" | "local-only" | "degraded" | "unreachable";
+export type DevLevel = "offloading" | "idle" | "local-only" | "degraded" | "unreachable" | "admission-closed";
 
 export interface DispatcherView extends Dispatcher {
   level: DevLevel;

@@ -227,6 +227,24 @@ for (const [name, worker] of cases) {
   );
 }
 
+for (const [state, expected] of [
+  ["healthy", "healthy"],
+  ["warning", "warn"],
+  ["critical", "critical"],
+  ["telemetry_gap", "warn"],
+  ["unknown_future_state", "warn"],
+  [null, "critical"],
+]) {
+  const largeDisk = w({
+    pressure: { ...w().pressure, state, disk_free_gb: 30, disk_total_gb: 900 },
+  });
+  chk(
+    `backend pressure ${state ?? "absent"} governs a large build disk above the free-space cap`,
+    derive.classify(largeDisk, SNAP_MS).health === expected &&
+      classifyWorker(largeDisk, SNAP_MS).health === expected,
+  );
+}
+
 // Dev-machine parity.
 const d = (over = {}) => ({
   id: "d",
@@ -275,6 +293,11 @@ const devCases = [
   ["unreachable", d({ reachable: false })],
   ["posture degraded", d({ posture: "degraded", posture_description: "partial" })],
   ["posture local_only", d({ posture: "local_only", posture_description: "no workers" })],
+  ["posture admission_closed", d({ posture: "admission_closed", posture_description: "new remote builds are waiting or refused" })],
+  ["admission closure without a description", d({ posture: "admission_closed", posture_description: null })],
+  ["admission closure overrides local history", d({ posture: "admission_closed", builds: [bt({ location: "Local" })] })],
+  ["unreachable overrides cached admission closure", d({ reachable: false, posture: "admission_closed" })],
+  ["legacy snapshot without posture", d({ posture: null, posture_description: null })],
   [
     "idle (no builds)",
     d({
@@ -348,6 +371,70 @@ for (const [name, dev] of devCases) {
     `dev basis: ${name}`,
     a.remoteBasis === b.remoteBasis && a.remoteCounted === b.remoteCounted,
     `derive=${a.remoteBasis}/${a.remoteCounted} llm=${b.remoteBasis}/${b.remoteCounted}`,
+  );
+}
+
+{
+  const closed = d({
+    posture: "admission_closed",
+    posture_description: "Daemon admission is closed; new remote builds are waiting or refused",
+    builds: [bt(), bt()],
+  });
+  const browser = derive.classifyDispatcher(closed);
+  const agent = { ...closed, ...classifyDev(closed) };
+  chk(
+    "closed admission stays distinct from local compilation and partial availability",
+    browser.level === "admission-closed" && agent.level === "admission-closed" &&
+      browser.remotePct === 100 && agent.remotePct === 100,
+  );
+  const browserProblems = buildProblems({ workers: [], devs: [browser] });
+  const agentProblems = buildProblems({ workers: [], devs: [agent] });
+  chk(
+    "browser and agent both surface closed admission with a read-only diagnostic",
+    JSON.stringify(browserProblems) === JSON.stringify(agentProblems) &&
+      browserProblems.problems.some((p) => p.kind === "dev.admission-closed" && p.action === "rch status --json") &&
+      !browserProblems.problems.some((p) => p.kind === "dev.local-only" || p.kind === "dev.degraded"),
+    JSON.stringify(browserProblems),
+  );
+
+  for (const [id, exact, expected] of [
+    ["30071436022382747", true, "30071436022382747"],
+    ["18446744073709551615", true, "18446744073709551615"],
+    ["30071436022382748", false, null],
+    [Number("30071436022382747"), true, null],
+    ["18446744073709551616", true, null],
+    ["7; false", true, null],
+    ["42", false, "42"],
+  ]) {
+    const active = [[id, "retained-project", "w", "cargo check", "2026-08-26T11:00:00Z", 900, 900, "execute", false, true, true, 0.9, 4, 3600]];
+    const source = d({ active, active_ids_exact: exact });
+    const browser = derive.classifyDispatcher(source);
+    const agent = { ...source, ...classifyDev(source), active_records: expandActive(active, exact) };
+    const bp = buildProblems({ workers: [], devs: [browser] });
+    const ap = buildProblems({ workers: [], devs: [agent] });
+    const hook = bp.problems.find((p) => p.kind === "build.hook_dead");
+    chk(
+      `active ID ${String(id)} (${exact ? "exact collector" : "legacy collector"}) preserves the job and safe command`,
+      browser.active_records.length === 1 && browser.active_records[0].id === expected &&
+        browser.active_records[0].project === "retained-project" &&
+        agent.active_records[0].id === expected && JSON.stringify(bp) === JSON.stringify(ap) &&
+        hook?.action === (expected === null ? "rch queue --json" : `rch cancel ${expected}`),
+      JSON.stringify(hook),
+    );
+  }
+
+  const typedIssue = derive.classifyDispatcher(d({
+    issues: [["error", "Worker 'other' is mentioned", "rch workers probe w", "w"]],
+  }));
+  const scoped = buildProblems({
+    workers: [derive.classify(w({ status: "unreachable" }), SNAP_MS)],
+    devs: [typedIssue],
+  });
+  chk(
+    "typed issue worker scope survives browser expansion and drives the matching remediation",
+    typedIssue.issue_records[0].worker_id === "w" &&
+      scoped.problems.some((p) => p.target === "w" && p.action === "rch workers probe w"),
+    JSON.stringify(scoped),
   );
 }
 

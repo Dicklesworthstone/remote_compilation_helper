@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "rch",
+    "rch-hook",
     "rchd",
     "rch-wkr",
     "rch-common",
@@ -35,7 +36,7 @@ members = [
 exclude = [".rch-tmp"]
 
 [workspace.package]
-version = "2.1.40"
+version = "2.1.42"
 edition = "2024"
 license = "LicenseRef-MIT-OpenAI-Anthropic-Rider"
 authors = ["Remote Compilation Helper Contributors"]

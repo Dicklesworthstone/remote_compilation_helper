@@ -47,6 +47,13 @@ pub struct PreviewRequest {
     pub required_runtime: RequiredRuntime,
     #[serde(default)]
     pub job_mode: bool,
+    /// The job's estimate came only from configured `build_slots`, not a
+    /// Cargo job control in its command. The daemon may fit such a default to
+    /// the current capacity of explicitly requested workers, just as exec does.
+    /// This optional v1 extension is omitted when false; older strict decoders
+    /// reject it when true instead of silently reporting a different policy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub default_job_cores: bool,
     #[serde(default)]
     pub required_tools: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -81,6 +88,11 @@ impl PreviewRequest {
         if self.estimated_cores == 0 {
             return Err(PreviewError::InvalidRequest(
                 "estimated_cores must be positive",
+            ));
+        }
+        if self.default_job_cores && !self.job_mode {
+            return Err(PreviewError::InvalidRequest(
+                "default_job_cores requires job_mode",
             ));
         }
         if self
@@ -246,6 +258,7 @@ mod tests {
             }),
             required_runtime: RequiredRuntime::Rust,
             job_mode: true,
+            default_job_cores: false,
             required_tools: vec!["clang".into(), "llvm-ar".into()],
         }
     }
@@ -294,6 +307,62 @@ mod tests {
         assert!(selection.hook_pid.is_none());
         assert!(selection.classification_duration_us.is_none());
         assert_eq!(selection.toolchain.unwrap().full_version, "nightly");
+    }
+
+    #[test]
+    fn preview_v1_without_job_provenance_retains_its_original_wire_shape() {
+        let legacy = serde_json::json!({
+            "protocol_version": 1,
+            "project": "project with spaces",
+            "command": "env NOTE='a&b=c+%? λ\\n' cargo +nightly check",
+            "estimated_cores": 7,
+            "disk_headroom_gib": 31,
+            "preferred_workers": ["worker-b"],
+            "toolchain": {
+                "channel": "nightly",
+                "date": null,
+                "full_version": "nightly"
+            },
+            "required_runtime": "rust",
+            "job_mode": true,
+            "required_tools": ["clang", "llvm-ar"]
+        });
+        let decoded = PreviewRequest::from_query(&encoded_query(&legacy.to_string())).unwrap();
+        assert!(!decoded.default_job_cores);
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), legacy);
+        assert_eq!(serde_json::to_value(request()).unwrap(), legacy);
+        assert_eq!(decoded.into_selection().unwrap().estimated_cores, 7);
+    }
+
+    #[test]
+    fn preview_default_job_estimate_is_explicit_and_never_applies_to_compilations() {
+        let mut original = request();
+        original.default_job_cores = true;
+        assert_eq!(
+            serde_json::to_value(&original).unwrap()["default_job_cores"],
+            true
+        );
+        let line = original.request_line().unwrap();
+        let query = line.trim_end_matches('\n').split_once('?').unwrap().1;
+        let decoded = PreviewRequest::from_query(query).unwrap();
+        assert!(decoded.default_job_cores);
+        assert!(decoded.job_mode);
+        assert_eq!(
+            decoded.into_selection().unwrap().estimated_cores,
+            7,
+            "only the daemon can fit the estimate to current worker capacity"
+        );
+
+        original.job_mode = false;
+        assert!(matches!(
+            original.validate(),
+            Err(PreviewError::InvalidRequest(
+                "default_job_cores requires job_mode"
+            ))
+        ));
+        assert!(original.request_line().is_err());
+        let invalid = serde_json::to_value(original).unwrap();
+        assert!(PreviewRequest::from_query(&encoded_query(&invalid.to_string())).is_err());
     }
 
     #[test]
@@ -378,6 +447,8 @@ mod tests {
         }
         let mut invalid = request();
         invalid.protocol_version += 1;
+        assert!(invalid.request_line().is_err());
+        invalid.protocol_version = 0;
         assert!(invalid.request_line().is_err());
         invalid = request();
         invalid.estimated_cores = 0;

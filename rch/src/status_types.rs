@@ -163,6 +163,9 @@ pub struct WorkerCapabilitiesResponseFromApi {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActiveBuildFromApi {
     pub id: u64,
+    /// Preserve the daemon's exact identifier through `rch status --json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_text: Option<String>,
     pub project_id: String,
     pub worker_id: String,
     pub command: String,
@@ -1500,6 +1503,7 @@ mod tests {
 
         let build: ActiveBuildFromApi = serde_json::from_value(json).unwrap();
         assert_eq!(build.id, 12345);
+        assert!(build.id_text.is_none());
         assert_eq!(build.project_id, "rch");
         assert_eq!(build.command, "cargo build --release");
         assert_eq!(build.heartbeat_phase, Some("execute".to_string()));
@@ -1508,6 +1512,17 @@ mod tests {
         assert_eq!(build.slots, Some(4));
         assert_eq!(build.detector_confidence, Some(0.91));
         assert_eq!(build.detector_hook_alive, Some(false));
+
+        // Older daemons omit id_text. A current daemon's exact ID must also
+        // survive the CLI projection before a JavaScript dashboard parses it.
+        let mut json = serde_json::to_value(build).unwrap();
+        assert!(json.get("id_text").is_none());
+        json["id"] = serde_json::json!(30_071_436_022_382_747_u64);
+        json["id_text"] = serde_json::json!("30071436022382747");
+        let build: ActiveBuildFromApi = serde_json::from_value(json).unwrap();
+        let projected = serde_json::to_value(build).unwrap();
+        assert_eq!(projected["id"].as_u64(), Some(30_071_436_022_382_747));
+        assert_eq!(projected["id_text"], "30071436022382747");
     }
 
     #[test]

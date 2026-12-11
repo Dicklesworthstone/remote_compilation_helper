@@ -6,7 +6,7 @@ use super::common::{assert_contains, init_test_logging};
 /// fixture. No worker is admitted and the compiler sentinel never builds.
 #[cfg(unix)]
 #[test]
-fn execution_diagnose_and_admit_use_the_same_command_toolchain() {
+fn execution_diagnose_and_admit_use_the_same_command_toolchain_and_job_estimate() {
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
     use std::io::{BufRead, BufReader, Write};
@@ -57,7 +57,7 @@ fn execution_diagnose_and_admit_use_the_same_command_toolchain() {
         format!(
             "[general]\nsocket_path = {:?}\nforce_remote = true\n\
              [self_healing]\nhook_starts_daemon = false\n\
-             [compilation]\nallow_local_fallback = false\nlocal_slots = 0\n\
+             [compilation]\nallow_local_fallback = false\nlocal_slots = 0\nbuild_slots = 7\ncheck_slots = 2\n\
              [path_topology]\ncanonical_root = {:?}\nalias_root = {:?}\n",
             socket.to_str().unwrap(),
             base.join("projects").to_str().unwrap(),
@@ -129,15 +129,15 @@ fn execution_diagnose_and_admit_use_the_same_command_toolchain() {
                     } else if path == "GET /select-worker" {
                         json!({
                             "toolchain": parameters.get("toolchain").map(|value| serde_json::from_str::<Value>(value).unwrap()),
+                            "estimated_cores": parameters.get("cores").map(|value| value.parse::<u32>().unwrap()),
+                            "job_mode": parameters.get("job_mode").is_some_and(|value| value == "1"),
+                            "default_job_cores": parameters.get("cores_default").is_some_and(|value| value == "1"),
                         })
                     } else {
                         Value::Null
                     };
                     if !request.is_null() {
-                        observed
-                            .lock()
-                            .unwrap()
-                            .push((path.into(), request["toolchain"].clone()));
+                        observed.lock().unwrap().push((path.into(), request));
                     }
                 }
                 let (status, body) = if route == "GET /health" {
@@ -161,8 +161,8 @@ fn execution_diagnose_and_admit_use_the_same_command_toolchain() {
         })),
     };
 
-    let cases: &[(&[&str], &str)] = &[
-        (&["cargo", "+1.80.0", "check"], "1.80.0"),
+    let cases: &[(&[&str], &str, Option<u32>)] = &[
+        (&["cargo", "+1.80.0", "check"], "1.80.0", None),
         (
             &[
                 "env",
@@ -172,6 +172,7 @@ fn execution_diagnose_and_admit_use_the_same_command_toolchain() {
                 "clippy",
             ],
             "nightly-2026-08-25",
+            None,
         ),
         (
             &[
@@ -182,10 +183,17 @@ fn execution_diagnose_and_admit_use_the_same_command_toolchain() {
                 "check",
             ],
             "1.81.0",
+            None,
         ),
-        (&["cargo", "check"], "1.85.0"),
+        (&["cargo", "check"], "1.85.0", None),
+        (&["cargo", "check", "-j", "3"], "1.85.0", Some(3)),
+        (
+            &["env", "CARGO_BUILD_JOBS=2", "cargo", "check"],
+            "1.85.0",
+            Some(2),
+        ),
     ];
-    for (case, (arguments, expected)) in cases.iter().enumerate() {
+    for (case, (arguments, expected, explicit_jobs)) in cases.iter().enumerate() {
         for (mode, subcommand) in [
             &["exec"][..],
             &["diagnose"],
@@ -242,7 +250,7 @@ fn execution_diagnose_and_admit_use_the_same_command_toolchain() {
                 std::fs::read_to_string(&stdout).unwrap(),
                 std::fs::read_to_string(&stderr).unwrap(),
             );
-            for (route, toolchain) in observed.iter() {
+            for (route, request) in observed.iter() {
                 assert_eq!(
                     route,
                     if subcommand[0] == "admit" {
@@ -252,12 +260,30 @@ fn execution_diagnose_and_admit_use_the_same_command_toolchain() {
                     },
                 );
                 let toolchain: rch_common::ToolchainInfo =
-                    serde_json::from_value(toolchain.clone()).unwrap();
+                    serde_json::from_value(request["toolchain"].clone()).unwrap();
                 assert_eq!(
                     toolchain.rustup_toolchain(),
                     *expected,
                     "{subcommand:?} {arguments:?}",
                 );
+                let job = subcommand.contains(&"--job");
+                assert_eq!(request["job_mode"].as_bool().unwrap_or(false), job);
+                assert_eq!(
+                    request["default_job_cores"].as_bool().unwrap_or(false),
+                    job && explicit_jobs.is_none(),
+                    "default estimate provenance for {subcommand:?} {arguments:?}",
+                );
+                assert_eq!(
+                    request["estimated_cores"].as_u64(),
+                    Some(u64::from(explicit_jobs.unwrap_or(if job { 7 } else { 2 }))),
+                    "core estimate for {subcommand:?} {arguments:?}",
+                );
+                if subcommand[0] == "admit" {
+                    assert_eq!(
+                        request["protocol_version"].as_u64(),
+                        Some(rch_common::admission_preview::PROTOCOL_VERSION),
+                    );
+                }
             }
             assert!(
                 !base.join("home/build-ran").exists(),
