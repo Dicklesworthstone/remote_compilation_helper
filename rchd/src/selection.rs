@@ -2570,6 +2570,7 @@ impl WorkerSelector {
 
         let required_os = required_os_for_request(request);
         let requirements = ExecutionRequirements::new(request);
+        let mut reached_preflight = Vec::new();
 
         for worker in workers {
             let circuit_state = worker.circuit_state().await.unwrap_or(CircuitState::Closed);
@@ -2685,10 +2686,38 @@ impl WorkerSelector {
                 component_excluded.push(Arc::clone(&worker));
                 continue;
             }
-            if let Some(reason) = self
-                .toolchain_preflight_failure(worker.as_ref(), &requirements)
-                .await
-            {
+            reached_preflight.push((
+                worker,
+                circuit_state,
+                worker_id,
+                topology,
+                capabilities,
+                disk_waiting,
+            ));
+        }
+
+        // Establish the toolchain verdicts of every candidate that reached
+        // this gate concurrently. A cold verdict costs one WAN round trip, and
+        // awaiting them one by one paid their sum inside the selection budget
+        // (bd-i4koc: 8 cold probes made one 4.1 s selection). The probed set is
+        // exactly the one the serial loop probed: the same workers, after the
+        // same earlier gates, with nothing spawned or detached.
+        let preflight_failures = join_in_order(
+            reached_preflight
+                .iter()
+                .map(|(worker, ..)| {
+                    self.toolchain_preflight_failure(worker.as_ref(), &requirements)
+                })
+                .collect(),
+        )
+        .await;
+
+        for (
+            (worker, circuit_state, worker_id, topology, capabilities, disk_waiting),
+            preflight_failure,
+        ) in reached_preflight.into_iter().zip(preflight_failures)
+        {
+            if let Some(reason) = preflight_failure {
                 debug!(
                     "Worker {} excluded: toolchain preflight failed ({})",
                     worker_id, reason
@@ -4697,6 +4726,36 @@ where
         probe(endpoint, deadline)
     })
     .await
+}
+
+/// Drive every future to completion concurrently on the calling task and
+/// return their outputs in input order. Nothing is spawned or detached, so the
+/// futures may borrow the caller's state, and dropping the returned future
+/// cancels all of them together.
+async fn join_in_order<F: std::future::Future>(futures: Vec<F>) -> Vec<F::Output> {
+    let mut futures: Vec<std::pin::Pin<Box<F>>> = futures.into_iter().map(Box::pin).collect();
+    let mut outputs: Vec<Option<F::Output>> = futures.iter().map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut pending = false;
+        for (future, output) in futures.iter_mut().zip(outputs.iter_mut()) {
+            if output.is_none() {
+                match future.as_mut().poll(cx) {
+                    std::task::Poll::Ready(value) => *output = Some(value),
+                    std::task::Poll::Pending => pending = true,
+                }
+            }
+        }
+        if pending {
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(())
+        }
+    })
+    .await;
+    outputs
+        .into_iter()
+        .map(|output| output.expect("every joined future completed"))
+        .collect()
 }
 
 async fn toolchain_preflight_until<F, Fut>(
@@ -10553,6 +10612,75 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
             assert_eq!(cached.usable, usable);
             assert_eq!(cached.reason, expected);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn join_in_order_costs_the_slowest_future_and_keeps_input_order() {
+        // bd-i4koc: N cold toolchain probes must cost max(RTT), not sum(RTT).
+        let labels = ["slow", "fast", "middle"];
+        let delays = [3u64, 1, 2];
+        let started = tokio::time::Instant::now();
+        let outputs = join_in_order(
+            labels
+                .iter()
+                .zip(delays)
+                .map(|(label, secs)| async move {
+                    tokio::time::sleep(Duration::from_secs(secs)).await;
+                    (*label, tokio::time::Instant::now() - started)
+                })
+                .collect(),
+        )
+        .await;
+        assert_eq!(started.elapsed(), Duration::from_secs(3));
+        assert_eq!(
+            outputs,
+            vec![
+                ("slow", Duration::from_secs(3)),
+                ("fast", Duration::from_secs(1)),
+                ("middle", Duration::from_secs(2)),
+            ]
+        );
+        assert!(
+            join_in_order(Vec::<std::future::Ready<u8>>::new())
+                .await
+                .is_empty()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn join_in_order_drop_cancels_every_pending_future() {
+        struct Flag<'a>(&'a std::cell::Cell<usize>);
+        impl Drop for Flag<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        let dropped = std::cell::Cell::new(0);
+        let completed = std::cell::Cell::new(0);
+        let futures: Vec<_> = (0..3)
+            .map(|_| {
+                let guard = Flag(&dropped);
+                let completed = &completed;
+                async move {
+                    let _guard = guard;
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    completed.set(completed.get() + 1);
+                }
+            })
+            .collect();
+        let mut joined = Box::pin(join_in_order(futures));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), joined.as_mut())
+                .await
+                .is_err()
+        );
+        drop(joined);
+        assert_eq!(
+            dropped.get(),
+            3,
+            "every borrowed future is dropped with the join"
+        );
+        assert_eq!(completed.get(), 0);
     }
 
     #[tokio::test(start_paused = true)]
