@@ -1143,7 +1143,7 @@ pub fn shim_install(
             toolchains_total: tc_total,
             toolchain_errors: wrap_errors.clone(),
         };
-        let _ = ctx.json(&status);
+        ctx.json(&rch_common::ApiResponse::ok("shim install", &status))?;
         return Ok(());
     }
 
@@ -1235,6 +1235,50 @@ pub(crate) fn dispatcher_shim_problems() -> Result<Vec<String>> {
     Ok(problems)
 }
 
+/// Build the human-readable version / staleness status lines for `rch shim status`.
+///
+/// Diagnoses cargo shim, cargo-clippy shim, and rustup toolchain cargo wrappers
+/// independently so an up-to-date cargo shim never prints a misleading
+/// `version: N (embedded N)` warning when only a companion wrapper is stale.
+fn format_shim_version_lines(
+    style: &Theme,
+    cargo_version: Option<&str>,
+    cargo_shim_current: bool,
+    clippy_installed: bool,
+    clippy_shim_current: bool,
+    toolchains_current: bool,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    if cargo_shim_current && clippy_shim_current && toolchains_current {
+        lines.push(format!("  version: {SHIM_VERSION} (current)"));
+        return lines;
+    }
+
+    if cargo_shim_current {
+        lines.push(format!("  version: {SHIM_VERSION} (cargo shim current)"));
+    } else {
+        lines.push(format!(
+            "  {} cargo shim version: {} (embedded {SHIM_VERSION}) — run `rch shim install` to refresh",
+            StatusIndicator::Warning.display(style),
+            cargo_version.unwrap_or("unknown")
+        ));
+    }
+
+    if clippy_installed && !clippy_shim_current {
+        lines.push(format!(
+            "  {} cargo-clippy shim is stale or not executable (embedded {SHIM_VERSION}) — run `rch shim install` to refresh",
+            StatusIndicator::Warning.display(style)
+        ));
+    }
+    if !toolchains_current {
+        lines.push(format!(
+            "  {} rustup toolchain cargo wrappers are stale or not executable — run `rch shim install` to refresh",
+            StatusIndicator::Warning.display(style)
+        ));
+    }
+    lines
+}
+
 /// Report shim install state without changing shell or toolchain files.
 pub fn shim_status(ctx: &OutputContext) -> Result<()> {
     let style = ctx.theme();
@@ -1245,13 +1289,17 @@ pub fn shim_status(ctx: &OutputContext) -> Result<()> {
     } else {
         None
     };
-    let up_to_date = version.as_deref() == Some(SHIM_VERSION)
-        && which::which(&path).is_ok()
-        && cargo_clippy_shim_path().is_ok_and(|clippy| {
-            installed_shim_version(&clippy).as_deref() == Some(SHIM_VERSION)
-                && which::which(clippy).is_ok()
-        })
-        && toolchain_wrappers_current();
+    let cargo_shim_current =
+        version.as_deref() == Some(SHIM_VERSION) && which::which(&path).is_ok();
+    let clippy_installed = cargo_clippy_shim_path()
+        .map(|p| p.exists())
+        .unwrap_or(false);
+    let clippy_shim_current = cargo_clippy_shim_path().is_ok_and(|clippy| {
+        installed_shim_version(&clippy).as_deref() == Some(SHIM_VERSION)
+            && which::which(clippy).is_ok()
+    });
+    let toolchains_current = toolchain_wrappers_current();
+    let up_to_date = cargo_shim_current && clippy_shim_current && toolchains_current;
     let interception = if installed {
         cargo_interception(&path)
     } else {
@@ -1260,9 +1308,6 @@ pub fn shim_status(ctx: &OutputContext) -> Result<()> {
     let ahead = interception.intercepts();
     let local_builds = local_build_process_count();
     let (tc_wrapped, tc_total) = toolchain_wrap_counts();
-    let clippy_installed = cargo_clippy_shim_path()
-        .map(|p| p.exists())
-        .unwrap_or(false);
 
     if ctx.is_json() {
         let status = ShimStatus {
@@ -1280,7 +1325,7 @@ pub fn shim_status(ctx: &OutputContext) -> Result<()> {
             // `status` never mutates, so it has no failures of its own.
             toolchain_errors: Vec::new(),
         };
-        let _ = ctx.json(&status);
+        ctx.json(&rch_common::ApiResponse::ok("shim status", &status))?;
         return Ok(());
     }
 
@@ -1311,14 +1356,15 @@ pub fn shim_status(ctx: &OutputContext) -> Result<()> {
         StatusIndicator::Success.display(style),
         style.highlight(&path.display().to_string())
     );
-    if up_to_date {
-        println!("  version: {SHIM_VERSION} (current)");
-    } else {
-        println!(
-            "  {} version: {} (embedded {SHIM_VERSION}) — run `rch shim install` to refresh",
-            StatusIndicator::Warning.display(style),
-            version.as_deref().unwrap_or("unknown")
-        );
+    for line in format_shim_version_lines(
+        style,
+        version.as_deref(),
+        cargo_shim_current,
+        clippy_installed,
+        clippy_shim_current,
+        toolchains_current,
+    ) {
+        println!("{line}");
     }
     match &clippy_note {
         Some(note) => println!("  {note}"),
@@ -1426,7 +1472,7 @@ pub fn shim_uninstall(ctx: &OutputContext) -> Result<()> {
             toolchains_total: tc_total,
             toolchain_errors: unwrap_errors.clone(),
         };
-        let _ = ctx.json(&status);
+        ctx.json(&rch_common::ApiResponse::ok("shim uninstall", &status))?;
         return Ok(());
     }
 
@@ -4380,5 +4426,34 @@ esac
         assert!(Interception::Direct.intercepts());
         assert!(Interception::Delegated.intercepts());
         assert!(!Interception::None.intercepts());
+    }
+
+    #[test]
+    fn shim_status_version_lines_distinguish_stale_toolchain_wrappers_from_cargo_shim() {
+        let style = Theme::new(false, false, false);
+        let lines = format_shim_version_lines(&style, Some(SHIM_VERSION), true, true, true, false);
+        let joined = lines.join("\n");
+        assert!(
+            !joined.contains(&format!(
+                "version: {SHIM_VERSION} (embedded {SHIM_VERSION})"
+            )),
+            "must not print misleading identical embedded version warning: {joined}"
+        );
+        assert!(
+            joined.contains("toolchain cargo wrappers are stale"),
+            "must explicitly diagnose stale toolchain wrappers: {joined}"
+        );
+
+        let stale_clippy =
+            format_shim_version_lines(&style, Some(SHIM_VERSION), true, true, false, true)
+                .join("\n");
+        assert!(
+            stale_clippy.contains("cargo-clippy shim is stale"),
+            "must explicitly diagnose stale clippy shim: {stale_clippy}"
+        );
+
+        let current = format_shim_version_lines(&style, Some(SHIM_VERSION), true, true, true, true)
+            .join("\n");
+        assert!(current.contains(&format!("version: {SHIM_VERSION} (current)")));
     }
 }

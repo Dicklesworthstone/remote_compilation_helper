@@ -22,6 +22,7 @@ pub use types::{Channel, UpdateCheck};
 use crate::commands;
 use crate::ui::OutputContext;
 use anyhow::{Context, Result};
+use rch_common::ApiResponse;
 use std::io::{BufRead, IsTerminal, Write};
 use types::UpdateError;
 
@@ -91,13 +92,13 @@ pub async fn run_update(
         if !ctx.is_json() {
             println!("Already up to date ({})", update_info.current_version);
         } else {
-            println!(
-                "{}",
+            ctx.json(&ApiResponse::ok(
+                "update",
                 serde_json::json!({
                     "update_available": false,
                     "current_version": update_info.current_version.to_string(),
-                })
-            );
+                }),
+            ))?;
         }
         return Ok(());
     }
@@ -122,7 +123,19 @@ pub async fn run_update(
     }
 
     if dry_run {
-        println!("Dry run: would update to {}", update_info.latest_version);
+        if ctx.is_json() {
+            ctx.json(&ApiResponse::ok(
+                "update",
+                serde_json::json!({
+                    "dry_run": true,
+                    "update_available": true,
+                    "current_version": update_info.current_version.to_string(),
+                    "latest_version": update_info.latest_version.to_string(),
+                }),
+            ))?;
+        } else {
+            println!("Dry run: would update to {}", update_info.latest_version);
+        }
         return Ok(());
     }
 
@@ -163,7 +176,17 @@ pub async fn run_update(
     // Install
     let result = install_update(ctx, &download, !no_restart, drain_timeout).await?;
 
-    if !ctx.is_json() {
+    if ctx.is_json() {
+        ctx.json(&ApiResponse::ok(
+            "update",
+            serde_json::json!({
+                "updated": true,
+                "previous_version": update_info.current_version.to_string(),
+                "version": update_info.latest_version.to_string(),
+                "backup_path": result.backup_path.display().to_string(),
+            }),
+        ))?;
+    } else {
         println!(
             "Successfully updated to {} (backup: {})",
             update_info.latest_version,
@@ -217,7 +240,7 @@ fn require_update_verification(
 /// Display update check results.
 fn display_update_check(ctx: &OutputContext, info: &UpdateCheck, show_changelog: bool) {
     if ctx.is_json() {
-        println!("{}", serde_json::to_string_pretty(info).unwrap());
+        let _ = ctx.json(&ApiResponse::ok("update check", info));
         return;
     }
 
@@ -256,7 +279,7 @@ async fn verify_installation(ctx: &OutputContext) -> Result<()> {
     )
     .await?;
     if ctx.is_json() {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        ctx.json(&ApiResponse::ok("update verify", &report))?;
     } else {
         for component in report["components"].as_array().into_iter().flatten() {
             println!(

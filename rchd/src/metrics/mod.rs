@@ -307,58 +307,68 @@ lazy_static! {
 /// Serializes scrapes, so each encodes the uptime it set.
 static SCRAPE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Register all metrics with the global registry.
-///
-/// Should be called once at daemon startup.
-pub fn register_metrics() -> Result<()> {
-    // Worker metrics
-    REGISTRY.register(Box::new(WORKER_STATUS.clone()))?;
-    REGISTRY.register(Box::new(WORKER_SLOTS_TOTAL.clone()))?;
-    REGISTRY.register(Box::new(WORKER_SLOTS_AVAILABLE.clone()))?;
-    REGISTRY.register(Box::new(WORKER_LATENCY.clone()))?;
-    REGISTRY.register(Box::new(WORKER_LAST_SEEN.clone()))?;
+/// Build the full list of daemon-owned Prometheus collectors registered into [`REGISTRY`].
+fn daemon_collectors() -> Vec<Box<dyn prometheus::core::Collector>> {
+    vec![
+        // Worker metrics
+        Box::new(WORKER_STATUS.clone()),
+        Box::new(WORKER_SLOTS_TOTAL.clone()),
+        Box::new(WORKER_SLOTS_AVAILABLE.clone()),
+        Box::new(WORKER_LATENCY.clone()),
+        Box::new(WORKER_LAST_SEEN.clone()),
+        // Circuit breaker metrics
+        Box::new(CIRCUIT_STATE.clone()),
+        Box::new(CIRCUIT_FAILURES_TOTAL.clone()),
+        Box::new(CIRCUIT_TRIPS_TOTAL.clone()),
+        Box::new(CIRCUIT_RECOVERIES_TOTAL.clone()),
+        // Build metrics
+        Box::new(BUILDS_TOTAL.clone()),
+        Box::new(BUILDS_ACTIVE.clone()),
+        Box::new(BUILD_DURATION.clone()),
+        Box::new(BUILD_QUEUE_DEPTH.clone()),
+        // Transfer metrics
+        Box::new(TRANSFER_BYTES_TOTAL.clone()),
+        Box::new(TRANSFER_FILES_TOTAL.clone()),
+        Box::new(TRANSFER_DURATION.clone()),
+        Box::new(TRANSFER_COMPRESSION_RATIO.clone()),
+        // Daemon metrics
+        Box::new(DAEMON_UPTIME.clone()),
+        Box::new(DAEMON_INFO.clone()),
+        Box::new(DAEMON_CONNECTIONS_ACTIVE.clone()),
+        Box::new(DAEMON_REQUESTS_TOTAL.clone()),
+        // Decision latency metrics (CRITICAL)
+        Box::new(DECISION_LATENCY.clone()),
+        Box::new(DECISION_BUDGET_VIOLATIONS.clone()),
+        Box::new(DECISION_PANIC_THRESHOLD_VIOLATIONS.clone()),
+        // Reliability metrics
+        Box::new(RELIABILITY_DECISIONS_TOTAL.clone()),
+        Box::new(RELIABILITY_DECISION_LATENCY.clone()),
+        Box::new(RELIABILITY_ERRORS_TOTAL.clone()),
+        Box::new(LOCAL_FALLBACK_REASON_TOTAL.clone()),
+    ]
+}
 
-    // Circuit breaker metrics
-    REGISTRY.register(Box::new(CIRCUIT_STATE.clone()))?;
-    REGISTRY.register(Box::new(CIRCUIT_FAILURES_TOTAL.clone()))?;
-    REGISTRY.register(Box::new(CIRCUIT_TRIPS_TOTAL.clone()))?;
-    REGISTRY.register(Box::new(CIRCUIT_RECOVERIES_TOTAL.clone()))?;
+/// Register all daemon-owned metrics with the supplied registry.
+pub(crate) fn register_metrics_into(registry: &Registry) -> Result<()> {
+    for collector in daemon_collectors() {
+        registry.register(collector)?;
+    }
 
-    // Build metrics
-    REGISTRY.register(Box::new(BUILDS_TOTAL.clone()))?;
-    REGISTRY.register(Box::new(BUILDS_ACTIVE.clone()))?;
-    REGISTRY.register(Box::new(BUILD_DURATION.clone()))?;
-    REGISTRY.register(Box::new(BUILD_QUEUE_DEPTH.clone()))?;
-
-    // Transfer metrics. Both directions start at 0, so the first release's
-    // counts show up in rate() and increase() rather than as the first sample.
-    REGISTRY.register(Box::new(TRANSFER_BYTES_TOTAL.clone()))?;
-    REGISTRY.register(Box::new(TRANSFER_FILES_TOTAL.clone()))?;
+    // Both directions start at 0, so the first release's counts show up in
+    // rate() and increase() rather than as the first sample.
     for direction in ["upload", "download"] {
         let _ = TRANSFER_BYTES_TOTAL.with_label_values(&[direction]);
         let _ = TRANSFER_FILES_TOTAL.with_label_values(&[direction]);
     }
-    REGISTRY.register(Box::new(TRANSFER_DURATION.clone()))?;
-    REGISTRY.register(Box::new(TRANSFER_COMPRESSION_RATIO.clone()))?;
-
-    // Daemon metrics
-    REGISTRY.register(Box::new(DAEMON_UPTIME.clone()))?;
-    REGISTRY.register(Box::new(DAEMON_INFO.clone()))?;
-    REGISTRY.register(Box::new(DAEMON_CONNECTIONS_ACTIVE.clone()))?;
-    REGISTRY.register(Box::new(DAEMON_REQUESTS_TOTAL.clone()))?;
-
-    // Decision latency metrics (CRITICAL)
-    REGISTRY.register(Box::new(DECISION_LATENCY.clone()))?;
-    REGISTRY.register(Box::new(DECISION_BUDGET_VIOLATIONS.clone()))?;
-    REGISTRY.register(Box::new(DECISION_PANIC_THRESHOLD_VIOLATIONS.clone()))?;
-
-    // Reliability metrics
-    REGISTRY.register(Box::new(RELIABILITY_DECISIONS_TOTAL.clone()))?;
-    REGISTRY.register(Box::new(RELIABILITY_DECISION_LATENCY.clone()))?;
-    REGISTRY.register(Box::new(RELIABILITY_ERRORS_TOTAL.clone()))?;
-    REGISTRY.register(Box::new(LOCAL_FALLBACK_REASON_TOTAL.clone()))?;
 
     Ok(())
+}
+
+/// Register all metrics with the global registry.
+///
+/// Should be called once at daemon startup.
+pub fn register_metrics() -> Result<()> {
+    register_metrics_into(&REGISTRY)
 }
 
 /// Encode all metrics as Prometheus text format.
@@ -1128,5 +1138,318 @@ mod tests {
             assert_eq!(BUILD_QUEUE_DEPTH.get(), depth as f64);
             assert_eq!(remediation.queue_depth(), depth as f64);
         }
+    }
+
+    // Explicitly allowlisted unmeasured daemon metric families (documented in
+    // module doc comment above; must stay minimal and shrink over time).
+    const KNOWN_UNMEASURED_DAEMON_FAMILIES: &[(&str, &str)] = &[(
+        "rch_transfer_compression_ratio",
+        "hook reports wire bytes without uncompressed size; ratio is unmeasured",
+    )];
+
+    // Maps each daemon-registered family to the production emitter symbols
+    // verified in non-test `rchd/src/` code outside `metrics/mod.rs`.
+    const DAEMON_FAMILY_EMITTERS: &[(&str, &[&str])] = &[
+        ("rch_worker_status", &["set_worker_status("]),
+        ("rch_worker_slots_total", &["set_worker_slots_total("]),
+        (
+            "rch_worker_slots_available",
+            &["set_worker_slots_available("],
+        ),
+        ("rch_worker_latency_ms", &["observe_worker_latency("]),
+        ("rch_worker_last_seen_timestamp", &["set_worker_last_seen("]),
+        ("rch_circuit_state", &["set_circuit_state("]),
+        ("rch_circuit_failures_total", &["encode_scrape("]),
+        ("rch_circuit_trips_total", &["encode_scrape("]),
+        ("rch_circuit_recoveries_total", &["encode_scrape("]),
+        ("rch_builds_total", &["inc_build_total("]),
+        (
+            "rch_builds_active",
+            &["inc_active_builds(", "dec_active_builds("],
+        ),
+        ("rch_build_duration_seconds", &["observe_build_duration("]),
+        ("rch_build_queue_depth", &["set_build_queue_depth("]),
+        ("rch_transfer_bytes_total", &["record_transfer_counts("]),
+        ("rch_transfer_files_total", &["record_transfer_counts("]),
+        (
+            "rch_transfer_duration_seconds",
+            &["observe_transfer_timing("],
+        ),
+        ("rch_daemon_uptime_seconds", &["encode_scrape("]),
+        ("rch_daemon_info", &["set_daemon_info("]),
+        (
+            "rch_daemon_connections_active",
+            &["ActiveConnection::open("],
+        ),
+        ("rch_daemon_requests_total", &["inc_requests("]),
+        (
+            "rch_decision_latency_seconds",
+            &["DecisionTimer::new(", "record_reported_classification("],
+        ),
+        (
+            "rch_decision_budget_violations_total",
+            &["DecisionTimer::new(", "record_reported_classification("],
+        ),
+        (
+            "rch_decision_panic_threshold_violations_total",
+            &["DecisionTimer::new(", "record_reported_classification("],
+        ),
+        (
+            "rch_reliability_decisions_total",
+            &["observe_reliability_decision("],
+        ),
+        (
+            "rch_reliability_decision_latency_seconds",
+            &["observe_reliability_decision("],
+        ),
+        ("rch_reliability_errors_total", &["inc_reliability_error("]),
+        (
+            "rch_local_fallback_reason_total",
+            &[
+                "inc_local_fallback_for_selection(",
+                "inc_local_fallback_queue_timeout(",
+            ],
+        ),
+        (
+            "rch_request_duration_seconds",
+            &["observe_request_duration(", "RequestDuration::start("],
+        ),
+    ];
+
+    fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let entries = std::fs::read_dir(dir).expect("read rchd/src directory");
+        for entry in entries {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// Remove `#[cfg(test)]`-gated items (such as `mod tests { ... }` or
+    /// `#[cfg(test)] use ...;`) without discarding production code that follows
+    /// an earlier `#[cfg(test)]` import or helper in the same file.
+    fn strip_cfg_test_items(source: &str) -> String {
+        let mut out = String::with_capacity(source.len());
+        let mut skipping = false;
+        let mut saw_open_brace = false;
+        let mut brace_depth: usize = 0;
+
+        for line in source.lines() {
+            let trimmed = line.trim();
+            if !skipping {
+                if trimmed.starts_with("#[cfg(test)]") || trimmed.starts_with("#[cfg(all(test,") {
+                    skipping = true;
+                    saw_open_brace = false;
+                    brace_depth = 0;
+                    continue;
+                }
+                out.push_str(line);
+                out.push('\n');
+                continue;
+            }
+
+            // Skip stacked attributes directly following `#[cfg(test)]`.
+            if !saw_open_brace
+                && (trimmed.is_empty() || trimmed.starts_with("#[") || trimmed.starts_with("//"))
+            {
+                continue;
+            }
+
+            // Strip simple line comments before tracking braces/semicolons.
+            let code = trimmed.split("//").next().unwrap_or("");
+            let mut in_string = false;
+            let mut escaped = false;
+            for ch in code.chars() {
+                if in_string {
+                    if escaped {
+                        escaped = false;
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if ch == '"' {
+                        in_string = false;
+                    }
+                    continue;
+                }
+                match ch {
+                    '"' => in_string = true,
+                    '{' => {
+                        brace_depth += 1;
+                        saw_open_brace = true;
+                    }
+                    '}' => {
+                        brace_depth = brace_depth.saturating_sub(1);
+                    }
+                    ';' if !saw_open_brace && brace_depth == 0 => {
+                        skipping = false;
+                    }
+                    _ => {}
+                }
+            }
+            if saw_open_brace && brace_depth == 0 {
+                skipping = false;
+            }
+        }
+        out
+    }
+
+    fn load_rchd_production_source_corpus() -> String {
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let metrics_mod = src_dir.join("metrics").join("mod.rs");
+        let mut files = Vec::new();
+        collect_rs_files(&src_dir, &mut files);
+        files.sort();
+
+        let mut corpus = String::new();
+        for path in files {
+            if path == metrics_mod {
+                continue;
+            }
+            let content = std::fs::read_to_string(&path).expect("read rchd source file");
+            corpus.push_str(&strip_cfg_test_items(&content));
+            corpus.push('\n');
+        }
+        corpus
+    }
+
+    fn touch_all_telemetry_metrics(metrics: &rch_telemetry::metrics::Metrics) {
+        metrics.record_doctor_verdict("pass", "full");
+        metrics.observe_doctor_probe_duration("ssh", "pass", 0.05);
+        metrics.record_doctor_diagnostic("RCH-E100", "warning");
+        metrics.record_doctor_fix_step("applied");
+        metrics.observe_doctor_fix_duration("applied", 0.05);
+        metrics.record_doctor_daemon_unreachable();
+        metrics.record_hook_invocation("pass_through");
+        metrics.observe_hook_duration("pass_through", 0.001);
+        metrics.observe_hook_classify_duration("non_compilation", 0.0002);
+        metrics.record_hook_config_cache("hit", "fresh");
+        metrics.record_hook_fail_open("daemon_unreachable");
+        metrics.record_hook_autostart_lock("acquired");
+        metrics.observe_request_duration("rchd_api", 0.01);
+    }
+
+    fn daemon_registered_family_names() -> Vec<String> {
+        let mut names = std::collections::BTreeSet::new();
+        for collector in daemon_collectors() {
+            for desc in collector.desc() {
+                names.insert(desc.fq_name.clone());
+            }
+        }
+
+        // Verify the exact telemetry families registered by daemon tracing init.
+        let telemetry_registry = Registry::new();
+        let telemetry_metrics =
+            rch_telemetry::metrics::Metrics::new().expect("construct telemetry metrics");
+        telemetry_metrics
+            .register_daemon_metrics(&telemetry_registry)
+            .expect("register daemon telemetry metrics");
+        touch_all_telemetry_metrics(&telemetry_metrics);
+        for mf in telemetry_registry.gather() {
+            names.insert(mf.name().to_string());
+        }
+
+        names.into_iter().collect()
+    }
+
+    fn audit_daemon_metric_families(
+        registered_families: &[String],
+        production_corpus: &str,
+    ) -> std::result::Result<(), Vec<String>> {
+        let mut dead = Vec::new();
+        for family in registered_families {
+            if family.starts_with("rch_doctor_") || family.starts_with("rch_hook_") {
+                dead.push(format!("{family} (CLI-only family registered in rchd)"));
+                continue;
+            }
+            if KNOWN_UNMEASURED_DAEMON_FAMILIES
+                .iter()
+                .any(|(allowed, _)| allowed == family)
+            {
+                continue;
+            }
+            let Some((_, emitters)) = DAEMON_FAMILY_EMITTERS
+                .iter()
+                .find(|(mapped, _)| mapped == family)
+            else {
+                dead.push(format!(
+                    "{family} (no registered production emitter mapping)"
+                ));
+                continue;
+            };
+            if !emitters
+                .iter()
+                .any(|symbol| production_corpus.contains(symbol))
+            {
+                dead.push(format!(
+                    "{family} (mapped emitters {emitters:?} not found in non-test rchd/src/)"
+                ));
+            }
+        }
+        if dead.is_empty() { Ok(()) } else { Err(dead) }
+    }
+
+    #[test]
+    fn dead_metric_guard_all_registered_daemon_families_have_live_emitters() {
+        let _guard = test_guard!();
+        let registered = daemon_registered_family_names();
+        assert!(
+            registered.contains(&"rch_request_duration_seconds".to_string()),
+            "rch_request_duration_seconds must remain registered in rchd"
+        );
+        assert!(
+            !registered
+                .iter()
+                .any(|name| name.starts_with("rch_doctor_") || name.starts_with("rch_hook_")),
+            "rchd registry must not expose CLI rch_doctor_* or rch_hook_* families: {registered:?}"
+        );
+
+        let corpus = load_rchd_production_source_corpus();
+        if let Err(dead) = audit_daemon_metric_families(&registered, &corpus) {
+            panic!(
+                "dead_metric_guard detected zero-producer daemon metrics:\n{}",
+                dead.join("\n")
+            );
+        }
+    }
+
+    #[test]
+    fn dead_metric_guard_rejects_planted_zero_emitter_family() {
+        let _guard = test_guard!();
+        let corpus = load_rchd_production_source_corpus();
+
+        // Case 1: planted brand-new metric with no production emitter.
+        let mut with_planted = daemon_registered_family_names();
+        with_planted.push("rch_planted_dead_metric_total".to_string());
+        let planted_err = audit_daemon_metric_families(&with_planted, &corpus)
+            .expect_err("guard must reject planted zero-emitter metric");
+        assert!(
+            planted_err
+                .iter()
+                .any(|msg| msg.contains("rch_planted_dead_metric_total")),
+            "expected planted metric in failure list, got: {planted_err:?}"
+        );
+
+        // Case 2: accidentally registering full CLI+daemon `Metrics::register()`.
+        let full_registry = Registry::new();
+        let full_metrics =
+            rch_telemetry::metrics::Metrics::new().expect("construct telemetry metrics");
+        full_metrics
+            .register(&full_registry)
+            .expect("register full telemetry metrics");
+        touch_all_telemetry_metrics(&full_metrics);
+        let full_families: Vec<String> = full_registry
+            .gather()
+            .into_iter()
+            .map(|mf| mf.name().to_string())
+            .collect();
+        let cli_err = audit_daemon_metric_families(&full_families, &corpus)
+            .expect_err("guard must reject CLI doctor/hook families in rchd registry");
+        assert_eq!(
+            cli_err.len(),
+            12,
+            "expected all 12 zero-producer doctor/hook families to be flagged, got: {cli_err:?}"
+        );
     }
 }

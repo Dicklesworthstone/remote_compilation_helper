@@ -769,8 +769,12 @@ def main():
                         ("plain", ["--color", "never"])]:
         argv = [str(args.rch)] + flags + ["jobs"]
         positive, _ = run("jobs-empty-output-" + mode, argv, jobs_env, timeout_seconds=30)
-        require(positive.returncode == 0 and json.loads(positive.stdout) ==
-                {"jobs": [], "complete": True, "journal_errors": []},
+        parsed = json.loads(positive.stdout)
+        listing = parsed.get("data", parsed)
+        require(positive.returncode == 0
+                and listing.get("jobs") == []
+                and listing.get("complete") is True
+                and listing.get("journal_errors") == [],
                 "Actual job listing did not deliver one complete empty document")
 
     for mode, flags in [("json", ["--json", "--format", "json"]),
@@ -830,7 +834,8 @@ def main():
         journal.write(corrupt_bytes)
 
     def check_incomplete_listing(stdout):
-        listing = json.loads(stdout)
+        parsed = json.loads(stdout)
+        listing = parsed.get("data", parsed)
         require(listing.get("complete") is False and listing.get("jobs") == []
                 and len(listing.get("journal_errors", [])) == 1,
                 "Actual CLI did not deliver one incomplete document with its corrupt journal")
@@ -1099,7 +1104,8 @@ def main():
     # or reconstruction of the original ExecResultEnvelope/output bytes.
     before_failure, _ = run("jobs-before-genuine-failure", [str(args.rch), "--json", "jobs"], env)
     require(before_failure.returncode == 0, "Actual pre-failure job observation failed")
-    before_listing = json.loads(before_failure.stdout)
+    parsed_before = json.loads(before_failure.stdout)
+    before_listing = parsed_before.get("data", parsed_before)
     require(before_listing.get("complete") is True and before_listing.get("journal_errors") == [],
             "Pre-failure ownership observation has unreadable journals or lacks a complete listing contract")
     prior_ids = {item["lease"]["identity"]["local_wrapper_id"]
@@ -1114,7 +1120,8 @@ def main():
     after_failure, failure_jobs_case = run("jobs-after-genuine-failure",
                                           [str(args.rch), "--json", "jobs"], env)
     require(after_failure.returncode == 0, "Actual post-failure job observation failed")
-    after_listing = json.loads(after_failure.stdout)
+    parsed_after = json.loads(after_failure.stdout)
+    after_listing = parsed_after.get("data", parsed_after)
     require(after_listing.get("complete") is True and after_listing.get("journal_errors") == [],
             "Post-failure ownership observation has unreadable journals or lacks a complete listing contract")
     failures = []

@@ -611,8 +611,8 @@ pub async fn cancel_build(
     let payload: serde_json::Value =
         serde_json::from_str(json).context("Failed to parse cancellation response")?;
 
-    let _ = ctx.json(&payload);
     if ctx.is_json() {
+        ctx.json(&ApiResponse::ok("cancel", &payload))?;
         return Ok(());
     }
 
@@ -704,11 +704,14 @@ async fn cancel_build_dry_run(build_id: Option<u64>, all: bool, ctx: &OutputCont
                 })
             })
             .collect();
-        let _ = ctx.json(&serde_json::json!({
-            "dry_run": true,
-            "would_cancel": json_builds.len(),
-            "builds": json_builds,
-        }));
+        ctx.json(&ApiResponse::ok(
+            "cancel",
+            serde_json::json!({
+                "dry_run": true,
+                "would_cancel": json_builds.len(),
+                "builds": json_builds,
+            }),
+        ))?;
         return Ok(());
     }
 

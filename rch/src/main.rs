@@ -151,7 +151,7 @@ CONFIG PRECEDENCE (highest to lowest):
     5. Built-in defaults
     (RCH_PROFILE and .env / .rch.env files are not read.)
 
-For more information, see: https://github.com/anthropics/rch"#
+For more information, see: https://github.com/Dicklesworthstone/remote_compilation_helper"#
 )]
 struct Cli {
     #[command(subcommand)]
@@ -2880,7 +2880,7 @@ fn handle_schema_command(action: SchemaAction, ctx: &OutputContext) -> Result<()
 
             if ctx.is_json() {
                 let response = ApiResponse::ok("schema export", result);
-                println!("{}", serde_json::to_string_pretty(&response)?);
+                ctx.json(&response)?;
             } else {
                 println!(
                     "Exported {} schema files to {}",
@@ -2926,7 +2926,7 @@ fn handle_schema_command(action: SchemaAction, ctx: &OutputContext) -> Result<()
 
             if ctx.is_json() {
                 let response = ApiResponse::ok("schema list", SchemaListResponse { schemas });
-                println!("{}", serde_json::to_string_pretty(&response)?);
+                ctx.json(&response)?;
             } else {
                 println!("Available RCH API Schemas:\n");
                 for schema in &schemas {

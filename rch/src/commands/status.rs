@@ -1963,8 +1963,8 @@ async fn self_test_status(ctx: &OutputContext) -> Result<()> {
     let json = extract_json_body(&response).ok_or_else(|| anyhow::anyhow!("Invalid response"))?;
     let status: SelfTestStatusResponseFromApi = serde_json::from_str(json)?;
 
-    ctx.json(&status)?;
     if ctx.is_json() {
+        ctx.json(&ApiResponse::ok("self-test status", &status))?;
         return Ok(());
     }
 
@@ -2025,8 +2025,8 @@ async fn self_test_history(limit: usize, ctx: &OutputContext) -> Result<()> {
     let json = extract_json_body(&response).ok_or_else(|| anyhow::anyhow!("Invalid response"))?;
     let history: SelfTestHistoryResponseFromApi = serde_json::from_str(json)?;
 
-    ctx.json(&history)?;
     if ctx.is_json() {
+        ctx.json(&ApiResponse::ok("self-test history", &history))?;
         return Ok(());
     }
 

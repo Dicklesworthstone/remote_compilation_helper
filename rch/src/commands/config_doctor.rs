@@ -4,7 +4,7 @@
 //! deeper health checks than `config lint`.
 
 use anyhow::Result;
-use rch_common::RchConfig;
+use rch_common::{ApiResponse, RchConfig, WorkerConfig};
 use schemars::JsonSchema;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -84,7 +84,7 @@ pub fn config_doctor(ctx: &OutputContext) -> Result<()> {
     check_identity_files(&mut diagnostics);
 
     // Check 3: Remote paths are absolute
-    check_remote_paths(&mut diagnostics);
+    check_remote_paths(&config, &mut diagnostics);
 
     // Check 4: Glob pattern syntax
     check_glob_patterns(&config, &mut diagnostics);
@@ -314,12 +314,121 @@ fn check_shared_identity_file_permissions(
     }
 }
 
-fn check_remote_paths(_diagnostics: &mut Vec<DoctorDiagnostic>) {
-    // WorkerConfig currently doesn't have optional remote path fields.
-    // This check is a placeholder for when those fields are added.
-    // Future checks could validate:
-    // - remote_home is absolute
-    // - remote_work_dir is absolute or ~-prefixed
+fn check_remote_paths(config: &RchConfig, diagnostics: &mut Vec<DoctorDiagnostic>) {
+    let workers = load_workers_from_config().unwrap_or_default();
+    check_remote_paths_with_workers(config, &workers, diagnostics);
+}
+
+fn validate_doctor_remote_path(
+    field: &str,
+    path: &str,
+    require_depth_two: bool,
+    reject_backslash: bool,
+    diagnostics: &mut Vec<DoctorDiagnostic>,
+) {
+    const FORBIDDEN_SHELL_CHARS: &[char] = &[
+        ';', '&', '|', '`', '$', '(', ')', '\'', '"', '\n', '\r', '\0',
+    ];
+
+    let trimmed = path.trim();
+    let mut issue: Option<String> = None;
+
+    if trimmed.is_empty() {
+        issue = Some("path is empty".to_string());
+    } else if trimmed
+        .chars()
+        .any(|c| c.is_control() || FORBIDDEN_SHELL_CHARS.contains(&c))
+    {
+        issue = Some("path contains control characters or shell metacharacters".to_string());
+    } else if reject_backslash && trimmed.contains('\\') {
+        issue = Some("POSIX remote path must not contain backslashes".to_string());
+    } else if !trimmed.starts_with('/') {
+        issue = Some("path must be an absolute path starting with '/'".to_string());
+    } else if trimmed.split('/').any(|seg| seg == "..") {
+        issue = Some("path must not contain '..' traversal segments".to_string());
+    } else {
+        let normalized = trimmed.trim_end_matches('/');
+        if normalized.is_empty() || normalized == "/" {
+            issue = Some("path cannot be the root directory '/'".to_string());
+        } else if require_depth_two {
+            let depth = normalized.split('/').filter(|seg| !seg.is_empty()).count();
+            if depth < 2 {
+                issue = Some(
+                    "path must be at least 2 directory levels deep (e.g. /data/tmp/rch)"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    if let Some(reason) = issue {
+        diagnostics.push(DoctorDiagnostic {
+            severity: DoctorSeverity::Error,
+            code: "DOC-E030".to_string(),
+            message: format!("Invalid remote path for `{field}`: `{path}` ({reason})"),
+            detail: Some(
+                "Remote paths must be absolute, '..'-free, and free of shell metacharacters."
+                    .to_string(),
+            ),
+            remediation: Some(format!(
+                "Set `{field}` to a valid absolute directory path (e.g. /data/tmp/rch)."
+            )),
+        });
+    }
+}
+
+fn check_remote_paths_with_workers(
+    config: &RchConfig,
+    workers: &[WorkerConfig],
+    diagnostics: &mut Vec<DoctorDiagnostic>,
+) {
+    validate_doctor_remote_path(
+        "transfer.remote_base",
+        &config.transfer.remote_base,
+        true,
+        false,
+        diagnostics,
+    );
+    validate_doctor_remote_path(
+        "remediation.pooled_target.remote_base",
+        &config.remediation.pooled_target.remote_base,
+        true,
+        false,
+        diagnostics,
+    );
+    if let Some(store_base) = config.remediation.pooled_target.store_base.as_deref() {
+        validate_doctor_remote_path(
+            "remediation.pooled_target.store_base",
+            store_base,
+            true,
+            false,
+            diagnostics,
+        );
+    }
+    if let Some(canonical_root) = config.path_topology.canonical_root.as_deref() {
+        validate_doctor_remote_path(
+            "path_topology.canonical_root",
+            canonical_root,
+            false,
+            false,
+            diagnostics,
+        );
+    }
+    if let Some(alias_root) = config.path_topology.alias_root.as_deref() {
+        validate_doctor_remote_path(
+            "path_topology.alias_root",
+            alias_root,
+            false,
+            false,
+            diagnostics,
+        );
+    }
+    for worker in workers {
+        if let Some(remote_base) = worker.remote_base.as_deref() {
+            let field = format!("workers[{}].remote_base", worker.id.as_str());
+            validate_doctor_remote_path(&field, remote_base, true, true, diagnostics);
+        }
+    }
 }
 
 fn check_glob_patterns(config: &RchConfig, diagnostics: &mut Vec<DoctorDiagnostic>) {
@@ -509,7 +618,7 @@ fn output_doctor_results(ctx: &OutputContext, diagnostics: Vec<DoctorDiagnostic>
     };
 
     if ctx.is_json() {
-        ctx.json(&response)?;
+        ctx.json(&ApiResponse::ok("config doctor", &response))?;
         if error_count > 0 {
             std::process::exit(1);
         }
@@ -804,7 +913,7 @@ mod tests {
             check_transfer_defaults(&config, &mut diagnostics);
             output_doctor_results(&ctx, diagnostics).unwrap();
             let bytes = std::fs::read(path).unwrap();
-            let report: serde_json::Value = if format == OutputFormat::Toon {
+            let envelope: serde_json::Value = if format == OutputFormat::Toon {
                 serde_json::from_str(
                     &toon_rust::toon_to_json(std::str::from_utf8(&bytes).unwrap()).unwrap(),
                 )
@@ -812,6 +921,10 @@ mod tests {
             } else {
                 serde_json::from_slice(&bytes).unwrap()
             };
+            assert_eq!(envelope["api_version"], "1.0");
+            assert_eq!(envelope["command"], "config doctor");
+            assert_eq!(envelope["success"], true);
+            let report = &envelope["data"];
             assert_eq!(report["healthy"], true);
             assert_eq!(report["error_count"].as_f64(), Some(0.0));
             assert_eq!(report["warning_count"].as_f64(), Some(1.0));
@@ -873,7 +986,7 @@ mod tests {
                 } else {
                     result.unwrap();
                     let bytes = std::fs::read(path).unwrap();
-                    let report = if format == OutputFormat::Toon {
+                    let envelope = if format == OutputFormat::Toon {
                         serde_json::from_str::<serde_json::Value>(
                             &toon_rust::toon_to_json(std::str::from_utf8(&bytes).unwrap()).unwrap(),
                         )
@@ -881,6 +994,10 @@ mod tests {
                     } else {
                         serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
                     };
+                    assert_eq!(envelope["api_version"], "1.0");
+                    assert_eq!(envelope["command"], "config doctor");
+                    assert_eq!(envelope["success"], true);
+                    let report = &envelope["data"];
                     assert_eq!(report["healthy"], true);
                     assert_eq!(report["diagnostics"], serde_json::json!([]));
                     // TOON decodes every number as f64, so compare numerically.
@@ -901,5 +1018,64 @@ mod tests {
 
         assert_ne!(socket_path, PathBuf::from("~/rch-config-doctor.sock"));
         assert!(socket_path.ends_with("rch-config-doctor.sock"));
+    }
+
+    #[test]
+    fn check_remote_paths_accepts_valid_absolute_paths() {
+        let mut config = RchConfig::default();
+        config.transfer.remote_base = "/data/tmp/rch".to_string();
+        config.remediation.pooled_target.remote_base = "/data/tmp/rch".to_string();
+        config.remediation.pooled_target.store_base = Some("/mnt/nvme/rch-pools".to_string());
+        config.path_topology.canonical_root = Some("/data/projects".to_string());
+        config.path_topology.alias_root = Some("/dp".to_string());
+
+        let mut worker = WorkerConfig::default();
+        worker.id = rch_common::WorkerId::new("worker-valid");
+        worker.remote_base = Some("/var/tmp/rch-worker".to_string());
+
+        let mut diagnostics = Vec::new();
+        check_remote_paths_with_workers(&config, &[worker], &mut diagnostics);
+        assert!(
+            diagnostics.is_empty(),
+            "expected valid remote paths to pass cleanly, got: {diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn check_remote_paths_rejects_relative_traversal_root_and_metacharacters() {
+        let mut config = RchConfig::default();
+        config.transfer.remote_base = "relative/rch".to_string();
+        config.remediation.pooled_target.remote_base = "/tmp".to_string();
+        config.remediation.pooled_target.store_base = Some("/data/pools/../escape".to_string());
+        config.path_topology.canonical_root = Some("/".to_string());
+        config.path_topology.alias_root = Some("/dp;rm -rf /".to_string());
+
+        let mut worker = WorkerConfig::default();
+        worker.id = rch_common::WorkerId::new("worker-bad");
+        worker.remote_base = Some("/tmp/bad$(whoami)".to_string());
+
+        let mut diagnostics = Vec::new();
+        check_remote_paths_with_workers(&config, &[worker], &mut diagnostics);
+        assert_eq!(
+            diagnostics.len(),
+            6,
+            "expected all 6 invalid remote path fields to emit diagnostics: {diagnostics:?}"
+        );
+        for (diag, expected_field) in diagnostics.iter().zip([
+            "transfer.remote_base",
+            "remediation.pooled_target.remote_base",
+            "remediation.pooled_target.store_base",
+            "path_topology.canonical_root",
+            "path_topology.alias_root",
+            "workers[worker-bad].remote_base",
+        ]) {
+            assert!(matches!(diag.severity, DoctorSeverity::Error));
+            assert_eq!(diag.code, "DOC-E030");
+            assert!(
+                diag.message.contains(expected_field),
+                "expected `{expected_field}` in `{}`",
+                diag.message
+            );
+        }
     }
 }

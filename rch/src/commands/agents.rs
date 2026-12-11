@@ -248,12 +248,15 @@ pub fn agents_install_hook(agent: &str, dry_run: bool, ctx: &OutputContext) -> R
     let result = install_hook(kind, dry_run)?;
 
     if ctx.is_json() {
-        let _ = ctx.json(&serde_json::json!({
-            "agent": kind.id(),
-            "action": "install",
-            "result": format!("{:?}", result),
-            "dry_run": dry_run
-        }));
+        ctx.json(&ApiResponse::ok(
+            "agents install-hook",
+            serde_json::json!({
+                "agent": kind.id(),
+                "action": "install",
+                "result": format!("{:?}", result),
+                "dry_run": dry_run
+            }),
+        ))?;
     } else {
         match result {
             IdempotentResult::Changed => {
@@ -321,12 +324,15 @@ pub fn agents_uninstall_hook(agent: &str, dry_run: bool, ctx: &OutputContext) ->
     let result = uninstall_hook(kind, dry_run)?;
 
     if ctx.is_json() {
-        let _ = ctx.json(&serde_json::json!({
-            "agent": kind.id(),
-            "action": "uninstall",
-            "result": format!("{:?}", result),
-            "dry_run": dry_run
-        }));
+        ctx.json(&ApiResponse::ok(
+            "agents uninstall-hook",
+            serde_json::json!({
+                "agent": kind.id(),
+                "action": "uninstall",
+                "result": format!("{:?}", result),
+                "dry_run": dry_run
+            }),
+        ))?;
     } else {
         match result {
             IdempotentResult::Changed => {

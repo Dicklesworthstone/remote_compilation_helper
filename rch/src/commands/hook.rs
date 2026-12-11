@@ -430,7 +430,7 @@ pub async fn hook_test(ctx: &OutputContext) -> Result<()> {
             "exit_code": output.status.code(),
             "stderr": if stderr.is_empty() { None::<&str> } else { Some(stderr.trim()) }
         });
-        let _ = ctx.json(&result);
+        ctx.json(&ApiResponse::ok("hook test", result))?;
         return Ok(());
     }
 

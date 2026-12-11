@@ -236,11 +236,12 @@ fn config_doctor_surfaces_remediation_finding() {
     init_test_logging();
     let dir = temp_config_dir("[remediation.auto_rejoin]\ncheck_interval_secs = 0\n");
     let (_ok, stdout) = run_config(&dir, &["config", "doctor", "--json"]);
-    // `config doctor --json` emits the ConfigDoctorResponse directly (no
-    // ApiResponse `data` envelope), so parse it flat.
     let parsed: serde_json::Value =
         serde_json::from_str(stdout.trim()).expect("config doctor emits one JSON document");
-    let blob = serde_json::to_string(&parsed).unwrap();
+    assert_eq!(parsed["api_version"], "1.0", "got {parsed}");
+    assert_eq!(parsed["command"], "config doctor", "got {parsed}");
+    assert_eq!(parsed["success"], true, "got {parsed}");
+    let blob = serde_json::to_string(&parsed["data"]).unwrap();
     assert!(
         blob.contains("DOC-E100") && blob.contains("check_interval_secs"),
         "config doctor must emit DOC-E100 for the invalid knob; got {blob}"

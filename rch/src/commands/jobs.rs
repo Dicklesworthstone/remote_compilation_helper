@@ -566,11 +566,12 @@ impl From<std::io::Error> for JobOutputFailure {
     }
 }
 
-fn emit(ctx: &OutputContext, payload: &Value) -> Result<()> {
+fn emit(ctx: &OutputContext, command: &str, payload: &Value) -> Result<()> {
+    let envelope = rch_common::ApiResponse::ok(command, payload);
     let result = if ctx.is_json() {
-        ctx.json(payload)
+        ctx.json(&envelope)
     } else {
-        ctx.json_force(payload)
+        ctx.json_force(&envelope)
     };
     result.map_err(JobOutputFailure)?;
     Ok(())
@@ -762,7 +763,7 @@ fn read_job_listing(directory: &std::path::Path) -> Result<Value> {
 async fn forget_build(build_id: u64, ctx: &OutputContext) -> Result<()> {
     let response = super::send_daemon_command(&format!("POST /builds/{build_id}/forget\n")).await?;
     let payload = parse_forget_response(&response)?;
-    emit(ctx, &payload)?;
+    emit(ctx, "jobs forget", &payload)?;
     if payload["status"] != "forgotten" {
         use std::io::Write;
         let _ = writeln!(
@@ -811,6 +812,7 @@ async fn prune_jobs(older_than: Duration, apply: bool, ctx: &OutputContext) -> R
     let report = serde_json::to_value(report).context("encode job history prune report")?;
     emit(
         ctx,
+        "jobs prune",
         &json!({
             "apply": apply,
             "older_than_secs": older_than.as_secs(),
@@ -835,7 +837,7 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
     use crate::hook::DurableLeaseWriter;
     let Some(action) = action else {
         let listing = read_job_listing(&default_job_lease_directory())?;
-        emit(ctx, &listing)?;
+        emit(ctx, "jobs", &listing)?;
         if listing["complete"] != true {
             use std::io::Write;
             // The error document is already delivered and this branch always
@@ -897,6 +899,13 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
             (wrapper_id, false, true, timeout, false, false, false)
         }
     };
+    let command_name = if cancel {
+        "jobs cancel"
+    } else if recover {
+        "jobs recover"
+    } else {
+        "jobs attach"
+    };
     let deadline = Instant::now() + timeout;
     if pre_admission {
         // This launch was authorized for one unadmitted wrapper only. A
@@ -906,6 +915,7 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
         let settled = settle_pre_admission_locally(&writer, deadline).await?;
         emit(
             ctx,
+            command_name,
             &json!({
                 "status": "failed_before_admission",
                 "identity": settled.identity,
@@ -927,6 +937,7 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
             .await?;
             emit(
                 ctx,
+                command_name,
                 &recovered_writer.terminal_job_report(&wrapper_id, "recovered", Some(code))?,
             )?;
             return Ok(());
@@ -1003,6 +1014,7 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
                 .await?;
                 emit(
                     ctx,
+                    command_name,
                     &recovered_writer.terminal_job_report(&wrapper_id, "recovered", Some(code))?,
                 )?;
                 return Ok(());
@@ -1022,7 +1034,7 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
             } else {
                 writer.terminal_job_report(&wrapper_id, "completed", None)?
             };
-            emit(ctx, &report)?;
+            emit(ctx, command_name, &report)?;
             return Ok(());
         }
         if !cancel
@@ -1049,6 +1061,7 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
             let settled = latest_writer.snapshot();
             emit(
                 ctx,
+                command_name,
                 &json!({
                     "status": "failed_before_admission",
                     "identity": settled.identity,
@@ -1099,7 +1112,7 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
                 crate::state::primitives::atomic_write(&path, &serde_json::to_vec(&identity)?)
                     .map_err(|error| cancellation_unconfirmed_error(&lease, error))?;
             }
-            emit(ctx, &reply)?;
+            emit(ctx, command_name, &reply)?;
             return Ok(());
         }
         let mut status = within_job_deadline(deadline, "job status", async {
@@ -1123,7 +1136,11 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
             if status["status"] == "completed" {
                 let code = validate_completion(&lease, &status)
                     .map_err(|error| cancellation_unconfirmed_error(&lease, error))?;
-                emit(ctx, &completed_cancellation_report(&lease, code))?;
+                emit(
+                    ctx,
+                    command_name,
+                    &completed_cancellation_report(&lease, code),
+                )?;
                 return Ok(());
             }
             let id = lease
@@ -1153,7 +1170,11 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
             if let AdmittedCancellation::AlreadyCompleted(code) =
                 validate_admitted_cancellation(&lease, &reply)?
             {
-                emit(ctx, &completed_cancellation_report(&lease, code))?;
+                emit(
+                    ctx,
+                    command_name,
+                    &completed_cancellation_report(&lease, code),
+                )?;
                 return Ok(());
             }
             // The original wrapper consumes this exact-identity receipt itself.
@@ -1163,6 +1184,7 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
                 .map_err(|error| cancellation_unconfirmed_error(&lease, error))?;
             emit(
                 ctx,
+                command_name,
                 &json!({"status":"cancelled", "identity":lease.identity, "wrapper_stop_requested":true}),
             )?;
             return Ok(());
@@ -1222,6 +1244,7 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
                 )?;
                 emit(
                     ctx,
+                    command_name,
                     &json!({"status":"recover_requested", "identity":lease.identity}),
                 )?;
                 return Ok(());
@@ -1236,6 +1259,7 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
             .await?;
             emit(
                 ctx,
+                command_name,
                 &recovered_writer.terminal_job_report(&wrapper_id, "recovered", Some(code))?,
             )?;
             return Ok(());
@@ -1264,6 +1288,7 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
             latest_writer.acknowledge_terminal()?;
             emit(
                 ctx,
+                command_name,
                 &latest_writer.terminal_job_report(&wrapper_id, "completed", Some(code))?,
             )?;
             return Ok(());
@@ -1306,6 +1331,7 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
             };
             emit(
                 ctx,
+                command_name,
                 &latest_writer.terminal_job_report(&wrapper_id, "recovered", Some(code))?,
             )?;
             return Ok(());
@@ -2174,7 +2200,7 @@ mod tests {
                     stdout,
                     OutputWriter::stderr(),
                 );
-                emit(&ctx, &payload).unwrap();
+                emit(&ctx, "jobs", &payload).unwrap();
                 let bytes = std::fs::read(path).unwrap();
                 assert!(bytes.ends_with(b"\n"));
                 let observed = if mode == OutputMode::Json && format == OutputFormat::Toon {
@@ -2184,7 +2210,11 @@ mod tests {
                 } else {
                     serde_json::from_slice::<Value>(&bytes).unwrap()
                 };
-                assert_eq!(observed, payload);
+                assert_eq!(observed["api_version"], "1.0");
+                assert_eq!(observed["command"], "jobs");
+                assert_eq!(observed["success"], true);
+                assert!(observed["timestamp"].is_string());
+                assert_eq!(observed["data"], payload);
             }
         }
     }
@@ -2221,7 +2251,7 @@ mod tests {
                         stdout,
                         OutputWriter::stderr(),
                     );
-                    let error = emit(&ctx, &json!({"status": "observed"})).unwrap_err();
+                    let error = emit(&ctx, "jobs", &json!({"status": "observed"})).unwrap_err();
                     let failure = error.downcast_ref::<JobOutputFailure>().unwrap();
                     let crate::ui::context::OutputError::Delivery(cause) = &failure.0 else {
                         panic!("closed socket must report a delivery error: {error:#}");

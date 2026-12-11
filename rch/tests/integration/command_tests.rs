@@ -1194,7 +1194,12 @@ fn shim_status_reports_actual_path_interception_and_absolute_toolchain_gap() {
             let output = command.args(["shim", "status"]).output().unwrap();
             assert!(output.status.success(), "{expected}: {output:?}");
             if machine {
-                let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(envelope["api_version"], "1.0", "{envelope}");
+                assert_eq!(envelope["command"], "shim status", "{envelope}");
+                assert_eq!(envelope["success"], true, "{envelope}");
+                assert!(envelope["timestamp"].is_string(), "{envelope}");
+                let status = &envelope["data"];
                 assert_eq!(status["installed"], true, "{status}");
                 assert_eq!(status["interception"], expected, "{status}");
                 assert_eq!(status["on_path_ahead_of_cargo"], expected != "none");
@@ -4407,4 +4412,162 @@ fn completed_jobs_preserve_signal_exits_and_result_collection_without_replay() {
             "{context}"
         );
     }
+}
+
+#[test]
+fn cli_envelope_contract_test_json_and_toon_parity() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let config_dir = home.join("config");
+    let state_dir = home.join("state");
+    let cache_dir = home.join("cache");
+    for dir in [&config_dir, &state_dir, &cache_dir] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(
+        config_dir.join("config.toml"),
+        "[general]\nenabled = true\n",
+    )
+    .unwrap();
+    std::fs::write(config_dir.join("workers.toml"), "workers = []\n").unwrap();
+
+    // Verify help output points to the canonical repository URL.
+    let help = Command::new(env!("CARGO_BIN_EXE_rch"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(help.status.success(), "{help:?}");
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        help_text.contains("https://github.com/Dicklesworthstone/remote_compilation_helper"),
+        "expected canonical repo URL in --help:\n{help_text}"
+    );
+    assert!(
+        !help_text.contains("https://github.com/anthropics/rch"),
+        "stale anthropics/rch URL must not appear in --help:\n{help_text}"
+    );
+
+    let cases: &[(&[&str], &str)] = &[
+        (&["schema", "list"], "schema list"),
+        (&["config", "doctor"], "config doctor"),
+        (&["config", "show"], "config show"),
+        (&["config", "validate"], "config validate"),
+        (&["config", "lint"], "config lint"),
+        (&["shim", "status"], "shim status"),
+        (&["jobs"], "jobs"),
+        (&["jobs", "prune"], "jobs prune"),
+        (&["agents", "list"], "agents list"),
+        (
+            &["agents", "install-hook", "claude-code", "--dry-run"],
+            "agents install-hook",
+        ),
+        (
+            &["agents", "uninstall-hook", "claude-code", "--dry-run"],
+            "agents uninstall-hook",
+        ),
+        (&["hook", "status"], "hook status"),
+        (&["capabilities"], "capabilities"),
+        (&["robot-docs", "guide"], "robot-docs guide"),
+        (&["diagnose", "cargo build"], "diagnose"),
+    ];
+
+    for (args, expected_command) in cases {
+        for format in ["json", "toon"] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_rch"));
+            cmd.env_clear()
+                .env("HOME", home)
+                .env("PATH", "/usr/bin:/bin")
+                .env("RCH_CONFIG_DIR", &config_dir)
+                .env("XDG_CONFIG_HOME", home)
+                .env("RCH_STATE_HOME", &state_dir)
+                .env("XDG_CACHE_HOME", &cache_dir)
+                .env("NO_COLOR", "1")
+                .current_dir(home)
+                .args(["--no-self-healing", "--json", "--format", format])
+                .args(*args);
+            let output = cmd.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{expected_command} ({format}) failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(
+                !stdout.trim().is_empty(),
+                "{expected_command} ({format}) emitted empty stdout"
+            );
+
+            let envelope: serde_json::Value = if format == "toon" {
+                assert!(
+                    !stdout.trim_start().starts_with('{'),
+                    "{expected_command} (toon) emitted raw JSON instead of TOON:\n{stdout}"
+                );
+                let round_tripped = toon_rust::toon_to_json(&stdout).unwrap_or_else(|e| {
+                    panic!("{expected_command} (toon) invalid TOON ({e}):\n{stdout}")
+                });
+                serde_json::from_str(&round_tripped).unwrap_or_else(|e| {
+                    panic!("{expected_command} (toon->json) parse failed ({e}):\n{round_tripped}")
+                })
+            } else {
+                serde_json::from_str(&stdout).unwrap_or_else(|e| {
+                    panic!("{expected_command} (json) parse failed ({e}):\n{stdout}")
+                })
+            };
+
+            assert_eq!(
+                envelope["api_version"], "1.0",
+                "{expected_command} ({format}): {envelope}"
+            );
+            assert_eq!(
+                envelope["command"], *expected_command,
+                "{expected_command} ({format}): {envelope}"
+            );
+            assert_eq!(
+                envelope["success"], true,
+                "{expected_command} ({format}): {envelope}"
+            );
+            assert!(
+                envelope["timestamp"].is_string(),
+                "{expected_command} ({format}) missing timestamp: {envelope}"
+            );
+            assert!(
+                envelope.get("data").is_some() && !envelope["data"].is_null(),
+                "{expected_command} ({format}) missing data payload: {envelope}"
+            );
+        }
+    }
+
+    // Verify `rch config doctor --json` surfaces DOC-E030 for an invalid relative remote_base.
+    std::fs::write(
+        config_dir.join("config.toml"),
+        "[general]\nenabled = true\n[transfer]\nremote_base = \"relative/path\"\n",
+    )
+    .unwrap();
+    let bad_doctor = Command::new(env!("CARGO_BIN_EXE_rch"))
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", "/usr/bin:/bin")
+        .env("RCH_CONFIG_DIR", &config_dir)
+        .env("XDG_CONFIG_HOME", home)
+        .env("RCH_STATE_HOME", &state_dir)
+        .env("XDG_CACHE_HOME", &cache_dir)
+        .env("NO_COLOR", "1")
+        .current_dir(home)
+        .args(["--no-self-healing", "--json", "config", "doctor"])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_doctor.status.success(),
+        "invalid remote_base should exit non-zero"
+    );
+    let doctor_env: serde_json::Value = serde_json::from_slice(&bad_doctor.stdout).unwrap();
+    assert_eq!(doctor_env["api_version"], "1.0");
+    assert_eq!(doctor_env["command"], "config doctor");
+    assert_eq!(doctor_env["data"]["healthy"], false);
+    let diags = serde_json::to_string(&doctor_env["data"]["diagnostics"]).unwrap();
+    assert!(
+        diags.contains("DOC-E030") && diags.contains("transfer.remote_base"),
+        "expected DOC-E030 for transfer.remote_base, got: {diags}"
+    );
 }
