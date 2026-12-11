@@ -463,12 +463,32 @@ fn create_backup(path: &PathBuf) -> Result<PathBuf> {
     Ok(backup_path)
 }
 
+/// True when `executable` sits in a Cargo build profile directory (`<target>/[<triple>/]<profile>/`), recognized by
+/// the lock file Cargo keeps beside the binaries it links there: `.cargo-lock` in both the classic layout (with
+/// `deps/` and `.fingerprint/`) and the new one (with `build/`), plus `.cargo-artifact-lock` in the new layout's
+/// artifact directory.
+fn is_in_cargo_build_output(executable: &Path) -> bool {
+    executable
+        .parent()
+        .filter(|directory| !directory.as_os_str().is_empty())
+        .is_some_and(|directory| {
+            directory.join(".cargo-lock").is_file()
+                || directory.join(".cargo-artifact-lock").is_file()
+        })
+}
+
 /// Verifies and installs the RCH hook in Claude Code settings.
 ///
 /// This is the main entry point for daemon hook self-healing. It:
-/// 1. Checks whether a Claude Code configuration directory exists
-/// 2. Upgrades an owned plain legacy hook when the lean frontend is installed
-/// 3. Installs the hook if it is missing
+/// 1. Leaves the settings alone when this daemon runs from a Cargo build directory
+/// 2. Checks whether a Claude Code configuration directory exists
+/// 3. Upgrades an owned plain legacy hook when the lean frontend is installed
+/// 4. Installs the hook if it is missing
+///
+/// A daemon started from a Cargo build directory (an integration test, `cargo run`) is not an installation. Without
+/// step 1 it would upgrade the machine's legacy `rch` registration to the `rch-hook` beside it, and every Claude Code
+/// session there would run a binary that the next `cargo clean` or target reaper deletes. On 2026-12-11, rchd test
+/// runs on two fleet workers did that to the real settings of the user the tests ran as.
 ///
 /// # Returns
 ///
@@ -481,6 +501,14 @@ fn create_backup(path: &PathBuf) -> Result<PathBuf> {
 ///
 /// Returns an error if file operations fail (read/write/parse).
 pub fn verify_and_install_claude_code_hook() -> Result<HookResult> {
+    if let Ok(executable) = std::env::current_exe()
+        && is_in_cargo_build_output(&executable)
+    {
+        return Ok(HookResult::Skipped(format!(
+            "{} runs from a Cargo build directory, not an installation",
+            executable.display()
+        )));
+    }
     let settings_path = match claude_code_settings_path() {
         Some(path) => path,
         None => {
@@ -727,6 +755,45 @@ mod tests {
         assert_eq!(preferred_hook_executable_near(&daemon), lean);
         assert_eq!(preferred_hook_executable_near(&legacy), lean);
         assert!(!executable_file(&directory));
+    }
+
+    #[test]
+    fn cargo_build_output_is_not_an_installation() {
+        let temp = TempDir::new().unwrap();
+        let suffix = std::env::consts::EXE_SUFFIX;
+        // Classic layout (deps/, .fingerprint/), new layout (build/) and the new layout's separate artifact directory.
+        for (profile, lock, subdir) in [
+            (temp.path().join("target/debug"), ".cargo-lock", "deps"),
+            (
+                temp.path()
+                    .join(".rch-target-ovh-a-pool-3c7e/x86_64-unknown-linux-gnu/daemon-release"),
+                ".cargo-lock",
+                "build",
+            ),
+            (
+                temp.path().join("artifacts/release"),
+                ".cargo-artifact-lock",
+                "examples",
+            ),
+        ] {
+            let daemon = profile.join(format!("rchd{suffix}"));
+            fs::create_dir_all(profile.join(subdir)).unwrap();
+            assert!(
+                !is_in_cargo_build_output(&daemon),
+                "{subdir} alone: {profile:?}"
+            );
+            fs::write(profile.join(lock), "").unwrap();
+            assert!(is_in_cargo_build_output(&daemon), "{profile:?}");
+            assert!(!is_in_cargo_build_output(
+                &profile.join(subdir).join(format!("rchd-0123{suffix}"))
+            ));
+        }
+        let installed = temp.path().join(".local/bin");
+        fs::create_dir_all(&installed).unwrap();
+        assert!(!is_in_cargo_build_output(
+            &installed.join(format!("rchd{suffix}"))
+        ));
+        assert!(!is_in_cargo_build_output(Path::new("rchd")));
     }
 
     #[test]
