@@ -5465,6 +5465,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "rch-hook"
+version = "2.1.42"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "directories",
+ "dirs 7.0.0",
+ "miette",
+ "rch-common",
+ "serde",
+ "serde_json",
+ "shell-words",
+ "shellexpand",
+ "tempfile",
+ "thiserror 2.0.20",
+ "toml",
+ "tracing",
+]
+
+[[package]]
 name = "rch-telemetry"
 version = "2.1.42"
 dependencies = [

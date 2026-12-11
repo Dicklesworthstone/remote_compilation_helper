@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "rch",
+    "rch-hook",
     "rchd",
     "rch-wkr",
     "rch-common",

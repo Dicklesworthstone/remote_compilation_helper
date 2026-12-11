@@ -1,0 +1,41 @@
+[package]
+name = "rch-hook"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Synchronous PreToolUse frontend for Remote Compilation Helper"
+
+[[bin]]
+name = "rch-hook"
+path = "src/main.rs"
+# The shared config module's unit tests belong to the full CLI. This entry
+# point is exercised as a real subprocess by tests/protocol.rs.
+test = false
+bench = false
+
+[dependencies]
+rch-common = { workspace = true, default-features = false }
+anyhow = { workspace = true }
+blake3 = { workspace = true }
+directories = { workspace = true }
+dirs = { workspace = true }
+miette = { version = "7.6.0", default-features = false, features = ["derive"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+shellexpand = "3.1.1"
+thiserror = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+shell-words = "1.1.0"
+tempfile = "3.25.0"
+
+[lints.rust]
+unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(rch_hook_frontend)"] }

@@ -17,6 +17,14 @@ use crate::transfer::{
 use crate::ui::console::RchConsole;
 use anyhow::Context;
 use rch_common::errors::catalog::ErrorCode;
+pub(crate) use rch_common::hook_decision::{ConfigLocalPolicy, config_local_policy};
+use rch_common::hook_decision::{
+    HOOK_INPUT_LIMIT, RCH_REQUIRE_REMOTE_ENV, env_flag_enabled, inline_remote_program,
+};
+#[cfg(test)]
+use rch_common::hook_decision::{
+    configured_job_command, requires_remote_build as hook_requires_remote_build,
+};
 use rch_common::job_identity::{DurableJobLease, JobIdentity, default_job_lease_directory};
 use rch_common::repo_updater_contract::{
     REPO_UPDATER_ALLOW_OVERRIDE_ENV, REPO_UPDATER_ALLOWED_HOSTS_ENV, REPO_UPDATER_ALLOWLIST_ENV,
@@ -41,8 +49,7 @@ use rch_common::{
     RequiredRuntime, SelectedMode, SelectedWorker, SelectionDiagnostics, SelectionReason,
     SelectionResponse, SelfHealingConfig, ToolchainInfo, TransferConfig, WorkerConfig, WorkerId,
     build_dependency_closure_plan_with_policy, build_invocation, classify_command,
-    declined_compilation_due_to_structure, default_socket_path, evaluate_requested_worker, mock,
-    normalize_project_path_with_policy,
+    default_socket_path, evaluate_requested_worker, mock, normalize_project_path_with_policy,
     path_topology::PathTopologyPolicy,
     redaction::{redact_path, redact_secrets},
     ui::{
@@ -132,8 +139,6 @@ pub(crate) const EXIT_ARTIFACT_TRANSFER_FAILED: i32 = 102;
 /// *permanent* for the current invocation (a non-compilation command, unreadable
 /// config) keep [`EXIT_BUILD_ERROR`].
 pub(crate) const EXIT_REMOTE_REQUIRED_REFUSED: i32 = 103;
-
-const RCH_REQUIRE_REMOTE_ENV: &str = "RCH_REQUIRE_REMOTE";
 
 /// Opt-out knob for remote target-dir REUSE. When set to a truthy value the hook
 /// falls back to the legacy unique-per-job remote target dir name
@@ -723,9 +728,6 @@ async fn quarantine_worker_on_unverified_timeout_cleanup(
     }
 }
 
-/// Hook stdin cap, shared by the fast path and the full path.
-const HOOK_INPUT_LIMIT: u64 = 10 * 1024 * 1024;
-
 /// Input the fast path read before handing a request to the full path.
 static PRE_READ_HOOK_INPUT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
@@ -769,63 +771,7 @@ pub fn try_fast_passthrough() -> bool {
 /// Whether [`process_hook`] would answer this input with a plain allow and
 /// no other effect. Unparseable input goes to the full path, which logs it.
 fn fast_passthrough_allows(input: &str) -> bool {
-    if input.is_empty() {
-        return true;
-    }
-    let Ok(hook_input) = serde_json::from_str::<HookInput>(input) else {
-        return false;
-    };
-    if hook_input.tool_name != "Bash" {
-        return true;
-    }
-    let command = &hook_input.tool_input.command;
-    if crate::cache::classify_hook_command(command, classify_command).is_compilation
-        || declined_compilation_due_to_structure(command).is_some()
-        || hook_requires_remote_build(command)
-    {
-        return false;
-    }
-    // Configured prefixes can name any executable. Consult the existing
-    // source-fingerprinted config cache before taking the runtime-free allow
-    // path; a second independent rule cache could silently miss new rules.
-    load_config()
-        .ok()
-        .and_then(|config| configured_job_command(command, &config).ok().flatten())
-        .is_none()
-}
-
-/// Resolve explicitly configured job interception without executing anything.
-/// The ordinary compilation classifier keeps precedence. Both the startup
-/// fast path and the full hook call this helper so an opted-in command cannot
-/// disappear into a compilation-only early return.
-fn configured_job_command(
-    command: &str,
-    config: &rch_common::RchConfig,
-) -> Result<Option<String>, String> {
-    if config_local_policy(config, Some(CompilationKind::Job)).is_some() {
-        return Ok(None);
-    }
-    let Some(matched) = rch_common::job_rules::match_command(&config.jobs, command)? else {
-        return Ok(None);
-    };
-    let mut argv = vec!["rch".to_string(), "exec".to_string(), "--job".to_string()];
-    for directory in &matched.result_dirs {
-        let directory = directory
-            .to_str()
-            .ok_or_else(|| "jobs.rules result directory is not UTF-8".to_string())?;
-        argv.push(format!("--result-dir={directory}"));
-    }
-    if matched.fresh_result_dirs {
-        argv.push("--fresh-result-dirs".to_string());
-    }
-    for tool in &matched.rule.require_tools {
-        argv.push(format!("--require-tool={tool}"));
-    }
-    argv.push("--".to_string());
-    argv.extend(matched.argv);
-    // Re-encode the literal argv, including empty/quoted arguments. Concatenating
-    // the original shell text would reintroduce shell interpretation.
-    Ok(Some(shell_words::join(argv)))
+    rch_common::hook_decision::fast_passthrough_allows(input, load_config)
 }
 
 /// Run the hook, reading from stdin and writing to stdout.
@@ -1069,13 +1015,6 @@ fn shell_wrapped_cargo_command(command_parts: &[String]) -> bool {
     script.is_some_and(|script| classify_command(script).is_compilation)
 }
 
-fn env_flag_enabled(value: &str) -> bool {
-    matches!(
-        value.to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
-}
-
 /// The rustup toolchain explicitly requested inside a delegated command: an
 /// env-style `RUSTUP_TOOLCHAIN=<name>` assignment token (bare or behind
 /// `env`) or a higher-priority `cargo +<name>` selector (issues #63, #133).
@@ -1153,36 +1092,6 @@ async fn await_restart_admission(
         durable_lease.heartbeat("admission")?;
     }
     Ok(outcome)
-}
-
-/// A hook rewrite places the command's environment assignments after `rch exec --`.
-/// Read their policy before choosing a fallback and keep the entire command intact.
-fn inline_remote_program(command: &str) -> Option<std::borrow::Cow<'_, str>> {
-    let (program, value) =
-        rch_common::toolchain::explicit_command_env(command, RCH_REQUIRE_REMOTE_ENV)?;
-    env_flag_enabled(&value).then_some(program)
-}
-
-fn hook_requires_remote_build(command: &str) -> bool {
-    command.contains(RCH_REQUIRE_REMOTE_ENV)
-        && rch_common::split_shell_commands(command)
-            .iter()
-            .any(|segment| {
-                inline_remote_program(segment).is_some_and(|program| {
-                    let executable = program.rsplit('/').next().unwrap_or(&program);
-                    rch_common::patterns::COMPILATION_KEYWORDS.contains(&executable)
-                })
-            })
-}
-
-fn hook_local_fallback(command: &str) -> HookOutput {
-    if hook_requires_remote_build(command) {
-        HookOutput::deny(
-            "RCH_REQUIRE_REMOTE requested for this build; refusing local fallback [RCH-E301]",
-        )
-    } else {
-        HookOutput::allow()
-    }
 }
 
 fn exec_requires_remote() -> bool {
@@ -1444,92 +1353,6 @@ fn source_topology_selection_refusal(response: &SelectionResponse) -> Option<Str
             &details
         },
     ))
-}
-
-/// A config-driven reason to run locally instead of offloading.
-///
-/// Issue #55: `general.enabled`, `general.force_local` and
-/// `execution.allowlist` used to be consulted only by the Claude Code hook.
-/// `rch exec` ignored them, and the cargo shim always execs `rch exec`, so on
-/// a shim-only box (Codex, scripts, CI) `force_local = true` did nothing and on
-/// a hook box the shim offloaded a command the hook had just allowed locally.
-/// One policy, evaluated identically by every interceptor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ConfigLocalPolicy {
-    /// `general.enabled = false`.
-    Disabled,
-    /// `general.force_local = true`.
-    ForceLocal,
-    /// Both force flags set — validation rejects this; fail safe (local).
-    ConflictingForceFlags,
-    /// The classified command's base is not in `execution.allowlist`.
-    NotAllowlisted(&'static str),
-}
-
-impl ConfigLocalPolicy {
-    const DISABLED_REASON: &'static str = "rch disabled (general.enabled=false)";
-    const FORCE_LOCAL_REASON: &'static str = "force_local";
-    const CONFLICT_REASON: &'static str = "invalid config: force_local+force_remote";
-    const NOT_ALLOWLISTED_SUFFIX: &'static str = "not in execution.allowlist";
-
-    /// Human-readable reason, in the `[RCH] local (<reason>)` vocabulary.
-    pub(crate) fn reason(self) -> String {
-        match self {
-            Self::Disabled => Self::DISABLED_REASON.to_string(),
-            Self::ForceLocal => Self::FORCE_LOCAL_REASON.to_string(),
-            Self::ConflictingForceFlags => Self::CONFLICT_REASON.to_string(),
-            Self::NotAllowlisted(base) => {
-                format!("command '{base}' {}", Self::NOT_ALLOWLISTED_SUFFIX)
-            }
-        }
-    }
-
-    /// Whether this policy is an explicit operator instruction that outranks a
-    /// `RCH_REQUIRE_REMOTE=1` baked into a generic interceptor (the shim).
-    ///
-    /// `RCH_REQUIRE_REMOTE` exists to stop *silent* local fallback. A
-    /// configured, announced `force_local` is neither silent nor a fallback.
-    /// The allowlist is different: it is a capability gate, and under a strict
-    /// remote policy a non-allowlisted command is refused rather than run.
-    pub(crate) fn overrides_require_remote(self) -> bool {
-        !matches!(self, Self::NotAllowlisted(_))
-    }
-
-    /// Whether `reason` was produced by [`Self::reason`]. Policy refusals are
-    /// permanent for the invocation, never retryable.
-    fn is_policy_reason(reason: &str) -> bool {
-        matches!(
-            reason,
-            Self::DISABLED_REASON | Self::FORCE_LOCAL_REASON | Self::CONFLICT_REASON
-        ) || (reason.starts_with("command '") && reason.ends_with(Self::NOT_ALLOWLISTED_SUFFIX))
-    }
-}
-
-/// Evaluate the config-driven local policy for a command of `kind`.
-///
-/// Returns `None` when config permits offload. Explicit job admission
-/// (`rch exec --job`) bypasses the allowlist — there is no allowlist entry for
-/// an arbitrary job — but still honors `enabled` / `force_local`.
-pub(crate) fn config_local_policy(
-    config: &rch_common::RchConfig,
-    kind: Option<CompilationKind>,
-) -> Option<ConfigLocalPolicy> {
-    if !config.general.enabled {
-        return Some(ConfigLocalPolicy::Disabled);
-    }
-    if config.general.force_local && config.general.force_remote {
-        return Some(ConfigLocalPolicy::ConflictingForceFlags);
-    }
-    if config.general.force_local {
-        return Some(ConfigLocalPolicy::ForceLocal);
-    }
-    match kind {
-        Some(CompilationKind::Job) | None => None,
-        Some(kind) => {
-            let base = kind.command_base();
-            (!config.execution.is_allowed(base)).then_some(ConfigLocalPolicy::NotAllowlisted(base))
-        }
-    }
 }
 
 fn exit_with_local_fallback(
@@ -7460,227 +7283,7 @@ fn emit_first_run_message(worker: &SelectedWorker, remote_ms: u64, local_ms: Opt
 
 /// Process a hook request and return the output.
 async fn process_hook(input: HookInput) -> HookOutput {
-    // Tier 0: Only process Bash tool
-    if input.tool_name != "Bash" {
-        debug!("Non-Bash tool: {}, allowing", input.tool_name);
-        return HookOutput::allow();
-    }
-
-    let command = &input.tool_input.command;
-    // Mask sensitive data in debug logs (API keys, tokens, passwords)
-    debug!("Processing command: {}", mask_sensitive_command(command));
-
-    // Classify the command using the 5-tier system.
-    // Per AGENTS.md: non-compilation decisions must complete in <1ms, compilation in <5ms
-    // The real hook path bypasses the classification cache because hook
-    // invocations are one-shot even when RCH_HOOK_MODE is not set.
-    let classify_start = Instant::now();
-    let classification = crate::cache::classify_hook_command(command, classify_command);
-    let classification_duration = classify_start.elapsed();
-    let classification_duration_us = classification_duration.as_micros() as u64;
-
-    if !classification.is_compilation {
-        if let Ok(config) = load_config() {
-            match configured_job_command(command, &config) {
-                Ok(Some(modified)) => {
-                    HookReporter::new(config.output.visibility)
-                        .verbose("[RCH] delegating configured job to rch exec --job");
-                    // Arbitrary configured executables retain the user's normal
-                    // tool permission checks; a project rule is not permission
-                    // to auto-approve a command.
-                    return HookOutput::rewrite_with_permission_check(modified);
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    warn!("Configured job interception declined: {error}");
-                }
-            }
-        }
-
-        // Log non-compilation decision latency (budget: <1ms per AGENTS.md)
-        let duration_ms = classify_start.elapsed().as_secs_f64() * 1000.0;
-        if duration_ms > 1.0 {
-            warn!(
-                "Non-compilation decision exceeded 1ms budget: {:.3}ms for '{}'",
-                duration_ms, command
-            );
-        } else {
-            debug!(
-                "Non-compilation decision: {:.3}ms for '{}' ({})",
-                duration_ms, command, classification.reason
-            );
-        }
-
-        // Issue #24, item 3: surface a hint when we decline a command that is a
-        // compilation command in disguise but whose pipe/redirect/background/
-        // subshell structure we can't safely offload. On an orchestrator with
-        // force_remote=true this would otherwise be an *invisible* local
-        // fallback (a silent rustc/cc storm). Reuse the source-fingerprinted
-        // configuration loader for this diagnostic decision.
-        if let Some(structure_reason) = declined_compilation_due_to_structure(command) {
-            let config = load_config().ok();
-            let force_remote = config
-                .as_ref()
-                .map(|cfg| cfg.general.force_remote)
-                .unwrap_or(false);
-            // Issue #50: `cargo build ; cargo test` and `cargo build || ...`
-            // compile locally. That is deliberate, but it must be VISIBLE —
-            // a build the agent believes was offloaded is the exact failure
-            // the `[RCH]` summary contract exists to prevent.
-            let visibility = config
-                .as_ref()
-                .map(|cfg| cfg.output.visibility)
-                .unwrap_or(OutputVisibility::Summary);
-            HookReporter::new(visibility).summary(&format!("[RCH] local ({structure_reason})"));
-            if force_remote {
-                warn!(
-                    "⚠️ RCH: declined to offload compilation command due to shell structure \
-                     ({structure_reason}) while force_remote=true — running LOCALLY: '{command}'. \
-                     Run it as a bare command (no unsupported pipe/subshell) so it can be offloaded."
-                );
-            } else {
-                debug!(
-                    "RCH: declined to offload compilation command due to shell structure \
-                     ({structure_reason}): '{command}'"
-                );
-            }
-        }
-        return hook_local_fallback(command);
-    }
-
-    let config = match load_config() {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            warn!("Failed to load config: {}, allowing local execution", e);
-            return hook_local_fallback(command);
-        }
-    };
-
-    let reporter = HookReporter::new(config.output.visibility);
-
-    if !config.general.enabled {
-        debug!("RCH disabled via config, allowing local execution");
-        return hook_local_fallback(command);
-    }
-
-    // Per-project overrides (bd-1vzb)
-    //
-    // - force_local: always allow local execution for compilation commands (skip daemon + transfer)
-    // - force_remote: always attempt remote execution when safe (bypass confidence threshold)
-    //
-    // Conflicting flags should be caught by config validation, but handle defensively here.
-    if config.general.force_local && config.general.force_remote {
-        warn!(
-            "Invalid config: both general.force_local and general.force_remote are set; allowing local execution"
-        );
-        reporter.summary("[RCH] local (invalid config: force_local+force_remote)");
-        return hook_local_fallback(command);
-    }
-    if config.general.force_local {
-        debug!("RCH force_local enabled, allowing local execution");
-        reporter.summary("[RCH] local (force_local)");
-        return hook_local_fallback(command);
-    }
-
-    // Log compilation decision latency (budget: <5ms per AGENTS.md)
-    let duration_ms = classification_duration_us as f64 / 1000.0;
-    if duration_ms > 5.0 {
-        warn!(
-            "Compilation decision exceeded 5ms budget: {:.3}ms",
-            duration_ms
-        );
-    }
-
-    info!(
-        "Compilation detected: {:?} (confidence: {:.2}, classified in {:.3}ms)",
-        classification.kind, classification.confidence, duration_ms
-    );
-    reporter.verbose(&format!(
-        "[RCH] compile {:?} (confidence {:.2})",
-        classification.kind, classification.confidence
-    ));
-
-    // Check confidence threshold
-    let confidence_threshold = if config.general.force_remote {
-        reporter.verbose("[RCH] force_remote enabled: bypassing confidence threshold");
-        0.0
-    } else {
-        config.compilation.confidence_threshold
-    };
-    if classification.confidence < confidence_threshold {
-        debug!(
-            "Confidence {:.2} below threshold {:.2}, allowing local execution",
-            classification.confidence, confidence_threshold
-        );
-        reporter.summary("[RCH] local (confidence below threshold)");
-        return hook_local_fallback(command);
-    }
-
-    // Check execution allowlist (bd-785w)
-    // Commands not in the allowlist fail-open to local execution
-    if let Some(kind) = classification.kind {
-        let command_base = kind.command_base();
-        if !config.execution.is_allowed(command_base) {
-            debug!(
-                "Command base '{}' not in execution allowlist, allowing local execution",
-                command_base
-            );
-            reporter.summary(&format!(
-                "[RCH] local (command '{}' not in execution.allowlist)",
-                command_base
-            ));
-            return hook_local_fallback(command);
-        }
-    }
-
-    // CRITICAL: Return immediately with delegated command to avoid hook timeout.
-    //
-    // Claude Code hooks have a tight timeout budget (~50-100ms). The full remote
-    // compilation pipeline (daemon query + rsync + SSH + rsync back) takes 3+ seconds.
-    // If we do that work here, the hook times out and Claude Code ignores our response.
-    //
-    // Solution: Return immediately with `rch exec -- <command>`. The hook completes
-    // in <10ms, and the actual remote compilation happens when Claude Code executes
-    // the modified command.
-    //
-    // For compound commands like "cd /path && cargo build", we preserve the prefix
-    // and only wrap the compilation part: "cd /path && rch exec -- cargo build"
-    info!(
-        "Delegating compilation to rch exec (classification: {:?}, compound: {})",
-        classification.kind,
-        classification.command_prefix.is_some()
-    );
-    reporter.verbose("[RCH] delegating to rch exec...");
-
-    let modified_command = if let (Some(prefix), Some(extracted)) = (
-        &classification.command_prefix,
-        &classification.extracted_command,
-    ) {
-        // Compound command: the classifier has already wrapped every earlier
-        // compilation segment inside `prefix` (issue #50); wrap the final one.
-        // Build-looking segments it could NOT offload stay local — say so.
-        for segment in rch_common::compound_local_compilation_segments(command) {
-            if hook_requires_remote_build(&segment) {
-                return hook_local_fallback(&segment);
-            }
-            reporter.summary(&format!(
-                "[RCH] local (compound segment not offloadable: '{segment}')"
-            ));
-        }
-        format!("{}rch exec -- {}", prefix, extracted)
-    } else {
-        // Simple command: wrap the entire command
-        format!("rch exec -- {}", command)
-    };
-
-    // A compound rewrite keeps the user's own prefix; auto-approving it would
-    // bypass the user's permission rules for that prefix (bd-08ele). A simple
-    // `rch exec -- <command>` stays approved: offloading it is rch's purpose.
-    if classification.command_prefix.is_some() {
-        HookOutput::rewrite_with_permission_check(modified_command)
-    } else {
-        HookOutput::allow_with_modified_command(modified_command)
-    }
+    rch_common::hook_decision::process_hook(input, load_config)
 }
 
 fn selection_cancelled_before_start(response: &SelectionResponse) -> bool {

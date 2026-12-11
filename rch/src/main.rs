@@ -12,6 +12,7 @@ mod cache_gc;
 mod commands;
 mod completions;
 mod config;
+mod config_error;
 mod doctor;
 mod doctor_webhooks;
 pub mod error;

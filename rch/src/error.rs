@@ -8,7 +8,9 @@
 
 #![allow(unused_assignments)]
 
-use miette::{Diagnostic, NamedSource, SourceSpan};
+use miette::Diagnostic;
+#[cfg(test)]
+use miette::NamedSource;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use thiserror::Error;
@@ -20,122 +22,7 @@ pub type Result<T> = std::result::Result<T, miette::Report>;
 // Configuration Errors
 // =============================================================================
 
-/// Errors related to configuration file parsing and validation.
-///
-/// Error code range: RCH-E001 to RCH-E012
-#[allow(unused_assignments)]
-#[derive(Error, Diagnostic, Debug)]
-pub enum ConfigError {
-    /// Configuration file not found at expected location.
-    #[error("Config file not found: {path}")]
-    #[diagnostic(code("RCH-E001"), help("Create a config file with: rch config init"))]
-    NotFound { path: PathBuf },
-
-    /// Failed to read the configuration file from disk.
-    #[error("Failed to read config file: {path}")]
-    #[diagnostic(
-        code("RCH-E002"),
-        help("Check that the file exists and you have read permissions")
-    )]
-    ReadFailed {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-
-    /// TOML syntax error in configuration file.
-    #[error("Invalid TOML syntax in config")]
-    #[diagnostic(code("RCH-E003"))]
-    ParseError {
-        #[source_code]
-        src: NamedSource<String>,
-        #[label("{message}")]
-        span: SourceSpan,
-        message: String,
-    },
-
-    /// Invalid configuration value.
-    #[error("Invalid value for '{field}': {reason}")]
-    #[diagnostic(code("RCH-E004"), help("{suggestion}"))]
-    InvalidValue {
-        field: String,
-        reason: String,
-        suggestion: String,
-    },
-
-    /// Workers configuration file not found.
-    #[error("Workers config not found: {path}")]
-    #[diagnostic(
-        code("RCH-E005"),
-        help(
-            "Create a workers config at ~/.config/rch/workers.toml\nExample:\n\n[[workers]]\nid = \"worker1\"\nhost = \"192.168.1.100\"\nuser = \"ubuntu\"\nidentity_file = \"~/.ssh/id_rsa\"\ntotal_slots = 16\n"
-        )
-    )]
-    WorkersNotFound { path: PathBuf },
-
-    /// Workers configuration file parse error.
-    #[error("Failed to parse workers config: {path}")]
-    #[diagnostic(
-        code("RCH-E006"),
-        help("Check the TOML syntax in your workers.toml file")
-    )]
-    WorkersParseError { path: PathBuf, message: String },
-
-    /// No workers are configured.
-    #[error("No workers configured")]
-    #[diagnostic(
-        code("RCH-E007"),
-        help("Configure workers in ~/.config/rch/workers.toml")
-    )]
-    NoWorkers,
-
-    /// Worker not found by ID.
-    #[error("Worker '{worker_id}' not found in configuration")]
-    #[diagnostic(code("RCH-E008"), help("List available workers: rch workers list"))]
-    WorkerNotFound { worker_id: String },
-
-    /// Duplicate worker ID in configuration.
-    #[error("Duplicate worker ID: {worker_id}")]
-    #[diagnostic(
-        code("RCH-E009"),
-        help("Each worker must have a unique ID in workers.toml")
-    )]
-    DuplicateWorkerId { worker_id: String },
-
-    /// Invalid worker configuration.
-    #[error("Invalid worker configuration for '{worker_id}': {reason}")]
-    #[diagnostic(code("RCH-E010"), help("{suggestion}"))]
-    InvalidWorker {
-        worker_id: String,
-        reason: String,
-        suggestion: String,
-    },
-
-    /// Missing required configuration field.
-    #[error("Missing required field: {field}")]
-    #[diagnostic(code("RCH-E011"), help("Add the '{field}' field to your config file"))]
-    MissingField { field: String },
-
-    /// Configuration migration required.
-    #[error("Configuration migration required: {reason}")]
-    #[diagnostic(
-        code("RCH-E012"),
-        help("Run 'rch config migrate' to update your configuration")
-    )]
-    MigrationRequired { reason: String },
-}
-
-impl ConfigError {
-    /// Create a parse error from a TOML deserialization error.
-    pub fn from_toml_error(path: &std::path::Path, content: String, err: toml::de::Error) -> Self {
-        let span = err.span().map(|s| (s.start, s.end.saturating_sub(s.start)));
-        ConfigError::ParseError {
-            src: NamedSource::new(path.display().to_string(), content),
-            span: span.map(|(o, l)| (o, l).into()).unwrap_or((0, 0).into()),
-            message: err.message().to_string(),
-        }
-    }
-}
+pub use crate::config_error::ConfigError;
 
 // =============================================================================
 // Worker Errors
