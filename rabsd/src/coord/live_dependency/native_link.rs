@@ -40,6 +40,7 @@ use rabs_sandbox::snapshot_capture::{SealedSourceSnapshot, capture_sealed_source
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::process::{Command, Stdio};
 
@@ -239,11 +240,13 @@ fn is_compilable_source_path(path: &str) -> bool {
 
 struct ProbedLinker {
     profile: LinkerProfile,
+    driver_style: DriverStyle,
     driver_sig: FileSig,
     underlying_linker: Option<(PathBuf, FileSig)>,
 }
 
 fn probe_linker_profile_with_env(
+    program: &str,
     linker_path: &Path,
     fuse_ld: Option<&str>,
     env: &[(String, String)],
@@ -251,6 +254,14 @@ fn probe_linker_profile_with_env(
 ) -> Result<ProbedLinker, String> {
     let canonical = std::fs::canonicalize(linker_path)
         .map_err(|err| link_error(format!("resolve linker {}: {err}", linker_path.display())))?;
+    let driver_style = if is_cc_driver_name(program)
+        || is_cc_driver_name(&linker_path.to_string_lossy())
+        || is_cc_driver_name(&canonical.to_string_lossy())
+    {
+        DriverStyle::CcDriver
+    } else {
+        DriverStyle::DirectLinker
+    };
     let (driver_sig, driver_digest) = hash_file_digest_with_sig(&canonical, LINKER_BINARY_DOMAIN)?;
     let probe_path = env
         .iter()
@@ -261,7 +272,7 @@ fn probe_linker_profile_with_env(
     let mut underlying_linker: Option<(PathBuf, FileSig)> = None;
     let mut binary_digest = driver_digest.clone();
 
-    if is_cc_driver_name(&canonical.to_string_lossy()) {
+    if driver_style == DriverStyle::CcDriver {
         // Resolve the actual underlying linker binary (`ld` / `ld.lld` / `ld.wild`)
         // under the complete invocation environment: GCC's COMPILER_PATH and
         // GCC_EXEC_PREFIX can override PATH. Upgrading the selected linker must
@@ -275,7 +286,7 @@ fn probe_linker_profile_with_env(
             let p = PathBuf::from(&ld_prog);
             p.is_file().then_some(p)
         } else {
-            Command::new(&canonical)
+            Command::new(linker_path)
                 .arg(format!("-print-prog-name={ld_prog}"))
                 .current_dir(cwd)
                 .env_clear()
@@ -322,7 +333,7 @@ fn probe_linker_profile_with_env(
 
         // Ask the driver for the underlying linker version under the same
         // environment so `-fuse-ld=lld` / `-fuse-ld=wild` classifies accurately.
-        let mut cmd = Command::new(&canonical);
+        let mut cmd = Command::new(linker_path);
         if let Some(ld) = fuse_ld {
             cmd.arg(format!("-fuse-ld={ld}"));
         }
@@ -345,7 +356,7 @@ fn probe_linker_profile_with_env(
         }
     }
     if version_line.is_empty() {
-        let out = Command::new(&canonical)
+        let out = Command::new(linker_path)
             .arg("--version")
             .current_dir(cwd)
             .env_clear()
@@ -377,6 +388,7 @@ fn probe_linker_profile_with_env(
     }
     Ok(ProbedLinker {
         profile: detect_profile(&version_line, binary_digest),
+        driver_style,
         driver_sig,
         underlying_linker,
     })
@@ -400,7 +412,14 @@ pub fn probe_linker_profile(
     ];
     let cwd = std::env::current_dir()
         .map_err(|err| link_error(format!("probe working directory: {err}")))?;
-    probe_linker_profile_with_env(linker_path, fuse_ld, &env, &cwd).map(|p| p.profile)
+    probe_linker_profile_with_env(
+        &linker_path.to_string_lossy(),
+        linker_path,
+        fuse_ld,
+        &env,
+        &cwd,
+    )
+    .map(|p| p.profile)
 }
 
 /// Choose the highest-priority pluggable linker from `candidates` using
@@ -575,6 +594,11 @@ pub struct PreparedNativeLink {
     pub physical_linker: PathBuf,
     /// Linker binary file signature at key time.
     linker_sig: FileSig,
+    /// Original program and selected route before resolving symlinks. Lookup
+    /// precedence and alias targets must still agree before install.
+    linker_program: PathBuf,
+    linker_route: PathBuf,
+    linker_cwd: PathBuf,
     /// Optional resolved underlying linker binary (`ld`/`ld.lld`/`ld.wild`)
     /// when invoked through a compiler driver (`cc`/`clang`/`gcc`).
     underlying_linker: Option<(PathBuf, FileSig)>,
@@ -656,17 +680,18 @@ impl PreparedNativeLink {
             link_error(format!("resolve cwd {}: {err}", workspace_root.display()))
         })?;
 
-        let physical_linker = if let Some(paths) = &req.canonical_paths
+        let linker_program = if let Some(paths) = &req.canonical_paths
             && tool.starts_with("/__rabs/")
         {
             paths.physical(Path::new(tool))?
         } else {
-            resolve_executable(tool, &env, &workspace_canon)?
+            PathBuf::from(tool)
         };
-        let physical_linker = std::fs::canonicalize(&physical_linker).map_err(|err| {
+        let linker_route = resolve_executable(&linker_program, &env, &workspace_canon)?;
+        let physical_linker = std::fs::canonicalize(&linker_route).map_err(|err| {
             link_error(format!(
                 "canonicalize linker {}: {err}",
-                physical_linker.display()
+                linker_route.display()
             ))
         })?;
 
@@ -701,21 +726,18 @@ impl PreparedNativeLink {
         // 2. Detect driver style & optional `-fuse-ld=...`, then probe the
         //    real linker binary (and underlying `ld`/`lld`/`wild` for CC drivers)
         //    using its exact environment with zero TOCTOU between stat & hash.
-        let style = if is_cc_driver_name(tool) {
-            DriverStyle::CcDriver
-        } else {
-            DriverStyle::DirectLinker
-        };
         let fuse_ld = expanded
             .iter()
             .find_map(|a| a.strip_prefix("-fuse-ld="))
             .map(str::to_owned);
         let probed = probe_linker_profile_with_env(
-            &physical_linker,
+            tool,
+            &linker_route,
             fuse_ld.as_deref(),
             &env,
             &workspace_canon,
         )?;
+        let style = probed.driver_style;
         let linker_profile = probed.profile;
         let linker_sig = probed.driver_sig;
         let underlying_linker = probed.underlying_linker;
@@ -1544,6 +1566,16 @@ impl PreparedNativeLink {
             std::env::consts::OS,
             normalized.output_class
         );
+        // Invocation spelling and installation location may affect a tool's
+        // defaults. Do not merge byte-identical tools reached through distinct
+        // routes until those path-sensitive defaults have their own closure.
+        let mut execution = CanonicalEncoder::new();
+        execution
+            .str("deterministic-link-bundle-verified-primary-route-v1")
+            .str(tool)
+            .bytes(linker_program.as_os_str().as_bytes())
+            .bytes(linker_route.as_os_str().as_bytes())
+            .bytes(physical_linker.as_os_str().as_bytes());
         let descriptor = ActionDescriptor {
             action_class: ActionClass::Link,
             key_epoch: 1,
@@ -1564,10 +1596,7 @@ impl PreparedNativeLink {
                 "rabs.link-path-policy.v1",
                 b"canonical-workspace-root-v1",
             ),
-            execution_semantics: compute(
-                "rabs.link-exec-semantics.v1",
-                b"deterministic-link-bundle-v1",
-            ),
+            execution_semantics: compute("rabs.link-exec-semantics.v2", &execution.finish()),
             output_declarations: compute("rabs.link-outputs.v1", &out_enc.finish()),
         };
         let action_key = compute_action_key(&descriptor).final_key;
@@ -1583,6 +1612,9 @@ impl PreparedNativeLink {
             env,
             physical_linker,
             linker_sig,
+            linker_program,
+            linker_route,
+            linker_cwd: workspace_canon,
             underlying_linker,
             physical_output,
             physical_output_dir,
@@ -1617,6 +1649,12 @@ impl PreparedNativeLink {
     /// every captured input generation, and negative search-path witnesses before
     /// installing a cached link result.
     fn verify_unchanged(&self) -> Result<(), String> {
+        let linker_route = resolve_executable(&self.linker_program, &self.env, &self.linker_cwd)?;
+        if linker_route != self.linker_route
+            || std::fs::canonicalize(&linker_route).map_err(link_error)? != self.physical_linker
+        {
+            return Err(link_error("linker lookup route changed before install"));
+        }
         let linker_meta = std::fs::symlink_metadata(&self.physical_linker).map_err(|err| {
             link_error(format!(
                 "stat linker {}: {err}",
@@ -1705,31 +1743,64 @@ fn map_virtual_to_root(vpath: &str) -> Result<(&'static str, &str), String> {
 }
 
 fn resolve_executable(
-    program: &str,
+    program: &Path,
     env: &[(String, String)],
     cwd: &Path,
 ) -> Result<PathBuf, String> {
-    let p = Path::new(program);
-    if p.is_absolute() {
-        return Ok(p.to_path_buf());
-    }
-    if program.contains('/') {
-        return Ok(cwd.join(p));
+    if program.as_os_str().as_bytes().contains(&b'/') {
+        let candidate = cwd.join(program);
+        return if executable_candidate(&candidate)? {
+            Ok(candidate)
+        } else {
+            Err(link_error("linker route is not an executable regular file"))
+        };
     }
     let path_env = env
         .iter()
         .find(|(k, _)| k == "PATH")
         .map(|(_, v)| v.as_str())
-        .unwrap_or("/usr/bin:/bin");
-    for dir in path_env.split(':').filter(|s| !s.is_empty()) {
-        let candidate = Path::new(dir).join(program);
-        if candidate.is_file() {
+        .ok_or_else(|| link_error("bare linker lookup requires an explicit PATH"))?;
+    for dir in path_env.split(':') {
+        // Empty entries and relative directories refer to the request's cwd,
+        // never the daemon's current directory.
+        let candidate = cwd.join(dir).join(program);
+        if executable_candidate(&candidate)? {
             return Ok(candidate);
         }
     }
-    Err(link_error(format!(
-        "linker executable not found on PATH: {program}"
-    )))
+    Err(link_error("linker executable not found on presented PATH"))
+}
+
+fn executable_candidate(path: &Path) -> Result<bool, String> {
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::NotADirectory
+                    | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            return Ok(false);
+        }
+        Err(_) => return Err(link_error("cannot inspect linker lookup candidate")),
+    };
+    if !metadata.is_file() {
+        return Ok(false);
+    }
+    match rustix::fs::accessat(
+        rustix::fs::CWD,
+        path,
+        rustix::fs::Access::EXEC_OK,
+        rustix::fs::AtFlags::EACCESS,
+    ) {
+        Ok(()) => Ok(true),
+        Err(rustix::io::Errno::ACCESS | rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => {
+            Ok(false)
+        }
+        Err(_) => Err(link_error("cannot verify linker executable access")),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3511,6 +3582,219 @@ mod tests {
                 before,
                 "the copied ld still executes a real link"
             );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn distinct_real_linkers(worktree: &Path) -> (PathBuf, PathBuf) {
+        use std::io::Write as _;
+
+        let first = worktree.join("first-ld");
+        let second = worktree.join("second-ld");
+        std::fs::copy("/usr/bin/ld", &first).unwrap();
+        std::fs::copy("/usr/bin/ld", &second).unwrap();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&second)
+            .unwrap()
+            .write_all(b"\nrabs lookup-route binary identity regression\n")
+            .unwrap();
+        (first, second)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_exact_link(worktree: &Path, argv: &[String], prepared: &PreparedNativeLink) -> Vec<u8> {
+        let out = Command::new(&argv[0])
+            .args(&argv[1..])
+            .current_dir(worktree)
+            .env_clear()
+            .envs(prepared.env.iter().map(|(name, value)| (name, value)))
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::fs::read(&prepared.physical_output).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn real_linker_primary_symlink_route_is_revalidated() {
+        let worktree = crate::test_util::private_tempdir();
+        build_control_fixture(worktree.path());
+        let (first, second) = distinct_real_linkers(worktree.path());
+        let selected = worktree.path().join("selected-ld");
+        std::os::unix::fs::symlink(&first, &selected).unwrap();
+        let argv = [
+            "./selected-ld",
+            "-r",
+            "--build-id=none",
+            "input.o",
+            "-o",
+            "combined.o",
+        ]
+        .map(str::to_owned);
+        let original = prepare_control_link(worktree.path(), &argv).unwrap();
+        original.verify_unchanged().unwrap();
+        let before = run_exact_link(worktree.path(), &argv, &original);
+        assert_eq!(
+            original.descriptor.execution_semantics.domain,
+            "rabs.link-exec-semantics.v2"
+        );
+
+        std::os::unix::fs::symlink(&first, worktree.path().join("alternate-ld")).unwrap();
+        let mut alias_argv = argv.clone();
+        alias_argv[0] = "./alternate-ld".into();
+        let alias = prepare_control_link(worktree.path(), &alias_argv).unwrap();
+        assert_eq!(original.descriptor.toolchain, alias.descriptor.toolchain);
+        assert_eq!(
+            original.descriptor.environment,
+            alias.descriptor.environment
+        );
+        assert_eq!(
+            original.descriptor.normalized_invocation,
+            alias.descriptor.normalized_invocation
+        );
+        assert_ne!(
+            original.descriptor.execution_semantics,
+            alias.descriptor.execution_semantics
+        );
+        assert_ne!(original.action_key, alias.action_key);
+        assert_eq!(run_exact_link(worktree.path(), &alias_argv, &alias), before);
+
+        let replacement = worktree.path().join("replacement-ld");
+        std::os::unix::fs::symlink(&second, &replacement).unwrap();
+        std::fs::rename(replacement, selected).unwrap();
+        assert_eq!(
+            FileSig::of(&std::fs::metadata(&first).unwrap()),
+            original.linker_sig
+        );
+        assert!(
+            original
+                .verify_unchanged()
+                .unwrap_err()
+                .contains("linker lookup route changed")
+        );
+        let changed = prepare_control_link(worktree.path(), &argv).unwrap();
+        assert_eq!(
+            original.descriptor.environment,
+            changed.descriptor.environment
+        );
+        assert_ne!(original.descriptor.toolchain, changed.descriptor.toolchain);
+        assert_ne!(original.action_key, changed.action_key);
+        changed.verify_unchanged().unwrap();
+        assert_eq!(run_exact_link(worktree.path(), &argv, &changed), before);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn real_linker_path_uses_request_cwd_and_executable_precedence() {
+        let worktree = crate::test_util::private_tempdir();
+        build_control_fixture(worktree.path());
+        let (first, second) = distinct_real_linkers(worktree.path());
+        for directory in ["early", "late"] {
+            std::fs::create_dir(worktree.path().join(directory)).unwrap();
+        }
+        std::os::unix::fs::symlink(&first, worktree.path().join("late/selected-ld")).unwrap();
+        std::os::unix::fs::symlink(&first, worktree.path().join("selected-ld")).unwrap();
+        let argv = [
+            "selected-ld",
+            "-r",
+            "--build-id=none",
+            "input.o",
+            "-o",
+            "combined.o",
+        ]
+        .map(str::to_owned);
+        let prepare = |path: &str| {
+            PreparedNativeLink::prepare(NativeLinkRequest {
+                argv: &argv,
+                cwd: worktree.path().to_str().unwrap(),
+                env: &[("PATH".into(), path.into()), ("LC_ALL".into(), "C".into())],
+                canonical_paths: None,
+            })
+            .unwrap()
+        };
+        let relative = prepare("early:late");
+        let empty = prepare("early::late");
+        assert_eq!(
+            relative.linker_route,
+            worktree.path().join("late/selected-ld")
+        );
+        assert_eq!(empty.linker_route, worktree.path().join("selected-ld"));
+        let before = run_exact_link(worktree.path(), &argv, &relative);
+        assert_eq!(run_exact_link(worktree.path(), &argv, &empty), before);
+        assert!(
+            PreparedNativeLink::prepare(NativeLinkRequest {
+                argv: &argv,
+                cwd: worktree.path().to_str().unwrap(),
+                env: &[],
+                canonical_paths: None,
+            })
+            .unwrap_err()
+            .contains("requires an explicit PATH")
+        );
+
+        // A new nonexecutable file does not shadow the selected executable.
+        // Making it executable must invalidate both witnesses even though
+        // their previously selected binary survives unchanged.
+        std::fs::set_permissions(&second, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&second, worktree.path().join("early/selected-ld")).unwrap();
+        for prepared in [&relative, &empty] {
+            prepared.verify_unchanged().unwrap();
+            assert_eq!(run_exact_link(worktree.path(), &argv, prepared), before);
+        }
+        std::fs::set_permissions(&second, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for (path, original) in [("early:late", &relative), ("early::late", &empty)] {
+            assert_eq!(
+                FileSig::of(&std::fs::metadata(&first).unwrap()),
+                original.linker_sig
+            );
+            assert!(
+                original
+                    .verify_unchanged()
+                    .unwrap_err()
+                    .contains("linker lookup route changed")
+            );
+            let changed = prepare(path);
+            assert_eq!(
+                original.descriptor.environment,
+                changed.descriptor.environment
+            );
+            assert_ne!(original.action_key, changed.action_key);
+            changed.verify_unchanged().unwrap();
+            assert_eq!(run_exact_link(worktree.path(), &argv, &changed), before);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn real_gcc_aliases_use_one_driver_classification() {
+        let worktree = crate::test_util::private_tempdir();
+        build_control_fixture(worktree.path());
+        std::fs::copy("/usr/bin/gcc", worktree.path().join("compiler-identity")).unwrap();
+        std::os::unix::fs::symlink("compiler-identity", worktree.path().join("gcc")).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/gcc", worktree.path().join("opaque-alias")).unwrap();
+        for program in ["./gcc", "./opaque-alias"] {
+            let argv = [
+                program,
+                "-nostdlib",
+                "-fno-use-linker-plugin",
+                "-r",
+                "-Wl,--build-id=none",
+                "input.o",
+                "-o",
+                "combined.o",
+            ]
+            .map(str::to_owned);
+            let prepared = prepare_control_link(worktree.path(), &argv).unwrap();
+            assert_eq!(prepared.normalized.style, DriverStyle::CcDriver);
+            assert!(prepared.underlying_linker.is_some());
+            prepared.verify_unchanged().unwrap();
+            assert!(!run_exact_link(worktree.path(), &argv, &prepared).is_empty());
         }
     }
 
