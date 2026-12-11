@@ -5,7 +5,7 @@ Compilation Helper): the PreToolUse hook + CLI (`rch`), the local daemon (`rchd`
 worker agent (`rch-wkr`), the RABS build sidecar (`rabs-*`, `rabsd`), and the fleet
 dashboard (`dashboard/`).
 
-Scope window: project inception (`v0.1.0`, 2026-01-25) through `v2.1.42` (2026-12-11).
+Scope window: project inception (`v0.1.0`, 2026-01-25) through `v2.1.43` (2026-12-11).
 
 This document was rebuilt from git history (`git log --no-merges` per tag range, `git show`
 on representative commits), version tags (`git for-each-ref`), GitHub release metadata
@@ -29,6 +29,64 @@ history. They are kept as-is because the descriptions were verified against the 
 but those particular links will 404.
 
 Repository: <https://github.com/Dicklesworthstone/remote_compilation_helper>
+
+## 2.1.43 — 2026-12-11
+
+This release finishes the Mac worker fix that 2.1.42 started and ships the lightweight hook frontend, `rch-hook`, as a
+fourth binary. The dispatcher's own shell-side group census rejected a `?` process state, so a Mac worker with one
+lingering exiting process could never confirm that a build or recovery probe completed; mac-mini-old sat in a recovery
+bypass for two days because of one such process. Release archives now also use the workspace's split build profiles.
+
+- **Mac workers confirm completion with a `?` process on the host** (`bd-p8how`). The dispatcher's Darwin census
+  (`rch_group_state` in the shell protocol) accepts `?` as a state, and the supervisor re-observes a setup child whose
+  first libproc read races its `setsid()` instead of treating that as fatal; cleanup still requires a bound birth. On
+  mac-mini-old the exact recovery probe went from 0/3 to 20/20. With 2.1.42's `rch-wkr` fixes (`bd-73pj1`, `bd-jp071`)
+  this covers the known Mac worker failures
+  ([`39c076bf`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/39c076bf7c6a79415f545f46b70cfca1991a2f89)).
+- **Lightweight hook frontend `rch-hook`.** Every intercepted shell command used to load the full CLI. `rch-hook` is a
+  small synchronous PreToolUse executable with bounded stdin and fail-open panic containment that shares the CLI's
+  classifier, project configuration, configured job rules and strict remote policy; build commands still rewrite to
+  `rch exec`. Hook configuration prefers an executable `rch-hook` beside `rch`; without one, `rch` keeps serving the
+  hook. The installer and `rch update` install, back up, roll back and version-check it with the other binaries
+  ([`59ccd2ee`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/59ccd2ee05ad44e4d83332d553b77ca314ca7b4e),
+  [`78d248c3`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/78d248c3b734539492a039937fd53210bf9d49c9)).
+- **Release archives carry four binaries built with split profiles.** `rch-vX.Y.Z-<triple>.tar.gz` now contains `rch`,
+  `rch-hook`, `rchd` and `rch-wkr`. `rch` and `rch-hook` use `wrapper-release` (size-optimized, panic unwinding, built
+  in separate Cargo invocations so the CLI's features stay out of the frontend); `rchd` and `rch-wkr` use
+  `daemon-release` (opt-level 3, thin LTO, panic unwinding, symbols retained for crash reports). Earlier archives built
+  all three binaries with `release` (`panic = "abort"`, stripped)
+  ([`609db9c9`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/609db9c9f1562cbe384f51dec63e0d0adb0592c1)).
+- **Admission metrics:** every `admission_total` outcome and the queue remediation metrics are wired (`bd-vw8ld`,
+  [`77dd6df3`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/77dd6df390dc53c4949f2d6441f1d2671e012cf0)).
+- **CLI:** operator hints and error remediations name commands that exist (`bd-89ta0`,
+  [`baaaf8b9`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/baaaf8b93181e5cb249705b9f7d9b1513324fe2b),
+  [`96dcceff`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/96dcceff984c2da1821e6262156f18f7cf03d2de));
+  a failed config-cache rename no longer leaves a temp file
+  ([`e04b7bf4`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/e04b7bf46cffb412ad2a99291468ff618d935cd6));
+  the capabilities document lists Go, Nix and Zig
+  ([`7f413726`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/7f413726c9b8b2fe998688c18aae6441217b4609));
+  `rch update` reads an interactive confirmation and still honors `--yes`
+  ([`5ff9742a`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/5ff9742a1b2b2fb75788815f068f1389d3638601)).
+- **RABS:** native links bind executable lookup routes and the compiler-selected linker/collect2 route
+  ([`ac304748`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/ac304748af8befab5b5f3c2b05ddacb95ca4d484),
+  [`3f691efe`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/3f691efee83e885631a56750f72e4660d5eb2bf3)).
+- **Tests:** fixtures pin journal modes under umask 002 and heal permission-locked fixtures from killed runs
+  ([`658b4329`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/658b432940f4b0eee467af5ab60301e46e3216ad),
+  [`6ca97ad9`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/6ca97ad900a07a0f4209754f286434a6df1aa686));
+  test fixtures no longer carry production fleet addresses (`bd-n1h4k`,
+  [`e76442c4`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/e76442c4a814a35139633b5a650fbfee94946874)).
+
+**Upgrade:** upgrade `rch-wkr` on every worker before or together with `rch` and `rchd`. The Mac worker fix takes
+effect when the dispatcher's `rch` and `rchd` are 2.1.43. To adopt `rch-hook`, install it beside `rch` (the 2.1.43
+installer and `rch update` do this); an older `rch update` only knows three binaries, so use the current installer or
+place the sibling once and run `rch hook install`, which upgrades ordinary legacy hook entries while preserving custom
+arguments. The daemon's hook self-healing also upgrades legacy registrations once the sibling is present.
+
+**Known issues:** Windows workers still refuse every build (`bd-wlkkr`). On busy dispatchers, worker selection can wait
+0.2-2.4 s on a disk-capacity re-probe after build completions (`bd-yeb9u`; present since before 2.1.42).
+mac-mini-max refuses builds until its `/data` is fixed (`bd-226ed`).
+
+Scope window: `v2.1.42..v2.1.43`.
 
 ## 2.1.42 — 2026-12-11
 
