@@ -219,6 +219,12 @@ enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         arguments: Vec<String>,
     },
+    /// Internal native, read-only target/cache inventory. Never authorizes GC.
+    #[command(hide = true)]
+    CacheInventory {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        arguments: Vec<std::ffi::OsString>,
+    },
     /// Internal cancellation observation and exact source-lock release framing.
     #[command(hide = true)]
     SourceRelease {
@@ -697,6 +703,9 @@ fn main() -> Result<()> {
     if let Commands::SourceClaimRoots { arguments } = &cli.command {
         std::process::exit(source_claim_roots::main(arguments));
     }
+    if let Commands::CacheInventory { arguments } = &cli.command {
+        std::process::exit(cache::inventory_main(arguments));
+    }
     if let Commands::SourceRelease { arguments } = &cli.command {
         std::process::exit(source_release::main(arguments));
     }
@@ -870,6 +879,9 @@ async fn run_worker(cli: Cli) -> Result<()> {
         }
         Commands::SourceClaimRoots { .. } => {
             anyhow::bail!("source-claim-roots requires the synchronous worker entry point")
+        }
+        Commands::CacheInventory { .. } => {
+            anyhow::bail!("cache-inventory requires the synchronous worker entry point")
         }
         Commands::SourceRelease { .. } => {
             anyhow::bail!("source-release requires the synchronous worker entry point")

@@ -1812,12 +1812,12 @@ fn enumerate_targets_script(roots: DiscoveryRoots<'_>) -> String {
     )
 }
 
-/// Read Windows target/cache sizes through the same Git POSIX shell used by
-/// the tar transport. MSYS `/proc` and `ps` do not cover native processes, so
-/// neither can authorize collection. This script never reads or mutates the
-/// POSIX source registry and reports both exclusion gates as unavailable.
-/// Every discovery/metadata traversal is checked; partial scans fail instead
-/// of being reported as an empty or completely measured worker.
+/// Read Windows target/cache sizes with the deployed native worker. Git-sh
+/// only locates the helper and resolves the transfer's shared temp directory;
+/// native directory metadata avoids the MSYS stat-per-entry cost. An older
+/// worker must be upgraded rather than silently falling back to that scan.
+/// The helper never authorizes collection or changes the POSIX source registry.
+/// Incomplete traversal fails instead of reporting a completely measured tree.
 pub fn enumerate_windows_targets_command(base: &str) -> Result<String, String> {
     enumerate_windows_root(base, true)
 }
@@ -1837,80 +1837,40 @@ fn enumerate_windows_root(base: &str, include_worker_temp: bool) -> Result<Strin
     if !crate::gc_roots::is_safe_windows_gc_base(base) {
         return Err("unsafe Windows inventory root".to_string());
     }
-    let names = find_name_alternatives(&[
-        ".rch-target-*-job-*",
-        ".rch-target-*-pid-*",
-        ".rch-target-*-pool-*",
-        DEFAULT_TARGET_NAME,
-        CARGO_CACHE_GLOB,
-        "rch_target_*",
-    ]);
     Ok(format!(
         r#"set -u
-base="{base}"
+{locate}
+rch_wkr_locate || {{
+    printf 'RCH_WINDOWS_INVENTORY_UPGRADE_REQUIRED: install rch-wkr with cache-inventory v1\n' >&2
+    exit 127
+}}
+__probe=$(MSYS2_ARG_CONV_EXCL='*' "$RCH_WKR" cache-inventory probe && printf '.') || {{
+    printf 'RCH_WINDOWS_INVENTORY_UPGRADE_REQUIRED: worker probe failed\n' >&2
+    exit 126
+}}
+if [ "$__probe" != 'rch-wkr cache-inventory v1
+.' ]; then
+    printf 'RCH_WINDOWS_INVENTORY_UPGRADE_REQUIRED: worker lacks cache-inventory v1\n' >&2
+    exit 126
+fi
 __lf='
 '
-__cr=$(printf '\r')
-printf 'RCH_GC_ROOT base %s\n' "$base"
-__rt=""
-if [ -d "$base" ]; then
-    __rt=$(cd "$base" && pwd -P && printf '.') || exit 1
-    __rt=${{__rt%.}}
-    __rt=${{__rt%"$__lf"}}
-    case "$__rt" in ''|/|[a-zA-Z]:/|/[a-zA-Z]|/cygdrive/[a-zA-Z]|*"$__lf"*|*"$__cr"*) exit 1;; esac
-    printf 'RCH_GC_ROOT resolved %s\n' "$__rt"
-else
-    printf 'RCH_GC_ROOT_SKIPPED %s missing\n' "$base"
-fi
-__tmpscan=""
 if [ {scan_temp} -eq 1 ]; then
     {temp_base}
-    __tmpbase="${{{temp_var}}}"
-    __tmpscan=$(cd "$__tmpbase" && pwd -P && printf '.') || exit 1
-    __tmpscan=${{__tmpscan%.}}
-    __tmpscan=${{__tmpscan%"$__lf"}}
-    case "$__tmpscan" in ''|/|[a-zA-Z]:/|/[a-zA-Z]|/cygdrive/[a-zA-Z]|*"$__lf"*|*"$__cr"*) exit 1;; esac
-    printf 'RCH_GC_ROOT tmp %s\n' "$__tmpscan"
-fi
-printf 'RCH_GC_GATES handles=0 handles_source=unsupported procs=0\n'
-__all=$(mktemp) || exit 1
-__unique=$(mktemp) || {{ rm -f "$__all"; exit 1; }}
-trap 'rm -f "$__all" "$__unique"' EXIT
-trap 'exit 1' HUP INT TERM
-{discovery}
-if [ -n "$__rt" ]; then
-    if ! find "$__rt" -maxdepth 8 -type d \( {names} \) -prune -exec sh -c "$__discover" RCH_WINDOWS_INVENTORY_INVALID_PATH {{}} + > "$__all"; then
-        printf 'RCH_WINDOWS_INVENTORY_INCOMPLETE %s\n' "$__rt" >&2
-        exit 1
-    fi
-fi
-if [ -n "$__tmpscan" ] && [ "$__tmpscan" != "$__rt" ]; then
-    if ! find "$__tmpscan" -maxdepth {TMPBASE_MAXDEPTH} -type d \( {names} \) -prune -exec sh -c "$__discover" RCH_WINDOWS_INVENTORY_INVALID_PATH {{}} + >> "$__all"; then
-        printf 'RCH_WINDOWS_INVENTORY_INCOMPLETE %s\n' "$__tmpscan" >&2
-        exit 1
-    fi
-fi
-LC_ALL=C sort -u "$__all" > "$__unique" || exit 1
-{metadata}
-while IFS= read -r d; do
-    [ -d "$d" ] && [ ! -L "$d" ] || {{
-        printf 'RCH_TARGET_METADATA_ERR %s\n' "$d" >&2
+    __native_temp=$(cygpath -am -- "${{{temp_var}}}" && printf '.') || {{
+        printf 'RCH_WINDOWS_INVENTORY_TEMP_UNAVAILABLE: cygpath failed\n' >&2
         exit 1
     }}
-    __meta=$(__gc_enumerate_metadata "$d") || {{
-        printf 'RCH_TARGET_METADATA_ERR %s\n' "$d" >&2
-        exit 1
-    }}
-    set -- $__meta
-    [ "$#" -eq 2 ] || exit 1
-    printf 'RCH_TARGET_ENTRY %s %s unknown unknown %s\n' "$1" "$2" "$d"
-done < "$__unique"
+    __native_temp=${{__native_temp%.}}
+    __native_temp=${{__native_temp%"$__lf"}}
+    MSYS2_ARG_CONV_EXCL='*' exec "$RCH_WKR" cache-inventory scan "{base}" "$__native_temp"
+fi
+MSYS2_ARG_CONV_EXCL='*' exec "$RCH_WKR" cache-inventory scan "{base}"
 "#,
+        locate = crate::wkr_locate::WKR_LOCATE_SHELL,
         scan_temp = u8::from(include_worker_temp),
         temp_base = crate::gc_roots::remote_cargo_home_base_prelude(),
         temp_var = crate::gc_roots::RCH_CARGO_HOME_BASE_VAR,
-        discovery = DISCOVERY_PATH_RECORDS,
-        metadata = ENUMERATE_METADATA_FRAGMENT,
     ))
 }
 
@@ -1929,7 +1889,8 @@ pub fn evaluate_windows_gc_candidate(_entry: &RemoteTargetEntry) -> GcVerdict {
 pub struct RemoteTargetEntry {
     /// Newest mtime (Unix seconds) of the dir or any descendant.
     pub newest_mtime_unix: u64,
-    /// Disk usage in KiB.
+    /// Apparent/logical size in KiB: the sum of entry metadata lengths,
+    /// rounded down. This inventory value is not allocated disk usage.
     pub kb: u64,
     /// Absolute path on the worker.
     pub path: String,
@@ -3032,291 +2993,183 @@ mod tests {
         }
     }
 
-    // Git-sh-equivalent execution against real Linux directories whose `C:`
-    // component exercises the literal drive path. These are filesystem/script
-    // regressions, not native Windows process/handle qualification.
-    #[cfg(target_os = "linux")]
-    fn windows_inventory_fixture_output(
+    // These stubs check only the generated launcher and its exact argument,
+    // capability and exit-status contract. Native filesystem traversal is
+    // covered by the worker's cache inventory tests.
+    #[cfg(unix)]
+    fn windows_inventory_launcher(
         directory: &std::path::Path,
-        temp: &std::path::Path,
-        prefix: &str,
-        find_wrapper: Option<&str>,
-    ) -> std::process::Output {
+        script: &str,
+    ) -> std::process::Command {
         use std::os::unix::fs::PermissionsExt;
 
-        let script = format!(
-            "{prefix}\n{}",
-            enumerate_windows_targets_command("C:/rch").unwrap()
-        );
-        let mut command = std::process::Command::new("sh");
-        command
-            .args(["-c", &script])
-            .current_dir(directory)
-            .env("TMPDIR", temp)
-            .env("LC_ALL", "C");
-        if let Some(wrapper) = find_wrapper {
-            let tools = directory.join("tools");
-            std::fs::create_dir_all(&tools).unwrap();
-            let find = tools.join("find");
-            std::fs::write(&find, wrapper).unwrap();
-            std::fs::set_permissions(&find, std::fs::Permissions::from_mode(0o755)).unwrap();
-            command.env("PATH", format!("{}:/usr/bin:/bin", tools.display()));
-        }
-        command
-            .output()
-            .expect("run Windows inventory POSIX script")
-    }
-
-    #[cfg(target_os = "linux")]
-    fn inventory_tree_bytes(path: &std::path::Path) -> u64 {
-        let metadata = std::fs::symlink_metadata(path).unwrap();
-        let mut total = metadata.len();
-        if metadata.is_dir() {
-            for child in std::fs::read_dir(path).unwrap() {
-                total += inventory_tree_bytes(&child.unwrap().path());
-            }
-        }
-        total
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn windows_inventory_measures_worktrees_and_drive_temp_caches_without_following_symlinks() {
-        use std::fs;
-        use std::os::unix::fs::symlink;
-        use std::path::Path;
-
-        let fixture = tempfile::tempdir().unwrap();
-        let root = fs::canonicalize(fixture.path()).unwrap();
-        let mut expected = std::collections::BTreeMap::new();
-        for relative in [
-            "C:/rch/worktree/hash/.rch-target-worker-job-1",
-            "C:/rch/worktree/hash/.rch-target-worker-pid-2",
-            "C:/rch/worktree/hash/.rch-target-worker-pool-key",
-            "C:/rch/other-worktree/hash/.rch-target",
-            "D:/worker-temp/rch-cargo-cache-worker",
-            "D:/worker-temp/rch_target_legacy",
-        ] {
-            let directory = root.join(relative);
-            fs::create_dir_all(&directory).unwrap();
-            fs::write(directory.join("artifact"), vec![42; 8193]).unwrap();
-            expected.insert(directory, 0);
-        }
-        let outside = root.join("outside");
-        fs::create_dir(&outside).unwrap();
-        fs::write(outside.join("unrelated"), vec![7; 65_536]).unwrap();
-        let pool = root.join("C:/rch/worktree/hash/.rch-target-worker-pool-key");
-        symlink(&outside, pool.join("outside-link")).unwrap();
-        symlink(
-            &outside,
-            root.join("C:/rch/worktree/hash/.rch-target-worker-job-symlink"),
+        let worker = directory.join("rch-wkr.exe");
+        std::fs::write(
+            &worker,
+            r#"#!/bin/sh
+[ "$1" = cache-inventory ] || exit 90
+if [ "$2" = probe ]; then
+    [ "$#" -eq 2 ] || exit 91
+    printf '%s' "$TEST_PROBE"
+    exit "$TEST_PROBE_STATUS"
+fi
+[ "$2" = scan ] || exit 92
+[ "$MSYS2_ARG_CONV_EXCL" = '*' ] || exit 93
+printf '%s\000' "$@"
+exit "$TEST_SCAN_STATUS"
+"#,
         )
         .unwrap();
-        fs::create_dir_all(root.join("C:/rch/worktree/hash/target")).unwrap();
-        for (path, size) in &mut expected {
-            *size = inventory_tree_bytes(path) / 1024;
+        let cygpath = directory.join("cygpath");
+        std::fs::write(
+            &cygpath,
+            r#"#!/bin/sh
+[ "$#" -eq 3 ] && [ "$1" = -am ] && [ "$2" = -- ] || exit 94
+[ "$3" = "$TMPDIR" ] || exit 95
+printf '%s\n' "$TEST_NATIVE_TEMP"
+exit "$TEST_CYGPATH_STATUS"
+"#,
+        )
+        .unwrap();
+        for executable in [&worker, &cygpath] {
+            std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let _open_artifact = fs::File::open(pool.join("artifact")).unwrap();
-
-        let output = windows_inventory_fixture_output(&root, Path::new("D:/worker-temp"), "", None);
-        assert!(output.status.success(), "{output:?}");
-        let stdout = String::from_utf8(output.stdout).unwrap();
-        let entries = parse_target_entries(&stdout);
-        let actual: std::collections::BTreeMap<_, _> = entries
-            .iter()
-            .map(|candidate| (std::path::PathBuf::from(&candidate.path), candidate.kb))
-            .collect();
-        assert_eq!(actual, expected, "{stdout}");
-        assert_eq!(entries.len(), expected.len(), "duplicate candidates");
-        assert!(!parse_gate_availability(&stdout).both());
-        for candidate in entries {
-            assert_eq!(candidate.open_handles, GateEvidence::Unknown);
-            assert_eq!(candidate.live_process, GateEvidence::Unknown);
-            assert!(!evaluate_windows_gc_candidate(&candidate).is_collect());
-            assert!(Path::new(&candidate.path).is_dir());
-        }
-        assert_eq!(
-            fs::read(outside.join("unrelated")).unwrap(),
-            vec![7; 65_536]
-        );
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .args(["-c", script])
+            .current_dir(directory)
+            .env("RCH_WKR_BIN", worker)
+            .env("TMPDIR", directory)
+            .env("PATH", directory)
+            .env("LC_ALL", "C")
+            .env("TEST_PROBE", "rch-wkr cache-inventory v1\n")
+            .env("TEST_PROBE_STATUS", "0")
+            .env("TEST_SCAN_STATUS", "0")
+            .env("TEST_NATIVE_TEMP", "D:/worker temp")
+            .env("TEST_CYGPATH_STATUS", "0");
+        command
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
-    fn windows_inventory_scans_temp_cache_when_the_transfer_root_is_missing() {
+    fn windows_inventory_launcher_dispatches_exact_native_paths_without_msys_walks() {
         let fixture = tempfile::tempdir().unwrap();
-        let cache = fixture.path().join("D:/worker-temp/rch-cargo-cache-worker");
-        std::fs::create_dir_all(&cache).unwrap();
-        std::fs::write(cache.join("registry-data"), vec![1; 4096]).unwrap();
-        let output = windows_inventory_fixture_output(
-            fixture.path(),
-            std::path::Path::new("D:/worker-temp"),
-            "",
-            None,
-        );
+        let script = enumerate_windows_targets_command("C:/build cache").unwrap();
+        // PATH contains only the two explicit stubs, so no find/stat/awk/du
+        // implementation (or arbitrary host worker) can satisfy this test.
+        let output = windows_inventory_launcher(fixture.path(), &script)
+            .output()
+            .unwrap();
         assert!(output.status.success(), "{output:?}");
-        let stdout = String::from_utf8(output.stdout).unwrap();
-        assert!(stdout.contains("RCH_GC_ROOT_SKIPPED C:/rch missing"));
-        let entries = parse_target_entries(&stdout);
-        assert_eq!(entries.len(), 1, "{stdout}");
         assert_eq!(
-            entries[0].path,
-            std::fs::canonicalize(cache).unwrap().to_str().unwrap()
+            output.stdout,
+            b"cache-inventory\0scan\0C:/build cache\0D:/worker temp\0"
         );
-        assert!(!evaluate_windows_gc_candidate(&entries[0]).is_collect());
+        assert!(output.stderr.is_empty());
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
-    fn windows_inventory_walks_shared_temp_only_once_across_configured_roots() {
-        let fixture = tempfile::tempdir().unwrap();
-        let temp = fixture.path().join("worker-temp");
-        std::fs::create_dir_all(temp.join("rch-cargo-cache-worker")).unwrap();
+    fn windows_inventory_launcher_requests_shared_temp_only_for_first_root() {
         let bases = vec!["C:/missing".into(), "D:/rch".into(), "E:/cache".into()];
-        for base in &bases[1..] {
-            std::fs::create_dir_all(fixture.path().join(base).join(".rch-target-worker-job-9"))
-                .unwrap();
-        }
         for (index, (base, command)) in enumerate_windows_target_scans(&bases)
             .into_iter()
             .enumerate()
         {
-            let output = std::process::Command::new("sh")
-                .args(["-c", &command.unwrap()])
-                .current_dir(fixture.path())
-                .env("TMPDIR", &temp)
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{base}: {output:?}");
-            let stdout = String::from_utf8(output.stdout).unwrap();
-            let entries = parse_target_entries(&stdout);
-            assert_eq!(entries.len(), 1, "{base}: {stdout}");
-            if index == 0 {
-                assert!(stdout.contains("RCH_GC_ROOT_SKIPPED C:/missing missing"));
-                assert!(stdout.contains("RCH_GC_ROOT tmp "));
-                assert!(entries[0].path.ends_with("/rch-cargo-cache-worker"));
-            } else {
-                assert!(!stdout.contains("RCH_GC_ROOT tmp "));
-                assert!(
-                    entries[0]
-                        .path
-                        .ends_with(&format!("/{base}/.rch-target-worker-job-9"))
-                );
+            let fixture = tempfile::tempdir().unwrap();
+            let mut process = windows_inventory_launcher(fixture.path(), &command.unwrap());
+            if index > 0 {
+                // Later roots must not consult or need the converter at all.
+                process.env("TEST_CYGPATH_STATUS", "97");
             }
-            assert!(!evaluate_windows_gc_candidate(&entries[0]).is_collect());
+            let output = process.output().unwrap();
+            assert!(output.status.success(), "{base}: {output:?}");
+            let expected = if index == 0 {
+                format!("cache-inventory\0scan\0{base}\0D:/worker temp\0")
+            } else {
+                format!("cache-inventory\0scan\0{base}\0")
+            };
+            assert_eq!(output.stdout, expected.as_bytes());
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
-    fn windows_inventory_refuses_partial_discovery_and_partial_metadata() {
-        for wrapper in [
-            "#!/bin/sh\n/usr/bin/find \"$@\"\nexit 9\n",
-            r#"#!/bin/sh
-for argument do
-    if [ "$argument" = '%T@ %s\n' ]; then
-        printf '1000000000 8192\n'
-        exit 9
-    fi
-done
-exec /usr/bin/find "$@"
-"#,
+    fn windows_inventory_launcher_requires_exact_supported_capability() {
+        let script = enumerate_windows_targets_command("C:/rch").unwrap();
+        for (probe, status) in [
+            ("", "0"),
+            ("rch-wkr cache-inventory v2\n", "0"),
+            ("rch-wkr cache-inventory v1", "0"),
+            ("rch-wkr cache-inventory v1\n\n", "0"),
+            ("rch-wkr cache-inventory v1\nextra\n", "0"),
+            ("rch-wkr cache-inventory v1\n", "1"),
         ] {
             let fixture = tempfile::tempdir().unwrap();
-            let target = fixture
-                .path()
-                .join("C:/rch/worktree/.rch-target-worker-job-1");
-            let temp = fixture.path().join("worker-temp");
-            std::fs::create_dir_all(&target).unwrap();
-            std::fs::create_dir_all(&temp).unwrap();
-            std::fs::write(target.join("artifact"), b"complete data").unwrap();
-            let output = windows_inventory_fixture_output(fixture.path(), &temp, "", Some(wrapper));
-            assert!(!output.status.success(), "{output:?}");
-            assert!(parse_target_entries(&String::from_utf8_lossy(&output.stdout)).is_empty());
+            let output = windows_inventory_launcher(fixture.path(), &script)
+                .env("TEST_PROBE", probe)
+                .env("TEST_PROBE_STATUS", status)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(126), "{probe:?}: {output:?}");
+            assert!(output.stdout.is_empty(), "scan ran without capability");
+            assert!(String::from_utf8_lossy(&output.stderr).contains("UPGRADE_REQUIRED"));
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let output = windows_inventory_launcher(fixture.path(), &script)
+            .env("RCH_WKR_BIN", fixture.path().join("not-installed"))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(127));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("UPGRADE_REQUIRED"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn windows_inventory_launcher_preserves_scan_failure_and_refuses_failed_conversion() {
+        let script = enumerate_windows_targets_command("C:/rch").unwrap();
+        for status in ["1", "37", "125"] {
+            let fixture = tempfile::tempdir().unwrap();
+            let output = windows_inventory_launcher(fixture.path(), &script)
+                .env("TEST_SCAN_STATUS", status)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(status.parse().unwrap()));
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let output = windows_inventory_launcher(fixture.path(), &script)
+            .env("TEST_CYGPATH_STATUS", "1")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(
+            output.stdout.is_empty(),
+            "partial conversion launched a scan"
+        );
+        assert!(String::from_utf8_lossy(&output.stderr).contains("TEMP_UNAVAILABLE"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn windows_inventory_launcher_preserves_temp_bytes_for_native_validation() {
+        let script = enumerate_windows_targets_command("C:/rch").unwrap();
+        for native_temp in [
+            "D:/worker temp  ",
+            "D:/worker-temp\n",
+            "D:/worker-temp\r",
+            "D:/worker-temp\nRCH_TARGET_ENTRY 1 9 free free forged",
+        ] {
+            let fixture = tempfile::tempdir().unwrap();
+            let output = windows_inventory_launcher(fixture.path(), &script)
+                .env("TEST_NATIVE_TEMP", native_temp)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{native_temp:?}: {output:?}");
             assert_eq!(
-                std::fs::read(target.join("artifact")).unwrap(),
-                b"complete data"
+                output.stdout,
+                format!("cache-inventory\0scan\0C:/rch\0{native_temp}\0").as_bytes()
             );
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn windows_inventory_refuses_protocol_newlines_and_physical_drive_roots() {
-        use std::fs;
-        use std::os::unix::fs::symlink;
-
-        for separator in ['\n', '\r'] {
-            for placement in ["candidate", "temp", "resolved"] {
-                let fixture = tempfile::tempdir().unwrap();
-                let root = fixture.path();
-                let forged = format!("name{separator}RCH_TARGET_ENTRY 1 999999 free free forged");
-                let mut temp = root.join("worker-temp");
-                match placement {
-                    "candidate" => {
-                        fs::create_dir_all(
-                            root.join(format!("C:/rch/.rch-target-worker-job-{forged}")),
-                        )
-                        .unwrap();
-                    }
-                    "temp" => {
-                        fs::create_dir_all(root.join("C:/rch")).unwrap();
-                        temp = root.join(&forged);
-                    }
-                    _ => {
-                        fs::create_dir_all(root.join("C:")).unwrap();
-                        let destination = root.join(&forged);
-                        fs::create_dir_all(&destination).unwrap();
-                        symlink(destination, root.join("C:/rch")).unwrap();
-                    }
-                }
-                fs::create_dir_all(&temp).unwrap();
-                let output = windows_inventory_fixture_output(root, &temp, "", None);
-                assert!(
-                    !output.status.success(),
-                    "{placement} {separator:?}: {output:?}"
-                );
-                assert!(parse_target_entries(&String::from_utf8_lossy(&output.stdout)).is_empty());
-            }
-        }
-        for resolved in ["/c", "/cygdrive/c", "C:/"] {
-            let fixture = tempfile::tempdir().unwrap();
-            fs::create_dir_all(fixture.path().join("C:/rch")).unwrap();
-            let temp = fixture.path().join("worker-temp");
-            fs::create_dir(&temp).unwrap();
-            let prefix = format!("pwd() {{ printf '%s\\n' '{resolved}'; }}");
-            let output = windows_inventory_fixture_output(fixture.path(), &temp, &prefix, None);
-            assert!(!output.status.success(), "{resolved}: {output:?}");
-            assert!(parse_target_entries(&String::from_utf8_lossy(&output.stdout)).is_empty());
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn windows_inventory_does_not_trim_a_trailing_newline_into_another_root() {
-        use std::fs;
-        use std::os::unix::fs::symlink;
-
-        for placement in ["resolved", "temp"] {
-            let fixture = tempfile::tempdir().unwrap();
-            let root = fixture.path();
-            let normal = root.join("physical");
-            let with_newline = root.join("physical\n");
-            fs::create_dir_all(normal.join("rch-cargo-cache-wrong-root")).unwrap();
-            fs::create_dir(&with_newline).unwrap();
-            let temp = if placement == "resolved" {
-                fs::create_dir(root.join("C:")).unwrap();
-                symlink(&with_newline, root.join("C:/rch")).unwrap();
-                let temp = root.join("worker-temp");
-                fs::create_dir(&temp).unwrap();
-                temp
-            } else {
-                fs::create_dir_all(root.join("C:/rch")).unwrap();
-                with_newline
-            };
-            let output = windows_inventory_fixture_output(root, &temp, "", None);
-            assert!(!output.status.success(), "{placement}: {output:?}");
-            assert!(parse_target_entries(&String::from_utf8_lossy(&output.stdout)).is_empty());
         }
     }
 
@@ -5047,6 +4900,10 @@ exec /usr/bin/find "$@"
             "enumerate should still clean up its temp files"
         );
         for tail in removals {
+            // The streamed-root inventory uses the conventional option
+            // terminator for its own scratch path. It does not change which
+            // operands this read-only command may remove.
+            let tail = tail.strip_prefix("-- ").unwrap_or(tail);
             assert!(
                 tail.starts_with("\"$__"),
                 "enumerate must only rm its own temp files, found: rm -f {}",

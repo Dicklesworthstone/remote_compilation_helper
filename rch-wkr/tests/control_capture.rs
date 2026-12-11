@@ -13,6 +13,122 @@ use rustix::process::{Pid, Signal, WaitId, WaitIdOptions};
 
 const WORKER: &str = env!("CARGO_BIN_EXE_rch-wkr");
 
+/// A real native worker process measures private filesystem trees with no
+/// runtime, shell, or optional logging available. Linux/macOS traversal is
+/// evidence for the shared implementation, not native Windows qualification.
+#[test]
+fn native_cache_inventory_runs_before_runtime_and_never_authorizes_collection() {
+    use rch_common::stale_target_reap::{
+        GateEvidence, evaluate_windows_gc_candidate, parse_gate_availability, parse_target_entries,
+    };
+
+    let fixture = Fixture::new();
+    let base = fixture.directory.path().join("base");
+    let temp = fixture.directory.path().join("temp");
+    let target = base.join("project/.rch-target-worker-job-1");
+    let cache = temp.join("rch-cargo-cache-worker");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(target.join("artifact"), vec![42; 8193]).unwrap();
+    std::fs::write(cache.join("registry"), vec![7; 4096]).unwrap();
+
+    let mut probe = Command::new(WORKER);
+    fixture.configure(&mut probe);
+    let output = probe.args(["cache-inventory", "probe"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"rch-wkr cache-inventory v1\n");
+    assert!(output.stderr.is_empty(), "{output:?}");
+
+    let mut command = Command::new(WORKER);
+    fixture.configure(&mut command);
+    let output = command
+        .args(["cache-inventory", "scan"])
+        .arg(&base)
+        .arg(&temp)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let entries = parse_target_entries(&stdout);
+    assert_eq!(entries.len(), 2, "{stdout}");
+    assert!(!parse_gate_availability(&stdout).both());
+    for entry in entries {
+        assert!(entry.kb > 0);
+        assert_eq!(entry.open_handles, GateEvidence::Unknown);
+        assert_eq!(entry.live_process, GateEvidence::Unknown);
+        assert!(!evaluate_windows_gc_candidate(&entry).is_collect());
+    }
+    assert_eq!(
+        std::fs::read(target.join("artifact")).unwrap(),
+        vec![42; 8193]
+    );
+    assert_eq!(
+        std::fs::read(cache.join("registry")).unwrap(),
+        vec![7; 4096]
+    );
+}
+
+/// Git-sh dispatch and the compiled worker run together. The explicit adapter
+/// maps C:/rch into a private Unix fixture because this test is not running on
+/// Windows; the native traversal and wire records are the production code.
+#[test]
+fn windows_cache_inventory_launcher_reaches_compiled_native_worker() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fixture = Fixture::new();
+    let base = fixture.directory.path().join("base");
+    let temp = fixture.directory.path().join("temp");
+    let tools = fixture.directory.path().join("tools");
+    std::fs::create_dir_all(base.join(".rch-target-worker-job-1")).unwrap();
+    std::fs::create_dir_all(temp.join("rch-cargo-cache-worker")).unwrap();
+    std::fs::create_dir(&tools).unwrap();
+    let adapter = tools.join("worker-adapter");
+    let converter = tools.join("cygpath");
+    std::fs::write(
+        &adapter,
+        r#"#!/bin/sh
+set -eu
+[ "$MSYS2_ARG_CONV_EXCL" = '*' ] || exit 92
+[ "$1" = cache-inventory ] || exit 93
+if [ "$2" = probe ]; then exec "$RCH_INVENTORY_TEST_WORKER" "$@"; fi
+[ "$2" = scan ] && [ "$3" = C:/rch ] && [ "$#" = 4 ] || exit 94
+exec "$RCH_INVENTORY_TEST_WORKER" cache-inventory scan "$RCH_INVENTORY_TEST_BASE" "$4"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &converter,
+        b"#!/bin/sh\n[ \"$1\" = -am ] && [ \"$2\" = -- ] || exit 95\nprintf '%s\\n' \"$3\"\n",
+    )
+    .unwrap();
+    for path in [&adapter, &converter] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let script =
+        rch_common::stale_target_reap::enumerate_windows_targets_command("C:/rch").unwrap();
+    let mut command = Command::new("/bin/sh");
+    fixture.configure(&mut command);
+    let output = command
+        .args(["-c", &script])
+        .env("PATH", &tools)
+        .env("TMPDIR", &temp)
+        .env("RCH_WKR_BIN", &adapter)
+        .env("RCH_INVENTORY_TEST_WORKER", WORKER)
+        .env("RCH_INVENTORY_TEST_BASE", &base)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        rch_common::stale_target_reap::parse_target_entries(&stdout).len(),
+        2,
+        "{stdout}"
+    );
+    assert!(!rch_common::stale_target_reap::parse_gate_availability(&stdout).both());
+}
+
 #[cfg(target_os = "linux")]
 fn assert_ignored_child_signal_setup(blocked: bool) {
     // Unlike shells, env changes only the requested disposition and preserves
