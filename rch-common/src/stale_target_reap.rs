@@ -1138,11 +1138,16 @@ fn candidate_discovery_preamble(
 // SshClient streams large programs through remote_shell_command's `sh -s`
 // transport, without putting their source back in a `sh -c` argument. The
 // former 32 KiB limit discarded valid recorded-root inventories (bd-a7lp5).
-const MAX_DISCOVERY_ROOTS: usize = 1024;
+// The scan is the union of configured roots and the independently bounded
+// worker inventory. Reusing the inventory's limit for that union rejects all
+// recorded roots when a full inventory accompanies even one configured root.
+const MAX_DISCOVERY_ROOTS: usize = 2 * crate::gc_roots::SOURCE_CLAIM_ROOTS_MAX_ROOTS;
 
 fn validate_discovery_roots(bases: &[String]) -> Result<Vec<&str>, String> {
     if bases.is_empty() || bases.len() > MAX_DISCOVERY_ROOTS {
-        return Err("GC requires between 1 and 1024 scan roots".to_string());
+        return Err(format!(
+            "GC requires between 1 and {MAX_DISCOVERY_ROOTS} scan roots"
+        ));
     }
     for base in bases {
         if !is_safe_gc_base(base) {
@@ -6507,20 +6512,27 @@ esac
         for path in [&configured, &temporary, &scratch] {
             std::fs::create_dir_all(path).unwrap();
         }
-        // Match the incident's 549 recorded roots plus a configured base, but
-        // also exceed Linux's per-argument limit. Literal shell syntax forces
-        // both layers of quoting to preserve every exact path.
+        // A full recorded-root inventory plus a configured base exceeds the
+        // inventory's own count limit and Linux's per-argument limit. Literal
+        // shell syntax forces both layers of quoting to preserve every path.
         let mut roots = vec![configured.to_str().unwrap().to_owned()];
-        for index in 0..549 {
+        for index in 0..crate::gc_roots::SOURCE_CLAIM_ROOTS_MAX_ROOTS {
             roots.push(format!(
                 "{}/offroot/{index:04}-{}-'literal $HOME [x]'",
                 retained.display(),
-                "a".repeat(200),
+                "a".repeat(160),
             ));
         }
         assert!(roots.iter().map(String::len).sum::<usize>() > 128 * 1024);
+        let inventory = serde_json::json!({
+            "schema_version": crate::gc_roots::SOURCE_CLAIM_ROOTS_SCHEMA_VERSION,
+            "roots": &roots[1..],
+        })
+        .to_string();
+        assert!(inventory.len() <= crate::gc_roots::SOURCE_CLAIM_ROOTS_MAX_BYTES);
+        assert!(crate::gc_roots::parse_source_claim_roots_inventory(&inventory).is_ok());
         let mut expected = std::collections::BTreeSet::new();
-        for index in [0, 1, 275, 549] {
+        for index in [0, 1, roots.len() / 2, roots.len() - 1] {
             let target = std::path::Path::new(&roots[index]).join(".rch-target");
             std::fs::create_dir_all(&target).unwrap();
             std::fs::write(target.join("sentinel"), b"preserved").unwrap();

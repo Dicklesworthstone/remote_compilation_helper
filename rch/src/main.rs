@@ -7959,6 +7959,41 @@ mod tests {
         assert_eq!(roots.scan_bases(), expected);
     }
 
+    #[test]
+    fn gc_full_recorded_inventory_merges_with_configured_roots_atomically() {
+        use rch_common::gc_roots::{
+            SOURCE_CLAIM_ROOTS_MAX_BYTES, SOURCE_CLAIM_ROOTS_MAX_ROOTS, derive_gc_roots,
+        };
+
+        let mut roots = derive_gc_roots(&Default::default(), &[]);
+        let configured = roots.scan_bases();
+        let recorded = (0..SOURCE_CLAIM_ROOTS_MAX_ROOTS)
+            .map(|index| format!("/private/tmp/session-{index}/project"))
+            .collect::<Vec<_>>();
+        let inventory = serde_json::json!({
+            "schema_version": 1, "roots": recorded,
+        })
+        .to_string();
+        assert!(inventory.len() < SOURCE_CLAIM_ROOTS_MAX_BYTES);
+        assert_eq!(
+            merge_worker_gc_roots(&mut roots, &inventory).unwrap(),
+            SOURCE_CLAIM_ROOTS_MAX_ROOTS
+        );
+        let mut expected = configured;
+        expected.extend(recorded);
+        assert_eq!(roots.scan_bases(), expected);
+        assert_eq!(merge_worker_gc_roots(&mut roots, &inventory).unwrap(), 0);
+        assert_eq!(roots.scan_bases(), expected);
+
+        let over_limit = serde_json::json!({
+            "schema_version": 1,
+            "roots": vec!["/private/tmp/extra"; SOURCE_CLAIM_ROOTS_MAX_ROOTS + 1],
+        })
+        .to_string();
+        assert!(merge_worker_gc_roots(&mut roots, &over_limit).is_err());
+        assert_eq!(roots.scan_bases(), expected);
+    }
+
     /// Controlled transport proves batching and report attribution without
     /// claiming to have contacted a worker or run a filesystem census.
     #[tokio::test]
