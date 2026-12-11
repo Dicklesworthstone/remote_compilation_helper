@@ -53,7 +53,7 @@ except one string. No regression signal.
 | R4 | `content-visibility: auto` on sections cuts load cost | **rejects (A/B failed, reverted)** — load long tasks 311 ms → 360 ms (noise), layouts 8→10; Chromium already skips off-screen paint at load | probe-throttled-before/after.json |
 | R5 | 30 s `now` tick re-renders are hot | **rejects** — 0 long tasks | render-probe tick |
 | R6 | Scroll is jank-prone on mobile | **rejects** — 0 long tasks unthrottled and throttled | render-probe scroll, 390 px |
-| R7 | Endpoint re-derives PBKDF2 per request — cacheable | **rejects (by design)** — per-request derivation is the documented brute-force cost; caching would defeat it | `api/fleet.mjs` header comment, README security model |
+| R7 | Endpoint re-derives PBKDF2 per request — cacheable | **supports, for correct passphrases only** — a successful derivation is cached (HMAC index over salt, iterations, hash and passphrase; at most 8 keys, 5 min absolute TTL), so polls with a valid passphrase stop paying 600k iterations. A wrong passphrase is never cached and always pays the full derivation, so the brute-force cost is unchanged | `api/fleet.mjs` header cost note and KDF cache block |
 | R8 | Snapshot collector is sequential over dispatchers | **rejects** — already `Promise.all` per host and across hosts | `tools/snapshot.mjs:157,313` |
 | R9 | Sparkline value arrays re-created per render | **rejects** — 3×96-point maps are nanoseconds; no measured hotspot | R2/R5 evidence |
 | R10 | no-store + cache-buster double-fetch cost | **rejects** — one fetch; headers are the stale-fleet guard this project exists for | `App.tsx` loadEnvelope |
