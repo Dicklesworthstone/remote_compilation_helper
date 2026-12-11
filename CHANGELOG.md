@@ -5,7 +5,7 @@ Compilation Helper): the PreToolUse hook + CLI (`rch`), the local daemon (`rchd`
 worker agent (`rch-wkr`), the RABS build sidecar (`rabs-*`, `rabsd`), and the fleet
 dashboard (`dashboard/`).
 
-Scope window: project inception (`v0.1.0`, 2026-01-25) through `v2.1.41` (2026-12-10).
+Scope window: project inception (`v0.1.0`, 2026-01-25) through `v2.1.42` (2026-12-11).
 
 This document was rebuilt from git history (`git log --no-merges` per tag range, `git show`
 on representative commits), version tags (`git for-each-ref`), GitHub release metadata
@@ -29,6 +29,77 @@ history. They are kept as-is because the descriptions were verified against the 
 but those particular links will 404.
 
 Repository: <https://github.com/Dicklesworthstone/remote_compilation_helper>
+
+## 2.1.42 — 2026-12-11
+
+Mac workers could not run a disk-supervised build. One process in the `?` state anywhere on the host failed the guardian's
+process census before the payload started, and a build that did start failed after its payload succeeded, because the
+guardian treated the scoped launch's own watchdog as a background writer it cannot stop on macOS. This release fixes
+both, stops worker selection from paying SSH round trips one by one, fixes a clean-overlay delivery refusal under
+Cargo's new build-dir layout, and ships the GC, admission and status fixes that landed after 2.1.41 was gated.
+
+- **Mac workers run disk-supervised builds again** (`bd-73pj1`, `bd-jp071`).
+  - macOS `ps` prints `?` as the first state character for a process that is still forking or already exiting (`?E`).
+    Both Darwin process censuses, the disk guardian's and source control's, rejected the whole census on such a line,
+    so one such process anywhere on a Mac worker failed every disk-supervised build with `monitor_unavailable`
+    (exit 120) before it started. `?` is now a valid state, and such a process still holds its build group open
+    ([`aaebc8f2`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/aaebc8f215857215c1865ead350b82b8b4b6a582)).
+  - After the payload exits, the guardian stops every other live member of the build's process group. macOS has no
+    race-free way to stop one process, so the scoped launch's lifecycle watchdog made every successful build end as
+    `monitor_unavailable` (exit 137). Launcher scaffolding that existed before the workload started is no longer
+    treated as a writer; a real background writer the workload leaves behind is still refused. Linux is unchanged
+    ([`88c03e75`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/88c03e759a520fd0568edbc8071e6cc8ce75dc3a)).
+  - Measured on mac-studio: the census repro went from 4/4 refused to 4/4 passing, and the scoped-launch repro from
+    3/3 refused to 5/5 passing, while a planted appending writer was still refused 3/3.
+- **Worker selection stops paying SSH round trips one by one** (`bd-vw8ld`, `bd-i4koc`).
+  - Every 30 s heartbeat discarded the cached toolchain verdicts, so selections re-ran pooled-SSH toolchain checks.
+    Verdicts now survive a heartbeat whose rustc/rustup inventory is unchanged
+    ([`eab54d90`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/eab54d9069fb7fa17e19772f756d72c54dc35a6f)).
+  - Checks that are still cold (first use of a toolchain or target, the 600 s verdict lifetime) now run concurrently
+    for every candidate, so a selection costs its slowest round trip instead of their sum. One selection with 8 cold
+    probes had taken 4.1 s
+    ([`832c77d9`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/832c77d95dfff446ec71962f00150de91715e1eb)).
+- **Clean-overlay builds deliver under Cargo's new build-dir layout** (`bd-8hb65`). A dependency's `rlib` in the target
+  root's `build/<pkg>/<hash>/out/` cache counted as a required output that retrieval deliberately never returns, so a
+  successful `--clean-overlay` build failed with RCH-E309 (exit 102). Such dependency intermediates are now treated
+  like the separate build-dir intermediates the contract already skipped; on hz4 the same command went from E309 to
+  exit 0 with its artifacts delivered
+  ([`a579d9a2`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/a579d9a272b75a2e9fb606db7ababf826720d62c)).
+- **Exact build IDs and admission state in status** (`bd-7hk0a`). The daemon and `rch status --json` carry active
+  build IDs as exact decimal text (`id_text`), so a JavaScript consumer such as the fleet dashboard cannot round a
+  cancellation target. Closed admission, build-disk versus `/tmp` provenance, remediation, administrative disables and
+  topology diagnostics now reach the dashboard
+  ([`f416f375`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/f416f3755baf3e3303ccd7050d6d5efdbdcd2622)).
+- **GC root inventories are no longer cut short** (`bd-a7lp5`). Root lists stream through the recovery reserve and the
+  SSH transport instead of an expanded command line that hit "Argument list too long"
+  ([`69490b2e`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/69490b2e4c0670b70b0d637e8baf3ef835d3b41b)),
+  and a full 1,024-root worker inventory is no longer discarded when configured roots are present
+  ([`a3badacd`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/a3badacd2d88a44fa9b87c1c5b19b92856a794e0)).
+- **Admission:** busy undersized workers queue for degraded admission instead of refusing when every worker is smaller
+  than the estimate and currently full (`bd-7lyue`,
+  [`9e1b8689`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/9e1b8689026f201084ba4ecec8f9fca3acd5f9a0)),
+  and non-owning admission previews fit default job estimates the way execution does (`bd-2xq3a`,
+  [`470d8688`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/470d8688712af8ff1a5fd0ded6cd07e837c844b9)).
+- **Other fixes:** the Cargo shim resolves symlinked managed wrappers
+  ([`167b0b80`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/167b0b801acff3700028af1546d9875d3606dfc7));
+  fleet verify rejects a deploy whose new `rch-wkr` is shadowed by an older `/usr/local/bin/rch-wkr`
+  ([`e87e6a10`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/e87e6a108f491228f763c980436aa37110e69a52));
+  Windows cache inventory runs through a native `rch-wkr` helper (`bd-n9ffd`,
+  [`44e79d6b`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/44e79d6b073d79afbede4a37a4e5c1a55e3a0b19)).
+- **Release process:** `scripts/release_target_gate.sh` builds `rch`, `rchd` and `rch-wkr` for all three release
+  targets at the exact commit before it is tagged (`bd-kvki4`,
+  [`7d22042c`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/7d22042c64fdfc621c0d99f91ebeb6b634af6771)).
+
+**Upgrade:** as before, upgrade `rch-wkr` on every worker before or together with `rch` and `rchd`. The Mac worker
+fixes take effect when the Mac worker runs the 2.1.42 `rch-wkr`, the selection fixes when the dispatcher's `rchd` is
+2.1.42, and the delivery and status fixes when the client is 2.1.42. On non-root workers, rebuild the optional setcap
+census reader from this release.
+
+**Known issues:** Windows workers still refuse every build (`bd-wlkkr`). No Darwin worker is currently admissible in
+this fleet (mac-mini-old is at critical disk pressure; mac-mini-max's `/data` dangles, `bd-226ed`), so the Mac worker
+fixes are proven against mac-studio's own processes, not yet by a fleet build.
+
+Scope window: `v2.1.41..v2.1.42`.
 
 ## 2.1.41 — 2026-12-10
 
