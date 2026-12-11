@@ -395,6 +395,8 @@ pub struct WorkerStatusInfo {
 pub struct ActiveBuild {
     /// Build ID.
     pub id: u64,
+    /// Exact decimal ID for clients whose JSON numbers cannot represent u64.
+    pub id_text: String,
     /// Project identifier.
     pub project_id: String,
     /// Worker executing the build.
@@ -6556,6 +6558,7 @@ pub(crate) async fn handle_status(ctx: &DaemonContext) -> Result<DaemonFullStatu
             .into_iter()
             .map(|b| ActiveBuild {
                 id: b.id,
+                id_text: b.id.to_string(),
                 project_id: b.project_id,
                 worker_id: b.worker_id,
                 command: b.command,
@@ -14333,7 +14336,8 @@ mod tests {
     fn test_active_build_serialization() {
         let _guard = test_guard!();
         let build = ActiveBuild {
-            id: 42,
+            id: 30_071_436_022_382_747,
+            id_text: "30071436022382747".to_string(),
             project_id: "my-project".to_string(),
             worker_id: "worker1".to_string(),
             command: "cargo build".to_string(),
@@ -14356,7 +14360,10 @@ mod tests {
             detector_last_evaluated_at: Some("2025-01-01T00:00:04Z".to_string()),
         };
         let json = serde_json::to_string(&build).unwrap();
-        assert!(json.contains("\"id\":42"));
+        // This real-world build ID cannot survive a JavaScript JSON number.
+        // Preserve the numeric contract and an exact actionable identifier.
+        assert!(json.contains("\"id\":30071436022382747"));
+        assert!(json.contains("\"id_text\":\"30071436022382747\""));
         assert!(json.contains("\"project_id\":\"my-project\""));
         assert!(json.contains("\"command\":\"cargo build\""));
         assert!(json.contains("\"heartbeat_phase\":\"execute\""));
@@ -19925,7 +19932,7 @@ mod tests {
         let ctx = make_test_context(pool);
 
         // Start a build using the correct API
-        ctx.history.start_active_build(
+        let active = ctx.history.start_active_build(
             "test-project".to_string(),
             "worker1".to_string(),
             "cargo build".to_string(),
@@ -19939,6 +19946,8 @@ mod tests {
 
         let status = result.unwrap();
         assert_eq!(status.active_builds.len(), 1);
+        assert_eq!(status.active_builds[0].id, active.id);
+        assert_eq!(status.active_builds[0].id_text, active.id.to_string());
         assert_eq!(status.active_builds[0].project_id, "test-project");
         assert_eq!(status.active_builds[0].command, "cargo build");
         assert_eq!(status.active_builds[0].heartbeat_phase, "sync_up");

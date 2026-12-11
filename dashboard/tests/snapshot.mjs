@@ -852,9 +852,9 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
     JSON.stringify(rich.alerts),
   );
   chk(
-    "issues survive as [severity, summary, remediation]",
+    "issues preserve severity, summary, remediation and worker scope",
     JSON.stringify(rich.issues) ===
-      JSON.stringify([["error", "Worker 'hz3' is unreachable", "rch workers probe hz3"]]),
+      JSON.stringify([["error", "Worker 'hz3' is unreachable", "rch workers probe hz3", "hz3"]]),
   );
   chk(
     "active builds carry the stall detectors, with the id as a string",
@@ -1048,6 +1048,30 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
     postureFromDaemonStatus(status({ workers_healthy: 1 }))[1] ===
       "Some workers unavailable or pressure-blocked, partial remote capability",
   );
+  for (const workers of [[], [w("healthy"), w("healthy")]]) {
+    chk(
+      "closed admission takes precedence over worker availability",
+      JSON.stringify(postureFromDaemonStatus({
+        ...status({}, workers),
+        admission: { admission_closed: true },
+      })) === JSON.stringify([
+        "admission_closed",
+        "Daemon admission is closed; new remote builds are waiting or refused",
+      ]),
+    );
+  }
+  chk(
+    "administrative disablement cannot count as healthy admission capacity",
+    postureFromDaemonStatus(status({}, [{
+      ...w("healthy"), admin_disable: { reason: "operator maintenance" },
+    }]))[0] === "local_only",
+  );
+  chk(
+    "explicitly open admission leaves worker readiness unchanged",
+    postureFromDaemonStatus({
+      ...status({}, [w("healthy")]), admission: { admission_closed: false },
+    })[0] === "remote_ready",
+  );
 
   // Hints from issues.
   const hints = hintsFromIssues([
@@ -1069,6 +1093,15 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
       hints[1].worker_id === null &&
       hints[1].severity === "warning",
     JSON.stringify(hints),
+  );
+  const typedHints = hintsFromIssues([
+    { severity: "error", worker_id: "typed-worker", summary: "Worker 'wrong-worker' was mentioned" },
+    { severity: "warning", worker_id: null, summary: "Worker 'not-a-target' is mentioned globally" },
+  ]);
+  chk(
+    "typed issue scope overrides presentation text, including explicit daemon scope",
+    typedHints[0].worker_id === "typed-worker" && typedHints[1].worker_id === null,
+    JSON.stringify(typedHints),
   );
 
   // The whole API path through the ONE parser.
@@ -1178,6 +1211,145 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
       viaApi.hook.claude_code === true &&
       viaApi.collection_errors.length === 0,
     JSON.stringify(viaApi.collection_errors),
+  );
+  const currentFull = {
+    ...FULL,
+    admission: { admission_closed: true },
+    workers: [{
+      ...FULL.workers[0],
+      pressure_state: "critical",
+      pressure_build_disk_free_gb: 200,
+      pressure_build_disk_total_gb: 900,
+      pressure_disk_free_gb: 1,
+      pressure_disk_total_gb: 16,
+      admin_disable: { reason: "planned inspection", disabled_unix_ms: 1790000000000 },
+      source_topology_mismatches: [{
+        topology: { canonical_root: "/Users/dev/projects", alias_root: "/dp" },
+        detail: "conflicting alias base",
+      }],
+    }],
+    issues: [{
+      worker_id: "hz3", severity: "warning", summary: "Typed worker issue",
+      remediation: "rch workers probe hz3",
+    }],
+    remediation: {
+      overall: "self_healing_in_progress",
+      bands: [
+        { id: "desired_fleet", severity: "ok", action_class: "healthy", headline: "Fleet configured", detail_lines: [] },
+        { id: "proof_queue", severity: "warn", action_class: "self_healing_in_progress", headline: "Proof replay is active", detail_lines: ["Wait for the current replay to settle"], reason_code: "RCH-I008" },
+      ],
+    },
+    active_builds: [
+      { id: 7, project_id: "safe legacy" },
+      { id: Number("30071436022382747"), id_text: "30071436022382747", project_id: "exact large" },
+      { id: Number("30071436022382747"), project_id: "unsafe legacy" },
+      { id_text: "18446744073709551615", project_id: "maximum u64" },
+      { id_text: "18446744073709551616", project_id: "overflow" },
+      { id: 7, id_text: "7; false", project_id: "invalid text" },
+    ],
+  };
+  const current = dispatcherFromProbe("hz3-dev", sectionsFromApi({
+    ...api, status: ok(currentFull),
+    caps: ok({ workers: [{ id: "hz3", capabilities: { num_cpus: 64, tmp_disk_free_gb: 1, tmp_disk_total_gb: 16 } }] }),
+  }, self));
+  chk("tailnet collection preserves closed admission", current.posture === "admission_closed");
+  chk(
+    "active job IDs retain exact u64 text while unsafe legacy and invalid IDs stay visible but unactionable",
+    current.active_ids_exact === true && current.active.length === 6 &&
+      JSON.stringify(current.active.map((b) => b[0])) ===
+        JSON.stringify(["7", "30071436022382747", null, "18446744073709551615", null, null]) &&
+      current.active[2][1] === "unsafe legacy",
+    JSON.stringify(current.active),
+  );
+  const pressure = current.workers[0].pressure;
+  chk(
+    "build-disk telemetry drives capacity while temporary-disk telemetry stays separate",
+    pressure.disk_free_gb === 200 && pressure.disk_total_gb === 900 &&
+      pressure.disk_source === "build" && pressure.tightest_disk_free_gb === 1 &&
+      pressure.tightest_disk_total_gb === 16 && current.workers[0].caps.tmp_disk_free_gb === 1 &&
+      current.workers[0].caps.tmp_disk_total_gb === 16,
+    JSON.stringify(pressure),
+  );
+  chk(
+    "fleet disk totals use the build filesystem",
+    computeTotals(current.workers, [current]).disk_free_gb === 200 &&
+      computeTotals(current.workers, [current]).disk_total_gb === 900,
+  );
+  const partialTmp = {
+    ...current.workers[0],
+    caps: { ...current.workers[0].caps, tmp_disk_free_gb: 1, tmp_disk_total_gb: null },
+  };
+  const completeTmp = {
+    ...current.workers[0],
+    caps: { ...current.workers[0].caps, tmp_disk_free_gb: 8, tmp_disk_total_gb: 16 },
+  };
+  const mergedTmp = mergeWorkers([{ workers: [partialTmp] }, { workers: [completeTmp] }])[0];
+  chk(
+    "cross-dispatcher /tmp merge selects one complete sample without mixing filesystem measurements",
+    mergedTmp.caps.tmp_disk_free_gb === 8 && mergedTmp.caps.tmp_disk_total_gb === 16 &&
+      partialTmp.caps.tmp_disk_free_gb === 1 && partialTmp.caps.tmp_disk_total_gb === null,
+  );
+  const splitTmp = mergeWorkers([
+    { workers: [partialTmp] },
+    { workers: [{ ...completeTmp, caps: { ...completeTmp.caps, tmp_disk_free_gb: null } }] },
+  ])[0];
+  chk(
+    "complementary partial /tmp samples do not invent a complete reading",
+    splitTmp.caps.tmp_disk_free_gb === 1 && splitTmp.caps.tmp_disk_total_gb === null,
+  );
+  chk(
+    "typed daemon issue identity survives the compact snapshot",
+    current.issues[0][3] === "hz3" && current.hints.some((h) => h[0] === "hz3" && h[2] === "Typed worker issue"),
+  );
+  chk(
+    "nonhealthy remediation bands keep their action class and supporting guidance",
+    current.hints.some((h) => h[4] === "RCH-I008" && /self.healing/i.test(h[2]) && /Wait for/.test(h[3])) &&
+      !current.hints.some((h) => h[2] === "Fleet configured"),
+    JSON.stringify(current.hints),
+  );
+  chk(
+    "administrative intent is visible without recommending automatic re-enable",
+    current.hints.some((h) => h[0] === "hz3" && h[4] === "admin_disabled" && /planned inspection/.test(h[2]) && /probe 'hz3'/.test(h[3]) && /without enabling/.test(h[3])),
+  );
+  const topology = dispatcherFromProbe("hz3-dev", sectionsFromApi({
+    ...api, status: ok({ ...currentFull, workers: [{ ...currentFull.workers[0], admin_disable: null }] }),
+  }, self));
+  chk(
+    "mapping-specific exclusions name the exact roots and preserve global health",
+    topology.workers[0].status === "healthy" && topology.hints.some((h) =>
+      h[0] === "hz3" && h[4] === "source_topology_incompatible" && /\/Users\/dev\/projects/.test(h[2]) && /\/dp/.test(h[2])),
+  );
+  const partialDisk = dispatcherFromProbe("hz3-dev", sectionsFromApi({
+    ...api,
+    status: ok({ ...currentFull, workers: [{ ...currentFull.workers[0], pressure_build_disk_total_gb: null }] }),
+  }, self));
+  chk(
+    "a partial build-disk sample never borrows the temporary filesystem denominator",
+    partialDisk.workers[0].pressure.disk_free_gb === 200 &&
+      partialDisk.workers[0].pressure.disk_total_gb === null &&
+      computeTotals(partialDisk.workers, [partialDisk]).disk_reporting_workers === 0,
+  );
+  const legacyDisk = dispatcherFromProbe("hz3-dev", sectionsFromApi({
+    ...api,
+    status: ok({ ...FULL, workers: [{ ...FULL.workers[0], pressure_disk_free_gb: 2, pressure_disk_total_gb: 16 }] }),
+  }, self));
+  chk(
+    "legacy disk telemetry is identified as the tightest mount without inventing its location",
+    legacyDisk.workers[0].pressure.disk_source === "tightest" &&
+      legacyDisk.workers[0].pressure.disk_free_gb === 2 &&
+      legacyDisk.workers[0].pressure.disk_total_gb === 16 &&
+      legacyDisk.workers[0].caps.tmp_disk_free_gb === null,
+  );
+  const oldCliSections = sectionsFromApi(api, self);
+  oldCliSections.sections.set("s", {
+    rc: 0,
+    text: JSON.stringify({ success: true, data: {
+      posture: "remote_ready", posture_description: "old CLI classification", daemon: currentFull,
+    } }),
+  });
+  chk(
+    "the same collector corrects old CLI posture from authoritative daemon admission",
+    dispatcherFromProbe("ssh-dev", oldCliSections).posture === "admission_closed",
   );
   chk(
     "the API path's hints come from the daemon's issues",

@@ -32,6 +32,19 @@
 
 export const SEVERITY_RANK = { critical: 0, warn: 1, info: 2 };
 
+/** A cancellation target must be an exact decimal u64, never a rounded JSON
+ * number. Large strings from old active-build snapshots also lack provenance:
+ * their collectors used String(number), which cannot restore lost digits. */
+export function exactBuildId(value, exactText = false) {
+  if (typeof value === "number") {
+    return Number.isSafeInteger(value) && value >= 0 ? String(value) : null;
+  }
+  if (typeof value !== "string" || !/^(0|[1-9][0-9]{0,19})$/.test(value)) return null;
+  const id = BigInt(value);
+  if (id > 18446744073709551615n || (!exactText && id > BigInt(Number.MAX_SAFE_INTEGER))) return null;
+  return value;
+}
+
 /**
  * Catalogue of every `kind` this module can emit, with what it means and what
  * fixes it. Served verbatim by `/api/fleet?view=help` so an agent can learn the
@@ -71,6 +84,11 @@ export const PROBLEM_KINDS = {
     meaning:
       "This dev machine sees partial remote capability (some workers unavailable or pressure-blocked) for a reason not shared fleet-wide.",
     fix: "Read its remediation hints (`rch status --json` on the box).",
+  },
+  "dev.admission-closed": {
+    severity: "warn",
+    meaning: "The daemon is accepting no new remote builds, even if workers are healthy. Builds may be waiting or refused; this does not imply local compilation.",
+    fix: "Inspect the admission blocker with `rch status --json` before changing maintenance or ownership state.",
   },
   "dev.hook_missing": {
     severity: "critical",
@@ -281,12 +299,13 @@ export function buildProblems({
         adviceFor.set(h.worker_id, { rank, action: h.suggested_action, on: d.id });
     }
   }
-  // issues: "Worker 'x' ..." + remediation, as a fallback source of advice
+  // Typed issue scope is authoritative; regex fallback is only for old tuples.
   for (const d of reachable) {
     for (const i of d.issue_records ?? []) {
-      const m = /Worker '([^']+)'/.exec(i?.summary ?? "");
-      if (!m || !i.remediation || adviceFor.has(m[1])) continue;
-      adviceFor.set(m[1], { rank: 9, action: i.remediation, on: d.id });
+      const worker = Object.hasOwn(i, "worker_id")
+        ? i.worker_id : /Worker '([^']+)'/.exec(i?.summary ?? "")?.[1];
+      if (!worker || !i.remediation || adviceFor.has(worker)) continue;
+      adviceFor.set(worker, { rank: 9, action: i.remediation, on: d.id });
     }
   }
   // alerts: worker -> earliest first_seen among ACTIVE alerts
@@ -396,7 +415,11 @@ export function buildProblems({
       );
       continue;
     }
-    if (d.level === "local-only") {
+    if (d.level === "admission-closed") {
+      problems.push(
+        row("warn", "dev.admission-closed", d.id, dReason(d), { action: "rch status --json", on: d.id }),
+      );
+    } else if (d.level === "local-only") {
       problems.push(
         row("critical", "dev.local-only", d.id, dReason(d), { action: "rch doctor", on: d.id }),
       );
@@ -503,6 +526,7 @@ export function buildProblems({
       );
     }
     for (const b of d.active_records ?? []) {
+      const id = exactBuildId(b.id, true);
       const who = `${b.project ?? "?"} on ${b.worker_id ?? "?"}`;
       const held = b.slots != null ? `${b.slots} slots held` : "slots held";
       if (isHookDead(b)) {
@@ -510,11 +534,11 @@ export function buildProblems({
           row(
             "critical",
             "build.hook_dead",
-            `${d.id}:${b.id ?? b.project ?? "?"}`,
+            `${d.id}:${id ?? b.project ?? "?"}`,
             `${who}: dispatching hook process is gone after ${fmtSecs(b.build_age_secs)}; ${held} until cancelled`,
             {
               since: b.started_at,
-              action: b.id ? `rch cancel ${b.id}` : "rch queue --json",
+              action: id ? `rch cancel ${id}` : "rch queue --json",
               on: d.id,
             },
           ),
@@ -524,9 +548,10 @@ export function buildProblems({
           row(
             "warn",
             "build.stalled",
-            `${d.id}:${b.id ?? b.project ?? "?"}`,
+            `${d.id}:${id ?? b.project ?? "?"}`,
             `${who}: no heartbeat for ${fmtSecs(b.heartbeat_age_secs)}, no progress for ${fmtSecs(b.progress_age_secs)}` +
-              ` (phase ${b.phase ?? "?"}, age ${fmtSecs(b.build_age_secs)}); cancel with: rch cancel ${b.id ?? "<id>"}`,
+              ` (phase ${b.phase ?? "?"}, age ${fmtSecs(b.build_age_secs)}); ` +
+              (id ? `cancel with: rch cancel ${id}` : "inspect rch queue --json for its exact ID"),
             { since: b.started_at, action: "rch queue --json", on: d.id },
           ),
         );

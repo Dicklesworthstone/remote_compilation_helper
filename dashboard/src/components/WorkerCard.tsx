@@ -178,7 +178,7 @@ export function WorkerCard({ w, onOpen, totalFleetSlots, weightedSizing = true }
           }
         />
         <Metric
-          label="disk"
+          label={w.pressure.disk_source === "build" ? "build disk" : "disk"}
           pct={w.diskUsedPct}
           cls={utilClass(w.diskUsedPct)}
           valueText={

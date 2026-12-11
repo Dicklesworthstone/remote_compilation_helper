@@ -44,6 +44,7 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 import { compressPlaintext, decompressPlaintext, SNAPSHOT_COMPRESSION } from "./envelope.mjs";
+import { exactBuildId } from "../src/problems.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -658,10 +659,13 @@ async function fetchApi(base, path, token) {
  * dashboard's dev-machine verdict is the same whichever transport served it.
  */
 export function postureFromDaemonStatus(full) {
+  if (full?.admission?.admission_closed === true) {
+    return ["admission_closed", "Daemon admission is closed; new remote builds are waiting or refused"];
+  }
   const d = full?.daemon ?? {};
   const workers = Array.isArray(full?.workers) ? full.workers : [];
   const admissible = workers.filter(
-    (w) => w?.status === "healthy" && w?.pressure_state !== "critical",
+    (w) => w?.status === "healthy" && w?.pressure_state !== "critical" && !w?.admin_disable,
   ).length;
   const critical = workers.filter((w) => w?.pressure_state === "critical").length;
   const total = num(d.workers_total) ?? 0;
@@ -686,10 +690,10 @@ export function hintsFromIssues(issues) {
   return (Array.isArray(issues) ? issues : [])
     .filter((i) => i && typeof i === "object")
     .map((i) => {
-      const m = /Worker '([^']+)'/.exec(String(i.summary ?? ""));
+      const worker = issueWorkerId(i);
       const sev = String(i.severity ?? "").toLowerCase();
       return {
-        worker_id: m ? m[1] : null,
+        worker_id: worker,
         severity:
           sev === "error" || sev === "critical"
             ? "critical"
@@ -701,6 +705,60 @@ export function hintsFromIssues(issues) {
         reason_code: "daemon_issue",
       };
     });
+}
+
+function issueWorkerId(issue) {
+  // Typed scope wins even when a daemon-wide issue mentions a worker in its
+  // prose. Only older daemons without this field need the legacy fallback.
+  if (Object.hasOwn(issue, "worker_id")) {
+    return typeof issue.worker_id === "string" && issue.worker_id ? issue.worker_id : null;
+  }
+  return /Worker '([^']+)'/.exec(String(issue.summary ?? ""))?.[1] ?? null;
+}
+
+function hintsFromRemediation(view) {
+  const labels = {
+    normal_fail_open: "normal local fallback",
+    self_healing_in_progress: "self-healing in progress",
+    operator_action_required: "operator action required",
+  };
+  return (Array.isArray(view?.bands) ? view.bands : [])
+    .filter((band) => band && labels[band.action_class] && typeof band.headline === "string")
+    .map((band) => ({
+      worker_id: null,
+      severity: band.severity === "critical" ? "critical" : band.severity === "warn" ? "warning" : "info",
+      message: `${band.headline} (${labels[band.action_class]})`,
+      suggested_action: (Array.isArray(band.detail_lines) ? band.detail_lines : [])
+        .filter((line) => typeof line === "string").join("; ") || null,
+      reason_code: band.reason_code ?? `remediation_${band.id}`,
+    }));
+}
+
+function shQuote(value) {
+  return "'" + String(value).replaceAll("'", "'\"'\"'") + "'";
+}
+
+function hintsFromWorkerAdmission(workers) {
+  return workers.flatMap((worker) => {
+    if (worker.admin_disable && typeof worker.admin_disable === "object") {
+      return [{
+        worker_id: worker.id,
+        severity: "warning",
+        message: `Worker ${worker.id} is administratively disabled: ${worker.admin_disable.reason ?? "no reason recorded"}`,
+        suggested_action: `Review the recorded reason; rch workers probe ${shQuote(worker.id)} --verify-disabled <connectivity|cpu-v3|disk> checks a selected condition without enabling the worker`,
+        reason_code: "admin_disabled",
+      }];
+    }
+    return (Array.isArray(worker.source_topology_mismatches) ? worker.source_topology_mismatches : [])
+      .filter((mismatch) => mismatch?.topology && typeof mismatch.detail === "string")
+      .map((mismatch) => ({
+        worker_id: worker.id,
+        severity: "warning",
+        message: `Worker ${worker.id} is excluded for source topology (canonical ${JSON.stringify(mismatch.topology.canonical_root)}, alias ${JSON.stringify(mismatch.topology.alias_root)}): ${mismatch.detail}`,
+        suggested_action: "Choose a compatible worker, or safely correct the reported mapping and run rch workers capabilities --refresh; preserve existing aliases and source directories",
+        reason_code: "source_topology_incompatible",
+      }));
+  });
 }
 
 /**
@@ -914,6 +972,11 @@ export function dispatcherFromProbe(host, probe) {
   const workers = statusWorkers.map((w) => {
     const c = capsById.get(w.id) ?? {};
     const cfg = cfgById.get(w.id) ?? {};
+    // Match rchd's capacity_disk(): use the build sample as one pair, never
+    // pair its free space with a different filesystem's total. Legacy pressure
+    // telemetry names the tightest mount, which is not necessarily /tmp.
+    const buildFree = num(w.pressure_build_disk_free_gb);
+    const buildDisk = buildFree !== null;
     return {
       id: w.id,
       host: w.host ?? null,
@@ -947,8 +1010,11 @@ export function dispatcherFromProbe(host, probe) {
         // telemetry vs reclaim disk).
         confidence: w.pressure_confidence ?? null,
         policy_rule: w.pressure_policy_rule ?? null,
-        disk_free_gb: num(w.pressure_disk_free_gb),
-        disk_total_gb: num(w.pressure_disk_total_gb),
+        disk_source: buildDisk ? "build" : "tightest",
+        disk_free_gb: buildDisk ? buildFree : num(w.pressure_disk_free_gb),
+        disk_total_gb: buildDisk ? num(w.pressure_build_disk_total_gb) : num(w.pressure_disk_total_gb),
+        tightest_disk_free_gb: num(w.pressure_disk_free_gb),
+        tightest_disk_total_gb: num(w.pressure_disk_total_gb),
         disk_io_util_pct: num(w.pressure_disk_io_util_pct),
         memory_pressure: num(w.pressure_memory_pressure),
         telemetry_age_secs: num(w.pressure_telemetry_age_secs),
@@ -968,6 +1034,8 @@ export function dispatcherFromProbe(host, probe) {
         go_version: c.go_version ?? null,
         zig_version: c.zig_version ?? null,
         projects_root_ok: c.projects_root_ok ?? null,
+        tmp_disk_free_gb: num(c.tmp_disk_free_gb),
+        tmp_disk_total_gb: num(c.tmp_disk_total_gb),
       },
       tags: Array.isArray(cfg.tags) ? cfg.tags : [],
       priority: num(cfg.priority),
@@ -998,7 +1066,19 @@ export function dispatcherFromProbe(host, probe) {
   // with many warnings could cut every critical hint.
   const HINT_RANK = { critical: 0, error: 0, warning: 1, warn: 1, info: 2 };
   const hintRank = (h) => HINT_RANK[String(h?.severity ?? "").toLowerCase()] ?? 3;
-  const hints = [...(status?.remediation_hints ?? [])]
+  const seenHints = new Set();
+  const hints = [
+    ...(Array.isArray(status?.remediation_hints) ? status.remediation_hints : []),
+    ...hintsFromWorkerAdmission(statusWorkers),
+    ...hintsFromRemediation(status?.daemon?.remediation),
+  ]
+    .filter((hint) => {
+      if (!hint || typeof hint !== "object") return false;
+      const key = JSON.stringify([hint.worker_id ?? null, hint.reason_code ?? null, hint.message ?? null]);
+      if (seenHints.has(key)) return false;
+      seenHints.add(key);
+      return true;
+    })
     .sort((a, b) => hintRank(a) - hintRank(b))
     .slice(0, 12)
     .map((h) => [
@@ -1024,11 +1104,12 @@ export function dispatcherFromProbe(host, probe) {
   ]);
 
   // `daemon.issues[]`: the daemon's own diagnosis WITH the command it wants run
-  // (`remediation`). Tuples: [severity, summary, remediation]
+  // (`remediation`). The fourth slot preserves typed worker scope.
   const issues = objs(status?.daemon?.issues, 20).map((i) => [
     i.severity ?? null,
     str(i.summary, 200),
     str(i.remediation, 200),
+    issueWorkerId(i),
   ]);
 
   // Active builds with the daemon's stall detectors. A count alone hid every
@@ -1037,7 +1118,7 @@ export function dispatcherFromProbe(host, probe) {
   //    progress_age_secs, phase, hook_alive, heartbeat_stale, progress_stale,
   //    confidence, slots, build_age_secs]
   const active = objs(status?.daemon?.active_builds, 40).map((b) => [
-    b.id != null ? String(b.id) : null,
+    b.id_text != null ? exactBuildId(b.id_text, true) : exactBuildId(b.id),
     b.project_id ?? null,
     b.worker_id ?? null,
     str(b.command, 120),
@@ -1057,11 +1138,7 @@ export function dispatcherFromProbe(host, probe) {
   const queued = objs(status?.daemon?.queued_builds, 40).map((q) => [
     // Queue IDs use the upper u64 namespace. Preserve the daemon's decimal
     // string; an older server's rounded JSON number is not a usable cancel ID.
-    typeof q.id_text === "string" && /^[0-9]+$/.test(q.id_text)
-      ? q.id_text
-      : Number.isSafeInteger(q.id)
-        ? String(q.id)
-        : null,
+    q.id_text != null ? exactBuildId(q.id_text, true) : exactBuildId(q.id),
     q.project_id ?? null,
     str(q.command, 120),
     num(q.position),
@@ -1172,8 +1249,10 @@ export function dispatcherFromProbe(host, probe) {
     /** True when `workers list` failed, so tags/priority are missing rather than genuinely unset. */
     config_degraded: configDegraded,
     // The headline dev-machine question: can this box offload at all?
-    posture: status?.posture ?? null,
-    posture_description: status?.posture_description ?? null,
+    posture: status?.daemon?.admission?.admission_closed === true
+      ? "admission_closed" : status?.posture ?? null,
+    posture_description: status?.daemon?.admission?.admission_closed === true
+      ? postureFromDaemonStatus(status.daemon)[1] : status?.posture_description ?? null,
     daemon: d
       ? {
           version: d.version ?? null,
@@ -1238,6 +1317,9 @@ export function dispatcherFromProbe(host, probe) {
     issues,
     /** Active builds WITH stall detectors — see `active` above. `active_builds` stays as the count. */
     active,
+    // Older collectors String()-converted already-rounded JSON numbers.
+    // Readers require this marker before making a large active ID actionable.
+    active_ids_exact: true,
     queued,
     convergence,
     /** Dev-machine self-checks: null = probe did not answer, never "fine". */
@@ -1321,8 +1403,20 @@ export function mergeWorkers(dispatchers) {
       if ((w.recovery_in_secs ?? -1) > (prev.recovery_in_secs ?? -1))
         prev.recovery_in_secs = w.recovery_in_secs;
       if ((prev.tags?.length ?? 0) === 0 && w.tags?.length) prev.tags = [...w.tags];
-      for (const k of Object.keys(w.caps))
+      for (const k of Object.keys(w.caps)) {
+        if (k === "tmp_disk_free_gb" || k === "tmp_disk_total_gb") continue;
         if (prev.caps[k] == null && w.caps[k] != null) prev.caps[k] = w.caps[k];
+      }
+      // Keep /tmp's numerator and denominator from one capability probe.
+      // Prefer a complete pair over a partial one, without splicing observers.
+      const previousTmpMissing = prev.caps.tmp_disk_free_gb == null && prev.caps.tmp_disk_total_gb == null;
+      const previousTmpPartial = prev.caps.tmp_disk_free_gb == null || prev.caps.tmp_disk_total_gb == null;
+      const incomingTmpComplete = w.caps.tmp_disk_free_gb != null && w.caps.tmp_disk_total_gb != null;
+      const incomingTmpKnown = w.caps.tmp_disk_free_gb != null || w.caps.tmp_disk_total_gb != null;
+      if (incomingTmpKnown && (previousTmpMissing || (previousTmpPartial && incomingTmpComplete))) {
+        prev.caps.tmp_disk_free_gb = w.caps.tmp_disk_free_gb ?? null;
+        prev.caps.tmp_disk_total_gb = w.caps.tmp_disk_total_gb ?? null;
+      }
 
       // Take the pressure block WHOLE from the freshest observer. Merging it
       // field by field could pair disk_free_gb from one dispatcher with
