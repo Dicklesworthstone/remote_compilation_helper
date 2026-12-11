@@ -635,6 +635,37 @@ rch_group_state; [ "$?" = 2 ] || exit 7
                                     text=True, timeout=10)
             self.assertEqual(result.returncode, 0, shell + result.stderr)
 
+    def test_unclassified_state_is_a_valid_row_and_live_in_group(self):
+        # Darwin ps prints "?Es" for a shell stuck exiting. One such unrelated
+        # row on a worker made every census unknown, so no cleanup proof and
+        # no recovery probe could pass there until the row was accepted.
+        script = CORE + r'''
+uname() { printf 'Darwin\n'; }
+rch_control_capture() { printf '%s\n' "$snapshot"; }
+rch_pgid=2147483647
+base="0 0 R
+$$ $$ S"
+snapshot="$base
+61673 61673 ?Es"
+rch_group_state; [ "$?" = 0 ] || exit 1
+snapshot="$base
+61673 61673 ?"
+rch_group_state; [ "$?" = 0 ] || exit 2
+snapshot="$base
+432 2147483647 ?E"
+rch_group_state; [ "$?" = 1 ] || exit 3
+snapshot="$base
+61673 61673 #Es"
+rch_group_state; [ "$?" = 2 ] || exit 4
+snapshot="$base
+61673 61673 ??"
+rch_group_state; [ "$?" = 2 ] || exit 5
+'''
+        for shell in ("/bin/sh", "/bin/bash"):
+            result = subprocess.run([shell, "-c", script], capture_output=True,
+                                    text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, shell + result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
