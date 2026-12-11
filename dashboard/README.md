@@ -370,6 +370,7 @@ fix, are served by `?view=help`:
 | `dev.hook_missing` | critical / warn | Claude Code's PreToolUse hook is not installed. Critical when no working cargo shim is on the box either (nothing is intercepted); warn when the shim still covers cargo (bun/gcc/make/nix builds from agents run locally) |
 | `dev.unmanaged_local_builds` | critical | compiler processes running **right now** with no rch ancestor (`rch shim status`). Linux dev machines only — rch's detector reads `/proc`, so a macOS box always reports 0 |
 | `dev.local-only` / `dev.unreachable` | critical | posture local, or the collector could not get `rch status` (the detail says whether ssh, rch or rchd failed) |
+| `dev.admission-closed` | warn | the daemon holds new remote builds during maintenance, committed shutdown, or an ownership fault; inspect `rch daemon admission status --json` on that dev machine |
 | `dev.doctor_failed` / `dev.doctor_warnings` | critical / warn | `rch doctor` findings on the dev machine, with `rch doctor --fix` when fixable |
 | `dev.shim_missing` / `dev.shim_stale` | warn | cargo shim absent, out of date, or shadowed on PATH |
 | `dev.daemon_version_skew` | warn | this box runs a different rch than the fleet |
@@ -401,7 +402,7 @@ Per box running `rch`:
 
 | Field | Meaning |
 |---|---|
-| `offloading` / `idle` / `degraded` / `local-only` / `unreachable` | derived posture |
+| `offloading` / `idle` / `admission-closed` / `degraded` / `local-only` / `unreachable` | derived posture |
 | offload bar | recent builds that went remote vs local |
 | slots | free / total across the pool *as this machine sees it* |
 | daemon | `rchd` version, uptime, healthy worker count |
@@ -409,6 +410,9 @@ Per box running `rch`:
 | recent builds | each build's local-vs-remote outcome, worker, duration |
 
 `local-only` is the alarm: builds are running on the dev box instead of the pool.
+`admission-closed` means new remote builds are waiting or refused, regardless of
+free worker capacity or earlier successful offloads. It does not imply local
+fallback; the admission status command identifies the actual barrier.
 
 ### Workers
 
@@ -416,7 +420,7 @@ Per box running `rch`:
 |---|---|
 | slots | **derated** used / total, per `rch status` |
 | cpu | 1-minute load against core count |
-| disk | free space and used percentage |
+| disk | build-filesystem free space and used percentage when reported; otherwise the tightest mount, with the independent `/tmp` sample shown separately in the worker details |
 | SpeedScore | `rch`'s own worker ranking |
 | pressure | state + reason code (disk ratio, disk IO, memory) |
 | circuit | breaker state, consecutive failures, probe history strip |

@@ -294,6 +294,10 @@ const devCases = [
   ["posture degraded", d({ posture: "degraded", posture_description: "partial" })],
   ["posture local_only", d({ posture: "local_only", posture_description: "no workers" })],
   ["posture admission_closed", d({ posture: "admission_closed", posture_description: "new remote builds are waiting or refused" })],
+  ["admission closure without a description", d({ posture: "admission_closed", posture_description: null })],
+  ["admission closure overrides local history", d({ posture: "admission_closed", builds: [bt({ location: "Local" })] })],
+  ["unreachable overrides cached admission closure", d({ reachable: false, posture: "admission_closed" })],
+  ["legacy snapshot without posture", d({ posture: null, posture_description: null })],
   [
     "idle (no builds)",
     d({

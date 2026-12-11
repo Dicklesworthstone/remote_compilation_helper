@@ -1072,6 +1072,12 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
       ...status({}, [w("healthy")]), admission: { admission_closed: false },
     })[0] === "remote_ready",
   );
+  for (const admission of [undefined, null, {}]) {
+    chk(
+      `older admission data preserves worker readiness (${JSON.stringify(admission)})`,
+      postureFromDaemonStatus({ ...status({}, [w("healthy")]), admission })[0] === "remote_ready",
+    );
+  }
 
   // Hints from issues.
   const hints = hintsFromIssues([
@@ -1351,6 +1357,44 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
     "the same collector corrects old CLI posture from authoritative daemon admission",
     dispatcherFromProbe("ssh-dev", oldCliSections).posture === "admission_closed",
   );
+  for (const [cause, admission] of [
+    ["maintenance drain", { admission_closed: true, maintenance_owner: { purpose: "restart" } }],
+    ["ownership fence", { admission_closed: true, ownership_failed: true, ownership_error: "disk full" }],
+    ["committed shutdown", { admission_closed: true, shutdown_committed: true }],
+  ]) {
+    const full = { ...FULL, admission };
+    const probe = sectionsFromApi({ ...api, status: ok(full) }, self);
+    const viaHttp = dispatcherFromProbe("hz3-dev", probe);
+    probe.sections.set("s", {
+      rc: 0,
+      text: JSON.stringify({ success: true, data: { posture: "remote_ready", daemon: full } }),
+    });
+    const viaSsh = dispatcherFromProbe("hz3-dev", probe);
+    chk(
+      `${cause} closes HTTP and older SSH clients despite free capacity and remote history`,
+      viaHttp.posture === "admission_closed" && viaSsh.posture === viaHttp.posture &&
+        viaSsh.posture_description === viaHttp.posture_description &&
+        viaHttp.daemon.slots_available === 8 && viaHttp.build_stats.remote === 1 &&
+        computeTotals(viaHttp.workers, [viaHttp]).dispatchers_remote_ready === 0,
+    );
+  }
+  for (const [name, buildDisk, free, total, source] of [
+    ["zero build free space", { pressure_build_disk_free_gb: 0, pressure_build_disk_total_gb: 900 }, 0, 900, "build"],
+    ["total-only build sample", { pressure_build_disk_total_gb: 900 }, 2, 16, "tightest"],
+  ]) {
+    const mapped = dispatcherFromProbe("hz3-dev", sectionsFromApi({
+      ...api,
+      status: ok({ ...FULL, workers: [{
+        ...FULL.workers[0], pressure_disk_free_gb: 2, pressure_disk_total_gb: 16, ...buildDisk,
+      }] }),
+    }, self));
+    chk(
+      `${name} matches the daemon capacity_disk policy`,
+      mapped.workers[0].pressure.disk_free_gb === free &&
+        mapped.workers[0].pressure.disk_total_gb === total &&
+        mapped.workers[0].pressure.disk_source === source,
+    );
+  }
   chk(
     "the API path's hints come from the daemon's issues",
     viaApi.hints.length === 1 &&
