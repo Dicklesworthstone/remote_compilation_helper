@@ -4889,7 +4889,7 @@ fn gc_deadline(seconds: u64) -> Result<tokio::time::Instant> {
 }
 
 /// Registry paths expand discovery only. Validate the entire response and the
-/// resulting command size before exposing any supplemental root to a caller.
+/// resulting scan scope before exposing any supplemental root to a caller.
 fn merge_worker_gc_roots(
     roots: &mut rch_common::gc_roots::GcRootSet,
     stdout: &str,
@@ -4950,10 +4950,13 @@ fn print_gc_root_discovery_warning(report: &serde_json::Value) {
 }
 
 /// POSIX roots share one traversal, temp scan and liveness snapshot. Windows
-/// keeps independent read-only root results and scans worker temp once.
+/// keeps independent read-only root results and scans worker temp once. An
+/// applied POSIX collection funds scratch through its recovery registry while
+/// keeping the complete root list outside the reserve's process arguments.
 fn gc_scan_commands(
     bases: &[String],
     windows: bool,
+    recovery_registry: Option<&str>,
 ) -> Vec<(String, std::result::Result<String, String>)> {
     use rch_common::stale_target_reap as reap;
 
@@ -4966,7 +4969,12 @@ fn gc_scan_commands(
             } else {
                 "worker roots".to_string()
             },
-            reap::enumerate_targets_command_for_roots(bases),
+            match recovery_registry {
+                Some(registry) => {
+                    reap::enumerate_targets_command_for_roots_with_reserve(bases, registry)
+                }
+                None => reap::enumerate_targets_command_for_roots(bases),
+            },
         )]
     }
 }
@@ -5027,13 +5035,17 @@ fn gc_ssh_command(
     worker: &rch_common::WorkerConfig,
     remote_command: &str,
 ) -> (tokio::process::Command, Option<String>) {
-    // Preserve the POSIX shell invocation, but keep its contents out of a
-    // Windows OpenSSH login shell. cmd.exe must see only the fixed stdin
-    // reader; the shared SSH builder quotes the complete script in its input.
-    let shell = rch_common::ssh::remote_shell_command(
-        worker,
-        &format!("sh -c {}", shell_escape::escape(remote_command.into())),
-    );
+    // Prepare the raw program first: a large root inventory must stay in the
+    // shared stdin/eval transport instead of becoming an inner sh -c argument.
+    // Streamed commands already enter a POSIX shell, including on Windows.
+    // Keep the explicit POSIX shell for a small, inline login-shell command.
+    let mut shell = rch_common::ssh::remote_shell_command(worker, remote_command);
+    if shell.stdin_script.is_none() {
+        shell = rch_common::ssh::remote_shell_command(
+            worker,
+            &format!("sh -c {}", shell_escape::escape(remote_command.into())),
+        );
+    }
     let mut command = tokio::process::Command::new("ssh");
     command.env("LC_ALL", "C").env("LANG", "C");
     command.args([
@@ -5380,13 +5392,12 @@ async fn handle_gc(
         // yields dirs whose paths never start with the configured string, and
         // every one of them would otherwise be filed under the wrong root.
         let mut attribution: Vec<(String, String)> = Vec::new();
-        for (base, command) in gc_scan_commands(&bases, windows) {
+        for (base, command) in gc_scan_commands(
+            &bases,
+            windows,
+            apply.then_some(reap::SOURCE_CLAIM_REGISTRY),
+        ) {
             let command = match command {
-                Ok(command) if apply && !windows => {
-                    // A full temp filesystem must not block the discovery
-                    // phase of an explicitly requested collection.
-                    reap::with_gc_recovery_reserve(reap::SOURCE_CLAIM_REGISTRY, &command)
-                }
                 Ok(command) => command,
                 Err(error) => return serde_json::json!({
                     "id": worker.id.as_str(), "ok": false, "phase": "roots",
@@ -6156,7 +6167,7 @@ where
         });
         return scan;
     }
-    for (base, command) in gc_scan_commands(bases, windows) {
+    for (base, command) in gc_scan_commands(bases, windows, None) {
         let result = match command {
             Ok(command) => {
                 let (result, remaining) = execute(command, deadline, output_budget).await;
@@ -7924,17 +7935,28 @@ mod tests {
             assert!(merge_worker_gc_roots(&mut roots, invalid).is_err());
             assert_eq!(roots.scan_bases(), accepted);
         }
-        // A valid wire inventory can still exceed the SSH argument budget.
-        // Reject the complete extension instead of silently dropping roots.
-        let oversized: Vec<_> = (0..80)
+        // Complete bounded inventories are streamed, so the former 32 KiB
+        // argv budget must not discard their recorded off-root coverage.
+        let large: Vec<_> = (0..80)
             .map(|index| format!("/private/tmp/claude-{index}/{}", "x".repeat(512)))
             .collect();
+        let inventory = serde_json::json!({
+            "schema_version": 1, "roots": large,
+        })
+        .to_string();
+        assert!(inventory.len() > 32 * 1024);
+        assert_eq!(merge_worker_gc_roots(&mut roots, &inventory).unwrap(), 80);
+        let mut expected = accepted;
+        expected.extend(large);
+        assert_eq!(roots.scan_bases(), expected);
+
         let oversized = serde_json::json!({
-            "schema_version": 1, "roots": oversized,
+            "schema_version": 1,
+            "roots": vec!["/private/tmp/extra"; rch_common::gc_roots::SOURCE_CLAIM_ROOTS_MAX_ROOTS + 1],
         })
         .to_string();
         assert!(merge_worker_gc_roots(&mut roots, &oversized).is_err());
-        assert_eq!(roots.scan_bases(), accepted);
+        assert_eq!(roots.scan_bases(), expected);
     }
 
     /// Controlled transport proves batching and report attribution without
@@ -8309,6 +8331,58 @@ mod tests {
             assert_eq!(observed.exit_code, expected.status.code().unwrap());
             assert_eq!(observed.stdout.as_bytes(), expected.stdout);
             assert_eq!(observed.stderr.as_bytes(), expected.stderr);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gc_large_shell_payload_avoids_nested_exec_arguments() {
+        // Exercise this caller as well as the shared SSH builder: streaming
+        // an outer eval is insufficient if the caller embeds a large sh -c.
+        const ALPHABET: &[u8] =
+            b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_'$;\\ ";
+        let mut random = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut value = String::with_capacity(192 * 1024);
+        for _ in 0..192 * 1024 {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            value.push(char::from(ALPHABET[random as usize % ALPHABET.len()]));
+        }
+        let script = format!(
+            "value={}; printf '%s\\n' \"$value\"; \
+             cat; read missing || printf 'stdin-closed\\n'; \
+             test \"$#\" -eq 0 || exit 99; \
+             printf 'gc-stderr\\n' >&2; exit 37",
+            shell_escape::escape(value.as_str().into()),
+        );
+        assert!(script.len() > 128 * 1024);
+        for worker in [
+            rch_common::WorkerConfig::default(),
+            rch_common::WorkerConfig {
+                tags: vec![rch_common::types::os_tag("Windows")],
+                ..Default::default()
+            },
+        ] {
+            let (ssh, input) = gc_ssh_command(&worker, &script);
+            let args: Vec<_> = ssh.as_std().get_args().collect();
+            assert_eq!(args.last().unwrap(), &std::ffi::OsStr::new("sh -s"));
+            assert!(args.iter().all(|arg| arg.len() < 16 * 1024));
+            let input = input.expect("large GC programs must travel on stdin");
+            assert!(input.starts_with("eval "));
+            let mut reader = tokio::process::Command::new("sh");
+            reader.arg("-s");
+            let observed = run_gc_process(
+                reader,
+                Some(&input),
+                gc_deadline(15).unwrap(),
+                GC_OUTPUT_LIMIT,
+            )
+            .await
+            .unwrap();
+            assert_eq!(observed.exit_code, 37, "{}", observed.stderr);
+            assert_eq!(observed.stdout, format!("{value}\nstdin-closed\n"));
+            assert_eq!(observed.stderr, "gc-stderr\n");
         }
     }
 

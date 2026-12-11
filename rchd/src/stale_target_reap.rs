@@ -161,13 +161,17 @@ fn sweep_timeout(interval_mins: u64) -> Duration {
 /// Run the sweep at idle CPU and IO priority so a slow scan yields to the
 /// builds it shares the disk with. `ionice` is Linux-only; fall back to `nice`.
 fn deprioritized(cmd: &str) -> String {
-    let quoted = shell_single_quote(cmd);
-    // Embed the safety wrapper once to preserve shell argument headroom as
-    // discovered roots grow. Select the priority argv before invoking it.
+    // The priority tools must not put the sweep back in a `sh -c` argument:
+    // recorded-root inventories can exceed an endpoint's exec limit. printf
+    // is a shell builtin, so the complete quoted program stays off process
+    // argv. The receiving shell parses one complete eval operand before any
+    // transaction runs, and the transaction receives the usual null stdin.
+    let script = format!("eval {} </dev/null\n", shell_single_quote(cmd));
     format!(
         "set -- nice -n 19; \
          if command -v ionice >/dev/null 2>&1; then set -- \"$@\" ionice -c3; fi; \
-         \"$@\" sh -c {quoted}"
+         printf '%s' {} | \"$@\" sh -s",
+        shell_single_quote(&script),
     )
 }
 
@@ -456,10 +460,9 @@ impl StaleTargetReaper {
                 (configured_command, configured_bases.len())
             }
         };
-        let command = stale_target_reap::with_gc_recovery_reserve(
-            stale_target_reap::SOURCE_CLAIM_REGISTRY,
-            &command,
-        );
+        // The multi-root builder already holds the recovery reserve and feeds
+        // its complete root list over stdin. Re-wrapping it would put that
+        // list back inside a potentially oversized worker payload argument.
         debug!(
             worker = %worker_id,
             idle_minutes,
@@ -549,20 +552,115 @@ mod tests {
         assert!(deprioritized(cmd).contains("nice -n 19"));
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn deprioritized_large_sweep_preserves_output_stdin_and_exit_status() {
+        use std::process::Stdio;
+
+        // Unlike a repeated comment, distinct pseudo-random bytes exercise a
+        // payload whose size cannot disappear behind a compression shortcut.
+        const ALPHABET: &[u8] =
+            b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_'$;\\ ";
+        let mut random = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut value = String::with_capacity(192 * 1024);
+        for _ in 0..192 * 1024 {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            value.push(char::from(ALPHABET[random as usize % ALPHABET.len()]));
+        }
+        let command = format!(
+            "printf 'BEGIN\\n'; value={}; printf '%s\\n' \"$value\"; \
+             cat; read value || printf 'EMPTY\\n'; \
+             test \"$#\" -eq 0 || exit 99; \
+             printf 'END\\n'; printf 'sweep-stderr\\n' >&2; exit 37",
+            shell_single_quote(&value),
+        );
+        let sweep = deprioritized(&command);
+        assert!(sweep.len() > 128 * 1024);
+        let prepared =
+            rch_common::ssh::remote_shell_command(&rch_common::WorkerConfig::default(), &sweep);
+        assert_eq!(prepared.command, "sh -s");
+        let script = prepared.stdin_script.unwrap();
+        let mut child = tokio::process::Command::new("sh")
+            .arg("-s")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let (written, output) = tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(
+                rch_common::ssh::write_ssh_command_stdin(stdin, &script),
+                child.wait_with_output(),
+            )
+        })
+        .await
+        .expect("large priority-wrapped sweep must finish");
+        written.unwrap();
+        let output = output.unwrap();
+        assert_eq!(output.status.code(), Some(37), "{output:?}");
+        assert_eq!(
+            output.stdout,
+            format!("BEGIN\n{value}\nEMPTY\nEND\n").as_bytes()
+        );
+        assert_eq!(output.stderr, b"sweep-stderr\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn deprioritized_truncated_sweep_never_starts_the_transaction() {
+        use std::process::Stdio;
+
+        let command = format!(
+            "printf 'UNSAFE-PREFIX\\n'; #delivery-boundary{}\nprintf 'complete\\n'",
+            "x".repeat(192 * 1024),
+        );
+        // Feed the priority wrapper directly: even without SSH's outer atomic
+        // eval envelope, an incomplete printf operand cannot launch a prefix.
+        let sweep = deprioritized(&command);
+        let split = sweep.find("#delivery-boundary").unwrap();
+        let mut child = tokio::process::Command::new("sh")
+            .arg("-s")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let (written, output) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                rch_common::ssh::write_ssh_command_stdin(stdin, &sweep[..split]),
+                child.wait_with_output(),
+            )
+        })
+        .await
+        .expect("truncated priority wrapper must terminate");
+        written.unwrap();
+        let output = output.unwrap();
+        assert!(!output.status.success());
+        assert!(
+            output.stdout.is_empty(),
+            "a prefix must never execute: {output:?}"
+        );
+    }
+
     #[test]
-    fn deprioritized_combined_sweep_fits_one_shell_argument_at_root_budget() {
-        // 256 * (125 path bytes + 3 quote/separator bytes) fills the complete
-        // 32 KiB root budget. Include every sweep policy and the recovery
-        // reserve so this checks the actual dispatch payload, not a toy body.
+    fn deprioritized_combined_sweep_streams_the_complete_recorded_root_inventory() {
+        // Include every sweep policy and the reserve-wrapped builder so this
+        // checks the actual dispatch payload at the incident's 550-root scale.
         // Distinct high-entropy safe names keep the reserve's zlib transport
         // from hiding growth behind a repeated compressible path prefix.
         const ALPHABET: &[u8; 64] =
             b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-";
         let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-        let bases = (0..256)
+        let bases = (0..550)
             .map(|index| {
-                let mut name = String::with_capacity(115);
-                for _ in 0..115 {
+                let mut name = String::with_capacity(250);
+                for _ in 0..250 {
                     state ^= state << 13;
                     state ^= state >> 7;
                     state ^= state << 17;
@@ -571,10 +669,7 @@ mod tests {
                 format!("/data/{name}/{index:03}")
             })
             .collect::<Vec<_>>();
-        assert_eq!(
-            bases.iter().map(|base| base.len() + 3).sum::<usize>(),
-            32 * 1024
-        );
+        assert!(bases.iter().map(String::len).sum::<usize>() > 128 * 1024);
         let sweep = stale_target_reap::worker_sweep_command_for_roots_under_pressure(
             &bases,
             720,
@@ -583,16 +678,18 @@ mod tests {
             150,
         )
         .unwrap();
-        let reserved = stale_target_reap::with_gc_recovery_reserve(
-            stale_target_reap::SOURCE_CLAIM_REGISTRY,
-            &sweep,
-        );
-        let command = deprioritized(&reserved);
-        assert!(
-            command.len() < 128 * 1024,
-            "combined dispatch exceeds the Linux per-argument limit: {} bytes",
-            command.len()
-        );
+        let command = deprioritized(&sweep);
+        let prepared =
+            rch_common::ssh::remote_shell_command(&rch_common::WorkerConfig::default(), &command);
+        assert_eq!(prepared.command, "sh -s");
+        let script = prepared.stdin_script.unwrap();
+        assert!(script.len() > 128 * 1024);
+        for base in bases {
+            assert!(
+                script.contains(&base),
+                "the full inventory must reach the worker"
+            );
+        }
     }
 
     /// The production sweep bound to an empty registry under the fixture.
@@ -1197,9 +1294,9 @@ mod tests {
             0,
         )
         .unwrap();
-        assert!(
-            command.contains("for base in /data/projects /mnt/pools '/mnt/Build Disk/rch'; do")
-        );
+        assert!(command.contains(
+            "printf '%s\\n' /data/projects /mnt/pools '/mnt/Build Disk/rch' RCH_GC_ROOTS_COMPLETE | "
+        ));
         // A staging base that is still unsafe fails the worker's whole scan,
         // before any SSH, and names the worker's own root as the cause.
         for unsafe_base in ["/mnt/../rch", "/mnt/line\nbreak/rch"] {
@@ -1376,7 +1473,7 @@ mod tests {
     }
 
     #[test]
-    fn source_inventory_command_bound_refuses_all_supplemental_roots_together() {
+    fn source_inventory_streams_all_roots_beyond_the_old_command_budget() {
         let configured = StaleTargetReaper::new(
             WorkerPool::new(),
             StaleTargetReapConfig {
@@ -1409,8 +1506,8 @@ mod tests {
             )
         };
         assert!(
-            build(&combined).is_err(),
-            "a valid inventory can exceed the smaller SSH command budget; never truncate it"
+            build(&combined).is_ok(),
+            "a complete bounded inventory travels outside the reserve's argv payload"
         );
         assert!(
             build(&configured).is_ok(),

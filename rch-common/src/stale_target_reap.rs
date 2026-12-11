@@ -1016,17 +1016,56 @@ __gc_walk() {
 /// The tree is walked once for all of them (bd-2bsz0): a depth-8 walk of a
 /// worker's mirror root took 350-440 s with a cold dentry cache, and the
 /// sweep used to repeat it in every pass.
-fn candidate_discovery_preamble(bases: &[&str], on_guard_exit: &str, names: &[&str]) -> String {
+enum DiscoveryRoots<'a> {
+    Inline(&'a [&'a str]),
+    Stdin { count: usize },
+}
+
+// A root is absolute, so this record cannot be confused with a root. Its
+// count is bound into the small reserve payload, outside the input stream.
+const DISCOVERY_ROOTS_COMPLETE: &str = "RCH_GC_ROOTS_COMPLETE";
+
+fn candidate_discovery_preamble(
+    roots: DiscoveryRoots<'_>,
+    on_guard_exit: &str,
+    names: &[&str],
+) -> String {
     // Resolve the worker temp base exactly as cache creation does. One process
     // census, temp-root walk and dedup serve the whole request; a missing root
     // must not hide the remaining registered aliases.
     let tmp_base_prelude = crate::gc_roots::remote_cargo_home_base_prelude();
     let tmp_base_var = crate::gc_roots::RCH_CARGO_HOME_BASE_VAR;
-    let bases = bases
-        .iter()
-        .map(|base| shell_escape::escape((*base).into()).into_owned())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let (root_input, root_loop, root_end) = match roots {
+        DiscoveryRoots::Inline(bases) => {
+            let bases = bases
+                .iter()
+                .map(|base| shell_escape::escape((*base).into()).into_owned())
+                .collect::<Vec<_>>()
+                .join(" ");
+            (
+                String::new(),
+                format!("for base in {bases}; do "),
+                "done; ".to_owned(),
+            )
+        }
+        DiscoveryRoots::Stdin { count } => (
+            format!(
+                "__gc_requested=$(rch_gc_mktemp) || __gc_discovery_failed; \
+                 cat > \"$__gc_requested\" || __gc_discovery_failed; \
+                 awk -v expected={count} '\
+                   NR <= expected {{ if (substr($0, 1, 1) != \"/\") exit 1; next; }} \
+                   NR == expected + 1 && $0 == \"{DISCOVERY_ROOTS_COMPLETE}\" {{ complete = 1; next; }} \
+                   {{ exit 1; }} \
+                   END {{ if (NR != expected + 1 || !complete) exit 1; }}' \
+                   \"$__gc_requested\" || __gc_discovery_failed; "
+            ),
+            format!(
+                "while IFS= read -r base; do \
+                 [ \"$base\" != {DISCOVERY_ROOTS_COMPLETE} ] || break; "
+            ),
+            "done < \"$__gc_requested\"; rm -f -- \"$__gc_requested\"; ".to_owned(),
+        ),
+    };
     format!(
         "set -u; \
          __lf='\n'; __cr=$(printf '\\r'); \
@@ -1045,14 +1084,17 @@ fn candidate_discovery_preamble(bases: &[&str], on_guard_exit: &str, names: &[&s
          {gates}\
          __all=$(rch_gc_mktemp) || {{ {cleanup}{on_guard_exit}exit 0; }}; \
          __gc_roots=$(rch_gc_mktemp) || {{ rm -f \"$__all\"; {cleanup}{on_guard_exit}exit 0; }}; \
+         __gc_requested=\"\"; \
          __gc_discovery_failed() {{ \
            printf 'RCH_GC_DISCOVERY_INCOMPLETE\\n' >&2; \
+           [ -z \"$__gc_requested\" ] || rm -f -- \"$__gc_requested\"; \
            rm -f \"$__all\" \"$__gc_roots\"; {cleanup}exit 1; \
          }}; \
          {DISCOVERY_PATH_RECORDS}\
          {DISCOVERY_WALK}\
+         {root_input}\
          __gc_select_root=\"\"; \
-         for base in {bases}; do \
+         {root_loop}\
            printf 'RCH_GC_ROOT base %s\\n' \"$base\"; \
            if [ ! -d \"$base\" ]; then printf 'RCH_GC_ROOT_SKIPPED %s missing\\n' \"$base\"; continue; fi; \
            __rt=$(cd \"$base\" 2>/dev/null && pwd -P && printf '.') || {{ printf 'RCH_GC_ROOT_SKIPPED %s unresolvable\\n' \"$base\"; continue; }}; \
@@ -1071,7 +1113,7 @@ fn candidate_discovery_preamble(bases: &[&str], on_guard_exit: &str, names: &[&s
            printf '%s\\n' \"$__rt\" >> \"$__gc_roots\" || __gc_discovery_failed; \
            if ! __gc_walk \"$__rt\" 8 {name_alternatives} >> \"$__all\"; \
            then __gc_discovery_failed; fi; \
-         done; \
+         {root_end}\
          printf 'RCH_GC_ROOT tmp %s\\n' \"$__tmpscan\"; \
          if [ -n \"$__tmpscan\" ]; then \
            if ! __gc_walk \"$__tmpscan\" 1 -name \"rch_target_*\" >> \"$__all\"; \
@@ -1090,25 +1132,21 @@ fn candidate_discovery_preamble(bases: &[&str], on_guard_exit: &str, names: &[&s
     )
 }
 
-// Bound the aggregate before quoting as well as each path. A large worker
-// inventory must never become an unlaunchable SSH command or be truncated.
+// Bound the number of roots and validate every complete path before building
+// either script. Together with is_safe_gc_base's 4096-byte path limit this
+// bounds allocation, including shell quoting. Do not impose an argv budget:
+// SshClient streams large programs through remote_shell_command's `sh -s`
+// transport, without putting their source back in a `sh -c` argument. The
+// former 32 KiB limit discarded valid recorded-root inventories (bd-a7lp5).
 const MAX_DISCOVERY_ROOTS: usize = 1024;
-const MAX_DISCOVERY_ROOT_BYTES: usize = 32 * 1024;
 
 fn validate_discovery_roots(bases: &[String]) -> Result<Vec<&str>, String> {
     if bases.is_empty() || bases.len() > MAX_DISCOVERY_ROOTS {
         return Err("GC requires between 1 and 1024 scan roots".to_string());
     }
-    let mut bytes = 0usize;
     for base in bases {
         if !is_safe_gc_base(base) {
             return Err(format!("unsafe GC scan root {base:?}"));
-        }
-        bytes = bytes
-            .checked_add(shell_escape::escape(base.as_str().into()).len() + 1)
-            .ok_or_else(|| "GC scan root size overflow".to_string())?;
-        if bytes > MAX_DISCOVERY_ROOT_BYTES {
-            return Err("GC scan roots exceed the 32 KiB command budget".to_string());
         }
     }
     Ok(bases.iter().map(String::as_str).collect())
@@ -1163,7 +1201,7 @@ pub fn worker_sweep_command_with_registry(
     registry: &str,
 ) -> String {
     worker_sweep_script(
-        &[escaped_base],
+        DiscoveryRoots::Inline(&[escaped_base]),
         idle_minutes,
         pooled_idle_minutes,
         max_cache_kb,
@@ -1209,7 +1247,7 @@ pub fn worker_sweep_command_under_pressure_with_registry(
     registry: &str,
 ) -> String {
     worker_sweep_script(
-        &[escaped_base],
+        DiscoveryRoots::Inline(&[escaped_base]),
         idle_minutes,
         pooled_idle_minutes,
         max_cache_kb,
@@ -1225,6 +1263,12 @@ pub fn worker_sweep_command_under_pressure_with_registry(
 /// one candidate inventory, while byte caps and pressure eviction retain their
 /// existing per-root scope (including the shared worker temp base). Each
 /// removal still passes the source-ownership and live-process gates.
+///
+/// This command already includes the recovery reserve. The root inventory
+/// travels on stdin outside its compressed argv payload, so neither the
+/// packed worker argument nor the expanded shell argv grows with the roots.
+/// The worker stages and checks the complete framed list in reserve-backed
+/// scratch before discovering any candidate; a truncated list cannot sweep.
 pub fn worker_sweep_command_for_roots_under_pressure(
     bases: &[String],
     idle_minutes: u64,
@@ -1232,19 +1276,56 @@ pub fn worker_sweep_command_for_roots_under_pressure(
     max_cache_kb: Option<u64>,
     low_disk_permille: u64,
 ) -> Result<String, String> {
+    worker_sweep_command_for_roots_under_pressure_with_registry(
+        bases,
+        idle_minutes,
+        pooled_idle_minutes,
+        max_cache_kb,
+        low_disk_permille,
+        SOURCE_CLAIM_REGISTRY,
+    )
+}
+
+/// The multi-root, reserve-backed sweep against an explicit ownership
+/// registry. Native worker integration tests use a private registry so they
+/// cannot borrow or mutate the host's production recovery state.
+pub fn worker_sweep_command_for_roots_under_pressure_with_registry(
+    bases: &[String],
+    idle_minutes: u64,
+    pooled_idle_minutes: Option<u64>,
+    max_cache_kb: Option<u64>,
+    low_disk_permille: u64,
+    registry: &str,
+) -> Result<String, String> {
     let bases = validate_discovery_roots(bases)?;
-    Ok(worker_sweep_script(
-        &bases,
+    let script = worker_sweep_script(
+        DiscoveryRoots::Stdin { count: bases.len() },
         idle_minutes,
         pooled_idle_minutes,
         max_cache_kb,
         (low_disk_permille != 0).then_some(low_disk_permille),
-        SOURCE_CLAIM_REGISTRY,
-    ))
+        registry,
+    );
+    Ok(with_streamed_gc_roots(&bases, registry, &script))
+}
+
+/// Supply the validated roots separately from the small reserve payload.
+/// Its discovery preamble binds the expected count and checks the final frame
+/// before walking any root. printf remains a builtin even for large lists.
+fn with_streamed_gc_roots(bases: &[&str], registry: &str, script: &str) -> String {
+    let roots = bases
+        .iter()
+        .map(|base| shell_escape::escape((*base).into()).into_owned())
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "printf '%s\\n' {roots} {DISCOVERY_ROOTS_COMPLETE} | {}",
+        with_gc_recovery_reserve(registry, script),
+    )
 }
 
 fn worker_sweep_script(
-    bases: &[&str],
+    roots: DiscoveryRoots<'_>,
     idle_minutes: u64,
     pooled_idle_minutes: Option<u64>,
     max_cache_kb: Option<u64>,
@@ -1269,7 +1350,7 @@ fn worker_sweep_script(
     if pooled_idle_minutes.is_some() || low_disk_permille.is_some() {
         names.push(DEFAULT_TARGET_NAME);
     }
-    let preamble = candidate_discovery_preamble(bases, guard, &names);
+    let preamble = candidate_discovery_preamble(roots, guard, &names);
     let pooled_pass = match pooled_idle_minutes {
         Some(window) => {
             let window = window.max(MIN_POOLED_IDLE_MINUTES);
@@ -1655,7 +1736,7 @@ const ENUMERATE_METADATA_FRAGMENT: &str = r#"__gc_enumerate_metadata() {
 
 #[must_use]
 pub fn enumerate_targets_command(escaped_base: &str) -> String {
-    enumerate_targets_script(&[escaped_base])
+    enumerate_targets_script(DiscoveryRoots::Inline(&[escaped_base]))
 }
 
 /// Enumerate all validated roots in one command, sharing liveness observations,
@@ -1664,12 +1745,25 @@ pub fn enumerate_targets_command(escaped_base: &str) -> String {
 /// A missing root is reported and skipped without hiding the remaining roots.
 pub fn enumerate_targets_command_for_roots(bases: &[String]) -> Result<String, String> {
     let bases = validate_discovery_roots(bases)?;
-    Ok(enumerate_targets_script(&bases))
+    Ok(enumerate_targets_script(DiscoveryRoots::Inline(&bases)))
 }
 
-fn enumerate_targets_script(bases: &[&str]) -> String {
+/// Enumerate with reserve-backed scratch for an explicit collection. The
+/// complete root list travels on stdin rather than inside the reserve worker's
+/// compressed argument or expanded shell argv. This command already includes
+/// the reserve wrapper and must not be wrapped again by its caller.
+pub fn enumerate_targets_command_for_roots_with_reserve(
+    bases: &[String],
+    registry: &str,
+) -> Result<String, String> {
+    let bases = validate_discovery_roots(bases)?;
+    let script = enumerate_targets_script(DiscoveryRoots::Stdin { count: bases.len() });
+    Ok(with_streamed_gc_roots(&bases, registry, &script))
+}
+
+fn enumerate_targets_script(roots: DiscoveryRoots<'_>) -> String {
     let preamble = candidate_discovery_preamble(
-        bases,
+        roots,
         "",
         &[
             ".rch-target-*-job-*",
@@ -3402,9 +3496,13 @@ exec /usr/bin/find "$@"
             .chain([&alias])
             .map(|path| path.to_str().unwrap())
             .collect();
-        let preamble = candidate_discovery_preamble(&scan_bases, "", &[".rch-target-*-pool-*"]);
+        let preamble = candidate_discovery_preamble(
+            DiscoveryRoots::Inline(&scan_bases),
+            "",
+            &[".rch-target-*-pool-*"],
+        );
         let generated = worker_sweep_script(
-            &scan_bases,
+            DiscoveryRoots::Inline(&scan_bases),
             60,
             None,
             Some(1),
@@ -6375,11 +6473,14 @@ esac
             vec!["/tmp/cache\tother".to_string()],
             vec!["/tmp/cache\n/other".to_string()],
             vec!["/tmp/cache".to_string(); MAX_DISCOVERY_ROOTS + 1],
-            vec![format!("/tmp/{}", "a".repeat(4000)); 9],
-            // Quoting expansion also counts toward the command-byte limit.
-            vec![format!("/tmp/{}", "'".repeat(4000)); 3],
+            vec![format!("/tmp/{}", "a".repeat(4092))],
+            vec![format!("/tmp/{}", "'".repeat(4092))],
         ] {
             assert!(enumerate_targets_command_for_roots(&roots).is_err());
+            assert!(
+                enumerate_targets_command_for_roots_with_reserve(&roots, SOURCE_CLAIM_REGISTRY)
+                    .is_err()
+            );
             assert!(
                 worker_sweep_command_for_roots_under_pressure(
                     &roots,
@@ -6391,6 +6492,130 @@ esac
                 .is_err()
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn combined_inventory_streams_large_root_sets_without_losing_scope() {
+        use std::process::Stdio;
+        use std::time::Duration;
+
+        let retained = posix_inventory_fixture().keep();
+        let configured = retained.join("projects");
+        let temporary = retained.join("worker-temp");
+        let scratch = retained.join("inventory-scratch");
+        for path in [&configured, &temporary, &scratch] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        // Match the incident's 549 recorded roots plus a configured base, but
+        // also exceed Linux's per-argument limit. Literal shell syntax forces
+        // both layers of quoting to preserve every exact path.
+        let mut roots = vec![configured.to_str().unwrap().to_owned()];
+        for index in 0..549 {
+            roots.push(format!(
+                "{}/offroot/{index:04}-{}-'literal $HOME [x]'",
+                retained.display(),
+                "a".repeat(200),
+            ));
+        }
+        assert!(roots.iter().map(String::len).sum::<usize>() > 128 * 1024);
+        let mut expected = std::collections::BTreeSet::new();
+        for index in [0, 1, 275, 549] {
+            let target = std::path::Path::new(&roots[index]).join(".rch-target");
+            std::fs::create_dir_all(&target).unwrap();
+            std::fs::write(target.join("sentinel"), b"preserved").unwrap();
+            expected.insert(
+                std::fs::canonicalize(target)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+        }
+        let unrecorded = retained.join("offroot/unrecorded/.rch-target");
+        std::fs::create_dir_all(&unrecorded).unwrap();
+        std::fs::write(unrecorded.join("sentinel"), b"not in scan scope").unwrap();
+
+        let worker = crate::WorkerConfig::default();
+        let command = enumerate_targets_command_for_roots(&roots).unwrap();
+        let prepared = crate::ssh::remote_shell_command(&worker, &command);
+        assert_eq!(prepared.command, "sh -s");
+        let input = prepared.stdin_script.unwrap();
+        // Exercise the production SSH payload through a real POSIX shell,
+        // concurrently writing stdin and draining output just as SshClient
+        // does. No large program is passed as a process argument.
+        let mut child = tokio::process::Command::new("sh")
+            .arg("-s")
+            .env("TMPDIR", &temporary)
+            .env("RCH_GC_SCRATCH", &scratch)
+            .env("RCH_WKR_BIN", retained.join("absent-worker"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let (written, output) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(
+                crate::ssh::write_ssh_command_stdin(stdin, &input),
+                child.wait_with_output(),
+            )
+        })
+        .await
+        .expect("complete GC inventory must finish within its deadline");
+        written.unwrap();
+        let output = output.unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            output.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        let reports = parse_scan_root_reports(&stdout);
+        assert_eq!(reports.len(), roots.len(), "no root may be truncated");
+        assert_eq!(
+            reports
+                .iter()
+                .map(|report| report.requested.as_deref().unwrap())
+                .collect::<Vec<_>>(),
+            roots.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        let entries = parse_target_entries(&stdout);
+        assert_eq!(entries.len(), expected.len());
+        assert_eq!(
+            entries
+                .into_iter()
+                .map(|entry| entry.path)
+                .collect::<std::collections::BTreeSet<_>>(),
+            expected,
+        );
+        assert_eq!(stdout.matches("RCH_GC_GATES ").count(), 1);
+        assert_eq!(stdout.matches("RCH_GC_ROOT tmp ").count(), 1);
+        assert_eq!(
+            std::fs::read(unrecorded.join("sentinel")).unwrap(),
+            b"not in scan scope",
+        );
+
+        // The periodic reaper accepts the identical complete set and uses the
+        // same bounded stdin transport, retaining its source/liveness gates.
+        let sweep = worker_sweep_command_for_roots_under_pressure(
+            &roots,
+            60,
+            Some(MIN_POOLED_IDLE_MINUTES),
+            Some(1024),
+            50,
+        )
+        .unwrap();
+        let prepared = crate::ssh::remote_shell_command(&worker, &sweep);
+        assert_eq!(prepared.command, "sh -s");
+        assert!(prepared.stdin_script.is_some());
+
+        // Removing the obsolete argv budget must not accept a valid prefix
+        // when a later root fails validation.
+        roots.push("/tmp/safe\n/outside".to_owned());
+        assert!(enumerate_targets_command_for_roots(&roots).is_err());
+        assert!(worker_sweep_command_for_roots_under_pressure(&roots, 60, None, None, 0).is_err());
     }
 
     #[test]
@@ -6425,6 +6650,96 @@ esac
                 .iter()
                 .all(|report| report.temp_base.as_deref() == Some("/data/tmp"))
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn streamed_sweep_roots_require_the_complete_frame_before_discovery() {
+        use std::process::Stdio;
+        use std::time::Duration;
+
+        let retained = posix_inventory_fixture().keep();
+        let base = retained.join("offroot/project");
+        let temporary = retained.join("worker-temp");
+        let scratch = retained.join("inventory-scratch");
+        let target = base.join(".rch-target");
+        for path in [&target, &temporary, &scratch] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::fs::write(target.join("sentinel"), b"preserved").unwrap();
+        let base = base.to_str().unwrap();
+        let missing = retained.join("missing");
+        let missing = missing.to_str().unwrap();
+        let program = worker_sweep_script(
+            DiscoveryRoots::Stdin { count: 2 },
+            60,
+            Some(MIN_POOLED_IDLE_MINUTES),
+            None,
+            None,
+            retained.join("claims-v1").to_str().unwrap(),
+        );
+        let complete = format!("{base}\n{missing}\n{DISCOVERY_ROOTS_COMPLETE}\n");
+        for (case, input, valid) in [
+            ("complete", complete.clone(), true),
+            ("empty", String::new(), false),
+            ("truncated root", format!("{base}\n"), false),
+            ("no completion", format!("{base}\n{missing}\n"), false),
+            (
+                "short count",
+                format!("{base}\n{DISCOVERY_ROOTS_COMPLETE}\n"),
+                false,
+            ),
+            ("extra record", format!("{complete}{missing}\n"), false),
+            (
+                "foreign root",
+                format!("relative\n{missing}\n{DISCOVERY_ROOTS_COMPLETE}\n"),
+                false,
+            ),
+        ] {
+            let mut child = tokio::process::Command::new("sh")
+                .args(["-c", &program])
+                .env("TMPDIR", &temporary)
+                .env("RCH_GC_SCRATCH", &scratch)
+                .env("RCH_WKR_BIN", retained.join("absent-worker"))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let stdin = child.stdin.take().unwrap();
+            let (written, output) = tokio::time::timeout(Duration::from_secs(15), async {
+                tokio::join!(
+                    crate::ssh::write_ssh_command_stdin(stdin, &input),
+                    child.wait_with_output(),
+                )
+            })
+            .await
+            .expect("framed-root sweep must finish");
+            written.unwrap();
+            let output = output.unwrap();
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert_eq!(
+                output.status.success(),
+                valid,
+                "{case}: {stdout}\n{:?}",
+                output.stderr
+            );
+            if valid {
+                assert_eq!(parse_scan_root_reports(&stdout).len(), 2);
+                assert_eq!(parse_worker_reap_metrics(&stdout), Some((0, 0)));
+            } else {
+                assert!(parse_scan_root_reports(&stdout).is_empty(), "{case}");
+                assert!(parse_worker_reap_metrics(&stdout).is_none(), "{case}");
+                assert!(
+                    String::from_utf8_lossy(&output.stderr).contains("RCH_GC_DISCOVERY_INCOMPLETE")
+                );
+            }
+            assert_eq!(
+                std::fs::read(target.join("sentinel")).unwrap(),
+                b"preserved"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -6604,7 +6919,7 @@ esac
             .map(|root| root.to_str().unwrap())
             .collect::<Vec<_>>();
         let command = worker_sweep_script(
-            &bases,
+            DiscoveryRoots::Inline(&bases),
             60,
             None,
             Some(budget),
