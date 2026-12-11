@@ -848,6 +848,7 @@ mod unix {
         group: u32,
         guardian: u32,
         controls: BTreeSet<u32>,
+        scaffolding: ledger::Snapshot,
     }
 
     fn initialize(
@@ -865,6 +866,10 @@ mod unix {
             }
             parent = record.parent;
         }
+        // Recorded before the workload is spawned, so nothing it starts can
+        // join this set (bd-jp071).
+        let scaffolding =
+            ledger::scaffolding_roots(&snapshot, heartbeat.group, std::process::id(), &controls);
         let scanner = scan::Scanner::new(
             &invocation.target,
             &invocation.probes,
@@ -880,6 +885,7 @@ mod unix {
                 group: heartbeat.group,
                 guardian: heartbeat.guardian,
                 controls,
+                scaffolding,
             },
         ))
     }
@@ -890,12 +896,26 @@ mod unix {
             heartbeat.progress(b'H')?;
             ledger::check_owner(owner.group, &owner.boot, &owner.start, owner.guardian)?;
             let snapshot = ledger::process_snapshot(&mut || heartbeat.progress(b'H'))?;
+            let supervisor = std::process::id();
             let descendants: Vec<_> = snapshot
                 .values()
                 .filter(|record| {
                     record.group == owner.group
                         && !owner.controls.contains(&record.pid)
                         && record.is_alive()
+                        // Linux stops any member race-free through a pidfd
+                        // and keeps the strict rule. Elsewhere a member can
+                        // only go by whole-group cancellation, so launcher
+                        // scaffolding that predates the workload (the scoped
+                        // launch's watchdog) is not a writer (bd-jp071).
+                        && (cfg!(target_os = "linux")
+                            || !ledger::is_launcher_scaffolding(
+                                record,
+                                &snapshot,
+                                &owner.scaffolding,
+                                owner.group,
+                                supervisor,
+                            ))
                 })
                 .collect();
             if descendants.is_empty() {

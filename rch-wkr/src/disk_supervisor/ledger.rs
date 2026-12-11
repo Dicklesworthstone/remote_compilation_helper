@@ -994,6 +994,58 @@ pub(super) fn check_owner(group: u32, boot: &str, start: &str, parent: u32) -> R
     Ok(())
 }
 
+/// Launcher scaffolding roots: live build-group members that were already
+/// direct children of a control other than the supervisor when the guardian
+/// started, so before any workload existed (bd-jp071). The scoped launch's
+/// lifecycle watchdog is one: a sibling of the guardian, started by the
+/// launcher shell and armed until the outer supervisor proves cleanup.
+pub(super) fn scaffolding_roots(
+    snapshot: &Snapshot,
+    group: u32,
+    supervisor: u32,
+    controls: &BTreeSet<u32>,
+) -> Snapshot {
+    snapshot
+        .values()
+        .filter(|record| {
+            record.group == group
+                && record.is_alive()
+                && !controls.contains(&record.pid)
+                && record.parent != supervisor
+                && controls.contains(&record.parent)
+        })
+        .map(|record| (record.pid, record.clone()))
+        .collect()
+}
+
+/// Whether `record` is, or descends from, a scaffolding root that keeps its
+/// recorded parent and birth, without passing through the supervisor (the
+/// workload's parent) or leaving the build group. Anything the workload
+/// spawned, an orphan reparented outside the group, and a later child of a
+/// control are never scaffolding, so they remain background writers.
+pub(super) fn is_launcher_scaffolding(
+    record: &ProcessRecord,
+    snapshot: &Snapshot,
+    roots: &Snapshot,
+    group: u32,
+    supervisor: u32,
+) -> bool {
+    let mut current = record;
+    let mut seen = BTreeSet::new();
+    loop {
+        if current.group != group || current.pid == supervisor || !seen.insert(current.pid) {
+            return false;
+        }
+        if let Some(root) = roots.get(&current.pid) {
+            return root.parent == current.parent && root.start == current.start;
+        }
+        let Some(parent) = snapshot.get(&current.parent) else {
+            return false;
+        };
+        current = parent;
+    }
+}
+
 pub(super) fn kill_descendant(record: &ProcessRecord, group: u32) -> Result<()> {
     if group <= 1 || rustix::process::getpgrp().as_raw_nonzero().get() as u32 != group {
         return Err(Failure::unavailable("lost own build process group"));
@@ -1138,6 +1190,101 @@ mod tests {
             forking.is_alive(),
             "a `?` process still holds its group open"
         );
+    }
+
+    fn member(pid: u32, parent: u32, group: u32, start: Option<&str>) -> (u32, ProcessRecord) {
+        (
+            pid,
+            ProcessRecord {
+                pid,
+                parent,
+                group,
+                state: 'S',
+                start: start.map(str::to_owned),
+            },
+        )
+    }
+
+    #[test]
+    fn launcher_scaffolding_covers_the_pre_workload_watchdog_tree_only() {
+        // bd-jp071 shape: leader shell 10 -> guardian 11 -> supervisor 12 ->
+        // workload 13; watchdog 20 is the leader's other child, with its
+        // transient `sleep` 21. Group 10 throughout.
+        const GROUP: u32 = 10;
+        const SUPERVISOR: u32 = 12;
+        let controls = BTreeSet::from([12, 11, 10]);
+        let initial: Snapshot = [
+            member(10, 1, GROUP, None),
+            member(11, 10, GROUP, None),
+            member(12, 11, GROUP, None),
+            member(20, 10, GROUP, None),
+            member(21, 20, GROUP, None),
+            member(99, 10, 99, None), // other group: never a root
+        ]
+        .into_iter()
+        .collect();
+        let roots = scaffolding_roots(&initial, GROUP, SUPERVISOR, &controls);
+        assert_eq!(roots.keys().copied().collect::<Vec<_>>(), vec![20]);
+
+        let finished: Snapshot = [
+            member(10, 1, GROUP, None),
+            member(11, 10, GROUP, None),
+            member(12, 11, GROUP, None),
+            member(20, 10, GROUP, None),
+            member(22, 20, GROUP, None), // watchdog's next sleep
+            member(23, 22, GROUP, None), // and anything under it
+            member(14, 1, GROUP, None),  // workload grandchild, orphaned to launchd
+            member(15, 12, GROUP, None), // a late supervisor child
+            member(16, 15, GROUP, None), // workload descendant
+            member(40, 10, GROUP, None), // a later leader child: not pre-workload
+            member(41, 11, GROUP, None), // a later guardian child
+        ]
+        .into_iter()
+        .collect();
+        let scaffolding = |pid: u32| {
+            is_launcher_scaffolding(&finished[&pid], &finished, &roots, GROUP, SUPERVISOR)
+        };
+        for pid in [20, 22, 23] {
+            assert!(scaffolding(pid), "pid {pid} is launcher scaffolding");
+        }
+        for pid in [14, 15, 16, 40, 41] {
+            assert!(!scaffolding(pid), "pid {pid} must stay a background writer");
+        }
+    }
+
+    #[test]
+    fn launcher_scaffolding_requires_the_recorded_root_identity() {
+        const GROUP: u32 = 10;
+        let roots: Snapshot = [member(20, 10, GROUP, Some("birth-a"))]
+            .into_iter()
+            .collect();
+        let check = |record: (u32, ProcessRecord)| {
+            let snapshot: Snapshot = [
+                member(10, 1, GROUP, Some("leader")),
+                member(12, 11, GROUP, Some("supervisor")),
+                record.clone(),
+            ]
+            .into_iter()
+            .collect();
+            is_launcher_scaffolding(&record.1, &snapshot, &roots, GROUP, 12)
+        };
+        assert!(check(member(20, 10, GROUP, Some("birth-a"))));
+        // A reused pid: new birth, or reparented under the supervisor.
+        assert!(!check(member(20, 10, GROUP, Some("birth-b"))));
+        assert!(!check(member(20, 12, GROUP, Some("birth-a"))));
+        // A root that left the build group is no longer scaffolding.
+        assert!(!check(member(20, 10, 77, Some("birth-a"))));
+        // A parent cycle in a torn census terminates and fails closed.
+        let cycle: Snapshot = [member(30, 31, GROUP, None), member(31, 30, GROUP, None)]
+            .into_iter()
+            .collect();
+        assert!(!is_launcher_scaffolding(
+            &cycle[&30],
+            &cycle,
+            &roots,
+            GROUP,
+            12
+        ));
     }
 
     #[test]
