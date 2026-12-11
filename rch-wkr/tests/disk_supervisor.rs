@@ -20,8 +20,13 @@ const WORKER: &str = env!("CARGO_BIN_EXE_rch-wkr");
 const MARKER: &str = "RCH_NATIVE_TEST_DISK_BUDGET:";
 const USAGE: &str = "RCH_NATIVE_TEST_DISK_USAGE:";
 const MIB: u64 = 1 << 20;
+/// Every fixture's cache dir; its presence marks a temp tree as this suite's.
+const TARGET_NAME: &str = "target ' $literal cache";
+/// Older than any live run of this suite, so healing never touches a concurrent fixture.
+const STALE_FIXTURE: Duration = Duration::from_secs(3600);
 
 struct Fixture {
+    _dir: tempfile::TempDir,
     root: PathBuf,
     target: PathBuf,
     next: Cell<usize>,
@@ -29,10 +34,13 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let root = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
-        let target = root.join("target ' $literal cache");
+        heal_stale_fixtures();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let target = root.join(TARGET_NAME);
         fs::create_dir(&target).unwrap();
         Self {
+            _dir: dir,
             root,
             target,
             next: Cell::new(0),
@@ -194,6 +202,44 @@ impl Drop for RestorePermissions {
     }
 }
 
+/// A killed run (job timeout or cancel) skips every Drop guard and leaves its
+/// mode-000 fixture in the job TMPDIR. On a worker that is the project mirror,
+/// where the unreadable tree refuses every later job (bd-5h6fk). Restore owner
+/// modes on such leftovers from earlier runs. Nothing is deleted: a readable
+/// tree no longer fences the mirror, and removal stays an operator decision.
+fn heal_stale_fixtures() {
+    let Ok(entries) = fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let root = entry.path();
+        let stale = entry.file_name().to_string_lossy().starts_with(".tmp")
+            && entry.file_type().is_ok_and(|kind| kind.is_dir())
+            && fs::symlink_metadata(root.join(TARGET_NAME)).is_ok_and(|meta| meta.is_dir())
+            && entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age > STALE_FIXTURE);
+        if stale {
+            restore_owner_modes(&root);
+        }
+    }
+}
+
+fn restore_owner_modes(directory: &Path) {
+    let _ = fs::set_permissions(directory, fs::Permissions::from_mode(0o700));
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            restore_owner_modes(&entry.path());
+        }
+    }
+}
+
 fn permission_checks_apply(fixture: &Fixture) -> bool {
     let directory = fixture.root.join("permission-probe");
     fs::create_dir(&directory).unwrap();
@@ -209,6 +255,34 @@ fn permission_checks_apply(fixture: &Fixture) -> bool {
         }
         Err(error) => panic!("probe directory permissions: {error}"),
     }
+}
+
+#[test]
+fn stale_fixture_left_by_a_killed_run_is_made_readable_again() {
+    let mode = |path: &Path| fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777;
+    // What a SIGKILLed run leaves: unreadable dirs, no Drop guard run.
+    let stale = tempfile::tempdir().unwrap();
+    let target = stale.path().join(TARGET_NAME);
+    let locked = target.join(".rch-tmp/unreadable");
+    fs::create_dir_all(&locked).unwrap();
+    let _restore_stale = RestorePermissions(vec![(target.clone(), 0o700), (locked.clone(), 0o700)]);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o000)).unwrap();
+    let old = std::time::SystemTime::now() - 2 * STALE_FIXTURE;
+    fs::File::open(stale.path())
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    // A concurrent run's fixture is fresh, so its deliberate mode 000 must stay.
+    let live = Fixture::new();
+    let _restore_live = RestorePermissions(vec![(live.target.clone(), 0o700)]);
+    fs::set_permissions(&live.target, fs::Permissions::from_mode(0o000)).unwrap();
+
+    heal_stale_fixtures();
+
+    assert_eq!(mode(&target), 0o700);
+    assert_eq!(mode(&locked), 0o700);
+    assert_eq!(mode(&live.target), 0o000);
 }
 
 #[test]
