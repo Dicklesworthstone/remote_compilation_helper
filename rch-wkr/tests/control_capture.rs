@@ -1326,11 +1326,27 @@ fn gc_abandoned_claims_keep_ownership_after_incomplete_or_unreadable_snapshots()
         )
         .unwrap();
         std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        const SYSTEM_READER: &str = "/usr/local/libexec/rch/gc-proc-references-v1";
         let script = rch_common::stale_target_reap::abandoned_gc_claims_command_with_registry(
             true,
             registry.to_str().unwrap(),
             0,
         );
+        assert!(script.contains(SYSTEM_READER), "reader path moved");
+        // The two handle cases inject their failure into the branches of a
+        // worker WITHOUT the operator-installed setcap census reader. On a
+        // host that has it, the fixed reader path would complete the census
+        // before the injected failure is reached (bd-nzpp2), so point it at a
+        // path that cannot exist. The process and awk cases keep the host's
+        // real handle census (a non-root host needs the reader to get past
+        // it). The reader branch itself is covered by rch-common's
+        // abandoned_claims_require_complete_census_from_the_selected_reader.
+        let script = if expected == "RCH_GC_CLAIMS incomplete-handles" {
+            let absent_reader = fixture.directory.path().join("no-system-reader");
+            script.replace(SYSTEM_READER, absent_reader.to_str().unwrap())
+        } else {
+            script
+        };
         let output = gc_shell(&fixture, producers)
             .env("RCH_WKR_BIN", &wrapper)
             .args(["-c", &format!("{setup}\n{script}")])
