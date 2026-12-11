@@ -88,17 +88,29 @@ pub const ADMISSION_DECISION_LABELS: &[&str] =
     &["local", "remote", "deferred", "refused", "queued"];
 
 /// Normalized local-fallback / admission reasons. Mirrors the daemon's
-/// `normalize_fallback_reason_label` vocabulary so the two surfaces agree.
+/// `selection_reason_label` and queue/barrier outcomes so every authoritative
+/// admission decision maps to a bounded, non-`other` label.
 pub const FALLBACK_REASON_LABELS: &[&str] = &[
+    "success",
+    "affinity_pinned",
+    "affinity_fallback",
     "no_workers_configured",
     "all_workers_unreachable",
     "all_circuits_open",
     "all_workers_busy",
+    "no_workers_passed_health",
     "all_workers_failed_preflight",
+    "source_topology_incompatible",
     "all_workers_failed_convergence",
+    "no_admissible_workers",
     "no_matching_workers",
     "no_workers_with_runtime",
     "selection_error",
+    "queue_timeout",
+    "queue_full",
+    "admission_closed",
+    "cancelled",
+    "hook_exited",
     "daemon_unavailable",
     "dependency_preflight",
     "remote_pipeline_failed",
@@ -886,6 +898,14 @@ impl RemediationMetrics {
             .inc();
     }
 
+    /// Current counter value for one `(decision, reason)` admission series.
+    #[must_use]
+    pub fn admission_count(&self, decision: AdmissionDecision, reason: &str) -> u64 {
+        self.admission_total
+            .with_label_values(&[decision.as_str(), normalize_fallback_reason(reason)])
+            .get() as u64
+    }
+
     /// Set the number of proof-replay intents currently in `state`.
     pub fn set_proof_state(&self, state: ProofState, count: i64) {
         self.proof_state
@@ -917,11 +937,25 @@ impl RemediationMetrics {
         self.queue_wait_seconds.observe(sanitize_seconds(seconds));
     }
 
+    /// Total number of queue-wait observations recorded so far.
+    #[must_use]
+    pub fn queue_wait_sample_count(&self) -> u64 {
+        self.queue_wait_seconds.get_sample_count()
+    }
+
     /// Record a resolved queue-contract outcome.
     pub fn record_queue_outcome(&self, outcome: &QueueContractOutcome) {
         self.queue_outcome_total
             .with_label_values(&[outcome.as_str()])
             .inc();
+    }
+
+    /// Current counter value for one queue-contract outcome series.
+    #[must_use]
+    pub fn queue_outcome_count(&self, outcome: &QueueContractOutcome) -> u64 {
+        self.queue_outcome_total
+            .with_label_values(&[outcome.as_str()])
+            .get() as u64
     }
 
     /// Record a worker eligibility rejection by failure/capability reason.
@@ -1283,6 +1317,21 @@ mod tests {
     #[test]
     fn unknown_fallback_reason_routes_to_other() {
         assert_eq!(normalize_fallback_reason("force_local"), "force_local");
+        for known in [
+            "success",
+            "affinity_pinned",
+            "affinity_fallback",
+            "no_workers_passed_health",
+            "source_topology_incompatible",
+            "no_admissible_workers",
+            "queue_timeout",
+            "queue_full",
+            "admission_closed",
+            "cancelled",
+            "hook_exited",
+        ] {
+            assert_eq!(normalize_fallback_reason(known), known);
+        }
         assert_eq!(
             normalize_fallback_reason("a-brand-new-reason-string"),
             "other"

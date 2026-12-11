@@ -3179,6 +3179,39 @@ async fn handle_select_worker_mode(
     .await
 }
 
+/// Map a terminal `SelectionResponse` to its bounded remediation admission
+/// decision and normalized reason label (`rch_remediation_admission_total`).
+fn classify_selection_admission(
+    response: &SelectionResponse,
+) -> (rch_telemetry::remediation::AdmissionDecision, &'static str) {
+    use rch_telemetry::remediation::AdmissionDecision;
+
+    if response.worker.is_some() {
+        return (
+            AdmissionDecision::Remote,
+            metrics::selection_reason_label(&response.reason),
+        );
+    }
+    match &response.reason {
+        SelectionReason::SourceTopologyIncompatible => {
+            (AdmissionDecision::Refused, "source_topology_incompatible")
+        }
+        SelectionReason::SelectionError(message) => match message.as_str() {
+            "restart_admission_barrier_active" | "durable_ownership_uncertain" => {
+                (AdmissionDecision::Refused, "admission_closed")
+            }
+            "cancelled" | "job_cancelled_before_start" => (AdmissionDecision::Refused, "cancelled"),
+            "hook_exited" => (AdmissionDecision::Refused, "hook_exited"),
+            "queue_timeout" => (AdmissionDecision::Local, "queue_timeout"),
+            _ => (AdmissionDecision::Local, "selection_error"),
+        },
+        other => (
+            AdmissionDecision::Local,
+            metrics::selection_reason_label(other),
+        ),
+    }
+}
+
 /// Select (or queue for) a worker. With `default_job_cores`, every selection
 /// attempt fits the job's default estimate to the requested workers as they
 /// are at that moment (`fit_default_job_cores`); the queue identity and its
@@ -3193,7 +3226,33 @@ async fn handle_select_worker_request(
     local_wrapper_id: Option<String>,
     resume_queued: bool,
 ) -> Result<SelectionResponse> {
-    let wait = wait.into();
+    let (response, reason_override) = handle_select_worker_request_inner(
+        ctx,
+        request,
+        default_job_cores,
+        wait_for_worker,
+        wait.into(),
+        local_wrapper_id,
+        resume_queued,
+    )
+    .await?;
+    let (decision, default_reason) = classify_selection_admission(&response);
+    rch_telemetry::remediation::record_admission(
+        decision,
+        reason_override.unwrap_or(default_reason),
+    );
+    Ok(response)
+}
+
+async fn handle_select_worker_request_inner(
+    ctx: &DaemonContext,
+    request: SelectionRequest,
+    default_job_cores: bool,
+    wait_for_worker: bool,
+    wait: QueueWait,
+    local_wrapper_id: Option<String>,
+    resume_queued: bool,
+) -> Result<(SelectionResponse, Option<&'static str>)> {
     recover_restart_admission(ctx).await;
     // Resume refusal must close the exchange, never look like a confirmed busy
     // response that permits local fallback. No selector runs before this claim.
@@ -3234,19 +3293,24 @@ async fn handle_select_worker_request(
         .as_deref()
         .is_some_and(|id| ctx.history.wrapper_cancelled(id))
     {
-        return Ok(cancelled_selection());
+        return Ok((cancelled_selection(), None));
     }
     if ctx.admission_barrier.read().await.is_closed() || ctx.history.ownership_failed() {
         anyhow::ensure!(
             !resume_queued,
             "queued resume blocked by restart admission barrier"
         );
-        return Ok(SelectionResponse {
-            worker: None,
-            reason: SelectionReason::SelectionError("restart_admission_barrier_active".to_string()),
-            build_id: None,
-            diagnostics: None,
-        });
+        return Ok((
+            SelectionResponse {
+                worker: None,
+                reason: SelectionReason::SelectionError(
+                    "restart_admission_barrier_active".to_string(),
+                ),
+                build_id: None,
+                diagnostics: None,
+            },
+            None,
+        ));
     }
     debug!(
         "Selecting worker for project '{}' with {} cores",
@@ -3264,12 +3328,15 @@ async fn handle_select_worker_request(
     if std::env::var("RCH_MOCK_CIRCUIT_OPEN").is_ok() {
         anyhow::ensure!(!resume_queued, "queued resume blocked by circuit override");
         debug!("RCH_MOCK_CIRCUIT_OPEN set, returning AllCircuitsOpen");
-        return Ok(SelectionResponse {
-            worker: None,
-            reason: SelectionReason::AllCircuitsOpen,
-            build_id: None,
-            diagnostics: None,
-        });
+        return Ok((
+            SelectionResponse {
+                worker: None,
+                reason: SelectionReason::AllCircuitsOpen,
+                build_id: None,
+                diagnostics: None,
+            },
+            None,
+        ));
     }
 
     async fn attempt_select_and_reserve(
@@ -3686,7 +3753,7 @@ async fn handle_select_worker_request(
         || !wait_for_worker
         || initial.reason != SelectionReason::AllWorkersBusy
     {
-        return Ok(initial);
+        return Ok((initial, None));
     }
 
     // All workers are busy. If the hook opted into waiting, enqueue and wait.
@@ -3706,12 +3773,17 @@ async fn handle_select_worker_request(
             !resume_queued,
             "queued resume blocked by restart admission barrier"
         );
-        return Ok(SelectionResponse {
-            worker: None,
-            reason: SelectionReason::SelectionError("restart_admission_barrier_active".to_string()),
-            build_id: None,
-            diagnostics: None,
-        });
+        return Ok((
+            SelectionResponse {
+                worker: None,
+                reason: SelectionReason::SelectionError(
+                    "restart_admission_barrier_active".to_string(),
+                ),
+                build_id: None,
+                diagnostics: None,
+            },
+            None,
+        ));
     }
     let queued_result = resumed.or_else(|| {
         ctx.history.enqueue_selection_build(
@@ -3735,7 +3807,7 @@ async fn handle_select_worker_request(
             .as_deref()
             .is_some_and(|id| ctx.history.wrapper_cancelled(id))
         {
-            return Ok(cancelled_selection());
+            return Ok((cancelled_selection(), None));
         }
         anyhow::ensure!(
             !local_wrapper_id
@@ -3744,9 +3816,15 @@ async fn handle_select_worker_request(
             "wrapper already owns a queued selection"
         );
         // Queue full - fall back to the normal busy response.
-        return Ok(initial);
+        return Ok((initial, Some("queue_full")));
     };
 
+    if !resume_queued {
+        rch_telemetry::remediation::record_admission(
+            rch_telemetry::remediation::AdmissionDecision::Queued,
+            "all_workers_busy",
+        );
+    }
     ctx.history.update_queue_estimates();
     if !cfg!(test) {
         metrics::set_build_queue_depth(ctx.history.queue_depth());
@@ -3794,7 +3872,13 @@ async fn handle_select_worker_request(
             if !cfg!(test) {
                 metrics::set_build_queue_depth(ctx.history.queue_depth());
             }
-            return Ok(cancelled_selection());
+            rch_telemetry::remediation::observe_queue_wait(
+                queued.queued_at_mono.elapsed().as_secs_f64(),
+            );
+            rch_telemetry::remediation::record_queue_outcome(
+                &rch_common::queue_contract::QueueContractOutcome::CancelledBeforeStart,
+            );
+            return Ok((cancelled_selection(), None));
         }
         // Check if the queue wait has timed out
         if queued.queued_at_mono.elapsed() > queue_timeout {
@@ -3802,13 +3886,25 @@ async fn handle_select_worker_request(
                 .history
                 .finish_queued_build(queued.id, local_wrapper_id.as_deref())?
             {
-                return Ok(cancelled_selection());
+                rch_telemetry::remediation::observe_queue_wait(
+                    queued.queued_at_mono.elapsed().as_secs_f64(),
+                );
+                rch_telemetry::remediation::record_queue_outcome(
+                    &rch_common::queue_contract::QueueContractOutcome::CancelledBeforeStart,
+                );
+                return Ok((cancelled_selection(), None));
             }
             ctx.history.update_queue_estimates();
             if !cfg!(test) {
                 metrics::set_build_queue_depth(ctx.history.queue_depth());
                 metrics::inc_local_fallback_queue_timeout();
             }
+            rch_telemetry::remediation::observe_queue_wait(
+                queued.queued_at_mono.elapsed().as_secs_f64(),
+            );
+            rch_telemetry::remediation::record_queue_outcome(
+                &rch_common::queue_contract::QueueContractOutcome::TimedOutQueued,
+            );
             ctx.events.emit(
                 "build_queue_removed",
                 &serde_json::json!({
@@ -3823,12 +3919,15 @@ async fn handle_select_worker_request(
                 queued.queued_at_mono.elapsed().as_secs(),
                 queued.project_id
             );
-            return Ok(SelectionResponse {
-                worker: None,
-                reason: SelectionReason::SelectionError("queue_timeout".to_string()),
-                build_id: None,
-                diagnostics: None,
-            });
+            return Ok((
+                SelectionResponse {
+                    worker: None,
+                    reason: SelectionReason::SelectionError("queue_timeout".to_string()),
+                    build_id: None,
+                    diagnostics: None,
+                },
+                None,
+            ));
         }
 
         // If the hook process exited while waiting, drop the queued build to avoid leaking slots.
@@ -3837,12 +3936,26 @@ async fn handle_select_worker_request(
                 .history
                 .finish_queued_build(queued.id, local_wrapper_id.as_deref())?
             {
-                return Ok(cancelled_selection());
+                rch_telemetry::remediation::observe_queue_wait(
+                    queued.queued_at_mono.elapsed().as_secs_f64(),
+                );
+                rch_telemetry::remediation::record_queue_outcome(
+                    &rch_common::queue_contract::QueueContractOutcome::CancelledBeforeStart,
+                );
+                return Ok((cancelled_selection(), None));
             }
             ctx.history.update_queue_estimates();
             if !cfg!(test) {
                 metrics::set_build_queue_depth(ctx.history.queue_depth());
             }
+            rch_telemetry::remediation::observe_queue_wait(
+                queued.queued_at_mono.elapsed().as_secs_f64(),
+            );
+            rch_telemetry::remediation::record_queue_outcome(
+                &rch_common::queue_contract::QueueContractOutcome::FailedBeforeAdmission {
+                    reason: "hook_exited".to_string(),
+                },
+            );
             ctx.events.emit(
                 "build_queue_removed",
                 &serde_json::json!({
@@ -3851,12 +3964,15 @@ async fn handle_select_worker_request(
                     "reason": "hook_exited",
                 }),
             );
-            return Ok(SelectionResponse {
-                worker: None,
-                reason: SelectionReason::SelectionError("hook_exited".to_string()),
-                build_id: None,
-                diagnostics: None,
-            });
+            return Ok((
+                SelectionResponse {
+                    worker: None,
+                    reason: SelectionReason::SelectionError("hook_exited".to_string()),
+                    build_id: None,
+                    diagnostics: None,
+                },
+                None,
+            ));
         }
 
         anyhow::ensure!(
@@ -3878,7 +3994,13 @@ async fn handle_select_worker_request(
             if !cfg!(test) {
                 metrics::set_build_queue_depth(ctx.history.queue_depth());
             }
-            return Ok(response);
+            rch_telemetry::remediation::observe_queue_wait(
+                queued.queued_at_mono.elapsed().as_secs_f64(),
+            );
+            rch_telemetry::remediation::record_queue_outcome(
+                &rch_common::queue_contract::QueueContractOutcome::WaitingStreamed,
+            );
+            return Ok((response, None));
         }
 
         // If conditions changed (e.g., all circuits open), stop waiting and fail-open.
@@ -3887,12 +4009,26 @@ async fn handle_select_worker_request(
                 .history
                 .finish_queued_build(queued.id, local_wrapper_id.as_deref())?
             {
-                return Ok(cancelled_selection());
+                rch_telemetry::remediation::observe_queue_wait(
+                    queued.queued_at_mono.elapsed().as_secs_f64(),
+                );
+                rch_telemetry::remediation::record_queue_outcome(
+                    &rch_common::queue_contract::QueueContractOutcome::CancelledBeforeStart,
+                );
+                return Ok((cancelled_selection(), None));
             }
             ctx.history.update_queue_estimates();
             if !cfg!(test) {
                 metrics::set_build_queue_depth(ctx.history.queue_depth());
             }
+            rch_telemetry::remediation::observe_queue_wait(
+                queued.queued_at_mono.elapsed().as_secs_f64(),
+            );
+            rch_telemetry::remediation::record_queue_outcome(
+                &rch_common::queue_contract::QueueContractOutcome::FailedBeforeAdmission {
+                    reason: response.reason.to_string(),
+                },
+            );
             ctx.events.emit(
                 "build_queue_removed",
                 &serde_json::json!({
@@ -3901,7 +4037,7 @@ async fn handle_select_worker_request(
                     "reason": response.reason.to_string(),
                 }),
             );
-            return Ok(response);
+            return Ok((response, None));
         }
 
         if request.job_mode && queued.queued_at_mono.elapsed() >= QUEUE_HOLD_AFTER {
@@ -20527,5 +20663,219 @@ mod tests {
             .is_none(),
             "a healthy worker must report no issue"
         );
+    }
+
+    #[test]
+    fn classify_selection_admission_covers_all_outcomes_without_other_collapse() {
+        use rch_telemetry::remediation::{AdmissionDecision, normalize_fallback_reason};
+
+        let sample_worker = SelectedWorker {
+            id: WorkerId::new("w1"),
+            host: "127.0.0.1".to_string(),
+            user: "ubuntu".to_string(),
+            identity_file: "~/.ssh/id_ed25519".to_string(),
+            remote_base: None,
+            slots_available: 2,
+            reserved_slots: Some(2),
+            speed_score: 50.0,
+            declared_os: Some("linux".to_string()),
+            project_lane: 0,
+            disk_budget: None,
+        };
+
+        let remote_cases = [
+            (SelectionReason::Success, "success"),
+            (SelectionReason::AffinityPinned, "affinity_pinned"),
+            (SelectionReason::AffinityFallback, "affinity_fallback"),
+        ];
+        for (reason, expected_label) in remote_cases {
+            let response = SelectionResponse {
+                worker: Some(sample_worker.clone()),
+                reason,
+                build_id: Some(1),
+                diagnostics: None,
+            };
+            let (decision, label) = classify_selection_admission(&response);
+            assert_eq!(decision, AdmissionDecision::Remote);
+            assert_eq!(label, expected_label);
+            assert_eq!(normalize_fallback_reason(label), label);
+        }
+
+        let refused_cases = [
+            (
+                SelectionReason::SourceTopologyIncompatible,
+                "source_topology_incompatible",
+            ),
+            (
+                SelectionReason::SelectionError("restart_admission_barrier_active".to_string()),
+                "admission_closed",
+            ),
+            (
+                SelectionReason::SelectionError("durable_ownership_uncertain".to_string()),
+                "admission_closed",
+            ),
+            (cancelled_selection().reason, "cancelled"),
+            (
+                SelectionReason::SelectionError("hook_exited".to_string()),
+                "hook_exited",
+            ),
+        ];
+        for (reason, expected_label) in refused_cases {
+            let response = SelectionResponse {
+                worker: None,
+                reason,
+                build_id: None,
+                diagnostics: None,
+            };
+            let (decision, label) = classify_selection_admission(&response);
+            assert_eq!(decision, AdmissionDecision::Refused);
+            assert_eq!(label, expected_label);
+            assert_eq!(normalize_fallback_reason(label), label);
+        }
+
+        let local_cases = [
+            (
+                SelectionReason::NoWorkersConfigured,
+                "no_workers_configured",
+            ),
+            (
+                SelectionReason::AllWorkersUnreachable,
+                "all_workers_unreachable",
+            ),
+            (SelectionReason::AllCircuitsOpen, "all_circuits_open"),
+            (SelectionReason::AllWorkersBusy, "all_workers_busy"),
+            (
+                SelectionReason::NoWorkersPassedHealth,
+                "no_workers_passed_health",
+            ),
+            (
+                SelectionReason::AllWorkersFailedPreflight,
+                "all_workers_failed_preflight",
+            ),
+            (
+                SelectionReason::AllWorkersFailedConvergence,
+                "all_workers_failed_convergence",
+            ),
+            (
+                SelectionReason::NoAdmissibleWorkers("disk".to_string()),
+                "no_admissible_workers",
+            ),
+            (SelectionReason::NoMatchingWorkers, "no_matching_workers"),
+            (
+                SelectionReason::NoWorkersWithRuntime("Go".to_string()),
+                "no_workers_with_runtime",
+            ),
+            (
+                SelectionReason::SelectionError("queue_timeout".to_string()),
+                "queue_timeout",
+            ),
+            (
+                SelectionReason::SelectionError("unexpected".to_string()),
+                "selection_error",
+            ),
+        ];
+        for (reason, expected_label) in local_cases {
+            let response = SelectionResponse {
+                worker: None,
+                reason,
+                build_id: None,
+                diagnostics: None,
+            };
+            let (decision, label) = classify_selection_admission(&response);
+            assert_eq!(decision, AdmissionDecision::Local);
+            assert_eq!(label, expected_label);
+            assert_eq!(normalize_fallback_reason(label), label);
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_select_worker_records_remote_refused_queued_and_local_remediation_metrics() {
+        use rch_common::queue_contract::QueueContractOutcome;
+        use rch_telemetry::remediation::{AdmissionDecision, RemediationMetrics};
+
+        let metrics = rch_telemetry::remediation::init_global(
+            RemediationMetrics::new().expect("construct remediation metrics"),
+        );
+        let base_remote = metrics.admission_count(AdmissionDecision::Remote, "success");
+        let base_refused = metrics.admission_count(AdmissionDecision::Refused, "admission_closed");
+        let base_local_empty =
+            metrics.admission_count(AdmissionDecision::Local, "no_workers_configured");
+        let base_queued = metrics.admission_count(AdmissionDecision::Queued, "all_workers_busy");
+        let base_waiting_streamed =
+            metrics.queue_outcome_count(&QueueContractOutcome::WaitingStreamed);
+        let base_wait_samples = metrics.queue_wait_sample_count();
+
+        let make_req = || SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
+            job_mode: false,
+            project: "bd-vw8ld-metrics".to_string(),
+            command: None,
+            command_priority: CommandPriority::Normal,
+            estimated_cores: 2,
+            disk_headroom_gib: 0,
+            preferred_workers: Vec::new(),
+            toolchain: None,
+            required_runtime: RequiredRuntime::default(),
+            classification_duration_us: None,
+            hook_pid: None,
+            required_tools: Vec::new(),
+        };
+
+        // 1. Local fallback when no workers are configured.
+        let empty_ctx = make_test_context(WorkerPool::new());
+        let empty_resp = handle_select_worker(&empty_ctx, make_req(), false, None)
+            .await
+            .unwrap();
+        assert!(empty_resp.worker.is_none());
+        assert!(
+            metrics.admission_count(AdmissionDecision::Local, "no_workers_configured")
+                > base_local_empty
+        );
+
+        // 2. Refused when admission barrier is closed.
+        let closed_ctx = make_test_context(WorkerPool::new());
+        closed_ctx.admission_barrier.write().await.begin_shutdown();
+        let closed_resp = handle_select_worker(&closed_ctx, make_req(), false, None)
+            .await
+            .unwrap();
+        assert!(closed_resp.worker.is_none());
+        assert!(
+            metrics.admission_count(AdmissionDecision::Refused, "admission_closed") > base_refused
+        );
+
+        // 3. Remote admission on a healthy idle worker.
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("w-metrics", 4)).await;
+        let ctx = make_test_context(pool.clone());
+        let remote_resp = handle_select_worker(&ctx, make_req(), false, None)
+            .await
+            .unwrap();
+        assert!(remote_resp.worker.is_some());
+        assert!(metrics.admission_count(AdmissionDecision::Remote, "success") > base_remote);
+
+        // 4. Queued while saturated, then promoted to Remote + StartedRunning.
+        let worker = pool.get(&WorkerId::new("w-metrics")).await.unwrap();
+        assert!(worker.reserve_slots(2).await);
+        let releaser = worker.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            releaser.release_slots(2).await;
+        });
+        let mut queued_req = make_req();
+        queued_req.project = "bd-vw8ld-queued".to_string();
+        let queued_resp = handle_select_worker(&ctx, queued_req, true, Some(3))
+            .await
+            .unwrap();
+        assert!(queued_resp.worker.is_some());
+        assert!(
+            metrics.admission_count(AdmissionDecision::Queued, "all_workers_busy") > base_queued
+        );
+        assert!(
+            metrics.queue_outcome_count(&QueueContractOutcome::WaitingStreamed)
+                > base_waiting_streamed
+        );
+        assert!(metrics.queue_wait_sample_count() > base_wait_samples);
     }
 }

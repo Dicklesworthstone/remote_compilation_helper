@@ -290,14 +290,14 @@ snapshot.
 BASE=https://your-app.vercel.app
 curl "$BASE/api/fleet?view=help"                              # the contract — needs no key
 curl -H "Authorization: Bearer $RCH_DASH_PASSPHRASE" "$BASE/api/fleet?view=problems"
-curl -H "Authorization: Bearer $RCH_DASH_PASSPHRASE" "$BASE/api/fleet?view=diagnose&target=hz1"
+curl -H "Authorization: Bearer $RCH_DASH_PASSPHRASE" "$BASE/api/fleet?view=diagnose&target=worker-1"
 curl -H "Authorization: Bearer $RCH_DASH_PASSPHRASE" "$BASE/api/fleet?format=json&view=full"
 ```
 
 | Param | Values | Default |
 |---|---|---|
 | `view` | `summary` (overview + problems + per-machine/worker rows) · `problems` (problems + next actions only — the cheapest poll) · `full` (+ hints, recent builds, worker detail, history) · `diagnose` (everything about ONE target) · `help` (the contract, no key needed) | `summary` |
-| `target` | a dev machine id or worker id; filters any view, required by `diagnose`. A box that is both (dispatches *and* takes builds) returns both halves; `dev:hz1` / `worker:hz1` picks one. Unknown id → `404` listing the known ids | — |
+| `target` | a dev machine id or worker id; filters any view, required by `diagnose`. A box that is both (dispatches *and* takes builds) returns both halves; `dev:worker-1` / `worker:worker-1` picks one. Unknown id → `404` listing the known ids | — |
 | `format` | `toon`, `json` | `toon` |
 
 Key via `Authorization: Bearer PASSPHRASE`, `X-Fleet-Key: PASSPHRASE`, or
@@ -328,8 +328,8 @@ For agents already running on a fleet machine:
 ```sh
 npm run llm -- --view help                       # the contract; no passphrase needed
 npm run llm -- --view problems                   # problems + next actions (cheapest)
-npm run llm -- --view diagnose --target hz1      # everything about one machine or worker
-npm run llm -- --target css                      # summary filtered to one entity
+npm run llm -- --view diagnose --target worker-1 # everything about one machine or worker
+npm run llm -- --target dispatcher-a             # summary filtered to one entity
 npm run llm -- --format json --view full
 npm run llm -- --url "$BASE/data/fleet.enc.json"
 ```

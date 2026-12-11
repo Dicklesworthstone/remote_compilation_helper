@@ -75,17 +75,17 @@ min_rust_version = "1.85.0"
 # enabled = true
 
 # ==============================================================================
-# Production Workers (Real Infrastructure)
+# Example Multi-Tier Worker Definitions (RFC 5737 Documentation IPs)
 # ==============================================================================
-# These are the actual production workers. Uncomment if you have access.
-# IMPORTANT: These IPs are examples - replace with your actual worker IPs.
+# Replace these RFC 5737 placeholder addresses and key paths with your actual
+# worker inventory before running true E2E tests.
 
 # High-capacity bare metal server
 # [[workers]]
-# id = "css"
-# host = "209.145.54.164"
+# id = "worker-1"
+# host = "192.0.2.10"
 # user = "ubuntu"
-# identity_file = "~/.ssh/contabo_new_baremetal_superserver_box.pem"
+# identity_file = "~/.ssh/id_ed25519"
 # total_slots = 48
 # priority = 100
 # tags = ["baremetal", "high-capacity"]
@@ -93,10 +93,10 @@ min_rust_version = "1.85.0"
 
 # Secondary bare metal server
 # [[workers]]
-# id = "csd"
-# host = "144.126.137.164"
+# id = "worker-2"
+# host = "198.51.100.20"
 # user = "ubuntu"
-# identity_file = "~/.ssh/contabo_new_baremetal_sense_demo_box.pem"
+# identity_file = "~/.ssh/id_ed25519"
 # total_slots = 48
 # priority = 100
 # tags = ["baremetal", "high-capacity"]
@@ -104,10 +104,10 @@ min_rust_version = "1.85.0"
 
 # Medium-capacity VPS
 # [[workers]]
-# id = "fmd"
-# host = "51.222.245.56"
+# id = "worker-3"
+# host = "203.0.113.30"
 # user = "ubuntu"
-# identity_file = "~/.ssh/je_ovh_ssh_key.pem"
+# identity_file = "~/.ssh/id_ed25519"
 # total_slots = 16
 # priority = 90
 # tags = ["vps"]
@@ -115,10 +115,10 @@ min_rust_version = "1.85.0"
 
 # Small VPS (lower priority)
 # [[workers]]
-# id = "yto"
-# host = "37.187.75.150"
+# id = "worker-4"
+# host = "203.0.113.40"
 # user = "ubuntu"
-# identity_file = "~/.ssh/je_ovh_ssh_key.pem"
+# identity_file = "~/.ssh/id_ed25519"
 # total_slots = 8
 # priority = 80
 # tags = ["vps", "small"]

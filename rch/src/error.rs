@@ -944,7 +944,7 @@ pub enum StorageError {
     #[error("Worker '{worker_id}' disk pressure critical ({disk_free_gb:.1} GB free)")]
     #[diagnostic(
         code("RCH-E210"),
-        help("Clean up old builds: rch cache clean --worker {worker_id}")
+        help("Inspect and reclaim old worker targets: rch gc --workers {worker_id} --apply")
     )]
     DiskPressureCritical {
         worker_id: String,

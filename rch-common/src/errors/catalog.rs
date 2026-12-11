@@ -860,12 +860,12 @@ impl ErrorCode {
             // Disk Pressure / Storage
             Self::WorkerDiskPressureCritical => &[
                 "Worker disk usage is above 95% — builds will not be scheduled here",
-                "Clean up old build caches: rch cache clean --worker <id>",
+                "Inspect and reclaim old worker targets: rch gc --workers <id> --apply",
                 "Check disk usage on worker: ssh <worker> df -h",
             ],
             Self::WorkerDiskPressureWarning => &[
                 "Worker disk usage is above 80% — scheduling priority reduced",
-                "Consider cleaning old caches: rch cache clean --worker <id>",
+                "Preview reclaimable worker targets: rch gc --workers <id>",
                 "Monitor disk usage trend to prevent critical state",
             ],
             Self::WorkerTelemetryGap => &[
@@ -1892,5 +1892,29 @@ mod tests {
             "Expected at least 100 error codes (was {}); did a code get accidentally removed?",
             total,
         );
+    }
+
+    /// Guard against dead CLI commands creeping back into error-catalog hints.
+    #[test]
+    fn test_error_catalog_remediations_never_suggest_nonexistent_commands() {
+        const DEAD_COMMANDS: &[&str] = &[
+            "rchd start",
+            "rchd restart",
+            "rch cache clean --worker",
+            "rch repo-convergence",
+            "rch setup workers",
+            "rch config migrate",
+        ];
+        for code in ErrorCode::all() {
+            for step in code.remediation() {
+                for dead in DEAD_COMMANDS {
+                    assert!(
+                        !step.contains(dead),
+                        "{code:?} ({}) suggests nonexistent command {dead:?}: {step}",
+                        code.code_string()
+                    );
+                }
+            }
+        }
     }
 }

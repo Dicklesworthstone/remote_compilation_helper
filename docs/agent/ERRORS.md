@@ -69,11 +69,11 @@ For full remediation details and the JSON error envelope, see `docs/api/error-co
 | `RCH-E203` | `worker` | `WorkerSelfTestFailed` | Worker self-test failed | Run `rch self-test --worker <name>` for details |
 | `RCH-E204` | `worker` | `WorkerAtCapacity` | Worker is at maximum capacity | Wait for current builds to complete |
 | `RCH-E205` | `worker` | `WorkerMissingToolchain` | Worker is missing required toolchain | Install required toolchain on worker |
-| `RCH-E206` | `worker` | `WorkerStateError` | Worker state is inconsistent | Restart the RCH daemon: `rchd restart` |
+| `RCH-E206` | `worker` | `WorkerStateError` | Worker state is inconsistent | Restart the RCH daemon: `rch daemon restart` |
 | `RCH-E207` | `worker` | `WorkerCircuitOpen` | Worker circuit breaker is open | Wait for circuit breaker reset period |
 | `RCH-E208` | `worker` | `WorkerSelectionFailed` | Worker selection strategy failed | Verify at least one worker is healthy |
 | `RCH-E209` | `worker` | `WorkerLoadQueryFailed` | Failed to query worker load | Verify SSH connectivity to worker |
-| `RCH-E210` | `worker` | `WorkerDiskPressureCritical` | Worker disk usage is critically high | Clean up old builds: `rch cache clean --worker <id>` |
+| `RCH-E210` | `worker` | `WorkerDiskPressureCritical` | Worker disk usage is critically high | Inspect and reclaim old worker targets: `rch gc --workers <id> --apply` |
 | `RCH-E211` | `worker` | `WorkerDiskPressureWarning` | Worker disk usage exceeded warning threshold | Monitor disk usage trend |
 | `RCH-E212` | `worker` | `WorkerTelemetryGap` | Worker disk telemetry stale or missing | Check worker health: `rch workers probe <id>` |
 | `RCH-E213` | `worker` | `WorkerDiskIoHigh` | Worker disk I/O utilization too high | Wait for I/O-heavy operations to complete |
@@ -109,9 +109,9 @@ For full remediation details and the JSON error envelope, see `docs/api/error-co
 | `RCH-E407` | `transfer` | `TransferBinaryFailed` | Binary download failed | Check network connectivity |
 | `RCH-E408` | `transfer` | `TransferIncomplete` | Transfer completed partially | Retry the transfer operation |
 | `RCH-E409` | `transfer` | `TransferProtocolError` | Transfer protocol error | Verify rsync version compatibility |
-| `RCH-E500` | `internal` | `InternalDaemonSocket` | Failed to connect to daemon socket | Start the daemon: `rchd start` |
-| `RCH-E501` | `internal` | `InternalDaemonProtocol` | Daemon protocol error | Restart the daemon: `rchd restart` |
-| `RCH-E502` | `internal` | `InternalDaemonNotRunning` | RCH daemon is not running | Start the daemon: `rchd start` |
+| `RCH-E500` | `internal` | `InternalDaemonSocket` | Failed to connect to daemon socket | Start the daemon: `rch daemon start` |
+| `RCH-E501` | `internal` | `InternalDaemonProtocol` | Daemon protocol error | Restart the daemon: `rch daemon restart` |
+| `RCH-E502` | `internal` | `InternalDaemonNotRunning` | RCH daemon is not running | Start the daemon: `rch daemon start` |
 | `RCH-E503` | `internal` | `InternalIpcError` | Inter-process communication error | Restart the daemon |
 | `RCH-E504` | `internal` | `InternalStateError` | Unexpected internal state | Restart the daemon |
 | `RCH-E505` | `internal` | `InternalSerdeError` | Serialization/deserialization error | Check for corrupted state files |
