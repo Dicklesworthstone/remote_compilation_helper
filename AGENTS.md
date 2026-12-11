@@ -115,6 +115,7 @@ RULE 1 applies, so list it for JE with the exact `git rm` command instead of del
 - **NEVER** enable, create, edit-to-activate, or dispatch any GitHub Actions workflow (`gh workflow run`, `gh workflow enable`, `workflow_dispatch`, etc.), including as a fallback for unavailable build capacity.
 - **ALL** CI, verification, and release builds run locally / via RCH workers / via **`/dsr`** exclusively.
 - Any legacy `.github/workflows/*.yml` files still in the repo are inert historical remnants (do not delete them without explicit RULE 1 user permission, and never rely on or trigger them).
+- **Before `git tag` for a release**, run `scripts/release_target_gate.sh <commit>` on the Mac release host. It builds `rch`, `rchd` and `rch-wkr` for all three release targets (darwin natively, both Linux targets on the dsr builder) at that exact commit; any FAIL is NO-GO, because a pushed tag cannot move (v2.1.38 became v2.1.39 this way, bd-kvki4). Paste its summary into the release bead's go/no-go comment.
 
 ---
 

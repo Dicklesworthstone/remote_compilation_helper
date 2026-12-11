@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+#
+# release_target_gate.sh — per-target build gate to run BEFORE `git tag` (bd-kvki4).
+#
+# The test gate runs on Linux x86_64 workers only. dsr strict mode builds every
+# release target or nothing, so a target that does not compile is otherwise
+# found only after the tag is pushed, and a pushed tag cannot move: v2.1.38's
+# rch-wkr did not compile for aarch64-apple-darwin and the release had to become
+# v2.1.39. This gate builds the three shipped binaries for all three release
+# targets at the exact commit about to be tagged. Any FAIL is NO-GO.
+#
+#   scripts/release_target_gate.sh <commit> [--linux-builder HOST] [--skip-linux] [--skip-darwin]
+#
+# - Source is `git archive <commit>`: never the working tree, never a worktree.
+# - darwin/arm64 (run this on the Mac release host): native build with the
+#   pinned toolchain's real cargo (not the rch shim), target dir off the repo,
+#   then `clippy -p rch-wkr --all-targets -D warnings`, because rch-wkr also runs
+#   on Mac workers and its test code has rotted on macOS before.
+# - linux/amd64 and linux/arm64: built on the dsr Linux builder (default ts1)
+#   over ssh with cargo-zigbuild at the release glibc floor (2.28), like dsr.
+# - Each binary that can run here prints --version, which must carry the
+#   workspace version and the commit; the amd64 rch's glibc floor must be <= 2.28.
+#
+# Nothing is deleted. Each commit gets its own source dir under the gate roots
+# (darwin: $RCH_GATE_DARWIN_ROOT, default /Users/Shared/rch-release-gate;
+# Linux: ~/rch-release-gate on the builder); target dirs are shared and reused.
+# Paste the PASS/FAIL summary into the release bead's go/no-go comment.
+
+set -u
+
+usage() {
+    sed -n '3,27p' "$0" | sed 's/^# \{0,1\}//'
+    exit "${1:-2}"
+}
+
+commit=""
+linux_builder="ts1"
+skip_linux=0
+skip_darwin=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --linux-builder) linux_builder=${2:?--linux-builder needs a host}; shift 2 ;;
+        --skip-linux) skip_linux=1; shift ;;
+        --skip-darwin) skip_darwin=1; shift ;;
+        -h|--help) usage 0 ;;
+        -*) echo "unknown option: $1" >&2; usage ;;
+        *) [ -z "$commit" ] || usage; commit=$1; shift ;;
+    esac
+done
+[ -n "$commit" ] || usage
+
+repo=$(git rev-parse --show-toplevel) || exit 2
+sha=$(git -C "$repo" rev-parse --verify "${commit}^{commit}") || exit 2
+short=${sha:0:12}
+version=$(git -C "$repo" show "$sha:Cargo.toml" |
+    awk '/^\[workspace\.package\]/{p=1; next} /^\[/{p=0} p && /^version *=/{gsub(/[" ]/, "", $0); sub(/^version=/, ""); print; exit}')
+channel=$(git -C "$repo" show "$sha:rust-toolchain.toml" | sed -n 's/^channel *= *"\(.*\)"/\1/p')
+[ -n "$version" ] && [ -n "$channel" ] || { echo "cannot read version/toolchain at $short" >&2; exit 2; }
+packages=(-p rch -p rchd -p rch-wkr)
+results=()
+status=0
+
+record() { # target verdict detail
+    results+=("$(printf '%-14s %-4s %s' "$1" "$2" "$3")")
+    [ "$2" = PASS ] || status=1
+}
+
+# --version must name this release and this commit.
+version_ok() { # binary
+    local out
+    out=$("$1" --version 2>&1) || return 1
+    case "$out" in *"$version"*"$short"*) return 0 ;; *) return 1 ;; esac
+}
+
+gate_darwin() {
+    if [ "$(uname -s)/$(uname -m)" != Darwin/arm64 ]; then
+        record darwin/arm64 FAIL "must run on an arm64 Mac (this is $(uname -s)/$(uname -m))"
+        return
+    fi
+    local root=${RCH_GATE_DARWIN_ROOT:-/Users/Shared/rch-release-gate}
+    local src="$root/src-$short" log="$root/darwin-$short.log"
+    local tc="$HOME/.rustup/toolchains/$channel-aarch64-apple-darwin"
+    local cargo="$tc/bin/cargo-rch-real"
+    [ -x "$cargo" ] || cargo="$tc/bin/cargo"
+    [ -x "$tc/bin/rustc" ] || { record darwin/arm64 FAIL "toolchain $channel not installed"; return; }
+    mkdir -p "$src" || { record darwin/arm64 FAIL "cannot create $src"; return; }
+    git -C "$repo" archive "$sha" | tar -x -C "$src" || { record darwin/arm64 FAIL "git archive failed"; return; }
+    echo "darwin/arm64: building $short in $src (log $log)"
+    if ! (
+        cd "$src" &&
+            export PATH="$tc/bin:/usr/bin:/bin:/usr/sbin:/sbin" RUSTC="$tc/bin/rustc" \
+                RUSTDOC="$tc/bin/rustdoc" RUSTUP_TOOLCHAIN="$channel-aarch64-apple-darwin" \
+                CARGO_TARGET_DIR="$root/target" RCH_BUILD_SOURCE="$sha" CARGO_INCREMENTAL=0 &&
+            { [ -n "${SDKROOT:-}" ] || SDKROOT=$(xcrun --show-sdk-path 2>/dev/null); } &&
+            export SDKROOT &&
+            nice -n 10 "$cargo" build --locked --release "${packages[@]}" &&
+            nice -n 10 "$cargo" clippy --locked -p rch-wkr --all-targets -- -D warnings
+    ) >"$log" 2>&1; then
+        record darwin/arm64 FAIL "build or rch-wkr clippy failed: tail $log"
+        return
+    fi
+    local bin
+    for bin in rch rchd rch-wkr; do
+        version_ok "$root/target/release/$bin" ||
+            { record darwin/arm64 FAIL "$bin --version lacks $version/$short"; return; }
+    done
+    record darwin/arm64 PASS "3 binaries, --version ok, rch-wkr clippy --all-targets clean"
+}
+
+gate_linux() {
+    local host=$linux_builder
+    echo "linux: building $short on $host (logs ~/rch-release-gate/*-$short-*.log there)"
+    if ! git -C "$repo" archive "$sha" |
+        ssh -o ConnectTimeout=15 -o ServerAliveInterval=15 "$host" \
+            "mkdir -p ~/rch-release-gate/src-$short && tar -x -C ~/rch-release-gate/src-$short"; then
+        record linux/amd64 FAIL "cannot stage source on $host"
+        record linux/arm64 FAIL "cannot stage source on $host"
+        return
+    fi
+    local report
+    report=$(ssh -o ConnectTimeout=15 -o ServerAliveInterval=15 "$host" \
+        bash -s -- "$sha" "$short" "$channel" "$version" <<'REMOTE'
+set -u
+sha=$1 short=$2 channel=$3 version=$4
+root=$HOME/rch-release-gate
+tc=$HOME/.rustup/toolchains/$channel-x86_64-unknown-linux-gnu
+cargo=$tc/bin/cargo-rch-real
+[ -x "$cargo" ] || cargo=$tc/bin/cargo
+cd "$root/src-$short" || { echo "linux/amd64 FAIL no source"; echo "linux/arm64 FAIL no source"; exit 0; }
+export PATH="$tc/bin:/usr/local/bin:/usr/bin:/bin" RUSTC="$tc/bin/rustc" \
+    RUSTUP_TOOLCHAIN="$channel-x86_64-unknown-linux-gnu" CARGO_TARGET_DIR="$root/target" \
+    RCH_BUILD_SOURCE="$sha" CARGO_INCREMENTAL=0 RCH_CARGO_WRAPPER_BYPASS=1
+for pair in linux/amd64:x86_64-unknown-linux-gnu linux/arm64:aarch64-unknown-linux-gnu; do
+    name=${pair%%:*} triple=${pair#*:} log="$root/build-$short-$triple.log"
+    if ! nice -n 10 "$cargo" zigbuild --locked --release --target "$triple.2.28" \
+        -p rch -p rchd -p rch-wkr >"$log" 2>&1; then
+        echo "$name FAIL build failed: tail $log on the builder"
+        continue
+    fi
+    out="$root/target/$triple/release"
+    bad=""
+    for bin in rch rchd rch-wkr; do
+        [ -x "$out/$bin" ] || { bad="$bin missing"; break; }
+        if [ "$triple" = x86_64-unknown-linux-gnu ]; then
+            case "$("$out/$bin" --version 2>&1)" in
+                *"$version"*"$short"*) ;;
+                *) bad="$bin --version lacks $version/$short"; break ;;
+            esac
+        else
+            file -b "$out/$bin" | grep -q 'ARM aarch64' || { bad="$bin is not an aarch64 ELF"; break; }
+        fi
+    done
+    if [ -z "$bad" ] && [ "$triple" = x86_64-unknown-linux-gnu ]; then
+        floor=$(objdump -T "$out/rch" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)
+        [ "$(printf '%s\n' "$floor" GLIBC_2.28 | sort -V | tail -1)" = GLIBC_2.28 ] ||
+            bad="rch needs $floor (> GLIBC_2.28)"
+    fi
+    if [ -n "$bad" ]; then echo "$name FAIL $bad"; else echo "$name PASS 3 binaries ok"; fi
+done
+REMOTE
+    ) || true
+    local name verdict detail seen=0
+    while read -r name verdict detail; do
+        case "$name" in linux/*) record "$name" "$verdict" "$detail"; seen=$((seen + 1)) ;; esac
+    done <<<"$report"
+    [ "$seen" -eq 2 ] || record linux "FAIL" "no complete report from $host"
+}
+
+echo "release target gate: v$version at $sha (toolchain $channel)"
+[ "$skip_darwin" = 1 ] || gate_darwin
+[ "$skip_linux" = 1 ] || gate_linux
+echo
+echo "== release target gate v$version @ $short =="
+printf '%s\n' "${results[@]}"
+if [ "$skip_darwin" = 1 ] || [ "$skip_linux" = 1 ]; then
+    echo "PARTIAL: skipped targets are not gated; do not tag on this result alone"
+    status=1
+fi
+[ "$status" = 0 ] && echo "GO: all release targets build at $short" || echo "NO-GO"
+exit "$status"
