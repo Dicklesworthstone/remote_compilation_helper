@@ -3442,9 +3442,44 @@ fn build_capabilities_output() -> CapabilitiesOutput {
             },
             RuntimeCapability {
                 name: "node".to_string(),
-                description: "Node.js/npm capability detection for worker parity".to_string(),
+                description: "Node.js/npm/TypeScript capability detection and typechecking"
+                    .to_string(),
                 extensions: vec!["js".to_string(), "ts".to_string(), "mjs".to_string()],
-                example_commands: vec!["node --version".to_string(), "npm --version".to_string()],
+                example_commands: vec![
+                    "tsc --noEmit".to_string(),
+                    "npx tsc --noEmit".to_string(),
+                    "node --version".to_string(),
+                    "npm --version".to_string(),
+                ],
+            },
+            RuntimeCapability {
+                name: "go".to_string(),
+                description: "Go compilation and testing".to_string(),
+                extensions: vec!["go".to_string()],
+                example_commands: vec![
+                    "go build ./...".to_string(),
+                    "go test ./...".to_string(),
+                    "go vet ./...".to_string(),
+                ],
+            },
+            RuntimeCapability {
+                name: "nix".to_string(),
+                description: "Nix build and flake evaluation".to_string(),
+                extensions: vec!["nix".to_string()],
+                example_commands: vec![
+                    "nix build".to_string(),
+                    "nix flake check".to_string(),
+                    "nix develop".to_string(),
+                ],
+            },
+            RuntimeCapability {
+                name: "zig".to_string(),
+                description: "Zig compilation and cargo-zigbuild cross-compilation".to_string(),
+                extensions: vec!["zig".to_string(), "rs".to_string()],
+                example_commands: vec![
+                    "cargo zigbuild --release".to_string(),
+                    "zig build".to_string(),
+                ],
             },
             RuntimeCapability {
                 name: "c-cpp".to_string(),
@@ -3596,11 +3631,16 @@ fn command_capabilities() -> Vec<CommandCapability> {
 
 fn command_category(name: &str) -> &'static str {
     match name {
-        "init" | "hook" | "agents" | "completions" => "setup",
-        "status" | "check" | "queue" | "speedscore" | "dashboard" | "web" => "monitoring",
-        "daemon" | "workers" | "cancel" | "sync" | "exec" | "update" | "fleet" => "management",
+        "init" | "hook" | "agents" | "completions" | "shim" => "setup",
+        "status" | "check" | "queue" | "speedscore" | "dashboard" | "web" | "footprints" => {
+            "monitoring"
+        }
+        "daemon" | "workers" | "cancel" | "sync" | "exec" | "update" | "fleet" | "jobs"
+        | "cache" | "gc" | "rabs" => "management",
         "config" => "configuration",
-        "diagnose" | "doctor" | "self-test" | "schema" => "debugging",
+        "diagnose" | "doctor" | "self-test" | "schema" | "admit" | "why" | "advise" | "error" => {
+            "debugging"
+        }
         "capabilities" | "robot-docs" => "agent-docs",
         _ => "general",
     }
@@ -13034,6 +13074,55 @@ mod tests {
         assert_eq!(
             resolve_output_format(Some("invalid"), false),
             OutputFormat::Json
+        );
+    }
+
+    #[test]
+    fn capabilities_cover_every_required_runtime_and_categorize_all_commands() {
+        let _guard = test_guard!();
+        let output = build_capabilities_output();
+        let runtime_names: std::collections::BTreeSet<&str> = output
+            .runtimes
+            .iter()
+            .map(|rt| rt.name.as_str())
+            .collect();
+
+        // Keep an exhaustive match on RequiredRuntime so any newly added
+        // runtime fails compilation here unless capabilities advertise it.
+        let required_names = [
+            rch_common::RequiredRuntime::None,
+            rch_common::RequiredRuntime::Rust,
+            rch_common::RequiredRuntime::Bun,
+            rch_common::RequiredRuntime::Node,
+            rch_common::RequiredRuntime::Nix,
+            rch_common::RequiredRuntime::Go,
+            rch_common::RequiredRuntime::Zig,
+        ];
+        for runtime in required_names {
+            let expected = match runtime {
+                rch_common::RequiredRuntime::None => continue,
+                rch_common::RequiredRuntime::Rust => "rust",
+                rch_common::RequiredRuntime::Bun => "bun",
+                rch_common::RequiredRuntime::Node => "node",
+                rch_common::RequiredRuntime::Nix => "nix",
+                rch_common::RequiredRuntime::Go => "go",
+                rch_common::RequiredRuntime::Zig => "zig",
+            };
+            assert!(
+                runtime_names.contains(expected),
+                "build_capabilities_output().runtimes missing RequiredRuntime::{runtime:?} ({expected}); got {runtime_names:?}"
+            );
+        }
+
+        let uncategorized: Vec<&str> = output
+            .commands
+            .iter()
+            .filter(|cmd| cmd.category == "general")
+            .map(|cmd| cmd.name.as_str())
+            .collect();
+        assert!(
+            uncategorized.is_empty(),
+            "all visible CLI subcommands should have a specific category, found general: {uncategorized:?}"
         );
     }
 }
