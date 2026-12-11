@@ -51,6 +51,18 @@ pub(super) struct WorkerCapacitySnapshot {
     /// Latest memory-pressure sample (0-100; lower means more free RAM). `None`
     /// when telemetry is unavailable.
     pub(super) memory_pressure: Option<f64>,
+    /// Measured free disk space (GB) on the build volume (or root fallback).
+    pub(super) disk_free_gb: Option<f64>,
+}
+
+/// How retry candidate selection ranks eligible untried workers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RetrySelectionStrategy {
+    /// Rank by RAM headroom, total slots, and speed (OOM / runtime faults).
+    Capacity,
+    /// Rank by immediate slot availability and free build-disk headroom first
+    /// (prelaunch `RCH-E330` disk admission contention).
+    DiskHeadroom,
 }
 
 impl WorkerCapacitySnapshot {
@@ -76,6 +88,10 @@ impl WorkerCapacitySnapshot {
             total_slots: worker.total_slots,
             speed_score: worker.speed_score,
             memory_pressure: worker.pressure_memory_pressure,
+            disk_free_gb: worker
+                .pressure_build_disk_free_gb
+                .or(worker.pressure_disk_free_gb)
+                .filter(|gb| gb.is_finite() && *gb >= 0.0),
         }
     }
 
@@ -133,6 +149,22 @@ fn capacity_order(a: &WorkerCapacitySnapshot, b: &WorkerCapacitySnapshot) -> Ord
         })
 }
 
+/// Order two candidates for prelaunch disk-contention retry: prefer workers
+/// with immediately available slots, then highest known build-disk free GB
+/// (known free space beats unknown), then fall back to [`capacity_order`].
+fn disk_headroom_order(a: &WorkerCapacitySnapshot, b: &WorkerCapacitySnapshot) -> Ordering {
+    let a_has_slots = a.free_slots > 0;
+    let b_has_slots = b.free_slots > 0;
+    a_has_slots
+        .cmp(&b_has_slots)
+        .then_with(|| a.disk_free_gb.is_some().cmp(&b.disk_free_gb.is_some()))
+        .then_with(|| match (a.disk_free_gb, b.disk_free_gb) {
+            (Some(fa), Some(fb)) => fa.partial_cmp(&fb).unwrap_or(Ordering::Equal),
+            _ => Ordering::Equal,
+        })
+        .then_with(|| capacity_order(a, b))
+}
+
 /// Pick the best *untried* worker to retry a failed build on — the one with the
 /// most capacity / RAM headroom (see [`capacity_order`]).
 ///
@@ -147,10 +179,21 @@ fn capacity_order(a: &WorkerCapacitySnapshot, b: &WorkerCapacitySnapshot) -> Ord
 /// eligible untried worker remains (retries are exhausted).
 /// A busy candidate is retained: this snapshot may precede a completion, and
 /// the daemon's preferred-worker re-query owns the current slot decision.
+#[cfg(test)]
 pub(super) fn pick_bigger_worker(
     snapshots: &[WorkerCapacitySnapshot],
     tried: &[WorkerId],
     allowed: &[WorkerId],
+) -> Option<WorkerId> {
+    pick_retry_worker(snapshots, tried, allowed, RetrySelectionStrategy::Capacity)
+}
+
+/// Pick the best *untried* eligible worker according to `strategy`.
+pub(super) fn pick_retry_worker(
+    snapshots: &[WorkerCapacitySnapshot],
+    tried: &[WorkerId],
+    allowed: &[WorkerId],
+    strategy: RetrySelectionStrategy,
 ) -> Option<WorkerId> {
     let mut best: Option<&WorkerCapacitySnapshot> = None;
     for candidate in snapshots {
@@ -165,18 +208,24 @@ pub(super) fn pick_bigger_worker(
         }
         best = match best {
             None => Some(candidate),
-            Some(current) => match capacity_order(candidate, current) {
-                Ordering::Greater => Some(candidate),
-                Ordering::Less => Some(current),
-                // Deterministic tie-break: smaller id wins.
-                Ordering::Equal => {
-                    if candidate.id.as_str() < current.id.as_str() {
-                        Some(candidate)
-                    } else {
-                        Some(current)
+            Some(current) => {
+                let ord = match strategy {
+                    RetrySelectionStrategy::Capacity => capacity_order(candidate, current),
+                    RetrySelectionStrategy::DiskHeadroom => disk_headroom_order(candidate, current),
+                };
+                match ord {
+                    Ordering::Greater => Some(candidate),
+                    Ordering::Less => Some(current),
+                    // Deterministic tie-break: smaller id wins.
+                    Ordering::Equal => {
+                        if candidate.id.as_str() < current.id.as_str() {
+                            Some(candidate)
+                        } else {
+                            Some(current)
+                        }
                     }
                 }
-            },
+            }
         };
     }
     best.map(|snapshot| snapshot.id.clone())
@@ -337,6 +386,7 @@ mod tests {
             total_slots,
             speed_score: 50.0,
             memory_pressure,
+            disk_free_gb: None,
         }
     }
 
@@ -424,6 +474,46 @@ mod tests {
         assert_eq!(
             pick_bigger_worker(&snaps, &[], &[]),
             Some(WorkerId::new("aaa"))
+        );
+    }
+
+    #[test]
+    fn disk_headroom_strategy_prefers_highest_free_disk_and_available_slots() {
+        let mut big_low_disk = snap("big-low-disk", true, 64, 32, Some(10.0));
+        big_low_disk.disk_free_gb = Some(24.0);
+        let mut smaller_high_disk = snap("smaller-high-disk", true, 8, 2, Some(25.0));
+        smaller_high_disk.disk_free_gb = Some(135.0);
+        let mut full_huge_disk = snap("full-huge-disk", true, 32, 0, Some(5.0));
+        full_huge_disk.disk_free_gb = Some(250.0);
+        let mut refused = snap("refused", true, 32, 8, Some(5.0));
+        refused.disk_free_gb = Some(200.0);
+
+        let snaps = vec![refused, big_low_disk, smaller_high_disk, full_huge_disk];
+        // Excludes `refused`, prefers immediately available worker with most free disk
+        // over both a bigger low-disk worker and a currently full worker.
+        assert_eq!(
+            pick_retry_worker(
+                &snaps,
+                &[WorkerId::new("refused")],
+                &[],
+                RetrySelectionStrategy::DiskHeadroom,
+            ),
+            Some(WorkerId::new("smaller-high-disk"))
+        );
+        // Once idle workers are exhausted, still falls back to full high-disk worker
+        // so the daemon can re-check current slot availability or queue.
+        assert_eq!(
+            pick_retry_worker(
+                &snaps,
+                &[
+                    WorkerId::new("refused"),
+                    WorkerId::new("smaller-high-disk"),
+                    WorkerId::new("big-low-disk"),
+                ],
+                &[],
+                RetrySelectionStrategy::DiskHeadroom,
+            ),
+            Some(WorkerId::new("full-huge-disk"))
         );
     }
 }

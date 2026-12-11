@@ -457,7 +457,7 @@ fn classify_remote_pipeline_failure(error: &anyhow::Error) -> RemotePipelineFail
         || (is_ssh_command_timeout_error(error) && !error.is::<SourceNamespacePreflightFailure>())
         || error
             .downcast_ref::<crate::transfer::RemoteBuildDiskBudgetExceeded>()
-            .is_some_and(|failure| failure.started)
+            .is_some_and(|failure| failure.started || failure.growth_bytes > 0)
     {
         RemotePipelineFailurePolicy::FailClosedNoLocalFallback
     } else {
@@ -1782,8 +1782,21 @@ fn exit_with_disabled_local_fallback_refusal(
 }
 
 /// A remote build failed for a *worker-fault* reason (OOM/signal-kill, missing
-/// worker system dependency, missing toolchain, or a generic pipeline error):
-/// retry it on a different, higher-capacity worker before the terminal action.
+/// Structured context for a confirmed prelaunch `RCH-E330` disk refusal
+/// (`started == false && growth_bytes == 0`) that is eligible to relocate to
+/// another healthy worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PrelaunchDiskRefusal {
+    free_bytes: u64,
+    max_growth_bytes: u64,
+    min_free_bytes: u64,
+    is_admission_contention: bool,
+    allow_queue_on_busy: bool,
+}
+
+/// Worker-fault failure (OOM / signal kill, missing worker system dependency,
+/// missing toolchain, prelaunch admission refusal, or a generic pipeline error):
+/// retry it on a different eligible worker before the terminal action.
 struct RetryableRemoteFault {
     /// Human-readable reason for logs (why this worker failed).
     log_reason: String,
@@ -1791,6 +1804,37 @@ struct RetryableRemoteFault {
     failed_worker: WorkerId,
     /// What to do once every eligible worker is exhausted.
     on_exhaust: RemoteFaultExhaustAction,
+    /// Present when relocating after a confirmed prelaunch `RCH-E330` disk
+    /// refusal (`started == false && growth_bytes == 0`).
+    disk_refusal: Option<PrelaunchDiskRefusal>,
+}
+
+impl RetryableRemoteFault {
+    fn new(
+        log_reason: String,
+        failed_worker: WorkerId,
+        on_exhaust: RemoteFaultExhaustAction,
+    ) -> Self {
+        Self {
+            log_reason,
+            failed_worker,
+            on_exhaust,
+            disk_refusal: None,
+        }
+    }
+
+    fn retry_strategy(&self) -> RetrySelectionStrategy {
+        if self.disk_refusal.is_some() {
+            RetrySelectionStrategy::DiskHeadroom
+        } else {
+            RetrySelectionStrategy::Capacity
+        }
+    }
+
+    fn allows_queued_retry_on_busy(&self) -> bool {
+        self.disk_refusal
+            .is_some_and(|refusal| refusal.is_admission_contention && refusal.allow_queue_on_busy)
+    }
 }
 
 /// Topology preflight can reject a worker without granting source ownership or
@@ -1902,11 +1946,14 @@ async fn try_retry_on_bigger_worker(
         }
     };
     let snapshots = build_capacity_snapshots(&status);
-    // The biggest candidate may be full right now. Walk down the capacity
-    // order rather than ending retries while smaller workers sit idle.
+    let strategy = fault.retry_strategy();
+    // The best candidate may be full right now. Walk down the ranked order
+    // rather than ending retries while eligible workers sit idle.
     let mut passed_over = tried_workers.to_vec();
     let mut busy_workers = Vec::new();
-    while let Some(chosen) = pick_bigger_worker(snapshots.as_slice(), &passed_over, worker_pin) {
+    while let Some(chosen) =
+        pick_retry_worker(snapshots.as_slice(), &passed_over, worker_pin, strategy)
+    {
         let preferred = vec![chosen.clone()];
         let wrapper_id = durable_lease.wrapper_id();
         match dispatch_retry_selection(durable_lease, release_acknowledged, async || {
@@ -1957,6 +2004,50 @@ async fn try_retry_on_bigger_worker(
                 ));
                 break;
             }
+        }
+    }
+    // If a prelaunch RCH-E330 admission refusal found no immediately idle
+    // worker, but other untried healthy workers are temporarily busy and the
+    // caller permitted queueing, wait once on that non-excluded subset rather
+    // than failing immediately with exit 120.
+    if !busy_workers.is_empty() && fault.allows_queued_retry_on_busy() {
+        let wrapper_id = durable_lease.wrapper_id();
+        if let Some(response) =
+            dispatch_retry_selection(durable_lease, release_acknowledged, async || {
+                query_daemon(
+                    socket_path,
+                    project,
+                    estimated_cores,
+                    disk_headroom_gib,
+                    remote_command,
+                    toolchain,
+                    required_runtime,
+                    command_priority,
+                    None,
+                    Some(std::process::id()),
+                    Some(&wrapper_id),
+                    true,
+                    &busy_workers,
+                    job_mode,
+                    required_tools,
+                    Some(source_topology),
+                    isolated_source,
+                )
+                .await
+            })
+            .await?
+            && (response.worker.is_some() || selection_cancelled_before_start(&response))
+        {
+            let worker_id = response
+                .worker
+                .as_ref()
+                .map(|w| w.id.clone())
+                .unwrap_or_else(|| busy_workers[0].clone());
+            budget.attempt = next_attempt;
+            return Ok(RetryWorkerSelection::Selected {
+                response: Box::new(response),
+                worker_id,
+            });
         }
     }
     Ok(if busy_workers.is_empty() {
@@ -6303,14 +6394,14 @@ pub async fn run_exec(
                         "Remote toolchain failure on {}; will retry on another worker if available",
                         worker.id
                     );
-                    RetryableRemoteFault {
-                        log_reason: "remote toolchain missing".to_string(),
-                        failed_worker: worker.id.clone(),
-                        on_exhaust: RemoteFaultExhaustAction::GatedLocalFallback {
+                    RetryableRemoteFault::new(
+                        "remote toolchain missing".to_string(),
+                        worker.id.clone(),
+                        RemoteFaultExhaustAction::GatedLocalFallback {
                             reason: format!("toolchain missing on {}", worker.id),
                             error: None,
                         },
-                    }
+                    )
                 } else if !job
                     && let Some(env_failure) =
                         detect_worker_system_dependency_failure(&result.stderr, result.exit_code)
@@ -6323,13 +6414,13 @@ pub async fn run_exec(
                         error.code_string(),
                         env_failure.log_detail()
                     );
-                    RetryableRemoteFault {
-                        log_reason: format!(
+                    RetryableRemoteFault::new(
+                        format!(
                             "worker build-environment failure ({})",
                             env_failure.summary()
                         ),
-                        failed_worker: worker.id.clone(),
-                        on_exhaust: RemoteFaultExhaustAction::ExitWithEnvRemediation {
+                        worker.id.clone(),
+                        RemoteFaultExhaustAction::ExitWithEnvRemediation {
                             code: result.exit_code,
                             summary: format!(
                                 "[RCH] remote {} failed [{}] {}",
@@ -6343,7 +6434,7 @@ pub async fn run_exec(
                                 env_failure.remediation()
                             ),
                         },
-                    }
+                    )
                 } else if !job
                     && let Some(signal) = is_signal_killed(result.exit_code)
                     && is_runtime_fault_signal(signal)
@@ -6355,13 +6446,13 @@ pub async fn run_exec(
                         "Remote build killed by SIGILL (exit {}) on {}; cause unverified, runtime bypass requested; retrying elsewhere",
                         result.exit_code, worker.id
                     );
-                    RetryableRemoteFault {
-                        log_reason: format!(
+                    RetryableRemoteFault::new(
+                        format!(
                             "SIGILL observed (exit {}); runtime cause unverified",
                             result.exit_code
                         ),
-                        failed_worker: worker.id.clone(),
-                        on_exhaust: RemoteFaultExhaustAction::ExitWithCode {
+                        worker.id.clone(),
+                        RemoteFaultExhaustAction::ExitWithCode {
                             code: result.exit_code,
                             error_code: None,
                             summary: format!(
@@ -6369,7 +6460,7 @@ pub async fn run_exec(
                                 worker.id
                             ),
                         },
-                    }
+                    )
                 } else if !job
                     && let Some(signal) =
                         wrapped_runtime_fault_signal(result.exit_code, &result.stderr)
@@ -6383,14 +6474,14 @@ pub async fn run_exec(
                         worker.id,
                         result.exit_code
                     );
-                    RetryableRemoteFault {
-                        log_reason: format!(
+                    RetryableRemoteFault::new(
+                        format!(
                             "{} observed in Cargo child (exit {}); runtime cause unverified",
                             signal_name(signal),
                             result.exit_code
                         ),
-                        failed_worker: worker.id.clone(),
-                        on_exhaust: RemoteFaultExhaustAction::ExitWithCode {
+                        worker.id.clone(),
+                        RemoteFaultExhaustAction::ExitWithCode {
                             code: result.exit_code,
                             error_code: None,
                             summary: format!(
@@ -6399,7 +6490,7 @@ pub async fn run_exec(
                                 signal_name(signal)
                             ),
                         },
-                    }
+                    )
                 } else if !job && let Some(signal) = is_signal_killed(result.exit_code) {
                     // The exit code cannot distinguish OOM from an external
                     // kill or SSH/session cleanup. Preserve the retry policy.
@@ -6409,14 +6500,14 @@ pub async fn run_exec(
                         result.exit_code,
                         worker.id
                     );
-                    RetryableRemoteFault {
-                        log_reason: format!(
+                    RetryableRemoteFault::new(
+                        format!(
                             "killed by {} (exit {})",
                             signal_name(signal),
                             result.exit_code
                         ),
-                        failed_worker: worker.id.clone(),
-                        on_exhaust: RemoteFaultExhaustAction::ExitWithCode {
+                        worker.id.clone(),
+                        RemoteFaultExhaustAction::ExitWithCode {
                             code: result.exit_code,
                             error_code: None,
                             summary: format!(
@@ -6425,7 +6516,7 @@ pub async fn run_exec(
                                 signal_name(signal)
                             ),
                         },
-                    }
+                    )
                 } else {
                     // Genuine build/test failure retains its observed status;
                     // finish the existing ack attempt before exposing state.
@@ -6615,11 +6706,11 @@ pub async fn run_exec(
                 if let Some(failure) = source_topology_preflight_failure(&e, &worker.id) {
                     let summary = format!("[RCH] {failure}");
                     reporter.summary_critical(&summary);
-                    RetryableRemoteFault {
-                        log_reason: "source topology incompatible".to_string(),
-                        failed_worker: worker.id.clone(),
-                        on_exhaust: RemoteFaultExhaustAction::RefuseSourceTopology { summary },
-                    }
+                    RetryableRemoteFault::new(
+                        "source topology incompatible".to_string(),
+                        worker.id.clone(),
+                        RemoteFaultExhaustAction::RefuseSourceTopology { summary },
+                    )
                 } else if let Some(failure) =
                     e.downcast_ref::<crate::transfer::RemoteBuildCpuBudgetExceeded>()
                 {
@@ -6627,20 +6718,35 @@ pub async fn run_exec(
                     // and source ownership. The shared retry path below also
                     // requires acknowledged daemon release, excludes this
                     // worker, and consumes the ordinary bounded retry budget.
-                    RetryableRemoteFault {
-                        log_reason: format!("worker CPU admission refused: {}", failure.reason),
-                        failed_worker: worker.id.clone(),
-                        on_exhaust: RemoteFaultExhaustAction::ExitWithCode {
+                    RetryableRemoteFault::new(
+                        format!("worker CPU admission refused: {}", failure.reason),
+                        worker.id.clone(),
+                        RemoteFaultExhaustAction::ExitWithCode {
                             code: release_exit_code,
                             summary: remote_pipeline_failure_summary(&worker.id, &e),
                             error_code: None,
                         },
-                    }
+                    )
                 } else if let Some(failure) =
                     e.downcast_ref::<crate::transfer::RemoteBuildDiskBudgetExceeded>()
                 {
-                    // Only a confirmed pre-start refusal reaches this branch.
-                    // It may relocate; exhausting workers surfaces E330.
+                    // Defense-in-depth: only a confirmed pre-start refusal with
+                    // zero disk growth may relocate; started/mutating failures
+                    // were already stopped fail-closed above.
+                    debug_assert!(!failure.started && failure.growth_bytes == 0);
+                    let is_admission_contention = failure.is_prelaunch_admission_refusal();
+                    warn!(
+                        worker_id = %worker.id,
+                        reason = %failure.reason,
+                        started = failure.started,
+                        growth_bytes = failure.growth_bytes,
+                        free_bytes = failure.free_bytes,
+                        budget_bytes = failure.max_growth_bytes,
+                        min_free_bytes = failure.min_free_bytes,
+                        admission_contention = is_admission_contention,
+                        tried_workers = tried_workers.len(),
+                        "Prelaunch RCH-E330 disk refusal before build start; excluding worker and retrying another eligible candidate"
+                    );
                     RetryableRemoteFault {
                         log_reason: format!("disk admission refused: {}", failure.reason),
                         failed_worker: worker.id.clone(),
@@ -6649,6 +6755,13 @@ pub async fn run_exec(
                             summary: remote_pipeline_failure_summary(&worker.id, &e),
                             error_code: Some("RCH-E330"),
                         },
+                        disk_refusal: Some(PrelaunchDiskRefusal {
+                            free_bytes: failure.free_bytes,
+                            max_growth_bytes: failure.max_growth_bytes,
+                            min_free_bytes: failure.min_free_bytes,
+                            is_admission_contention,
+                            allow_queue_on_busy: wait_for_worker,
+                        }),
                     }
                 } else if let Some(stall) = crate::transfer::find_source_sync_stall(&e) {
                     warn!(
@@ -6663,35 +6776,35 @@ pub async fn run_exec(
                         stall.phase,
                         stall.silence.as_secs()
                     ));
-                    RetryableRemoteFault {
-                        log_reason: format!(
+                    RetryableRemoteFault::new(
+                        format!(
                             "source sync stalled (phase {}, {}s silence)",
                             stall.phase,
                             stall.silence.as_secs()
                         ),
-                        failed_worker: worker.id.clone(),
-                        on_exhaust: RemoteFaultExhaustAction::GatedLocalFallback {
+                        worker.id.clone(),
+                        RemoteFaultExhaustAction::GatedLocalFallback {
                             reason: format!(
                                 "source sync stalled on {} (phase {})",
                                 worker.id, stall.phase
                             ),
                             error: None,
                         },
-                    }
+                    )
                 } else {
                     // Generic pipeline failure — retry on a different worker first.
                     warn!(
                         "Remote execution failed on {}: {:#}; will retry on another worker if available",
                         worker.id, e
                     );
-                    RetryableRemoteFault {
-                        log_reason: "remote execution failed".to_string(),
-                        failed_worker: worker.id.clone(),
-                        on_exhaust: RemoteFaultExhaustAction::GatedLocalFallback {
+                    RetryableRemoteFault::new(
+                        "remote execution failed".to_string(),
+                        worker.id.clone(),
+                        RemoteFaultExhaustAction::GatedLocalFallback {
                             reason: "remote execution failed".to_string(),
                             error: Some(format!("{}: {e:#}", worker.id)),
                         },
-                    }
+                    )
                 }
             }
         };
@@ -6732,22 +6845,49 @@ pub async fn run_exec(
                 response: next_response,
                 worker_id: next_worker,
             } => {
-                warn!(
-                    "Remote build {} on {}; retrying on higher-capacity worker {} (attempt {}/{})",
-                    fault.log_reason,
-                    fault.failed_worker,
-                    next_worker,
-                    retry_budget.attempt,
-                    retry_budget.max_attempts
-                );
-                reporter.summary(&format!(
-                    "[RCH] retry on bigger worker {} (attempt {}/{}) after {} on {}",
-                    next_worker,
-                    retry_budget.attempt,
-                    retry_budget.max_attempts,
-                    fault.log_reason,
-                    fault.failed_worker
-                ));
+                if let Some(disk_refusal) = fault.disk_refusal {
+                    warn!(
+                        failed_worker = %fault.failed_worker,
+                        next_worker = %next_worker,
+                        attempt = retry_budget.attempt,
+                        max_attempts = retry_budget.max_attempts,
+                        free_bytes = disk_refusal.free_bytes,
+                        budget_bytes = disk_refusal.max_growth_bytes,
+                        min_free_bytes = disk_refusal.min_free_bytes,
+                        admission_contention = disk_refusal.is_admission_contention,
+                        "Remote build {} on {}; retrying on eligible worker {} (attempt {}/{})",
+                        fault.log_reason,
+                        fault.failed_worker,
+                        next_worker,
+                        retry_budget.attempt,
+                        retry_budget.max_attempts
+                    );
+                    reporter.summary(&format!(
+                        "[RCH] retry on eligible worker {} (attempt {}/{}) after {} on {}",
+                        next_worker,
+                        retry_budget.attempt,
+                        retry_budget.max_attempts,
+                        fault.log_reason,
+                        fault.failed_worker
+                    ));
+                } else {
+                    warn!(
+                        "Remote build {} on {}; retrying on higher-capacity worker {} (attempt {}/{})",
+                        fault.log_reason,
+                        fault.failed_worker,
+                        next_worker,
+                        retry_budget.attempt,
+                        retry_budget.max_attempts
+                    );
+                    reporter.summary(&format!(
+                        "[RCH] retry on bigger worker {} (attempt {}/{}) after {} on {}",
+                        next_worker,
+                        retry_budget.attempt,
+                        retry_budget.max_attempts,
+                        fault.log_reason,
+                        fault.failed_worker
+                    ));
+                }
                 current_query_preferred = vec![next_worker];
                 response = *next_response;
                 continue;
@@ -7239,7 +7379,9 @@ use formatting::{estimate_local_time_ms, format_duration_ms};
 // worker rather than flooding the local orchestrator. The pure ranking lives in
 // this submodule so it is unit-testable without a live daemon.
 mod fallback_selection;
-use fallback_selection::{build_capacity_snapshots, pick_bigger_worker};
+#[cfg(test)]
+use fallback_selection::pick_bigger_worker;
+use fallback_selection::{RetrySelectionStrategy, build_capacity_snapshots, pick_retry_worker};
 
 fn is_test_kind(kind: Option<CompilationKind>) -> bool {
     matches!(

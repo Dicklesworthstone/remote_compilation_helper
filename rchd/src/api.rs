@@ -5619,6 +5619,25 @@ async fn handle_release_worker_from(
                 )
                 .await;
         }
+
+        // Prelaunch RCH-E330 admission refusal (exit 120 with worker_fault,
+        // without disk-full quarantine) indicates competing reservations or
+        // stale free-space telemetry on this worker. Invalidate cached disk
+        // capacity so subsequent selections refresh before picking it again.
+        if exit_code == 120
+            && request.worker_fault
+            && !worker_disk_full
+            && let Some(endpoint) = worker_endpoint.as_ref()
+            && let Some(worker) = ctx.pool.get(&endpoint.config.id).await
+            && worker.invalidate_disk_capacity_for_endpoint(endpoint).await
+        {
+            info!(
+                build_id = rec.id,
+                worker_id = %release_worker_id,
+                exit_code,
+                "Invalidated cached worker disk capacity after prelaunch RCH-E330 admission refusal"
+            );
+        }
     }
 
     // This path is reached only for a newly durable terminal transition.
@@ -20877,5 +20896,155 @@ mod tests {
                 > base_waiting_streamed
         );
         assert!(metrics.queue_wait_sample_count() > base_wait_samples);
+    }
+
+    #[tokio::test]
+    async fn prelaunch_e330_release_invalidates_worker_disk_capacity_without_quarantine() {
+        use crate::disk_pressure::{DiskHeadroomAdmission, DiskHeadroomRejection};
+
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("w-e330", 4)).await;
+        let worker = pool.get(&WorkerId::new("w-e330")).await.unwrap();
+        let caps = rch_common::WorkerCapabilities {
+            disk_free_gb: Some(75.0),
+            disk_total_gb: Some(900.0),
+            build_disk_free_gb: Some(75.0),
+            build_disk_total_gb: Some(900.0),
+            ..Default::default()
+        };
+        worker.set_capabilities(caps.clone()).await;
+        let ctx = make_test_context(pool.clone());
+
+        // Control: ordinary build failure (exit 101) preserves cached disk capacity.
+        let before_normal = worker.disk_capacity_observation().await.unwrap();
+        let normal_build = ctx
+            .history
+            .try_start_active_build_with_waiter(
+                "proj-normal".into(),
+                "w-e330".into(),
+                "cargo test -p rch-hook".into(),
+                0,
+                Some("wrap-normal".into()),
+                1,
+                rch_common::BuildLocation::Remote,
+                None,
+                DiskHeadroomAdmission {
+                    requested_gib: 13,
+                    floor_gib: 10,
+                    capacity: Some(before_normal.clone()),
+                    warm_policy: None,
+                },
+                Some(worker.endpoint_snapshot().await),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(worker.reserve_slots(1).await);
+        handle_release_worker(
+            &ctx,
+            ReleaseRequest {
+                worker_id: WorkerId::new("w-e330"),
+                slots: 1,
+                build_id: Some(normal_build.id),
+                exit_code: Some(101),
+                duration_ms: Some(250),
+                bytes_transferred: None,
+                transfer: None,
+                disk_peak_output_bytes: None,
+                disk_peak_growth_bytes: None,
+                disk_observation: None,
+                local_wrapper_id: Some("wrap-normal".into()),
+                timing: None,
+                worker_fault: false,
+                worker_disk_full: false,
+                worker_disk_roots: Vec::new(),
+                worker_live_checkout_refused: false,
+                worker_source_busy: false,
+                worker_source_topology_mismatch: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            worker.disk_capacity_observation().await.is_some(),
+            "normal test failure must not discard fresh disk telemetry"
+        );
+
+        // Refresh capabilities before starting the second build (the first
+        // completion fenced the prior sample in BuildHistory).
+        worker.set_capabilities(caps.clone()).await;
+
+        // Prelaunch RCH-E330 admission refusal (exit 120 + worker_fault, not disk-full)
+        // invalidates cached disk capacity without quarantining or tripping the circuit.
+        let before_e330 = worker.disk_capacity_observation().await.unwrap();
+        let stale_token = DiskHeadroomAdmission {
+            requested_gib: 13,
+            floor_gib: 10,
+            capacity: Some(before_e330),
+            warm_policy: None,
+        };
+        assert!(stale_token.check("w-e330", 0).is_ok());
+
+        let e330_build = ctx
+            .history
+            .try_start_active_build_with_waiter(
+                "proj-e330".into(),
+                "w-e330".into(),
+                "cargo test -p rch-hook".into(),
+                0,
+                Some("wrap-e330".into()),
+                1,
+                rch_common::BuildLocation::Remote,
+                None,
+                stale_token.clone(),
+                Some(worker.endpoint_snapshot().await),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(worker.reserve_slots(1).await);
+        handle_release_worker(
+            &ctx,
+            ReleaseRequest {
+                worker_id: WorkerId::new("w-e330"),
+                slots: 1,
+                build_id: Some(e330_build.id),
+                exit_code: Some(120),
+                duration_ms: Some(150),
+                bytes_transferred: None,
+                transfer: None,
+                disk_peak_output_bytes: None,
+                disk_peak_growth_bytes: None,
+                disk_observation: None,
+                local_wrapper_id: Some("wrap-e330".into()),
+                timing: None,
+                worker_fault: true,
+                worker_disk_full: false,
+                worker_disk_roots: Vec::new(),
+                worker_live_checkout_refused: false,
+                worker_source_busy: false,
+                worker_source_topology_mismatch: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            worker.disk_capacity_observation().await.is_none(),
+            "prelaunch E330 release must clear cached disk capacity"
+        );
+        assert_eq!(
+            stale_token.check("w-e330", 0),
+            Err(DiskHeadroomRejection::Stale),
+            "previously captured disk capacity token must be fenced stale"
+        );
+        assert!(
+            worker.lifecycle().await.bypass_cause.is_none(),
+            "prelaunch E330 contention must not quarantine the worker"
+        );
+        assert_eq!(worker.status().await, WorkerStatus::Healthy);
+        assert_eq!(worker.used_slots(), 0);
+
+        // Fresh capability publication restores admission cleanly.
+        worker.set_capabilities(caps).await;
+        assert!(worker.disk_capacity_observation().await.is_some());
     }
 }

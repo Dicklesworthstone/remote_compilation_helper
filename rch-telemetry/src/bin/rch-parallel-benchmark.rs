@@ -1,5 +1,7 @@
 //! Operator entry point for the paired compilation throughput workload.
 
+#![forbid(unsafe_code)]
+
 use clap::Parser;
 use rch_telemetry::benchmarks::parallel_compilation::ParallelCompilationBenchmark;
 use std::path::PathBuf;

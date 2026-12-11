@@ -923,17 +923,44 @@ impl BuildDiskBudget {
         })
     }
 
+    /// Whether this Cargo command explicitly targets a single literal package
+    /// (`-p <pkg>` / `--package <pkg>`) without wide workspace/all-target flags.
+    pub fn has_single_package_scope(command: &str) -> bool {
+        let classification = crate::classify_command(command);
+        if classification
+            .kind
+            .is_some_and(|kind| kind.command_base() == "cargo")
+        {
+            return matches!(
+                crate::patterns::cargo_build_scope(
+                    classification
+                        .extracted_command
+                        .as_deref()
+                        .unwrap_or(command),
+                ),
+                crate::patterns::CargoBuildScope::SinglePackage
+            );
+        }
+        false
+    }
+
     /// Conservative cold output estimates until this project and command have
     /// successful, attributable worker measurements. Test workspaces have much
-    /// larger linker and incremental outputs than metadata-only checks.
+    /// larger linker and incremental outputs than metadata-only checks, while
+    /// explicit single-package `-p <pkg>` invocations stay smaller than full
+    /// default-member workspace builds without weakening worker-side active
+    /// growth monitoring or protected floors.
     pub fn cold_growth_gib(command: &str) -> Option<u32> {
         let wide = Self::has_wide_scope(command);
+        let single_package = !wide && Self::has_single_package_scope(command);
         Some(match crate::classify_command(command).kind? {
             CompilationKind::CargoTest
             | CompilationKind::CargoNextest
             | CompilationKind::CargoBench => {
                 if wide {
                     32
+                } else if single_package {
+                    10
                 } else {
                     24
                 }
@@ -941,6 +968,8 @@ impl BuildDiskBudget {
             CompilationKind::CargoBuild | CompilationKind::CargoZigbuild => {
                 if wide {
                     16
+                } else if single_package {
+                    4
                 } else {
                     8
                 }
@@ -6471,6 +6500,61 @@ retry_max = 2
                 "cold prior for {command:?}"
             );
         }
+    }
+
+    #[test]
+    fn build_disk_budget_narrow_single_package_cold_priors_stay_bounded_and_safe() {
+        for (command, expected_single, expected_gib) in [
+            ("cargo test --locked -p rch-hook --test protocol", true, 10),
+            ("cargo test -p rch-hook", true, 10),
+            ("cargo test --package rch-hook", true, 10),
+            ("cargo test --package=rch-hook", true, 10),
+            ("cargo test -prch-hook", true, 10),
+            ("cargo test -p=rch-hook", true, 10),
+            ("cargo test -qp rch-hook", true, 10),
+            ("cargo nextest run -p rch-hook", true, 10),
+            ("cargo bench -p rch-common", true, 10),
+            ("cargo build -p rch-hook", true, 4),
+            ("cargo check -p rch-hook", true, 2),
+            ("cargo clippy -p rch-hook", true, 2),
+            ("cargo test -p rch-hook -- --workspace", true, 10),
+            // Multi-package, bare workspace, wide flags, globs, or missing operands stay conservative.
+            ("cargo test -p rch-hook -p rch-common", false, 24),
+            ("cargo test", false, 24),
+            ("cargo test -p rch-hook --all-targets", false, 32),
+            ("cargo test -p rch-hook --workspace", false, 32),
+            ("cargo test -p rch-hook --all-features", false, 32),
+            ("cargo test -p 'rch-*'", false, 32),
+            ("cargo test -p", false, 32),
+            ("cargo test --package=", false, 32),
+            ("cargo test -p rch-hook --exclude rchd", false, 24),
+            ("cargo test -- -p rch-hook", false, 24),
+            ("cargo test --test -p", false, 24),
+            ("cargo build --workspace", false, 16),
+            ("cargo build -p rch-hook --all-targets", false, 16),
+        ] {
+            assert_eq!(
+                BuildDiskBudget::has_single_package_scope(command),
+                expected_single,
+                "single-package scope for {command:?}"
+            );
+            assert_eq!(
+                BuildDiskBudget::cold_growth_gib(command),
+                Some(expected_gib),
+                "cold prior for {command:?}"
+            );
+        }
+        // Single-package test cold budget (13 GiB) is substantially smaller than
+        // bare workspace default (30 GiB) and --workspace (40 GiB) while keeping
+        // the 10 GiB protected floor intact.
+        let single =
+            BuildDiskBudget::cold_for_command("cargo test --locked -p rch-hook --test protocol")
+                .unwrap();
+        let workspace = BuildDiskBudget::cold_for_command("cargo test --workspace").unwrap();
+        assert_eq!(single.max_growth_bytes, 13 * BuildDiskBudget::GIB);
+        assert_eq!(single.min_free_bytes, 10 * BuildDiskBudget::GIB);
+        assert_eq!(workspace.max_growth_bytes, 40 * BuildDiskBudget::GIB);
+        assert_eq!(workspace.min_free_bytes, 10 * BuildDiskBudget::GIB);
     }
 
     #[test]

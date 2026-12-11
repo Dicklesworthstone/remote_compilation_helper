@@ -21,7 +21,7 @@ use std::time::Instant;
 // mirror is replaceable; disabled initialization cannot pin an exporter forever.
 static PROMETHEUS_METRICS: LazyLock<Result<Metrics>> = LazyLock::new(|| {
     let metrics = Metrics::new()?;
-    metrics.register(&super::REGISTRY)?;
+    metrics.register_daemon_metrics(&super::REGISTRY)?;
     Ok(metrics)
 });
 static REQUEST_METRICS: RwLock<Option<Metrics>> = RwLock::new(None);
@@ -134,22 +134,35 @@ mod tests {
         };
         let registry = prometheus::Registry::new();
         let metrics = Metrics::new().expect("metrics");
-        metrics.register(&registry).expect("register metrics");
+        metrics
+            .register_daemon_metrics(&registry)
+            .expect("register daemon metrics");
         let (metrics, exporter) = configured_metrics(&config, metrics).expect("disabled config");
         assert!(
             exporter.is_none(),
             "disabled even with a configured endpoint"
         );
         assert!(!metrics.otel_enabled());
+        // Even if CLI-only metrics are mutated on this handle, they must not be
+        // registered on the daemon's Prometheus registry.
+        metrics.record_doctor_verdict("pass", "full");
+        metrics.record_hook_invocation("pass_through");
         drop(RequestDuration::start(Some(metrics)));
         let mut text = Vec::new();
         prometheus::TextEncoder::new()
             .encode(&registry.gather(), &mut text)
             .expect("encode registered metrics");
+        let rendered = String::from_utf8(text).unwrap();
         assert!(
-            String::from_utf8(text)
-                .unwrap()
-                .contains("rch_request_duration_seconds_count{entrypoint=\"rchd_api\"} 1\n")
+            rendered.contains("rch_request_duration_seconds_count{entrypoint=\"rchd_api\"} 1\n")
+        );
+        assert!(
+            !rendered.contains("rch_doctor_"),
+            "daemon registry must not export rch_doctor_* families:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("rch_hook_"),
+            "daemon registry must not export rch_hook_* families:\n{rendered}"
         );
     }
 }

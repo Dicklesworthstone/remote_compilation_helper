@@ -5180,6 +5180,7 @@ fn exact_exec_worker_overrides_preferences_and_retries_cannot_escape() {
             total_slots: 64,
             speed_score: 100.0,
             memory_pressure: None,
+            disk_free_gb: None,
         },
         WorkerCapacitySnapshot {
             id: WorkerId::new("native-worker"),
@@ -5189,6 +5190,7 @@ fn exact_exec_worker_overrides_preferences_and_retries_cannot_escape() {
             total_slots: 4,
             speed_score: 50.0,
             memory_pressure: None,
+            disk_free_gb: None,
         },
     ];
     assert_eq!(
@@ -6461,10 +6463,10 @@ async fn retry_failover_socket_preserves_endpoint_and_admission_constraints() {
 }
 
 fn retry_budget_test_fault(worker: &str, topology_refusal: bool) -> RetryableRemoteFault {
-    RetryableRemoteFault {
-        log_reason: "fixture worker refusal".into(),
-        failed_worker: WorkerId::new(worker),
-        on_exhaust: if topology_refusal {
+    RetryableRemoteFault::new(
+        "fixture worker refusal".into(),
+        WorkerId::new(worker),
+        if topology_refusal {
             RemoteFaultExhaustAction::RefuseSourceTopology {
                 summary: "fixture topology mismatch".into(),
             }
@@ -6475,7 +6477,7 @@ fn retry_budget_test_fault(worker: &str, topology_refusal: bool) -> RetryableRem
                 error_code: None,
             }
         },
-    }
+    )
 }
 
 #[test]
@@ -10041,6 +10043,325 @@ fn disk_budget_failures_preserve_owner_peak_and_never_replay_started_work() {
             );
         }
     }
+
+    // Planted negative: even when `started == false`, non-zero disk growth
+    // MUST fail closed and never silently replay on another worker.
+    let mutating_refusal = crate::transfer::RemoteBuildDiskBudgetExceeded {
+        worker_id: worker.as_str().into(),
+        roots: vec!["/build-volume/target".into()],
+        reason: "admission".into(),
+        started: false,
+        free_bytes: 50 * rch_common::BuildDiskBudget::GIB,
+        growth_bytes: 1,
+        max_growth_bytes: 13 * rch_common::BuildDiskBudget::GIB,
+        min_free_bytes: 10 * rch_common::BuildDiskBudget::GIB,
+        peak_output_bytes: Some(1),
+        required_growth_bytes: None,
+        detail: "unexpected non-zero growth before launch".into(),
+    };
+    assert!(!mutating_refusal.is_prelaunch_admission_refusal());
+    assert_eq!(
+        classify_remote_pipeline_failure(&anyhow::Error::new(mutating_refusal)),
+        RemotePipelineFailurePolicy::FailClosedNoLocalFallback,
+        "non-zero disk growth must never silently retry"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn prelaunch_disk_admission_refusal_relocates_to_highest_disk_worker_and_queues_when_busy() {
+    let _guard = test_guard!();
+    let directory = tempfile::Builder::new()
+        .prefix("rch-e330-retry-")
+        .tempdir()
+        .unwrap()
+        .keep();
+    let sockets = rch_common::testing::short_socket_dir();
+    let socket = sockets.path().join("e330.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+
+    // Worker A (refused-a) already failed prelaunch RCH-E330 and is in `tried`.
+    // Worker C (big-low-disk) has more CPU slots (64) and lower RAM pressure,
+    // while Worker B (high-disk) has 140 GiB free vs 22 GiB on C.
+    let status = serde_json::json!({
+        "daemon": {
+            "pid": 11,
+            "uptime_secs": 10,
+            "version": "e330-retry",
+            "socket_path": socket,
+            "started_at": "2026-12-11T00:00:00Z",
+            "workers_total": 3,
+            "workers_healthy": 3,
+            "slots_total": 88,
+            "slots_available": 88
+        },
+        "workers": [
+            {
+                "id": "refused-a", "host": "a.invalid", "user": "test",
+                "status": "healthy", "circuit_state": "closed",
+                "used_slots": 0, "total_slots": 16, "speed_score": 95.0,
+                "pressure_state": "warning", "pressure_build_disk_free_gb": 74.0,
+                "pressure_memory_pressure": 10.0, "last_error": null
+            },
+            {
+                "id": "big-low-disk", "host": "c.invalid", "user": "test",
+                "status": "healthy", "circuit_state": "closed",
+                "used_slots": 0, "total_slots": 64, "speed_score": 99.0,
+                "pressure_state": "warning", "pressure_build_disk_free_gb": 22.0,
+                "pressure_memory_pressure": 5.0, "last_error": null
+            },
+            {
+                "id": "high-disk", "host": "b.invalid", "user": "test",
+                "status": "healthy", "circuit_state": "closed",
+                "used_slots": 0, "total_slots": 8, "speed_score": 50.0,
+                "pressure_state": "healthy", "pressure_build_disk_free_gb": 140.0,
+                "pressure_memory_pressure": 30.0, "last_error": null
+            }
+        ],
+        "active_builds": [], "recent_builds": [], "issues": [],
+        "stats": {
+            "total_builds": 0, "success_count": 0, "failure_count": 0,
+            "remote_count": 0, "local_count": 0, "avg_duration_ms": 0
+        }
+    });
+
+    // Phase 1: `high-disk` is immediately admitted ahead of `big-low-disk`,
+    // and `refused-a` is never queried.
+    // Phase 2: both `high-disk` and `big-low-disk` return AllWorkersBusy on
+    // non-blocking probes, then one queued request restricted strictly to
+    // `[high-disk, big-low-disk]` succeeds on `high-disk`.
+    let writer = retry_selection_test_lease(directory.join("lease.json"));
+    let server = async move {
+        let mut observed_requests = Vec::new();
+        for exchange in 0..6 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut output) = stream.into_split();
+            let mut reader = TokioBufReader::new(reader);
+            let mut request = String::new();
+            reader.read_line(&mut request).await.unwrap();
+            observed_requests.push(request.clone());
+            let body = match exchange {
+                0 | 2 => {
+                    assert_eq!(request, "GET /status\n");
+                    status.to_string()
+                }
+                1 => {
+                    assert!(
+                        request.contains("&worker=high-disk"),
+                        "disk headroom retry must try highest-free-disk worker first: {request}"
+                    );
+                    assert!(
+                        !request.contains("refused-a"),
+                        "must exclude refused worker: {request}"
+                    );
+                    serde_json::to_string(&SelectionResponse {
+                        worker: Some(rch_common::SelectedWorker {
+                            id: WorkerId::new("high-disk"),
+                            host: "b.invalid".into(),
+                            user: "test".into(),
+                            identity_file: "/unused/key".into(),
+                            remote_base: None,
+                            slots_available: 8,
+                            reserved_slots: Some(2),
+                            speed_score: 50.0,
+                            declared_os: None,
+                            project_lane: 0,
+                            disk_budget: None,
+                        }),
+                        build_id: Some(1002),
+                        reason: SelectionReason::Success,
+                        diagnostics: None,
+                    })
+                    .unwrap()
+                }
+                3 => {
+                    assert!(request.contains("&worker=high-disk"), "{request}");
+                    assert!(!request.contains("&wait=1"), "{request}");
+                    serde_json::to_string(&SelectionResponse {
+                        worker: None,
+                        build_id: None,
+                        reason: SelectionReason::AllWorkersBusy,
+                        diagnostics: None,
+                    })
+                    .unwrap()
+                }
+                4 => {
+                    assert!(request.contains("&worker=big-low-disk"), "{request}");
+                    assert!(!request.contains("&wait=1"), "{request}");
+                    serde_json::to_string(&SelectionResponse {
+                        worker: None,
+                        build_id: None,
+                        reason: SelectionReason::AllWorkersBusy,
+                        diagnostics: None,
+                    })
+                    .unwrap()
+                }
+                5 => {
+                    assert!(
+                        request.contains("&wait=1"),
+                        "queued retry must enable waiting: {request}"
+                    );
+                    assert!(request.contains("worker=high-disk"), "{request}");
+                    assert!(request.contains("worker=big-low-disk"), "{request}");
+                    assert!(
+                        !request.contains("refused-a"),
+                        "queued retry must strictly exclude refusing worker: {request}"
+                    );
+                    serde_json::to_string(&SelectionResponse {
+                        worker: Some(rch_common::SelectedWorker {
+                            id: WorkerId::new("high-disk"),
+                            host: "b.invalid".into(),
+                            user: "test".into(),
+                            identity_file: "/unused/key".into(),
+                            remote_base: None,
+                            slots_available: 8,
+                            reserved_slots: Some(2),
+                            speed_score: 50.0,
+                            declared_os: None,
+                            project_lane: 0,
+                            disk_budget: None,
+                        }),
+                        build_id: Some(1003),
+                        reason: SelectionReason::Success,
+                        diagnostics: None,
+                    })
+                    .unwrap()
+                }
+                _ => unreachable!(),
+            };
+            output
+                .write_all(format!("HTTP/1.0 200 OK\r\n\r\n{body}").as_bytes())
+                .await
+                .unwrap();
+            output.shutdown().await.unwrap();
+        }
+        observed_requests
+    };
+
+    let client = async {
+        let mut budget = RemoteRetryBudget {
+            attempt: 1,
+            max_attempts: 3,
+            source_content_receipt: false,
+        };
+        let failure = crate::transfer::RemoteBuildDiskBudgetExceeded {
+            worker_id: "refused-a".into(),
+            roots: vec!["/data/projects/demo".into()],
+            reason: "admission".into(),
+            started: false,
+            free_bytes: 74 * rch_common::BuildDiskBudget::GIB,
+            growth_bytes: 0,
+            max_growth_bytes: 13 * rch_common::BuildDiskBudget::GIB,
+            min_free_bytes: 10 * rch_common::BuildDiskBudget::GIB,
+            peak_output_bytes: Some(0),
+            required_growth_bytes: None,
+            detail: "free space cannot cover active build reservations and protected floor".into(),
+        };
+        assert!(failure.is_prelaunch_admission_refusal());
+        assert_eq!(
+            classify_remote_pipeline_failure(&anyhow::Error::new(failure.clone())),
+            RemotePipelineFailurePolicy::AllowLocalFallback
+        );
+        let fault = RetryableRemoteFault {
+            log_reason: format!("disk admission refused: {}", failure.reason),
+            failed_worker: WorkerId::new("refused-a"),
+            on_exhaust: RemoteFaultExhaustAction::ExitWithCode {
+                code: 120,
+                summary: "refused".into(),
+                error_code: Some("RCH-E330"),
+            },
+            disk_refusal: Some(PrelaunchDiskRefusal {
+                free_bytes: failure.free_bytes,
+                max_growth_bytes: failure.max_growth_bytes,
+                min_free_bytes: failure.min_free_bytes,
+                is_admission_contention: true,
+                allow_queue_on_busy: true,
+            }),
+        };
+        let tried = vec![WorkerId::new("refused-a")];
+
+        let toolchain = rch_common::ToolchainInfo::new(
+            "nightly",
+            Some("2026-08-31".into()),
+            "rustc 1.96.0-nightly",
+        );
+
+        // Phase 1: immediate relocation to highest-free-disk worker.
+        let first = try_retry_on_bigger_worker(
+            &mut budget,
+            &fault,
+            socket.to_str().unwrap(),
+            "demo",
+            2,
+            0,
+            "cargo test --locked -p rch-hook --test protocol",
+            Some(&toolchain),
+            RequiredRuntime::Rust,
+            CommandPriority::Normal,
+            &tried,
+            &[],
+            false,
+            &[],
+            &rch_common::SourceTopology::from_policy(&PathTopologyPolicy::default()),
+            false,
+            &writer,
+            true,
+            &HookReporter::new(OutputVisibility::None),
+        )
+        .await
+        .unwrap();
+        let RetryWorkerSelection::Selected {
+            response,
+            worker_id,
+        } = first
+        else {
+            panic!("expected immediate relocation to high-disk worker");
+        };
+        assert_eq!(worker_id, WorkerId::new("high-disk"));
+        assert_eq!(response.build_id, Some(1002));
+        assert_eq!(budget.attempt, 2);
+
+        // Settle the lease as a retired build on refused-a again to exercise
+        // Phase 2 (all untried workers temporarily busy -> queued fallback).
+        writer.admit(1002, &WorkerId::new("refused-a")).unwrap();
+        let second = try_retry_on_bigger_worker(
+            &mut budget,
+            &fault,
+            socket.to_str().unwrap(),
+            "demo",
+            2,
+            0,
+            "cargo test --locked -p rch-hook --test protocol",
+            Some(&toolchain),
+            RequiredRuntime::Rust,
+            CommandPriority::Normal,
+            &tried,
+            &[],
+            false,
+            &[],
+            &rch_common::SourceTopology::from_policy(&PathTopologyPolicy::default()),
+            false,
+            &writer,
+            true,
+            &HookReporter::new(OutputVisibility::None),
+        )
+        .await
+        .unwrap();
+        let RetryWorkerSelection::Selected {
+            response,
+            worker_id,
+        } = second
+        else {
+            panic!("expected queued relocation to high-disk worker after AllWorkersBusy");
+        };
+        assert_eq!(worker_id, WorkerId::new("high-disk"));
+        assert_eq!(response.build_id, Some(1003));
+        assert_eq!(budget.attempt, 3);
+    };
+
+    let (requests, ()) = tokio::join!(server, client);
+    assert_eq!(requests.len(), 6);
+    let _ = std::fs::remove_dir_all(&directory);
 }
 
 #[test]

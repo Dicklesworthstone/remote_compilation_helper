@@ -1476,6 +1476,14 @@ pub(crate) struct RemoteBuildDiskBudgetExceeded {
     pub roots: Vec<String>,
 }
 
+impl RemoteBuildDiskBudgetExceeded {
+    /// Whether this failure is a confirmed prelaunch admission refusal where no
+    /// remote build process started and zero disk growth occurred.
+    pub(crate) fn is_prelaunch_admission_refusal(&self) -> bool {
+        !self.started && self.growth_bytes == 0 && self.reason == "admission"
+    }
+}
+
 /// Attempt-bound worker admission refusal. The payload has not started, but
 /// source ownership and durable completion still have to be reconciled before
 /// the caller may release its local reservation or select another worker.

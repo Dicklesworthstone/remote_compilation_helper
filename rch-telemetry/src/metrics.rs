@@ -379,6 +379,16 @@ impl Metrics {
         Ok(())
     }
 
+    /// Register only the daemon-produced collector (`rch_request_duration_seconds`).
+    ///
+    /// `rchd` only emits `rch_request_duration_seconds{entrypoint="rchd_api"}`;
+    /// keeping `rch_doctor_*` and `rch_hook_*` out of the daemon's Prometheus
+    /// registry avoids exporting 12 zero-producer families on `:9100/metrics`.
+    pub fn register_daemon_metrics(&self, registry: &Registry) -> prometheus::Result<()> {
+        register_collector(registry, Box::new(self.request_duration_seconds.clone()))?;
+        Ok(())
+    }
+
     /// Return the static metric inventory.
     pub fn specs() -> &'static [MetricSpec] {
         METRIC_SPECS
@@ -1444,6 +1454,42 @@ mod tests {
                 .with_label_values(&["other"])
                 .get(),
             1.0
+        );
+    }
+
+    #[test]
+    fn register_daemon_metrics_only_registers_request_duration() {
+        let registry = Registry::new();
+        let metrics = Metrics::new().expect("metrics construct");
+        metrics
+            .register_daemon_metrics(&registry)
+            .expect("register daemon metrics");
+
+        // Touch every single CLI + daemon collector so any accidentally
+        // registered family would show up in `registry.gather()`.
+        metrics.record_doctor_verdict("pass", "full");
+        metrics.observe_doctor_probe_duration("ssh", "pass", 0.05);
+        metrics.record_doctor_diagnostic("RCH-E100", "warning");
+        metrics.record_doctor_fix_step("applied");
+        metrics.observe_doctor_fix_duration("applied", 0.05);
+        metrics.record_doctor_daemon_unreachable();
+        metrics.record_hook_invocation("pass_through");
+        metrics.observe_hook_duration("pass_through", 0.001);
+        metrics.observe_hook_classify_duration("non_compilation", 0.0002);
+        metrics.record_hook_config_cache("hit", "fresh");
+        metrics.record_hook_fail_open("daemon_unreachable");
+        metrics.record_hook_autostart_lock("acquired");
+        metrics.observe_request_duration("rchd_api", 0.01);
+
+        let family_names: Vec<String> = registry
+            .gather()
+            .into_iter()
+            .map(|mf| mf.name().to_string())
+            .collect();
+        assert_eq!(
+            family_names,
+            vec!["rch_request_duration_seconds".to_string()],
+            "daemon registration must not expose CLI doctor/hook families"
         );
     }
 }

@@ -2551,6 +2551,33 @@ impl WorkerState {
         self.disk_capacity_observation.read().await.clone()
     }
 
+    /// Invalidate cached disk capacity for the active endpoint after a
+    /// prelaunch worker-side disk admission refusal (`RCH-E330`, exit 120).
+    ///
+    /// Bumps the generation fence so any in-flight capability probes cannot
+    /// restore stale free-space telemetry, clears the cached observation so
+    /// selection triggers a fresh probe before re-admitting disk-budgeted
+    /// builds, and clears `next_probe` so the refresh can run immediately
+    /// without quarantining the worker or disrupting its SSH circuit.
+    pub(crate) async fn invalidate_disk_capacity_for_endpoint(
+        &self,
+        endpoint: &WorkerEndpointSnapshot,
+    ) -> bool {
+        let Some(_guard) = self.lock_current_endpoint(endpoint).await else {
+            return false;
+        };
+        self.disk_capacity_generation.fetch_add(1, Ordering::AcqRel);
+        *self.disk_capacity_observation.write().await = None;
+        let transport = self.transport();
+        if let Ok(_probe) = transport.probe.try_lock() {
+            let mut state = transport.state.lock().await;
+            if self.connection_is_ready() && !state.down {
+                state.next_probe = None;
+            }
+        }
+        true
+    }
+
     /// Re-evaluate concrete toolchains after a successful inventory reload.
     /// Keep existing ownership, health and disk observations, but also fence
     /// capability probes that started before this explicit refresh boundary.

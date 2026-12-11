@@ -50,15 +50,9 @@ tokio-cron-scheduler = { workspace = true }
 cron = { workspace = true }
 uuid = { workspace = true }
 
-# Metrics and Observability
+# Metrics and Observability (OTLP export runs through rch-telemetry)
 prometheus = { workspace = true }
 lazy_static = { workspace = true }
-
-# OpenTelemetry
-opentelemetry = { workspace = true }
-opentelemetry_sdk = { workspace = true }
-opentelemetry-otlp = { workspace = true }
-tracing-opentelemetry = { workspace = true }
 
 # HTTP server for metrics endpoint
 axum = { workspace = true }

@@ -40,4 +40,4 @@ proptest = "1.11.0"
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 
 [lints.rust]
-unsafe_code = "deny"
+unsafe_code = "forbid"

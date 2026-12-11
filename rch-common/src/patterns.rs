@@ -3269,10 +3269,23 @@ pub(crate) fn unquote_literal_option_word(token: &str) -> &str {
     }
 }
 
+/// Cargo build-scope tier for cold disk-headroom estimation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CargoBuildScope {
+    /// Explicitly targets one literal package (`-p <pkg>` / `--package <pkg>`)
+    /// with no workspace-wide or all-target/all-feature expansion flags.
+    SinglePackage,
+    /// Default scope (no wide flags, not narrowed to a single package).
+    Default,
+    /// Explicit workspace-wide / all-target / all-feature build, or uncertain
+    /// shell syntax / expansion (always stays conservative).
+    Wide,
+}
+
 /// Size an already-classified Cargo invocation from its literal build options.
 /// The caller supplies the classifier's extracted compilation command, not an
 /// entire `&&` chain or outer shell wrapper. This grants no offload authority.
-pub(crate) fn cargo_build_scope_is_wide(command: &str) -> bool {
+pub(crate) fn cargo_build_scope(command: &str) -> CargoBuildScope {
     let command = match find_first_structural_boundary(command) {
         Some(boundary)
             if matches!(boundary.kind, BoundaryKind::Pipe | BoundaryKind::Background)
@@ -3284,34 +3297,68 @@ pub(crate) fn cargo_build_scope_is_wide(command: &str) -> bool {
         // them (`cargo test >log --workspace`). A shell-word parser does not
         // remove redirection operands, so keep the broad prior rather than
         // guessing that all words after the first redirect are filenames.
-        Some(_) => return true,
+        Some(_) => return CargoBuildScope::Wide,
         None => command,
     };
     let normalized = normalize_command(command);
     let Ok(words) = shell_words::split(normalized.as_ref()) else {
-        return true;
+        return CargoBuildScope::Wide;
     };
     let mut words = words.iter().map(String::as_str);
     if !matches!(
         words.next(),
         Some("cargo" | "cargo-zigbuild" | "cargo-xwin")
     ) {
-        return true;
+        return CargoBuildScope::Wide;
     }
     // Expansion may introduce extra options even inside a nominal operand.
     // shell_words removes quoting without expanding, so uncertain words keep
     // the broad prior. No shell is evaluated to estimate a disk reservation.
     let literal = |word: &str| !word.contains(['$', '`', '*', '?', '[', '{', '}', '<', '>']);
+    let mut package_count: usize = 0;
+    let mut saw_exclude = false;
     while let Some(word) = words.next() {
         if word == "--" {
             break;
         }
         if !literal(word) {
-            return true;
+            return CargoBuildScope::Wide;
+        }
+        if word == "--package"
+            || matches!(
+                crate::cargo_args::short_value_option(word),
+                Some(('p', None))
+            )
+        {
+            let Some(pkg) = words.next() else {
+                return CargoBuildScope::Wide;
+            };
+            if pkg.is_empty() || !literal(pkg) {
+                return CargoBuildScope::Wide;
+            }
+            package_count = package_count.saturating_add(1);
+            continue;
+        }
+        if let Some(pkg) = word.strip_prefix("--package=") {
+            if pkg.is_empty() {
+                return CargoBuildScope::Wide;
+            }
+            package_count = package_count.saturating_add(1);
+            continue;
+        }
+        if let Some(('p', Some(offset))) = crate::cargo_args::short_value_option(word) {
+            if word[offset..].is_empty() {
+                return CargoBuildScope::Wide;
+            }
+            package_count = package_count.saturating_add(1);
+            continue;
+        }
+        if word == "--exclude" || word.starts_with("--exclude=") {
+            saw_exclude = true;
         }
         if crate::cargo_args::takes_separate_value(word) {
             if !words.next().is_some_and(literal) {
-                return true;
+                return CargoBuildScope::Wide;
             }
             continue;
         }
@@ -3319,10 +3366,19 @@ pub(crate) fn cargo_build_scope_is_wide(command: &str) -> bool {
             word,
             "--workspace" | "--all" | "--all-targets" | "--all-features"
         ) {
-            return true;
+            return CargoBuildScope::Wide;
         }
     }
-    false
+    if package_count == 1 && !saw_exclude {
+        CargoBuildScope::SinglePackage
+    } else {
+        CargoBuildScope::Default
+    }
+}
+
+/// Whether an already-classified Cargo invocation has wide workspace/all-target scope.
+pub(crate) fn cargo_build_scope_is_wide(command: &str) -> bool {
+    matches!(cargo_build_scope(command), CargoBuildScope::Wide)
 }
 
 /// Single-file Cargo packages do not have the Cargo.toml dependency closure

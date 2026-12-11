@@ -129,7 +129,6 @@ lazy_static = "1.5"
 opentelemetry = "0.32.0"
 opentelemetry_sdk = { version = "0.32.1", features = ["rt-tokio"] }
 opentelemetry-otlp = { version = "0.32.0", features = ["tonic"] }
-tracing-opentelemetry = "0.33.0"
 
 # HTTP server for metrics endpoint
 axum = { version = "0.8.8", features = ["http1"] }
