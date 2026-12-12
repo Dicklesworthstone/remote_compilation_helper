@@ -81,10 +81,7 @@ impl ForgetOrigin {
 pub(crate) fn orphaned_silence(build: &ActiveBuildState, now: Instant) -> Option<Duration> {
     (wrapper_process_state(build.hook_pid, build.hook_process_identity.as_deref())
         == WrapperProcessState::Exited)
-        .then(|| {
-            now.saturating_duration_since(build.started_at_mono)
-                .min(now.saturating_duration_since(build.last_heartbeat_mono))
-        })
+        .then(|| build.started_age_at(now).min(build.heartbeat_age_at(now)))
 }
 
 /// Nobody on this dispatcher waits for this build any more. Its durable
@@ -182,6 +179,7 @@ fn same_owner(planned: &ActiveBuildState, current: &ActiveBuildState) -> bool {
         && planned.hook_process_identity == current.hook_process_identity
         && planned.remote_pgid_file == current.remote_pgid_file
         && planned.last_heartbeat_mono == current.last_heartbeat_mono
+        && planned.recovered_heartbeat_age_floor == current.recovered_heartbeat_age_floor
         && planned.slots == current.slots
 }
 

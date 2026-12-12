@@ -6914,29 +6914,33 @@ pub(crate) async fn handle_status(ctx: &DaemonContext) -> Result<DaemonFullStatu
         workers: worker_infos,
         active_builds: active_builds
             .into_iter()
-            .map(|b| ActiveBuild {
-                id: b.id,
-                id_text: b.id.to_string(),
-                project_id: b.project_id,
-                worker_id: b.worker_id,
-                command: b.command,
-                started_at: b.started_at,
-                last_heartbeat_at: b.last_heartbeat_at,
-                heartbeat_age_secs: b.last_heartbeat_mono.elapsed().as_secs(),
-                last_progress_at: b.last_progress_at,
-                progress_age_secs: b.last_progress_mono.elapsed().as_secs(),
-                heartbeat_phase: heartbeat_phase_to_str(&b.heartbeat_phase).to_string(),
-                heartbeat_detail: b.heartbeat_detail,
-                heartbeat_counter: b.heartbeat_counter,
-                heartbeat_percent: b.heartbeat_percent,
-                slots: b.slots,
-                detector_hook_alive: b.detector_hook_alive,
-                detector_heartbeat_stale: b.detector_heartbeat_stale,
-                detector_progress_stale: b.detector_progress_stale,
-                detector_confidence: b.detector_confidence,
-                detector_build_age_secs: b.detector_build_age_secs,
-                detector_slots_owned: b.detector_slots_owned,
-                detector_last_evaluated_at: b.detector_last_evaluated_at,
+            .map(|b| {
+                let heartbeat_age_secs = b.heartbeat_age().as_secs();
+                let progress_age_secs = b.progress_age().as_secs();
+                ActiveBuild {
+                    id: b.id,
+                    id_text: b.id.to_string(),
+                    project_id: b.project_id,
+                    worker_id: b.worker_id,
+                    command: b.command,
+                    started_at: b.started_at,
+                    last_heartbeat_at: b.last_heartbeat_at,
+                    heartbeat_age_secs,
+                    last_progress_at: b.last_progress_at,
+                    progress_age_secs,
+                    heartbeat_phase: heartbeat_phase_to_str(&b.heartbeat_phase).to_string(),
+                    heartbeat_detail: b.heartbeat_detail,
+                    heartbeat_counter: b.heartbeat_counter,
+                    heartbeat_percent: b.heartbeat_percent,
+                    slots: b.slots,
+                    detector_hook_alive: b.detector_hook_alive,
+                    detector_heartbeat_stale: b.detector_heartbeat_stale,
+                    detector_progress_stale: b.detector_progress_stale,
+                    detector_confidence: b.detector_confidence,
+                    detector_build_age_secs: b.detector_build_age_secs,
+                    detector_slots_owned: b.detector_slots_owned,
+                    detector_last_evaluated_at: b.detector_last_evaluated_at,
+                }
             })
             .collect(),
         queued_builds: ctx

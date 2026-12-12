@@ -6719,6 +6719,7 @@ mkdir -p {source}
     #[cfg(test)]
     pub fn remote_pgid_file_path(&self) -> Option<String> {
         self.build_id
+            .filter(|_| !self.worker_platform.is_windows())
             .map(|build_id| Self::remote_pgid_file_path_for_root(&self.remote_path(), build_id))
     }
 

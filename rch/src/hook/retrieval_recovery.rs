@@ -15889,7 +15889,7 @@ func TestValue(t *testing.T) {{
     /// watchdog makes a regression to a blocking wait fail in seconds instead
     /// of hanging the test for the production ten-minute publication budget.
     fn hold_publication_lock(
-        lock: File,
+        lock: OutputRootLock,
     ) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
         let (release, released) = std::sync::mpsc::channel();
         let holder = std::thread::spawn(move || {

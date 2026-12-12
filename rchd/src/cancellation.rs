@@ -158,8 +158,21 @@ const ABANDONED_UNLAUNCHED_AFTER: Duration = Duration::from_secs(6 * 3600);
 /// unverified, Windows, and source-owning jobs keep this policy.
 const ABANDONED_BEFORE_REMOTE_AFTER: Duration = Duration::from_secs(15 * 60);
 
+/// Windows workers execute commands directly without POSIX process groups or
+/// `.pgid` files (`TransferPipeline::execute_remote_command`). Legacy clients
+/// still sent a `.pgid` path in heartbeats for Windows builds; ignore that
+/// phantom path so Linux `cancellation_remote.sh` is never treated as a
+/// confirmable remote proof for a Windows worker (bd-0grcc).
+fn has_confirmable_remote_pgid_file(record: &CancellationRecord) -> bool {
+    let is_windows = record.worker_endpoint.as_ref().is_some_and(|endpoint| {
+        rch_common::declared_os(&endpoint.config.tags)
+            .is_some_and(|os| os.eq_ignore_ascii_case("windows"))
+    });
+    record.remote_pgid_file.is_some() && !is_windows
+}
+
 fn remote_cancellation_required(record: &CancellationRecord) -> bool {
-    record.remote_pgid_file.is_some() || (!record.abandoned_unlaunched && record.slots > 0)
+    has_confirmable_remote_pgid_file(record) || (!record.abandoned_unlaunched && record.slots > 0)
 }
 
 /// A dead Unix wrapper can relinquish admission immediately before it owns
@@ -269,8 +282,8 @@ fn provably_abandoned_unlaunched(
     } else {
         ABANDONED_BEFORE_REMOTE_AFTER
     };
-    now.saturating_duration_since(build.started_at_mono) >= silence
-        && now.saturating_duration_since(build.last_heartbeat_mono) >= silence
+    build.started_age_at(now) >= silence
+        && build.heartbeat_age_at(now) >= silence
         && wrapper_process_state(build.hook_pid, build.hook_process_identity.as_deref())
             == WrapperProcessState::Exited
         && !build
@@ -1770,12 +1783,11 @@ fn build_remote_kill_script(remote_pgid_file: Option<&str>, build_id: u64) -> St
     )
 }
 
-/// Without a recorded process-group file the worker script is `exit 42`,
-/// which prints no receipt: no SSH answer can confirm a kill
-/// ([`remote_kill_confirmed`]) or prove the record absent
+/// Without a recorded process-group file on a POSIX worker, no SSH answer can
+/// confirm a kill ([`remote_kill_confirmed`]) or prove the record absent
 /// ([`remote_record_absent`]), so the reservation is retained either way.
 fn remote_answer_can_confirm(record: &CancellationRecord) -> bool {
-    record.remote_pgid_file.is_some()
+    has_confirmable_remote_pgid_file(record)
 }
 
 /// The worker no longer holds the build's process record (see
@@ -3440,6 +3452,142 @@ wait
         assert!(provably_abandoned_unlaunched(
             &executing, past_long, no_lease
         ));
+    }
+
+    #[tokio::test]
+    async fn abandoned_windows_ghost_build_clears_even_with_legacy_remote_pgid_file() {
+        for reason in [CancelReason::User, CancelReason::StuckDetector] {
+            let directory = tempfile::tempdir().unwrap();
+            let history_path = directory.path().join("history.jsonl");
+            let pool = WorkerPool::new();
+            let config = rch_common::WorkerConfig {
+                id: WorkerId::new("wsurf"),
+                total_slots: 4,
+                tags: vec!["rust".to_string(), "os:windows".to_string()],
+                ..Default::default()
+            };
+            pool.add_worker(config.clone()).await;
+            let worker = pool.get(&config.id).await.unwrap();
+            let initial_history = BuildHistory::new(100).with_persistence(history_path.clone());
+            let ghost = initial_history
+                .try_start_active_build_with_waiter(
+                    "flywheel_connectors".into(),
+                    config.id.to_string(),
+                    "cargo test --target x86_64-pc-windows-msvc".into(),
+                    0,
+                    Some("rchw-75533d35-0d11-4de6-9df2-68abb3c4399d".into()),
+                    2,
+                    rch_common::BuildLocation::Remote,
+                    None,
+                    crate::disk_pressure::DiskHeadroomAdmission::default(),
+                    Some(worker.endpoint_snapshot().await),
+                )
+                .unwrap()
+                .unwrap();
+            // Simulate a legacy client (<= v2.1.43) that reported a phantom
+            // `.pgid` path for a Windows build and died in `phase=finalize`.
+            initial_history
+                .record_build_heartbeat(rch_common::BuildHeartbeatRequest {
+                    build_id: ghost.id,
+                    worker_id: config.id.clone(),
+                    hook_pid: None,
+                    local_wrapper_id: ghost.local_wrapper_id.clone(),
+                    remote_pgid_file: Some(format!("/tmp/rch-run/win-{}.pgid", ghost.id)),
+                    phase: rch_common::BuildHeartbeatPhase::Finalize,
+                    detail: Some("retrieving_artifacts".into()),
+                    progress_counter: Some(3),
+                    progress_percent: None,
+                })
+                .unwrap();
+            assert!(worker.reserve_slots(3).await);
+
+            // Live/recent Windows build must remain fail-closed (no premature
+            // slot release and no wasted Linux SSH cancellation).
+            let mut recent_record = test_record(CancellationState::Requested, 0, false);
+            recent_record.build_id = ghost.id;
+            recent_record.worker_id = config.id.to_string();
+            recent_record.worker_endpoint = Some(worker.endpoint_snapshot().await);
+            recent_record.remote_pgid_file = Some(format!("/tmp/rch-run/win-{}.pgid", ghost.id));
+            recent_record.slots = 2;
+            assert!(
+                !remote_answer_can_confirm(&recent_record),
+                "Windows endpoint has no confirmable POSIX pgid record"
+            );
+            assert!(
+                remote_cancellation_required(&recent_record),
+                "recent Windows build with reserved slots must stay fail-closed"
+            );
+            let live_ctx = make_test_context(pool.clone(), Arc::new(initial_history));
+            let orch = CancellationOrchestrator::new(test_config(), test_events());
+            let live_refused = orch.cancel_build(&live_ctx, ghost.id, reason, false).await;
+            assert_eq!(live_refused.status, "failed", "{live_refused:?}");
+            assert_eq!(live_refused.slots_released, 0);
+            assert!(live_ctx.history.active_build(ghost.id).is_some());
+            drop(live_ctx);
+
+            // Backdate persisted timestamps by 50 days (exceeding typical host
+            // monotonic uptime, verifying recovered pre-boot age floors).
+            let ownership_path = history_path.with_extension("ownership.json");
+            let mut persisted: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&ownership_path).unwrap()).unwrap();
+            let fifty_days_ago = (chrono::Utc::now() - chrono::Duration::days(50)).to_rfc3339();
+            for entry in persisted["active"].as_array_mut().unwrap() {
+                entry["started_at"] = serde_json::json!(fifty_days_ago);
+                entry["last_heartbeat_at"] = serde_json::json!(fifty_days_ago);
+                entry["last_progress_at"] = serde_json::json!(fifty_days_ago);
+            }
+            std::fs::write(&ownership_path, serde_json::to_vec(&persisted).unwrap()).unwrap();
+
+            let reloaded = Arc::new(BuildHistory::load_from_file(&history_path, 100).unwrap());
+            let loaded_ghost = reloaded.active_build(ghost.id).unwrap();
+            let min_expected_age = Duration::from_secs(49 * 24 * 3600);
+            assert!(
+                loaded_ghost.started_age() >= min_expected_age,
+                "pre-boot persisted age must not reset to 0s: {:?}",
+                loaded_ghost.started_age()
+            );
+            assert!(
+                loaded_ghost.heartbeat_age() >= min_expected_age,
+                "pre-boot persisted heartbeat silence must not reset to 0s: {:?}",
+                loaded_ghost.heartbeat_age()
+            );
+            assert!(
+                forget::orphaned_silence(&loaded_ghost, Instant::now())
+                    .is_some_and(|silence| silence >= min_expected_age),
+                "orphaned_silence must observe full persisted age across reboot"
+            );
+
+            let mut ctx = make_test_context(pool.clone(), Arc::clone(&reloaded));
+            ctx.bypass_store = Some(Arc::new(tokio::sync::Mutex::new(
+                rch_common::BypassRecordStore::with_path(directory.path().join("bypass.json")),
+            )));
+            let cleared = orch.cancel_build(&ctx, ghost.id, reason, false).await;
+            assert_eq!(cleared.status, "cancelled", "{cleared:?}");
+            assert_eq!(cleared.slots_released, 2);
+            assert_eq!(worker.used_slots(), 1, "unrelated capacity stays reserved");
+            assert!(reloaded.active_build(ghost.id).is_none());
+            assert!(reloaded.has_terminal_build(ghost.id));
+            assert_eq!(reloaded.recent(10)[0].exit_code, 130);
+            assert_ne!(
+                worker.eligibility().await,
+                crate::workers::EligibilityState::TemporaryBypass
+            );
+        }
+
+        // Guardrail: an abandoned POSIX build with a recorded pgid path still
+        // requires remote worker confirmation.
+        let unix_worker = WorkerState::new(rch_common::WorkerConfig {
+            id: WorkerId::new("linux-1"),
+            total_slots: 4,
+            tags: vec!["rust".to_string()],
+            ..Default::default()
+        });
+        let mut unix_record = test_record(CancellationState::Requested, 0, false);
+        unix_record.worker_endpoint = Some(unix_worker.endpoint_snapshot().await);
+        unix_record.remote_pgid_file = Some("/tmp/rch-run/unix-42.pgid".into());
+        unix_record.abandoned_unlaunched = true;
+        assert!(remote_answer_can_confirm(&unix_record));
+        assert!(remote_cancellation_required(&unix_record));
     }
 
     #[tokio::test]
