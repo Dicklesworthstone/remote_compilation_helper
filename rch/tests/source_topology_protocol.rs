@@ -9,11 +9,40 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use sha2::{Digest as _, Sha256};
+
+/// RAII child-process guard so assertion panics never leak background holders or spin loops.
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn as_mut(&mut self) -> &mut Child {
+        self.0.as_mut().expect("child already reaped")
+    }
+
+    fn wait_with_output(mut self) -> std::io::Result<Output> {
+        self.0
+            .take()
+            .expect("child already reaped")
+            .wait_with_output()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
 
 fn worker_binary() -> PathBuf {
     static WORKER: OnceLock<PathBuf> = OnceLock::new();
@@ -21,7 +50,7 @@ fn worker_binary() -> PathBuf {
         .get_or_init(|| {
             if std::env::var_os("RCH_WKR_BIN").is_none() {
                 let exe = std::env::current_exe().expect("locate current test executable");
-                if let Some(profile) = exe
+                if let Some(profile_dir) = exe
                     .ancestors()
                     .skip(1)
                     .take(5)
@@ -33,16 +62,43 @@ fn worker_binary() -> PathBuf {
                     })
                     .and_then(Path::parent)
                 {
-                    let expected = profile.join(format!("rch-wkr{}", std::env::consts::EXE_SUFFIX));
+                    let expected =
+                        profile_dir.join(format!("rch-wkr{}", std::env::consts::EXE_SUFFIX));
                     if !expected.is_file() {
                         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
                             .parent()
                             .expect("workspace root");
-                        let status = Command::new("cargo")
-                            .args(["build", "--locked", "-p", "rch-wkr", "--bin", "rch-wkr"])
-                            .current_dir(root)
-                            .status()
-                            .expect("build rch-wkr for protocol tests");
+                        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+                        let mut cmd = Command::new(cargo);
+                        cmd.args(["build", "--locked", "-p", "rch-wkr", "--bin", "rch-wkr"])
+                            .current_dir(root);
+                        if let Some(profile_name) = profile_dir.file_name().and_then(|n| n.to_str())
+                        {
+                            match profile_name {
+                                "debug" => {}
+                                "release" => {
+                                    cmd.arg("--release");
+                                }
+                                other => {
+                                    cmd.args(["--profile", other]);
+                                }
+                            }
+                        }
+                        if let Some(parent) = profile_dir.parent() {
+                            if parent.join("CACHEDIR.TAG").is_file() {
+                                cmd.arg("--target-dir").arg(parent);
+                            } else if let Some(grandparent) = parent.parent()
+                                && grandparent.join("CACHEDIR.TAG").is_file()
+                                && let Some(triple) = parent.file_name().and_then(|n| n.to_str())
+                            {
+                                cmd.arg("--target-dir")
+                                    .arg(grandparent)
+                                    .args(["--target", triple]);
+                            } else {
+                                cmd.arg("--target-dir").arg(parent);
+                            }
+                        }
+                        let status = cmd.status().expect("build rch-wkr for protocol tests");
                         assert!(status.success(), "cargo build -p rch-wkr failed: {status}");
                     }
                 }
@@ -123,7 +179,7 @@ fn assert_accepted(output: &Output, expected_stdout: &[u8]) {
 struct FileSnapshot {
     bytes: Vec<u8>,
     ino: u64,
-    mtime_nsec: i64,
+    mtime_nsec: i128,
 }
 
 fn collect_inventory(root: &Path, dir: &Path, out: &mut BTreeMap<String, FileSnapshot>) {
@@ -144,7 +200,8 @@ fn collect_inventory(root: &Path, dir: &Path, out: &mut BTreeMap<String, FileSna
                 FileSnapshot {
                     bytes: std::fs::read(&path).unwrap(),
                     ino: meta.ino(),
-                    mtime_nsec: meta.mtime() * 1_000_000_000 + meta.mtime_nsec(),
+                    mtime_nsec: i128::from(meta.mtime()) * 1_000_000_000
+                        + i128::from(meta.mtime_nsec()),
                 },
             );
         }
@@ -374,10 +431,7 @@ impl TopologyProtocolFixture {
         assert_eq!(keys, BTreeSet::from(["metadata.lock".to_string()]));
     }
 
-    fn start_retry(
-        &self,
-        retry_seconds: u32,
-    ) -> (std::process::Child, Vec<PathBuf>, PathBuf, PathBuf) {
+    fn start_retry(&self, retry_seconds: u32) -> (ChildGuard, Vec<PathBuf>, PathBuf, PathBuf) {
         let roots = vec![self.canonical.join("repo")];
         assert_accepted(&self.run_op("acquire", "a1", &roots, &[], None), b"");
         let (args, data) = self.build_flock_args("try-acquire", "b1", &roots, &[]);
@@ -408,9 +462,11 @@ impl TopologyProtocolFixture {
             cmd.env(k, v);
         }
         cmd.env("RCH_TIMING_SCALE", "1");
-        let mut child = cmd.spawn().expect("spawn retry worker");
+        let mut child = ChildGuard::new(cmd.spawn().expect("spawn retry worker"));
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !counter.exists() && child.try_wait().unwrap().is_none() && Instant::now() < deadline
+        while !counter.exists()
+            && child.as_mut().try_wait().unwrap().is_none()
+            && Instant::now() < deadline
         {
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -640,7 +696,7 @@ fn ready_and_new_claim_wait_for_complete_namespace_confirmation() {
     let entered = f.root.path().join("entered");
     let gate = f.root.path().join("continue");
     let env = f.barrier_tools(&format!(
-        "touch {}\nwhile [ ! -e {} ]; do sleep 0.01; done",
+        "touch {}\n_i=0; while [ ! -e {} ] && [ \"$_i\" -lt 3000 ]; do sleep 0.01; _i=$((_i + 1)); done",
         quote(entered.to_str().unwrap()),
         quote(gate.to_str().unwrap())
     ));
@@ -655,8 +711,9 @@ fn ready_and_new_claim_wait_for_complete_namespace_confirmation() {
     for (k, v) in env {
         init_cmd.env(k, v);
     }
-    let mut initializer = init_cmd.spawn().expect("spawn topology initializer");
+    let mut initializer = ChildGuard::new(init_cmd.spawn().expect("spawn topology initializer"));
     initializer
+        .as_mut()
         .stdin
         .take()
         .unwrap()
@@ -665,7 +722,7 @@ fn ready_and_new_claim_wait_for_complete_namespace_confirmation() {
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while !entered.exists()
-        && initializer.try_wait().unwrap().is_none()
+        && initializer.as_mut().try_wait().unwrap().is_none()
         && Instant::now() < deadline
     {
         std::thread::sleep(Duration::from_millis(10));
@@ -675,7 +732,7 @@ fn ready_and_new_claim_wait_for_complete_namespace_confirmation() {
         "initialization skipped its durability barrier"
     );
     assert!(
-        initializer.try_wait().unwrap().is_none(),
+        initializer.as_mut().try_wait().unwrap().is_none(),
         "initializer exited before namespace confirmation"
     );
 
@@ -690,8 +747,9 @@ fn ready_and_new_claim_wait_for_complete_namespace_confirmation() {
     for (k, v) in f.base_env() {
         cont_cmd.env(k, v);
     }
-    let mut contender = cont_cmd.spawn().expect("spawn contender");
+    let mut contender = ChildGuard::new(cont_cmd.spawn().expect("spawn contender"));
     contender
+        .as_mut()
         .stdin
         .take()
         .unwrap()
@@ -700,7 +758,7 @@ fn ready_and_new_claim_wait_for_complete_namespace_confirmation() {
 
     std::thread::sleep(Duration::from_millis(80));
     assert!(
-        contender.try_wait().unwrap().is_none(),
+        contender.as_mut().try_wait().unwrap().is_none(),
         "admission crossed an unfinished namespace change"
     );
     assert_eq!(count_ext(&f.registry, "claim"), 0);

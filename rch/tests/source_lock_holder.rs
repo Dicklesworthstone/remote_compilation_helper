@@ -9,12 +9,45 @@ use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rustix::fs::{FlockOperation, flock};
 use sha2::{Digest as _, Sha256};
+
+/// RAII child-process guard so assertion panics never leak background holders or sleep descendants.
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn as_mut(&mut self) -> &mut Child {
+        self.0.as_mut().expect("child already reaped")
+    }
+
+    fn wait(mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.0.take().expect("child already reaped").wait()
+    }
+
+    fn wait_with_output(mut self) -> std::io::Result<Output> {
+        self.0
+            .take()
+            .expect("child already reaped")
+            .wait_with_output()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
 
 fn worker_binary() -> PathBuf {
     static WORKER: OnceLock<PathBuf> = OnceLock::new();
@@ -22,7 +55,7 @@ fn worker_binary() -> PathBuf {
         .get_or_init(|| {
             if std::env::var_os("RCH_WKR_BIN").is_none() {
                 let exe = std::env::current_exe().expect("locate current test executable");
-                if let Some(profile) = exe
+                if let Some(profile_dir) = exe
                     .ancestors()
                     .skip(1)
                     .take(5)
@@ -34,16 +67,43 @@ fn worker_binary() -> PathBuf {
                     })
                     .and_then(Path::parent)
                 {
-                    let expected = profile.join(format!("rch-wkr{}", std::env::consts::EXE_SUFFIX));
+                    let expected =
+                        profile_dir.join(format!("rch-wkr{}", std::env::consts::EXE_SUFFIX));
                     if !expected.is_file() {
                         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
                             .parent()
                             .expect("workspace root");
-                        let status = Command::new("cargo")
-                            .args(["build", "--locked", "-p", "rch-wkr", "--bin", "rch-wkr"])
-                            .current_dir(root)
-                            .status()
-                            .expect("build rch-wkr for holder tests");
+                        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+                        let mut cmd = Command::new(cargo);
+                        cmd.args(["build", "--locked", "-p", "rch-wkr", "--bin", "rch-wkr"])
+                            .current_dir(root);
+                        if let Some(profile_name) = profile_dir.file_name().and_then(|n| n.to_str())
+                        {
+                            match profile_name {
+                                "debug" => {}
+                                "release" => {
+                                    cmd.arg("--release");
+                                }
+                                other => {
+                                    cmd.args(["--profile", other]);
+                                }
+                            }
+                        }
+                        if let Some(parent) = profile_dir.parent() {
+                            if parent.join("CACHEDIR.TAG").is_file() {
+                                cmd.arg("--target-dir").arg(parent);
+                            } else if let Some(grandparent) = parent.parent()
+                                && grandparent.join("CACHEDIR.TAG").is_file()
+                                && let Some(triple) = parent.file_name().and_then(|n| n.to_str())
+                            {
+                                cmd.arg("--target-dir")
+                                    .arg(grandparent)
+                                    .args(["--target", triple]);
+                            } else {
+                                cmd.arg("--target-dir").arg(parent);
+                            }
+                        }
+                        let status = cmd.status().expect("build rch-wkr for holder tests");
                         assert!(status.success(), "cargo build -p rch-wkr failed: {status}");
                     }
                 }
@@ -129,30 +189,63 @@ fn assert_released(path: &Path) {
 }
 
 fn read_until_marker(
-    reader: &mut impl std::io::Read,
+    mut reader: impl std::io::Read + Send + 'static,
     buf: &mut Vec<u8>,
     marker: &[u8],
     timeout: Duration,
 ) {
+    let (tx, rx) = mpsc::channel::<std::io::Result<Vec<u8>>>();
+    thread::spawn(move || {
+        let mut chunk = [0u8; 256];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.send(Ok(chunk[..n].to_vec())).is_err() {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(Err(err));
+                    break;
+                }
+            }
+        }
+    });
+
     let deadline = Instant::now() + timeout;
-    let mut byte = [0u8; 1];
     while !buf.windows(marker.len()).any(|w| w == marker) {
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for marker {:?}; captured so far: {:?}",
-            String::from_utf8_lossy(marker),
-            String::from_utf8_lossy(buf)
-        );
-        match reader.read(&mut byte) {
-            Ok(0) => panic!(
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            panic!(
+                "timed out waiting for marker {:?}; captured so far: {:?}",
+                String::from_utf8_lossy(marker),
+                String::from_utf8_lossy(buf)
+            );
+        };
+        match rx.recv_timeout(remaining) {
+            Ok(Ok(bytes)) => buf.extend_from_slice(&bytes),
+            Ok(Err(err)) => panic!("read error waiting for marker: {err}"),
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!(
+                "timed out waiting for marker {:?}; captured so far: {:?}",
+                String::from_utf8_lossy(marker),
+                String::from_utf8_lossy(buf)
+            ),
+            Err(mpsc::RecvTimeoutError::Disconnected) => panic!(
                 "EOF before marker {:?}; captured: {:?}",
                 String::from_utf8_lossy(marker),
                 String::from_utf8_lossy(buf)
             ),
-            Ok(n) => buf.extend_from_slice(&byte[..n]),
-            Err(err) => panic!("read error waiting for marker: {err}"),
         }
     }
+}
+
+fn flock_cli_available() -> bool {
+    Command::new("flock")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 #[test]
@@ -231,19 +324,21 @@ fn holder_acquires_real_kernel_locks_preserves_fd4_and_releases_cleanly() {
         term = quote(terminal),
     );
 
-    let mut child = Command::new("sh")
-        .args(["-c", &bootstrap])
-        .env("RCH_WKR_BIN", &worker)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn source_lock_holder");
+    let mut child = ChildGuard::new(
+        Command::new("sh")
+            .args(["-c", &bootstrap])
+            .env("RCH_WKR_BIN", &worker)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn source_lock_holder"),
+    );
 
-    let mut stdout = child.stdout.take().unwrap();
+    let stdout = child.as_mut().stdout.take().unwrap();
     let mut captured = Vec::new();
     read_until_marker(
-        &mut stdout,
+        stdout,
         &mut captured,
         b"RCH_READY_MARKER\n/workspace/repo\n",
         Duration::from_secs(5),
@@ -253,7 +348,13 @@ fn holder_acquires_real_kernel_locks_preserves_fd4_and_releases_cleanly() {
     assert_locked(&lock_path);
 
     // Unblock terminal command via stdin and verify clean exit + lock release.
-    child.stdin.take().unwrap().write_all(b"done\n").unwrap();
+    child
+        .as_mut()
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"done\n")
+        .unwrap();
     let status = child.wait().unwrap();
     assert_eq!(status.code(), Some(29));
     assert_released(&lock_path);
@@ -279,38 +380,42 @@ fn holder_session_heartbeats_and_disconnect_reap_descendant_kernel_locks() {
         shim = quote(shim_file.to_str().unwrap()),
         term = quote(terminal),
     );
+    // Use a 1-second session idle timeout so 4 heartbeats x 400ms (1.6s > 1.0s)
+    // genuinely prove that heartbeats extend liveness past the idle timeout.
     let bootstrap = format!(
         "exec 3<<'SESSION'\n{inner_program}\nSESSION\n\
-         exec sh {shim} --rch-session 2",
+         exec sh {shim} --rch-session 1",
         shim = quote(shim_file.to_str().unwrap()),
     );
 
-    // Case 1: Heartbeats extend liveness, explicit release exits 27 and reaps descendant lock.
-    let mut child = Command::new("sh")
-        .args(["-c", &bootstrap])
-        .env("RCH_WKR_BIN", &worker)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    let mut stdout = child.stdout.take().unwrap();
+    // Case 1: Heartbeats extend liveness past the 1s idle timeout, explicit release exits 27 and reaps descendant lock.
+    let mut child = ChildGuard::new(
+        Command::new("sh")
+            .args(["-c", &bootstrap])
+            .env("RCH_WKR_BIN", &worker)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut stdin = child.as_mut().stdin.take().unwrap();
+    let stdout = child.as_mut().stdout.take().unwrap();
     let mut captured = Vec::new();
     read_until_marker(
-        &mut stdout,
+        stdout,
         &mut captured,
         b"RCH_LOCK_GRANTED\n",
         Duration::from_secs(5),
     );
     assert_locked(&lock_path);
 
-    for _ in 0..2 {
+    for _ in 0..4 {
         thread::sleep(Duration::from_millis(400));
         stdin.write_all(b"RCH_SOURCE_LOCK_HEARTBEAT\n").unwrap();
         stdin.flush().unwrap();
     }
-    assert!(child.try_wait().unwrap().is_none());
+    assert!(child.as_mut().try_wait().unwrap().is_none());
     stdin
         .write_all(b"RCH_SOURCE_AUTHORITY_RELEASE:abc-123\n")
         .unwrap();
@@ -321,19 +426,21 @@ fn holder_session_heartbeats_and_disconnect_reap_descendant_kernel_locks() {
     assert_released(&lock_path);
 
     // Case 2: Abrupt EOF without release frame still reaps descendant kernel locks cleanly.
-    let mut child2 = Command::new("sh")
-        .args(["-c", &bootstrap])
-        .env("RCH_WKR_BIN", &worker)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let stdin2 = child2.stdin.take().unwrap();
-    let mut stdout2 = child2.stdout.take().unwrap();
+    let mut child2 = ChildGuard::new(
+        Command::new("sh")
+            .args(["-c", &bootstrap])
+            .env("RCH_WKR_BIN", &worker)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let stdin2 = child2.as_mut().stdin.take().unwrap();
+    let stdout2 = child2.as_mut().stdout.take().unwrap();
     let mut captured2 = Vec::new();
     read_until_marker(
-        &mut stdout2,
+        stdout2,
         &mut captured2,
         b"RCH_LOCK_GRANTED\n",
         Duration::from_secs(5),
@@ -404,30 +511,38 @@ impl RegistryFixture {
         }
     }
 
-    fn spawn(&self, shell: &str, token: &str, roots: &[PathBuf], op: &str) -> Child {
+    fn spawn(&self, shell: &str, token: &str, roots: &[PathBuf], op: &str) -> ChildGuard {
         let data = roots_body(roots);
         let digest = sha256_hex(&data);
-        let mut child = Command::new("flock")
-            .args([
-                "--exclusive",
-                "--",
-                self.registry.join(".lock").to_str().unwrap(),
-                shell,
-                self.script.to_str().unwrap(),
-                self.registry.to_str().unwrap(),
-                token,
-                &digest,
-                op,
-            ])
-            .env("LC_ALL", "C")
-            .env("PATH", &self.path_env)
-            .env("RCH_WKR_BIN", &self.worker)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn flock registry transaction");
-        child.stdin.take().unwrap().write_all(&data).unwrap();
+        let mut child = ChildGuard::new(
+            Command::new("flock")
+                .args([
+                    "--exclusive",
+                    "--",
+                    self.registry.join(".lock").to_str().unwrap(),
+                    shell,
+                    self.script.to_str().unwrap(),
+                    self.registry.to_str().unwrap(),
+                    token,
+                    &digest,
+                    op,
+                ])
+                .env("LC_ALL", "C")
+                .env("PATH", &self.path_env)
+                .env("RCH_WKR_BIN", &self.worker)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn flock registry transaction"),
+        );
+        child
+            .as_mut()
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&data)
+            .unwrap();
         child
     }
 
@@ -440,6 +555,12 @@ impl RegistryFixture {
 
 #[test]
 fn registry_full_lifecycle_overlap_and_cancellation_fence_protocols() {
+    if !flock_cli_available() {
+        eprintln!(
+            "Skipping registry_full_lifecycle_overlap_and_cancellation_fence_protocols: `flock` CLI not installed"
+        );
+        return;
+    }
     for shell in ["/bin/sh", "/bin/bash"] {
         if !Path::new(shell).exists() {
             continue;
@@ -544,11 +665,17 @@ fn registry_full_lifecycle_overlap_and_cancellation_fence_protocols() {
 
 #[test]
 fn registry_concurrent_dispatchers_and_durability_failure_are_fail_closed() {
+    if !flock_cli_available() {
+        eprintln!(
+            "Skipping registry_concurrent_dispatchers_and_durability_failure_are_fail_closed: `flock` CLI not installed"
+        );
+        return;
+    }
     let mut f = RegistryFixture::new();
     let roots = vec![f.root.join("shared-target")];
 
     // 4 concurrent contenders: exactly one wins (0), three get busy (75).
-    let children: Vec<Child> = ["d1", "d2", "d3", "d4"]
+    let children: Vec<ChildGuard> = ["d1", "d2", "d3", "d4"]
         .into_iter()
         .map(|tok| f.spawn("/bin/sh", tok, &roots, "try-acquire"))
         .collect();
