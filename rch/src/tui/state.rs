@@ -857,6 +857,18 @@ impl LogViewState {
         self.auto_scroll = true;
     }
 
+    /// Toggle auto-scroll cleanly, clamping `scroll_offset` to the current viewport
+    /// bottom when pausing so incoming lines do not keep advancing the viewport.
+    pub fn toggle_auto_scroll(&mut self, visible_height: usize) {
+        if self.auto_scroll {
+            self.scroll_offset = self.max_scroll_offset(visible_height);
+            self.auto_scroll = false;
+        } else {
+            self.scroll_offset = self.max_scroll_offset(visible_height);
+            self.auto_scroll = true;
+        }
+    }
+
     /// Append a log line to the bounded ring buffer, keeping auto-scroll pinned at bottom.
     pub fn push_line(&mut self, line: String) {
         while self.lines.len() >= MAX_LOG_LINES {

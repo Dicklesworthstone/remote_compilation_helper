@@ -479,7 +479,7 @@ pub fn format_daemon_event_for_build(raw_line: &str, target_build_id: &str) -> O
                 .get("phase")
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
-                .unwrap_or("execute");
+                .unwrap_or("compiling");
             let detail = data
                 .get("detail")
                 .and_then(|v| v.as_str())
@@ -542,7 +542,7 @@ pub fn format_daemon_event_for_build(raw_line: &str, target_build_id: &str) -> O
 }
 
 /// Extract canonical heartbeat body (stripping leading `[HH:MM:SS] `) for deduplication.
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 fn canonical_heartbeat_signature(line: &str) -> Option<&str> {
     let body = line
         .strip_prefix('[')
@@ -955,11 +955,17 @@ async fn run_app(backend: &mut TtyBackend, state: &mut TuiState, config: &TuiCon
                 match update {
                     LogStreamUpdate::Line(line) => {
                         if let Some(sig) = canonical_heartbeat_signature(&line) {
+                            if log_view.last_heartbeat_sig.as_deref() == Some(sig) {
+                                continue;
+                            }
                             log_view.last_heartbeat_sig = Some(sig.to_string());
                         }
                         if line.contains("Finished build (")
                             || line.contains("error: build failed (")
                         {
+                            if log_view.completion_recorded {
+                                continue;
+                            }
                             log_view.completion_recorded = true;
                         }
                         log_view.push_line(line);
@@ -971,9 +977,10 @@ async fn run_app(backend: &mut TtyBackend, state: &mut TuiState, config: &TuiCon
 
         // Draw UI via ftui frame
         let (w, h) = backend.events().size()?;
-        let log_visible_height = h
-            .saturating_sub(if state.show_detail { 9 } else { 7 })
-            .max(1) as usize;
+        // Matches `widgets::render` layout: margin(2) + header(3) + footer(3) + block borders(2) = 10,
+        // plus detail bar(3) whenever `has_detail` is true.
+        let has_detail = state.show_detail && state.selected_detail().is_some();
+        let log_visible_height = h.saturating_sub(if has_detail { 13 } else { 10 }).max(1) as usize;
         {
             let mut frame = Frame::new(w, h, &mut pool);
             widgets::render(&mut frame, state);
@@ -1092,7 +1099,13 @@ async fn run_app(backend: &mut TtyBackend, state: &mut TuiState, config: &TuiCon
                         && !state.show_remediation
                         && state.confirm_dialog.is_none()
                     {
-                        state.handle_select();
+                        if state.detail_modal.is_none()
+                            && let Some(ref mut log_view) = state.log_view
+                        {
+                            log_view.toggle_auto_scroll(log_visible_height);
+                        } else {
+                            state.handle_select();
+                        }
                     }
                 }
                 Action::Back => {
