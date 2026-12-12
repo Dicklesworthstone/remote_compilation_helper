@@ -2517,8 +2517,12 @@ mod tests {
     #[test]
     fn diagnostic_detector_and_tool_label_ignore_noise() {
         assert!(!line_looks_like_diagnostic("   Compiling thiserror v2.0.0"));
-        assert!(!line_looks_like_diagnostic("    Finished `dev` profile [unoptimized]"));
-        assert!(!line_looks_like_diagnostic("test errors::parse_error ... ok"));
+        assert!(!line_looks_like_diagnostic(
+            "    Finished `dev` profile [unoptimized]"
+        ));
+        assert!(!line_looks_like_diagnostic(
+            "test errors::parse_error ... ok"
+        ));
         assert!(!line_looks_like_diagnostic(
             r#"{"reason":"compiler-artifact","package_id":"thiserror 2.0.0"}"#
         ));
@@ -2605,7 +2609,8 @@ mod tests {
             writer.flush().unwrap();
         });
 
-        let sample = probe_daemon_status(&sock_path).expect("rabsd newline protocol probe succeeds");
+        let sample =
+            probe_daemon_status(&sock_path).expect("rabsd newline protocol probe succeeds");
         server.join().unwrap();
         assert!(sample.available);
         assert_eq!(sample.open_flights, 3);
