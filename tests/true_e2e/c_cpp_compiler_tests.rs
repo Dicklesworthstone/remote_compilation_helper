@@ -17,15 +17,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
-/// Project root for fixtures.
-const FIXTURES_DIR: &str = "tests/true_e2e/fixtures";
-
 fn hello_c_fixture_dir() -> PathBuf {
-    PathBuf::from(FIXTURES_DIR).join("hello_c")
+    crate::fixtures_dir().join("hello_c")
 }
 
 fn broken_c_fixture_dir() -> PathBuf {
-    PathBuf::from(FIXTURES_DIR).join("broken_c")
+    crate::fixtures_dir().join("broken_c")
 }
 
 /// Skip the test if no real workers are available.
@@ -748,10 +745,19 @@ async fn test_true_e2e_make_build_and_sync() {
         }
     };
 
+    let local_temp = match copy_fixture_to_temp(&fixture_dir) {
+        Ok(dir) => dir,
+        Err(e) => {
+            logger.error(format!("Failed to copy fixture for local baseline: {e}"));
+            client.disconnect().await.ok();
+            panic!("Failed to copy fixture for local baseline: {e}");
+        }
+    };
+
     let command = "make";
     log_classification(&logger, command);
 
-    let (local_code, _stdout, stderr, duration) = run_local_capture("make", &[], temp.path())
+    let (local_code, _stdout, stderr, duration) = run_local_capture("make", &[], local_temp.path())
         .unwrap_or((
             -1,
             String::new(),
@@ -774,6 +780,8 @@ async fn test_true_e2e_make_build_and_sync() {
         ],
     );
 
+    // Sync the clean copy (`temp`, never polluted by local `make` outputs) to the worker
+    // so remote `make` actually compiles from source rather than seeing up-to-date objects.
     let remote_path = format!("{}/c_cpp_make_build", config.settings.remote_work_dir);
     if let Err(e) =
         sync_fixture_to_remote(&mut client, &worker_config, temp.path(), &remote_path).await
@@ -947,8 +955,18 @@ async fn test_true_e2e_cmake_build_and_sync() {
         }
     };
 
-    // Local baseline: configure + build
-    let _ = run_local_capture("cmake", &["-S", ".", "-B", "build"], temp.path()).map(
+    let local_temp = match copy_fixture_to_temp(&fixture_dir) {
+        Ok(dir) => dir,
+        Err(e) => {
+            logger.error(format!("Failed to copy fixture for local baseline: {e}"));
+            client.disconnect().await.ok();
+            panic!("Failed to copy fixture for local baseline: {e}");
+        }
+    };
+
+    // Local baseline: configure + build in its own isolated temp dir so `build/CMakeCache.txt`
+    // pointing to local `/tmp/...` is never rsynced to the remote worker.
+    let _ = run_local_capture("cmake", &["-S", ".", "-B", "build"], local_temp.path()).map(
         |(code, _o, e, d)| {
             logger.log_with_context(
                 LogLevel::Info,

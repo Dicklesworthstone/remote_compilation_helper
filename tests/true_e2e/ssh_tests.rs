@@ -515,10 +515,14 @@ async fn test_ssh_agent_authentication() {
         return;
     };
 
+    let force_agent_auth = env::var(ENV_FORCE_AGENT_AUTH)
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
     let agent_sock = match env::var("SSH_AUTH_SOCK") {
         Ok(value) if !value.trim().is_empty() => value,
         _ => {
-            if env::var(ENV_FORCE_AGENT_AUTH).is_ok() {
+            if force_agent_auth {
                 log_phase(
                     &logger,
                     LogLevel::Error,
@@ -556,7 +560,7 @@ async fn test_ssh_agent_authentication() {
         ],
     );
 
-    if agent_key_count == 0 && env::var(ENV_FORCE_AGENT_AUTH).is_err() {
+    if agent_key_count == 0 && !force_agent_auth {
         log_phase(
             &logger,
             LogLevel::Warn,
@@ -1046,9 +1050,17 @@ async fn test_ssh_pool_no_leaks() {
             .await
             .expect("Connection should succeed");
 
-        // Execute a command
+        // Execute a command and verify it succeeded
         let client_guard = client.read().await;
-        let _ = client_guard.execute("echo test").await;
+        let result = client_guard
+            .execute("echo test")
+            .await
+            .expect("Pooled SSH command should execute");
+        assert!(
+            result.success(),
+            "Pooled SSH command should exit 0, got {}",
+            result.exit_code
+        );
         drop(client_guard);
 
         log_phase(
@@ -1190,6 +1202,7 @@ async fn test_ssh_multiple_workers() {
 
     // Connect to all enabled workers
     let mut successful = 0;
+    let mut failures = Vec::new();
     for worker_entry in enabled.iter() {
         let worker_config = to_worker_config(worker_entry);
 
@@ -1197,7 +1210,7 @@ async fn test_ssh_multiple_workers() {
             Ok(client) => {
                 let guard = client.read().await;
                 match guard.execute("hostname").await {
-                    Ok(result) => {
+                    Ok(result) if result.success() => {
                         log_phase(
                             &logger,
                             LogLevel::Info,
@@ -1211,7 +1224,17 @@ async fn test_ssh_multiple_workers() {
                         );
                         successful += 1;
                     }
+                    Ok(result) => {
+                        let msg = format!(
+                            "{}: hostname exited {} ({})",
+                            worker_entry.id,
+                            result.exit_code,
+                            result.stderr.trim()
+                        );
+                        failures.push(msg);
+                    }
                     Err(e) => {
+                        failures.push(format!("{}: execute failed: {e}", worker_entry.id));
                         log_phase(
                             &logger,
                             LogLevel::Warn,
@@ -1227,6 +1250,7 @@ async fn test_ssh_multiple_workers() {
                 }
             }
             Err(e) => {
+                failures.push(format!("{}: connect failed: {e}", worker_entry.id));
                 log_phase(
                     &logger,
                     LogLevel::Warn,
@@ -1258,7 +1282,13 @@ async fn test_ssh_multiple_workers() {
         ],
     );
 
-    assert!(successful >= 1, "At least one worker should be reachable");
+    assert!(
+        successful >= 2 && failures.is_empty(),
+        "Expected all {} enabled workers to succeed (got {} ok; failures: {:?})",
+        enabled.len(),
+        successful,
+        failures
+    );
 
     pool.close_all().await.ok();
     logger.info("SSH multiple workers test passed");
