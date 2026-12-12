@@ -156,7 +156,9 @@ mod unix {
     #[derive(Clone, Copy)]
     struct Timing {
         free: Duration,
+        late_free: Duration,
         scan: Duration,
+        late_scan: Duration,
         heartbeat: Duration,
         reservation_lock: Duration,
         admission: Duration,
@@ -174,13 +176,34 @@ mod unix {
             let duration = |seconds| scale.duration(Duration::from_secs(seconds));
             Ok(Self {
                 free: duration(1),
+                late_free: duration(30),
                 scan: duration(30),
+                late_scan: duration(300),
                 heartbeat: duration(3),
                 reservation_lock: duration(2),
                 admission: duration(5),
                 finalization: duration(2),
                 bootstrap: duration(40),
             })
+        }
+
+        /// A started build cannot be replayed, so a saturated disk must not end
+        /// it merely for answering late (bd-q2po3). The next free-space probe
+        /// may take as long as the last one still protects the floor.
+        fn free_allowance(&self, accounting: &scan::Accounting, now: Instant) -> Duration {
+            accounting
+                .free_sample_cover(now)
+                .clamp(self.free, self.late_free)
+        }
+
+        /// An output walk may run on while free space shows that this build has
+        /// not taken more than admission reserved for it.
+        fn scan_allowance(&self, accounting: &scan::Accounting) -> Duration {
+            if accounting.free_drop_within_budget() {
+                self.late_scan
+            } else {
+                self.scan
+            }
         }
     }
 
@@ -790,6 +813,7 @@ mod unix {
 
     struct Pending<T> {
         receiver: mpsc::Receiver<(Result<T>, Instant)>,
+        started: Instant,
         deadline: Instant,
         description: &'static str,
     }
@@ -800,7 +824,7 @@ mod unix {
             description: &'static str,
             operation: impl FnOnce() -> Result<T> + Send + 'static,
         ) -> Result<Self> {
-            let deadline = Instant::now() + allowance;
+            let started = Instant::now();
             let (sender, receiver) = mpsc::sync_channel(1);
             thread::Builder::new()
                 .name("rch-disk-probe".into())
@@ -810,9 +834,15 @@ mod unix {
                 })?;
             Ok(Self {
                 receiver,
-                deadline,
+                started,
+                deadline: started + allowance,
                 description,
             })
+        }
+
+        /// Replace the allowance, still counted from the start.
+        fn allow(&mut self, allowance: Duration) {
+            self.deadline = self.started + allowance;
         }
 
         fn ready(&self) -> Result<Option<T>> {
@@ -1192,16 +1222,24 @@ mod unix {
             if invocation.script_descriptor {
                 nix::unistd::close(4).map_err(|error| Failure::unavailable(error.to_string()))?;
             }
-            let sample = |scanner: Arc<scan::Scanner>| {
-                Pending::spawn(timing.free, "free-space telemetry deadline", move || {
-                    scanner.sample()
-                })
+            let sample = |accounting: &scan::Accounting| {
+                let scanner = Arc::clone(&scanner);
+                Pending::spawn(
+                    timing.free_allowance(accounting, Instant::now()),
+                    "free-space telemetry deadline",
+                    move || scanner.sample(),
+                )
             };
-            let scan = |scanner: Arc<scan::Scanner>| {
-                Pending::spawn(timing.scan, "output scan deadline", move || scanner.scan())
+            let scan = |accounting: &scan::Accounting| {
+                let scanner = Arc::clone(&scanner);
+                Pending::spawn(
+                    timing.scan_allowance(accounting),
+                    "output scan deadline",
+                    move || scanner.scan(),
+                )
             };
-            let mut free = sample(Arc::clone(&scanner))?;
-            let mut output = Some(scan(Arc::clone(&scanner))?);
+            let mut free = sample(accounting)?;
+            let mut output = Some(scan(accounting)?);
             let mut next_scan = Instant::now() + SCAN_INTERVAL;
             let status = loop {
                 if let Some(status) = child.try_wait()? {
@@ -1222,16 +1260,18 @@ mod unix {
                 }
                 if let Some((samples, at)) = free.ready()? {
                     accounting.observe_free(samples, at)?;
-                    free = sample(Arc::clone(&scanner))?;
+                    free = sample(accounting)?;
                 }
-                if let Some(pending) = output.as_ref()
-                    && let Some(observation) = pending.ready()?
-                {
-                    accounting.observe_output(observation)?;
-                    output = None;
+                if let Some(pending) = output.as_mut() {
+                    // Each newer free-space sample decides this again.
+                    pending.allow(timing.scan_allowance(accounting));
+                    if let Some(observation) = pending.ready()? {
+                        accounting.observe_output(observation)?;
+                        output = None;
+                    }
                 }
                 if output.is_none() && Instant::now() >= next_scan {
-                    output = Some(scan(Arc::clone(&scanner))?);
+                    output = Some(scan(accounting)?);
                     next_scan = Instant::now() + SCAN_INTERVAL;
                 }
                 thread::sleep(POLL);
@@ -1239,13 +1279,14 @@ mod unix {
             finish_descendants(&owner, heartbeat, timing.finalization)?;
             let (samples, at) = free.wait(heartbeat, signals)?;
             accounting.observe_free(samples, at)?;
-            if let Some(output) = output {
+            if let Some(mut output) = output {
+                output.allow(timing.scan_allowance(accounting));
                 accounting.observe_output(output.wait(heartbeat, signals)?)?;
             }
-            accounting.observe_output(scan(Arc::clone(&scanner))?.wait(heartbeat, signals)?)?;
+            accounting.observe_output(scan(accounting)?.wait(heartbeat, signals)?)?;
             // Only a new probe AFTER stopped writers and the final scan can
             // attest the terminal filesystem floor.
-            let (samples, at) = sample(scanner)?.wait(heartbeat, signals)?;
+            let (samples, at) = sample(accounting)?.wait(heartbeat, signals)?;
             accounting.observe_free(samples, at)?;
             let code = exit_code(status);
             let receipts = vec![(
@@ -1633,6 +1674,7 @@ mod unix {
                 sender.send((Ok(17), completed)).unwrap();
                 let pending = Pending {
                     receiver,
+                    started: deadline,
                     deadline,
                     description: "probe deadline",
                 };
@@ -1641,6 +1683,69 @@ mod unix {
                     assert_eq!(result.unwrap(), Some(17));
                 } else {
                     assert_eq!(result.unwrap_err().detail, "probe deadline");
+                }
+            }
+        }
+
+        #[test]
+        fn late_evidence_stops_a_running_build_only_when_the_disk_may_be_at_risk() {
+            const GIB: u64 = 1024 * 1024 * 1024;
+            let timing = Timing::from_environment().unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let target = std::fs::canonicalize(root.path()).unwrap();
+            let scanner =
+                scan::Scanner::new(&target, std::slice::from_ref(&target), &[], None, "boot")
+                    .unwrap();
+            let device = *scanner.devices.first().unwrap();
+            let now = Instant::now();
+            // 32 GiB budget, 10 GiB floor; free space at admission and now.
+            for (admitted, free, late_probe, late_walk) in [
+                (7_400, 7_397, true, true),
+                // Plenty of room, but the disk lost more than this build's
+                // budget: only a finished walk can say who took it.
+                (7_400, 7_360, true, false),
+                // Within budget, but 11 GiB can reach the floor within 1 s.
+                (14, 11, false, true),
+            ] {
+                let mut accounting =
+                    scan::Accounting::new(32 * GIB, 10 * GIB, &scanner, None, false).unwrap();
+                let started = now.checked_sub(timing.scan).unwrap();
+                accounting.admit(
+                    [(device, admitted * GIB)].into(),
+                    [(device, 10 * GIB)].into(),
+                    started,
+                );
+                accounting
+                    .observe_free([(device, free * GIB)].into(), now)
+                    .unwrap();
+
+                let probe = timing.free_allowance(&accounting, now);
+                assert_eq!(
+                    probe,
+                    if late_probe {
+                        timing.late_free
+                    } else {
+                        timing.free
+                    },
+                    "{admitted} -> {free} GiB"
+                );
+
+                // A walk still running just past its normal deadline.
+                let (_sender, receiver) = mpsc::sync_channel::<(Result<u8>, Instant)>(1);
+                let mut walk = Pending {
+                    receiver,
+                    started,
+                    deadline: now,
+                    description: "output scan deadline",
+                };
+                walk.allow(timing.scan_allowance(&accounting));
+                match walk.ready() {
+                    Ok(None) => assert!(late_walk, "{admitted} -> {free} GiB"),
+                    Err(failure) => {
+                        assert!(!late_walk, "{admitted} -> {free} GiB");
+                        assert_eq!(failure.detail, "output scan deadline");
+                    }
+                    Ok(Some(_)) => unreachable!("the walk never finished"),
                 }
             }
         }

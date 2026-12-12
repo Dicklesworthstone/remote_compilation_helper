@@ -299,7 +299,8 @@ scope. Cache preparation creates only the bounded home/registry/git
 directories; their parent trees must already exist.
 
 Each build walks its outputs every two seconds, and a walk that outlives its
-30-second deadline stops the build. A shared cache past 25,000 entries is
+deadline (30 seconds, or longer as described below) stops the build. A shared
+cache past 25,000 entries is
 therefore left out of that walk: one holding 600,000 entries took 30 seconds to
 walk cold on an idle worker. Such a cache still participates in reservation and
 floor checks, and its redirects are still verified, but its bytes are neither
@@ -323,6 +324,16 @@ approximately two-second output scans, a one-second free-space probe deadline,
 and a 30-second output-scan deadline. Scans run separately from free-space
 sampling. An independent guardian stops the owned process group if supervision
 or its heartbeat is lost.
+
+A saturated disk answers late without being short of space, and a started build
+cannot be replayed, so both running deadlines stretch while the last evidence
+still shows the disk is safe. A free-space probe may take as long as the previous
+sample covers every protected floor and buffer at an assumed write rate of
+8 GiB/s, up to 30 seconds. An output walk may take up to five minutes while free
+space has fallen by less than the growth budget since admission, which is the
+loss that admission had already reserved. Each new free-space sample decides
+again; without that evidence, the one-second and 30-second deadlines apply.
+Deadlines before launch never stretch, because those refusals can relocate.
 
 A complete usage receipt certifies that execution ended, remaining writers
 stopped, and the final output scan passed. It also binds the original exit

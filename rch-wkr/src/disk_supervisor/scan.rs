@@ -17,10 +17,12 @@ use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const MAX_INCREMENTAL_ENTRIES: usize = 100_000;
 const MAX_WALKED_CACHE_ENTRIES: usize = 25_000;
+/// Write rate assumed for every filesystem while its free-space sample is late.
+const LATE_SAMPLE_WRITE_RATE: u64 = 8 * 1024 * 1024 * 1024;
 const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
@@ -1099,6 +1101,33 @@ impl Accounting {
         Ok(())
     }
 
+    /// How much longer the last free-space sample keeps every protected floor
+    /// safe, even if each filesystem is written at `LATE_SAMPLE_WRITE_RATE`.
+    pub(super) fn free_sample_cover(&self, now: Instant) -> Duration {
+        let Some((at, free)) = &self.previous else {
+            return Duration::ZERO;
+        };
+        let spare = free
+            .iter()
+            .map(|(device, free)| {
+                free.saturating_sub(self.floors[device].saturating_add(growth_buffer(self.budget)))
+            })
+            .min()
+            .unwrap_or(0);
+        Duration::from_millis(spare / (LATE_SAMPLE_WRITE_RATE / 1000))
+            .saturating_sub(now.saturating_duration_since(*at))
+    }
+
+    /// Whether free space has fallen by less than this build's own budget since
+    /// admission. Other builds were admitted expecting at least that much loss,
+    /// so a late output walk cannot hide growth that harms them.
+    pub(super) fn free_drop_within_budget(&self) -> bool {
+        let drop = self.free_start.iter().fold(0u64, |sum, (device, start)| {
+            sum.saturating_add(start.saturating_sub(self.free[device]))
+        });
+        !self.free_start.is_empty() && drop.saturating_add(growth_buffer(self.budget)) < self.budget
+    }
+
     pub(super) fn observe_output(&mut self, scan: OutputScan) -> Result<()> {
         self.peak_output = self.peak_output.max(scan.total);
         self.output_complete &= scan.output_complete;
@@ -1179,7 +1208,7 @@ mod tests {
     use super::*;
     use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
-    use std::time::{Duration, SystemTime};
+    use std::time::SystemTime;
     use tempfile::TempDir;
 
     const MIB: u64 = 1024 * 1024;
@@ -1745,6 +1774,48 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(changed.reason, "monitor_unavailable");
+    }
+
+    #[test]
+    fn free_sample_cover_shrinks_with_headroom_and_age() {
+        let (_root, target) = tree();
+        let value = scanner(&target, &[]);
+        let device = *value.devices.first().unwrap();
+        let mut accounting = Accounting::new(40 * GIB, 10 * GIB, &value, None, false).unwrap();
+        let start = Instant::now();
+        assert_eq!(accounting.free_sample_cover(start), Duration::ZERO);
+        assert!(!accounting.free_drop_within_budget());
+        // 40 GiB above the floor and its buffer lasts 5 s at 8 GiB/s.
+        let buffer = growth_buffer(40 * GIB);
+        accounting.admit(
+            BTreeMap::from([(device, 50 * GIB + buffer)]),
+            BTreeMap::from([(device, 10 * GIB)]),
+            start,
+        );
+        assert_eq!(
+            accounting.free_sample_cover(start).as_millis(),
+            5_000,
+            "cover at the moment of the sample"
+        );
+        assert_eq!(
+            accounting
+                .free_sample_cover(start + Duration::from_secs(3))
+                .as_millis(),
+            2_000,
+            "an ageing sample covers less"
+        );
+        assert_eq!(
+            accounting.free_sample_cover(start + Duration::from_secs(60)),
+            Duration::ZERO
+        );
+        // The other filesystem, not the roomy one, decides.
+        let tight = device.wrapping_add(1);
+        accounting.admit(
+            BTreeMap::from([(device, 900 * GIB), (tight, 10 * GIB)]),
+            BTreeMap::from([(device, 10 * GIB), (tight, 10 * GIB)]),
+            start,
+        );
+        assert_eq!(accounting.free_sample_cover(start), Duration::ZERO);
     }
 
     #[test]
