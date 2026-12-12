@@ -692,35 +692,77 @@ fn process_disappeared(error: &Failure) -> bool {
 
 #[cfg(target_os = "linux")]
 fn read_process(path: &Path, pid: u32) -> Result<ProcessRecord> {
+    read_process_from(path, pid, || File::open(path))
+}
+
+/// Bytes of a rejected record shown in the failure detail.
+#[cfg(target_os = "linux")]
+const REJECTED_RECORD_PREVIEW_BYTES: usize = 96;
+
+/// Reads and parses one procfs stat record, reading it once more if the first
+/// copy is rejected.
+///
+/// Busy root workers have rejected a record twice (bd-3cgr2: vmi1149989 at
+/// admission, vmi1153651 during a running build), although every record
+/// scanned afterwards parsed. A process that is gone by the second read is
+/// ordinary census churn, and a record that parses on the second read is as
+/// current as any other read in a census that is not atomic. A second
+/// rejection still fails closed and names the path and the record's first
+/// bytes, so the next occurrence identifies its source.
+#[cfg(target_os = "linux")]
+fn read_process_from<R: io::Read>(
+    path: &Path,
+    pid: u32,
+    mut open: impl FnMut() -> io::Result<R>,
+) -> Result<ProcessRecord> {
     // Opening a retained /proc descriptor may return ESRCH from read after
     // exit, not only ENOENT from open. Both are normal census churn.
-    match File::open(path) {
-        Ok(file) => read_process_record(file, pid),
-        Err(error) if disappeared_io(&error) => {
-            Err(Failure::new("process_absent", 0, 0, "process exited"))
-        }
+    let mut read = || match open() {
+        Ok(file) => read_record_bytes(file),
+        Err(error) if disappeared_io(&error) => Err(process_absent()),
         Err(error) => Err(error.into()),
+    };
+    if let Ok(record) = parse_record_bytes(&read()?, pid) {
+        return Ok(record);
     }
+    let bytes = read()?;
+    parse_record_bytes(&bytes, pid).map_err(|rejected| {
+        let shown = &bytes[..bytes.len().min(REJECTED_RECORD_PREVIEW_BYTES)];
+        Failure::unavailable(format!(
+            "{} at {} on two reads ({} bytes: \"{}\")",
+            rejected.detail,
+            path.display(),
+            bytes.len(),
+            String::from_utf8_lossy(shown).escape_debug(),
+        ))
+    })
 }
 
 #[cfg(target_os = "linux")]
-fn read_process_record(reader: impl io::Read, pid: u32) -> Result<ProcessRecord> {
+fn process_absent() -> Failure {
+    Failure::new("process_absent", 0, 0, "process exited")
+}
+
+#[cfg(target_os = "linux")]
+fn read_record_bytes(reader: impl io::Read) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     match reader
         .take(MAX_PROCESS_RECORD_BYTES + 1)
         .read_to_end(&mut bytes)
     {
-        Ok(_) => {}
-        Err(error) if disappeared_io(&error) => {
-            return Err(Failure::new("process_absent", 0, 0, "process exited"));
-        }
-        Err(error) => return Err(error.into()),
+        Ok(_) => Ok(bytes),
+        Err(error) if disappeared_io(&error) => Err(process_absent()),
+        Err(error) => Err(error.into()),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_record_bytes(bytes: &[u8], pid: u32) -> Result<ProcessRecord> {
     if bytes.len() as u64 > MAX_PROCESS_RECORD_BYTES {
         return Err(Failure::unavailable("oversized kernel process record"));
     }
     parse_linux_process(
-        std::str::from_utf8(&bytes)
+        std::str::from_utf8(bytes)
             .map_err(|_| Failure::unavailable("invalid kernel process record"))?,
         pid,
     )
@@ -2180,7 +2222,7 @@ mod tests {
         let descriptor = File::open(format!("/proc/{}/stat", child.0.id())).unwrap();
         child.0.kill().unwrap();
         child.0.wait().unwrap();
-        let failure = read_process_record(descriptor, child.0.id()).unwrap_err();
+        let failure = read_record_bytes(descriptor).unwrap_err();
         assert!(process_disappeared(&failure));
         struct Denied;
         impl io::Read for Denied {
@@ -2188,9 +2230,55 @@ mod tests {
                 Err(io::Error::from_raw_os_error(Errno::ACCESS.raw_os_error()))
             }
         }
-        let failure = read_process_record(Denied, std::process::id()).unwrap_err();
+        let failure = read_record_bytes(Denied).unwrap_err();
         assert!(!process_disappeared(&failure));
         assert_eq!(failure.reason, "monitor_unavailable");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rejected_record_is_read_again_and_a_second_rejection_names_it() {
+        let path = Path::new("/proc/457/stat");
+        let mut fields = vec!["0"; 20];
+        fields[0] = "S";
+        fields[1] = "1";
+        fields[2] = "457";
+        fields[19] = "789";
+        let valid = format!("457 (worker) {}\n", fields.join(" "));
+        let garbage = "457 (worker) S 1";
+        let replay = |reads: Vec<io::Result<String>>| {
+            let mut reads = reads.into_iter();
+            let mut opens = 0;
+            let result = read_process_from(path, 457, || {
+                opens += 1;
+                reads.next().unwrap().map(io::Cursor::new)
+            });
+            (result, opens)
+        };
+        let gone = || -> io::Result<String> { Err(io::Error::from(io::ErrorKind::NotFound)) };
+
+        let (record, opens) = replay(vec![Ok(valid.clone())]);
+        assert_eq!((record.unwrap().group, opens), (457, 1));
+
+        // The process exited between the reads: churn, not a failed census.
+        let (vanished, opens) = replay(vec![Ok(garbage.into()), gone()]);
+        assert!(process_disappeared(&vanished.unwrap_err()));
+        assert_eq!(opens, 2);
+
+        let (reread, opens) = replay(vec![Ok(String::new()), Ok(valid)]);
+        assert_eq!((reread.unwrap().start.as_deref(), opens), (Some("789"), 2));
+
+        let (rejected, opens) = replay(vec![Ok(garbage.into()), Ok(garbage.into())]);
+        let rejected = rejected.unwrap_err();
+        assert_eq!((rejected.reason, opens), ("monitor_unavailable", 2));
+        assert_eq!(
+            rejected.detail,
+            "incomplete kernel process record at /proc/457/stat on two reads \
+             (16 bytes: \"457 (worker) S 1\")"
+        );
+
+        let (empty, _) = replay(vec![Ok(String::new()), Ok(String::new())]);
+        assert!(empty.unwrap_err().detail.ends_with("(0 bytes: \"\")"));
     }
 
     #[cfg(target_os = "linux")]
