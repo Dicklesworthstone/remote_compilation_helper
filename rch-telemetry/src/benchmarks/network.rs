@@ -1,5 +1,9 @@
 //! Network benchmark implementation for measuring worker network performance.
 //!
+//! NOTE (`bd-fuf8y`, 2026-12-11 reality check): currently unwired in production
+//! binaries (zero callers in `rch`/`rchd`/`rch-wkr`). Retained pending explicit
+//! wire-vs-retire / RULE 1 removal approval.
+//!
 //! This module provides a network benchmark that measures actual SSH-based transfer
 //! performance between the daemon and remote workers. It tests:
 //! - **Upload throughput**: rsync transfer speed to the worker

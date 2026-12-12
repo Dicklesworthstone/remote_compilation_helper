@@ -9,7 +9,9 @@ use crate::ui::console::RchConsole;
 #[cfg(all(feature = "rich-ui", unix))]
 use rich_rust::prelude::*;
 
-use rch_common::ui::{Icons, OutputContext, RchTheme};
+#[cfg(all(feature = "rich-ui", unix))]
+use rch_common::ui::RchTheme;
+use rch_common::ui::{Icons, OutputContext};
 
 /// ConfigDisplay renders configuration with rich formatting.
 ///
@@ -268,6 +270,7 @@ impl<'a> ConfigDisplay<'a> {
     }
 
     /// Push a config line with optional source annotation.
+    #[cfg(all(feature = "rich-ui", unix))]
     fn push_config_line(
         &self,
         lines: &mut Vec<String>,

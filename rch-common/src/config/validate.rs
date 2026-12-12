@@ -1,5 +1,9 @@
 //! Configuration validation on startup.
 //!
+//! NOTE (`bd-fuf8y`, 2026-12-11 reality check): currently unwired in production
+//! binaries — `rch config validate` runs through `rch/src/config.rs` instead.
+//! Retained pending explicit wire-vs-retire / RULE 1 removal approval.
+//!
 //! Validates all configuration values on startup and reports warnings/errors.
 
 use serde::{Deserialize, Serialize};

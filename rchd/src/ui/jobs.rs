@@ -1,5 +1,9 @@
 //! JobLifecycleLog - structured job event display for `rchd`.
 //!
+//! NOTE (`bd-fuf8y`, 2026-12-11 reality check): currently unwired (`#![allow(dead_code)]`,
+//! zero production callers in `rchd`). Retained pending explicit wire-vs-retire /
+//! RULE 1 removal approval.
+//!
 //! This module focuses on *human-readable* job lifecycle lines written to stderr
 //! (operators watching the daemon in a terminal), while structured tracing logs
 //! remain unchanged for log aggregation.

@@ -1,60 +1,45 @@
-//! State detection and idempotent configuration primitives.
+//! Atomic filesystem primitives and lock-file helpers for RCH configuration.
 //!
-//! This module provides the foundational building blocks for RCH's setup,
-//! configuration, and state management. It ensures all operations are:
+//! Production callers use [`lock`] (`ConfigLock`) and [`primitives`] (atomic
+//! file writes, backups, regular-file reads).
 //!
-//! - **Idempotent**: Can be called repeatedly without side effects
-//! - **Atomic**: File operations use write-to-temp-then-rename
-//! - **Safe**: Lock files prevent concurrent modifications
-//! - **Traceable**: Clear exit codes and error messages
-//!
-//! # Module Structure
-//!
-//! - [`exit_codes`]: Exit codes following sysexits.h conventions
-//! - [`primitives`]: Atomic, idempotent file operations
-//! - [`lock`]: File-based locking with timeout support
-//!
-//! # Example
-//!
-//! ```no_run
-//! use rch::state::{RchState, detect_state};
-//!
-//! // Detect current installation state
-//! let state = detect_state()?;
-//! match state.status {
-//!     InstallStatus::Ready => println!("RCH is fully configured"),
-//!     InstallStatus::NeedsSetup => println!("Run: rch setup"),
-//!     _ => println!("Issues detected: {:?}", state.issues),
-//! }
-//! # Ok::<(), anyhow::Error>(())
-//! ```
+//! Note (`bd-fuf8y`): the legacy `exit_codes` table and `detect_state` /
+//! `state_to_exit_code` helpers have zero production callers, and
+//! `exit_codes::{DAEMON_DOWN=101, NO_WORKERS=102, ALREADY_CURRENT=103}`
+//! collide with the live exit-code contract in `rch/src/hook.rs`. They are
+//! quarantined under `#[cfg(test)]` pending explicit RULE 1 removal approval.
 
+#[cfg(test)]
 pub mod exit_codes;
 pub mod lock;
 pub mod primitives;
 
-use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
-
-pub use exit_codes::{
-    ALREADY_CURRENT, CONFIG, DAEMON_DOWN, ERROR, LOCKED, NEEDS_MIGRATION, NEEDS_SETUP, NO_WORKERS,
-    OK, USAGE,
-};
 pub use lock::ConfigLock;
 pub use primitives::{
     IdempotentResult, append_line_if_missing, atomic_write, create_backup, create_if_missing,
     ensure_directory, ensure_symlink, update_if_changed,
 };
 
+#[cfg(test)]
+use anyhow::{Context, Result};
+#[cfg(test)]
+use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use std::path::PathBuf;
+
+#[cfg(test)]
+pub use exit_codes::{
+    ALREADY_CURRENT, CONFIG, DAEMON_DOWN, ERROR, LOCKED, NEEDS_MIGRATION, NEEDS_SETUP, NO_WORKERS,
+    OK, USAGE,
+};
+
+#[cfg(test)]
 fn default_socket_path() -> PathBuf {
     PathBuf::from(rch_common::default_socket_path())
 }
 
-/// Complete RCH installation state.
-///
-/// This struct captures the entire state of an RCH installation, including
-/// all components, configuration files, and any detected issues.
+/// Complete RCH installation state (retired/test-only, `bd-fuf8y`).
+#[cfg(test)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RchState {
     /// Global state assessment.
@@ -74,6 +59,7 @@ pub struct RchState {
 }
 
 /// Overall installation status.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InstallStatus {
@@ -89,6 +75,7 @@ pub enum InstallStatus {
     NeedsMigration,
 }
 
+#[cfg(test)]
 impl std::fmt::Display for InstallStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -102,6 +89,7 @@ impl std::fmt::Display for InstallStatus {
 }
 
 /// State of all RCH components.
+#[cfg(test)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ComponentStates {
     /// User-level configuration state.
@@ -119,6 +107,7 @@ pub struct ComponentStates {
 }
 
 /// State of a configuration file.
+#[cfg(test)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfigState {
     /// Path to the configuration file.
@@ -136,6 +125,7 @@ pub struct ConfigState {
 }
 
 /// Source of a configuration value.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfigSource {
@@ -152,6 +142,7 @@ pub enum ConfigSource {
 }
 
 /// State of worker configuration.
+#[cfg(test)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkersState {
     /// Path to workers.toml.
@@ -167,6 +158,7 @@ pub struct WorkersState {
 }
 
 /// State of the RCH daemon.
+#[cfg(test)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonState {
     /// Whether the daemon is running.
@@ -182,6 +174,7 @@ pub struct DaemonState {
 }
 
 /// State of an agent hook registration.
+#[cfg(test)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentHookState {
     /// Agent name (e.g., "claude-code", "codex").
@@ -195,6 +188,7 @@ pub struct AgentHookState {
 }
 
 /// State of binary installations.
+#[cfg(test)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BinaryState {
     /// Path to rch binary.
@@ -210,6 +204,7 @@ pub struct BinaryState {
 }
 
 /// A detected issue with remediation hint.
+#[cfg(test)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StateIssue {
     /// Issue severity.
@@ -225,6 +220,7 @@ pub struct StateIssue {
 }
 
 /// Severity of a detected issue.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IssueSeverity {
@@ -263,6 +259,7 @@ pub enum IssueSeverity {
 /// }
 /// # Ok::<(), anyhow::Error>(())
 /// ```
+#[cfg(test)]
 pub fn detect_state() -> Result<RchState> {
     let mut issues = Vec::new();
 
@@ -306,6 +303,7 @@ pub fn detect_state() -> Result<RchState> {
 }
 
 /// Detect user configuration state.
+#[cfg(test)]
 fn detect_user_config(issues: &mut Vec<StateIssue>) -> Result<ConfigState> {
     let config_dir = crate::config::config_dir()
         .ok_or_else(|| anyhow::anyhow!("Cannot determine config directory"))?;
@@ -366,6 +364,7 @@ fn detect_user_config(issues: &mut Vec<StateIssue>) -> Result<ConfigState> {
 }
 
 /// Detect project configuration state.
+#[cfg(test)]
 fn detect_project_config(_issues: &mut [StateIssue]) -> Result<ConfigState> {
     let cwd = std::env::current_dir().context("Cannot determine current directory")?;
     let config_path = cwd.join(".rch/config.toml");
@@ -399,6 +398,7 @@ fn detect_project_config(_issues: &mut [StateIssue]) -> Result<ConfigState> {
 }
 
 /// Detect workers configuration state.
+#[cfg(test)]
 fn detect_workers_state(issues: &mut Vec<StateIssue>) -> Result<WorkersState> {
     let config_dir = crate::config::config_dir()
         .ok_or_else(|| anyhow::anyhow!("Cannot determine config directory"))?;
@@ -470,6 +470,7 @@ fn detect_workers_state(issues: &mut Vec<StateIssue>) -> Result<WorkersState> {
 }
 
 /// Detect daemon state.
+#[cfg(test)]
 fn detect_daemon_state(issues: &mut Vec<StateIssue>) -> Result<DaemonState> {
     let socket_path = default_socket_path();
     let socket_exists = socket_path.exists();
@@ -512,6 +513,7 @@ fn detect_daemon_state(issues: &mut Vec<StateIssue>) -> Result<DaemonState> {
 }
 
 /// Detect hooks state.
+#[cfg(test)]
 fn detect_hooks_state(_issues: &mut [StateIssue]) -> Result<Vec<AgentHookState>> {
     // Check for Claude Code hook
     let mut hooks = Vec::new();
@@ -534,6 +536,7 @@ fn detect_hooks_state(_issues: &mut [StateIssue]) -> Result<Vec<AgentHookState>>
 }
 
 /// Detect binary installation state.
+#[cfg(test)]
 fn detect_binary_state(issues: &mut Vec<StateIssue>) -> Result<BinaryState> {
     let rch_path = which::which("rch").ok();
     let rchd_path = which::which("rchd").ok();
@@ -562,6 +565,7 @@ fn detect_binary_state(issues: &mut Vec<StateIssue>) -> Result<BinaryState> {
 }
 
 /// Determine overall status from component states and issues.
+#[cfg(test)]
 fn determine_overall_status(components: &ComponentStates, issues: &[StateIssue]) -> InstallStatus {
     // Check for critical issues
     let has_critical = issues.iter().any(|i| i.severity == IssueSeverity::Critical);
@@ -597,6 +601,7 @@ fn determine_overall_status(components: &ComponentStates, issues: &[StateIssue])
 ///
 /// This is useful for scripting: `rch state --check` can return
 /// an exit code indicating the installation status.
+#[cfg(test)]
 pub fn state_to_exit_code(state: &RchState) -> i32 {
     // Return the most severe issue's exit code
     if let Some(issue) = state

@@ -11,7 +11,9 @@ use rich_rust::prelude::*;
 #[cfg(all(feature = "rich-ui", unix))]
 use rich_rust::renderables::{Column, Row, Table};
 
-use rch_common::ui::{Icons, OutputContext, RchTheme};
+#[cfg(all(feature = "rich-ui", unix))]
+use rch_common::ui::RchTheme;
+use rch_common::ui::{Icons, OutputContext};
 
 /// WorkerTable renders worker fleet status with rich formatting.
 ///

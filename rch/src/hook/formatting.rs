@@ -132,7 +132,7 @@ pub(super) fn render_compile_summary(
     artifacts: Option<&SyncResult>,
     artifacts_failed: bool,
     cache_hit: bool,
-    success: bool,
+    #[cfg_attr(not(all(feature = "rich-ui", unix)), allow(unused_variables))] success: bool,
 ) {
     if console.is_machine() {
         return;
