@@ -56,6 +56,10 @@ fn overrides() -> &'static Mutex<MockOverrides> {
 
 thread_local! {
     static THREAD_MOCK_ENABLED: Cell<Option<bool>> = const { Cell::new(None) };
+    /// Same idea for the SSH script: a test's own config survives another
+    /// test clearing or replacing the global one (bd-stvgj).
+    static THREAD_MOCK_SSH_CONFIG: std::cell::RefCell<Option<MockConfig>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Set a thread-local mock-enabled override.
@@ -89,7 +93,12 @@ pub fn set_mock_enabled_override(enabled: Option<bool>) {
 }
 
 /// Set or clear the mock SSH config override (test helper).
+///
+/// Also sets the thread-local copy, so code running on the calling test's
+/// thread keeps seeing this config even when a parallel test replaces or
+/// clears the global one (bd-stvgj).
 pub fn set_mock_ssh_config_override(config: Option<MockConfig>) {
+    THREAD_MOCK_SSH_CONFIG.with(|cell| cell.replace(config.clone()));
     overrides().lock().unwrap().ssh_config = config;
 }
 
@@ -110,9 +119,10 @@ pub fn clear_mock_overrides() {
         guard.rsync_config = None;
     }
     drop(guard);
-    // Clear the thread-local override so the calling thread falls back to
+    // Clear the thread-local overrides so the calling thread falls back to
     // the global state (or env var) on subsequent checks.
     THREAD_MOCK_ENABLED.with(|c| c.set(None));
+    THREAD_MOCK_SSH_CONFIG.with(|cell| cell.replace(None));
 }
 
 /// Check if mock mode is enabled.
@@ -305,6 +315,9 @@ impl MockConfig {
 
     /// Build mock config from environment variables.
     pub fn from_env() -> Self {
+        if let Some(config) = THREAD_MOCK_SSH_CONFIG.with(|cell| cell.borrow().clone()) {
+            return config;
+        }
         if let Some(config) = overrides().lock().unwrap().ssh_config.clone() {
             return config;
         }
@@ -909,6 +922,24 @@ mod tests {
         set_mock_enabled_override(Some(false));
         assert!(!is_mock_enabled());
         clear_mock_overrides();
+    }
+
+    /// bd-stvgj: a parallel test replacing or clearing the global SSH script
+    /// cannot change what the calling test's thread sees.
+    #[test]
+    fn ssh_config_override_is_stable_for_the_calling_thread() {
+        set_mock_ssh_config_override(Some(MockConfig::success().with_stdout("mine")));
+        std::thread::spawn(|| {
+            set_mock_ssh_config_override(Some(MockConfig::success().with_stdout("theirs")));
+            assert_eq!(MockConfig::from_env().default_stdout, "theirs");
+            set_mock_ssh_config_override(None);
+            clear_mock_overrides();
+        })
+        .join()
+        .unwrap();
+        assert_eq!(MockConfig::from_env().default_stdout, "mine");
+        clear_mock_overrides();
+        THREAD_MOCK_SSH_CONFIG.with(|cell| assert!(cell.borrow().is_none()));
     }
 
     #[test]

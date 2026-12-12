@@ -9590,6 +9590,18 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
 
     #[tokio::test]
     async fn declared_disk_budget_counts_other_projects_before_capacity_degrading() {
+        // The real SshPool below must refuse the capacity refresh. A parallel
+        // test's global mock override would instead publish the mock's 1024
+        // GiB and admit the stale worker, so pin mock off for this thread
+        // (bd-stvgj).
+        struct RealTransport;
+        impl Drop for RealTransport {
+            fn drop(&mut self) {
+                rch_common::mock::clear_thread_mock_override();
+            }
+        }
+        rch_common::mock::set_thread_mock_override(Some(false));
+        let _real = RealTransport;
         let (pool, mut selector, mut request) = active_project_capacity_fixture().await;
         let history = Arc::new(crate::history::BuildHistory::new(10));
         selector.set_build_history(Arc::clone(&history));
