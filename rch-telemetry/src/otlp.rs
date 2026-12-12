@@ -487,4 +487,77 @@ mod tests {
             .sum();
         assert_eq!(total, 0, "no instruments recorded => no metric data");
     }
+
+    #[test]
+    fn metrics_layer_mirrors_doctor_verdict_diagnostics_and_all_probe_outcomes_to_otlp() {
+        use crate::metrics::{Metrics, MetricsLayer};
+        use tracing_subscriber::prelude::*;
+
+        let (otel, exporter) = in_memory();
+        let metrics = Metrics::new()
+            .expect("metrics construct")
+            .with_otel(Some(otel.clone()));
+        let subscriber = tracing_subscriber::registry().with(MetricsLayer::new(metrics));
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(
+                target: "rch::doctor::verdict",
+                verdict = "degraded",
+                scope = "all",
+                daemon_unreachable = true,
+                "doctor.verdict",
+            );
+            tracing::info!(
+                target: "rch::doctor::diagnostic",
+                code = "RCH-R001",
+                severity = "warning",
+                "doctor.diagnostic",
+            );
+            for (probe, result) in [
+                ("daemon_status", "timeout"),
+                ("repo_convergence", "inner_error"),
+                ("helper_compatibility", "completed"),
+                ("source_topology", "panic"),
+                ("mirror_ownership", "cancelled"),
+            ] {
+                tracing::info!(
+                    target: "rch::doctor::probe_duration",
+                    probe,
+                    result,
+                    duration_seconds = 0.025_f64,
+                    "doctor.probe.end",
+                );
+            }
+            tracing::info!(
+                target: "rch::doctor::remediation",
+                status = "applied",
+                duration_seconds = 0.1_f64,
+                "doctor.remediation.step",
+            );
+        });
+
+        otel.force_flush();
+        let exported = exporter.get_finished_metrics().expect("metrics exported");
+        let mut names: Vec<String> = Vec::new();
+        for rm in &exported {
+            for scope in rm.scope_metrics() {
+                for metric in scope.metrics() {
+                    names.push(metric.name().to_string());
+                }
+            }
+        }
+        for expected in [
+            "rch_doctor_verdict_total",
+            "rch_doctor_daemon_unreachable_total",
+            "rch_doctor_diagnostic_total",
+            "rch_doctor_probe_duration_seconds",
+            "rch_doctor_fix_steps_total",
+            "rch_doctor_fix_duration_seconds",
+        ] {
+            assert!(
+                names.iter().any(|n| n == expected),
+                "missing OTLP-exported doctor metric {expected}; got {names:?}"
+            );
+        }
+    }
 }

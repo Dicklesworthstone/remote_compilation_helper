@@ -1668,26 +1668,34 @@ including when OTLP is disabled. Shutdown drains request tasks before a
 best-effort final export. The banner reports exporter configuration, not collector
 connectivity.
 
-The same opt-in settings enable direct OTLP verdict export for single-shot
-`rch doctor --reliability`, including under `--quiet`. Its service name defaults
-to `rch`. Each report emits one `rch_doctor_verdict_total` observation, labeled
-with the actual verdict and scope (combined scopes use `other`), and flushes
-before returning its original exit code. Reports whose `daemon_unreachable`
-flag is true also increment `rch_doctor_daemon_unreachable_total` once, even
-when several diagnostics report the missing daemon. The asynchronous
-`daemon_status` and `repo_convergence` probes also emit
-`rch_doctor_probe_duration_seconds{probe,result}` once on completion, RPC error,
-or timeout. Durations measure each probe's execution, not time spent waiting
-to join other probes. Skipped probes emit nothing; panic/cancellation and
-helper/ownership probe durations are not yet exported. With `--fix`, each
-remediation step also emits `rch_doctor_fix_steps_total` and
+The same opt-in settings enable direct OTLP metrics export for both single-shot
+`rch doctor --reliability` (including under `--quiet`) and continuous
+`rch doctor --reliability --watch` sweeps. Its service name defaults to `rch`.
+Each single-shot report or watch sweep emits one `rch_doctor_verdict_total`
+observation, labeled with the actual verdict and scope (combined scopes use
+`other`), and flushes before returning its original exit code. Reports whose
+`daemon_unreachable` flag is true also increment
+`rch_doctor_daemon_unreachable_total` once, even when several diagnostics report
+the missing daemon. Non-passing findings (`info`, `warning`, `critical`) emit
+`rch_doctor_diagnostic_total{code,severity}` using bounded code-class labels
+(`known` for canonical `RCH-Ennn`/`RCH-Rnnn` codes, `other` otherwise). All five
+doctor probes (`daemon_status`, `repo_convergence`, `helper_compatibility`,
+`source_topology`, and `mirror_ownership`) emit
+`rch_doctor_probe_duration_seconds{probe,result}` once per executed probe across
+`completed`, `inner_error`, `timeout`, `panic`, and `cancelled` outcomes;
+skipped probes emit nothing. Completed durations measure each probe's own
+execution rather than time spent waiting to join other probes. With `--fix`,
+each remediation step also emits `rch_doctor_fix_steps_total` and
 `rch_doctor_fix_duration_seconds`, labeled by its actual outcome: `applied`,
 `already_satisfied`, `would_apply`, `manual`, or `failed`. Dry-run previews
 remain `would_apply`; they are never counted as applied changes. Durations
 measure step execution, excluding the initial shared configuration load.
 These CLI metrics are not forwarded to the daemon's Prometheus endpoint.
-Hook/watch telemetry, remaining doctor event metrics, and trace/log export
-remain unfinished.
+
+Observability is intentionally scoped to Prometheus + OTLP **metrics** only:
+RCH does not export OTLP traces or logs, and the PreToolUse hook fast path
+(`rch-hook` / `rch` hook mode) never initializes an OTLP exporter so hook
+passthrough remains within its `<1ms` latency budget.
 
 Quick checks:
 

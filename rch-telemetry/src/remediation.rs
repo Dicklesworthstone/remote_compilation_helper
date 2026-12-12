@@ -553,11 +553,12 @@ impl RemediationAttributes {
         self
     }
 
-    /// Emit an OpenTelemetry-compatible span carrying these attributes. The span
-    /// is created and immediately closed (the state transition is instantaneous);
-    /// a `tracing-opentelemetry` layer turns it into an exported OTel span when
-    /// the daemon's OTel pipeline is active. Optional ids are recorded only when
-    /// present so absent attributes are omitted rather than blanked.
+    /// Emit a structured `tracing` span carrying these remediation attributes.
+    ///
+    /// Note: RCH's OTLP pipeline exports metrics only (no OTLP trace/log export);
+    /// this helper is for local structured tracing diagnostics. Optional ids are
+    /// recorded only when present so absent attributes are omitted rather than
+    /// blanked.
     pub fn emit_span(&self) {
         let span = tracing::info_span!(
             target: "rch::remediation",

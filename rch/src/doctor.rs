@@ -1106,26 +1106,7 @@ async fn run_reliability_doctor(ctx: &OutputContext, options: &DoctorOptions) ->
         .summary
         .overall
         .exit_code(options.strict, options.lenient);
-    let metric_scope = match options.scope.0.as_slice() {
-        [scope] => scope.as_str(),
-        // Count one verdict for a multi-scope report without pretending that
-        // its aggregate verdict belongs to each individual scope.
-        _ => "other",
-    };
-    tracing::info!(
-        target: "rch::doctor::verdict",
-        verdict = response.summary.overall.label(),
-        scope = metric_scope,
-        daemon_unreachable = response.daemon_unreachable,
-        exit_code,
-        strict = options.strict,
-        lenient = options.lenient,
-        pass = response.summary.pass,
-        info = response.summary.info,
-        warning = response.summary.warning,
-        critical = response.summary.critical,
-        "doctor.verdict",
-    );
+    emit_reliability_verdict_and_diagnostics(options, &response, exit_code);
     if exit_code == 0 {
         Ok(())
     } else {
@@ -1137,6 +1118,60 @@ async fn run_reliability_doctor(ctx: &OutputContext, options: &DoctorOptions) ->
     }
 }
 
+/// Emit `doctor.verdict` and per-finding `doctor.diagnostic` telemetry events
+/// for a reliability doctor report (used by both single-shot and `--watch`
+/// sweeps, `bd-jmxrp`). Passing checks (`ReliabilitySeverity::Pass`) are
+/// omitted from `doctor.diagnostic` so `rch_doctor_diagnostic_total` counts
+/// actionable info/warning/critical findings with bounded severity labels.
+fn emit_reliability_verdict_and_diagnostics(
+    options: &DoctorOptions,
+    response: &ReliabilityDoctorResponse,
+    exit_code: i32,
+) {
+    let metric_scope = match options.scope.0.as_slice() {
+        [scope] => scope.as_str(),
+        // Count one verdict for a multi-scope report without pretending that
+        // its aggregate verdict belongs to each individual scope.
+        _ => "other",
+    };
+    tracing::info!(
+        target: "rch::doctor::verdict",
+        verdict = response.summary.overall.label(),
+        scope = metric_scope,
+        daemon_unreachable = response.daemon_unreachable,
+        watch = options.watch,
+        exit_code,
+        strict = options.strict,
+        lenient = options.lenient,
+        pass = response.summary.pass,
+        info = response.summary.info,
+        warning = response.summary.warning,
+        critical = response.summary.critical,
+        "doctor.verdict",
+    );
+    for diagnostic in &response.diagnostics {
+        if diagnostic.severity == ReliabilitySeverity::Pass {
+            continue;
+        }
+        tracing::info!(
+            target: "rch::doctor::diagnostic",
+            code = %diagnostic.code,
+            severity = reliability_severity_token(diagnostic.severity),
+            "doctor.diagnostic",
+        );
+    }
+}
+
+fn emit_probe_duration_end(probe: &'static str, result: &'static str, elapsed: Duration) {
+    tracing::info!(
+        target: "rch::doctor::probe_duration",
+        probe,
+        result,
+        duration_seconds = elapsed.as_secs_f64(),
+        "doctor.probe.end",
+    );
+}
+
 /// Per-probe timeout for the I/O collection phase (RCH bd-62u24.8). A
 /// hung daemon RPC or a stuck `which()` subprocess can't sink the whole
 /// doctor: each probe is bounded by this timeout and falls back to a
@@ -1145,8 +1180,9 @@ async fn run_reliability_doctor(ctx: &OutputContext, options: &DoctorOptions) ->
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Measure each async probe in its own task, before results are joined.
-/// Only completed observations are exported here; panic/cancellation remain
-/// forensic events without fabricated zero-duration histogram samples.
+/// Completion, inner error, and timeout observations are recorded here; panic
+/// and cancellation are recorded once by `join_isolated_async_probe_with_start`
+/// since the inner task never reaches the end of this function.
 async fn timed_async_probe<T, E>(
     probe: &'static str,
     future: impl std::future::Future<Output = Result<T, E>>,
@@ -1158,14 +1194,18 @@ async fn timed_async_probe<T, E>(
         Ok(Err(_)) => "inner_error",
         Err(_) => "timeout",
     };
-    tracing::info!(
-        target: "rch::doctor::probe_duration",
-        probe,
-        result = outcome,
-        duration_seconds = started.elapsed().as_secs_f64(),
-        "doctor.probe.end",
-    );
+    emit_probe_duration_end(probe, outcome, started.elapsed());
     result
+}
+
+/// Measure a sync blocking probe inside its blocking task so `completed`
+/// durations reflect probe execution rather than join wait time. Panic,
+/// cancellation, and timeout are recorded once by the blocking joiner.
+fn timed_blocking_probe<T>(probe: &'static str, work: impl FnOnce() -> T) -> T {
+    let started = Instant::now();
+    let value = work();
+    emit_probe_duration_end(probe, "completed", started.elapsed());
+    value
 }
 
 /// Single-shot collection of a reliability doctor response. Extracted
@@ -1212,11 +1252,13 @@ async fn collect_reliability_response_once(options: &DoctorOptions) -> Reliabili
     // safety, and conditionally skipped per scope gating (so a scoped
     // run doesn't pay the I/O cost it can't consume).
     let join_start = Instant::now();
+    let daemon_started = Instant::now();
     let daemon_handle = scope.needs_daemon_status().then(|| {
         tokio::spawn(
             async move { timed_async_probe("daemon_status", query_daemon_full_status()).await },
         )
     });
+    let convergence_started = Instant::now();
     let convergence_handle = scope.needs_repo_convergence_status().then(|| {
         tokio::spawn(async move {
             timed_async_probe("repo_convergence", query_repo_convergence_status()).await
@@ -1225,9 +1267,15 @@ async fn collect_reliability_response_once(options: &DoctorOptions) -> Reliabili
     // Helper-compat probe is sync subprocess work. `spawn_blocking` puts
     // it on tokio's blocking pool so it runs in parallel with the async
     // daemon RPCs above without starving runtime worker threads.
-    let helpers_handle = scope
-        .matches(ReliabilityScope::Helpers)
-        .then(|| tokio::task::spawn_blocking(reliability_helper_compatibility_diagnostics));
+    let helpers_started = Instant::now();
+    let helpers_handle = scope.matches(ReliabilityScope::Helpers).then(|| {
+        tokio::task::spawn_blocking(|| {
+            timed_blocking_probe(
+                "helper_compatibility",
+                reliability_helper_compatibility_diagnostics,
+            )
+        })
+    });
 
     // Phase 2 — sync file I/O. These are microseconds each and can run
     // on the current thread while the spawned probes are in flight.
@@ -1292,6 +1340,7 @@ async fn collect_reliability_response_once(options: &DoctorOptions) -> Reliabili
         )),
         None => Err("topology scope not selected".to_string()),
     };
+    let source_topology_started = Instant::now();
     let source_topology_handle = if scope.matches(ReliabilityScope::Topology) {
         workers
             .as_ref()
@@ -1316,6 +1365,7 @@ async fn collect_reliability_response_once(options: &DoctorOptions) -> Reliabili
     // Phase 3. Each worker gets one bounded SSH round-trip, run
     // concurrently; per-worker results are placed back by index so the
     // diagnostic order stays byte-stable regardless of completion order.
+    let ownership_started = Instant::now();
     let ownership_handle: Option<
         tokio::task::JoinHandle<Vec<crate::hook::ssh::MirrorOwnershipProbe>>,
     > = if scope.matches(ReliabilityScope::Ownership) && ownership_canonical_root.is_ok() {
@@ -1327,6 +1377,7 @@ async fn collect_reliability_response_once(options: &DoctorOptions) -> Reliabili
                 .expect("checked is_ok above")
                 .clone();
             tokio::spawn(async move {
+                let probe_started = Instant::now();
                 let mut set = tokio::task::JoinSet::new();
                 for (idx, worker) in workers.into_iter().enumerate() {
                     let root = root.clone();
@@ -1351,6 +1402,7 @@ async fn collect_reliability_response_once(options: &DoctorOptions) -> Reliabili
                         *slot = probe;
                     }
                 }
+                emit_probe_duration_end("mirror_ownership", "completed", probe_started.elapsed());
                 results
             })
         })
@@ -1363,14 +1415,29 @@ async fn collect_reliability_response_once(options: &DoctorOptions) -> Reliabili
     // single `None` outcome that downstream diagnostic builders
     // already handle by emitting an "unavailable" Warning diagnostic.
     let (daemon_status, daemon_outcome) =
-        join_isolated_async_probe("daemon_status", daemon_handle).await;
-    let (convergence_status, convergence_outcome) =
-        join_isolated_async_probe("repo_convergence", convergence_handle).await;
+        join_isolated_async_probe_with_start("daemon_status", daemon_handle, daemon_started).await;
+    let (convergence_status, convergence_outcome) = join_isolated_async_probe_with_start(
+        "repo_convergence",
+        convergence_handle,
+        convergence_started,
+    )
+    .await;
     let (helper_diags_override, helpers_outcome) =
-        join_isolated_blocking_probe("helper_compatibility", helpers_handle).await;
-    let (source_topology_results, source_topology_outcome) =
-        join_isolated_async_probe("source_topology", source_topology_handle).await;
-    let (ownership_results, ownership_outcome) = join_ownership_probe(ownership_handle).await;
+        join_isolated_blocking_probe_with_timeout_and_start(
+            "helper_compatibility",
+            helpers_handle,
+            PROBE_TIMEOUT,
+            helpers_started,
+        )
+        .await;
+    let (source_topology_results, source_topology_outcome) = join_isolated_async_probe_with_start(
+        "source_topology",
+        source_topology_handle,
+        source_topology_started,
+    )
+    .await;
+    let (ownership_results, ownership_outcome) =
+        join_ownership_probe_with_start(ownership_handle, ownership_started).await;
     let join_elapsed_ms = join_start.elapsed().as_millis() as u64;
     tracing::info!(
         target: "rch::doctor::probes",
@@ -1530,9 +1597,22 @@ impl ProbeOutcome {
 /// `handle` is `Option` so a scoped-out probe (its scope wasn't
 /// selected) maps cleanly to `(None, Skipped)` without spinning up a
 /// task whose result we'd ignore.
+#[cfg(test)]
 async fn join_isolated_async_probe<T, E>(
     probe_name: &'static str,
     handle: Option<tokio::task::JoinHandle<Result<Result<T, E>, tokio::time::error::Elapsed>>>,
+) -> (Option<T>, ProbeOutcome)
+where
+    T: Send + 'static,
+    E: std::fmt::Display + Send + 'static,
+{
+    join_isolated_async_probe_with_start(probe_name, handle, Instant::now()).await
+}
+
+async fn join_isolated_async_probe_with_start<T, E>(
+    probe_name: &'static str,
+    handle: Option<tokio::task::JoinHandle<Result<Result<T, E>, tokio::time::error::Elapsed>>>,
+    started: Instant,
 ) -> (Option<T>, ProbeOutcome)
 where
     T: Send + 'static,
@@ -1577,6 +1657,7 @@ where
                 panic = %panic_msg,
                 "doctor.probe.panicked",
             );
+            emit_probe_duration_end(probe_name, "panic", started.elapsed());
             (None, ProbeOutcome::Panicked)
         }
         Err(join_err) => {
@@ -1586,6 +1667,7 @@ where
                 error = %join_err,
                 "doctor.probe.cancelled",
             );
+            emit_probe_duration_end(probe_name, "cancelled", started.elapsed());
             (None, ProbeOutcome::Cancelled)
         }
     }
@@ -1595,8 +1677,9 @@ where
 /// probe helper, the ownership fan-out has no tokio-level timeout layer (each
 /// SSH round-trip is individually bounded inside `probe_worker_mirror_ownership`),
 /// so the JoinHandle resolves straight to the collected per-worker results.
-async fn join_ownership_probe(
+async fn join_ownership_probe_with_start(
     handle: Option<tokio::task::JoinHandle<Vec<crate::hook::ssh::MirrorOwnershipProbe>>>,
+    started: Instant,
 ) -> (
     Option<Vec<crate::hook::ssh::MirrorOwnershipProbe>>,
     ProbeOutcome,
@@ -1619,6 +1702,7 @@ async fn join_ownership_probe(
                 panic = %panic_msg,
                 "doctor.probe.panicked",
             );
+            emit_probe_duration_end("mirror_ownership", "panic", started.elapsed());
             (None, ProbeOutcome::Panicked)
         }
         Err(join_err) => {
@@ -1628,6 +1712,7 @@ async fn join_ownership_probe(
                 error = %join_err,
                 "doctor.probe.cancelled",
             );
+            emit_probe_duration_end("mirror_ownership", "cancelled", started.elapsed());
             (None, ProbeOutcome::Cancelled)
         }
     }
@@ -1641,6 +1726,7 @@ async fn join_ownership_probe(
 /// outruns `PROBE_TIMEOUT` will keep running on the blocking pool until
 /// it finishes (we can't preempt blocking work) but the doctor still
 /// returns promptly and surfaces the timeout outcome.
+#[cfg(test)]
 async fn join_isolated_blocking_probe<T>(
     probe_name: &'static str,
     handle: Option<tokio::task::JoinHandle<T>>,
@@ -1648,13 +1734,33 @@ async fn join_isolated_blocking_probe<T>(
 where
     T: Send + 'static,
 {
-    join_isolated_blocking_probe_with_timeout(probe_name, handle, PROBE_TIMEOUT).await
+    join_isolated_blocking_probe_with_timeout_and_start(
+        probe_name,
+        handle,
+        PROBE_TIMEOUT,
+        Instant::now(),
+    )
+    .await
 }
 
+#[cfg(test)]
 async fn join_isolated_blocking_probe_with_timeout<T>(
     probe_name: &'static str,
     handle: Option<tokio::task::JoinHandle<T>>,
     timeout: Duration,
+) -> (Option<T>, ProbeOutcome)
+where
+    T: Send + 'static,
+{
+    join_isolated_blocking_probe_with_timeout_and_start(probe_name, handle, timeout, Instant::now())
+        .await
+}
+
+async fn join_isolated_blocking_probe_with_timeout_and_start<T>(
+    probe_name: &'static str,
+    handle: Option<tokio::task::JoinHandle<T>>,
+    timeout: Duration,
+    started: Instant,
 ) -> (Option<T>, ProbeOutcome)
 where
     T: Send + 'static,
@@ -1677,6 +1783,7 @@ where
                 panic = %panic_msg,
                 "doctor.probe.panicked",
             );
+            emit_probe_duration_end(probe_name, "panic", started.elapsed());
             (None, ProbeOutcome::Panicked)
         }
         Ok(Err(join_err)) => {
@@ -1686,6 +1793,7 @@ where
                 error = %join_err,
                 "doctor.probe.cancelled",
             );
+            emit_probe_duration_end(probe_name, "cancelled", started.elapsed());
             (None, ProbeOutcome::Cancelled)
         }
         Err(_elapsed) => {
@@ -1695,6 +1803,7 @@ where
                 timeout_secs = timeout.as_secs(),
                 "doctor.probe.timeout",
             );
+            emit_probe_duration_end(probe_name, "timeout", started.elapsed());
             (None, ProbeOutcome::Timeout)
         }
     }
@@ -2059,6 +2168,8 @@ async fn run_reliability_watch_loop(ctx: &OutputContext, options: &DoctorOptions
                 }
 
                 let sweep_elapsed_ms = sweep_started.elapsed().as_millis();
+                let sweep_exit_code = verdict.exit_code(options.strict, options.lenient);
+                emit_reliability_verdict_and_diagnostics(options, &response, sweep_exit_code);
 
                 let should_emit = !options.transitions_only || any_change || state.sweep_count == 1;
                 tracing::debug!(
@@ -10957,5 +11068,239 @@ mod rustc_wrapper_tests {
         std::fs::write(&bin, b"#!/bin/sh\nexit 0\n").expect("rewrite");
         let c = hash_wrapper_identity(&bin).expect("hash");
         assert_ne!(a, c, "content change must change identity");
+    }
+
+    #[tokio::test]
+    async fn doctor_telemetry_records_probes_diagnostics_and_watch_without_double_count() {
+        use rch_telemetry::metrics::{Metrics, MetricsLayer};
+        use tracing::instrument::WithSubscriber;
+        use tracing_subscriber::Layer;
+        use tracing_subscriber::prelude::*;
+
+        let metrics = Metrics::new().expect("metrics construct");
+        let layer = MetricsLayer::new(metrics.clone()).with_filter(
+            tracing_subscriber::filter::filter_fn(crate::reliability_metrics_event_filter),
+        );
+        let subscriber = tracing_subscriber::registry().with(layer);
+        let dispatch = tracing::Dispatch::new(subscriber);
+        let spawn_dispatch = dispatch.clone();
+
+        // Run inside the subscriber dispatcher (and attach it explicitly to
+        // spawned probe tasks) so every probe and joiner event routes through
+        // the exact production filter.
+        async {
+            // 1. Timed async probe: completed + inner_error must record ONCE each
+            // even though joiner also emits forensic `doctor.probe.inner_error`.
+            let ok_started = Instant::now();
+            let ok_h = tokio::spawn(
+                async move { timed_async_probe("daemon_status", async { Ok::<_, &str>(42) }).await }
+                    .with_subscriber(spawn_dispatch.clone()),
+            );
+            let _ =
+                join_isolated_async_probe_with_start("daemon_status", Some(ok_h), ok_started).await;
+
+            let err_started = Instant::now();
+            let err_h = tokio::spawn(
+                async move {
+                    timed_async_probe("repo_convergence", async { Err::<u32, _>("rpc fail") }).await
+                }
+                .with_subscriber(spawn_dispatch.clone()),
+            );
+            let _ =
+                join_isolated_async_probe_with_start("repo_convergence", Some(err_h), err_started)
+                    .await;
+
+            // 2. Async panic + cancelled probes: timed_async_probe never finishes,
+            // so the joiner records `panic` and `cancelled` once each.
+            let panic_started = Instant::now();
+            let panic_h = tokio::spawn(
+                async move {
+                    panic!("injected probe panic");
+                    #[allow(unreachable_code)]
+                    Ok::<Result<(), &'static str>, tokio::time::error::Elapsed>(Ok(()))
+                }
+                .with_subscriber(spawn_dispatch.clone()),
+            );
+            let _ = join_isolated_async_probe_with_start(
+                "source_topology",
+                Some(panic_h),
+                panic_started,
+            )
+            .await;
+
+            let cancel_started = Instant::now();
+            let cancel_h = tokio::spawn(
+                async move {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    Ok::<Result<(), &'static str>, tokio::time::error::Elapsed>(Ok(()))
+                }
+                .with_subscriber(spawn_dispatch.clone()),
+            );
+            cancel_h.abort();
+            let _ = join_isolated_async_probe_with_start(
+                "mirror_ownership",
+                Some(cancel_h),
+                cancel_started,
+            )
+            .await;
+
+            // 3. Blocking timeout + skipped probes.
+            let timeout_started = Instant::now();
+            let slow_h = tokio::task::spawn_blocking(|| {
+                std::thread::sleep(Duration::from_millis(80));
+            });
+            let _ = join_isolated_blocking_probe_with_timeout_and_start(
+                "helper_compatibility",
+                Some(slow_h),
+                Duration::from_millis(5),
+                timeout_started,
+            )
+            .await;
+            let _ = join_isolated_async_probe_with_start::<(), &str>(
+                "daemon_status",
+                None,
+                Instant::now(),
+            )
+            .await;
+
+            // 4. Verdict + diagnostics (Pass skipped, Info/Warning/Critical counted),
+            // including watch mode and daemon_unreachable.
+            let response = ReliabilityDoctorResponse {
+                schema_version: "1.0".to_string(),
+                mode: ReliabilityDoctorMode::Check,
+                scope: vec!["all".to_string()],
+                daemon_unreachable: true,
+                daemon_unreachable_reasons: vec!["daemon status unavailable".to_string()],
+                admission: None,
+                diagnostics: vec![
+                    ReliabilityDiagnostic::new(
+                        ReliabilityCategory::Topology,
+                        "ok_check",
+                        ReliabilitySeverity::Pass,
+                        "healthy",
+                        ReliabilityReasonCode::WorkersHealthy,
+                    ),
+                    ReliabilityDiagnostic::new(
+                        ReliabilityCategory::Topology,
+                        "info_check",
+                        ReliabilitySeverity::Info,
+                        "info",
+                        ReliabilityReasonCode::DaemonStatusUnavailable,
+                    ),
+                    ReliabilityDiagnostic::new(
+                        ReliabilityCategory::Topology,
+                        "warn_check",
+                        ReliabilitySeverity::Warning,
+                        "warn",
+                        ReliabilityReasonCode::WorkerDegraded,
+                    ),
+                    ReliabilityDiagnostic::new(
+                        ReliabilityCategory::Topology,
+                        "crit_check",
+                        ReliabilitySeverity::Critical,
+                        "crit",
+                        ReliabilityReasonCode::AllWorkersUnhealthy,
+                    ),
+                ],
+                summary: ReliabilityDoctorSummary {
+                    total_checks: 4,
+                    pass: 1,
+                    info: 1,
+                    warning: 1,
+                    critical: 1,
+                    categories_checked: vec![ReliabilityCategory::Topology],
+                    overall: ReliabilityVerdict::Failing,
+                },
+                remediation_plan: Vec::new(),
+                fix_requested: false,
+                remediation_outcomes: Vec::new(),
+            };
+            let opts = DoctorOptions {
+                reliability: true,
+                watch: true,
+                ..DoctorOptions::default()
+            };
+            emit_reliability_verdict_and_diagnostics(&opts, &response, 2);
+        }
+        .with_subscriber(dispatch)
+        .await;
+
+        assert_eq!(
+            metrics
+                .doctor_probe_duration_seconds
+                .with_label_values(&["daemon_status", "completed"])
+                .get_sample_count(),
+            1,
+            "completed async probe must record exactly once (skipped probe adds 0)"
+        );
+        assert_eq!(
+            metrics
+                .doctor_probe_duration_seconds
+                .with_label_values(&["repo_convergence", "inner_error"])
+                .get_sample_count(),
+            1,
+            "inner_error async probe must record exactly once without double counting"
+        );
+        assert_eq!(
+            metrics
+                .doctor_probe_duration_seconds
+                .with_label_values(&["source_topology", "panic"])
+                .get_sample_count(),
+            1,
+            "panicked probe must record once via joiner"
+        );
+        assert_eq!(
+            metrics
+                .doctor_probe_duration_seconds
+                .with_label_values(&["mirror_ownership", "cancelled"])
+                .get_sample_count(),
+            1,
+            "cancelled probe must record once via joiner"
+        );
+        assert_eq!(
+            metrics
+                .doctor_probe_duration_seconds
+                .with_label_values(&["helper_compatibility", "timeout"])
+                .get_sample_count(),
+            1,
+            "timed-out blocking probe must record once via joiner"
+        );
+        assert_eq!(
+            metrics
+                .doctor_verdict_total
+                .with_label_values(&["failing", "all"])
+                .get(),
+            1.0
+        );
+        assert_eq!(metrics.doctor_daemon_unreachable_total.get(), 1.0);
+        assert_eq!(
+            metrics
+                .doctor_diagnostic_total
+                .with_label_values(&["known", "info"])
+                .get(),
+            1.0
+        );
+        assert_eq!(
+            metrics
+                .doctor_diagnostic_total
+                .with_label_values(&["known", "warning"])
+                .get(),
+            1.0
+        );
+        assert_eq!(
+            metrics
+                .doctor_diagnostic_total
+                .with_label_values(&["known", "critical"])
+                .get(),
+            1.0
+        );
+        assert_eq!(
+            metrics
+                .doctor_diagnostic_total
+                .with_label_values(&["known", "other"])
+                .get(),
+            0.0,
+            "Pass diagnostics must not pollute the 'other' severity bucket"
+        );
     }
 }

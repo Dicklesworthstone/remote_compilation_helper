@@ -37,6 +37,8 @@ const PROBE_LABELS: &[&str] = &[
     "daemon_status",
     "repo_convergence",
     "helper_compatibility",
+    "source_topology",
+    "mirror_ownership",
     "topology",
     "convergence",
     "pressure",
@@ -976,7 +978,7 @@ fn normalize_probe_result(value: &str) -> &'static str {
 
 fn normalize_code(value: &str) -> &'static str {
     let token = normalize_token(value);
-    if token.starts_with("rch_e")
+    if (token.starts_with("rch_e") || token.starts_with("rch_r"))
         && token.len() == "rch_e000".len()
         && token
             .chars()
@@ -1491,5 +1493,70 @@ mod tests {
             vec!["rch_request_duration_seconds".to_string()],
             "daemon registration must not expose CLI doctor/hook families"
         );
+    }
+
+    #[test]
+    fn doctor_diagnostic_codes_and_all_five_probes_preserve_bounded_labels() {
+        let (metrics, layer) = metrics_with_layer();
+        run_with_layer(layer, || {
+            tracing::info!(
+                target: "rch::doctor::diagnostic",
+                code = "RCH-R001",
+                severity = "critical",
+                "doctor.diagnostic",
+            );
+            tracing::info!(
+                target: "rch::doctor::diagnostic",
+                code = "RCH-E309",
+                severity = "warning",
+                "doctor.diagnostic",
+            );
+            for (probe, result) in [
+                ("daemon_status", "completed"),
+                ("repo_convergence", "inner_error"),
+                ("helper_compatibility", "timeout"),
+                ("source_topology", "panic"),
+                ("mirror_ownership", "cancelled"),
+            ] {
+                tracing::info!(
+                    target: "rch::doctor::probe_duration",
+                    probe,
+                    result,
+                    duration_seconds = 0.05_f64,
+                    "doctor.probe.end",
+                );
+            }
+        });
+
+        assert_eq!(
+            metrics
+                .doctor_diagnostic_total
+                .with_label_values(&["known", "critical"])
+                .get(),
+            1.0
+        );
+        assert_eq!(
+            metrics
+                .doctor_diagnostic_total
+                .with_label_values(&["known", "warning"])
+                .get(),
+            1.0
+        );
+        for (probe, result) in [
+            ("daemon_status", "completed"),
+            ("repo_convergence", "inner_error"),
+            ("helper_compatibility", "timeout"),
+            ("source_topology", "panic"),
+            ("mirror_ownership", "cancelled"),
+        ] {
+            assert_eq!(
+                metrics
+                    .doctor_probe_duration_seconds
+                    .with_label_values(&[probe, result])
+                    .get_sample_count(),
+                1,
+                "expected sample for ({probe}, {result})"
+            );
+        }
     }
 }
