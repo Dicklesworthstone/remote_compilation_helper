@@ -2591,6 +2591,9 @@ setup_launchd_service() {
     mkdir -p "$(dirname "$plist_file")"
     mkdir -p "$CONFIG_DIR/logs"
 
+    # Without ProcessType, launchd holds the job at priority 20. On a Mac busy
+    # with builds that measured about 1% of one core, so rchd misses its own
+    # probe deadlines and drops every worker.
     cat > "$plist_file" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -2609,6 +2612,8 @@ setup_launchd_service() {
     <true/>
     <key>KeepAlive</key>
     <true/>
+    <key>ProcessType</key>
+    <string>Interactive</string>
     <key>EnvironmentVariables</key>
     <dict>
         <key>RUST_LOG</key>
