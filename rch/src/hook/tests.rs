@@ -5253,6 +5253,73 @@ fn queued_selection_test_lease(path: PathBuf) -> DurableLeaseWriter {
 }
 
 #[test]
+fn daemon_ownership_is_persisted_before_admission_and_survives_retries() {
+    let _guard = test_guard!();
+    let retained = tempfile::tempdir().unwrap().keep();
+    let writer = queued_selection_test_lease(retained.join("lease.json"));
+    assert_eq!(writer.snapshot().schema_version, 1);
+    let original = retained.join("configured.sock");
+    let original = writer.bind_daemon_socket(&original).unwrap();
+    let bound = read_retry_lease(&writer);
+    assert_eq!(
+        bound.schema_version,
+        rch_common::job_identity::DURABLE_JOB_LEASE_SCHEMA_VERSION
+    );
+    assert_eq!(
+        bound.daemon_socket_path.as_deref(),
+        Some(Path::new(&original))
+    );
+    assert!(bound.identity.remote_build_id.is_none());
+
+    // Self-healing may select another endpoint only before a request could
+    // have acquired admission. Bind it before the next dispatch.
+    let recovered = writer
+        .bind_daemon_socket(&retained.join("recovered.sock"))
+        .unwrap();
+    writer.admit(42, &WorkerId::new("worker-a")).unwrap();
+    let admitted = read_retry_lease(&writer);
+    assert_eq!(
+        admitted.daemon_socket_path.as_deref(),
+        Some(Path::new(&recovered))
+    );
+    let bytes = std::fs::read(&writer.path).unwrap();
+    assert!(writer.bind_daemon_socket(Path::new(&original)).is_err());
+    assert_eq!(std::fs::read(&writer.path).unwrap(), bytes);
+    let intent = writer.begin_retry_selection(true).unwrap();
+    assert_eq!(
+        read_retry_lease(&writer).daemon_socket_path,
+        admitted.daemon_socket_path
+    );
+    assert!(writer.bind_daemon_socket(Path::new(&original)).is_err());
+    writer.restore_after_unadmitted_retry(intent).unwrap();
+    assert_eq!(read_retry_lease(&writer), admitted);
+
+    let uncertain = queued_selection_test_lease(retained.join("uncertain.json"));
+    uncertain.bind_daemon_socket(Path::new(&original)).unwrap();
+    uncertain.heartbeat("selection_unconfirmed").unwrap();
+    let bytes = std::fs::read(&uncertain.path).unwrap();
+    assert!(uncertain.bind_daemon_socket(Path::new(&recovered)).is_err());
+    assert_eq!(std::fs::read(&uncertain.path).unwrap(), bytes);
+}
+
+#[test]
+fn daemon_completion_cannot_acknowledge_another_daemon_owner() {
+    let _guard = test_guard!();
+    let retained = tempfile::tempdir().unwrap().keep();
+    let writer = queued_selection_test_lease(retained.join("lease.json"));
+    writer
+        .bind_daemon_socket(&retained.join("owner.sock"))
+        .unwrap();
+    writer.admit(42, &WorkerId::new("worker-a")).unwrap();
+    let mut foreign = writer.snapshot();
+    foreign.daemon_socket_path = Some(retained.join("other.sock"));
+    let before = std::fs::read(&writer.path).unwrap();
+    assert!(writer.acknowledge_observed_completion(&foreign, 0).is_err());
+    assert_eq!(std::fs::read(&writer.path).unwrap(), before);
+    assert!(!writer.snapshot().terminal_acknowledged);
+}
+
+#[test]
 fn compiler_admission_reference_binds_one_durable_attempt_without_rounding() {
     let _guard = test_guard!();
     let retained = tempfile::tempdir().unwrap().keep();
@@ -5387,7 +5454,7 @@ fn recovery_journal_reader_keeps_large_receipts_and_rejects_redirected_entries()
     );
     let wrong_schema = retained.join("wrong-schema.json");
     let mut changed = read;
-    changed.schema_version = 2;
+    changed.schema_version = rch_common::job_identity::DURABLE_JOB_LEASE_SCHEMA_VERSION + 1;
     std::fs::write(&wrong_schema, serde_json::to_vec(&changed).unwrap()).unwrap();
     assert!(DurableLeaseWriter::read_journal(&wrong_schema, &wrapper).is_err());
     let directory =

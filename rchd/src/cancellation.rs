@@ -240,7 +240,7 @@ fn provably_unlaunched_before_source(
         }
         _ => false,
     };
-    lease.schema_version == 1
+    lease.has_supported_schema()
         && lease.identity.local_wrapper_id == wrapper
         && lease.wrapper_pid == build.hook_pid
         && lease.owner_identity().as_ref() == Some(&identity)

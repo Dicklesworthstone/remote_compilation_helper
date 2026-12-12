@@ -5,7 +5,8 @@
 
 use rch_common::job_identity::journal::JobJournalGate;
 use rch_common::job_identity::{
-    DurableJobLease, JobIdentity, JobLifecycleState, PRE_ADMISSION_SETTLEMENT_MIN_AGE_MS,
+    DURABLE_JOB_LEASE_SCHEMA_VERSION, DurableJobLease, JobIdentity, JobLifecycleState,
+    PRE_ADMISSION_SETTLEMENT_MIN_AGE_MS,
 };
 use rch_common::job_recovery::AUTOMATIC_RECOVERY_DEFERRED_EXIT_CODE;
 use rch_common::process_identity::{ProcessObservation, observe_process};
@@ -18,6 +19,7 @@ use std::os::unix::net::UnixListener;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -65,7 +67,7 @@ impl Fixture {
         }
     }
 
-    fn command(&self, action: &str, timeout_secs: Option<u64>) -> Command {
+    fn jobs_command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_rch"));
         command
             .env_clear()
@@ -76,15 +78,16 @@ impl Fixture {
             .env("RCH_LOG_LEVEL", "error")
             .env("NO_COLOR", "1")
             .current_dir(self.root.path())
-            .args([
-                "--json",
-                "jobs",
-                action,
-                &self.lease.identity.local_wrapper_id,
-            ])
+            .args(["--json", "jobs"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        command
+    }
+
+    fn command(&self, action: &str, timeout_secs: Option<u64>) -> Command {
+        let mut command = self.jobs_command();
+        command.args([action, &self.lease.identity.local_wrapper_id]);
         if let Some(timeout_secs) = timeout_secs {
             command.args(["--timeout-secs", &timeout_secs.to_string()]);
         }
@@ -261,6 +264,52 @@ fn peer(
         }
         requests
     })
+}
+
+/// A second daemon really answers requests, so a regression can observe its
+/// misleading `not_found` reply rather than merely timing out on a socket trap.
+/// Dropping the returned closure also stops its thread on assertion failure.
+fn observing_peer(socket: &Path, reply: Value) -> impl FnOnce() -> Vec<String> {
+    let listener = UnixListener::bind(socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let (stop, stopped) = mpsc::channel::<()>();
+    let daemon = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut requests = Vec::new();
+        while matches!(stopped.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+            assert!(Instant::now() < deadline, "daemon observer was not stopped");
+            let mut stream = match listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(error) => panic!("accept failed: {error}"),
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut request = String::new();
+            Read::by_ref(&mut stream)
+                .take(8192)
+                .read_to_string(&mut request)
+                .unwrap();
+            requests.push(request);
+            write!(
+                stream,
+                "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{reply}\n"
+            )
+            .unwrap();
+        }
+        requests
+    });
+    move || {
+        drop(stop);
+        daemon.join().unwrap()
+    }
 }
 
 fn output_json(output: &Output) -> Value {
@@ -728,6 +777,414 @@ fn queued_attach_waits_for_its_budget_without_querying_a_nonexistent_build() {
 }
 
 #[test]
+fn admitted_jobs_recover_and_attach_through_their_recorded_daemon() {
+    // Cover the erroneous 24h settlement boundary as well as the younger lease
+    // that previously refused recovery. Both daemons are live Unix peers.
+    for action in ["recover", "attach"] {
+        for heartbeat_age_ms in [60_000, 25 * 60 * 60 * 1000] {
+            let mut fixture = Fixture::new(true);
+            make_pre_admission_owner_absent(&mut fixture.lease);
+            fixture.lease.heartbeat_unix_ms =
+                u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap() - heartbeat_age_ms;
+            let owner_socket = fixture.root.path().join("owner.sock");
+            let owner = peer(&owner_socket, vec![fixture.completed(0)], |_| {});
+            let foreign = observing_peer(&fixture.socket, json!({"status": "not_found"}));
+            fixture.lease.schema_version = DURABLE_JOB_LEASE_SCHEMA_VERSION;
+            fixture.lease.daemon_socket_path = Some(fs::canonicalize(&owner_socket).unwrap());
+            write_lease(&fixture.lease_path, &fixture.lease);
+
+            let output = fixture.spawn(action, Some(5)).finish();
+            let foreign_requests = foreign();
+            assert!(
+                foreign_requests.is_empty(),
+                "{action}, age {heartbeat_age_ms}: contacted foreign daemon: {foreign_requests:?}"
+            );
+            let result = output_json(&output);
+            let requests = owner.join().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(
+                requests[0],
+                format!(
+                    "GET /builds/42?local_wrapper_id={}\n",
+                    fixture.lease.identity.local_wrapper_id
+                )
+            );
+            assert_eq!(result["status"], "completed");
+            assert_eq!(result["exit_code"], 0);
+            assert_eq!(result["terminal_acknowledged"], true);
+            let after: DurableJobLease =
+                serde_json::from_slice(&fs::read(&fixture.lease_path).unwrap()).unwrap();
+            assert_eq!(after.exit_code, Some(0));
+            assert!(after.terminal_acknowledged);
+            assert_eq!(after.daemon_socket_path, fixture.lease.daemon_socket_path);
+            assert!(!fixture.cancel_receipt().exists());
+        }
+    }
+}
+
+#[test]
+fn recovery_rechecks_daemon_ownership_before_acknowledging_a_completion() {
+    let mut fixture = Fixture::new(true);
+    make_pre_admission_owner_absent(&mut fixture.lease);
+    fixture.lease.schema_version = DURABLE_JOB_LEASE_SCHEMA_VERSION;
+    fixture.lease.daemon_socket_path = Some(fixture.socket.clone());
+    write_lease(&fixture.lease_path, &fixture.lease);
+    let new_socket = fixture.root.path().join("new-owner.sock");
+    let new_daemon = peer(&new_socket, vec![fixture.completed(0)], |_| {});
+    let mut latest = fixture.lease.clone();
+    latest.daemon_socket_path = Some(fs::canonicalize(&new_socket).unwrap());
+    let expected_owner = latest.daemon_socket_path.clone();
+    let path = fixture.lease_path.clone();
+    let old_daemon = peer(&fixture.socket, vec![fixture.completed(101)], move |_| {
+        // Change only custody while the original GET is in flight. Its reply
+        // must not be used to settle the newly owned lease under the gate.
+        write_lease(&path, &latest);
+    });
+
+    let result = output_json(&fixture.spawn("recover", Some(5)).finish());
+    assert_eq!(old_daemon.join().unwrap().len(), 1);
+    assert_eq!(new_daemon.join().unwrap().len(), 1);
+    assert_eq!(result["status"], "completed");
+    assert_eq!(result["exit_code"], 0);
+    let after: DurableJobLease =
+        serde_json::from_slice(&fs::read(&fixture.lease_path).unwrap()).unwrap();
+    assert_eq!(after.daemon_socket_path, expected_owner);
+    assert_eq!(after.exit_code, Some(0));
+    assert!(after.terminal_acknowledged);
+}
+
+#[test]
+fn old_jobs_do_not_fall_back_when_their_recorded_daemon_is_unavailable() {
+    for action in ["recover", "attach", "cancel"] {
+        let mut fixture = Fixture::new(true);
+        make_pre_admission_owner_absent(&mut fixture.lease);
+        fixture.lease.schema_version = DURABLE_JOB_LEASE_SCHEMA_VERSION;
+        fixture.lease.daemon_socket_path = Some(fixture.root.path().join("missing-owner.sock"));
+        fixture.lease.heartbeat_unix_ms = 1;
+        write_lease(&fixture.lease_path, &fixture.lease);
+        let before = fs::read(&fixture.lease_path).unwrap();
+        let foreign = observing_peer(&fixture.socket, json!({"status": "not_found"}));
+
+        let output = fixture.spawn(action, Some(1)).finish();
+        let foreign_requests = foreign();
+        assert!(
+            foreign_requests.is_empty(),
+            "{action}: {foreign_requests:?}"
+        );
+        assert!(
+            !output.status.success(),
+            "{action}: {}",
+            output_text(&output)
+        );
+        assert!(
+            output_text(&output).contains("missing-owner.sock"),
+            "{action} must identify the unavailable owner: {}",
+            output_text(&output)
+        );
+        assert_eq!(fs::read(&fixture.lease_path).unwrap(), before);
+        assert!(!fixture.cancel_receipt().exists());
+    }
+}
+
+#[test]
+fn automatic_recovery_never_follows_another_daemons_lease() {
+    for admitted in [false, true] {
+        let mut fixture = Fixture::new(admitted);
+        make_pre_admission_owner_absent(&mut fixture.lease);
+        fixture.lease.heartbeat_unix_ms = 1;
+        fixture.lease.schema_version = DURABLE_JOB_LEASE_SCHEMA_VERSION;
+        let owner_socket = fixture.root.path().join("owner.sock");
+        fixture.lease.daemon_socket_path = Some(owner_socket.clone());
+        write_lease(&fixture.lease_path, &fixture.lease);
+        let before = fs::read(&fixture.lease_path).unwrap();
+        let owner = observing_peer(&owner_socket, fixture.completed(0));
+        let (listener, transport_bin, sentinel) = pre_admission_traps(&fixture);
+
+        let child = if admitted {
+            fixture.spawn_local_settlement(&transport_bin, &sentinel)
+        } else {
+            fixture.spawn_pre_admission(&transport_bin, &sentinel)
+        };
+        let output = child.finish();
+        assert!(owner().is_empty(), "admitted={admitted}");
+        assert_pre_admission_stayed_local(&listener, &sentinel);
+        assert!(
+            !output.status.success(),
+            "admitted={admitted}: {}",
+            output_text(&output)
+        );
+        assert!(
+            output_text(&output).contains("owner.sock"),
+            "foreign owner must be named: {}",
+            output_text(&output)
+        );
+        assert_eq!(fs::read(&fixture.lease_path).unwrap(), before);
+        assert!(!fixture.cancel_receipt().exists());
+    }
+}
+
+#[test]
+fn cancellation_queries_and_cancels_only_the_recorded_daemon() {
+    let mut fixture = Fixture::new(true);
+    let owner_socket = fixture.root.path().join("owner.sock");
+    let owner = peer(
+        &owner_socket,
+        vec![
+            fixture.active(),
+            json!({"status": "cancelled", "build_id": 42, "worker_id": "worker-a"}),
+        ],
+        |_| {},
+    );
+    let foreign = observing_peer(&fixture.socket, json!({"status": "not_found"}));
+    fixture.lease.schema_version = DURABLE_JOB_LEASE_SCHEMA_VERSION;
+    fixture.lease.daemon_socket_path = Some(fs::canonicalize(&owner_socket).unwrap());
+    write_lease(&fixture.lease_path, &fixture.lease);
+    let before = fs::read(&fixture.lease_path).unwrap();
+
+    let output = fixture.spawn("cancel", Some(5)).finish();
+    assert!(foreign().is_empty());
+    let result = output_json(&output);
+    let requests = owner.join().unwrap();
+    assert_eq!(requests.len(), 2);
+    let wrapper_id = &fixture.lease.identity.local_wrapper_id;
+    assert_eq!(
+        requests[0],
+        format!("GET /builds/42?local_wrapper_id={wrapper_id}\n")
+    );
+    assert_eq!(
+        requests[1],
+        format!("POST /builds/42/cancel?local_wrapper_id={wrapper_id}\n")
+    );
+    assert_eq!(result["status"], "cancelled");
+    assert_eq!(result["wrapper_stop_requested"], true);
+    let receipt: JobIdentity =
+        serde_json::from_slice(&fs::read(fixture.cancel_receipt()).unwrap()).unwrap();
+    assert_eq!(receipt, fixture.lease.identity);
+    assert_eq!(fs::read(&fixture.lease_path).unwrap(), before);
+}
+
+#[test]
+fn queued_cancellation_uses_the_daemon_that_received_selection() {
+    let mut fixture = Fixture::new(false);
+    make_pre_admission_owner_absent(&mut fixture.lease);
+    fixture.lease.phase = "selection_pending".into();
+    let owner_socket = fixture.root.path().join("owner.sock");
+    let owner = peer(
+        &owner_socket,
+        vec![json!({
+            "status": "cancelled_before_start",
+            "local_wrapper_id": fixture.lease.identity.local_wrapper_id,
+            "exit_code": 130,
+        })],
+        |_| {},
+    );
+    fixture.lease.schema_version = DURABLE_JOB_LEASE_SCHEMA_VERSION;
+    fixture.lease.daemon_socket_path = Some(fs::canonicalize(&owner_socket).unwrap());
+    write_lease(&fixture.lease_path, &fixture.lease);
+    let foreign = observing_peer(&fixture.socket, json!({"status": "not_found"}));
+
+    let output = fixture.spawn("cancel", Some(5)).finish();
+    assert!(foreign().is_empty());
+    let result = output_json(&output);
+    assert_eq!(result["status"], "cancelled_before_start");
+    assert_eq!(result["journal_acknowledged"], true);
+    assert_eq!(
+        owner.join().unwrap(),
+        vec![format!(
+            "POST /jobs/{}/cancel\n",
+            fixture.lease.identity.local_wrapper_id
+        )]
+    );
+    let after: DurableJobLease =
+        serde_json::from_slice(&fs::read(&fixture.lease_path).unwrap()).unwrap();
+    assert_eq!(after.daemon_socket_path, fixture.lease.daemon_socket_path);
+    assert_eq!(after.exit_code, Some(130));
+    assert!(after.terminal_acknowledged);
+    assert!(!fixture.cancel_receipt().exists());
+}
+
+#[test]
+fn legacy_jobs_without_a_recorded_daemon_use_the_configured_socket() {
+    let mut fixture = Fixture::new(true);
+    fixture.lease.schema_version = 1;
+    make_pre_admission_owner_absent(&mut fixture.lease);
+    let mut document = serde_json::to_value(&fixture.lease).unwrap();
+    document
+        .as_object_mut()
+        .unwrap()
+        .remove("daemon_socket_path");
+    fs::write(&fixture.lease_path, serde_json::to_vec(&document).unwrap()).unwrap();
+    let daemon = peer(&fixture.socket, vec![fixture.completed(101)], |_| {});
+
+    let result = output_json(&fixture.spawn("recover", Some(5)).finish());
+    assert_eq!(daemon.join().unwrap().len(), 1);
+    assert_eq!(result["exit_code"], 101);
+    assert_eq!(result["terminal_acknowledged"], true);
+    let after: DurableJobLease =
+        serde_json::from_slice(&fs::read(&fixture.lease_path).unwrap()).unwrap();
+    assert!(after.daemon_socket_path.is_none());
+}
+
+#[test]
+fn jobs_json_reports_the_recorded_daemon_without_contacting_it() {
+    let mut fixture = Fixture::new(true);
+    let owner_socket = fixture.root.path().join("owner.sock");
+    fixture.lease.schema_version = DURABLE_JOB_LEASE_SCHEMA_VERSION;
+    fixture.lease.daemon_socket_path = Some(owner_socket.clone());
+    write_lease(&fixture.lease_path, &fixture.lease);
+    let before = fs::read(&fixture.lease_path).unwrap();
+    let owner = observing_peer(&owner_socket, json!({"status": "not_found"}));
+    let foreign = observing_peer(&fixture.socket, json!({"status": "not_found"}));
+
+    let output = OwnedChild(Some(fixture.jobs_command().spawn().unwrap())).finish();
+    assert!(owner().is_empty());
+    assert!(foreign().is_empty());
+    let result = output_json(&output);
+    assert_eq!(result["jobs"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        result["jobs"][0]["lease"]["daemon_socket_path"],
+        json!(owner_socket)
+    );
+    assert_eq!(fs::read(&fixture.lease_path).unwrap(), before);
+}
+
+#[test]
+fn forget_routes_wrapper_and_unique_build_ids_to_the_recorded_daemon() {
+    for numeric in [false, true] {
+        let mut fixture = Fixture::new(true);
+        let owner_socket = fixture.root.path().join("owner.sock");
+        let owner = peer(
+            &owner_socket,
+            vec![
+                fixture.active(),
+                json!({"status": "forgotten", "build_id": 42}),
+            ],
+            |_| {},
+        );
+        let foreign = observing_peer(&fixture.socket, json!({"status": "not_found"}));
+        fixture.lease.schema_version = DURABLE_JOB_LEASE_SCHEMA_VERSION;
+        fixture.lease.daemon_socket_path = Some(fs::canonicalize(&owner_socket).unwrap());
+        write_lease(&fixture.lease_path, &fixture.lease);
+        let before = fs::read(&fixture.lease_path).unwrap();
+        let selector = if numeric {
+            "42"
+        } else {
+            &fixture.lease.identity.local_wrapper_id
+        };
+        let output = OwnedChild(Some(
+            fixture
+                .jobs_command()
+                .args(["forget", selector])
+                .spawn()
+                .unwrap(),
+        ))
+        .finish();
+
+        assert!(foreign().is_empty());
+        assert_eq!(output_json(&output)["status"], "forgotten");
+        let requests = owner.join().unwrap();
+        assert_eq!(
+            requests,
+            vec![
+                format!(
+                    "GET /builds/42?local_wrapper_id={}\n",
+                    fixture.lease.identity.local_wrapper_id
+                ),
+                format!(
+                    "POST /builds/42/forget?local_wrapper_id={}\n",
+                    fixture.lease.identity.local_wrapper_id
+                ),
+            ]
+        );
+        assert_eq!(fs::read(&fixture.lease_path).unwrap(), before);
+    }
+}
+
+#[test]
+fn forget_without_a_matching_lease_keeps_the_configured_daemon_behavior() {
+    let fixture = Fixture::new(false);
+    let daemon = peer(
+        &fixture.socket,
+        vec![json!({"status": "forgotten", "build_id": 42})],
+        |_| {},
+    );
+    let before = fs::read(&fixture.lease_path).unwrap();
+    let output = OwnedChild(Some(
+        fixture
+            .jobs_command()
+            .args(["forget", "42"])
+            .spawn()
+            .unwrap(),
+    ))
+    .finish();
+
+    assert_eq!(output_json(&output)["status"], "forgotten");
+    assert_eq!(daemon.join().unwrap(), vec!["POST /builds/42/forget\n"]);
+    assert_eq!(fs::read(&fixture.lease_path).unwrap(), before);
+}
+
+#[test]
+fn forget_refuses_build_ids_shared_by_different_daemons_before_any_request() {
+    let mut fixture = Fixture::new(true);
+    let owner_socket = fixture.root.path().join("owner.sock");
+    fixture.lease.schema_version = DURABLE_JOB_LEASE_SCHEMA_VERSION;
+    fixture.lease.daemon_socket_path = Some(owner_socket.clone());
+    write_lease(&fixture.lease_path, &fixture.lease);
+    let mut other_lease = fixture.lease.clone();
+    other_lease.identity = JobIdentity::new_local();
+    other_lease.admit(42, "other-worker".into(), 1);
+    other_lease.daemon_socket_path = Some(fixture.socket.clone());
+    let other_path = fixture
+        .lease_path
+        .with_file_name(format!("{}.json", other_lease.identity.local_wrapper_id));
+    write_lease(&other_path, &other_lease);
+    let before = fs::read(&fixture.lease_path).unwrap();
+    let other_before = fs::read(&other_path).unwrap();
+    let owner = observing_peer(&owner_socket, json!({"status": "forgotten"}));
+    let foreign = observing_peer(&fixture.socket, json!({"status": "forgotten"}));
+
+    let output = OwnedChild(Some(
+        fixture
+            .jobs_command()
+            .args(["forget", "42"])
+            .spawn()
+            .unwrap(),
+    ))
+    .finish();
+    assert!(owner().is_empty());
+    assert!(foreign().is_empty());
+    assert!(!output.status.success());
+    let text = output_text(&output);
+    assert!(text.contains(&fixture.lease.identity.local_wrapper_id));
+    assert!(text.contains(&other_lease.identity.local_wrapper_id));
+    assert_eq!(fs::read(&fixture.lease_path).unwrap(), before);
+    assert_eq!(fs::read(&other_path).unwrap(), other_before);
+}
+
+#[test]
+fn invalid_recorded_daemon_paths_never_fall_back_to_the_callers_socket() {
+    for socket in [None, Some(""), Some("relative-owner.sock")] {
+        for action in ["recover", "attach", "cancel", "forget"] {
+            let mut fixture = Fixture::new(true);
+            make_pre_admission_owner_absent(&mut fixture.lease);
+            fixture.lease.schema_version = DURABLE_JOB_LEASE_SCHEMA_VERSION;
+            fixture.lease.daemon_socket_path = socket.map(PathBuf::from);
+            fixture.lease.heartbeat_unix_ms = 1;
+            write_lease(&fixture.lease_path, &fixture.lease);
+            let before = fs::read(&fixture.lease_path).unwrap();
+            let foreign = observing_peer(&fixture.socket, json!({"status": "not_found"}));
+            let timeout = (action != "forget").then_some(1);
+
+            let output = fixture.spawn(action, timeout).finish();
+            assert!(foreign().is_empty(), "{action}, {socket:?}");
+            assert!(!output.status.success(), "{action}, {socket:?}");
+            assert_eq!(fs::read(&fixture.lease_path).unwrap(), before);
+            assert!(!fixture.cancel_receipt().exists());
+        }
+    }
+}
+
+#[test]
 fn attach_follows_admission_and_the_original_terminal_acknowledgement() {
     let fixture = Fixture::new(false);
     let path = fixture.lease_path.clone();
@@ -1114,7 +1571,13 @@ fn managed_journal_contention_defers_without_acknowledging_or_weakening_recovery
 
 #[test]
 fn daemon_local_settlement_requires_exact_receipts_without_worker_transport() {
-    for case in ["exact-receipt", "missing-slots", "foreign-readback"] {
+    for case in [
+        "exact-receipt",
+        "missing-slots",
+        "foreign-readback",
+        "manual-recorded-owner",
+    ] {
+        let manual = case == "manual-recorded-owner";
         let mut fixture = Fixture::new(true);
         // Capture a real owner identity while it is alive, then reap only that
         // child. Local settlement must still prove the original wrapper exited.
@@ -1221,10 +1684,24 @@ fn daemon_local_settlement_requires_exact_receipts_without_worker_transport() {
             if case == "foreign-readback" {
                 terminal["record"]["worker_id"] = json!("other-worker");
             }
-            vec![active, json!({}), terminal]
+            let mut replies = vec![active.clone(), json!({}), terminal];
+            if manual {
+                // Ordinary recovery observes status before claiming the
+                // retained recipe, then reconciles its reservation under the
+                // gate. Both GETs and the release/readback use one owner.
+                replies.insert(0, active);
+            }
+            replies
         };
+        let daemon_socket = if manual {
+            fixture.root.path().join("recipe-owner.sock")
+        } else {
+            fixture.socket.clone()
+        };
+        let foreign =
+            manual.then(|| observing_peer(&fixture.socket, json!({"status": "not_found"})));
         let path = fixture.lease_path.clone();
-        let daemon = peer(&fixture.socket, replies, move |_| {
+        let daemon = peer(&daemon_socket, replies, move |_| {
             let lease: DurableJobLease = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
             // Even after the release response, acknowledgement must wait for
             // the exact terminal readback that this peer has not yet sent.
@@ -1238,34 +1715,52 @@ fn daemon_local_settlement_requires_exact_receipts_without_worker_transport() {
                     .is_none()
             );
         });
-        let output = fixture
-            .spawn_local_settlement(&transport_bin, &sentinel)
-            .finish();
+        if manual {
+            fixture.lease.schema_version = DURABLE_JOB_LEASE_SCHEMA_VERSION;
+            fixture.lease.daemon_socket_path = Some(fs::canonicalize(&daemon_socket).unwrap());
+            write_lease(&fixture.lease_path, &fixture.lease);
+        }
+        let run_recovery = || {
+            if manual {
+                let mut command = fixture.command("recover", Some(5));
+                command
+                    .env("PATH", &transport_bin)
+                    .env("RCH_TEST_TRANSPORT_SENTINEL", &sentinel);
+                OwnedChild(Some(command.spawn().unwrap())).finish()
+            } else {
+                fixture
+                    .spawn_local_settlement(&transport_bin, &sentinel)
+                    .finish()
+            }
+        };
+        let output = run_recovery();
         let requests = daemon.join().unwrap();
         let wrapper = &fixture.lease.identity.local_wrapper_id;
         let query = format!("GET /builds/42?local_wrapper_id={wrapper}\n");
         if case == "missing-slots" {
             assert_eq!(requests, vec![query]);
         } else {
-            assert_eq!(
-                requests,
-                vec![
-                    query.clone(),
-                    format!(
-                        "POST /release-worker?worker=worker-a&slots=3&build_id=42&local_wrapper_id={wrapper}&exit_code=0\n"
-                    ),
-                    query,
-                ],
-            );
+            let mut expected = vec![
+                query.clone(),
+                format!(
+                    "POST /release-worker?worker=worker-a&slots=3&build_id=42&local_wrapper_id={wrapper}&exit_code=0\n"
+                ),
+                query.clone(),
+            ];
+            if manual {
+                expected.insert(0, query);
+            }
+            assert_eq!(requests, expected);
         }
 
         let after: DurableJobLease =
             serde_json::from_slice(&fs::read(&fixture.lease_path).unwrap()).unwrap();
         assert_eq!(after.identity, fixture.lease.identity);
+        assert_eq!(after.daemon_socket_path, fixture.lease.daemon_socket_path);
         assert_eq!(after.wrapper_pid, pid);
         assert_eq!(after.owner_identity(), fixture.lease.owner_identity());
         assert_eq!(after.exit_code, Some(0));
-        if case == "exact-receipt" {
+        if case == "exact-receipt" || manual {
             let result = output_json(&output);
             assert_eq!(result["status"], "recovered");
             assert_eq!(result["exit_code"], 0);
@@ -1278,11 +1773,7 @@ fn daemon_local_settlement_requires_exact_receipts_without_worker_transport() {
             // The peer has exited and its socket has no listener. An already
             // acknowledged retry must succeed without any IPC or release.
             let acknowledged = fs::read(&fixture.lease_path).unwrap();
-            let retry = output_json(
-                &fixture
-                    .spawn_local_settlement(&transport_bin, &sentinel)
-                    .finish(),
-            );
+            let retry = output_json(&run_recovery());
             assert_eq!(retry, result);
             assert_eq!(fs::read(&fixture.lease_path).unwrap(), acknowledged);
         } else {
@@ -1304,5 +1795,11 @@ fn daemon_local_settlement_requires_exact_receipts_without_worker_transport() {
         assert_eq!(fs::read(&artifact).unwrap(), artifact_bytes);
         assert_eq!(fs::read(&source).unwrap(), b"original source");
         assert!(!fixture.cancel_receipt().exists());
+        if let Some(foreign) = foreign {
+            assert!(
+                foreign().is_empty(),
+                "recipe settlement used the wrong daemon"
+            );
+        }
     }
 }

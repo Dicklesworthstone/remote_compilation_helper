@@ -5816,8 +5816,7 @@ pub(crate) async fn recover_job_locally(
     let mut socket = None;
     let exit = recover_owned_job_locally_with_daemon(&owned, async |command: &str| {
         if socket.is_none() {
-            let config = crate::config::load_config()?;
-            socket = Some(shellexpand::tilde(&config.general.socket_path).into_owned());
+            socket = Some(crate::commands::jobs::job_daemon_socket(&owned.snapshot())?);
         }
         recovery_completion::request(socket.as_deref().expect("resolved socket"), command).await
     })
@@ -5885,8 +5884,9 @@ async fn recover_owned_job(writer: &DurableLeaseWriter) -> anyhow::Result<i32> {
         writer,
         async |command: &str| {
             if socket.is_none() {
-                let config = crate::config::load_config()?;
-                socket = Some(shellexpand::tilde(&config.general.socket_path).into_owned());
+                socket = Some(crate::commands::jobs::job_daemon_socket(
+                    &writer.snapshot(),
+                )?);
             }
             recovery_completion::request(socket.as_deref().expect("resolved socket"), command).await
         },
