@@ -1125,12 +1125,26 @@ fn shim_status_reports_actual_path_interception_and_absolute_toolchain_gap() {
     let nonexec = nonexec_dir.join("cargo");
     std::fs::write(&nonexec, "not an executable cargo").unwrap();
     std::fs::set_permissions(&nonexec, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let dummy_key = home.join("id_ed25519");
+    std::fs::write(&dummy_key, "test-only-key-placeholder\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dummy_key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     std::fs::write(
         config_dir.join("config.toml"),
         "[general]\nenabled = true\n",
     )
     .unwrap();
-    std::fs::write(config_dir.join("workers.toml"), "workers = []\n").unwrap();
+    std::fs::write(
+        config_dir.join("workers.toml"),
+        format!(
+            "[[workers]]\nid = \"fixture-worker\"\nhost = \"192.0.2.10\"\nuser = \"builder\"\nidentity_file = \"{}\"\ntotal_slots = 8\n",
+            dummy_key.display()
+        ),
+    )
+    .unwrap();
 
     for (first, expected, shell_output, human_message) in [
         (
@@ -1198,7 +1212,7 @@ fn shim_status_reports_actual_path_interception_and_absolute_toolchain_gap() {
                 assert_eq!(envelope["api_version"], "1.0", "{envelope}");
                 assert_eq!(envelope["command"], "shim status", "{envelope}");
                 assert_eq!(envelope["success"], true, "{envelope}");
-                assert!(envelope["timestamp"].is_string(), "{envelope}");
+                assert!(envelope["timestamp"].is_number(), "{envelope}");
                 let status = &envelope["data"];
                 assert_eq!(status["installed"], true, "{status}");
                 assert_eq!(status["interception"], expected, "{status}");
@@ -4424,12 +4438,26 @@ fn cli_envelope_contract_test_json_and_toon_parity() {
     for dir in [&config_dir, &state_dir, &cache_dir] {
         std::fs::create_dir_all(dir).unwrap();
     }
+    let dummy_key = home.join("id_ed25519");
+    std::fs::write(&dummy_key, "test-only-key-placeholder\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dummy_key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     std::fs::write(
         config_dir.join("config.toml"),
         "[general]\nenabled = true\n",
     )
     .unwrap();
-    std::fs::write(config_dir.join("workers.toml"), "workers = []\n").unwrap();
+    std::fs::write(
+        config_dir.join("workers.toml"),
+        format!(
+            "[[workers]]\nid = \"fixture-worker\"\nhost = \"192.0.2.10\"\nuser = \"builder\"\nidentity_file = \"{}\"\ntotal_slots = 8\n",
+            dummy_key.display()
+        ),
+    )
+    .unwrap();
 
     // Verify help output points to the canonical repository URL.
     let help = Command::new(env!("CARGO_BIN_EXE_rch"))
@@ -4528,8 +4556,8 @@ fn cli_envelope_contract_test_json_and_toon_parity() {
                 "{expected_command} ({format}): {envelope}"
             );
             assert!(
-                envelope["timestamp"].is_string(),
-                "{expected_command} ({format}) missing timestamp: {envelope}"
+                envelope["timestamp"].is_number(),
+                "{expected_command} ({format}) missing numeric timestamp: {envelope}"
             );
             assert!(
                 envelope.get("data").is_some() && !envelope["data"].is_null(),

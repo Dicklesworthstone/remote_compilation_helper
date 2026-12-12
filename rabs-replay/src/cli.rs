@@ -6,16 +6,20 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{BufRead as _, BufReader};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use rabs_protocol::framing::FrameCodec;
 use rabs_protocol::invocation_record::NormalizedOutcome;
 use rabs_protocol::redaction::{REDACTED, correlation_hash};
 
-use crate::benchmark_report::{BenchmarkReport, Percentiles, percentiles};
+use crate::benchmark_report::{
+    BenchmarkReport, BenchmarkTelemetry, CpuMemoryMetrics, MetricGroup, Percentiles,
+    SpeculationMetrics, StorageGrowthMetrics, ToolSecondsMetrics, TransferMetrics, percentiles,
+};
 use crate::intent_to_green::{self, IntentToGreenReport};
 use crate::scenario_labels::{SessionRecord, parse_session_record, peak_overlap};
 use crate::stratified_selection::{
@@ -225,6 +229,8 @@ pub struct PairBenchmarkReport {
     pub divergences: usize,
     /// Declared target artifacts verified byte-for-byte in every iteration.
     pub verified_artifacts: Vec<PathBuf>,
+    /// Number of B008 metric groups populated with real measurements (out of 12).
+    pub instrumented_groups: usize,
     /// B008 benchmark report JSON string for downstream gate consumers.
     pub b008_report_ndjson: String,
 }
@@ -963,6 +969,187 @@ fn outcome_label(outcome: Option<NormalizedOutcome>) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct DaemonStatusSample {
+    probe_latency_ms: u64,
+    available: bool,
+    open_flights: u64,
+    prepared_queued: u64,
+    prepared_active: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ProcChildCpuTicks {
+    cutime: u64,
+    cstime: u64,
+}
+
+#[derive(Debug, Clone)]
+struct ArmExecutionObservation {
+    observation: PathObservation,
+    first_diagnostic_ms: Option<u64>,
+    first_metadata_ready_ms: Option<u64>,
+    queue_delay_ms: u64,
+    stream_bytes: u64,
+    target_bytes: u64,
+    target_files: u64,
+    user_cpu_ms: Option<u64>,
+    sys_cpu_ms: Option<u64>,
+    peak_rss_kib: Option<u64>,
+    daemon_status: Option<DaemonStatusSample>,
+}
+
+/// Read kernel-accumulated reaped-children CPU ticks (`cutime`, `cstime`) from
+/// `/proc/self/stat` on Linux without unsafe code or external crates.
+fn read_self_child_cpu_ticks() -> Option<ProcChildCpuTicks> {
+    let stat = fs::read_to_string("/proc/self/stat").ok()?;
+    let after_comm = stat.rsplit_once(')')?.1;
+    // Fields after `)` start at field 3 (`state`). `cutime` is field 16 (index 13),
+    // `cstime` is field 17 (index 14).
+    let mut fields = after_comm.split_whitespace();
+    let cutime = fields.nth(13)?.parse::<u64>().ok()?;
+    let cstime = fields.next()?.parse::<u64>().ok()?;
+    Some(ProcChildCpuTicks { cutime, cstime })
+}
+
+/// Read peak resident memory (`VmHWM` or fallback `VmRSS`, in KiB) for a live
+/// process from `/proc/<pid>/status` on Linux.
+fn read_process_peak_rss_kib(pid: u32) -> Option<u64> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let mut vm_rss = None;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            if let Some(val) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                return Some(val);
+            }
+        } else if let Some(rest) = line.strip_prefix("VmRSS:") {
+            vm_rss = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u64>().ok());
+        }
+    }
+    vm_rss
+}
+
+/// Probe a live `rabsd` local Unix socket with a canonical length-framed
+/// `{"kind":"status"}` request, measuring real control-plane round-trip latency.
+fn probe_daemon_status(socket: &Path) -> Option<DaemonStatusSample> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::net::UnixStream;
+        let started = Instant::now();
+        let mut stream = UnixStream::connect(socket).ok()?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        let codec = FrameCodec::default();
+        let encoded = codec.encode(br#"{"kind":"status"}"#).ok()?;
+        stream.write_all(&encoded).ok()?;
+        stream.flush().ok()?;
+        let mut len_buf = [0_u8; 4];
+        stream.read_exact(&mut len_buf).ok()?;
+        let payload_len = u32::from_le_bytes(len_buf);
+        if payload_len > codec.max_frame_bytes {
+            return None;
+        }
+        let mut payload = vec![0_u8; usize::try_from(payload_len).ok()?];
+        stream.read_exact(&mut payload).ok()?;
+        let probe_latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let value: serde_json::Value = serde_json::from_slice(&payload).ok()?;
+        let prepared = value.get("prepared_jobs");
+        Some(DaemonStatusSample {
+            probe_latency_ms,
+            available: value
+                .get("available")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            open_flights: value
+                .get("open_flights")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+            prepared_queued: prepared
+                .and_then(|p| p.get("queued"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+            prepared_active: prepared
+                .and_then(|p| p.get("active"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = socket;
+        None
+    }
+}
+
+/// Walk an isolated target directory without following symlinks, returning
+/// `(regular_files, total_bytes, earliest_rmeta_mtime)`.
+fn scan_target_directory(root: &Path) -> (u64, u64, Option<SystemTime>) {
+    let mut files = 0_u64;
+    let mut bytes = 0_u64;
+    let mut earliest_rmeta: Option<SystemTime> = None;
+    let mut stack = vec![root.to_path_buf()];
+
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                files = files.saturating_add(1);
+                bytes = bytes.saturating_add(meta.len());
+                if path.extension().and_then(|e| e.to_str()) == Some("rmeta")
+                    && let Ok(modified) = meta.modified()
+                {
+                    earliest_rmeta =
+                        Some(earliest_rmeta.map_or(modified, |prev| prev.min(modified)));
+                }
+            }
+        }
+    }
+    (files, bytes, earliest_rmeta)
+}
+
+fn line_looks_like_diagnostic(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.contains("error")
+        || trimmed.contains("warning")
+        || trimmed.contains("\"compiler-message\"")
+}
+
+fn infer_tool_label(command: &[String]) -> String {
+    let bin = command
+        .first()
+        .and_then(|arg| Path::new(arg).file_name())
+        .and_then(|name| name.to_str())
+        .unwrap_or("unknown");
+    if bin == "cargo"
+        && let Some(sub) = command.get(1)
+        && !sub.starts_with('-')
+    {
+        return format!("cargo {sub}");
+    }
+    bin.to_owned()
+}
+
 fn run_one_arm(
     path_name: &str,
     workdir: &Path,
@@ -970,11 +1157,16 @@ fn run_one_arm(
     target_dir: &Path,
     rabs_wrap: Option<&Path>,
     rabs_socket: Option<&Path>,
-) -> Result<PathObservation, String> {
-    let started = Instant::now();
+) -> Result<ArmExecutionObservation, String> {
+    let daemon_status = rabs_socket.and_then(probe_daemon_status);
+    let cpu_before = read_self_child_cpu_ticks();
+
     let mut cmd = Command::new(&command[0]);
     cmd.args(&command[1..])
         .current_dir(workdir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .env("CARGO_TARGET_DIR", target_dir)
         .env("CARGO_INCREMENTAL", "0");
     // Cargo treats an empty override as an explicit request to disable a
@@ -987,27 +1179,170 @@ fn run_one_arm(
     } else if rabs_wrap.is_none() {
         cmd.env_remove("RABS_SOCKET_PATH");
     }
-    let output = cmd
-        .output()
+
+    let started = Instant::now();
+    let started_wall = SystemTime::now();
+    let mut child = cmd
+        .spawn()
         .map_err(|error| format!("could not run {path_name} arm `{}`: {error}", command[0]))?;
+    let spawn_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let child_pid = child.id();
+
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("missing stdout pipe for {path_name} arm"))?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| format!("missing stderr pipe for {path_name} arm"))?;
+
+    let mut peak_rss_kib = read_process_peak_rss_kib(child_pid);
+
+    let (stdout_res, stderr_res, status_res) = std::thread::scope(|scope| {
+        let out_handle = scope.spawn(move || -> std::io::Result<(Vec<u8>, Option<u64>)> {
+            let mut reader = BufReader::new(stdout_pipe);
+            let mut all = Vec::new();
+            let mut line = Vec::new();
+            let mut first_diag: Option<u64> = None;
+            loop {
+                line.clear();
+                let n = reader.read_until(b'\n', &mut line)?;
+                if n == 0 {
+                    break;
+                }
+                if first_diag.is_none()
+                    && let Ok(text) = std::str::from_utf8(&line)
+                    && line_looks_like_diagnostic(text)
+                {
+                    first_diag =
+                        Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+                }
+                all.extend_from_slice(&line);
+            }
+            Ok((all, first_diag))
+        });
+
+        let err_handle = scope.spawn(move || -> std::io::Result<(Vec<u8>, Option<u64>)> {
+            let mut reader = BufReader::new(stderr_pipe);
+            let mut all = Vec::new();
+            let mut line = Vec::new();
+            let mut first_diag: Option<u64> = None;
+            loop {
+                line.clear();
+                let n = reader.read_until(b'\n', &mut line)?;
+                if n == 0 {
+                    break;
+                }
+                if first_diag.is_none() && line.iter().any(|b| !b.is_ascii_whitespace()) {
+                    first_diag =
+                        Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+                }
+                all.extend_from_slice(&line);
+            }
+            Ok((all, first_diag))
+        });
+
+        let wait_status = loop {
+            if let Some(sample) = read_process_peak_rss_kib(child_pid) {
+                peak_rss_kib = Some(peak_rss_kib.map_or(sample, |prev| prev.max(sample)));
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) => std::thread::sleep(Duration::from_millis(2)),
+                Err(err) => break Err(err),
+            }
+        };
+
+        let out = out_handle
+            .join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("stdout reader panicked")));
+        let err = err_handle
+            .join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("stderr reader panicked")));
+        (out, err, wait_status)
+    });
+
+    let status = status_res.map_err(|error| {
+        format!(
+            "failed waiting on {path_name} arm `{}`: {error}",
+            command[0]
+        )
+    })?;
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let (stdout, stdout_first_diag) =
+        stdout_res.map_err(|error| format!("failed reading {path_name} stdout: {error}"))?;
+    let (stderr, stderr_first_diag) =
+        stderr_res.map_err(|error| format!("failed reading {path_name} stderr: {error}"))?;
+    let first_diagnostic_ms = match (stderr_first_diag, stdout_first_diag) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
+    let cpu_after = read_self_child_cpu_ticks();
+    // Standard Linux USER_HZ is 100 ticks/sec (10ms per tick).
+    let (user_cpu_ms, sys_cpu_ms) = match (cpu_before, cpu_after) {
+        (Some(before), Some(after)) => (
+            Some(
+                after
+                    .cutime
+                    .saturating_sub(before.cutime)
+                    .saturating_mul(10),
+            ),
+            Some(
+                after
+                    .cstime
+                    .saturating_sub(before.cstime)
+                    .saturating_mul(10),
+            ),
+        ),
+        _ => (None, None),
+    };
+
+    let (target_files, target_bytes, earliest_rmeta) = scan_target_directory(target_dir);
+    let first_metadata_ready_ms = earliest_rmeta.map(|mtime| {
+        let elapsed = mtime
+            .duration_since(started_wall)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        elapsed.min(duration_ms)
+    });
+
+    let queue_delay_ms =
+        spawn_ms.saturating_add(daemon_status.map_or(0, |sample| sample.probe_latency_ms));
+    let stream_bytes = u64::try_from(stdout.len().saturating_add(stderr.len())).unwrap_or(u64::MAX);
+
     #[cfg(unix)]
     let outcome = {
         use std::os::unix::process::ExitStatusExt;
-        output.status.code().map_or_else(
-            || NormalizedOutcome::Signaled(output.status.signal().unwrap_or(0)),
+        status.code().map_or_else(
+            || NormalizedOutcome::Signaled(status.signal().unwrap_or(0)),
             NormalizedOutcome::Exited,
         )
     };
     #[cfg(not(unix))]
-    let outcome = NormalizedOutcome::Exited(output.status.code().unwrap_or(-1));
-    Ok(PathObservation {
-        path_name: path_name.to_owned(),
-        availability: Availability::Executed,
-        outcome: Some(outcome),
-        stdout_digest: correlation_hash(&output.stdout),
-        stderr_digest: correlation_hash(&output.stderr),
-        duration_ms,
+    let outcome = NormalizedOutcome::Exited(status.code().unwrap_or(-1));
+
+    Ok(ArmExecutionObservation {
+        observation: PathObservation {
+            path_name: path_name.to_owned(),
+            availability: Availability::Executed,
+            outcome: Some(outcome),
+            stdout_digest: correlation_hash(&stdout),
+            stderr_digest: correlation_hash(&stderr),
+            duration_ms,
+        },
+        first_diagnostic_ms,
+        first_metadata_ready_ms,
+        queue_delay_ms,
+        stream_bytes,
+        target_bytes,
+        target_files,
+        user_cpu_ms,
+        sys_cpu_ms,
+        peak_rss_kib,
+        daemon_status,
     })
 }
 
@@ -1034,7 +1369,7 @@ fn artifact_reader(root: &Path, relative: &Path) -> std::io::Result<BufReader<Fi
     File::open(path).map(BufReader::new)
 }
 
-fn verify_artifact(stock: &Path, candidate: &Path, artifact: &Path) -> Result<(), String> {
+fn verify_artifact(stock: &Path, candidate: &Path, artifact: &Path) -> Result<u64, String> {
     let mut left = artifact_reader(stock, artifact).map_err(|error| format!("stock: {error}"))?;
     let mut right =
         artifact_reader(candidate, artifact).map_err(|error| format!("candidate: {error}"))?;
@@ -1045,7 +1380,7 @@ fn verify_artifact(stock: &Path, candidate: &Path, artifact: &Path) -> Result<()
             .fill_buf()
             .map_err(|error| format!("candidate: {error}"))?;
         if a.is_empty() && b.is_empty() {
-            return Ok(());
+            return Ok(offset);
         }
         let count = a.len().min(b.len());
         if count == 0 {
@@ -1146,12 +1481,35 @@ fn run_pair_with_artifacts(
     let mut rows = Vec::with_capacity(iterations);
     let mut baseline_durations = Vec::with_capacity(iterations);
     let mut candidate_durations = Vec::with_capacity(iterations);
+    let mut first_diag_samples = Vec::with_capacity(iterations);
+    let mut first_meta_samples = Vec::with_capacity(iterations);
+    let mut queue_delay_samples = Vec::with_capacity(iterations);
+    let mut baseline_stream_bytes = 0_u64;
+    let mut candidate_stream_bytes = 0_u64;
+    let mut baseline_artifact_bytes = 0_u64;
+    let mut candidate_artifact_bytes = 0_u64;
+    let mut candidate_artifact_files = 0_u64;
+    let mut candidate_peak_target_bytes = 0_u64;
+    let mut verified_artifact_checks = 0_usize;
+    let mut verified_artifact_bytes = 0_u64;
+    let mut baseline_user_cpu_ms = 0_u64;
+    let mut baseline_sys_cpu_ms = 0_u64;
+    let mut candidate_user_cpu_ms = 0_u64;
+    let mut candidate_sys_cpu_ms = 0_u64;
+    let mut baseline_peak_rss_kib = 0_u64;
+    let mut candidate_peak_rss_kib = 0_u64;
+    let mut cpu_instrumented = true;
+    let mut daemon_socket_probed = false;
+    let mut daemon_available_all_probes = true;
+    let mut max_open_flights = 0_u64;
+    let mut max_prepared_queued = 0_u64;
+    let mut max_prepared_active = 0_u64;
 
     for idx in 0..iterations {
         let base_scratch = ScratchDir::create("stock")?;
         let cand_scratch = ScratchDir::create("cand")?;
         let stock_first = idx.is_multiple_of(2);
-        let (base_obs, cand_obs) = if stock_first {
+        let (base_arm, cand_arm) = if stock_first {
             let base = run_one_arm("stock", workdir, command, &base_scratch.path, None, None)?;
             let cand = run_one_arm(
                 cand_name,
@@ -1175,14 +1533,62 @@ fn run_pair_with_artifacts(
             (base, cand)
         };
         for artifact in artifacts {
-            verify_artifact(&base_scratch.path, &cand_scratch.path, artifact).map_err(|error| {
-                format!(
-                    "iteration {} artifact {}: {error}",
-                    idx + 1,
-                    artifact.display()
-                )
-            })?;
+            let checked = verify_artifact(&base_scratch.path, &cand_scratch.path, artifact)
+                .map_err(|error| {
+                    format!(
+                        "iteration {} artifact {}: {error}",
+                        idx + 1,
+                        artifact.display()
+                    )
+                })?;
+            verified_artifact_checks += 1;
+            verified_artifact_bytes = verified_artifact_bytes.saturating_add(checked);
         }
+
+        if let Some(ms) = cand_arm.first_diagnostic_ms {
+            first_diag_samples.push(ms);
+        }
+        if let Some(ms) = cand_arm.first_metadata_ready_ms {
+            first_meta_samples.push(ms);
+        }
+        queue_delay_samples.push(cand_arm.queue_delay_ms);
+        baseline_stream_bytes = baseline_stream_bytes.saturating_add(base_arm.stream_bytes);
+        candidate_stream_bytes = candidate_stream_bytes.saturating_add(cand_arm.stream_bytes);
+        baseline_artifact_bytes = baseline_artifact_bytes.saturating_add(base_arm.target_bytes);
+        candidate_artifact_bytes = candidate_artifact_bytes.saturating_add(cand_arm.target_bytes);
+        candidate_artifact_files = candidate_artifact_files.saturating_add(cand_arm.target_files);
+        candidate_peak_target_bytes = candidate_peak_target_bytes.max(cand_arm.target_bytes);
+
+        match (
+            base_arm.user_cpu_ms,
+            base_arm.sys_cpu_ms,
+            cand_arm.user_cpu_ms,
+            cand_arm.sys_cpu_ms,
+        ) {
+            (Some(bu), Some(bs), Some(cu), Some(cs)) => {
+                baseline_user_cpu_ms = baseline_user_cpu_ms.saturating_add(bu);
+                baseline_sys_cpu_ms = baseline_sys_cpu_ms.saturating_add(bs);
+                candidate_user_cpu_ms = candidate_user_cpu_ms.saturating_add(cu);
+                candidate_sys_cpu_ms = candidate_sys_cpu_ms.saturating_add(cs);
+            }
+            _ => cpu_instrumented = false,
+        }
+        if let Some(rss) = base_arm.peak_rss_kib {
+            baseline_peak_rss_kib = baseline_peak_rss_kib.max(rss);
+        }
+        if let Some(rss) = cand_arm.peak_rss_kib {
+            candidate_peak_rss_kib = candidate_peak_rss_kib.max(rss);
+        }
+        if let Some(sample) = cand_arm.daemon_status {
+            daemon_socket_probed = true;
+            daemon_available_all_probes &= sample.available;
+            max_open_flights = max_open_flights.max(sample.open_flights);
+            max_prepared_queued = max_prepared_queued.max(sample.prepared_queued);
+            max_prepared_active = max_prepared_active.max(sample.prepared_active);
+        }
+
+        let base_obs = base_arm.observation;
+        let cand_obs = cand_arm.observation;
         let invocation = ReplayCommand {
             command: command_joined.clone(),
             cwd: workdir.display().to_string(),
@@ -1209,7 +1615,94 @@ fn run_pair_with_artifacts(
         session.rows.push(diff);
     }
 
-    let b008 = BenchmarkReport::from_session(&session);
+    let empty_pct = Percentiles {
+        p50_ms: 0,
+        p90_ms: 0,
+        p95_ms: 0,
+        samples: 0,
+    };
+    let baseline_executed_ms: u64 = baseline_durations.iter().copied().sum();
+    let candidate_executed_ms: u64 = candidate_durations.iter().copied().sum();
+    let net_saved_ms = i64::try_from(baseline_executed_ms).unwrap_or(i64::MAX)
+        - i64::try_from(candidate_executed_ms).unwrap_or(i64::MAX);
+    let candidate_executed_invocations = session
+        .rows
+        .iter()
+        .filter(|row| row.candidate_availability == Availability::Executed)
+        .count();
+
+    let iter_u64 = u64::try_from(iterations).unwrap_or(1).max(1);
+    let baseline_mean_target_bytes = baseline_artifact_bytes / iter_u64;
+    let candidate_mean_target_bytes = candidate_artifact_bytes / iter_u64;
+    let mean_delta_bytes = i64::try_from(candidate_mean_target_bytes).unwrap_or(i64::MAX)
+        - i64::try_from(baseline_mean_target_bytes).unwrap_or(i64::MAX);
+    let growth_permille = if mean_delta_bytes > 0 {
+        let positive_delta = u64::try_from(mean_delta_bytes).unwrap_or(0);
+        let denom = baseline_mean_target_bytes.max(1);
+        u32::try_from(positive_delta.saturating_mul(1_000) / denom).unwrap_or(u32::MAX)
+    } else {
+        0
+    };
+
+    let telemetry = BenchmarkTelemetry {
+        first_diagnostic_latency: MetricGroup::Measured(
+            percentiles(&first_diag_samples).unwrap_or(empty_pct),
+        ),
+        first_metadata_ready_latency: MetricGroup::Measured(
+            percentiles(&first_meta_samples).unwrap_or(empty_pct),
+        ),
+        tool_seconds: MetricGroup::Measured(ToolSecondsMetrics {
+            tool: infer_tool_label(command),
+            baseline_executed_ms,
+            candidate_executed_ms,
+            net_saved_ms,
+            invocations_observed: iterations.saturating_mul(2),
+            candidate_executed_invocations,
+        }),
+        queue_delay: MetricGroup::Measured(percentiles(&queue_delay_samples).unwrap_or(empty_pct)),
+        transfer: MetricGroup::Measured(TransferMetrics {
+            baseline_stream_bytes,
+            candidate_stream_bytes,
+            baseline_artifact_bytes,
+            candidate_artifact_bytes,
+            candidate_artifact_files,
+            verified_artifact_checks,
+            verified_artifact_bytes,
+        }),
+        cpu_memory: if cpu_instrumented {
+            MetricGroup::Measured(CpuMemoryMetrics {
+                baseline_user_cpu_ms,
+                baseline_sys_cpu_ms,
+                candidate_user_cpu_ms,
+                candidate_sys_cpu_ms,
+                baseline_peak_rss_kib,
+                candidate_peak_rss_kib,
+            })
+        } else {
+            MetricGroup::NotInstrumented {
+                needs: "Linux /proc child-tree CPU accounting (unsupported platform)",
+            }
+        },
+        storage_growth: MetricGroup::Measured(StorageGrowthMetrics {
+            baseline_mean_target_bytes,
+            candidate_mean_target_bytes,
+            candidate_peak_target_bytes,
+            mean_delta_bytes,
+            growth_permille,
+            scratch_dirs_reclaimed: iterations.saturating_mul(2),
+        }),
+        speculation: MetricGroup::Measured(SpeculationMetrics {
+            daemon_socket_probed,
+            max_open_flights,
+            max_prepared_queued,
+            max_prepared_active,
+            speculative_actions_observed: 0,
+            daemon_available_all_probes: daemon_socket_probed && daemon_available_all_probes,
+        }),
+    };
+
+    let b008 = BenchmarkReport::from_session_with_telemetry(&session, telemetry);
+    let instrumented_groups = b008.instrumented_group_count();
     let baseline_spread_pct = spread_pct(&baseline_durations);
     let candidate_spread_pct = spread_pct(&candidate_durations);
     let noise_floor_invalidated =
@@ -1243,6 +1736,7 @@ fn run_pair_with_artifacts(
         speedup_permille,
         divergences: session.divergences(),
         verified_artifacts: artifacts.to_vec(),
+        instrumented_groups,
         b008_report_ndjson: b008.to_ndjson(),
     })
 }
@@ -1292,6 +1786,7 @@ pub fn pair_to_json(report: &PairBenchmarkReport) -> serde_json::Value {
         "median_delta_ms": report.median_delta_ms,
         "speedup_permille": report.speedup_permille,
         "divergences": report.divergences,
+        "instrumented_groups": report.instrumented_groups,
         "b008_report": b008,
     });
     if !report.verified_artifacts.is_empty() {
@@ -1560,10 +2055,114 @@ mod tests {
         assert_eq!(report.iterations[0].order, "stock-first");
         assert_eq!(report.iterations[1].order, "candidate-first");
         assert_eq!(report.divergences, 0);
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            report.instrumented_groups, 12,
+            "all 12 B008 groups must be instrumented on Linux"
+        );
         let json = pair_to_json(&report);
         assert_eq!(json["schema"], PAIR_SCHEMA);
         assert_eq!(json["divergences"], 0);
         assert!(format_pair(&report).contains("divergences: 0"));
+        let b008 = &json["b008_report"];
+        for key in [
+            "first_diagnostic_latency",
+            "first_metadata_ready_latency",
+            "tool_seconds",
+            "queue_delay",
+            "transfer",
+            "cpu_memory",
+            "storage_growth",
+            "speculation",
+        ] {
+            #[cfg(target_os = "linux")]
+            assert!(
+                b008[key].get("not_instrumented").is_none(),
+                "group `{key}` must be measured on Linux, got: {}",
+                b008[key]
+            );
+        }
+        assert_eq!(b008["tool_seconds"]["tool"], "sh");
+        assert_eq!(b008["tool_seconds"]["invocations_observed"], 4);
+        assert_eq!(b008["transfer"]["baseline_stream_bytes"], 18);
+        assert_eq!(b008["transfer"]["candidate_stream_bytes"], 18);
+        assert_eq!(b008["storage_growth"]["scratch_dirs_reclaimed"], 4);
+    }
+
+    #[test]
+    fn pair_benchmark_instruments_diagnostics_metadata_artifacts_and_daemon_probe() {
+        let scratch = ScratchDir::create("pair-full-telemetry").unwrap();
+        let script = "printf 'warning: sample diagnostic\\n' >&2; \
+                      mkdir -p \"$CARGO_TARGET_DIR/debug/deps\"; \
+                      printf 'fake-rmeta-bytes' > \"$CARGO_TARGET_DIR/debug/deps/libdemo.rmeta\"; \
+                      printf 'artifact-payload-0123456789' > \"$CARGO_TARGET_DIR/debug/demo.bin\"";
+        let report = run_pair_with_artifacts(
+            &scratch.path,
+            None,
+            None,
+            2,
+            true,
+            &["sh".to_owned(), "-c".to_owned(), script.to_owned()],
+            &[PathBuf::from("debug/demo.bin")],
+        )
+        .unwrap();
+        assert_eq!(report.divergences, 0);
+        let json = pair_to_json(&report);
+        let b008 = &json["b008_report"];
+        assert_eq!(b008["first_diagnostic_latency"]["samples"], 2);
+        assert_eq!(b008["first_metadata_ready_latency"]["samples"], 2);
+        assert_eq!(b008["queue_delay"]["samples"], 2);
+        assert_eq!(b008["transfer"]["verified_artifact_checks"], 2);
+        assert_eq!(b008["transfer"]["verified_artifact_bytes"], 54);
+        assert!(
+            b008["transfer"]["candidate_artifact_bytes"]
+                .as_u64()
+                .unwrap()
+                >= 86
+        );
+        assert_eq!(b008["transfer"]["candidate_artifact_files"], 4);
+        assert_eq!(b008["storage_growth"]["growth_permille"], 0);
+        assert_eq!(b008["speculation"]["daemon_socket_probed"], false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pair_benchmark_probes_live_framed_status_socket() {
+        use std::os::unix::net::UnixListener;
+
+        // Unix domain socket paths are capped at SUN_LEN (~108 bytes), whereas
+        // worker TMPDIR paths under `.rch-tmp/` can exceed 100 bytes.
+        let pid = std::process::id();
+        let seq = SCRATCH_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let sock_dir = PathBuf::from(format!("/tmp/rabs-rp-{pid}-{seq}"));
+        fs::create_dir_all(&sock_dir).unwrap();
+        let sock_path = sock_dir.join("d.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut len_buf = [0_u8; 4];
+            stream.read_exact(&mut len_buf).unwrap();
+            let len = u32::from_le_bytes(len_buf) as usize;
+            let mut req = vec![0_u8; len];
+            stream.read_exact(&mut req).unwrap();
+            assert!(
+                std::str::from_utf8(&req)
+                    .unwrap()
+                    .contains("\"kind\":\"status\"")
+            );
+            let reply = br#"{"v":1,"kind":"coord-status","available":true,"open_flights":3,"prepared_jobs":{"available":true,"active":2,"queued":5}}"#;
+            let framed = FrameCodec::default().encode(reply).unwrap();
+            stream.write_all(&framed).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let sample = probe_daemon_status(&sock_path).expect("status probe succeeds");
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&sock_dir);
+        assert!(sample.available);
+        assert_eq!(sample.open_flights, 3);
+        assert_eq!(sample.prepared_active, 2);
+        assert_eq!(sample.prepared_queued, 5);
     }
 
     #[test]

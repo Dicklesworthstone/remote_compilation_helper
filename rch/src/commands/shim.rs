@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 
 use crate::state::primitives::atomic_write;
 use crate::ui::context::OutputContext;
-use crate::ui::theme::StatusIndicator;
+use crate::ui::theme::{StatusIndicator, Theme};
 
 /// Bumped whenever the embedded shim body changes so `shim status` can detect a
 /// stale on-disk copy and prompt a reinstall.

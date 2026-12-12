@@ -70,7 +70,7 @@ echo "==> bundling /api/fleet (LLM endpoint)"
 # The snapshot is imported INTO the bundle, so the function needs no filesystem
 # or network access at runtime. Nothing secret is baked in — only the same
 # ciphertext the browser already downloads; it decrypts with the CALLER's key.
-npm run build:api
+RCH_DASH_REQUIRE_SNAPSHOT=1 npm run build:api
 
 # --- refuse to publish anything unencrypted -------------------------------
 if ! grep -q '"ciphertext"' dist/data/fleet.enc.json; then

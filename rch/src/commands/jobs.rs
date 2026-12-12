@@ -2213,7 +2213,7 @@ mod tests {
                 assert_eq!(observed["api_version"], "1.0");
                 assert_eq!(observed["command"], "jobs");
                 assert_eq!(observed["success"], true);
-                assert!(observed["timestamp"].is_string());
+                assert!(observed["timestamp"].is_number());
                 assert_eq!(observed["data"], payload);
             }
         }

@@ -707,8 +707,16 @@ mod tests {
             .unwrap();
         let text = String::from_utf8(body.to_vec()).unwrap();
 
-        // Should contain Prometheus format markers
+        // Should contain Prometheus format markers and zero CLI-only doctor/hook families.
         assert!(text.contains("# HELP") || text.is_empty());
+        assert!(
+            !text.contains("rch_doctor_"),
+            "/metrics must not emit CLI-only rch_doctor_* families:\n{text}"
+        );
+        assert!(
+            !text.contains("rch_hook_"),
+            "/metrics must not emit CLI-only rch_hook_* families:\n{text}"
+        );
     }
 
     #[tokio::test]
