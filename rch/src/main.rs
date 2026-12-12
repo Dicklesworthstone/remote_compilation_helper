@@ -2194,6 +2194,8 @@ fn base_log_level_for_cli(cli: &Cli) -> String {
 }
 
 /// Keep collector setup off the hook path and non-reporting doctor modes.
+/// Both single-shot `rch doctor --reliability` and periodic `--watch` sweeps
+/// export opt-in OTLP metrics when `RCH_OTEL_ENABLED=1` and an endpoint are set.
 fn reliability_metrics_requested(cli: &Cli) -> bool {
     !cli.schema
         && !cli.robot_triage
@@ -2201,12 +2203,26 @@ fn reliability_metrics_requested(cli: &Cli) -> bool {
             cli.command,
             Some(Commands::Doctor {
                 reliability: true,
-                watch: false,
                 runbook: None,
                 runbook_list: false,
                 ..
             })
         )
+}
+
+/// Event filter for the reliability doctor's `MetricsLayer` bridge (`bd-jmxrp`).
+///
+/// Only the measured metric-emission targets are bridged so forensic events on
+/// `rch::doctor::probes` (which lack durations or accompany `doctor.probe.end`)
+/// never double-count.
+pub(crate) fn reliability_metrics_event_filter(metadata: &tracing::Metadata<'_>) -> bool {
+    matches!(
+        metadata.target(),
+        "rch::doctor::verdict"
+            | "rch::doctor::probe_duration"
+            | "rch::doctor::diagnostic"
+            | "rch::doctor::remediation"
+    )
 }
 
 /// Use current-thread runtime for CLI commands to minimize startup overhead.
@@ -2410,16 +2426,9 @@ async fn run(args: Vec<OsString>) -> Result<()> {
         use tracing_subscriber::Layer;
         rch_common::init_logging_with_layer(
             &log_config,
-            layer.with_filter(tracing_subscriber::filter::filter_fn(|metadata| {
-                // Export measured probe completions, not the older forensic
-                // failure events that lack durations and would double count.
-                matches!(
-                    metadata.target(),
-                    "rch::doctor::verdict"
-                        | "rch::doctor::probe_duration"
-                        | "rch::doctor::remediation"
-                )
-            })),
+            layer.with_filter(tracing_subscriber::filter::filter_fn(
+                reliability_metrics_event_filter,
+            )),
         )
     } else {
         init_logging(&log_config)
@@ -7681,7 +7690,6 @@ mod tests {
             vec!["rch"],
             vec!["rch", "status"],
             vec!["rch", "doctor"],
-            vec!["rch", "doctor", "--reliability", "--watch"],
             vec!["rch", "doctor", "--reliability", "--runbook-list"],
             vec!["rch", "doctor", "--reliability", "--runbook", "RCH-R001"],
             vec!["rch", "--schema", "doctor", "--reliability"],
@@ -7692,6 +7700,7 @@ mod tests {
         }
         for args in [
             vec!["rch", "doctor", "--reliability"],
+            vec!["rch", "doctor", "--reliability", "--watch"],
             vec!["rch", "--quiet", "doctor", "--reliability", "--strict"],
             vec!["rch", "doctor", "--reliability", "--scope", "schema"],
         ] {
