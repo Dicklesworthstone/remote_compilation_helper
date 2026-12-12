@@ -286,10 +286,13 @@ async fn inspect_stop_supervisor(process: &DaemonProcess) -> Result<Option<Syste
 
 #[cfg(not(target_os = "linux"))]
 async fn inspect_stop_supervisor(_process: &DaemonProcess) -> Result<Option<SystemdUnitScope>> {
-    if tokio::time::timeout(Duration::from_secs(5), detect_rchd_launchd_target())
-        .await
-        .context("launchd service state query timed out; no shutdown attempted")?
-        .is_some()
+    if tokio::time::timeout(
+        LAUNCHD_OWNERSHIP_QUERY_TIMEOUT,
+        detect_rchd_launchd_target(),
+    )
+    .await
+    .context("launchd service state query timed out; no shutdown attempted")?
+    .is_some()
     {
         anyhow::bail!(
             "rchd is managed by launchd; a persistent stop cannot be confirmed. No shutdown or admission change was attempted; stop the service through its supervisor"
@@ -354,6 +357,14 @@ async fn start_via_systemd(scope: SystemdUnitScope) -> std::result::Result<(), S
 /// `KeepAlive = true`.
 #[cfg(target_os = "macos")]
 const RCHD_LAUNCHD_LABEL: &str = "com.rch.daemon";
+
+/// Bound on the read-only launchd ownership lookup (`launchctl print` plus
+/// `lsof` on the job's pid) that precedes any admission or service change. On
+/// a loaded Mac, `lsof` alone took 4.76 s (0.05 s idle), so the earlier 5 s
+/// bound failed a 2026-12-12 drain-restart of mac-studio before it started.
+/// Waiting longer changes nothing: the lookup holds no lock and admission is
+/// untouched until it returns.
+const LAUNCHD_OWNERSHIP_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The loaded launchd service target (`gui/<uid>/com.rch.daemon`) managing
 /// rchd on this Mac, if any (bd-5pmwm). Like the systemd case, the manual
@@ -1795,7 +1806,7 @@ async fn daemon_maintenance(
                 launchd = tokio::select! {
                     biased;
                     _ = signals.cancelled() => anyhow::bail!("maintenance cancelled before admission changed"),
-                    result = tokio::time::timeout(Duration::from_secs(5), detect_rchd_launchd_target()) => result.context("launchd ownership query timed out; no admission change was attempted")?,
+                    result = tokio::time::timeout(LAUNCHD_OWNERSHIP_QUERY_TIMEOUT, detect_rchd_launchd_target()) => result.context("launchd ownership query timed out; no admission change was attempted")?,
                 };
             }
         } else {
@@ -1831,7 +1842,7 @@ async fn daemon_maintenance(
             launchd = tokio::select! {
                 biased;
                 _ = signals.cancelled() => anyhow::bail!("maintenance cancelled before admission changed"),
-                result = tokio::time::timeout(Duration::from_secs(5), detect_rchd_launchd_target()) => result.context("launchd startup ownership query timed out")?,
+                result = tokio::time::timeout(LAUNCHD_OWNERSHIP_QUERY_TIMEOUT, detect_rchd_launchd_target()) => result.context("launchd startup ownership query timed out")?,
             };
         }
     } else {
