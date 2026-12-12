@@ -102,7 +102,10 @@ exec /bin/sh -c "$*"
 
     def test_concurrent_claims_have_exactly_one_winner(self) -> None:
         # Pre-create safe parents so the race under test is the atomic claim.
-        (self.base / "invocations").mkdir(parents=True, mode=0o700)
+        # parents=True would leave the base group-writable under umask 002, and
+        # prepare rightly refuses a shared base before any claim.
+        self.base.mkdir(mode=0o700)
+        (self.base / "invocations").mkdir(mode=0o700)
         with ThreadPoolExecutor(max_workers=4) as pool:
             results = list(pool.map(lambda _: self.shell("rch_stage_prepare", self.base, ID), range(4)))
         self.assertEqual(sum(result.returncode == 0 for result in results), 1)

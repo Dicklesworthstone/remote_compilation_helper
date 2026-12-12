@@ -7595,7 +7595,9 @@ mod tests {
             )
             .await
         });
-        tokio::time::timeout(Duration::from_secs(2), async {
+        // Only a guard against hanging: the row appears after a durable write,
+        // which can take seconds while a worker's disk is busy.
+        tokio::time::timeout(Duration::from_secs(30), async {
             while ctx.history.queue_depth() == 0 {
                 tokio::task::yield_now().await;
             }
@@ -7741,12 +7743,14 @@ mod tests {
     #[tokio::test]
     async fn queue_resume_expired_original_timeout_never_reserves_free_worker() {
         let _guard = test_guard!();
-        let (tmp, mut ctx, request, wrapper, queue_id) = queue_resume_fixture(1).await;
+        // Backdate the row instead of queueing it with a one-second timeout: on a
+        // busy disk such a row expires before the fixture can see it.
+        let (tmp, mut ctx, request, wrapper, queue_id) = queue_resume_fixture(300).await;
         let ownership = tmp.path().join("history.ownership.json");
         let mut snapshot: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&ownership).unwrap()).unwrap();
         snapshot["queued"][0]["queued_at"] =
-            serde_json::json!((Utc::now() - ChronoDuration::seconds(2)).to_rfc3339());
+            serde_json::json!((Utc::now() - ChronoDuration::seconds(301)).to_rfc3339());
         std::fs::write(&ownership, serde_json::to_vec(&snapshot).unwrap()).unwrap();
         replace_test_history(
             &mut ctx,
