@@ -1004,6 +1004,56 @@ fn queued_cancellation_uses_the_daemon_that_received_selection() {
 }
 
 #[test]
+fn queued_cancellation_cannot_stop_a_job_rebound_to_another_daemon() {
+    for status in ["cancelled_before_start", "cancelled"] {
+        let mut fixture = Fixture::new(false);
+        fixture.lease.phase = "queued".into();
+        fixture.lease.schema_version = DURABLE_JOB_LEASE_SCHEMA_VERSION;
+        fixture.lease.daemon_socket_path = Some(fixture.socket.clone());
+        write_lease(&fixture.lease_path, &fixture.lease);
+
+        let new_socket = fixture.root.path().join("new-owner.sock");
+        let new_daemon = observing_peer(&new_socket, fixture.active());
+        let mut latest = fixture.lease.clone();
+        latest.daemon_socket_path = Some(fs::canonicalize(&new_socket).unwrap());
+        latest.admit(42, "worker-a".into(), 2);
+        let retained = serde_json::to_vec(&latest).unwrap();
+        let path = fixture.lease_path.clone();
+        let mut reply = json!({
+            "status": status,
+            "local_wrapper_id": fixture.lease.identity.local_wrapper_id,
+            "exit_code": 130,
+        });
+        if status == "cancelled" {
+            // The old and new daemons can both allocate build 42. A receipt
+            // keyed only by wrapper/build would accidentally stop the new job.
+            reply["build_id"] = json!(42);
+        }
+        let old_daemon = peer(&fixture.socket, vec![reply], move |_| {
+            write_lease(&path, &latest);
+        });
+
+        let output = fixture.spawn("cancel", Some(5)).finish();
+        assert!(
+            !output.status.success(),
+            "{status}: {}",
+            output_text(&output)
+        );
+        assert!(output_text(&output).contains("RCH-E323"), "{status}");
+        assert_eq!(
+            old_daemon.join().unwrap(),
+            vec![format!(
+                "POST /jobs/{}/cancel\n",
+                fixture.lease.identity.local_wrapper_id
+            )]
+        );
+        assert!(new_daemon().is_empty(), "{status}");
+        assert_eq!(fs::read(&fixture.lease_path).unwrap(), retained, "{status}");
+        assert!(!fixture.cancel_receipt().exists(), "{status}");
+    }
+}
+
+#[test]
 fn legacy_jobs_without_a_recorded_daemon_use_the_configured_socket() {
     let mut fixture = Fixture::new(true);
     fixture.lease.schema_version = 1;

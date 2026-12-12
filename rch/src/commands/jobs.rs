@@ -1257,6 +1257,22 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
             let mut reply = parse_cancellation_response(&lease, &response)?;
             validate_queued_cancellation(&wrapper_id, &reply)
                 .map_err(|error| cancellation_unconfirmed_error(&lease, error))?;
+            // Before dispatch, self-healing can move this wrapper to another
+            // daemon. An old daemon's acknowledgement says nothing about that
+            // new admission, even when the original journal gate is still held.
+            let latest = DurableLeaseWriter::load(&wrapper_id)
+                .map_err(|error| cancellation_unconfirmed_error(&lease, error))?
+                .snapshot();
+            if latest.daemon_socket_path != lease.daemon_socket_path
+                || latest.schema_version != lease.schema_version
+            {
+                return Err(cancellation_unconfirmed_error(
+                    &lease,
+                    anyhow::anyhow!(
+                        "job daemon ownership changed during cancellation; retry the same wrapper against its recorded owner; no wrapper stop requested"
+                    ),
+                ));
+            }
             if reply["status"] == "cancelled_before_start" {
                 // Daemon cancellation already succeeded. A live wrapper owns
                 // its journal and acknowledges the selection response itself.

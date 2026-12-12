@@ -166,6 +166,20 @@ fn daemon_socket_for_startup(
     Ok((socket, client_socket))
 }
 
+/// Capture the listener's directory before binding. Later changes to a
+/// configured directory alias must not redirect this daemon's lease recovery
+/// or history to another daemon. Keep the leaf literal so the bind path still
+/// refuses a socket symlink instead of following and replacing its target.
+fn bound_daemon_socket_path(socket: &Path) -> Result<PathBuf> {
+    let (parent, name) = socket
+        .parent()
+        .zip(socket.file_name())
+        .context("daemon socket has no parent directory or filename")?;
+    let parent = rch_common::job_identity::normalize_daemon_socket_path(parent)
+        .with_context(|| format!("resolve daemon socket directory {}", parent.display()))?;
+    Ok(parent.join(name))
+}
+
 /// rchd's base log level (bd-bnuko): `--verbose` (debug), else `RCH_LOG_LEVEL`,
 /// else daemon.toml `log_level`, else `info`. `RUST_LOG`, when set, still
 /// replaces the whole filter (`LogConfig::env_filter`). A file value that is
@@ -1324,8 +1338,9 @@ async fn async_main() -> Result<()> {
     };
     #[cfg(not(target_os = "macos"))]
     let managed_by_launchd = false;
-    let listener = bind_daemon_socket(&cli.socket, managed_by_launchd).await?;
-    info!("Listening on {:?}", cli.socket);
+    let bound_socket = bound_daemon_socket_path(&cli.socket)?;
+    let listener = bind_daemon_socket(&bound_socket, managed_by_launchd).await?;
+    info!("Listening on {:?}", bound_socket);
     // Inform systemd we're ready. No-op for Type=simple (the current unit)
     // and on macOS; essential if anyone ever switches to Type=notify.
     sd_notify("READY=1");
@@ -1510,7 +1525,7 @@ async fn async_main() -> Result<()> {
     let history_path = cli
         .history_file
         .clone()
-        .unwrap_or_else(|| cli.socket.with_extension("history.jsonl"));
+        .unwrap_or_else(|| bound_socket.with_extension("history.jsonl"));
     let history = Arc::new(
         load_history_quarantining_invalid_ownership(&history_path, cli.history_capacity)?
             .with_max_queue_depth(daemon_config.queue.max_depth),
@@ -1717,7 +1732,7 @@ async fn async_main() -> Result<()> {
         repo_convergence,
         cancellation: cancellation_orchestrator,
         started_at: Instant::now(),
-        socket_path: cli.socket.to_string_lossy().to_string(),
+        socket_path: bound_socket.to_string_lossy().to_string(),
         version: env!("CARGO_PKG_VERSION"),
         pid: std::process::id(),
         queue_timeout_secs: daemon_config.queue.timeout_secs,
@@ -1958,7 +1973,7 @@ async fn async_main() -> Result<()> {
         option_env!("PROFILE").map(|value| value.to_string()),
         option_env!("TARGET").map(|value| value.to_string()),
         commit_hash,
-        cli.socket.to_string_lossy().to_string(),
+        bound_socket.to_string_lossy().to_string(),
         worker_count,
         total_slots,
         cli.metrics_port,
@@ -2076,7 +2091,7 @@ async fn async_main() -> Result<()> {
         if !isolated_worker_pool(&cli.socket, cli.workers_config.as_deref(), &shared_socket) {
             let _lease_recovery = lease_recovery::start(
                 context.events.clone(),
-                cli.socket.clone(),
+                bound_socket.clone(),
                 admin_disable_store.clone(),
                 context.pool.clone(),
                 context.history.clone(),
@@ -2888,7 +2903,9 @@ mod tests {
         let dangling = root.join("dangling-link");
         std::os::unix::fs::symlink(root.join("absent"), &dangling).unwrap();
         for path in [&file, &link, &dangling, &root] {
-            assert!(try_bind_daemon_socket(path).await.is_err());
+            let bound = bound_daemon_socket_path(path).unwrap();
+            assert_eq!(bound.file_name(), path.file_name());
+            assert!(try_bind_daemon_socket(&bound).await.is_err());
         }
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
@@ -2896,6 +2913,65 @@ mod tests {
         );
         assert_eq!(std::fs::read_link(&link).unwrap(), file);
         assert_eq!(std::fs::read_link(&dangling).unwrap(), root.join("absent"));
+    }
+
+    #[tokio::test]
+    async fn socket_owner_remains_pinned_when_directory_alias_changes() {
+        use rch_common::job_identity::{
+            DURABLE_JOB_LEASE_SCHEMA_VERSION, DurableJobLease, JobIdentity,
+        };
+
+        let root = socket_test_dir();
+        // Preserve managed startup's retry behavior when the runtime
+        // directory is not present yet; pin its existing ancestor first.
+        assert_eq!(
+            bound_daemon_socket_path(&root.join("future/rch.sock")).unwrap(),
+            std::fs::canonicalize(&root)
+                .unwrap()
+                .join("future/rch.sock"),
+        );
+        let first = root.join("first");
+        let second = root.join("second");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        let alias = root.join("current");
+        std::os::unix::fs::symlink(&first, &alias).unwrap();
+        let configured = alias.join("rch.sock");
+        let bound = bound_daemon_socket_path(&configured).unwrap();
+        let first_socket = std::fs::canonicalize(&first).unwrap().join("rch.sock");
+        let second_socket = std::fs::canonicalize(&second).unwrap().join("rch.sock");
+        assert_eq!(bound, first_socket);
+        let _first_listener = bind_daemon_socket_with_mode(&bound, false, Duration::ZERO)
+            .await
+            .unwrap();
+
+        std::fs::rename(&alias, root.join("original-alias")).unwrap();
+        std::os::unix::fs::symlink(&second, &alias).unwrap();
+        let _second_listener = bind_daemon_socket_with_mode(&configured, false, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(
+            bound_daemon_socket_path(&configured).unwrap(),
+            second_socket
+        );
+        assert!(UnixStream::connect(&bound).await.is_ok());
+        assert!(UnixStream::connect(&configured).await.is_ok());
+
+        for (owner, expected) in [(first_socket, true), (second_socket, false)] {
+            let mut lease = DurableJobLease::new(
+                JobIdentity::new_local(),
+                42,
+                None,
+                None,
+                1,
+                false,
+                true,
+                "blake3:test".into(),
+            );
+            lease.schema_version = DURABLE_JOB_LEASE_SCHEMA_VERSION;
+            lease.daemon_socket_path = Some(owner);
+            assert_eq!(lease.is_owned_by_daemon_socket(&bound).unwrap(), expected);
+        }
     }
 
     #[tokio::test]
