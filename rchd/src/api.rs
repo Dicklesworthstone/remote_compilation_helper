@@ -7160,209 +7160,205 @@ async fn handle_repo_convergence_dry_run(
     }
 }
 
-    /// Execute a scheduler-admitted live load canary (`POST /self-test/load-canary`, `bd-tx1bf`).
-    ///
-    /// Runs through the real daemon scheduler, capacity queue, and durable
-    /// `BuildHistory` ownership, verifies remote toolchain execution without
-    /// falling back to a local build, always releases its admitted slots/build_id,
-    /// and returns an authoritative [`rch_common::storm_control::LoadCanaryReceipt`].
-    async fn execute_load_canary_on_worker(
-        ctx: &DaemonContext,
-        worker_id: &WorkerId,
-        timeout: Duration,
-    ) -> Result<()> {
-        if rch_common::mock::is_mock_enabled() {
-            return Ok(());
-        }
-        let worker = ctx
-            .pool
-            .get(worker_id)
-            .await
-            .ok_or_else(|| anyhow!("admitted worker '{}' disappeared from pool", worker_id))?;
-        let worker_config = worker.config.read().await.clone();
-        let deadline = tokio::time::Instant::now() + timeout;
-        let cmd = "rustc --version";
-
-        let result = if let Some(pool) = ctx.worker_selector.ssh_pool.as_ref() {
-            pool.run_with_timeout_until(&worker_config, cmd, timeout, deadline)
-                .await?
-        } else {
-            let ssh_options = rch_common::SshOptions {
-                connect_timeout: timeout,
-                command_timeout: timeout,
-                control_master: false,
-                ..Default::default()
-            };
-            let mut client = rch_common::SshClient::new(worker_config, ssh_options);
-            client.connect().await?;
-            let out = client.execute(cmd).await;
-            let _ = client.disconnect().await;
-            out?
-        };
-        anyhow::ensure!(
-            result.success(),
-            "remote load canary exited {} on {}: {}",
-            result.exit_code,
-            worker_id,
-            result.stderr.trim()
-        );
-        Ok(())
+/// Execute a scheduler-admitted live load canary (`POST /self-test/load-canary`, `bd-tx1bf`).
+///
+/// Runs through the real daemon scheduler, capacity queue, and durable
+/// `BuildHistory` ownership, verifies remote toolchain execution without
+/// falling back to a local build, always releases its admitted slots/build_id,
+/// and returns an authoritative [`rch_common::storm_control::LoadCanaryReceipt`].
+async fn execute_load_canary_on_worker(
+    ctx: &DaemonContext,
+    worker_id: &WorkerId,
+    timeout: Duration,
+) -> Result<()> {
+    if rch_common::mock::is_mock_enabled() {
+        return Ok(());
     }
+    let worker = ctx
+        .pool
+        .get(worker_id)
+        .await
+        .ok_or_else(|| anyhow!("admitted worker '{}' disappeared from pool", worker_id))?;
+    let worker_config = worker.config.read().await.clone();
+    let deadline = tokio::time::Instant::now() + timeout;
+    let cmd = "rustc --version";
 
-    async fn handle_self_test_load_canary(
-        ctx: &DaemonContext,
-        request: LoadCanaryRequest,
-    ) -> Result<rch_common::storm_control::LoadCanaryReceipt> {
-        use rch_common::storm_control::{LiveDisposition, LoadCanaryReceipt};
-
-        let timeout_secs = request.timeout_secs.clamp(1, 600);
-        let slots = request.slots.clamp(1, 8);
-        let selection_request = SelectionRequest {
-            project: format!("rch-load-canary-{}", request.submission_id),
-            command: Some("cargo check".to_string()),
-            command_priority: CommandPriority::Normal,
-            estimated_cores: slots,
-            disk_headroom_gib: 0,
-            disk_observation_version: 0,
-            preferred_workers: request
-                .worker_id
-                .into_iter()
-                .map(WorkerId::new)
-                .collect(),
-            toolchain: None,
-            required_runtime: RequiredRuntime::Rust,
-            classification_duration_us: None,
-            hook_pid: None,
-            job_mode: false,
-            required_tools: Vec::new(),
-            source_topology: None,
-            isolated_source: false,
+    let result = if let Some(pool) = ctx.worker_selector.ssh_pool.as_ref() {
+        pool.run_with_timeout_until(&worker_config, cmd, timeout, deadline)
+            .await?
+    } else {
+        let ssh_options = rch_common::SshOptions {
+            connect_timeout: timeout,
+            command_timeout: timeout,
+            control_master: false,
+            ..Default::default()
         };
+        let mut client = rch_common::SshClient::new(worker_config, ssh_options);
+        client.connect().await?;
+        let out = client.execute(cmd).await;
+        let _ = client.disconnect().await;
+        out?
+    };
+    anyhow::ensure!(
+        result.success(),
+        "remote load canary exited {} on {}: {}",
+        result.exit_code,
+        worker_id,
+        result.stderr.trim()
+    );
+    Ok(())
+}
 
-        let mut queue_obs = SelectionQueueObservation::default();
-        let (selection, reason_override) = handle_select_worker_request_inner(
-            ctx,
-            selection_request,
-            false,
-            true,
-            QueueWait::Seconds(timeout_secs),
-            Some(request.submission_id.clone()),
-            false,
-            Some(&mut queue_obs),
-        )
-        .await?;
-        let (decision, default_reason) = classify_selection_admission(&selection);
-        let reason_label = reason_override.unwrap_or(default_reason);
-        rch_telemetry::remediation::record_admission(decision, reason_label);
+async fn handle_self_test_load_canary(
+    ctx: &DaemonContext,
+    request: LoadCanaryRequest,
+) -> Result<rch_common::storm_control::LoadCanaryReceipt> {
+    use rch_common::storm_control::{LiveDisposition, LoadCanaryReceipt};
 
-        let Some(selected) = selection.worker else {
-            let disposition = match &selection.reason {
-                SelectionReason::SelectionError(msg)
-                    if msg == "cancelled" || msg == "job_cancelled_before_start" =>
-                {
-                    LiveDisposition::Cancelled
-                }
-                _ => LiveDisposition::ProofRefused,
-            };
-            return Ok(LoadCanaryReceipt {
-                submission_id: request.submission_id,
-                disposition,
-                selected_worker: None,
-                remote_job_id: None,
-                admitted_slots: 0,
-                queued: queue_obs.queued,
-                queue_depth: queue_obs.queue_depth,
-                queue_wait_ms: queue_obs.queue_wait_ms,
-                runtime_ms: 0,
-                canary_verified: false,
-                reason: reason_label.to_string(),
-                detail: Some(selection.reason.to_string()),
-            });
+    let timeout_secs = request.timeout_secs.clamp(1, 600);
+    let slots = request.slots.clamp(1, 8);
+    let selection_request = SelectionRequest {
+        project: format!("rch-load-canary-{}", request.submission_id),
+        command: Some("cargo check".to_string()),
+        command_priority: CommandPriority::Normal,
+        estimated_cores: slots,
+        disk_headroom_gib: 0,
+        disk_observation_version: 0,
+        preferred_workers: request.worker_id.into_iter().map(WorkerId::new).collect(),
+        toolchain: None,
+        required_runtime: RequiredRuntime::Rust,
+        classification_duration_us: None,
+        hook_pid: None,
+        job_mode: false,
+        required_tools: Vec::new(),
+        source_topology: None,
+        isolated_source: false,
+    };
+
+    let mut queue_obs = SelectionQueueObservation::default();
+    let (selection, reason_override) = handle_select_worker_request_inner(
+        ctx,
+        selection_request,
+        false,
+        true,
+        QueueWait::Seconds(timeout_secs),
+        Some(request.submission_id.clone()),
+        false,
+        Some(&mut queue_obs),
+    )
+    .await?;
+    let (decision, default_reason) = classify_selection_admission(&selection);
+    let reason_label = reason_override.unwrap_or(default_reason);
+    rch_telemetry::remediation::record_admission(decision, reason_label);
+
+    let Some(selected) = selection.worker else {
+        let disposition = match &selection.reason {
+            SelectionReason::SelectionError(msg)
+                if msg == "cancelled" || msg == "job_cancelled_before_start" =>
+            {
+                LiveDisposition::Cancelled
+            }
+            _ => LiveDisposition::ProofRefused,
         };
+        return Ok(LoadCanaryReceipt {
+            submission_id: request.submission_id,
+            disposition,
+            selected_worker: None,
+            remote_job_id: None,
+            admitted_slots: 0,
+            queued: queue_obs.queued,
+            queue_depth: queue_obs.queue_depth,
+            queue_wait_ms: queue_obs.queue_wait_ms,
+            runtime_ms: 0,
+            canary_verified: false,
+            reason: reason_label.to_string(),
+            detail: Some(selection.reason.to_string()),
+        });
+    };
 
-        let Some(build_id) = selection.build_id else {
-            ctx.pool.release_slots(&selected.id, selected.slots).await;
-            return Ok(LoadCanaryReceipt {
-                submission_id: request.submission_id,
-                disposition: LiveDisposition::ProofRefused,
-                selected_worker: None,
-                remote_job_id: None,
-                admitted_slots: 0,
-                queued: queue_obs.queued,
-                queue_depth: queue_obs.queue_depth,
-                queue_wait_ms: queue_obs.queue_wait_ms,
-                runtime_ms: 0,
-                canary_verified: false,
-                reason: "missing_build_id".to_string(),
-                detail: Some(
-                    "Scheduler selected a worker without issuing a durable build_id".to_string(),
-                ),
-            });
-        };
+    let Some(build_id) = selection.build_id else {
+        ctx.pool.release_slots(&selected.id, selected.slots).await;
+        return Ok(LoadCanaryReceipt {
+            submission_id: request.submission_id,
+            disposition: LiveDisposition::ProofRefused,
+            selected_worker: None,
+            remote_job_id: None,
+            admitted_slots: 0,
+            queued: queue_obs.queued,
+            queue_depth: queue_obs.queue_depth,
+            queue_wait_ms: queue_obs.queue_wait_ms,
+            runtime_ms: 0,
+            canary_verified: false,
+            reason: "missing_build_id".to_string(),
+            detail: Some(
+                "Scheduler selected a worker without issuing a durable build_id".to_string(),
+            ),
+        });
+    };
 
-        let exec_started = Instant::now();
-        let exec_timeout = Duration::from_secs(timeout_secs);
-        let exec_result = execute_load_canary_on_worker(ctx, &selected.id, exec_timeout).await;
-        let runtime_ms = u64::try_from(exec_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let exit_code = if exec_result.is_ok() { 0 } else { 1 };
+    let exec_started = Instant::now();
+    let exec_timeout = Duration::from_secs(timeout_secs);
+    let exec_result = execute_load_canary_on_worker(ctx, &selected.id, exec_timeout).await;
+    let runtime_ms = u64::try_from(exec_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let exit_code = if exec_result.is_ok() { 0 } else { 1 };
 
-        // Always release admitted slots and durable BuildHistory ownership.
-        let _ = handle_release_worker(
-            ctx,
-            ReleaseRequest {
-                worker_id: selected.id.clone(),
-                slots: selected.slots,
-                build_id: Some(build_id),
-                exit_code: Some(exit_code),
-                duration_ms: Some(runtime_ms),
-                bytes_transferred: None,
-                transfer: None,
-                disk_peak_output_bytes: None,
-                disk_peak_growth_bytes: None,
-                disk_observation: None,
-                local_wrapper_id: Some(request.submission_id.clone()),
-                timing: None,
-                worker_fault: exec_result.is_err(),
-                worker_disk_full: false,
-                worker_disk_roots: Vec::new(),
-                worker_live_checkout_refused: false,
-                worker_source_busy: false,
-                worker_source_topology_mismatch: None,
-            },
-        )
-        .await;
+    // Always release admitted slots and durable BuildHistory ownership.
+    let _ = handle_release_worker(
+        ctx,
+        ReleaseRequest {
+            worker_id: selected.id.clone(),
+            slots: selected.slots,
+            build_id: Some(build_id),
+            exit_code: Some(exit_code),
+            duration_ms: Some(runtime_ms),
+            bytes_transferred: None,
+            transfer: None,
+            disk_peak_output_bytes: None,
+            disk_peak_growth_bytes: None,
+            disk_observation: None,
+            local_wrapper_id: Some(request.submission_id.clone()),
+            timing: None,
+            worker_fault: exec_result.is_err(),
+            worker_disk_full: false,
+            worker_disk_roots: Vec::new(),
+            worker_live_checkout_refused: false,
+            worker_source_busy: false,
+            worker_source_topology_mismatch: None,
+        },
+    )
+    .await;
 
-        match exec_result {
-            Ok(()) => Ok(LoadCanaryReceipt {
-                submission_id: request.submission_id,
-                disposition: LiveDisposition::Remote,
-                selected_worker: Some(selected.id.to_string()),
-                remote_job_id: Some(build_id),
-                admitted_slots: selected.slots,
-                queued: queue_obs.queued,
-                queue_depth: queue_obs.queue_depth,
-                queue_wait_ms: queue_obs.queue_wait_ms,
-                runtime_ms,
-                canary_verified: true,
-                reason: "admitted_and_verified".to_string(),
-                detail: None,
-            }),
-            Err(error) => Ok(LoadCanaryReceipt {
-                submission_id: request.submission_id,
-                disposition: LiveDisposition::ProofRefused,
-                selected_worker: None,
-                remote_job_id: None,
-                admitted_slots: 0,
-                queued: queue_obs.queued,
-                queue_depth: queue_obs.queue_depth,
-                queue_wait_ms: queue_obs.queue_wait_ms,
-                runtime_ms,
-                canary_verified: false,
-                reason: "canary_remote_execution_failed".to_string(),
-                detail: Some(format!("{error:#}")),
-            }),
-        }
+    match exec_result {
+        Ok(()) => Ok(LoadCanaryReceipt {
+            submission_id: request.submission_id,
+            disposition: LiveDisposition::Remote,
+            selected_worker: Some(selected.id.to_string()),
+            remote_job_id: Some(build_id),
+            admitted_slots: selected.slots,
+            queued: queue_obs.queued,
+            queue_depth: queue_obs.queue_depth,
+            queue_wait_ms: queue_obs.queue_wait_ms,
+            runtime_ms,
+            canary_verified: true,
+            reason: "admitted_and_verified".to_string(),
+            detail: None,
+        }),
+        Err(error) => Ok(LoadCanaryReceipt {
+            submission_id: request.submission_id,
+            disposition: LiveDisposition::ProofRefused,
+            selected_worker: None,
+            remote_job_id: None,
+            admitted_slots: 0,
+            queued: queue_obs.queued,
+            queue_depth: queue_obs.queue_depth,
+            queue_wait_ms: queue_obs.queue_wait_ms,
+            runtime_ms,
+            canary_verified: false,
+            reason: "canary_remote_execution_failed".to_string(),
+            detail: Some(format!("{error:#}")),
+        }),
     }
+}
 
 /// Handle POST /repo-convergence/repair — reset tracked convergence state for a worker.
 ///

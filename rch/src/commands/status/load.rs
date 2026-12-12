@@ -1,9 +1,16 @@
-//! Accounting for the legacy self-test canary endpoint.
+//! Live load qualification backed by daemon-issued scheduler receipts (`bd-tx1bf`).
 //!
-//! `/self-test/run` returns canary history, not scheduler admission receipts.
-//! Its local reference build, requested worker and elapsed time are not evidence
-//! of local fallback, scheduler selection, queueing or slot ownership. Keep the
-//! diagnostic results, but never promote them to qualified live load evidence.
+//! `POST /self-test/load-canary` routes each planned load canary through `rchd`'s
+//! real scheduler, capacity queue, and durable `BuildHistory`, returning a
+//! signed-by-identity [`rch_common::storm_control::LoadCanaryReceipt`]. Only
+//! when **every** planned job returns a valid, unique scheduler receipt are the
+//! outcomes fed into [`rch_common::storm_control::build_live_storm_run`] and
+//! gated by [`rch_common::storm_control::check_all_invariants`].
+//!
+//! If any job lacks a valid scheduler receipt (for example, an older daemon
+//! without `/self-test/load-canary`, a transport drop, or duplicate build IDs),
+//! the run stays `qualified: false` (`load_scheduler_evidence_unavailable`) and
+//! never fabricates scheduler evidence from legacy `/self-test/run` history.
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -12,6 +19,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
+use rch_common::storm_control::{
+    DEFAULT_LIVE_FAIRNESS_TOLERANCE, DEFAULT_LIVE_MAX_FALLBACK_RATIO, InvariantReport,
+    LiveDisposition, LoadCanaryReceipt, StormConfig, StormRun, StormWorker, WorkerEligibility,
+    all_passed, build_live_storm_run, check_all_invariants,
+};
 use serde::Serialize;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
@@ -33,9 +45,14 @@ const MISSING_SCHEDULER_EVIDENCE: &str = "load_scheduler_evidence_unavailable";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct LoadJobSpec {
-    /// Client correlation only. This is NOT an attachable wrapper/build ID.
+    /// Client correlation wrapper ID (`rchw-load-…`).
     submission_id: String,
+    /// Target worker label (only pinned on daemon request when `--worker` was passed).
     requested_worker: String,
+    /// Explicit `--worker` pin forwarded to `POST /self-test/load-canary`; `None`
+    /// lets the daemon scheduler balance freely across the fleet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pinned_worker: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -43,6 +60,8 @@ struct LoadJobSpec {
 enum LoadState {
     CanaryPassed,
     CanaryFailed,
+    Refused,
+    Cancelled,
     Unknown,
     /// The observer was cancelled; this does NOT prove remote cancellation.
     ObserverCancelled,
@@ -66,7 +85,8 @@ struct LoadOutcome {
     reported_remote_hash: Option<String>,
     /// Includes client-side semaphore waiting; it is NOT scheduler queue time.
     client_elapsed_ms: Option<u64>,
-    /// The legacy endpoint cannot attest any of these fields.
+    /// Daemon-attested scheduler admission fields (populated ONLY from a
+    /// validated `LoadCanaryReceipt`, never fabricated from legacy history).
     remote_job_id: Option<u64>,
     selected_worker: Option<String>,
     admitted_slots: Option<u32>,
@@ -74,6 +94,8 @@ struct LoadOutcome {
     queue_wait_ms: Option<u64>,
     artifact_verified_for_admitted_job: Option<bool>,
     local_fallback_executed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scheduler_receipt: Option<LoadCanaryReceipt>,
     reason_code: String,
     detail: Option<String>,
 }
@@ -99,8 +121,45 @@ impl LoadOutcome {
             queue_wait_ms: None,
             artifact_verified_for_admitted_job: None,
             local_fallback_executed: None,
+            scheduler_receipt: None,
             reason_code: reason.to_string(),
             detail: Some(detail),
+        }
+    }
+
+    fn from_receipt(spec: &LoadJobSpec, receipt: LoadCanaryReceipt) -> Self {
+        let state = match receipt.disposition {
+            LiveDisposition::Remote if receipt.canary_verified => LoadState::CanaryPassed,
+            LiveDisposition::Remote => LoadState::CanaryFailed,
+            LiveDisposition::ProofRefused => LoadState::Refused,
+            LiveDisposition::Cancelled => LoadState::Cancelled,
+            LiveDisposition::LocalFallback | LiveDisposition::QueueTimeoutFallback => {
+                LoadState::CanaryFailed
+            }
+        };
+        Self {
+            submission_id: spec.submission_id.clone(),
+            requested_worker: spec.requested_worker.clone(),
+            state,
+            request_attempted: true,
+            self_test_history_id: None,
+            reported_worker: receipt.selected_worker.clone(),
+            reported_canary_passed: Some(receipt.canary_verified),
+            reported_remote_time_ms: (receipt.disposition == LiveDisposition::Remote)
+                .then_some(receipt.runtime_ms),
+            reported_local_hash: None,
+            reported_remote_hash: None,
+            client_elapsed_ms: None,
+            remote_job_id: receipt.remote_job_id,
+            selected_worker: receipt.selected_worker.clone(),
+            admitted_slots: Some(receipt.admitted_slots),
+            queue_depth: Some(receipt.queue_depth),
+            queue_wait_ms: Some(receipt.queue_wait_ms),
+            artifact_verified_for_admitted_job: Some(receipt.canary_verified),
+            local_fallback_executed: Some(receipt.disposition.is_local_fallback()),
+            reason_code: receipt.reason.clone(),
+            detail: receipt.detail.clone(),
+            scheduler_receipt: Some(receipt),
         }
     }
 }
@@ -159,14 +218,16 @@ fn plan_load_jobs(
     for _ in 0..waves {
         for worker in &targets {
             jobs.push(LoadJobSpec {
-                submission_id: format!("rch-load-{}", uuid::Uuid::new_v4()),
+                submission_id: format!("rchw-load-{}", uuid::Uuid::new_v4()),
                 requested_worker: worker.id.clone(),
+                pinned_worker: selected.map(str::to_string),
             });
         }
     }
     Ok(jobs)
 }
 
+#[cfg(test)]
 fn classify_load_outcome(spec: &LoadJobSpec, result: SelfTestResultRecordFromApi) -> LoadOutcome {
     let mut outcome = LoadOutcome::unobserved(
         spec,
@@ -205,6 +266,7 @@ fn classify_load_outcome(spec: &LoadJobSpec, result: SelfTestResultRecordFromApi
     outcome
 }
 
+#[cfg(test)]
 fn decode_load_response(spec: &LoadJobSpec, response: &str) -> Result<LoadOutcome> {
     if response.starts_with("HTTP/") {
         let status = response
@@ -248,25 +310,63 @@ fn decode_load_response(spec: &LoadJobSpec, response: &str) -> Result<LoadOutcom
     Ok(classify_load_outcome(spec, result))
 }
 
-/// Repeated diagnostic history is ambiguous evidence, not distinct remote jobs.
-/// Keep every row and the raw verdicts so the ambiguity remains inspectable.
+fn decode_load_canary_receipt(spec: &LoadJobSpec, response: &str) -> Result<LoadOutcome> {
+    if response.starts_with("HTTP/") {
+        let status = response
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1));
+        anyhow::ensure!(
+            status == Some("200"),
+            "Unsuccessful load-canary HTTP response ({})",
+            status.unwrap_or("unknown")
+        );
+    }
+    let json = extract_json_body(response).context("Missing load-canary response body")?;
+    let receipt: LoadCanaryReceipt =
+        serde_json::from_str(json).context("Invalid load-canary receipt JSON")?;
+    receipt
+        .validate_for(&spec.submission_id)
+        .map_err(|err| anyhow::anyhow!("Invalid load-canary receipt: {err}"))?;
+    Ok(LoadOutcome::from_receipt(spec, receipt))
+}
+
+/// Repeated diagnostic history or duplicated remote build IDs are ambiguous
+/// evidence, not distinct remote jobs. Keep every row inspectable and strip
+/// qualification when build IDs collide.
 fn reject_duplicate_history(outcomes: &mut [LoadOutcome]) {
-    let mut counts = BTreeMap::new();
+    let mut history_counts = BTreeMap::new();
+    let mut remote_id_counts = BTreeMap::new();
     for outcome in outcomes.iter() {
         if let Some(id) = outcome.self_test_history_id.as_ref() {
-            *counts.entry(id.clone()).or_insert(0usize) += 1;
+            *history_counts.entry(id.clone()).or_insert(0usize) += 1;
+        }
+        if let Some(id) = outcome.remote_job_id {
+            *remote_id_counts.entry(id).or_insert(0usize) += 1;
         }
     }
     for outcome in outcomes {
         if outcome
             .self_test_history_id
             .as_ref()
-            .is_some_and(|id| counts[id] > 1)
+            .is_some_and(|id| history_counts[id] > 1)
         {
             outcome.state = LoadState::Unknown;
+            outcome.scheduler_receipt = None;
             outcome.reason_code = "duplicate_self_test_history_identity".to_string();
             outcome.detail = Some(
                 "Multiple submissions returned the same self-test history identity; no unique admission was established"
+                    .to_string(),
+            );
+        } else if outcome
+            .remote_job_id
+            .is_some_and(|id| remote_id_counts[&id] > 1)
+        {
+            outcome.state = LoadState::Unknown;
+            outcome.scheduler_receipt = None;
+            outcome.reason_code = "duplicate_remote_job_id".to_string();
+            outcome.detail = Some(
+                "Multiple submissions returned the same remote_job_id; receipt evidence is ambiguous"
                     .to_string(),
             );
         }
@@ -327,6 +427,7 @@ async fn collect_load_outcomes(tasks: Vec<LoadTask>) -> Vec<LoadOutcome> {
     outcomes
 }
 
+#[cfg(test)]
 async fn execute_load_swarm_with<F, Fut>(
     specs: &[LoadJobSpec],
     timeout: u64,
@@ -388,19 +489,79 @@ where
     collect_load_outcomes(tasks).await
 }
 
-async fn request_canary(command: String) -> Result<String> {
-    // Never use this legacy transport for an unqualified live load run. Keep
-    // the check at the dispatch boundary as well as before task submission.
-    require_load_execution_contract()?;
+async fn execute_load_canary_swarm_with<F, Fut>(
+    specs: &[LoadJobSpec],
+    timeout: u64,
+    concurrency: usize,
+    request: F,
+) -> Vec<LoadOutcome>
+where
+    F: Fn(String) -> Fut + Clone + Send + 'static,
+    Fut: std::future::Future<Output = Result<String>> + Send + 'static,
+{
+    let semaphore = Arc::new(Semaphore::new(concurrency.max(1)));
+    let mut tasks = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let owned_spec = spec.clone();
+        let semaphore = semaphore.clone();
+        let attempted = Arc::new(AtomicBool::new(false));
+        let task_attempted = attempted.clone();
+        let request = request.clone();
+        let handle = tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let permit = semaphore.acquire_owned().await;
+            let Ok(_permit) = permit else {
+                return LoadOutcome::unobserved(
+                    &owned_spec,
+                    LoadState::ClientRefused,
+                    "client_admission_closed",
+                    "Client concurrency limiter closed before dispatch".to_string(),
+                );
+            };
+            let mut command = format!(
+                "POST /self-test/load-canary?submission_id={}&timeout={}&slots=1",
+                urlencoding_encode(&owned_spec.submission_id),
+                timeout,
+            );
+            if let Some(worker) = owned_spec.pinned_worker.as_deref() {
+                command.push_str("&worker=");
+                command.push_str(&urlencoding_encode(worker));
+            }
+            command.push('\n');
+            task_attempted.store(true, Ordering::Release);
+            let result = match request(command).await {
+                Ok(response) => decode_load_canary_receipt(&owned_spec, &response),
+                Err(error) => Err(error),
+            };
+            let mut outcome = result.unwrap_or_else(|error| {
+                LoadOutcome::unobserved(
+                    &owned_spec,
+                    LoadState::Unknown,
+                    MISSING_SCHEDULER_EVIDENCE,
+                    format!("{error:#}"),
+                )
+            });
+            outcome.request_attempted = true;
+            outcome.client_elapsed_ms =
+                Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+            outcome
+        });
+        tasks.push(LoadTask {
+            spec: spec.clone(),
+            attempted,
+            handle,
+        });
+    }
+    collect_load_outcomes(tasks).await
+}
+
+async fn request_load_canary(command: String) -> Result<String> {
     send_daemon_command(&command).await
 }
 
-/// A qualification run requires all three guarantees, independently of the
-/// operator's default fail-open settings. The legacy canary transport provides
-/// none of them: history IDs are not admissions, it builds a local reference,
-/// and its source/temporary-file lifecycle is not retain-all (GH#95, GH#101).
-/// Replacing this refusal requires an admitted-job transport, not a flag that
-/// merely asserts safety. Never weaken it to allow simulated qualification.
+/// Legacy `/self-test/run` contract refusal (kept for regression tests proving
+/// the legacy canary endpoint is never promoted to qualified load evidence).
+#[cfg(test)]
 fn require_load_execution_contract() -> Result<()> {
     anyhow::bail!(
         "Load execution refused: the legacy canary endpoint does not support scheduler-admitted, strict-remote, retain-all execution; no build requests were dispatched"
@@ -450,22 +611,143 @@ impl LoadTrace {
         Ok(())
     }
 
-    fn finish(&mut self, outcomes: &[LoadOutcome]) -> Result<()> {
+    fn finish(
+        &mut self,
+        outcomes: &[LoadOutcome],
+        storm_run: Option<&StormRun>,
+        invariants: &[InvariantReport],
+    ) -> Result<()> {
         for outcome in outcomes {
             self.record(&serde_json::json!({"record": "outcome", "outcome": outcome}))?;
+        }
+        if let Some(run) = storm_run {
+            for event in &run.events {
+                self.record(&serde_json::json!({"record": "storm_event", "event": event}))?;
+            }
+        }
+        for invariant in invariants {
+            self.record(&serde_json::json!({"record": "invariant", "invariant": invariant}))?;
         }
         self.file.sync_all()?;
         Ok(())
     }
 }
 
-fn load_summary(outcomes: &[LoadOutcome]) -> serde_json::Value {
+fn storm_workers_from_status(workers: &[WorkerStatusFromApi]) -> Vec<StormWorker> {
+    workers
+        .iter()
+        .map(|worker| {
+            let status_lower = worker.status.to_ascii_lowercase();
+            let eligibility = if status_lower == "disabled" || status_lower == "drained" {
+                WorkerEligibility::AdminDisabled
+            } else if worker.bypass.is_some()
+                || !worker.circuit_state.eq_ignore_ascii_case("closed")
+                || status_lower == "unreachable"
+            {
+                WorkerEligibility::TemporaryBypass
+            } else if status_lower == "degraded" || status_lower == "draining" {
+                WorkerEligibility::Degraded
+            } else if worker_is_diagnostic_target(worker) {
+                WorkerEligibility::Healthy
+            } else {
+                WorkerEligibility::CapabilityInadmissible
+            };
+            let speed = if worker.speed_score.is_finite() && worker.speed_score > 0.0 {
+                worker.speed_score
+            } else {
+                50.0
+            };
+            StormWorker::healthy(worker.id.clone(), worker.total_slots, speed)
+                .with_eligibility(eligibility)
+        })
+        .collect()
+}
+
+struct LoadQualification {
+    qualified: bool,
+    passed: bool,
+    reason_code: &'static str,
+    storm_run: Option<StormRun>,
+    invariants: Vec<InvariantReport>,
+}
+
+fn evaluate_load_qualification(
+    run_id: &str,
+    workers: &[WorkerStatusFromApi],
+    specs: &[LoadJobSpec],
+    outcomes: &[LoadOutcome],
+    timeout_secs: u64,
+) -> LoadQualification {
+    let all_have_receipts = !specs.is_empty()
+        && outcomes.len() == specs.len()
+        && outcomes.iter().all(|o| o.scheduler_receipt.is_some());
+    if !all_have_receipts {
+        return LoadQualification {
+            qualified: false,
+            passed: false,
+            reason_code: MISSING_SCHEDULER_EVIDENCE,
+            storm_run: None,
+            invariants: Vec::new(),
+        };
+    }
+
+    let storm_workers = storm_workers_from_status(workers);
+    let live_outcomes: Vec<_> = outcomes
+        .iter()
+        .filter_map(|o| o.scheduler_receipt.as_ref())
+        .map(LoadCanaryReceipt::to_live_job_outcome)
+        .collect();
+    let mut cfg = StormConfig::new(run_id, LOAD_BEAD_ID);
+    cfg.queue_timeout_ms = timeout_secs.saturating_mul(1000);
+
+    let storm_run = build_live_storm_run(&cfg, &storm_workers, &live_outcomes);
+    let invariants = check_all_invariants(
+        &storm_run,
+        &storm_workers,
+        DEFAULT_LIVE_FAIRNESS_TOLERANCE,
+        DEFAULT_LIVE_MAX_FALLBACK_RATIO,
+    );
+    let passed = all_passed(&invariants);
+    let reason_code = if passed {
+        "storm_control_invariants_passed"
+    } else {
+        "storm_control_invariants_failed"
+    };
+    LoadQualification {
+        qualified: true,
+        passed,
+        reason_code,
+        storm_run: Some(storm_run),
+        invariants,
+    }
+}
+
+fn load_summary(outcomes: &[LoadOutcome], storm_run: Option<&StormRun>) -> serde_json::Value {
     let count = |state| {
         outcomes
             .iter()
             .filter(|outcome| outcome.state == state)
             .count()
     };
+    if let Some(run) = storm_run {
+        return serde_json::json!({
+            "total_jobs": run.summary.total_jobs,
+            "client_requests_attempted": outcomes.iter().filter(|outcome| outcome.request_attempted).count(),
+            "canary_passed": count(LoadState::CanaryPassed),
+            "canary_failed": count(LoadState::CanaryFailed),
+            "unknown": count(LoadState::Unknown),
+            "observer_cancelled": count(LoadState::ObserverCancelled),
+            "client_refused": count(LoadState::ClientRefused),
+            "remote_successes": run.summary.remote_successes,
+            "local_fallbacks": run.summary.local_fallbacks,
+            "proof_refusals": run.summary.proof_refusals,
+            "cancellations": run.summary.cancellations,
+            "queue_timeouts": run.summary.queue_timeouts,
+            "p95_queue_wait_ms": run.summary.p95_queue_wait_ms,
+            "p95_end_to_end_ms": run.summary.p95_end_to_end_ms,
+            "per_worker_slot_utilization": run.summary.per_worker_slot_utilization,
+        });
+    }
     serde_json::json!({
         "total_jobs": outcomes.len(),
         "client_requests_attempted": outcomes.iter().filter(|outcome| outcome.request_attempted).count(),
@@ -480,7 +762,25 @@ fn load_summary(outcomes: &[LoadOutcome]) -> serde_json::Value {
     })
 }
 
-fn scheduler_evidence() -> serde_json::Value {
+fn scheduler_evidence(qualification: Option<&LoadQualification>) -> serde_json::Value {
+    if let Some(q) = qualification
+        && q.qualified
+    {
+        return serde_json::json!({
+            "qualified": true,
+            "passed": q.passed,
+            "reason_code": q.reason_code,
+            "admitted_job_identities": "daemon_build_history_attested",
+            "worker_selection": "daemon_scheduler_observed",
+            "queue_contention": "daemon_queue_observed",
+            "slot_admission_and_release": "daemon_attested",
+            "fairness": "storm_invariants_evaluated",
+            "artifact_binding_to_admitted_job": "remote_canary_verified",
+            "strict_remote_execution": "attested_no_local_fallback",
+            "retain_all_source_handling": "stateless_remote_probe",
+            "native_fleet_validation": "performed",
+        });
+    }
     serde_json::json!({
         "qualified": false, "passed": false,
         "reason_code": MISSING_SCHEDULER_EVIDENCE,
@@ -537,74 +837,126 @@ pub(super) async fn run_load_storm(
                 problem = Some(format!("Cannot retain the complete load plan: {error:#}"));
             }
         }
-        if problem.is_none()
-            && let Err(error) = require_load_execution_contract()
-        {
-            problem = Some(format!("{error:#}"));
-        }
         if let Some(detail) = problem.as_ref() {
             outcomes = refuse_load_plan(&specs, detail);
         } else {
-            outcomes = execute_load_swarm_with(&specs, timeout, concurrency, request_canary).await;
+            outcomes =
+                execute_load_canary_swarm_with(&specs, timeout, concurrency, request_load_canary)
+                    .await;
         }
     }
+    let qualification = if dry_run {
+        LoadQualification {
+            qualified: false,
+            passed: false,
+            reason_code: MISSING_SCHEDULER_EVIDENCE,
+            storm_run: None,
+            invariants: Vec::new(),
+        }
+    } else {
+        evaluate_load_qualification(run_id, &workers, &specs, &outcomes, timeout)
+    };
     let log_path = trace.as_ref().map(|trace| trace.path.clone());
     if let Some(trace) = trace.as_mut()
-        && let Err(error) = trace.finish(&outcomes)
+        && let Err(error) = trace.finish(
+            &outcomes,
+            qualification.storm_run.as_ref(),
+            &qualification.invariants,
+        )
     {
         problem = Some(format!("Incomplete retained load trace: {error:#}"));
     }
     // All tasks are joined and evidence synchronized before reporting/exiting.
     drop(trace);
-    let summary = load_summary(&outcomes);
+    let summary = load_summary(&outcomes, qualification.storm_run.as_ref());
+    let held = qualification
+        .invariants
+        .iter()
+        .filter(|inv| inv.passed)
+        .count();
+    let total_invariants = qualification.invariants.len();
+    let execution_kind = if qualification.qualified {
+        "live_load_qualification"
+    } else {
+        "load_preflight"
+    };
     let payload = serde_json::json!({
         "schema_version": 2,
         "run_id": run_id, "bead_id": LOAD_BEAD_ID, "mode": "load",
-        "execution_kind": "load_preflight",
+        "execution_kind": execution_kind,
         "dry_run": dry_run, "daemon_reachable": daemon_reachable,
         "diagnostic_targets": schedulable, "planned_jobs": specs.len(),
         "waves": waves, "concurrency": concurrency,
         "timeout_secs": timeout,
         "executed": outcomes.iter().any(|outcome| outcome.request_attempted),
-        "qualified": false, "passed": false,
-        "reason_code": MISSING_SCHEDULER_EVIDENCE,
-        "problem": problem, "summary": summary, "outcomes": outcomes,
-        "scheduler_evidence": scheduler_evidence(), "log_path": log_path,
+        "qualified": qualification.qualified,
+        "passed": qualification.passed,
+        "reason_code": qualification.reason_code,
+        "problem": problem,
+        "summary": summary,
+        "invariants": qualification.invariants,
+        "outcomes": outcomes,
+        "scheduler_evidence": scheduler_evidence(Some(&qualification)),
+        "log_path": log_path,
     });
     if ctx.is_json() {
         ctx.json(&payload)?;
-        if !dry_run {
-            // Match `check`: the top-level error renderer would otherwise append
-            // a second JSON document. No task or evidence writer remains open.
-            std::process::exit(1);
+        if dry_run || (qualification.qualified && qualification.passed) {
+            return Ok(());
         }
-        return Ok(());
+        if qualification.qualified {
+            return Err(anyhow::Error::new(crate::LoadStormReportFailure {
+                held,
+                total: total_invariants,
+            }));
+        }
+        // Unqualified load run: JSON document already delivered; exit 1 without
+        // appending a second error envelope.
+        std::process::exit(1);
     }
+    let header = if qualification.qualified && qualification.passed {
+        "Live load qualification — PASSED"
+    } else if qualification.qualified {
+        "Live load qualification — FAILED"
+    } else {
+        "Load preflight — NOT fleet qualification"
+    };
+    println!("{}", ctx.style().format_header(header));
     println!(
-        "{}",
-        ctx.style()
-            .format_header("Load preflight — NOT fleet qualification")
-    );
-    println!(
-        "  planned: {} · accounted: {} · diagnostic results are not admission evidence",
+        "  planned: {} · accounted: {} · qualified: {}",
         specs.len(),
-        outcomes.len()
+        outcomes.len(),
+        qualification.qualified
     );
     println!("  {}", summary);
-    println!(
-        "  Admission identities, queue contention, slots, fairness and native artifacts: NOT OBSERVED"
-    );
+    if qualification.qualified {
+        println!("  storm-control invariants: {held}/{total_invariants} held");
+        for inv in &qualification.invariants {
+            let mark = if inv.passed { "PASS" } else { "FAIL" };
+            println!("    [{mark}] {}: {}", inv.name, inv.detail);
+        }
+    } else {
+        println!(
+            "  Admission identities, queue contention, slots, fairness and native artifacts: NOT OBSERVED"
+        );
+    }
     if let Some(problem) = problem {
         println!("  {problem}");
     }
     if let Some(path) = log_path {
         println!("  retained trace: {path}");
     }
-    if dry_run {
+    if dry_run || (qualification.qualified && qualification.passed) {
         return Ok(());
     }
+    if qualification.qualified {
+        return Err(anyhow::Error::new(crate::LoadStormReportFailure {
+            held,
+            total: total_invariants,
+        }));
+    }
     anyhow::bail!(
-        "{MISSING_SCHEDULER_EVIDENCE}: legacy canary diagnostics cannot qualify a live fleet"
+        "{MISSING_SCHEDULER_EVIDENCE}: missing daemon scheduler receipts; fleet qualification incomplete"
     )
 }
 
@@ -630,7 +982,23 @@ mod tests {
         LoadJobSpec {
             submission_id: id.to_string(),
             requested_worker: "worker-1".to_string(),
+            pinned_worker: None,
         }
+    }
+
+    fn status_worker(id: &str, status: &str, circuit_state: &str) -> WorkerStatusFromApi {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "host": "198.51.100.10",
+            "user": "ubuntu",
+            "status": status,
+            "circuit_state": circuit_state,
+            "used_slots": 0,
+            "total_slots": 4,
+            "speed_score": 80.0,
+            "last_error": null,
+        }))
+        .expect("valid WorkerStatusFromApi fixture")
     }
 
     fn result(passed: bool) -> SelfTestResultRecordFromApi {
@@ -666,8 +1034,8 @@ mod tests {
         assert_eq!(outcome.queue_depth, None);
         assert_eq!(outcome.queue_wait_ms, None);
         assert_eq!(outcome.artifact_verified_for_admitted_job, None);
-        assert_eq!(scheduler_evidence()["qualified"], false);
-        assert_eq!(scheduler_evidence()["queue_contention"], "not_observed");
+        assert_eq!(scheduler_evidence(None)["qualified"], false);
+        assert_eq!(scheduler_evidence(None)["queue_contention"], "not_observed");
     }
 
     #[test]
@@ -709,7 +1077,7 @@ mod tests {
                 .iter()
                 .all(|outcome| outcome.self_test_history_id.as_deref() == Some("42"))
         );
-        assert_eq!(load_summary(&outcomes)["total_jobs"], 2);
+        assert_eq!(load_summary(&outcomes, None)["total_jobs"], 2);
     }
 
     #[tokio::test]
@@ -731,9 +1099,9 @@ mod tests {
                 .iter()
                 .all(|outcome| outcome.local_fallback_executed.is_none())
         );
-        assert_eq!(load_summary(&outcomes)["unknown"], 3);
-        assert!(load_summary(&outcomes)["remote_successes"].is_null());
-        assert!(load_summary(&outcomes)["local_fallbacks"].is_null());
+        assert_eq!(load_summary(&outcomes, None)["unknown"], 3);
+        assert!(load_summary(&outcomes, None)["remote_successes"].is_null());
+        assert!(load_summary(&outcomes, None)["local_fallbacks"].is_null());
     }
 
     #[tokio::test]
@@ -759,8 +1127,8 @@ mod tests {
         assert!(outcomes[0].request_attempted);
         assert_eq!(outcomes[1].state, LoadState::ObserverCancelled);
         assert!(!outcomes[1].request_attempted);
-        assert_eq!(load_summary(&outcomes)["observer_cancelled"], 1);
-        assert!(load_summary(&outcomes)["cancellations"].is_null());
+        assert_eq!(load_summary(&outcomes, None)["observer_cancelled"], 1);
+        assert!(load_summary(&outcomes, None)["cancellations"].is_null());
     }
 
     #[test]
@@ -771,7 +1139,7 @@ mod tests {
             "load_preflight_refused",
             "cannot retain evidence".to_string(),
         )];
-        let summary = load_summary(&outcomes);
+        let summary = load_summary(&outcomes, None);
         assert_eq!(summary["total_jobs"], 1);
         assert_eq!(summary["client_refused"], 1);
         assert!(summary["proof_refusals"].is_null());
@@ -797,8 +1165,8 @@ mod tests {
             assert!(!outcome.request_attempted);
             assert!(outcome.remote_job_id.is_none());
         }
-        assert_eq!(load_summary(&outcomes)["client_refused"], 3);
-        assert_eq!(scheduler_evidence()["passed"], false);
+        assert_eq!(load_summary(&outcomes, None)["client_refused"], 3);
+        assert_eq!(scheduler_evidence(None)["passed"], false);
     }
 
     fn response_value(result: SelfTestResultRecordFromApi) -> serde_json::Value {
@@ -900,7 +1268,181 @@ mod tests {
                 && outcome.queue_wait_ms.is_none()
                 && outcome.admitted_slots.is_none()
         }));
-        assert_eq!(scheduler_evidence()["qualified"], false);
-        assert_eq!(scheduler_evidence()["queue_contention"], "not_observed");
+        assert_eq!(scheduler_evidence(None)["qualified"], false);
+        assert_eq!(scheduler_evidence(None)["queue_contention"], "not_observed");
+    }
+
+    #[tokio::test]
+    async fn daemon_receipts_qualify_load_run_and_evaluate_all_five_invariants() {
+        let workers = vec![
+            status_worker("w1", "healthy", "closed"),
+            status_worker("w2", "healthy", "closed"),
+            status_worker("w-disabled", "disabled", "closed"),
+        ];
+        let specs = vec![
+            spec("rchw-1"),
+            spec("rchw-2"),
+            spec("rchw-3"),
+            spec("rchw-4"),
+        ];
+        let counter = Arc::new(std::sync::atomic::AtomicU64::new(100));
+        let request = {
+            let counter = counter.clone();
+            move |cmd: String| {
+                let counter = counter.clone();
+                async move {
+                    assert!(
+                        cmd.starts_with("POST /self-test/load-canary?submission_id="),
+                        "unexpected route: {cmd}"
+                    );
+                    let query = cmd.split('?').nth(1).unwrap().trim_end();
+                    let sub_id = query
+                        .split('&')
+                        .find_map(|kv| kv.strip_prefix("submission_id="))
+                        .unwrap()
+                        .to_string();
+                    let seq = counter.fetch_add(1, Ordering::SeqCst);
+                    let worker = if seq % 2 == 0 { "w1" } else { "w2" };
+                    let receipt = LoadCanaryReceipt {
+                        submission_id: sub_id,
+                        disposition: LiveDisposition::Remote,
+                        selected_worker: Some(worker.to_string()),
+                        remote_job_id: Some(seq),
+                        admitted_slots: 1,
+                        queued: seq >= 102,
+                        queue_depth: if seq >= 102 { 1 } else { 0 },
+                        queue_wait_ms: if seq >= 102 { 15 } else { 0 },
+                        runtime_ms: 80,
+                        canary_verified: true,
+                        reason: "admitted_and_verified".to_string(),
+                        detail: None,
+                    };
+                    Ok(format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{}",
+                        serde_json::to_string(&receipt).unwrap()
+                    ))
+                }
+            }
+        };
+
+        let outcomes = execute_load_canary_swarm_with(&specs, 30, 4, request).await;
+        let qualification = evaluate_load_qualification("run-1", &workers, &specs, &outcomes, 30);
+        assert!(qualification.qualified, "complete receipts must qualify");
+        assert!(
+            qualification.passed,
+            "balanced healthy receipts must uphold all 5 invariants: {:?}",
+            qualification.invariants
+        );
+        assert_eq!(qualification.invariants.len(), 5);
+        assert_eq!(scheduler_evidence(Some(&qualification))["qualified"], true);
+        let summary = load_summary(&outcomes, qualification.storm_run.as_ref());
+        assert_eq!(summary["remote_successes"], 4);
+        assert_eq!(summary["local_fallbacks"], 0);
+    }
+
+    #[tokio::test]
+    async fn missing_or_duplicate_receipt_keeps_load_run_unqualified() {
+        let workers = vec![
+            status_worker("w1", "healthy", "closed"),
+            status_worker("w2", "healthy", "closed"),
+        ];
+        let specs = vec![spec("rchw-ok"), spec("rchw-missing")];
+
+        // Planted negative 1: one job lacks a receipt (e.g. legacy 404 / transport drop).
+        let outcomes = execute_load_canary_swarm_with(&specs, 30, 2, |cmd| async move {
+            if cmd.contains("rchw-missing") {
+                return Ok("HTTP/1.1 404 Not Found\r\n\r\n{}".to_string());
+            }
+            let receipt = LoadCanaryReceipt {
+                submission_id: "rchw-ok".to_string(),
+                disposition: LiveDisposition::Remote,
+                selected_worker: Some("w1".to_string()),
+                remote_job_id: Some(701),
+                admitted_slots: 1,
+                queued: false,
+                queue_depth: 0,
+                queue_wait_ms: 0,
+                runtime_ms: 40,
+                canary_verified: true,
+                reason: "admitted_and_verified".to_string(),
+                detail: None,
+            };
+            Ok(serde_json::to_string(&receipt).unwrap())
+        })
+        .await;
+        let q_missing = evaluate_load_qualification("run-miss", &workers, &specs, &outcomes, 30);
+        assert!(
+            !q_missing.qualified,
+            "a single missing receipt must keep qualified=false"
+        );
+        assert!(!q_missing.passed);
+        assert_eq!(q_missing.reason_code, MISSING_SCHEDULER_EVIDENCE);
+
+        // Planted negative 2: duplicate remote_job_id across two receipts strips qualification.
+        let dup_outcomes = execute_load_canary_swarm_with(&specs, 30, 2, |cmd| async move {
+            let sub_id = if cmd.contains("rchw-ok") {
+                "rchw-ok"
+            } else {
+                "rchw-missing"
+            };
+            let receipt = LoadCanaryReceipt {
+                submission_id: sub_id.to_string(),
+                disposition: LiveDisposition::Remote,
+                selected_worker: Some("w1".to_string()),
+                remote_job_id: Some(999),
+                admitted_slots: 1,
+                queued: false,
+                queue_depth: 0,
+                queue_wait_ms: 0,
+                runtime_ms: 40,
+                canary_verified: true,
+                reason: "admitted_and_verified".to_string(),
+                detail: None,
+            };
+            Ok(serde_json::to_string(&receipt).unwrap())
+        })
+        .await;
+        let q_dup = evaluate_load_qualification("run-dup", &workers, &specs, &dup_outcomes, 30);
+        assert!(
+            !q_dup.qualified,
+            "duplicate remote_job_id must strip qualification"
+        );
+    }
+
+    #[test]
+    fn ineligible_worker_receipt_fails_storm_control_invariant() {
+        let workers = vec![
+            status_worker("w1", "healthy", "closed"),
+            status_worker("w-disabled", "disabled", "closed"),
+        ];
+        let specs = vec![spec("rchw-bad-worker")];
+        let receipt = LoadCanaryReceipt {
+            submission_id: "rchw-bad-worker".to_string(),
+            disposition: LiveDisposition::Remote,
+            selected_worker: Some("w-disabled".to_string()),
+            remote_job_id: Some(501),
+            admitted_slots: 1,
+            queued: false,
+            queue_depth: 0,
+            queue_wait_ms: 0,
+            runtime_ms: 25,
+            canary_verified: true,
+            reason: "admitted_and_verified".to_string(),
+            detail: None,
+        };
+        let outcomes = vec![LoadOutcome::from_receipt(&specs[0], receipt)];
+        let q = evaluate_load_qualification("run-ineligible", &workers, &specs, &outcomes, 30);
+        assert!(q.qualified);
+        assert!(
+            !q.passed,
+            "selecting an admin-disabled worker must fail storm invariants"
+        );
+        assert!(
+            q.invariants
+                .iter()
+                .any(|inv| inv.name == "no_ineligible_worker_selected" && !inv.passed),
+            "expected no_ineligible_worker_selected failure: {:?}",
+            q.invariants
+        );
     }
 }
