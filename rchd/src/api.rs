@@ -9010,6 +9010,16 @@ mod tests {
             BuildHistory::new(100).with_persistence(history_path.clone()),
         );
         let gib = rch_common::BuildDiskBudget::GIB;
+        // The cold prior and its budget come from the shared policy, not
+        // literals: ffc66148 gave explicit single-package Cargo tests a smaller
+        // prior and this test kept asserting the old class (bd-ul5g5).
+        let cold_gib = rch_common::BuildDiskBudget::cold_growth_gib("cargo test -p core").unwrap();
+        let cold_budget_gib = rch_common::BuildDiskBudget::growth_budget_gib(f64::from(cold_gib));
+        assert_eq!(
+            rch_common::BuildDiskBudget::cold_growth_gib("cargo test -p cli"),
+            Some(cold_gib),
+            "the sibling shares the family's cold class"
+        );
         let ApiRequest::SelectWorker { request, .. } = parse_request(
             "GET /select-worker?project=failed-growth&command=cargo%20test%20-p%20core&cores=1&worker=growth-worker&runtime=none",
         ).unwrap() else {
@@ -9026,7 +9036,7 @@ mod tests {
         .unwrap();
         let build_id = selected.build_id.unwrap();
         let budget = selected.worker.unwrap().disk_budget.unwrap();
-        assert_eq!(budget.max_growth_bytes, 30 * gib);
+        assert_eq!(budget.max_growth_bytes, u64::from(cold_budget_gib) * gib);
         observe_test_execution(&ctx, build_id);
         let line = format!(
             "POST /release-worker?worker=growth-worker&build_id={build_id}&local_wrapper_id=growth-owner&exit_code=137&worker_fault=1&disk_peak_output_bytes={}&disk_peak_growth_bytes={}",
@@ -9050,7 +9060,10 @@ mod tests {
                 "{case}"
             );
             assert!(ctx.history.active_build(build_id).is_some(), "{case}");
-            assert_eq!(ctx.history.reserved_disk_headroom_gib("growth-worker"), 30);
+            assert_eq!(
+                ctx.history.reserved_disk_headroom_gib("growth-worker"),
+                u64::from(cold_budget_gib)
+            );
             assert_eq!(
                 ctx.history
                     .learned_footprint_gib("failed-growth", "cargo test -p core"),
@@ -9071,13 +9084,13 @@ mod tests {
         assert_eq!(
             ctx.history
                 .learned_footprint_gib("failed-growth", "cargo test -p core"),
-            Some(24.0),
+            Some(f64::from(cold_gib)),
             "partial allocation preserves the cold prior without charging the retained pool"
         );
         assert_eq!(
             ctx.history
                 .learned_footprint_gib("failed-growth", "cargo test -p cli"),
-            Some(24.0),
+            Some(f64::from(cold_gib)),
             "the family lower bound cannot replace its cold minimum with 2 GiB"
         );
         set_test_build_disk(&ctx.pool, "growth-worker", 50.0).await;
@@ -9086,15 +9099,22 @@ mod tests {
             .worker
             .expect("the same command must not relearn the retained pool as its own allocation");
         let repeated_budget = repeated.disk_budget.unwrap();
-        assert_eq!(repeated_budget.max_growth_bytes, 30 * gib);
+        assert_eq!(
+            repeated_budget.max_growth_bytes,
+            u64::from(cold_budget_gib) * gib
+        );
         assert_eq!(repeated_budget.min_free_bytes, 10 * gib);
         assert!(repeated_budget.warm_policy.is_none());
         let mut sibling = request.clone();
         sibling.command = Some("cargo test -p cli".into());
         let preview = handle_select_worker_dry_run(&ctx, &sibling).await;
         let next = preview.worker.expect("the sibling fits its cold allowance");
-        assert_eq!(next.disk_budget.unwrap().max_growth_bytes, 30 * gib);
-        set_test_build_disk(&ctx.pool, "growth-worker", 39.0).await;
+        assert_eq!(
+            next.disk_budget.unwrap().max_growth_bytes,
+            u64::from(cold_budget_gib) * gib
+        );
+        // One GiB short of the cold allowance plus the 10 GiB protected floor.
+        set_test_build_disk(&ctx.pool, "growth-worker", f64::from(cold_budget_gib + 9)).await;
         assert!(
             handle_select_worker_dry_run(&ctx, &request)
                 .await
