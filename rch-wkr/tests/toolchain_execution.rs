@@ -126,6 +126,15 @@ impl Fixture {
             .env("RCH_TEST_STATE", self.root.path())
             .env("RCH_TEST_MODE", self.mode)
             .env("RCH_TEST_TOOLCHAIN", TOOLCHAIN)
+            // This fixture's own build-disk/CPU registry (a fresh path the
+            // worker creates 0700). Live builds of the same user, including
+            // the gate job running these tests, hold the UID-wide ledger and
+            // refused these budgets before the payload started (exit 120,
+            // bd-7pfvo). Release workers ignore it.
+            .env(
+                rch_common::testing::injection::RCH_DISK_SUPERVISOR_INJECT_REGISTRY,
+                self.path("registry"),
+            )
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

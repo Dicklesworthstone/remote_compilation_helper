@@ -25,10 +25,18 @@ const TARGET_NAME: &str = "target ' $literal cache";
 /// Older than any live run of this suite, so healing never touches a concurrent fixture.
 const STALE_FIXTURE: Duration = Duration::from_secs(3600);
 
+use rch_common::testing::injection::RCH_DISK_SUPERVISOR_INJECT_REGISTRY as REGISTRY_ENV;
+
 struct Fixture {
     _dir: tempfile::TempDir,
     root: PathBuf,
     target: PathBuf,
+    /// This fixture's own build-disk/CPU registry, shared by every worker it
+    /// spawns. On a fleet worker the UID-wide ledger also holds the user's
+    /// live builds (the gate job running these tests among them) and the
+    /// other tests' workers, which refused or timed out these budgets before
+    /// they started (exit 120, bd-7pfvo). Release workers ignore it.
+    registry: PathBuf,
     next: Cell<usize>,
 }
 
@@ -41,6 +49,8 @@ impl Fixture {
         fs::create_dir(&target).unwrap();
         Self {
             _dir: dir,
+            // A fresh path: the worker creates it 0700, whatever the umask.
+            registry: root.join("registry"),
             root,
             target,
             next: Cell::new(0),
@@ -67,7 +77,8 @@ impl Fixture {
             .arg(&self.target)
             .env("RCH_TIMING_SCALE", "1")
             .env("TOKIO_WORKER_THREADS", "0")
-            .current_dir(&self.target);
+            .current_dir(&self.target)
+            .env(REGISTRY_ENV, &self.registry);
         (receipt, plan, command)
     }
 
@@ -100,7 +111,8 @@ impl Fixture {
             .args(worker.get_args())
             .env("RCH_TIMING_SCALE", "1")
             .env("TOKIO_WORKER_THREADS", "0")
-            .current_dir(&self.target);
+            .current_dir(&self.target)
+            .env(REGISTRY_ENV, &self.registry);
         OwnedGroup::spawn(command, input)
     }
 }
@@ -379,7 +391,8 @@ fn descriptor_script_rejects_absent_descriptor_and_oversized_input() {
     command
         .args(["-c", "exec 4<&-; exec \"$@\"", "rch-no-script-test"])
         .arg(worker.get_program())
-        .args(worker.get_args());
+        .args(worker.get_args())
+        .env(REGISTRY_ENV, &fixture.registry);
     let output = OwnedGroup::spawn(command, None).finish();
     assert_eq!(output.status.code(), Some(120), "{output:?}");
 
@@ -449,7 +462,8 @@ fn descriptor_script_deadline_stops_a_stalled_producer_before_eval() {
         .args(worker.get_args())
         .env("RCH_TIMING_SCALE", "1")
         .env("TOKIO_WORKER_THREADS", "0")
-        .current_dir(&fixture.target);
+        .current_dir(&fixture.target)
+        .env(REGISTRY_ENV, &fixture.registry);
     let output = OwnedGroup::spawn(command, None).finish();
     assert!(!output.status.success(), "{output:?}");
     assert!(!fixture.target.join("payload-started").exists());
