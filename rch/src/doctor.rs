@@ -1199,12 +1199,19 @@ async fn timed_async_probe<T, E>(
 }
 
 /// Measure a sync blocking probe inside its blocking task so `completed`
-/// durations reflect probe execution rather than join wait time. Panic,
-/// cancellation, and timeout are recorded once by the blocking joiner.
-fn timed_blocking_probe<T>(probe: &'static str, work: impl FnOnce() -> T) -> T {
+/// durations reflect probe execution rather than join wait time. Shares an
+/// `emitted` flag with the blocking joiner so a detached thread that finishes
+/// after a timeout never double-counts `doctor.probe.end`.
+fn timed_blocking_probe<T>(
+    probe: &'static str,
+    emitted: &std::sync::atomic::AtomicBool,
+    work: impl FnOnce() -> T,
+) -> T {
     let started = Instant::now();
     let value = work();
-    emit_probe_duration_end(probe, "completed", started.elapsed());
+    if !emitted.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        emit_probe_duration_end(probe, "completed", started.elapsed());
+    }
     value
 }
 
@@ -1268,10 +1275,13 @@ async fn collect_reliability_response_once(options: &DoctorOptions) -> Reliabili
     // it on tokio's blocking pool so it runs in parallel with the async
     // daemon RPCs above without starving runtime worker threads.
     let helpers_started = Instant::now();
+    let helpers_emitted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let helpers_handle = scope.matches(ReliabilityScope::Helpers).then(|| {
-        tokio::task::spawn_blocking(|| {
+        let emitted = std::sync::Arc::clone(&helpers_emitted);
+        tokio::task::spawn_blocking(move || {
             timed_blocking_probe(
                 "helper_compatibility",
+                &emitted,
                 reliability_helper_compatibility_diagnostics,
             )
         })
@@ -1428,6 +1438,7 @@ async fn collect_reliability_response_once(options: &DoctorOptions) -> Reliabili
             helpers_handle,
             PROBE_TIMEOUT,
             helpers_started,
+            Some(&helpers_emitted),
         )
         .await;
     let (source_topology_results, source_topology_outcome) = join_isolated_async_probe_with_start(
@@ -1739,6 +1750,7 @@ where
         handle,
         PROBE_TIMEOUT,
         Instant::now(),
+        None,
     )
     .await
 }
@@ -1752,8 +1764,14 @@ async fn join_isolated_blocking_probe_with_timeout<T>(
 where
     T: Send + 'static,
 {
-    join_isolated_blocking_probe_with_timeout_and_start(probe_name, handle, timeout, Instant::now())
-        .await
+    join_isolated_blocking_probe_with_timeout_and_start(
+        probe_name,
+        handle,
+        timeout,
+        Instant::now(),
+        None,
+    )
+    .await
 }
 
 async fn join_isolated_blocking_probe_with_timeout_and_start<T>(
@@ -1761,6 +1779,7 @@ async fn join_isolated_blocking_probe_with_timeout_and_start<T>(
     handle: Option<tokio::task::JoinHandle<T>>,
     timeout: Duration,
     started: Instant,
+    emitted: Option<&std::sync::atomic::AtomicBool>,
 ) -> (Option<T>, ProbeOutcome)
 where
     T: Send + 'static,
@@ -1768,6 +1787,8 @@ where
     let Some(handle) = handle else {
         return (None, ProbeOutcome::Skipped);
     };
+    let should_emit =
+        || emitted.is_none_or(|flag| !flag.swap(true, std::sync::atomic::Ordering::AcqRel));
     match tokio::time::timeout(timeout, handle).await {
         Ok(Ok(value)) => (Some(value), ProbeOutcome::Ok),
         Ok(Err(join_err)) if join_err.is_panic() => {
@@ -1783,7 +1804,9 @@ where
                 panic = %panic_msg,
                 "doctor.probe.panicked",
             );
-            emit_probe_duration_end(probe_name, "panic", started.elapsed());
+            if should_emit() {
+                emit_probe_duration_end(probe_name, "panic", started.elapsed());
+            }
             (None, ProbeOutcome::Panicked)
         }
         Ok(Err(join_err)) => {
@@ -1793,7 +1816,9 @@ where
                 error = %join_err,
                 "doctor.probe.cancelled",
             );
-            emit_probe_duration_end(probe_name, "cancelled", started.elapsed());
+            if should_emit() {
+                emit_probe_duration_end(probe_name, "cancelled", started.elapsed());
+            }
             (None, ProbeOutcome::Cancelled)
         }
         Err(_elapsed) => {
@@ -1803,7 +1828,9 @@ where
                 timeout_secs = timeout.as_secs(),
                 "doctor.probe.timeout",
             );
-            emit_probe_duration_end(probe_name, "timeout", started.elapsed());
+            if should_emit() {
+                emit_probe_duration_end(probe_name, "timeout", started.elapsed());
+            }
             (None, ProbeOutcome::Timeout)
         }
     }
@@ -11144,18 +11171,30 @@ mod rustc_wrapper_tests {
             )
             .await;
 
-            // 3. Blocking timeout + skipped probes.
+            // 3. Blocking timeout + late completion must NOT double-count,
+            // plus skipped probes emit nothing.
             let timeout_started = Instant::now();
-            let slow_h = tokio::task::spawn_blocking(|| {
-                std::thread::sleep(Duration::from_millis(80));
+            let slow_emitted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let slow_flag = std::sync::Arc::clone(&slow_emitted);
+            let slow_dispatch = spawn_dispatch.clone();
+            let slow_h = tokio::task::spawn_blocking(move || {
+                tracing::dispatcher::with_default(&slow_dispatch, || {
+                    timed_blocking_probe("helper_compatibility", &slow_flag, || {
+                        std::thread::sleep(Duration::from_millis(40));
+                    });
+                });
             });
             let _ = join_isolated_blocking_probe_with_timeout_and_start(
                 "helper_compatibility",
                 Some(slow_h),
                 Duration::from_millis(5),
                 timeout_started,
+                Some(&slow_emitted),
             )
             .await;
+            // Allow the detached blocking thread to finish after timeout and
+            // verify the emit-once gate prevents a second `completed` sample.
+            tokio::time::sleep(Duration::from_millis(60)).await;
             let _ = join_isolated_async_probe_with_start::<(), &str>(
                 "daemon_status",
                 None,
@@ -11273,6 +11312,14 @@ mod rustc_wrapper_tests {
                 .get_sample_count(),
             1,
             "timed-out blocking probe must record once via joiner"
+        );
+        assert_eq!(
+            metrics
+                .doctor_probe_duration_seconds
+                .with_label_values(&["helper_compatibility", "completed"])
+                .get_sample_count(),
+            0,
+            "late completion of a timed-out blocking probe must not double-count"
         );
         assert_eq!(
             metrics
