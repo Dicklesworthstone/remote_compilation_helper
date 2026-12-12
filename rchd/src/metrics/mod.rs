@@ -1448,8 +1448,9 @@ mod tests {
             None
         };
         if let Some(q) = char_quote {
-            if q + 1 < len && bytes[q + 1] == b'\\' {
-                let mut j = q + 2;
+            if q + 2 < len && bytes[q + 1] == b'\\' {
+                // Skip past the escaped byte itself (handles `'\''`, `b'\''`, `'\\'`, `'\n'`, `'\u{...}'`).
+                let mut j = q + 3;
                 while j < len && bytes[j] != b'\'' && bytes[j] != b'\n' {
                     j += 1;
                 }
@@ -1509,6 +1510,62 @@ mod tests {
         }
     }
 
+    /// Determine whether the Rust token stream at `source[start..]` begins a
+    /// standalone item (`fn`, `struct`, `enum`, `union`, `trait`, `impl`, `mod`,
+    /// `type`, `static`, `const`, `use`, `extern`), which is terminated by `{...}`
+    /// or `;` and NEVER by a top-level `,` (such as inside `<F, Fut>` or `Result<(), E>`).
+    fn starts_with_item_keyword(source: &str, start: usize) -> bool {
+        let bytes = source.as_bytes();
+        let len = bytes.len();
+        let mut idx = start;
+        for _ in 0..8 {
+            while idx < len && bytes[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+            if idx >= len {
+                return false;
+            }
+            let tok_start = idx;
+            while idx < len && (bytes[idx].is_ascii_alphanumeric() || bytes[idx] == b'_') {
+                idx += 1;
+            }
+            let tok = &source[tok_start..idx];
+            match tok {
+                "pub" => {
+                    while idx < len && bytes[idx].is_ascii_whitespace() {
+                        idx += 1;
+                    }
+                    if idx < len && bytes[idx] == b'(' {
+                        let mut depth = 1usize;
+                        idx += 1;
+                        while idx < len && depth > 0 {
+                            match bytes[idx] {
+                                b'(' => depth += 1,
+                                b')' => depth -= 1,
+                                _ => {}
+                            }
+                            idx += 1;
+                        }
+                    }
+                }
+                "async" | "unsafe" | "default" => {}
+                "extern" => {
+                    // Skip optional ABI string literal like `extern "C"`.
+                    while idx < len && bytes[idx].is_ascii_whitespace() {
+                        idx += 1;
+                    }
+                    if let Some(next) = consume_rust_comment_or_literal(bytes, idx) {
+                        idx = next;
+                    }
+                }
+                "fn" | "struct" | "enum" | "union" | "trait" | "impl" | "mod" | "type"
+                | "static" | "const" | "use" => return true,
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// Remove `#[cfg(test)]` / `#[cfg(all(..., test))]` / `#[cfg(any(..., test))]`
     /// gated items (modules, functions, `use` statements, struct fields, match arms)
     /// while preserving all production code, comments, and literals intact.
@@ -1550,10 +1607,13 @@ mod tests {
                     break;
                 }
 
-                // Skip the single gated item up to matching `}`, `;`, or `,` at depth 0.
+                // Standalone items (`fn`, `struct`, `impl`, `use`, etc.) never end at `,`,
+                // whereas struct fields, enum variants, and match arms do (outside `<...>`).
+                let is_item = starts_with_item_keyword(source, j);
                 let mut brace_depth = 0usize;
                 let mut paren_depth = 0usize;
                 let mut bracket_depth = 0usize;
+                let mut angle_depth = 0usize;
                 let mut saw_brace = false;
                 while j < len {
                     if let Some(next) = consume_rust_comment_or_literal(bytes, j) {
@@ -1565,6 +1625,13 @@ mod tests {
                         b')' => paren_depth = paren_depth.saturating_sub(1),
                         b'[' => bracket_depth += 1,
                         b']' => bracket_depth = bracket_depth.saturating_sub(1),
+                        b'<' if !is_item && !saw_brace => angle_depth += 1,
+                        b'>' if !is_item
+                            && !saw_brace
+                            && !(j > 0 && matches!(bytes[j - 1], b'=' | b'-')) =>
+                        {
+                            angle_depth = angle_depth.saturating_sub(1);
+                        }
                         b'{' => {
                             brace_depth += 1;
                             saw_brace = true;
@@ -1593,11 +1660,20 @@ mod tests {
                                 break;
                             }
                         }
-                        b';' | b','
-                            if !saw_brace
-                                && brace_depth == 0
-                                && paren_depth == 0
-                                && bracket_depth == 0 =>
+                        b';' if !saw_brace
+                            && brace_depth == 0
+                            && paren_depth == 0
+                            && bracket_depth == 0 =>
+                        {
+                            j += 1;
+                            break;
+                        }
+                        b',' if !is_item
+                            && !saw_brace
+                            && brace_depth == 0
+                            && paren_depth == 0
+                            && bracket_depth == 0
+                            && angle_depth == 0 =>
                         {
                             j += 1;
                             break;
@@ -1872,10 +1948,18 @@ fn prod_after_single_line_use() { keep_me_1(); }
 
 struct Holder {
     #[cfg(test)]
-    test_only_field: bool,
+    test_only_field: Result<bool, String>,
     prod_field: usize,
     #[cfg(test)]
     trailing_without_comma: bool
+}
+
+#[cfg(test)]
+pub(crate) async fn generic_test_helper<F, Fut>(f: F) -> Result<(), String> {
+    let pair = ['\'', '}'];
+    let _ = (f, pair);
+    leaked_generic_test_body();
+    Ok(())
 }
 
 fn match_example(x: u8) -> u8 {
@@ -1911,6 +1995,10 @@ fn prod_not_test() { keep_me_3(); }
         );
         assert!(!stripped.contains("test_arm_only"), "got:\n{stripped}");
         assert!(!stripped.contains("test_braced_arm"), "got:\n{stripped}");
+        assert!(
+            !stripped.contains("leaked_generic_test_body"),
+            "got:\n{stripped}"
+        );
         assert!(!stripped.contains("fake_in_mod"), "got:\n{stripped}");
     }
 
