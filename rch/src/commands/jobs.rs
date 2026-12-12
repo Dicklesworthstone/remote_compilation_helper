@@ -1448,6 +1448,20 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
             )?;
             return Ok(());
         }
+        // The reply speaks only for the journal it was asked about. If custody
+        // moved while the request was in flight, ask the current owner instead
+        // of failing: the claims below refuse a changed journal under the gate.
+        if status["status"] != "active"
+            && lease.recovery.is_none()
+            && owner_presence(&lease) == OwnerPresence::Absent
+            && !same_unfinished_owner_without_recovery(
+                &lease,
+                &DurableLeaseWriter::load(&wrapper_id)?.snapshot(),
+            )
+        {
+            wait_for_job_poll(deadline).await?;
+            continue;
+        }
         if status["status"] == "completed"
             && lease.recovery.is_none()
             && owner_presence(&lease) == OwnerPresence::Absent
@@ -2419,6 +2433,8 @@ mod tests {
                     socket
                         .set_write_timeout(Some(Duration::from_secs(2)))
                         .unwrap();
+                    // EPIPE even if a sibling test's fork still holds `peer`.
+                    socket.shutdown(std::net::Shutdown::Write).unwrap();
                     drop(peer);
                     let stdout = if buffered {
                         // The small payload fits in the buffer; the real socket
@@ -3287,6 +3303,8 @@ mod tests {
                 )
                 .unwrap();
                 let code = if case == "completed" { 101 } else { 130 };
+                assert_eq!(report["success"], true);
+                let report = &report["data"];
                 assert_eq!(report["status"], "completed");
                 assert_eq!(report["exit_code"], code);
                 assert_eq!(report["terminal_acknowledged"], true);
@@ -3593,6 +3611,8 @@ mod tests {
                     &std::fs::read(directory.path().join("report.json")).unwrap(),
                 )
                 .unwrap();
+                assert_eq!(report["success"], true);
+                let report = &report["data"];
                 assert_eq!(report["status"], "completed");
                 assert_eq!(report["exit_code"], 1);
                 assert_eq!(report["terminal_acknowledged"], true);
