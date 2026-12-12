@@ -166,16 +166,18 @@ fn daemon_socket_for_startup(
     Ok((socket, client_socket))
 }
 
-/// Capture the listener's directory before binding. Later changes to a
+/// Capture the listener's directory for one bind attempt. Later changes to a
 /// configured directory alias must not redirect this daemon's lease recovery
 /// or history to another daemon. Keep the leaf literal so the bind path still
 /// refuses a socket symlink instead of following and replacing its target.
 fn bound_daemon_socket_path(socket: &Path) -> Result<PathBuf> {
+    let socket = std::path::absolute(socket)
+        .with_context(|| format!("resolve absolute daemon socket path {}", socket.display()))?;
     let (parent, name) = socket
         .parent()
         .zip(socket.file_name())
         .context("daemon socket has no parent directory or filename")?;
-    let parent = rch_common::job_identity::normalize_daemon_socket_path(parent)
+    let parent = std::fs::canonicalize(parent)
         .with_context(|| format!("resolve daemon socket directory {}", parent.display()))?;
     Ok(parent.join(name))
 }
@@ -387,7 +389,10 @@ pub struct DaemonContext {
 /// Result of one bind attempt — distinguishes "socket is held by another
 /// daemon" (a normal state we wait out under systemd) from real errors.
 enum BindAttempt {
-    Bound(UnixListener),
+    Bound {
+        listener: UnixListener,
+        socket: PathBuf,
+    },
     SocketHeld,
 }
 
@@ -1056,7 +1061,10 @@ mod launchd {
     }
 }
 
-async fn bind_daemon_socket(socket: &Path, managed_by_launchd: bool) -> Result<UnixListener> {
+async fn bind_daemon_socket(
+    socket: &Path,
+    managed_by_launchd: bool,
+) -> Result<(UnixListener, PathBuf)> {
     // "Managed by systemd" only if THIS process is the rchd.service unit's own
     // main process (our cgroup is rchd.service) -- NOT merely because
     // INVOCATION_ID was inherited from a parent scope (e.g. an agent's `rch`
@@ -1086,12 +1094,12 @@ async fn bind_daemon_socket_with_mode(
     socket: &Path,
     managed: bool,
     wait_backoff: Duration,
-) -> Result<UnixListener> {
+) -> Result<(UnixListener, PathBuf)> {
     let mut waited_logged = false;
 
     loop {
         match try_bind_daemon_socket(socket).await {
-            Ok(BindAttempt::Bound(listener)) => return Ok(listener),
+            Ok(BindAttempt::Bound { listener, socket }) => return Ok((listener, socket)),
             Ok(BindAttempt::SocketHeld) => {
                 if managed {
                     if !waited_logged {
@@ -1132,6 +1140,11 @@ async fn bind_daemon_socket_with_mode(
 async fn try_bind_daemon_socket(socket: &Path) -> Result<BindAttempt> {
     use std::os::unix::fs::FileTypeExt;
 
+    // A runtime directory can appear during managed startup, including as a
+    // symlink. Resolve it afresh for this attempt, then retain exactly the path
+    // we bind instead of resolving a potentially changed alias afterward.
+    let bound_socket = bound_daemon_socket_path(socket)?;
+    let socket = bound_socket.as_path();
     match std::fs::symlink_metadata(socket) {
         Ok(metadata) => {
             // A typo in a socket pin must never turn stale-socket cleanup into
@@ -1171,7 +1184,10 @@ async fn try_bind_daemon_socket(socket: &Path) -> Result<BindAttempt> {
         )?;
     }
 
-    Ok(BindAttempt::Bound(listener))
+    Ok(BindAttempt::Bound {
+        listener,
+        socket: bound_socket,
+    })
 }
 
 async fn socket_has_live_listener(socket: &Path) -> Result<bool> {
@@ -1338,8 +1354,7 @@ async fn async_main() -> Result<()> {
     };
     #[cfg(not(target_os = "macos"))]
     let managed_by_launchd = false;
-    let bound_socket = bound_daemon_socket_path(&cli.socket)?;
-    let listener = bind_daemon_socket(&bound_socket, managed_by_launchd).await?;
+    let (listener, bound_socket) = bind_daemon_socket(&cli.socket, managed_by_launchd).await?;
     info!("Listening on {:?}", bound_socket);
     // Inform systemd we're ready. No-op for Type=simple (the current unit)
     // and on macOS; essential if anyone ever switches to Type=notify.
@@ -2915,6 +2930,22 @@ mod tests {
         assert_eq!(std::fs::read_link(&dangling).unwrap(), root.join("absent"));
     }
 
+    #[test]
+    fn socket_parent_resolution_retains_not_found_and_relative_leaf() {
+        let root = socket_test_dir();
+        let error = bound_daemon_socket_path(&root.join("future/rch.sock")).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotFound,
+        );
+        assert_eq!(
+            bound_daemon_socket_path(Path::new("rch.sock")).unwrap(),
+            std::fs::canonicalize(std::env::current_dir().unwrap())
+                .unwrap()
+                .join("rch.sock"),
+        );
+    }
+
     #[tokio::test]
     async fn socket_owner_remains_pinned_when_directory_alias_changes() {
         use rch_common::job_identity::{
@@ -2922,38 +2953,36 @@ mod tests {
         };
 
         let root = socket_test_dir();
-        // Preserve managed startup's retry behavior when the runtime
-        // directory is not present yet; pin its existing ancestor first.
-        assert_eq!(
-            bound_daemon_socket_path(&root.join("future/rch.sock")).unwrap(),
-            std::fs::canonicalize(&root)
-                .unwrap()
-                .join("future/rch.sock"),
-        );
         let first = root.join("first");
         let second = root.join("second");
         std::fs::create_dir(&first).unwrap();
         std::fs::create_dir(&second).unwrap();
         let alias = root.join("current");
-        std::os::unix::fs::symlink(&first, &alias).unwrap();
         let configured = alias.join("rch.sock");
-        let bound = bound_daemon_socket_path(&configured).unwrap();
+        let binding = bind_daemon_socket_with_mode(&configured, true, Duration::from_millis(5));
+        tokio::pin!(binding);
+        assert!(
+            timeout(Duration::from_millis(30), &mut binding)
+                .await
+                .is_err(),
+            "managed startup must wait for the missing runtime directory"
+        );
+        std::os::unix::fs::symlink(&first, &alias).unwrap();
+        let (_first_listener, bound) = timeout(Duration::from_secs(2), binding)
+            .await
+            .expect("managed startup did not retry after the directory appeared")
+            .unwrap();
         let first_socket = std::fs::canonicalize(&first).unwrap().join("rch.sock");
         let second_socket = std::fs::canonicalize(&second).unwrap().join("rch.sock");
         assert_eq!(bound, first_socket);
-        let _first_listener = bind_daemon_socket_with_mode(&bound, false, Duration::ZERO)
-            .await
-            .unwrap();
 
         std::fs::rename(&alias, root.join("original-alias")).unwrap();
         std::os::unix::fs::symlink(&second, &alias).unwrap();
-        let _second_listener = bind_daemon_socket_with_mode(&configured, false, Duration::ZERO)
-            .await
-            .unwrap();
-        assert_eq!(
-            bound_daemon_socket_path(&configured).unwrap(),
-            second_socket
-        );
+        let (_second_listener, rebound) =
+            bind_daemon_socket_with_mode(&configured, false, Duration::ZERO)
+                .await
+                .unwrap();
+        assert_eq!(rebound, second_socket);
         assert!(UnixStream::connect(&bound).await.is_ok());
         assert!(UnixStream::connect(&configured).await.is_ok());
 
@@ -3138,9 +3167,10 @@ mod tests {
         let temp_dir = socket_test_dir();
         let socket_path = temp_dir.join("rch.sock");
 
-        let listener = bind_daemon_socket(&socket_path, false).await.unwrap();
+        let (listener, bound) = bind_daemon_socket(&socket_path, false).await.unwrap();
 
         assert!(socket_path.exists());
+        assert_eq!(bound, bound_daemon_socket_path(&socket_path).unwrap());
         drop(listener);
     }
 
@@ -3176,7 +3206,7 @@ mod tests {
         let stale_listener = UnixListener::bind(&socket_path).unwrap();
         drop(stale_listener);
 
-        let listener = bind_daemon_socket(&socket_path, false).await.unwrap();
+        let (listener, _) = bind_daemon_socket(&socket_path, false).await.unwrap();
 
         assert!(socket_path.exists());
         drop(listener);
@@ -3234,7 +3264,7 @@ mod tests {
         // The stale-socket file may still be present — that's fine, the
         // waiter's try_bind_daemon_socket will probe (stale) → remove → bind.
 
-        let listener = tokio::time::timeout(Duration::from_secs(2), bind_task)
+        let (listener, _) = tokio::time::timeout(Duration::from_secs(2), bind_task)
             .await
             .expect("timed out waiting for bind takeover")
             .expect("bind_task panicked")
@@ -4132,7 +4162,7 @@ mod launchd_singleton_tests {
                 retained.join("managed.pending"),
                 retained.join("managed.pid"),
             )?;
-            let listener = timeout(
+            let (listener, _) = timeout(
                 Duration::from_secs(15),
                 bind_daemon_socket(&retained.join("rch.sock"), true),
             )
