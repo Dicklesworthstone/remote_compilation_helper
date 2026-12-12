@@ -1288,83 +1288,356 @@ mod tests {
         }
     }
 
-    /// Remove `#[cfg(test)]`-gated items (such as `mod tests { ... }` or
-    /// `#[cfg(test)] use ...;`) without discarding production code that follows
-    /// an earlier `#[cfg(test)]` import or helper in the same file.
+    /// Return whether a `cfg(...)` predicate expression activates test-only code
+    /// (`test`, `all(..., test, ...)`, `any(..., test, ...)`), while explicitly
+    /// returning `false` for `not(test)`.
+    fn cfg_expr_is_test_only(expr: &str) -> bool {
+        let trimmed = expr.trim();
+        if trimmed == "test" {
+            return true;
+        }
+        if trimmed.starts_with("not(") && trimmed.ends_with(')') {
+            return false;
+        }
+        let inner = if let Some(rest) = trimmed.strip_prefix("all(") {
+            rest.strip_suffix(')')
+        } else if let Some(rest) = trimmed.strip_prefix("any(") {
+            rest.strip_suffix(')')
+        } else {
+            None
+        };
+        let Some(inner) = inner else {
+            return false;
+        };
+        // Split top-level comma-separated sub-expressions.
+        let mut depth = 0usize;
+        let mut start = 0usize;
+        for (idx, ch) in inner.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    if cfg_expr_is_test_only(&inner[start..idx]) {
+                        return true;
+                    }
+                    start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+        cfg_expr_is_test_only(&inner[start..])
+    }
+
+    fn is_cfg_test_attribute(attr_body: &str) -> bool {
+        let trimmed = attr_body.trim();
+        let Some(inner) = trimmed
+            .strip_prefix("cfg")
+            .map(str::trim_start)
+            .and_then(|s| s.strip_prefix('('))
+            .and_then(|s| s.strip_suffix(')'))
+        else {
+            return false;
+        };
+        cfg_expr_is_test_only(inner)
+    }
+
+    /// Advance `i` past a Rust line comment, nested block comment, string literal,
+    /// raw string literal, or char literal starting at `bytes[i]`. Returns `Some(next_i)`
+    /// if a comment or literal was consumed.
+    fn consume_rust_comment_or_literal(bytes: &[u8], i: usize) -> Option<usize> {
+        let len = bytes.len();
+        if i >= len {
+            return None;
+        }
+        // Line comment `//...\n`
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            let mut j = i + 2;
+            while j < len && bytes[j] != b'\n' {
+                j += 1;
+            }
+            return Some(j);
+        }
+        // Nested block comment `/* ... */`
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            let mut j = i + 2;
+            let mut depth = 1usize;
+            while j + 1 < len && depth > 0 {
+                if bytes[j] == b'/' && bytes[j + 1] == b'*' {
+                    depth += 1;
+                    j += 2;
+                } else if bytes[j] == b'*' && bytes[j + 1] == b'/' {
+                    depth -= 1;
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            return Some(j.min(len));
+        }
+        // Raw string literal: `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`
+        let raw_start = if bytes[i] == b'r' {
+            Some(i + 1)
+        } else if (bytes[i] == b'b' || bytes[i] == b'c') && i + 1 < len && bytes[i + 1] == b'r' {
+            Some(i + 2)
+        } else {
+            None
+        };
+        if let Some(mut j) = raw_start {
+            // Ensure `r`/`br`/`cr` is not the suffix of an identifier.
+            let prev_is_ident =
+                i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if !prev_is_ident {
+                let mut hashes = 0usize;
+                while j < len && bytes[j] == b'#' {
+                    hashes += 1;
+                    j += 1;
+                }
+                if j < len && bytes[j] == b'"' {
+                    j += 1;
+                    while j < len {
+                        if bytes[j] == b'"' {
+                            let mut h = 0usize;
+                            while h < hashes && j + 1 + h < len && bytes[j + 1 + h] == b'#' {
+                                h += 1;
+                            }
+                            if h == hashes {
+                                return Some(j + 1 + hashes);
+                            }
+                        }
+                        j += 1;
+                    }
+                    return Some(len);
+                }
+            }
+        }
+        // Normal string literal `"..."` or byte/c-string `b"..."` / `c"..."`
+        let str_start = if bytes[i] == b'"' {
+            Some(i + 1)
+        } else if (bytes[i] == b'b' || bytes[i] == b'c')
+            && i + 1 < len
+            && bytes[i + 1] == b'"'
+            && !(i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            Some(i + 2)
+        } else {
+            None
+        };
+        if let Some(mut j) = str_start {
+            while j < len {
+                if bytes[j] == b'\\' {
+                    j = (j + 2).min(len);
+                } else if bytes[j] == b'"' {
+                    return Some(j + 1);
+                } else {
+                    j += 1;
+                }
+            }
+            return Some(len);
+        }
+        // Char or byte-char literal (`'x'`, `'\''`, `'\n'`, `'\u{...}'`, `b'{'`),
+        // without misclassifying Rust lifetimes like `'static` or `'a`.
+        let char_quote = if bytes[i] == b'\'' {
+            Some(i)
+        } else if bytes[i] == b'b'
+            && i + 1 < len
+            && bytes[i + 1] == b'\''
+            && !(i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            Some(i + 1)
+        } else {
+            None
+        };
+        if let Some(q) = char_quote {
+            if q + 1 < len && bytes[q + 1] == b'\\' {
+                let mut j = q + 2;
+                while j < len && bytes[j] != b'\'' && bytes[j] != b'\n' {
+                    j += 1;
+                }
+                if j < len && bytes[j] == b'\'' {
+                    return Some(j + 1);
+                }
+            } else if q + 2 < len && bytes[q + 1] != b'\n' && bytes[q + 2] == b'\'' {
+                return Some(q + 3);
+            } else if q + 1 < len && bytes[q + 1] >= 0x80 {
+                // Multi-byte UTF-8 char literal (up to 4 bytes + closing `'`)
+                if let Ok(tail) = std::str::from_utf8(&bytes[q + 1..])
+                    && let Some(ch) = tail.chars().next()
+                {
+                    let end = q + 1 + ch.len_utf8();
+                    if end < len && bytes[end] == b'\'' {
+                        return Some(end + 1);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Consume a balanced `#[...]` outer attribute starting at `bytes[i] == b'#'`.
+    /// Returns `Some((inner_slice, next_i))`.
+    fn consume_outer_attribute(source: &str, i: usize) -> Option<(&str, usize)> {
+        let bytes = source.as_bytes();
+        if bytes.get(i) != Some(&b'#') {
+            return None;
+        }
+        let mut j = i + 1;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if bytes.get(j) != Some(&b'[') {
+            return None;
+        }
+        let content_start = j + 1;
+        let mut depth = 1usize;
+        j += 1;
+        while j < bytes.len() && depth > 0 {
+            if let Some(next) = consume_rust_comment_or_literal(bytes, j) {
+                j = next;
+                continue;
+            }
+            match bytes[j] {
+                b'[' => depth += 1,
+                b']' => depth -= 1,
+                _ => {}
+            }
+            j += 1;
+        }
+        if depth == 0 {
+            Some((&source[content_start..j - 1], j))
+        } else {
+            None
+        }
+    }
+
+    /// Remove `#[cfg(test)]` / `#[cfg(all(..., test))]` / `#[cfg(any(..., test))]`
+    /// gated items (modules, functions, `use` statements, struct fields, match arms)
+    /// while preserving all production code, comments, and literals intact.
     fn strip_cfg_test_items(source: &str) -> String {
-        let mut out = String::with_capacity(source.len());
-        let mut skipping = false;
-        let mut saw_open_brace = false;
-        let mut brace_depth: usize = 0;
+        let bytes = source.as_bytes();
+        let len = bytes.len();
+        let mut out = String::with_capacity(len);
+        let mut i = 0usize;
 
-        for line in source.lines() {
-            let trimmed = line.trim();
-            if !skipping {
-                if trimmed.starts_with("#[cfg(test)]") || trimmed.starts_with("#[cfg(all(test,") {
-                    skipping = true;
-                    saw_open_brace = false;
-                    brace_depth = 0;
-                    continue;
-                }
-                out.push_str(line);
-                out.push('\n');
+        while i < len {
+            if let Some(next) = consume_rust_comment_or_literal(bytes, i) {
+                out.push_str(&source[i..next]);
+                i = next;
                 continue;
             }
-
-            // Skip stacked attributes directly following `#[cfg(test)]`.
-            if !saw_open_brace
-                && (trimmed.is_empty() || trimmed.starts_with("#[") || trimmed.starts_with("//"))
+            if bytes[i] == b'#'
+                && let Some((attr_body, after_attr)) = consume_outer_attribute(source, i)
+                && is_cfg_test_attribute(attr_body)
             {
+                let mut j = after_attr;
+                // Skip whitespace, comments, and stacked attributes directly on the gated item.
+                loop {
+                    while j < len && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < len
+                        && (bytes[j] == b'/'
+                            && j + 1 < len
+                            && (bytes[j + 1] == b'/' || bytes[j + 1] == b'*'))
+                        && let Some(next) = consume_rust_comment_or_literal(bytes, j)
+                    {
+                        j = next;
+                        continue;
+                    }
+                    if let Some((_, next)) = consume_outer_attribute(source, j) {
+                        j = next;
+                        continue;
+                    }
+                    break;
+                }
+
+                // Skip the single gated item up to matching `}`, `;`, or `,` at depth 0.
+                let mut brace_depth = 0usize;
+                let mut paren_depth = 0usize;
+                let mut bracket_depth = 0usize;
+                let mut saw_brace = false;
+                while j < len {
+                    if let Some(next) = consume_rust_comment_or_literal(bytes, j) {
+                        j = next;
+                        continue;
+                    }
+                    match bytes[j] {
+                        b'(' => paren_depth += 1,
+                        b')' => paren_depth = paren_depth.saturating_sub(1),
+                        b'[' => bracket_depth += 1,
+                        b']' => bracket_depth = bracket_depth.saturating_sub(1),
+                        b'{' => {
+                            brace_depth += 1;
+                            saw_brace = true;
+                        }
+                        b'}' => {
+                            if brace_depth == 0 {
+                                // Closing brace belongs to the enclosing struct/match/block
+                                // (last field/arm omitted trailing comma) — keep it in output.
+                                break;
+                            }
+                            brace_depth -= 1;
+                            if saw_brace
+                                && brace_depth == 0
+                                && paren_depth == 0
+                                && bracket_depth == 0
+                            {
+                                j += 1;
+                                // Consume optional trailing comma on a braced match arm.
+                                let mut k = j;
+                                while k < len && bytes[k].is_ascii_whitespace() {
+                                    k += 1;
+                                }
+                                if k < len && bytes[k] == b',' {
+                                    j = k + 1;
+                                }
+                                break;
+                            }
+                        }
+                        b';' | b','
+                            if !saw_brace
+                                && brace_depth == 0
+                                && paren_depth == 0
+                                && bracket_depth == 0 =>
+                        {
+                            j += 1;
+                            break;
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                out.push('\n');
+                i = j;
                 continue;
             }
-
-            // Strip simple line comments before tracking braces/semicolons.
-            let code = trimmed.split("//").next().unwrap_or("");
-            let mut in_string = false;
-            let mut escaped = false;
-            for ch in code.chars() {
-                if in_string {
-                    if escaped {
-                        escaped = false;
-                    } else if ch == '\\' {
-                        escaped = true;
-                    } else if ch == '"' {
-                        in_string = false;
-                    }
-                    continue;
-                }
-                match ch {
-                    '"' => in_string = true,
-                    '{' => {
-                        brace_depth += 1;
-                        saw_open_brace = true;
-                    }
-                    '}' => {
-                        brace_depth = brace_depth.saturating_sub(1);
-                    }
-                    ';' if !saw_open_brace && brace_depth == 0 => {
-                        skipping = false;
-                    }
-                    _ => {}
-                }
-            }
-            if saw_open_brace && brace_depth == 0 {
-                skipping = false;
-            }
+            let ch = source[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
         }
         out
     }
 
+    fn is_external_test_source_file(path: &std::path::Path) -> bool {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        name == "tests.rs" || name.ends_with("_tests.rs")
+    }
+
     fn load_rchd_production_source_corpus() -> String {
         let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let metrics_mod = src_dir.join("metrics").join("mod.rs");
+        let excluded = [
+            src_dir.join("metrics").join("mod.rs"),
+            src_dir.join("metrics").join("latency.rs"),
+            src_dir.join("metrics").join("tracing.rs"),
+        ];
         let mut files = Vec::new();
         collect_rs_files(&src_dir, &mut files);
         files.sort();
 
         let mut corpus = String::new();
         for path in files {
-            if path == metrics_mod {
+            if excluded.iter().any(|ex| ex == &path) || is_external_test_source_file(&path) {
                 continue;
             }
             let content = std::fs::read_to_string(&path).expect("read rchd source file");
@@ -1439,15 +1712,13 @@ mod tests {
             }
         }
 
-        // Verify the exact telemetry families registered by daemon tracing init.
-        let telemetry_registry = Registry::new();
-        let telemetry_metrics =
-            rch_telemetry::metrics::Metrics::new().expect("construct telemetry metrics");
-        telemetry_metrics
-            .register_daemon_metrics(&telemetry_registry)
-            .expect("register daemon telemetry metrics");
-        touch_all_telemetry_metrics(&telemetry_metrics);
-        for mf in telemetry_registry.gather() {
+        // Verify the daemon's REAL `metrics::tracing::PROMETHEUS_METRICS` registration
+        // against `super::REGISTRY` (touching every metric, including CLI-only ones,
+        // so reverting `tracing.rs` from `register_daemon_metrics` to `register` fails).
+        let _ = register_metrics();
+        let live_telemetry = super::tracing::prometheus_metrics_for_test();
+        touch_all_telemetry_metrics(&live_telemetry);
+        for mf in super::REGISTRY.gather() {
             names.insert(mf.name().to_string());
         }
 
@@ -1591,6 +1862,56 @@ mod tests {
             3,
             "expected all 3 zero-producer proof families to be flagged, got: {proof_err:?}"
         );
+    }
+
+    #[test]
+    fn strip_cfg_test_items_preserves_production_across_edge_cases() {
+        let sample = r###"
+#[cfg(test)] use fake_test_emitter::emit_dead;
+fn prod_after_single_line_use() { keep_me_1(); }
+
+struct Holder {
+    #[cfg(test)]
+    test_only_field: bool,
+    prod_field: usize,
+    #[cfg(test)]
+    trailing_without_comma: bool
+}
+
+fn match_example(x: u8) -> u8 {
+    match x {
+        #[cfg(test)]
+        0 => test_arm_only(),
+        #[cfg(any(feature = "extra", test))]
+        1 => {
+            let s = "http://example.com/}";
+            let c = '}';
+            let raw = r#"}"#;
+            test_braced_arm(s, c, raw)
+        },
+        _ => keep_me_2(),
+    }
+}
+
+#[cfg(not(test))]
+fn prod_not_test() { keep_me_3(); }
+
+#[cfg(test)] mod tests { fn hidden_test() { fake_in_mod(); } }
+"###;
+        let stripped = strip_cfg_test_items(sample);
+        assert!(stripped.contains("keep_me_1()"), "got:\n{stripped}");
+        assert!(stripped.contains("prod_field: usize"), "got:\n{stripped}");
+        assert!(stripped.contains("keep_me_2()"), "got:\n{stripped}");
+        assert!(stripped.contains("keep_me_3()"), "got:\n{stripped}");
+        assert!(!stripped.contains("emit_dead"), "got:\n{stripped}");
+        assert!(!stripped.contains("test_only_field"), "got:\n{stripped}");
+        assert!(
+            !stripped.contains("trailing_without_comma"),
+            "got:\n{stripped}"
+        );
+        assert!(!stripped.contains("test_arm_only"), "got:\n{stripped}");
+        assert!(!stripped.contains("test_braced_arm"), "got:\n{stripped}");
+        assert!(!stripped.contains("fake_in_mod"), "got:\n{stripped}");
     }
 
     #[test]

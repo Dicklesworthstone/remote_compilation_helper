@@ -26,6 +26,16 @@ static PROMETHEUS_METRICS: LazyLock<Result<Metrics>> = LazyLock::new(|| {
 });
 static REQUEST_METRICS: RwLock<Option<Metrics>> = RwLock::new(None);
 
+/// Expose the daemon's real `PROMETHEUS_METRICS` handle for test verification
+/// of `super::REGISTRY` registration (prevents tautological isolated-registry checks).
+#[cfg(test)]
+pub(crate) fn prometheus_metrics_for_test() -> Metrics {
+    PROMETHEUS_METRICS
+        .as_ref()
+        .expect("daemon PROMETHEUS_METRICS must register cleanly")
+        .clone()
+}
+
 /// Initialize metrics inside the Tokio runtime, before accepting requests.
 pub fn init_otel() -> Result<OtelGuard> {
     let mut config = OtlpConfig::from_env();
