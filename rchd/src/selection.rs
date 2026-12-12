@@ -2484,6 +2484,41 @@ impl WorkerSelector {
         any_recovered
     }
 
+    /// Let a fresh request reuse a capability probe that is already running on
+    /// a worker whose disk sample is stale. Returns whether any of them no
+    /// longer is, so the caller reruns full admission; that rerun still refuses
+    /// a sample whose probe started before the latest budget release.
+    ///
+    /// Only an existing waiter may queue across the probe gap, and
+    /// [`Self::refresh_capabilities_for_admission`] skips a worker whose probe
+    /// is held. A build release starts that probe at once (bd-yeb9u), so a
+    /// back-to-back build pinned to the same worker was refused outright
+    /// (bd-wn7n0). The wait shares the inline refresh's per-phase bound. Queue
+    /// polls return immediately: the next poll finds the published sample.
+    async fn await_running_disk_probes(
+        &self,
+        request: &SelectionRequest,
+        stale: &[Arc<WorkerState>],
+    ) -> bool {
+        if self.ssh_pool.is_none() || self.queued_disk_wait {
+            return false;
+        }
+        let deadline =
+            tokio::time::Instant::now() + scale_duration(TOOLCHAIN_PREFLIGHT_COMMAND_TIMEOUT);
+        let probes = stale.iter().map(|worker| async move {
+            if worker.try_capability_probe().is_some()
+                || worker.lock_capability_probe_until(deadline).await.is_none()
+            {
+                return false;
+            }
+            let worker_id = worker.config.read().await.id.clone();
+            self.disk_headroom_failure(worker, worker_id.as_str(), request)
+                .await
+                != Some(DiskHeadroomRejection::Stale)
+        });
+        join_in_order(probes.collect()).await.contains(&true)
+    }
+
     async fn get_eligible_workers_with_refresh(
         &self,
         pool: &WorkerPool,
@@ -3257,9 +3292,12 @@ impl WorkerSelector {
             && eligible_without_health.is_empty()
             && preferred_without_health.is_empty()
             && !can_degrade_capacity
-            && self
-                .refresh_capabilities_for_admission(None, &stale_disk_excluded)
+            && (self
+                .await_running_disk_probes(request, &stale_disk_excluded)
                 .await
+                || self
+                    .refresh_capabilities_for_admission(None, &stale_disk_excluded)
+                    .await)
         {
             return Box::pin(self.get_eligible_workers_with_refresh(
                 pool,
@@ -9933,6 +9971,127 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
                     assert_eq!(history.reserved_disk_headroom_gib("free-small"), 0);
                 }
             }
+        }
+    }
+
+    /// bd-wn7n0: a build pinned to the worker whose previous build just
+    /// released its disk budget arrives while the post-release probe is still
+    /// running. A fresh request waits for that probe and uses its sample; a
+    /// queue poll still returns at once. The release fence is unchanged: a
+    /// running probe that started before the release does not admit anyone.
+    #[tokio::test]
+    async fn fresh_pinned_request_waits_for_the_running_post_release_disk_probe() {
+        struct MockProbeGuard;
+        impl Drop for MockProbeGuard {
+            fn drop(&mut self) {
+                rch_common::mock::clear_thread_mock_override();
+            }
+        }
+        // Any probe selection starts itself publishes the mock's 1024 GiB.
+        rch_common::mock::set_thread_mock_override(Some(true));
+        let _mock = MockProbeGuard;
+
+        for (probe_after_release, expected_free) in [(true, 150.0), (false, 1024.0)] {
+            let (pool, mut selector, mut request) = active_project_capacity_fixture().await;
+            request.estimated_cores = 1;
+            request.preferred_workers = vec![WorkerId::new("free-small")];
+            let history = Arc::new(crate::history::BuildHistory::new(10));
+            selector.set_build_history(Arc::clone(&history));
+            selector.set_ssh_pool(Some(Arc::new(rch_common::SshPool::new(
+                rch_common::SshOptions::default(),
+            ))));
+            let worker = pool.get(&WorkerId::new("free-small")).await.unwrap();
+            let active = history
+                .try_start_active_build_with_waiter(
+                    "finished-project".into(),
+                    "free-small".into(),
+                    "cargo check".into(),
+                    0,
+                    Some("finished-disk-owner".into()),
+                    1,
+                    rch_common::BuildLocation::Remote,
+                    None,
+                    DiskHeadroomAdmission {
+                        requested_gib: 4,
+                        floor_gib: 10,
+                        capacity: worker.disk_capacity_observation().await,
+                        warm_policy: None,
+                    },
+                    Some(worker.endpoint_snapshot().await),
+                )
+                .unwrap()
+                .unwrap();
+            let before_release = worker.capability_probe_context().await;
+            history
+                .complete_durable(
+                    active.id,
+                    "free-small",
+                    Some("finished-disk-owner"),
+                    crate::history::BuildCompletion {
+                        exit_code: 0,
+                        duration_ms: None,
+                        bytes_transferred: None,
+                        disk_peak_output_bytes: None,
+                        disk_peak_growth_bytes: None,
+                        disk_observation: None,
+                        timing: None,
+                        cancellation: None,
+                    },
+                )
+                .unwrap()
+                .unwrap();
+            let context = if probe_after_release {
+                worker.capability_probe_context().await
+            } else {
+                before_release
+            };
+
+            let (held, running) = tokio::sync::oneshot::channel();
+            let (finish, finishing) = tokio::sync::oneshot::channel::<()>();
+            let prober = {
+                let worker = Arc::clone(&worker);
+                tokio::spawn(async move {
+                    let _probe = worker.try_capability_probe().unwrap();
+                    held.send(()).unwrap();
+                    finishing.await.unwrap();
+                    let mut sample = worker.capabilities().await;
+                    sample.build_disk_free_gb = Some(150.0);
+                    assert!(worker.publish_capabilities(context, sample).await);
+                })
+            };
+            running.await.unwrap();
+
+            let excluded = HashSet::new();
+            let (poll, _) = tokio::time::timeout(
+                Duration::from_secs(1),
+                selector.select_with_queue_candidates(&pool, &request, &excluded, true),
+            )
+            .await
+            .expect("a running probe must not block a queue poll");
+            assert!(poll.worker.is_none());
+
+            let fresh = selector.select_with_waiter(&pool, &request, &excluded, false);
+            tokio::pin!(fresh);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), &mut fresh)
+                    .await
+                    .is_err(),
+                "a fresh request must wait for the running probe, not be refused"
+            );
+            finish.send(()).unwrap();
+            let result = tokio::time::timeout(Duration::from_secs(5), fresh)
+                .await
+                .expect("selection must finish once the probe does");
+            let selected = result.worker.unwrap_or_else(|| {
+                panic!("after_release={probe_after_release}: {:?}", result.reason)
+            });
+            assert_eq!(selected.config.read().await.id.as_str(), "free-small");
+            assert_eq!(
+                worker.capabilities().await.build_disk_free_gb,
+                Some(expected_free),
+                "reuse a post-release sample; probe again after a pre-release one"
+            );
+            prober.await.unwrap();
         }
     }
 
