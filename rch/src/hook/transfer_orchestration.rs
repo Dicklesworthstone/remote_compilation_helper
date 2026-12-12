@@ -7975,11 +7975,18 @@ done < "$RCH_UPLOAD_FIXTURE/receivers.tsv"
 [ "$found" -eq 1 ] || { printf 'missing receiver rule for %s\n' "$norm" >&2; exit 98; }
 
 record() {
-    while ! mkdir "$r_dir/receivers.log.lock" 2>/dev/null; do
-        sleep 0.005
-    done
-    printf '%s %s\n' "$1" "$r_label" >> "$r_dir/receivers.log"
-    rmdir "$r_dir/receivers.log.lock"
+    if command -v flock >/dev/null 2>&1; then
+        (
+            flock 9
+            printf '%s %s\n' "$1" "$r_label" >&9
+        ) 9>>"$r_dir/receivers.log"
+    else
+        while ! (set -C; : > "$r_dir/receivers.log.lock") 2>/dev/null; do
+            sleep 0.005
+        done
+        printf '%s %s\n' "$1" "$r_label" >> "$r_dir/receivers.log"
+        rm -f "$r_dir/receivers.log.lock"
+    fi
 }
 
 record enter

@@ -1070,7 +1070,9 @@ mod tests {
         let owned: Value =
             serde_json::from_str(&std::env::var("RCH_TEST_PEER_OWNED").unwrap()).unwrap();
         let listener = StdUnixListener::bind(&path).unwrap();
-        println!("RCH_PEER_READY");
+        // Leading newline isolates our readiness marker from libtest's
+        // `test <name> ... ` prefix printed under `--nocapture`.
+        println!("\nRCH_PEER_READY");
         std::io::stdout().flush().unwrap();
 
         let mut token: Option<String> = None;
@@ -1183,13 +1185,13 @@ mod tests {
             .spawn()
             .unwrap();
         let mut ready = tokio::io::BufReader::new(child.stdout.take().unwrap());
-        timeout(Duration::from_secs(2), async {
+        timeout(Duration::from_secs(5), async {
             let mut line = String::new();
             loop {
                 line.clear();
                 let read = ready.read_line(&mut line).await.unwrap();
                 assert!(read > 0, "peer helper exited before emitting readiness");
-                if line == "RCH_PEER_READY\n" {
+                if line.trim_end().ends_with("RCH_PEER_READY") {
                     break;
                 }
             }
