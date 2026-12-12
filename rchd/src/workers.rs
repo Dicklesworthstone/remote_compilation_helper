@@ -1034,6 +1034,12 @@ pub struct WorkerState {
     disk_capacity_observation: RwLock<Option<DiskCapacityObservation>>,
     /// Serialize daemon-side capability requests from health, operators and selection.
     capability_probe: tokio::sync::Mutex<()>,
+    /// Coalesced flag indicating a build completion/invalidation requires a
+    /// fresh post-event disk-capacity observation (bd-yeb9u).
+    disk_refresh_pending: AtomicBool,
+    /// Single-flight flag ensuring at most one background disk-capacity refresh
+    /// runner task is active per worker (bd-yeb9u).
+    disk_refresh_runner_active: AtomicBool,
     /// Cached verdicts and the probes allowed to replace them. Capability
     /// publication and reload revoke both completed and in-flight evidence.
     toolchain_preflight: RwLock<ToolchainPreflightCache>,
@@ -1253,6 +1259,8 @@ impl WorkerState {
             disk_capacity_generation: Arc::new(AtomicU64::new(0)),
             disk_capacity_observation: RwLock::new(None),
             capability_probe: tokio::sync::Mutex::new(()),
+            disk_refresh_pending: AtomicBool::new(false),
+            disk_refresh_runner_active: AtomicBool::new(false),
             toolchain_preflight: RwLock::new(ToolchainPreflightCache::default()),
             pressure_assessment: RwLock::new(pressure),
             disk_slot_policy,
@@ -2404,6 +2412,102 @@ impl WorkerState {
         self.capability_probe.try_lock().ok()
     }
 
+    /// Wait up to `deadline` for an in-flight capability probe to finish before
+    /// starting a fresh post-completion disk-capacity probe (bd-yeb9u).
+    pub(crate) async fn lock_capability_probe_until(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        tokio::time::timeout_at(deadline, self.capability_probe.lock())
+            .await
+            .ok()
+    }
+
+    /// Record that a build completion or disk invalidation requires a fresh
+    /// post-event capability/disk-capacity observation (bd-yeb9u).
+    pub(crate) fn request_disk_capacity_refresh(&self) {
+        self.disk_refresh_pending.store(true, Ordering::Release);
+    }
+
+    /// Atomically consume a pending disk-capacity refresh request.
+    pub(crate) fn take_disk_capacity_refresh_pending(&self) -> bool {
+        self.disk_refresh_pending.swap(false, Ordering::AcqRel)
+    }
+
+    /// Clear any pending disk-capacity refresh (e.g. when disabled/bypassed).
+    pub(crate) fn clear_disk_capacity_refresh_pending(&self) {
+        self.disk_refresh_pending.store(false, Ordering::Release);
+    }
+
+    /// Whether a background disk-capacity refresh is still pending.
+    pub(crate) fn disk_capacity_refresh_pending(&self) -> bool {
+        self.disk_refresh_pending.load(Ordering::Acquire)
+    }
+
+    /// Claim the single-flight background disk-capacity refresh runner for this
+    /// worker. Returns `None` if a runner is already active (it will pick up the
+    /// `disk_refresh_pending` flag on its next check).
+    pub(crate) fn try_claim_disk_refresh_runner(
+        self: &Arc<Self>,
+    ) -> Option<DiskRefreshRunnerGuard> {
+        self.disk_refresh_runner_active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| DiskRefreshRunnerGuard {
+                worker: Arc::clone(self),
+                active: true,
+            })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn disk_refresh_runner_active(&self) -> bool {
+        self.disk_refresh_runner_active.load(Ordering::Acquire)
+    }
+}
+
+/// Single-flight guard for the background disk-capacity refresh runner on one
+/// worker (`bd-yeb9u`). Ensures `disk_refresh_runner_active` is always reset on
+/// exit, panic, or task cancellation, while `release_or_reacquire` closes the
+/// lost-wakeup window when a new completion lands right as the runner finishes.
+pub(crate) struct DiskRefreshRunnerGuard {
+    worker: Arc<WorkerState>,
+    active: bool,
+}
+
+impl DiskRefreshRunnerGuard {
+    pub(crate) fn release_or_reacquire(&mut self) -> bool {
+        if !self.active {
+            return false;
+        }
+        self.active = false;
+        self.worker
+            .disk_refresh_runner_active
+            .store(false, Ordering::Release);
+        if self.worker.disk_capacity_refresh_pending()
+            && self
+                .worker
+                .disk_refresh_runner_active
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            self.active = true;
+            return true;
+        }
+        false
+    }
+}
+
+impl Drop for DiskRefreshRunnerGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.worker
+                .disk_refresh_runner_active
+                .store(false, Ordering::Release);
+        }
+    }
+}
+
+impl WorkerState {
     /// Test fixtures publish through the same generation-checked boundary.
     #[cfg(test)]
     pub async fn set_capabilities(&self, capabilities: WorkerCapabilities) {

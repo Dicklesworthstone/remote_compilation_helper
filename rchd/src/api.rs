@@ -337,6 +337,9 @@ pub struct WorkerStatusInfo {
     pub total_slots: u32,
     /// Speed score (0-100).
     pub speed_score: f64,
+    /// Last measured health-check latency in milliseconds, if observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
     /// Last error message, if any.
     pub last_error: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -5434,66 +5437,74 @@ async fn handle_release_worker_from(
             mismatch,
         )?;
     }
-    let (release_worker_id, release_slots, record, remote_command_started, worker_endpoint) =
-        if let Some(build_id) = request.build_id {
-            let completion = ctx
-                .history
-                .complete_durable_with_disk_fault(
-                    build_id,
-                    request.worker_id.as_str(),
-                    request.local_wrapper_id.as_deref(),
-                    crate::history::BuildCompletion {
-                        exit_code,
-                        duration_ms: request.duration_ms,
-                        bytes_transferred: request.bytes_transferred,
-                        disk_peak_output_bytes: request.disk_peak_output_bytes,
-                        disk_peak_growth_bytes: request.disk_peak_growth_bytes,
-                        disk_observation: request.disk_observation,
-                        timing: request.timing,
-                        cancellation: None,
-                    },
-                    worker_disk_full.then_some(request.worker_disk_roots),
-                )
-                .inspect_err(|error| {
-                    if error.kind() == std::io::ErrorKind::PermissionDenied {
-                        let recorded = ctx.history.active_build(build_id);
-                        let recorded = recorded.as_ref();
-                        warn!(
-                            build_id,
-                            worker_id = %request.worker_id,
-                            presented_wrapper =
-                                request.local_wrapper_id.as_deref().unwrap_or("<none>"),
-                            recorded_worker =
-                                recorded.map_or("<none>", |state| state.worker_id.as_str()),
-                            recorded_wrapper = recorded
-                                .and_then(|state| state.local_wrapper_id.as_deref())
-                                .unwrap_or("<none>"),
-                            "Refusing release: build ownership mismatch"
-                        );
-                    }
-                })?;
-            // A retry acknowledges only its original, owner-validated fault.
-            // Its newly supplied flags/paths cannot rewrite a terminal build.
-            let Some((state, record)) = completion else {
-                if let Some(fault) = ctx.history.pending_disk_fault(build_id) {
-                    anyhow::ensure!(
-                        apply_pending_disk_fault(ctx, &fault).await?,
-                        "disk-fault endpoint is absent; durable incident is pending reintroduction"
+    let (
+        release_worker_id,
+        release_slots,
+        record,
+        remote_command_started,
+        released_disk_budget,
+        worker_endpoint,
+    ) = if let Some(build_id) = request.build_id {
+        let completion = ctx
+            .history
+            .complete_durable_with_disk_fault(
+                build_id,
+                request.worker_id.as_str(),
+                request.local_wrapper_id.as_deref(),
+                crate::history::BuildCompletion {
+                    exit_code,
+                    duration_ms: request.duration_ms,
+                    bytes_transferred: request.bytes_transferred,
+                    disk_peak_output_bytes: request.disk_peak_output_bytes,
+                    disk_peak_growth_bytes: request.disk_peak_growth_bytes,
+                    disk_observation: request.disk_observation,
+                    timing: request.timing,
+                    cancellation: None,
+                },
+                worker_disk_full.then_some(request.worker_disk_roots),
+            )
+            .inspect_err(|error| {
+                if error.kind() == std::io::ErrorKind::PermissionDenied {
+                    let recorded = ctx.history.active_build(build_id);
+                    let recorded = recorded.as_ref();
+                    warn!(
+                        build_id,
+                        worker_id = %request.worker_id,
+                        presented_wrapper =
+                            request.local_wrapper_id.as_deref().unwrap_or("<none>"),
+                        recorded_worker =
+                            recorded.map_or("<none>", |state| state.worker_id.as_str()),
+                        recorded_wrapper = recorded
+                            .and_then(|state| state.local_wrapper_id.as_deref())
+                            .unwrap_or("<none>"),
+                        "Refusing release: build ownership mismatch"
                     );
                 }
-                return Ok(());
-            };
-            let remote_command_started = state.remote_command_started();
-            (
-                WorkerId::new(state.worker_id),
-                state.slots,
-                Some(record),
-                remote_command_started,
-                state.worker_endpoint,
-            )
-        } else {
-            anyhow::bail!("release requires durable build_id; unowned slot release refused")
+            })?;
+        // A retry acknowledges only its original, owner-validated fault.
+        // Its newly supplied flags/paths cannot rewrite a terminal build.
+        let Some((state, record)) = completion else {
+            if let Some(fault) = ctx.history.pending_disk_fault(build_id) {
+                anyhow::ensure!(
+                    apply_pending_disk_fault(ctx, &fault).await?,
+                    "disk-fault endpoint is absent; durable incident is pending reintroduction"
+                );
+            }
+            return Ok(());
         };
+        let remote_command_started = state.remote_command_started();
+        let released_disk_budget = state.has_disk_budget_reservation();
+        (
+            WorkerId::new(state.worker_id),
+            state.slots,
+            Some(record),
+            remote_command_started,
+            released_disk_budget,
+            state.worker_endpoint,
+        )
+    } else {
+        anyhow::bail!("release requires durable build_id; unowned slot release refused")
+    };
     let ownership_done = started.elapsed();
 
     // A completed build's exact owner, not an uncorrelated error string or
@@ -5624,6 +5635,7 @@ async fn handle_release_worker_from(
         // without disk-full quarantine) indicates competing reservations or
         // stale free-space telemetry on this worker. Invalidate cached disk
         // capacity so subsequent selections refresh before picking it again.
+        let mut invalidated_disk_capacity = false;
         if exit_code == 120
             && request.worker_fault
             && !worker_disk_full
@@ -5631,11 +5643,29 @@ async fn handle_release_worker_from(
             && let Some(worker) = ctx.pool.get(&endpoint.config.id).await
             && worker.invalidate_disk_capacity_for_endpoint(endpoint).await
         {
+            invalidated_disk_capacity = true;
             info!(
                 build_id = rec.id,
                 worker_id = %release_worker_id,
                 exit_code,
                 "Invalidated cached worker disk capacity after prelaunch RCH-E330 admission refusal"
+            );
+        }
+
+        // Proactively refresh build-disk capacity in the background as soon as
+        // a disk-budgeted build finishes or E330 invalidates the old sample so
+        // the next selection sees a fresh sample instead of stalling inline
+        // over SSH (bd-yeb9u). Admission still enforces the completion fence
+        // until the fresh post-completion probe lands.
+        if (released_disk_budget || invalidated_disk_capacity)
+            && !worker_disk_full
+            && quarantine_result.is_ok()
+            && let Some(endpoint) = worker_endpoint.as_ref()
+            && let Some(worker) = ctx.pool.get(&endpoint.config.id).await
+        {
+            crate::health::spawn_background_disk_capacity_refresh(
+                worker,
+                ctx.worker_selector.ssh_pool.clone(),
             );
         }
     }
@@ -6592,6 +6622,7 @@ pub(crate) async fn handle_status(ctx: &DaemonContext) -> Result<DaemonFullStatu
             used_slots,
             total_slots,
             speed_score: worker.get_speed_score(),
+            latency_ms: worker.last_latency_ms(),
             last_error: worker.last_error().await,
             source_topology_mismatches: source_topology_mismatches.clone(),
             consecutive_failures: circuit_stats.consecutive_failures(),
@@ -14420,6 +14451,7 @@ mod tests {
             used_slots: 2,
             total_slots: 8,
             speed_score: 95.5,
+            latency_ms: Some(14),
             last_error: None,
             consecutive_failures: 0,
             recovery_in_secs: None,
@@ -21046,5 +21078,148 @@ mod tests {
         // Fresh capability publication restores admission cleanly.
         worker.set_capabilities(caps).await;
         assert!(worker.disk_capacity_observation().await.is_some());
+    }
+
+    /// bd-yeb9u: releasing a disk-budgeted build spawns a background capability
+    /// refresh so subsequent selections find a fresh sample without stalling on
+    /// inline SSH, while still refusing admission on the fenced pre-completion
+    /// sample until that fresh probe lands (planted negative).
+    #[tokio::test]
+    async fn release_with_disk_budget_refreshes_background_while_fencing_immediate_selection() {
+        use crate::disk_pressure::{DiskHeadroomAdmission, DiskHeadroomRejection};
+
+        let _guard = test_guard!();
+        struct MockProbeGuard;
+        impl Drop for MockProbeGuard {
+            fn drop(&mut self) {
+                rch_common::mock::clear_thread_mock_override();
+            }
+        }
+        rch_common::mock::set_thread_mock_override(Some(true));
+        let _mock = MockProbeGuard;
+
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("w-bg-refresh", 4)).await;
+        let worker = pool.get(&WorkerId::new("w-bg-refresh")).await.unwrap();
+        let initial_caps = rch_common::WorkerCapabilities {
+            rustc_version: Some("rustc 1.96.0-nightly (mock)".to_string()),
+            disk_free_gb: Some(75.0),
+            disk_total_gb: Some(900.0),
+            build_disk_free_gb: Some(75.0),
+            build_disk_total_gb: Some(900.0),
+            ..Default::default()
+        };
+        worker.set_capabilities(initial_caps).await;
+
+        let mut ctx = make_test_context(pool.clone());
+        let mut selector = WorkerSelector::new();
+        selector.set_build_history(ctx.history.clone());
+        selector.set_ssh_pool(Some(Arc::new(rch_common::SshPool::new(
+            rch_common::SshOptions::default(),
+        ))));
+        ctx.worker_selector = Arc::new(selector);
+
+        let initial_obs = worker.disk_capacity_observation().await.unwrap();
+        let build = ctx
+            .history
+            .try_start_active_build_with_waiter(
+                "proj-bg".into(),
+                "w-bg-refresh".into(),
+                "cargo build".into(),
+                0,
+                Some("wrap-bg".into()),
+                1,
+                rch_common::BuildLocation::Remote,
+                None,
+                DiskHeadroomAdmission {
+                    requested_gib: 6,
+                    floor_gib: 10,
+                    capacity: Some(initial_obs),
+                    warm_policy: None,
+                },
+                Some(worker.endpoint_snapshot().await),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(worker.reserve_slots(1).await);
+
+        let selection_req = SelectionRequest {
+            project: "proj-bg-next".into(),
+            command: Some("cargo build".into()),
+            command_priority: rch_common::CommandPriority::Normal,
+            estimated_cores: 1,
+            disk_headroom_gib: 6,
+            disk_observation_version: 0,
+            preferred_workers: vec![],
+            toolchain: None,
+            required_runtime: rch_common::RequiredRuntime::Rust,
+            classification_duration_us: None,
+            hook_pid: None,
+            job_mode: false,
+            required_tools: vec![],
+            source_topology: None,
+            isolated_source: false,
+        };
+
+        // Hold the probe mutex to simulate an overlapping pre-completion probe
+        // and verify the planted negative: right after budget release, admission
+        // MUST still see DiskHeadroomRejection::Stale until a fresh probe lands.
+        let held_probe = worker.try_capability_probe().unwrap();
+        handle_release_worker(
+            &ctx,
+            ReleaseRequest {
+                worker_id: WorkerId::new("w-bg-refresh"),
+                slots: 1,
+                build_id: Some(build.id),
+                exit_code: Some(0),
+                duration_ms: Some(1500),
+                bytes_transferred: None,
+                transfer: None,
+                disk_peak_output_bytes: None,
+                disk_peak_growth_bytes: None,
+                disk_observation: None,
+                local_wrapper_id: Some("wrap-bg".into()),
+                timing: None,
+                worker_fault: false,
+                worker_disk_full: false,
+                worker_disk_roots: Vec::new(),
+                worker_live_checkout_refused: false,
+                worker_source_busy: false,
+                worker_source_topology_mismatch: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            ctx.worker_selector
+                .disk_headroom_failure(&worker, "w-bg-refresh", &selection_req)
+                .await,
+            Some(DiskHeadroomRejection::Stale),
+            "planted negative: immediate selection after release must still refuse stale disk sample"
+        );
+
+        // Release the held probe: the background refresh spawned by
+        // handle_release_worker completes automatically without any inline
+        // selection probe.
+        drop(held_probe);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while ctx
+            .worker_selector
+            .disk_headroom_failure(&worker, "w-bg-refresh", &selection_req)
+            .await
+            .is_some()
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "background refresh after release must clear DiskHeadroomRejection::Stale"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            worker.capabilities().await.build_disk_free_gb,
+            Some(1024.0),
+            "background refresh must have published the fresh post-release sample"
+        );
     }
 }
