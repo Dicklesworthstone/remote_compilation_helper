@@ -14723,10 +14723,11 @@ async fn registered_preflight_rejection_sends_heartbeat_and_stops_guard() {
     assert_eq!(heartbeat.phase, BuildHeartbeatPhase::SyncUp);
     assert_eq!(heartbeat.detail.as_deref(), Some("source_validation"));
     assert!(heartbeat.remote_pgid_file.is_none());
-    // An immediate interval tick can race the explicit flush. Drain it before
-    // waiting past the production interval: an early error must stop the loop.
-    tokio::task::yield_now().await;
-    while received_rx.try_recv().is_ok() {}
+    // The loop ticks on another thread, so its first heartbeat may already be in
+    // the socket when the guard stops it. Accept what arrives within a second,
+    // then wait past the production interval: an early error must stop the loop.
+    let settled = tokio::time::Instant::now() + Duration::from_secs(1);
+    while let Ok(Some(_)) = tokio::time::timeout_at(settled, received_rx.recv()).await {}
     assert!(
         tokio::time::timeout(Duration::from_secs(6), received_rx.recv())
             .await
