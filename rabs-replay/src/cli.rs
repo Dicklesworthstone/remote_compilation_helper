@@ -4,15 +4,15 @@
 //! Stays strictly within A012's 2-dependency budget (`rabs-protocol` +
 //! `serde_json`, zero extra crates) and `#![forbid(unsafe_code)]`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rabs_protocol::framing::FrameCodec;
 use rabs_protocol::invocation_record::NormalizedOutcome;
 use rabs_protocol::redaction::{REDACTED, correlation_hash};
 
@@ -939,6 +939,7 @@ pub fn format_stratify(report: &CorpusStratifyReport) -> String {
 
 struct ScratchDir {
     path: PathBuf,
+    reclaimed: bool,
 }
 
 impl ScratchDir {
@@ -951,13 +952,23 @@ impl ScratchDir {
         let path = std::env::temp_dir().join(format!("rabs-replay-{label}-{pid}-{nanos}-{seq}"));
         fs::create_dir_all(&path)
             .map_err(|e| format!("cannot create scratch dir {}: {e}", path.display()))?;
-        Ok(Self { path })
+        Ok(Self {
+            path,
+            reclaimed: false,
+        })
+    }
+
+    fn reclaim(mut self) -> bool {
+        self.reclaimed = true;
+        fs::remove_dir_all(&self.path).is_ok()
     }
 }
 
 impl Drop for ScratchDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        if !self.reclaimed {
+            let _ = fs::remove_dir_all(&self.path);
+        }
     }
 }
 
@@ -976,6 +987,20 @@ struct DaemonStatusSample {
     open_flights: u64,
     prepared_queued: u64,
     prepared_active: u64,
+    speculative_actions_observed: u64,
+}
+
+impl DaemonStatusSample {
+    fn merge(&mut self, other: Self) {
+        self.probe_latency_ms = self.probe_latency_ms.max(other.probe_latency_ms);
+        self.available &= other.available;
+        self.open_flights = self.open_flights.max(other.open_flights);
+        self.prepared_queued = self.prepared_queued.max(other.prepared_queued);
+        self.prepared_active = self.prepared_active.max(other.prepared_active);
+        self.speculative_actions_observed = self
+            .speculative_actions_observed
+            .max(other.speculative_actions_observed);
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -1012,20 +1037,16 @@ fn read_self_child_cpu_ticks() -> Option<ProcChildCpuTicks> {
     Some(ProcChildCpuTicks { cutime, cstime })
 }
 
-/// Read peak resident memory (`VmHWM` or fallback `VmRSS`, in KiB) for a live
-/// process from `/proc/<pid>/status` on Linux.
-fn read_process_peak_rss_kib(pid: u32) -> Option<u64> {
+fn read_single_process_rss_kib(pid: u32) -> Option<(Option<u64>, Option<u64>)> {
     let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let mut vm_hwm = None;
     let mut vm_rss = None;
     for line in status.lines() {
         if let Some(rest) = line.strip_prefix("VmHWM:") {
-            if let Some(val) = rest
+            vm_hwm = rest
                 .split_whitespace()
                 .next()
-                .and_then(|s| s.parse::<u64>().ok())
-            {
-                return Some(val);
-            }
+                .and_then(|s| s.parse::<u64>().ok());
         } else if let Some(rest) = line.strip_prefix("VmRSS:") {
             vm_rss = rest
                 .split_whitespace()
@@ -1033,33 +1054,195 @@ fn read_process_peak_rss_kib(pid: u32) -> Option<u64> {
                 .and_then(|s| s.parse::<u64>().ok());
         }
     }
-    vm_rss
+    if vm_hwm.is_none() && vm_rss.is_none() {
+        None
+    } else {
+        Some((vm_hwm, vm_rss))
+    }
 }
 
-/// Probe a live `rabsd` local Unix socket with a canonical length-framed
-/// `{"kind":"status"}` request, measuring real control-plane round-trip latency.
+fn collect_descendant_pids(root_pid: u32) -> Vec<u32> {
+    const MAX_TREE_PIDS: usize = 4_096;
+    let mut visited = HashSet::new();
+    let mut queue = vec![root_pid];
+    let mut result = Vec::new();
+    let mut proc_children_supported = false;
+
+    while let Some(pid) = queue.pop() {
+        if !visited.insert(pid) || result.len() >= MAX_TREE_PIDS {
+            continue;
+        }
+        result.push(pid);
+        let task_dir = format!("/proc/{pid}/task");
+        let Ok(tasks) = fs::read_dir(&task_dir) else {
+            continue;
+        };
+        for task in tasks.flatten() {
+            let children_path = task.path().join("children");
+            if let Ok(text) = fs::read_to_string(&children_path) {
+                proc_children_supported = true;
+                for token in text.split_whitespace() {
+                    if let Ok(child) = token.parse::<u32>()
+                        && !visited.contains(&child)
+                    {
+                        queue.push(child);
+                    }
+                }
+            }
+        }
+    }
+
+    if !proc_children_supported && result.len() == 1 {
+        // Fallback when kernel lacks CONFIG_PROC_CHILDREN: build PPid adjacency from /proc.
+        let mut by_ppid: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        if let Ok(proc_entries) = fs::read_dir("/proc") {
+            for entry in proc_entries.flatten() {
+                let Some(pid) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.parse::<u32>().ok())
+                else {
+                    continue;
+                };
+                let Ok(status) = fs::read_to_string(entry.path().join("status")) else {
+                    continue;
+                };
+                for line in status.lines() {
+                    if let Some(rest) = line.strip_prefix("PPid:") {
+                        if let Some(ppid) = rest
+                            .split_whitespace()
+                            .next()
+                            .and_then(|s| s.parse::<u32>().ok())
+                        {
+                            by_ppid.entry(ppid).or_default().push(pid);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        let mut fallback_queue = vec![root_pid];
+        while let Some(pid) = fallback_queue.pop() {
+            if let Some(children) = by_ppid.get(&pid) {
+                for &child in children {
+                    if result.len() < MAX_TREE_PIDS && visited.insert(child) {
+                        result.push(child);
+                        fallback_queue.push(child);
+                    }
+                }
+            }
+        }
+    }
+
+    result
+}
+
+/// Read aggregate resident memory (KiB) across `root_pid` and its live
+/// descendant subprocess tree (e.g. `cargo` -> `rustc` / `lld` / `cc`).
+fn read_process_tree_rss_kib(root_pid: u32) -> Option<u64> {
+    let pids = collect_descendant_pids(root_pid);
+    let mut sum_rss = 0_u64;
+    let mut root_hwm = 0_u64;
+    let mut observed = false;
+
+    for pid in pids {
+        if let Some((hwm, rss)) = read_single_process_rss_kib(pid) {
+            observed = true;
+            if pid == root_pid {
+                root_hwm = hwm.unwrap_or(0);
+            }
+            sum_rss = sum_rss.saturating_add(rss.or(hwm).unwrap_or(0));
+        }
+    }
+
+    observed.then(|| sum_rss.max(root_hwm))
+}
+
+#[cfg(unix)]
+fn read_bounded_line(
+    reader: &mut BufReader<std::os::unix::net::UnixStream>,
+    limit: usize,
+) -> Option<String> {
+    let mut frame = Vec::new();
+    loop {
+        let bytes = reader.fill_buf().ok()?;
+        if bytes.is_empty() {
+            return None;
+        }
+        let newline = bytes.iter().position(|byte| *byte == b'\n');
+        let count = newline.unwrap_or(bytes.len());
+        if frame.len().saturating_add(count) >= limit {
+            return None;
+        }
+        frame.extend_from_slice(&bytes[..count]);
+        reader.consume(count + usize::from(newline.is_some()));
+        if newline.is_some() {
+            return String::from_utf8(frame).ok();
+        }
+    }
+}
+
+/// Probe a live `rabsd` local Unix socket using its real newline-delimited JSON
+/// wire protocol (`hello` -> `hello-ok`, `status` -> `coord-status`, and optional
+/// `speculation-status`), measuring real control-plane round-trip latency.
 fn probe_daemon_status(socket: &Path) -> Option<DaemonStatusSample> {
     #[cfg(unix)]
     {
         use std::os::unix::net::UnixStream;
+        const HELLO_LINE: &str = "{\"kind\":\"hello\",\"transport\":{\"minimum_compatible\":1,\"current\":1},\"application\":{\"minimum_compatible\":1,\"current\":1}}\n";
+        const MAX_HELLO_BYTES: usize = 64 * 1024;
+        const MAX_REPLY_BYTES: usize = 256 * 1024;
+
         let started = Instant::now();
-        let mut stream = UnixStream::connect(socket).ok()?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-        let codec = FrameCodec::default();
-        let encoded = codec.encode(br#"{"kind":"status"}"#).ok()?;
-        stream.write_all(&encoded).ok()?;
-        stream.flush().ok()?;
-        let mut len_buf = [0_u8; 4];
-        stream.read_exact(&mut len_buf).ok()?;
-        let payload_len = u32::from_le_bytes(len_buf);
-        if payload_len > codec.max_frame_bytes {
+        let stream = UnixStream::connect(socket).ok()?;
+        let timeout = Some(Duration::from_secs(2));
+        let _ = stream.set_read_timeout(timeout);
+        let _ = stream.set_write_timeout(timeout);
+        let mut reader = BufReader::new(stream.try_clone().ok()?);
+        let mut writer = stream;
+
+        writer.write_all(HELLO_LINE.as_bytes()).ok()?;
+        writer.flush().ok()?;
+        let hello_line = read_bounded_line(&mut reader, MAX_HELLO_BYTES)?;
+        let hello_reply: serde_json::Value = serde_json::from_str(&hello_line).ok()?;
+        if hello_reply.get("kind").and_then(serde_json::Value::as_str) != Some("hello-ok")
+            || hello_reply
+                .get("transport")
+                .and_then(serde_json::Value::as_u64)
+                != Some(1)
+            || hello_reply
+                .get("application")
+                .and_then(serde_json::Value::as_u64)
+                != Some(1)
+        {
             return None;
         }
-        let mut payload = vec![0_u8; usize::try_from(payload_len).ok()?];
-        stream.read_exact(&mut payload).ok()?;
+
+        writer.write_all(b"{\"kind\":\"status\"}\n").ok()?;
+        writer.flush().ok()?;
+        let status_line = read_bounded_line(&mut reader, MAX_REPLY_BYTES)?;
         let probe_latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let value: serde_json::Value = serde_json::from_slice(&payload).ok()?;
+        let value: serde_json::Value = serde_json::from_str(&status_line).ok()?;
+        if value.get("kind").and_then(serde_json::Value::as_str) != Some("coord-status") {
+            return None;
+        }
+
+        let mut speculative_actions_observed = 0_u64;
+        if writer
+            .write_all(b"{\"kind\":\"speculation-status\"}\n")
+            .is_ok()
+            && writer.flush().is_ok()
+            && let Some(spec_line) = read_bounded_line(&mut reader, MAX_REPLY_BYTES)
+            && let Ok(spec_val) = serde_json::from_str::<serde_json::Value>(&spec_line)
+            && spec_val.get("kind").and_then(serde_json::Value::as_str)
+                == Some("speculation-status")
+        {
+            speculative_actions_observed = spec_val
+                .get("runs_count")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+        }
+
         let prepared = value.get("prepared_jobs");
         Some(DaemonStatusSample {
             probe_latency_ms,
@@ -1079,6 +1262,7 @@ fn probe_daemon_status(socket: &Path) -> Option<DaemonStatusSample> {
                 .and_then(|p| p.get("active"))
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(0),
+            speculative_actions_observed,
         })
     }
     #[cfg(not(unix))]
@@ -1088,11 +1272,67 @@ fn probe_daemon_status(socket: &Path) -> Option<DaemonStatusSample> {
     }
 }
 
+fn collect_rmeta_paths(root: &Path) -> HashSet<PathBuf> {
+    let mut found = HashSet::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rmeta") {
+                found.insert(path);
+            }
+        }
+    }
+    found
+}
+
+fn has_new_rmeta_file(root: &Path, preexisting: &HashSet<PathBuf>) -> bool {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file()
+                && path.extension().and_then(|e| e.to_str()) == Some("rmeta")
+                && !preexisting.contains(&path)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Walk an isolated target directory without following symlinks, returning
-/// `(regular_files, total_bytes, earliest_rmeta_mtime)`.
-fn scan_target_directory(root: &Path) -> (u64, u64, Option<SystemTime>) {
+/// `(regular_files, total_bytes, has_new_rmeta, earliest_new_rmeta_mtime)`.
+fn scan_target_directory(
+    root: &Path,
+    preexisting_rmeta: &HashSet<PathBuf>,
+) -> (u64, u64, bool, Option<SystemTime>) {
     let mut files = 0_u64;
     let mut bytes = 0_u64;
+    let mut has_new_rmeta = false;
     let mut earliest_rmeta: Option<SystemTime> = None;
     let mut stack = vec![root.to_path_buf()];
 
@@ -1114,25 +1354,60 @@ fn scan_target_directory(root: &Path) -> (u64, u64, Option<SystemTime>) {
                 files = files.saturating_add(1);
                 bytes = bytes.saturating_add(meta.len());
                 if path.extension().and_then(|e| e.to_str()) == Some("rmeta")
-                    && let Ok(modified) = meta.modified()
+                    && !preexisting_rmeta.contains(&path)
                 {
-                    earliest_rmeta =
-                        Some(earliest_rmeta.map_or(modified, |prev| prev.min(modified)));
+                    has_new_rmeta = true;
+                    if let Ok(modified) = meta.modified() {
+                        earliest_rmeta =
+                            Some(earliest_rmeta.map_or(modified, |prev| prev.min(modified)));
+                    }
                 }
             }
         }
     }
-    (files, bytes, earliest_rmeta)
+    (files, bytes, has_new_rmeta, earliest_rmeta)
+}
+
+fn strip_ansi_csi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for seq_ch in chars.by_ref() {
+                if ('@'..='~').contains(&seq_ch) {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn line_looks_like_diagnostic(line: &str) -> bool {
-    let trimmed = line.trim();
+    let cleaned = strip_ansi_csi(line);
+    let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return false;
     }
-    trimmed.contains("error")
-        || trimmed.contains("warning")
-        || trimmed.contains("\"compiler-message\"")
+    if trimmed.contains("\"reason\":\"compiler-message\"")
+        || trimmed.contains("\"reason\": \"compiler-message\"")
+    {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("error:")
+        || lower.starts_with("error[")
+        || lower.starts_with("warning:")
+        || lower.starts_with("warning[")
+        || lower.starts_with("fatal error:")
+        || lower.contains(": error:")
+        || lower.contains(": error[")
+        || lower.contains(": warning:")
+        || lower.contains(": warning[")
+        || lower.contains(": fatal error:")
 }
 
 fn infer_tool_label(command: &[String]) -> String {
@@ -1141,11 +1416,26 @@ fn infer_tool_label(command: &[String]) -> String {
         .and_then(|arg| Path::new(arg).file_name())
         .and_then(|name| name.to_str())
         .unwrap_or("unknown");
-    if bin == "cargo"
-        && let Some(sub) = command.get(1)
-        && !sub.starts_with('-')
-    {
-        return format!("cargo {sub}");
+    if bin == "cargo" {
+        let mut idx = 1;
+        while let Some(arg) = command.get(idx) {
+            if arg.starts_with('+') {
+                idx += 1;
+                continue;
+            }
+            if matches!(
+                arg.as_str(),
+                "-C" | "--config" | "--color" | "--manifest-path" | "-Z"
+            ) {
+                idx += 2;
+                continue;
+            }
+            if arg.starts_with('-') {
+                idx += 1;
+                continue;
+            }
+            return format!("cargo {arg}");
+        }
     }
     bin.to_owned()
 }
@@ -1158,7 +1448,8 @@ fn run_one_arm(
     rabs_wrap: Option<&Path>,
     rabs_socket: Option<&Path>,
 ) -> Result<ArmExecutionObservation, String> {
-    let daemon_status = rabs_socket.and_then(probe_daemon_status);
+    let preexisting_rmeta = collect_rmeta_paths(target_dir);
+    let initial_daemon_status = rabs_socket.and_then(probe_daemon_status);
     let cpu_before = read_self_child_cpu_ticks();
 
     let mut cmd = Command::new(&command[0]);
@@ -1197,71 +1488,120 @@ fn run_one_arm(
         .take()
         .ok_or_else(|| format!("missing stderr pipe for {path_name} arm"))?;
 
-    let mut peak_rss_kib = read_process_peak_rss_kib(child_pid);
+    let done = AtomicBool::new(false);
+    let stop_lock = Mutex::new(false);
+    let stop_cv = Condvar::new();
 
-    let (stdout_res, stderr_res, status_res) = std::thread::scope(|scope| {
-        let out_handle = scope.spawn(move || -> std::io::Result<(Vec<u8>, Option<u64>)> {
-            let mut reader = BufReader::new(stdout_pipe);
-            let mut all = Vec::new();
-            let mut line = Vec::new();
-            let mut first_diag: Option<u64> = None;
-            loop {
-                line.clear();
-                let n = reader.read_until(b'\n', &mut line)?;
-                if n == 0 {
-                    break;
+    let (stdout_res, stderr_res, status_res, duration_ms, watcher_out) =
+        std::thread::scope(|scope| {
+            let out_handle = scope.spawn(move || -> std::io::Result<(Vec<u8>, Option<u64>)> {
+                let mut reader = BufReader::new(stdout_pipe);
+                let mut all = Vec::new();
+                let mut line = Vec::new();
+                let mut first_diag: Option<u64> = None;
+                loop {
+                    line.clear();
+                    let n = reader.read_until(b'\n', &mut line)?;
+                    if n == 0 {
+                        break;
+                    }
+                    if first_diag.is_none()
+                        && let Ok(text) = std::str::from_utf8(&line)
+                        && line_looks_like_diagnostic(text)
+                    {
+                        first_diag =
+                            Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+                    }
+                    all.extend_from_slice(&line);
                 }
-                if first_diag.is_none()
-                    && let Ok(text) = std::str::from_utf8(&line)
-                    && line_looks_like_diagnostic(text)
-                {
-                    first_diag =
-                        Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+                Ok((all, first_diag))
+            });
+
+            let err_handle = scope.spawn(move || -> std::io::Result<(Vec<u8>, Option<u64>)> {
+                let mut reader = BufReader::new(stderr_pipe);
+                let mut all = Vec::new();
+                let mut line = Vec::new();
+                let mut first_diag: Option<u64> = None;
+                loop {
+                    line.clear();
+                    let n = reader.read_until(b'\n', &mut line)?;
+                    if n == 0 {
+                        break;
+                    }
+                    if first_diag.is_none()
+                        && let Ok(text) = std::str::from_utf8(&line)
+                        && line_looks_like_diagnostic(text)
+                    {
+                        first_diag =
+                            Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+                    }
+                    all.extend_from_slice(&line);
                 }
-                all.extend_from_slice(&line);
+                Ok((all, first_diag))
+            });
+
+            let done_ref = &done;
+            let stop_lock_ref = &stop_lock;
+            let stop_cv_ref = &stop_cv;
+            let preexisting_ref = &preexisting_rmeta;
+            let watcher_handle = scope.spawn(move || {
+                let mut peak_rss = read_process_tree_rss_kib(child_pid);
+                let mut first_meta_ms: Option<u64> = None;
+                let mut daemon_sample = initial_daemon_status;
+                let mut ticks = 0_u64;
+
+                while !done_ref.load(Ordering::Acquire) {
+                    if let Some(sample) = read_process_tree_rss_kib(child_pid) {
+                        peak_rss = Some(peak_rss.map_or(sample, |prev| prev.max(sample)));
+                    }
+                    if first_meta_ms.is_none() && has_new_rmeta_file(target_dir, preexisting_ref) {
+                        first_meta_ms =
+                            Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+                    }
+                    ticks = ticks.saturating_add(1);
+                    if ticks.is_multiple_of(5)
+                        && let Some(socket) = rabs_socket
+                        && let Some(live_sample) = probe_daemon_status(socket)
+                    {
+                        match &mut daemon_sample {
+                            Some(acc) => acc.merge(live_sample),
+                            None => daemon_sample = Some(live_sample),
+                        }
+                    }
+
+                    let guard = stop_lock_ref
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if *guard {
+                        break;
+                    }
+                    let _ = stop_cv_ref.wait_timeout(guard, Duration::from_millis(5));
+                }
+
+                (peak_rss, first_meta_ms, daemon_sample)
+            });
+
+            // Block directly on child exit with zero polling jitter in `duration_ms`.
+            let wait_status = child.wait();
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+            done.store(true, Ordering::Release);
+            if let Ok(mut guard) = stop_lock.lock() {
+                *guard = true;
             }
-            Ok((all, first_diag))
+            stop_cv.notify_all();
+
+            let out = out_handle
+                .join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("stdout reader panicked")));
+            let err = err_handle
+                .join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("stderr reader panicked")));
+            let watched = watcher_handle
+                .join()
+                .unwrap_or((None, None, initial_daemon_status));
+            (out, err, wait_status, elapsed_ms, watched)
         });
-
-        let err_handle = scope.spawn(move || -> std::io::Result<(Vec<u8>, Option<u64>)> {
-            let mut reader = BufReader::new(stderr_pipe);
-            let mut all = Vec::new();
-            let mut line = Vec::new();
-            let mut first_diag: Option<u64> = None;
-            loop {
-                line.clear();
-                let n = reader.read_until(b'\n', &mut line)?;
-                if n == 0 {
-                    break;
-                }
-                if first_diag.is_none() && line.iter().any(|b| !b.is_ascii_whitespace()) {
-                    first_diag =
-                        Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
-                }
-                all.extend_from_slice(&line);
-            }
-            Ok((all, first_diag))
-        });
-
-        let wait_status = loop {
-            if let Some(sample) = read_process_peak_rss_kib(child_pid) {
-                peak_rss_kib = Some(peak_rss_kib.map_or(sample, |prev| prev.max(sample)));
-            }
-            match child.try_wait() {
-                Ok(Some(status)) => break Ok(status),
-                Ok(None) => std::thread::sleep(Duration::from_millis(2)),
-                Err(err) => break Err(err),
-            }
-        };
-
-        let out = out_handle
-            .join()
-            .unwrap_or_else(|_| Err(std::io::Error::other("stdout reader panicked")));
-        let err = err_handle
-            .join()
-            .unwrap_or_else(|_| Err(std::io::Error::other("stderr reader panicked")));
-        (out, err, wait_status)
-    });
 
     let status = status_res.map_err(|error| {
         format!(
@@ -1269,7 +1609,7 @@ fn run_one_arm(
             command[0]
         )
     })?;
-    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let (peak_rss_kib, watched_first_meta_ms, daemon_status) = watcher_out;
     let (stdout, stdout_first_diag) =
         stdout_res.map_err(|error| format!("failed reading {path_name} stdout: {error}"))?;
     let (stderr, stderr_first_diag) =
@@ -1301,13 +1641,25 @@ fn run_one_arm(
         _ => (None, None),
     };
 
-    let (target_files, target_bytes, earliest_rmeta) = scan_target_directory(target_dir);
-    let first_metadata_ready_ms = earliest_rmeta.map(|mtime| {
-        let elapsed = mtime
-            .duration_since(started_wall)
-            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-        elapsed.min(duration_ms)
-    });
+    let (target_files, target_bytes, has_new_rmeta, earliest_rmeta) =
+        scan_target_directory(target_dir, &preexisting_rmeta);
+    let first_metadata_ready_ms = if let Some(ms) = watched_first_meta_ms {
+        Some(ms.min(duration_ms))
+    } else if has_new_rmeta {
+        // If a fast build finished before the watcher ticked, use mtime only
+        // when it is not backdated prior to `started_wall`; otherwise bound at
+        // `duration_ms` rather than fabricating a 0ms reading.
+        let fallback = earliest_rmeta
+            .and_then(|mtime| mtime.duration_since(started_wall).ok())
+            .map_or(duration_ms, |d| {
+                u64::try_from(d.as_millis())
+                    .unwrap_or(u64::MAX)
+                    .min(duration_ms)
+            });
+        Some(fallback)
+    } else {
+        None
+    };
 
     let queue_delay_ms =
         spawn_ms.saturating_add(daemon_status.map_or(0, |sample| sample.probe_latency_ms));
@@ -1496,14 +1848,16 @@ fn run_pair_with_artifacts(
     let mut baseline_sys_cpu_ms = 0_u64;
     let mut candidate_user_cpu_ms = 0_u64;
     let mut candidate_sys_cpu_ms = 0_u64;
-    let mut baseline_peak_rss_kib = 0_u64;
-    let mut candidate_peak_rss_kib = 0_u64;
+    let mut baseline_peak_rss_kib: Option<u64> = None;
+    let mut candidate_peak_rss_kib: Option<u64> = None;
     let mut cpu_instrumented = true;
     let mut daemon_socket_probed = false;
     let mut daemon_available_all_probes = true;
     let mut max_open_flights = 0_u64;
     let mut max_prepared_queued = 0_u64;
     let mut max_prepared_active = 0_u64;
+    let mut max_speculative_actions = 0_u64;
+    let mut scratch_dirs_reclaimed = 0_usize;
 
     for idx in 0..iterations {
         let base_scratch = ScratchDir::create("stock")?;
@@ -1544,6 +1898,12 @@ fn run_pair_with_artifacts(
             verified_artifact_checks += 1;
             verified_artifact_bytes = verified_artifact_bytes.saturating_add(checked);
         }
+        if base_scratch.reclaim() {
+            scratch_dirs_reclaimed += 1;
+        }
+        if cand_scratch.reclaim() {
+            scratch_dirs_reclaimed += 1;
+        }
 
         if let Some(ms) = cand_arm.first_diagnostic_ms {
             first_diag_samples.push(ms);
@@ -1574,10 +1934,10 @@ fn run_pair_with_artifacts(
             _ => cpu_instrumented = false,
         }
         if let Some(rss) = base_arm.peak_rss_kib {
-            baseline_peak_rss_kib = baseline_peak_rss_kib.max(rss);
+            baseline_peak_rss_kib = Some(baseline_peak_rss_kib.map_or(rss, |prev| prev.max(rss)));
         }
         if let Some(rss) = cand_arm.peak_rss_kib {
-            candidate_peak_rss_kib = candidate_peak_rss_kib.max(rss);
+            candidate_peak_rss_kib = Some(candidate_peak_rss_kib.map_or(rss, |prev| prev.max(rss)));
         }
         if let Some(sample) = cand_arm.daemon_status {
             daemon_socket_probed = true;
@@ -1585,6 +1945,8 @@ fn run_pair_with_artifacts(
             max_open_flights = max_open_flights.max(sample.open_flights);
             max_prepared_queued = max_prepared_queued.max(sample.prepared_queued);
             max_prepared_active = max_prepared_active.max(sample.prepared_active);
+            max_speculative_actions =
+                max_speculative_actions.max(sample.speculative_actions_observed);
         }
 
         let base_obs = base_arm.observation;
@@ -1615,12 +1977,6 @@ fn run_pair_with_artifacts(
         session.rows.push(diff);
     }
 
-    let empty_pct = Percentiles {
-        p50_ms: 0,
-        p90_ms: 0,
-        p95_ms: 0,
-        samples: 0,
-    };
     let baseline_executed_ms: u64 = baseline_durations.iter().copied().sum();
     let candidate_executed_ms: u64 = candidate_durations.iter().copied().sum();
     let net_saved_ms = i64::try_from(baseline_executed_ms).unwrap_or(i64::MAX)
@@ -1645,11 +2001,17 @@ fn run_pair_with_artifacts(
     };
 
     let telemetry = BenchmarkTelemetry {
-        first_diagnostic_latency: MetricGroup::Measured(
-            percentiles(&first_diag_samples).unwrap_or(empty_pct),
+        first_diagnostic_latency: percentiles(&first_diag_samples).map_or(
+            MetricGroup::NotInstrumented {
+                needs: "no compiler diagnostics observed on candidate stdout/stderr",
+            },
+            MetricGroup::Measured,
         ),
-        first_metadata_ready_latency: MetricGroup::Measured(
-            percentiles(&first_meta_samples).unwrap_or(empty_pct),
+        first_metadata_ready_latency: percentiles(&first_meta_samples).map_or(
+            MetricGroup::NotInstrumented {
+                needs: "no new .rmeta metadata files emitted in candidate target dir",
+            },
+            MetricGroup::Measured,
         ),
         tool_seconds: MetricGroup::Measured(ToolSecondsMetrics {
             tool: infer_tool_label(command),
@@ -1659,7 +2021,12 @@ fn run_pair_with_artifacts(
             invocations_observed: iterations.saturating_mul(2),
             candidate_executed_invocations,
         }),
-        queue_delay: MetricGroup::Measured(percentiles(&queue_delay_samples).unwrap_or(empty_pct)),
+        queue_delay: percentiles(&queue_delay_samples).map_or(
+            MetricGroup::NotInstrumented {
+                needs: "no candidate invocations executed",
+            },
+            MetricGroup::Measured,
+        ),
         transfer: MetricGroup::Measured(TransferMetrics {
             baseline_stream_bytes,
             candidate_stream_bytes,
@@ -1689,16 +2056,22 @@ fn run_pair_with_artifacts(
             candidate_peak_target_bytes,
             mean_delta_bytes,
             growth_permille,
-            scratch_dirs_reclaimed: iterations.saturating_mul(2),
+            scratch_dirs_reclaimed,
         }),
-        speculation: MetricGroup::Measured(SpeculationMetrics {
-            daemon_socket_probed,
-            max_open_flights,
-            max_prepared_queued,
-            max_prepared_active,
-            speculative_actions_observed: 0,
-            daemon_available_all_probes: daemon_socket_probed && daemon_available_all_probes,
-        }),
+        speculation: if daemon_socket_probed {
+            MetricGroup::Measured(SpeculationMetrics {
+                daemon_socket_probed: true,
+                max_open_flights,
+                max_prepared_queued,
+                max_prepared_active,
+                speculative_actions_observed: max_speculative_actions,
+                daemon_available_all_probes,
+            })
+        } else {
+            MetricGroup::NotInstrumented {
+                needs: "live rabsd Unix socket (--rabs-socket) responding to status/speculation-status",
+            }
+        },
     };
 
     let b008 = BenchmarkReport::from_session_with_telemetry(&session, telemetry);
@@ -2055,10 +2428,12 @@ mod tests {
         assert_eq!(report.iterations[0].order, "stock-first");
         assert_eq!(report.iterations[1].order, "candidate-first");
         assert_eq!(report.divergences, 0);
+        // Trivial command emits no diagnostics, no .rmeta, and has no --rabs-socket:
+        // B008 honesty requires those 3 groups to remain NotInstrumented (9/12 on Linux).
         #[cfg(target_os = "linux")]
         assert_eq!(
-            report.instrumented_groups, 12,
-            "all 12 B008 groups must be instrumented on Linux"
+            report.instrumented_groups, 9,
+            "expected 9/12 measured groups for a non-diagnostic, non-rmeta, socketless A/A command"
         );
         let json = pair_to_json(&report);
         assert_eq!(json["schema"], PAIR_SCHEMA);
@@ -2066,19 +2441,27 @@ mod tests {
         assert!(format_pair(&report).contains("divergences: 0"));
         let b008 = &json["b008_report"];
         for key in [
-            "first_diagnostic_latency",
-            "first_metadata_ready_latency",
             "tool_seconds",
             "queue_delay",
             "transfer",
             "cpu_memory",
             "storage_growth",
-            "speculation",
         ] {
             #[cfg(target_os = "linux")]
             assert!(
                 b008[key].get("not_instrumented").is_none(),
                 "group `{key}` must be measured on Linux, got: {}",
+                b008[key]
+            );
+        }
+        for key in [
+            "first_diagnostic_latency",
+            "first_metadata_ready_latency",
+            "speculation",
+        ] {
+            assert!(
+                b008[key]["not_instrumented"].is_string(),
+                "group `{key}` with zero observations must report not_instrumented, got: {}",
                 b008[key]
             );
         }
@@ -2092,7 +2475,8 @@ mod tests {
     #[test]
     fn pair_benchmark_instruments_diagnostics_metadata_artifacts_and_daemon_probe() {
         let scratch = ScratchDir::create("pair-full-telemetry").unwrap();
-        let script = "printf 'warning: sample diagnostic\\n' >&2; \
+        let script = "printf '   Compiling thiserror v2.0.0\\n' >&2; \
+                      printf '\\033[1;33mwarning\\033[0m: sample diagnostic\\n' >&2; \
                       mkdir -p \"$CARGO_TARGET_DIR/debug/deps\"; \
                       printf 'fake-rmeta-bytes' > \"$CARGO_TARGET_DIR/debug/deps/libdemo.rmeta\"; \
                       printf 'artifact-payload-0123456789' > \"$CARGO_TARGET_DIR/debug/demo.bin\"";
@@ -2107,6 +2491,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(report.divergences, 0);
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            report.instrumented_groups, 11,
+            "diagnostics + .rmeta without daemon socket must yield 11/12 measured groups on Linux"
+        );
         let json = pair_to_json(&report);
         let b008 = &json["b008_report"];
         assert_eq!(b008["first_diagnostic_latency"]["samples"], 2);
@@ -2122,12 +2511,52 @@ mod tests {
         );
         assert_eq!(b008["transfer"]["candidate_artifact_files"], 4);
         assert_eq!(b008["storage_growth"]["growth_permille"], 0);
-        assert_eq!(b008["speculation"]["daemon_socket_probed"], false);
+        assert!(b008["speculation"]["not_instrumented"].is_string());
+    }
+
+    #[test]
+    fn diagnostic_detector_and_tool_label_ignore_noise() {
+        assert!(!line_looks_like_diagnostic("   Compiling thiserror v2.0.0"));
+        assert!(!line_looks_like_diagnostic("    Finished `dev` profile [unoptimized]"));
+        assert!(!line_looks_like_diagnostic("test errors::parse_error ... ok"));
+        assert!(!line_looks_like_diagnostic(
+            r#"{"reason":"compiler-artifact","package_id":"thiserror 2.0.0"}"#
+        ));
+        assert!(line_looks_like_diagnostic("warning: unused variable: `x`"));
+        assert!(line_looks_like_diagnostic("error[E0308]: mismatched types"));
+        assert!(line_looks_like_diagnostic(
+            "\x1b[1;31merror[E0425]\x1b[0m: cannot find value"
+        ));
+        assert!(line_looks_like_diagnostic(
+            "src/main.c:12:5: error: expected ';'"
+        ));
+        assert!(line_looks_like_diagnostic(
+            r#"{"reason":"compiler-message","message":{"level":"error"}}"#
+        ));
+
+        assert_eq!(
+            infer_tool_label(&[
+                "cargo".to_owned(),
+                "+nightly-2026-08-31".to_owned(),
+                "--locked".to_owned(),
+                "check".to_owned(),
+            ]),
+            "cargo check"
+        );
+        assert_eq!(
+            infer_tool_label(&[
+                "cargo".to_owned(),
+                "--manifest-path".to_owned(),
+                "Cargo.toml".to_owned(),
+                "clippy".to_owned(),
+            ]),
+            "cargo clippy"
+        );
     }
 
     #[cfg(unix)]
     #[test]
-    fn pair_benchmark_probes_live_framed_status_socket() {
+    fn pair_benchmark_probes_live_rabsd_newline_json_protocol() {
         use std::os::unix::net::UnixListener;
 
         // Unix domain socket paths are capped at SUN_LEN (~108 bytes), whereas
@@ -2139,30 +2568,77 @@ mod tests {
         let sock_path = sock_dir.join("d.sock");
         let listener = UnixListener::bind(&sock_path).unwrap();
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut len_buf = [0_u8; 4];
-            stream.read_exact(&mut len_buf).unwrap();
-            let len = u32::from_le_bytes(len_buf) as usize;
-            let mut req = vec![0_u8; len];
-            stream.read_exact(&mut req).unwrap();
-            assert!(
-                std::str::from_utf8(&req)
-                    .unwrap()
-                    .contains("\"kind\":\"status\"")
-            );
-            let reply = br#"{"v":1,"kind":"coord-status","available":true,"open_flights":3,"prepared_jobs":{"available":true,"active":2,"queued":5}}"#;
-            let framed = FrameCodec::default().encode(reply).unwrap();
-            stream.write_all(&framed).unwrap();
-            stream.flush().unwrap();
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+
+            // 1. Mandatory hello handshake
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let hello: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(hello["kind"], "hello");
+            assert_eq!(hello["transport"]["current"], 1);
+            assert_eq!(hello["application"]["current"], 1);
+            writer
+                .write_all(b"{\"kind\":\"hello-ok\",\"transport\":1,\"application\":1}\n")
+                .unwrap();
+            writer.flush().unwrap();
+
+            // 2. status -> coord-status
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            let status_req: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(status_req["kind"], "status");
+            writer
+                .write_all(b"{\"v\":1,\"kind\":\"coord-status\",\"available\":true,\"open_flights\":3,\"prepared_jobs\":{\"available\":true,\"active\":2,\"queued\":5}}\n")
+                .unwrap();
+            writer.flush().unwrap();
+
+            // 3. speculation-status -> speculation-status
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            let spec_req: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(spec_req["kind"], "speculation-status");
+            writer
+                .write_all(b"{\"kind\":\"speculation-status\",\"runs_count\":7,\"watched_workspaces\":1}\n")
+                .unwrap();
+            writer.flush().unwrap();
         });
 
-        let sample = probe_daemon_status(&sock_path).expect("status probe succeeds");
+        let sample = probe_daemon_status(&sock_path).expect("rabsd newline protocol probe succeeds");
         server.join().unwrap();
-        let _ = fs::remove_dir_all(&sock_dir);
         assert!(sample.available);
         assert_eq!(sample.open_flights, 3);
         assert_eq!(sample.prepared_active, 2);
         assert_eq!(sample.prepared_queued, 5);
+        assert_eq!(sample.speculative_actions_observed, 7);
+
+        // Negative: a refusal reply to `status` must return None (never fabricate zeros).
+        let refusal_sock = sock_dir.join("refusal.sock");
+        let refusal_listener = UnixListener::bind(&refusal_sock).unwrap();
+        let refusal_server = std::thread::spawn(move || {
+            let (stream, _) = refusal_listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            writer
+                .write_all(b"{\"kind\":\"hello-ok\",\"transport\":1,\"application\":1}\n")
+                .unwrap();
+            writer.flush().unwrap();
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            writer
+                .write_all(b"{\"kind\":\"refusal\",\"reason\":\"canonical-build-socket\",\"detail\":\"denied\"}\n")
+                .unwrap();
+            writer.flush().unwrap();
+        });
+        assert!(
+            probe_daemon_status(&refusal_sock).is_none(),
+            "daemon refusal must never be parsed as a valid coord-status sample"
+        );
+        refusal_server.join().unwrap();
+        let _ = fs::remove_dir_all(&sock_dir);
     }
 
     #[test]
