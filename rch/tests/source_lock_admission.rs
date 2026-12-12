@@ -288,14 +288,24 @@ fn block(path: &Path) -> File {
     file
 }
 
+/// Unlock explicitly: closing is not enough while a sibling test's fork still
+/// holds a copy of the descriptor, which it does until it execs.
+fn release(file: &File) {
+    rustix::fs::flock(file, FlockOperation::Unlock).unwrap();
+}
+
 fn available(path: &Path, shared: bool) -> bool {
     let mode = if shared {
         FlockOperation::NonBlockingLockShared
     } else {
         FlockOperation::NonBlockingLockExclusive
     };
-    match rustix::fs::flock(lock_file(path), mode) {
-        Ok(()) => true,
+    let file = lock_file(path);
+    match rustix::fs::flock(&file, mode) {
+        Ok(()) => {
+            release(&file);
+            true
+        }
         Err(Errno::AGAIN | Errno::ACCESS) => false,
         Err(error) => panic!("probe native lock {}: {error}", path.display()),
     }
@@ -344,7 +354,7 @@ fn blocked_closures_release_all_prefix_locks_for_independent_builds() {
             waiting.not_ready();
             independent.close();
             independent.finish(0);
-            drop(busy);
+            release(&busy);
             assert_eq!(waiting.line(), b"READY");
             complete_grant(&paths, shared_first);
             waiting.close();
@@ -366,7 +376,7 @@ fn cancelled_waiters_never_grant_or_leak_prefix_locks() {
         waiting.finish(73);
         assert!(String::from_utf8_lossy(&waiting.err).contains("requester"));
         assert!(waiting.out.is_empty());
-        drop(busy);
+        release(&busy);
         all_released(&paths);
     }
 }
@@ -382,7 +392,7 @@ fn retry_rejects_replaced_lock_path_before_complete_grant() {
         let retained = paths[0].with_extension("retained");
         std::fs::rename(&paths[0], &retained).unwrap();
         std::fs::write(&paths[0], b"").unwrap();
-        drop(busy);
+        release(&busy);
         waiting.finish(73);
         assert!(String::from_utf8_lossy(&waiting.err).contains("source lock path changed"));
         assert!(waiting.out.is_empty());
@@ -429,7 +439,7 @@ fn terminal_inherits_complete_grant_and_untouched_fd4_claim_input() {
         let mut waiting = fixture.start(&paths, &vec!['x'; count], Some(terminal), false);
         waiting.opened(paths.last().unwrap());
         waiting.not_ready();
-        drop(busy);
+        release(&busy);
         assert_eq!(waiting.line(), b"READY");
         assert_eq!(waiting.line(), b"CLAIM:durable-claim-sentinel");
         complete_grant(&paths, false);
@@ -477,7 +487,7 @@ fn malformed_plan_count_refuses_without_waiting_on_contended_dependency() {
         waiting.finish(73);
         assert!(String::from_utf8_lossy(&waiting.err).contains("count does not match"));
         assert!(waiting.out.is_empty());
-        drop(busy);
+        release(&busy);
         all_released(&paths);
     }
 }

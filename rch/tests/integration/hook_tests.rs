@@ -232,7 +232,15 @@ impl HookInstallFixture {
         std::fs::create_dir_all(&install).unwrap();
         std::fs::create_dir_all(home.join(".claude")).unwrap();
         let rch = install.join("rch");
-        std::fs::copy(env!("CARGO_BIN_EXE_rch"), &rch).unwrap();
+        // Copied by a child process: if this process held the copy open for
+        // writing, a sibling test's fork could keep that descriptor and running
+        // the copy would fail with "Text file busy".
+        let copied = Command::new("cp")
+            .arg(env!("CARGO_BIN_EXE_rch"))
+            .arg(&rch)
+            .status()
+            .unwrap();
+        assert!(copied.success());
         Self {
             frontend: install.join("rch-hook"),
             settings: home.join(".claude/settings.json"),
