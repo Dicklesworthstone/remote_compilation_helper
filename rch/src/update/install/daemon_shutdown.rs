@@ -897,6 +897,10 @@ mod tests {
         if mode == "delegated" {
             // Spawn a detached grandchild serving the socket and exit 0 immediately,
             // exercising the same launcher-exits-before-daemon-binds flow as double-fork.
+            // Intentionally exit 0 without waiting so the grandchild runs detached
+            // (double-fork launcher semantics); the grandchild exits after serving
+            // `/status` or its 1s deadline.
+            #[allow(clippy::zombie_processes)]
             let _grandchild = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -1081,7 +1085,7 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             let mut raw = String::new();
             stream.read_to_string(&mut raw).unwrap();
-            let mut parts = raw.trim().split_whitespace();
+            let mut parts = raw.split_whitespace();
             let method = parts.next().expect("HTTP method");
             let target = parts.next().expect("HTTP target");
             assert!(
