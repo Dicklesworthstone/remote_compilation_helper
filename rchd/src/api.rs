@@ -7219,7 +7219,7 @@ async fn handle_self_test_load_canary(
     let slots = request.slots.clamp(1, 8);
     let selection_request = SelectionRequest {
         project: format!("rch-load-canary-{}", request.submission_id),
-        command: Some("cargo check".to_string()),
+        command: Some("rustc --version".to_string()),
         command_priority: CommandPriority::Normal,
         estimated_cores: slots,
         disk_headroom_gib: 0,
@@ -7305,7 +7305,7 @@ async fn handle_self_test_load_canary(
     let exit_code = if exec_result.is_ok() { 0 } else { 1 };
 
     // Always release admitted slots and durable BuildHistory ownership.
-    let _ = handle_release_worker(
+    let _ = handle_release_worker_from(
         ctx,
         ReleaseRequest {
             worker_id: selected.id.clone(),
@@ -7327,6 +7327,7 @@ async fn handle_self_test_load_canary(
             worker_source_busy: false,
             worker_source_topology_mismatch: None,
         },
+        None,
     )
     .await;
 

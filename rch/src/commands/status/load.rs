@@ -28,10 +28,9 @@ use serde::Serialize;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
-use crate::status_types::{
-    DaemonFullStatusResponse, SelfTestResultRecordFromApi, SelfTestRunResponseFromApi,
-    WorkerStatusFromApi, extract_json_body,
-};
+use crate::status_types::{DaemonFullStatusResponse, WorkerStatusFromApi, extract_json_body};
+#[cfg(test)]
+use crate::status_types::{SelfTestResultRecordFromApi, SelfTestRunResponseFromApi};
 use crate::ui::context::OutputContext;
 
 use super::{send_daemon_command, urlencoding_encode};
