@@ -3711,7 +3711,7 @@ impl BuildHistory {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(build_id, receipt);
-        if state.location == BuildLocation::Remote && active_disk_reservation_gib(state) > 0 {
+        if state.has_disk_budget_reservation() {
             // Keep the old sample fenced before releasing `active`: completed
             // output still occupies disk even though its reservation is gone.
             self.disk_budget_completed_at
@@ -4013,6 +4013,14 @@ fn active_disk_reservation_gib(state: &ActiveBuildState) -> u64 {
     u64::from(rch_common::BuildDiskBudget::growth_budget_gib(f64::from(
         cold,
     )))
+}
+
+impl ActiveBuildState {
+    /// Whether this build held a remote disk-budget reservation whose
+    /// completion fences earlier disk-capacity observations on its worker.
+    pub(crate) fn has_disk_budget_reservation(&self) -> bool {
+        self.location == BuildLocation::Remote && active_disk_reservation_gib(self) > 0
+    }
 }
 
 impl Default for BuildHistory {

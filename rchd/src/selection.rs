@@ -819,7 +819,7 @@ impl WorkerSelector {
         })
     }
 
-    async fn disk_headroom_failure(
+    pub(crate) async fn disk_headroom_failure(
         &self,
         worker: &WorkerState,
         worker_id: &str,
@@ -2437,16 +2437,23 @@ impl WorkerSelector {
             return false;
         }
         let mut handles = Vec::with_capacity(excluded.len());
+        let revoke_all_toolchains = component_request.is_some();
         for worker in excluded {
             let worker = Arc::clone(worker);
             let ssh_pool = self.ssh_pool.clone();
             handles.push(tokio::spawn(async move {
-                let capabilities = crate::health::probe_worker_capabilities(
-                    &worker,
-                    scale_duration(TOOLCHAIN_PREFLIGHT_COMMAND_TIMEOUT),
-                    ssh_pool.as_ref(),
-                )
-                .await?;
+                let timeout = scale_duration(TOOLCHAIN_PREFLIGHT_COMMAND_TIMEOUT);
+                let capabilities = if revoke_all_toolchains {
+                    crate::health::probe_worker_capabilities(&worker, timeout, ssh_pool.as_ref())
+                        .await?
+                } else {
+                    crate::health::refresh_capabilities_after_heartbeat(
+                        &worker,
+                        timeout,
+                        ssh_pool.as_ref(),
+                    )
+                    .await?
+                };
                 Some((worker, capabilities))
             }));
         }
@@ -3261,6 +3268,26 @@ impl WorkerSelector {
                 false,
             ))
             .await;
+        }
+
+        // If selection already has another eligible worker (so we skipped the
+        // blocking inline refresh above), still kick off non-blocking
+        // background refreshes for stale peers so they are fresh before the
+        // next selection needs them (bd-yeb9u).
+        if !stale_disk_excluded.is_empty()
+            && self.ssh_pool.is_some()
+            && (!eligible.is_empty()
+                || !preferred.is_empty()
+                || !eligible_without_health.is_empty()
+                || !preferred_without_health.is_empty()
+                || can_degrade_capacity)
+        {
+            for worker in &stale_disk_excluded {
+                crate::health::spawn_background_disk_capacity_refresh(
+                    Arc::clone(worker),
+                    self.ssh_pool.clone(),
+                );
+            }
         }
 
         // Explicit requests are already enforced as an allow-set above. Keep
@@ -9894,6 +9921,95 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
                     assert_eq!(history.reserved_disk_headroom_gib("free-small"), 0);
                 }
             }
+        }
+    }
+
+    /// bd-yeb9u: when another healthy worker is already eligible, selection
+    /// returns immediately without blocking on inline SSH and spawns a
+    /// non-blocking background refresh for any stale peer so it is fresh for
+    /// the next build.
+    #[tokio::test]
+    async fn selection_with_eligible_worker_triggers_background_refresh_for_stale_peer() {
+        struct MockProbeGuard;
+        impl Drop for MockProbeGuard {
+            fn drop(&mut self) {
+                rch_common::mock::clear_thread_mock_override();
+            }
+        }
+        rch_common::mock::set_thread_mock_override(Some(true));
+        let _mock = MockProbeGuard;
+
+        let (pool, mut selector, mut request) = active_project_capacity_fixture().await;
+        request.estimated_cores = 1;
+        let history = Arc::new(crate::history::BuildHistory::new(10));
+        selector.set_build_history(Arc::clone(&history));
+        selector.set_ssh_pool(Some(Arc::new(rch_common::SshPool::new(
+            rch_common::SshOptions::default(),
+        ))));
+
+        let stale_peer = pool.get(&WorkerId::new("free-small")).await.unwrap();
+        let active = history
+            .try_start_active_build_with_waiter(
+                "finished-proj".into(),
+                "free-small".into(),
+                "cargo check".into(),
+                0,
+                Some("stale-peer-owner".into()),
+                1,
+                rch_common::BuildLocation::Remote,
+                None,
+                DiskHeadroomAdmission {
+                    requested_gib: 4,
+                    floor_gib: 10,
+                    capacity: stale_peer.disk_capacity_observation().await,
+                    warm_policy: None,
+                },
+                Some(stale_peer.endpoint_snapshot().await),
+            )
+            .unwrap()
+            .unwrap();
+        history
+            .complete_durable(
+                active.id,
+                "free-small",
+                Some("stale-peer-owner"),
+                crate::history::BuildCompletion {
+                    exit_code: 0,
+                    duration_ms: None,
+                    bytes_transferred: None,
+                    disk_peak_output_bytes: None,
+                    disk_peak_growth_bytes: None,
+                    disk_observation: None,
+                    timing: None,
+                    cancellation: None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            selector
+                .disk_headroom_failure(&stale_peer, "free-small", &request)
+                .await,
+            Some(DiskHeadroomRejection::Stale),
+        );
+
+        let result = selector.select(&pool, &request).await;
+        let selected = result
+            .worker
+            .expect("healthy peer must satisfy selection without waiting");
+        assert_eq!(selected.config.read().await.id.as_str(), "active-project");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while selector
+            .disk_headroom_failure(&stale_peer, "free-small", &request)
+            .await
+            .is_some()
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "background refresh triggered during selection must clear stale peer"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 

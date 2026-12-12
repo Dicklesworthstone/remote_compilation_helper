@@ -249,7 +249,7 @@ fn abandoned_without_recovery(lease: &DurableJobLease, now_unix_ms: u64) -> bool
 /// its exclusive gate and asks this daemon for the exact receipt again.
 fn completed_without_recovery(lease: &DurableJobLease, history: &BuildHistory) -> Option<i32> {
     if history.ownership_failed()
-        || lease.schema_version != 1
+        || !lease.has_supported_schema()
         || lease.recovery.is_some()
         || lease.terminal_acknowledged
         || lease.heartbeat_unix_ms == 0
@@ -280,8 +280,10 @@ fn verify_recovery_completion(
     before: &DurableJobLease,
     after: &DurableJobLease,
 ) -> Result<(), String> {
-    if before.identity != after.identity
+    if before.schema_version != after.schema_version
+        || before.identity != after.identity
         || before.worker_id != after.worker_id
+        || before.daemon_socket_path != after.daemon_socket_path
         || before.wrapper_pid != after.wrapper_pid
         || before.process_start_ticks != after.process_start_ticks
         || before.boot_id != after.boot_id
@@ -484,7 +486,7 @@ fn read_lease(lease_dir: &Path, wrapper_id: &str) -> Result<DurableJobLease, Str
         .map_err(|error| format!("{error:#}"))?;
     let lease: DurableJobLease =
         serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-    if lease.schema_version != 1 || lease.identity.local_wrapper_id != wrapper_id {
+    if !lease.has_supported_schema() || lease.identity.local_wrapper_id != wrapper_id {
         return Err("recovery journal schema or filename identity is invalid".into());
     }
     if lease.identity.remote_build_id.is_none()
@@ -699,6 +701,9 @@ impl RecoveryReadiness {
 #[derive(Clone, Debug)]
 struct RecoveryCandidate {
     wrapper_id: String,
+    /// Preserve the observed daemon owner across admission and launch. A
+    /// shared journal changing owners must be rescanned, never redirected.
+    daemon_socket_path: Option<PathBuf>,
     case: RecoveryCase,
     heartbeat_unix_ms: u64,
     /// Exact terminal history observed during selection, never mutation
@@ -738,6 +743,7 @@ impl RecoveryCandidate {
 /// separate restart scan retains its fail-closed treatment of bad evidence.
 fn recoverable_candidates(
     lease_dir: &Path,
+    socket: &Path,
     now_unix_ms: u64,
     presence: impl Fn(&DurableJobLease) -> OwnerPresence,
     history: Option<&BuildHistory>,
@@ -756,6 +762,10 @@ fn recoverable_candidates(
                 .is_some_and(|extension| extension == "json")
         })
         .filter_map(|path| read_lease(lease_dir, path.file_stem()?.to_str()?).ok())
+        // The state directory is shared by every daemon for this user. Only
+        // this daemon may interpret its history (including absence) as
+        // evidence about a journal. Invalid ownership is not permission.
+        .filter(|lease| lease.is_owned_by_daemon_socket(socket).unwrap_or(false))
         .filter_map(|lease| {
             let pre_admission = pre_admission_settlement_candidate(&lease, now_unix_ms);
             let terminal_exit =
@@ -798,6 +808,7 @@ fn recoverable_candidates(
             };
             Some(RecoveryCandidate {
                 wrapper_id: lease.identity.local_wrapper_id,
+                daemon_socket_path: lease.daemon_socket_path,
                 case,
                 heartbeat_unix_ms: lease.heartbeat_unix_ms,
                 terminal_exit,
@@ -1056,8 +1067,8 @@ async fn next_recovery_event(
     }
 }
 
-/// Start the recovery loop. `socket` is this daemon's socket; the child
-/// `rch` is pointed at it so it never reconciles against another daemon.
+/// Start the recovery loop. `socket` selects this daemon's leases and is
+/// passed to the child for legacy journals without recorded ownership.
 pub(crate) fn start(
     events: EventBus,
     socket: PathBuf,
@@ -1116,6 +1127,7 @@ pub(crate) fn start(
                     let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
                     let history = history.clone();
                     let rch = rch.clone();
+                    let scan_socket = socket.clone();
                     scan.start(move || {
                         // Executable lookup can block on the same filesystem
                         // as the journals. Keep it under the retained scan too.
@@ -1124,6 +1136,7 @@ pub(crate) fn start(
                         }
                         recoverable_candidates(
                             &default_job_lease_directory(),
+                            &scan_socket,
                             now,
                             |lease| {
                                 owner_presence(lease.wrapper_pid, lease.owner_identity().as_ref())
@@ -1343,6 +1356,7 @@ fn check_candidate(
 ) -> Result<(), String> {
     if let Some(candidate) = candidate {
         let unchanged = candidate.wrapper_id == wrapper_id
+            && before.daemon_socket_path == candidate.daemon_socket_path
             && match &candidate.case {
                 RecoveryCase::Admitted {
                     build_id,
@@ -1408,6 +1422,15 @@ async fn recover_in_with_policy(
     window.remaining()?;
     let before = read_lease_before(lease_dir, wrapper_id, window.deadline).await?;
     check_candidate(&before, wrapper_id, candidate)?;
+    if !before
+        .is_owned_by_daemon_socket(socket)
+        .map_err(|error| format!("cannot verify recovery daemon ownership: {error}"))?
+    {
+        return Err(format!(
+            "recovery lease belongs to another daemon; client at {} was not started",
+            socket.display(),
+        ));
+    }
     let pre_admission = candidate
         .is_some_and(|candidate| matches!(candidate.case, RecoveryCase::PreAdmission { .. }));
     if pre_admission && !matches!(policy, RecoveryClientPolicy::Local) {
@@ -2195,6 +2218,7 @@ mod tests {
     ) -> Vec<String> {
         recoverable_candidates(
             directory,
+            Path::new("/tmp/test.sock"),
             now,
             |lease| {
                 if lease.wrapper_pid == 0 {
@@ -2217,6 +2241,7 @@ mod tests {
     fn candidate(id: &str, worker: &str) -> RecoveryCandidate {
         RecoveryCandidate {
             wrapper_id: id.to_owned(),
+            daemon_socket_path: None,
             case: RecoveryCase::Admitted {
                 build_id: 7,
                 worker_id: worker.to_owned(),
@@ -2695,8 +2720,13 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let endpoint = recovery_worker("changed-inventory-readiness");
         let (owned, _) = retired_recovery_fixture(directory.path(), &endpoint);
-        let mut observed =
-            recoverable_candidates(directory.path(), 2, |_| OwnerPresence::Absent, None);
+        let mut observed = recoverable_candidates(
+            directory.path(),
+            Path::new("/tmp/test.sock"),
+            2,
+            |_| OwnerPresence::Absent,
+            None,
+        );
         assert_eq!(observed.len(), 1);
         let selected = observed.pop().unwrap();
         assert!(matches!(selected.readiness, RecoveryReadiness::Local));
@@ -3307,6 +3337,7 @@ mod tests {
             }
             let candidates = recoverable_candidates(
                 directory.path(),
+                Path::new("/tmp/test.sock"),
                 3_600_001,
                 |_| OwnerPresence::Absent,
                 None,
@@ -3603,6 +3634,7 @@ mod tests {
         let scan = || {
             recoverable_candidates(
                 directory.path(),
+                Path::new("/tmp/test.sock"),
                 now_ms,
                 |lease| owner_presence(lease.wrapper_pid, lease.owner_identity().as_ref()),
                 None,
@@ -5078,6 +5110,7 @@ mod tests {
         persist_recovery_fixture(directory, &lease);
         let selected = recoverable_candidates(
             directory,
+            Path::new("/tmp/test.sock"),
             now,
             |lease| owner_presence(lease.wrapper_pid, lease.owner_identity().as_ref()),
             None,
@@ -5150,10 +5183,24 @@ mod tests {
             originals.push((path, bytes));
         }
         for presence in [OwnerPresence::Live, OwnerPresence::Unknown] {
-            assert!(recoverable_candidates(directory.path(), now, |_| presence, None).is_empty());
+            assert!(
+                recoverable_candidates(
+                    directory.path(),
+                    Path::new("/tmp/test.sock"),
+                    now,
+                    |_| presence,
+                    None,
+                )
+                .is_empty()
+            );
         }
-        let selected =
-            recoverable_candidates(directory.path(), now, |_| OwnerPresence::Absent, None);
+        let selected = recoverable_candidates(
+            directory.path(),
+            Path::new("/tmp/test.sock"),
+            now,
+            |_| OwnerPresence::Absent,
+            None,
+        );
         assert!(selected.iter().all(|candidate| {
             matches!(candidate.case, RecoveryCase::PreAdmission { .. })
                 && matches!(candidate.readiness, RecoveryReadiness::Local)
@@ -5344,7 +5391,13 @@ mod tests {
             );
             persist_recovery_fixture(directory.path(), &owned);
         }
-        let all = recoverable_candidates(directory.path(), now, |_| OwnerPresence::Absent, None);
+        let all = recoverable_candidates(
+            directory.path(),
+            Path::new("/tmp/test.sock"),
+            now,
+            |_| OwnerPresence::Absent,
+            None,
+        );
         assert_eq!(all.len(), 8);
         assert!(all[..6].iter().all(|job| job.worker_id().is_none()));
         let admitted_ids: Vec<_> = all[6..].iter().map(|job| job.wrapper_id.clone()).collect();
@@ -5448,8 +5501,14 @@ mod tests {
         ));
         persist_recovery_fixture(directory.path(), &settled);
         assert!(
-            recoverable_candidates(directory.path(), now, |_| OwnerPresence::Absent, None)
-                .is_empty()
+            recoverable_candidates(
+                directory.path(),
+                Path::new("/tmp/test.sock"),
+                now,
+                |_| OwnerPresence::Absent,
+                None,
+            )
+            .is_empty()
         );
         assert_eq!(
             read_lease(directory.path(), &before.identity.local_wrapper_id).unwrap(),
@@ -5562,10 +5621,24 @@ mod tests {
             )
             .unwrap();
             for presence in [OwnerPresence::Live, OwnerPresence::Unknown] {
-                assert!(recoverable_candidates(dir.path(), now, |_| presence, None).is_empty());
+                assert!(
+                    recoverable_candidates(
+                        dir.path(),
+                        Path::new("/tmp/test.sock"),
+                        now,
+                        |_| presence,
+                        None,
+                    )
+                    .is_empty()
+                );
             }
-            let recovered =
-                recoverable_candidates(dir.path(), now, |_| OwnerPresence::Absent, None);
+            let recovered = recoverable_candidates(
+                dir.path(),
+                Path::new("/tmp/test.sock"),
+                now,
+                |_| OwnerPresence::Absent,
+                None,
+            );
             assert_eq!(recovered.len(), 1);
             assert_eq!(recovered[0].wrapper_id, candidate.identity.local_wrapper_id);
         }
@@ -5611,6 +5684,7 @@ mod tests {
         let scan = || {
             recoverable_candidates(
                 directory.path(),
+                Path::new("/tmp/test.sock"),
                 now,
                 |lease| owner_presence(lease.wrapper_pid, lease.owner_identity().as_ref()),
                 None,
@@ -5680,6 +5754,7 @@ mod tests {
         }
         let candidates = recoverable_candidates(
             directory.path(),
+            Path::new("/tmp/test.sock"),
             now,
             |lease| owner_presence(lease.wrapper_pid, lease.owner_identity().as_ref()),
             None,
@@ -5722,6 +5797,202 @@ mod tests {
         after.exit_code = Some(exit);
         after.acknowledge_terminal(before.heartbeat_unix_ms + 1);
         after
+    }
+
+    #[test]
+    fn recovery_scan_keeps_each_daemons_jobs_in_its_own_queue() {
+        let directory = tempfile::tempdir().unwrap();
+        let owner_socket = directory.path().join("owner.sock");
+        let other_socket = directory.path().join("other.sock");
+        let now = 100 * 60 * 60 * 1000;
+        let stale = now - DAEMON_ABSENCE_MIN_AGE_MS - 1;
+        let history = BuildHistory::new(32);
+        let mut owned_ids = Vec::new();
+        let mut foreign_ids = Vec::new();
+        let mut legacy_ids = Vec::new();
+        let mut originals = Vec::new();
+        for kind in [
+            "pre_admission",
+            "source",
+            "handoff",
+            "abandoned",
+            "completed",
+        ] {
+            for owner in ["owned", "foreign", "legacy", "invalid", "missing"] {
+                let mut lease = match kind {
+                    "pre_admission" => pre_admission_lease(stale, 11),
+                    "source" => lease(
+                        now,
+                        11,
+                        serde_json::json!({"source_roots":["/owned"], "retired":false}),
+                    ),
+                    "handoff" => handoff_lease(now, 11, 0),
+                    "abandoned" | "completed" => {
+                        let mut lease = lease(stale, 11, serde_json::Value::Null);
+                        lease.recovery = None;
+                        lease
+                    }
+                    _ => unreachable!(),
+                };
+                lease.schema_version = rch_common::job_identity::DURABLE_JOB_LEASE_SCHEMA_VERSION;
+                lease.daemon_socket_path = match owner {
+                    "owned" => Some(owner_socket.clone()),
+                    "foreign" => Some(other_socket.clone()),
+                    "legacy" => {
+                        lease.schema_version = 1;
+                        None
+                    }
+                    "invalid" => Some(PathBuf::from("relative-owner.sock")),
+                    "missing" => None,
+                    _ => unreachable!(),
+                };
+                if kind == "completed" {
+                    let build = history.start_active_build_with_wrapper(
+                        "completed-project".into(),
+                        "worker1".into(),
+                        "cargo test".into(),
+                        lease.wrapper_pid,
+                        Some(lease.identity.local_wrapper_id.clone()),
+                        1,
+                        rch_common::BuildLocation::Remote,
+                    );
+                    lease.admit(build.id, "worker1".into(), now);
+                    history
+                        .finish_active_build(build.id, 0, None, None, None)
+                        .unwrap();
+                }
+                let id = lease.identity.local_wrapper_id.clone();
+                match owner {
+                    "owned" => owned_ids.push(id),
+                    "foreign" => foreign_ids.push(id),
+                    "legacy" => legacy_ids.push(id),
+                    _ => {}
+                }
+                persist_recovery_fixture(directory.path(), &lease);
+                originals.push(lease);
+            }
+        }
+        for (socket, expected_owners) in
+            [(&owner_socket, &owned_ids), (&other_socket, &foreign_ids)]
+        {
+            let mut expected = expected_owners.to_vec();
+            expected.extend(legacy_ids.clone());
+            expected.sort();
+            let mut selected: Vec<_> = recoverable_candidates(
+                directory.path(),
+                socket,
+                now,
+                |_| OwnerPresence::Absent,
+                Some(&history),
+            )
+            .into_iter()
+            .map(|candidate| candidate.wrapper_id)
+            .collect();
+            selected.sort();
+            assert_eq!(selected, expected);
+        }
+        for original in originals {
+            assert_eq!(
+                std::fs::read(
+                    directory
+                        .path()
+                        .join(format!("{}.json", original.identity.local_wrapper_id))
+                )
+                .unwrap(),
+                serde_json::to_vec(&original).unwrap(),
+                "scanning another daemon's lease must not settle or rewrite it"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_revalidates_the_recorded_daemon_before_admission_and_launch() {
+        let directory = tempfile::tempdir().unwrap();
+        let owner_socket = directory.path().join("owner.sock");
+        let other_socket = directory.path().join("other.sock");
+        let mut owned = handoff_lease(1, 11, 0);
+        owned.schema_version = rch_common::job_identity::DURABLE_JOB_LEASE_SCHEMA_VERSION;
+        owned.daemon_socket_path = Some(owner_socket.clone());
+        persist_recovery_fixture(directory.path(), &owned);
+        let selected = recoverable_candidates(
+            directory.path(),
+            &owner_socket,
+            2,
+            |_| OwnerPresence::Absent,
+            None,
+        )
+        .pop()
+        .expect("the admitting daemon must select its own handoff");
+        let store = Mutex::new(AdminDisableStore::with_path(directory.path().join("admin")));
+        let pool = WorkerPool::new();
+        for (new_owner, schema_version) in [
+            (Some(other_socket.clone()), owned.schema_version),
+            (None, owned.schema_version),
+            (None, 1),
+        ] {
+            let mut changed = owned.clone();
+            let expected = if new_owner.is_some() || schema_version == 1 {
+                "admission changed after scanning"
+            } else {
+                "recovery journal schema or filename identity is invalid"
+            };
+            changed.schema_version = schema_version;
+            changed.daemon_socket_path = new_owner;
+            persist_recovery_fixture(directory.path(), &changed);
+            let error = recover_before(
+                &directory.path().join("client-that-must-not-start"),
+                &owner_socket,
+                directory.path(),
+                &selected,
+                &store,
+                &pool,
+                test_recovery_window(),
+            )
+            .await
+            .unwrap_err();
+            assert!(error.contains(expected), "{error}");
+            assert_eq!(
+                std::fs::read(
+                    directory
+                        .path()
+                        .join(format!("{}.json", selected.wrapper_id))
+                )
+                .unwrap(),
+                serde_json::to_vec(&changed).unwrap(),
+            );
+        }
+        persist_recovery_fixture(directory.path(), &owned);
+        let error = recover_in(
+            &directory.path().join("client-that-must-not-start"),
+            &other_socket,
+            directory.path(),
+            &selected.wrapper_id,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("belongs to another daemon"), "{error}");
+        assert_eq!(
+            read_lease(directory.path(), &selected.wrapper_id).unwrap(),
+            owned,
+        );
+    }
+
+    #[test]
+    fn recovery_completion_must_preserve_the_admitting_daemon() {
+        let mut before = handoff_lease(1, 11, 0);
+        before.schema_version = rch_common::job_identity::DURABLE_JOB_LEASE_SCHEMA_VERSION;
+        before.daemon_socket_path = Some(PathBuf::from("/tmp/owner.sock"));
+        let completed = completed_lease(&before, 0, 0);
+        verify_recovery_completion(&before, &completed).unwrap();
+        for owner in [None, Some(PathBuf::from("/tmp/other.sock"))] {
+            let mut changed = completed.clone();
+            changed.daemon_socket_path = owner;
+            assert!(verify_recovery_completion(&before, &changed).is_err());
+        }
+        let mut downgraded = completed;
+        downgraded.schema_version = 1;
+        assert!(verify_recovery_completion(&before, &downgraded).is_err());
     }
 
     fn source_sync_handoff(uploads_complete: bool) -> DurableJobLease {
@@ -5915,7 +6186,13 @@ mod tests {
         expected.sort();
         expected.push(fresh.identity.local_wrapper_id.clone());
         for _restart in 0..2 {
-            let candidates = recoverable_candidates(dir.path(), now, presence, None);
+            let candidates = recoverable_candidates(
+                dir.path(),
+                Path::new("/tmp/test.sock"),
+                now,
+                presence,
+                None,
+            );
             assert_eq!(
                 candidates
                     .iter()
@@ -5978,10 +6255,16 @@ mod tests {
         expected.sort();
         for _restart in 0..2 {
             assert_eq!(
-                recoverable_candidates(directory.path(), now, |_| OwnerPresence::Absent, None)
-                    .into_iter()
-                    .map(|candidate| candidate.wrapper_id)
-                    .collect::<Vec<_>>(),
+                recoverable_candidates(
+                    directory.path(),
+                    Path::new("/tmp/test.sock"),
+                    now,
+                    |_| OwnerPresence::Absent,
+                    None,
+                )
+                .into_iter()
+                .map(|candidate| candidate.wrapper_id)
+                .collect::<Vec<_>>(),
                 expected,
             );
             for (path, bytes) in &journals {
@@ -6323,7 +6606,8 @@ mod tests {
         ));
         let _listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
         let mut unknown_schema = handoff_lease(0, 11, 102);
-        unknown_schema.schema_version = 2;
+        unknown_schema.schema_version =
+            rch_common::job_identity::DURABLE_JOB_LEASE_SCHEMA_VERSION + 1;
         std::fs::write(
             dir.path()
                 .join(format!("{}.json", unknown_schema.identity.local_wrapper_id)),
@@ -6461,13 +6745,20 @@ mod tests {
         ] {
             for presence in [OwnerPresence::Live, OwnerPresence::Unknown] {
                 assert!(
-                    recoverable_candidates(directory.path(), now, |_| presence, Some(&history))
-                        .is_empty(),
+                    recoverable_candidates(
+                        directory.path(),
+                        Path::new("/tmp/test.sock"),
+                        now,
+                        |_| presence,
+                        Some(&history),
+                    )
+                    .is_empty(),
                     "terminal history cannot take a live or unverified owner's journal"
                 );
             }
             let candidates = recoverable_candidates(
                 directory.path(),
+                Path::new("/tmp/test.sock"),
                 now,
                 |_| OwnerPresence::Absent,
                 Some(&history),
@@ -6532,7 +6823,10 @@ mod tests {
                 "exit" => changed.exit_code = Some(0),
                 "recipe" => changed.recovery = Some(serde_json::json!({"retired": true})),
                 "acknowledged" => changed.acknowledge_terminal(2),
-                "schema" => changed.schema_version = 2,
+                "schema" => {
+                    changed.schema_version =
+                        rch_common::job_identity::DURABLE_JOB_LEASE_SCHEMA_VERSION + 1;
+                }
                 "heartbeat" => changed.heartbeat_unix_ms = 0,
                 "queued" => changed.state = rch_common::job_identity::JobLifecycleState::Queued,
                 "never_admitted" => changed.identity.remote_build_id = None,

@@ -822,7 +822,22 @@ rch jobs                                      # list durable local job leases
 rch jobs attach <wrapper-id> --timeout-secs 300 # observe the original job
 rch jobs cancel <wrapper-id>                   # cancel the identity-matched job
 rch jobs recover <wrapper-id> --timeout-secs 300
+rch jobs forget <wrapper-id>                   # retire an eligible phantom build
 ```
+
+New job leases record the canonical socket of the daemon that receives their
+admission. `attach`, `cancel`, `recover`, and `forget` use that recorded daemon
+even when the current shell's `RCH_SOCKET_PATH` names another one. If the
+recorded endpoint is unavailable, the job remains unresolved; another daemon's
+missing history cannot settle it. `rch jobs --json` exposes the address as
+`lease.daemon_socket_path`. Each daemon's background recovery and history
+maintenance leave other daemons' leases alone.
+
+`jobs forget` still accepts a numeric build ID when it identifies a single
+lease. If several wrappers share that ID, use the wrapper ID to select the
+owning daemon. With no matching lease, the numeric ID addresses the configured
+daemon. Older leases without recorded ownership retain the configured-daemon
+behavior; set `RCH_SOCKET_PATH` to their original daemon when recovering them.
 
 To inspect and reclaim old terminal history locally, including while the daemon
 is stopped:

@@ -28,8 +28,8 @@ pub enum JobsAction {
     /// answer the build must have been silent for 24h. Releases its slots
     /// and keeps a terminal record (exit 130, reason phantom_build_forgotten)
     Forget {
-        /// Daemon build id, as listed by `rch --json queue`
-        build_id: u64,
+        /// Wrapper id, or an unambiguous daemon build id from `rch --json queue`
+        job_id: String,
     },
     /// Preview reclaimable terminal job history; pass --apply to remove it
     Prune {
@@ -269,16 +269,91 @@ pub(crate) fn process_matches(lease: &DurableJobLease) -> bool {
     owner_presence(lease) == OwnerPresence::Live
 }
 
+/// The daemon's scan is only an observation. Its child reloads the journal
+/// later and must refuse a different owner even though a manual command may
+/// follow the recorded socket instead of the caller's configuration.
+#[cfg(unix)]
+fn validate_automatic_recovery_owner(lease: &DurableJobLease) -> Result<()> {
+    if AUTOMATIC_RECOVERY_SSH.try_with(|_| ()).is_ok() {
+        let socket = super::helpers::configured_socket_path()?;
+        anyhow::ensure!(
+            lease.is_owned_by_daemon_socket(std::path::Path::new(&socket))?,
+            "job {} belongs to another daemon at {}; automatic recovery from {} refused; journal retained",
+            lease.identity.local_wrapper_id,
+            lease.daemon_socket_path.as_ref().map_or_else(
+                || "<unrecorded>".to_owned(),
+                |path| path.display().to_string(),
+            ),
+            socket,
+        );
+    }
+    Ok(())
+}
+
+/// A recorded endpoint is ownership evidence. Never substitute the caller's
+/// current daemon when that endpoint is invalid or unavailable. Only journals
+/// written before daemon ownership was recorded use the configured endpoint.
+#[cfg(unix)]
+pub(crate) fn job_daemon_socket(lease: &DurableJobLease) -> Result<std::path::PathBuf> {
+    anyhow::ensure!(
+        lease.has_supported_schema(),
+        "job {} has an unsupported lease schema or invalid daemon ownership; journal retained",
+        lease.identity.local_wrapper_id,
+    );
+    validate_automatic_recovery_owner(lease)?;
+    if let Some(socket_path) = &lease.daemon_socket_path {
+        anyhow::ensure!(
+            socket_path.is_absolute(),
+            "job {} has an invalid daemon socket path {:?}; ownership remains unresolved",
+            lease.identity.local_wrapper_id,
+            socket_path,
+        );
+        return Ok(socket_path.clone());
+    }
+    anyhow::ensure!(
+        lease.schema_version == 1,
+        "job {} has no recorded daemon owner; ownership remains unresolved",
+        lease.identity.local_wrapper_id,
+    );
+    Ok(super::helpers::configured_socket_path()?.into())
+}
+
+#[cfg(unix)]
+async fn send_job_daemon_command(
+    lease: &DurableJobLease,
+    command: &str,
+    cancellation_deadline: Option<Instant>,
+) -> Result<String> {
+    let socket_path = job_daemon_socket(lease)?;
+    super::helpers::send_daemon_command_to_socket_with_cancellation_deadline(
+        &socket_path,
+        command,
+        cancellation_deadline.map(tokio::time::Instant::from_std),
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "could not contact the daemon at {} for job {}; ownership remains unresolved",
+            socket_path.display(),
+            lease.identity.local_wrapper_id,
+        )
+    })
+}
+
 #[cfg(unix)]
 pub(crate) async fn query(lease: &DurableJobLease) -> Result<Value> {
     let id = lease
         .identity
         .remote_build_id
         .context("job was never admitted; no remote execution to attach")?;
-    let response = super::send_daemon_command(&format!(
-        "GET /builds/{id}?local_wrapper_id={}\n",
-        lease.identity.local_wrapper_id
-    ))
+    let response = send_job_daemon_command(
+        lease,
+        &format!(
+            "GET /builds/{id}?local_wrapper_id={}\n",
+            lease.identity.local_wrapper_id
+        ),
+        None,
+    )
     .await?;
     parse_job_status(lease, &response)
 }
@@ -383,9 +458,10 @@ fn cancellation_unconfirmed_error(
         "After the original wrapper stops, run `rch jobs recover {}` to reconcile the same job without replay",
         lease.identity.local_wrapper_id
     );
-    let forget = lease.identity.remote_build_id.map(|id| {
+    let forget = lease.identity.remote_build_id.map(|_| {
         format!(
-            "If the wrapper is gone and the worker can never answer, `rch jobs forget {id}` retires the build (after 24h of silence without a worker answer)"
+            "If the wrapper is gone and the worker can never answer, `rch jobs forget {}` retires the build (after 24h of silence without a worker answer)",
+            lease.identity.local_wrapper_id
         )
     });
     let mut api = rch_common::ApiError::from_code(rch_common::ErrorCode::CancelCleanupFailed)
@@ -467,6 +543,8 @@ fn same_unfinished_owner_without_recovery(
     latest: &DurableJobLease,
 ) -> bool {
     observed.identity == latest.identity
+        && observed.schema_version == latest.schema_version
+        && observed.daemon_socket_path == latest.daemon_socket_path
         && observed.worker_id == latest.worker_id
         && observed.wrapper_pid == latest.wrapper_pid
         && observed.process_start_ticks == latest.process_start_ticks
@@ -486,7 +564,7 @@ fn abandoned_preparation_can_be_cancelled(lease: &DurableJobLease, status: &Valu
     use rch_common::process_identity::ProcessIdentity;
 
     if status["status"] != "active"
-        || lease.schema_version != 1
+        || !lease.has_supported_schema()
         || lease.state != JobLifecycleState::Running
         || lease.phase != "sync_up"
         || lease.terminal_acknowledged
@@ -760,8 +838,31 @@ fn read_job_listing(directory: &std::path::Path) -> Result<Value> {
 
 /// The daemon decides; this only reports. Exit 1 unless the build was forgotten.
 #[cfg(unix)]
-async fn forget_build(build_id: u64, ctx: &OutputContext) -> Result<()> {
-    let response = super::send_daemon_command(&format!("POST /builds/{build_id}/forget\n")).await?;
+async fn forget_build(job_id: &str, ctx: &OutputContext) -> Result<()> {
+    let (build_id, lease) = resolve_forget_job(job_id)?;
+    let response = if let Some(lease) = lease {
+        // Older daemons ignore the optional POST identity fence. Validate the
+        // exact wrapper/build/worker first even during a rolling upgrade.
+        let status = query(&lease).await?;
+        anyhow::ensure!(
+            status["status"] == "active",
+            "daemon has no active matching build {build_id} for {}; nothing was forgotten",
+            lease.identity.local_wrapper_id,
+        );
+        send_job_daemon_command(
+            &lease,
+            &format!(
+                "POST /builds/{build_id}/forget?local_wrapper_id={}\n",
+                lease.identity.local_wrapper_id
+            ),
+            None,
+        )
+        .await?
+    } else {
+        // A daemon can still have a phantom build after its client journal
+        // disappeared. In that case the numeric id remains daemon-scoped.
+        super::send_daemon_command(&format!("POST /builds/{build_id}/forget\n")).await?
+    };
     let payload = parse_forget_response(&response)?;
     emit(ctx, "jobs forget", &payload)?;
     if payload["status"] != "forgotten" {
@@ -775,6 +876,67 @@ async fn forget_build(build_id: u64, ctx: &OutputContext) -> Result<()> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+/// Build ids are allocated independently by each daemon. A shared lease
+/// directory must never make a numeric selector silently choose one owner.
+#[cfg(unix)]
+fn resolve_forget_job(job_id: &str) -> Result<(u64, Option<DurableJobLease>)> {
+    use crate::hook::DurableLeaseWriter;
+
+    if let Ok(build_id) = job_id.parse::<u64>() {
+        anyhow::ensure!(build_id > 0, "a daemon build id must be greater than zero");
+        let listing = read_job_listing(&default_job_lease_directory())?;
+        anyhow::ensure!(
+            listing["complete"] == true,
+            "job listing is incomplete; use the exact wrapper id with jobs forget to select its daemon safely"
+        );
+        let mut matching = Vec::new();
+        for job in listing["jobs"].as_array().context("invalid job listing")? {
+            if job["lease"]["identity"]["remote_build_id"].as_u64() == Some(build_id) {
+                matching.push(serde_json::from_value::<DurableJobLease>(
+                    job["lease"].clone(),
+                )?);
+            }
+        }
+        if matching.len() > 1 {
+            let owners = matching
+                .iter()
+                .map(|lease| {
+                    format!(
+                        "{} ({})",
+                        lease.identity.local_wrapper_id,
+                        lease.daemon_socket_path.as_ref().map_or_else(
+                            || "configured daemon for legacy lease".to_owned(),
+                            |path| path.display().to_string(),
+                        ),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            anyhow::bail!(
+                "build id {build_id} is ambiguous across job leases: {owners}; use `rch jobs forget <wrapper-id>`; nothing was forgotten"
+            );
+        }
+        let Some(observed) = matching.pop() else {
+            return Ok((build_id, None));
+        };
+        let latest = DurableLeaseWriter::load(&observed.identity.local_wrapper_id)?.snapshot();
+        anyhow::ensure!(
+            observed.identity == latest.identity
+                && observed.daemon_socket_path == latest.daemon_socket_path
+                && observed.worker_id == latest.worker_id,
+            "job ownership changed while resolving build {build_id}; retry with its wrapper id; nothing was forgotten"
+        );
+        return Ok((build_id, Some(latest)));
+    }
+    let lease = DurableLeaseWriter::load(job_id)?.snapshot();
+    let build_id = lease
+        .identity
+        .remote_build_id
+        .filter(|id| *id > 0)
+        .context("job was never admitted; no daemon build to forget")?;
+    Ok((build_id, Some(lease)))
 }
 
 #[cfg(unix)]
@@ -854,7 +1016,7 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
     };
     let (wrapper_id, recover, cancel, timeout, cargo_json, local_only, pre_admission) = match action
     {
-        JobsAction::Forget { build_id } => return forget_build(build_id, ctx).await,
+        JobsAction::Forget { job_id } => return forget_build(&job_id, ctx).await,
         JobsAction::Prune { older_than, apply } => return prune_jobs(older_than, apply, ctx).await,
         JobsAction::Attach {
             wrapper_id,
@@ -928,6 +1090,7 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
     }
     if local_only {
         let writer = DurableLeaseWriter::load(&wrapper_id)?;
+        validate_automatic_recovery_owner(&writer.snapshot())?;
         if writer.snapshot().recovery.is_some() {
             let (code, recovered_writer) = within_job_deadline(
                 deadline,
@@ -953,6 +1116,7 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
             "Cargo JSON recovery conflicts with machine envelopes"
         );
         let writer = DurableLeaseWriter::load(&wrapper_id)?;
+        validate_automatic_recovery_owner(&writer.snapshot())?;
         let (code, stdout, stderr) = within_job_deadline(
             deadline,
             "Cargo JSON recovery (use the retained journal for same-id retry)",
@@ -988,6 +1152,7 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
     loop {
         let writer = DurableLeaseWriter::load(&wrapper_id)?;
         let lease = writer.snapshot();
+        validate_automatic_recovery_owner(&lease)?;
         if local_only {
             anyhow::ensure!(
                 lease.recovery.is_none()
@@ -1080,9 +1245,10 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
             // Admission may win after this snapshot. The daemon serializes the
             // decision with registration and cancels that exact active build.
             let response = within_job_deadline(deadline, "queued cancellation", async {
-                super::helpers::send_daemon_cancellation(
+                send_job_daemon_command(
+                    &lease,
                     &format!("POST /jobs/{wrapper_id}/cancel\n"),
-                    deadline,
+                    Some(deadline),
                 )
                 .await
                 .map_err(|error| cancellation_unconfirmed_error(&lease, error))
@@ -1091,6 +1257,22 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
             let mut reply = parse_cancellation_response(&lease, &response)?;
             validate_queued_cancellation(&wrapper_id, &reply)
                 .map_err(|error| cancellation_unconfirmed_error(&lease, error))?;
+            // Before dispatch, self-healing can move this wrapper to another
+            // daemon. An old daemon's acknowledgement says nothing about that
+            // new admission, even when the original journal gate is still held.
+            let latest = DurableLeaseWriter::load(&wrapper_id)
+                .map_err(|error| cancellation_unconfirmed_error(&lease, error))?
+                .snapshot();
+            if latest.daemon_socket_path != lease.daemon_socket_path
+                || latest.schema_version != lease.schema_version
+            {
+                return Err(cancellation_unconfirmed_error(
+                    &lease,
+                    anyhow::anyhow!(
+                        "job daemon ownership changed during cancellation; retry the same wrapper against its recorded owner; no wrapper stop requested"
+                    ),
+                ));
+            }
             if reply["status"] == "cancelled_before_start" {
                 // Daemon cancellation already succeeded. A live wrapper owns
                 // its journal and acknowledges the selection response itself.
@@ -1158,9 +1340,10 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
                 ));
             }
             let response = within_job_deadline(deadline, "admitted cancellation", async {
-                super::helpers::send_daemon_cancellation(
+                send_job_daemon_command(
+                    &lease,
                     &format!("POST /builds/{id}/cancel?local_wrapper_id={wrapper_id}\n"),
-                    deadline,
+                    Some(deadline),
                 )
                 .await
                 .map_err(|error| cancellation_unconfirmed_error(&lease, error))
@@ -1213,9 +1396,10 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
                 .context("preparation recovery requires an admitted build")?;
             let response =
                 within_job_deadline(deadline, "abandoned preparation cancellation", async {
-                    super::helpers::send_daemon_cancellation(
+                    send_job_daemon_command(
+                        &latest,
                         &format!("POST /builds/{id}/cancel?local_wrapper_id={wrapper_id}\n"),
-                        deadline,
+                        Some(deadline),
                     )
                     .await
                     .map_err(|error| cancellation_unconfirmed_error(&latest, error))
@@ -1357,6 +1541,7 @@ async fn settle_pre_admission_locally(
     use rch_common::job_identity::pre_admission_settlement_candidate;
 
     let observed = writer.snapshot();
+    validate_automatic_recovery_owner(&observed)?;
     anyhow::ensure!(
         pre_admission_settlement_candidate(&observed, crate::hook::unix_ms_now())
             && owner_presence(&observed) == OwnerPresence::Absent,
@@ -2047,7 +2232,8 @@ mod tests {
             previous.admit(41, "previous-worker".into(), 1);
             previous.recovery = Some(json!({"retired": true, "returned": 137}));
             if change == "schema" {
-                previous.schema_version = 2;
+                previous.schema_version =
+                    rch_common::job_identity::DURABLE_JOB_LEASE_SCHEMA_VERSION + 1;
             }
             let bytes = if change == "corrupt" {
                 b"{\"identity\":".to_vec()
@@ -2908,7 +3094,10 @@ mod tests {
                 "result" => changed.exit_code = Some(0),
                 "terminal" => changed.acknowledge_terminal(2),
                 "recovery" => changed.recovery = Some(json!({})),
-                "schema" => changed.schema_version += 1,
+                "schema" => {
+                    changed.schema_version =
+                        rch_common::job_identity::DURABLE_JOB_LEASE_SCHEMA_VERSION + 1;
+                }
                 _ => unreachable!(),
             }
             assert!(
@@ -3686,6 +3875,17 @@ mod tests {
         latest.process_birth = rch_common::process_identity::ProcessIdentity::from_record(
             "3f1c2a9e-5b7d-4e2a-9c1f-0a1b2c3d4e5f:darwin:1791280000:123456",
         );
+        assert!(!same_unfinished_owner_without_recovery(&observed, &latest));
+        latest = observed.clone();
+        latest.daemon_socket_path = Some("/other/daemon.sock".into());
+        assert!(!same_unfinished_owner_without_recovery(&observed, &latest));
+        let mut owned = observed.clone();
+        owned.daemon_socket_path = Some("/original/daemon.sock".into());
+        assert!(!same_unfinished_owner_without_recovery(&owned, &latest));
+        latest.daemon_socket_path = None;
+        assert!(!same_unfinished_owner_without_recovery(&owned, &latest));
+        latest = observed.clone();
+        latest.schema_version += 1;
         assert!(!same_unfinished_owner_without_recovery(&observed, &latest));
     }
 

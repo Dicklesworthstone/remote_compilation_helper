@@ -268,9 +268,10 @@ pub(super) fn validate_publication_rebind(
 
 fn validate_same_owner(observed: &DurableJobLease, latest: &DurableJobLease) -> anyhow::Result<()> {
     anyhow::ensure!(
-        observed.schema_version == 1
-            && latest.schema_version == 1
+        observed.has_supported_schema()
+            && latest.schema_version == observed.schema_version
             && observed.identity == latest.identity
+            && observed.daemon_socket_path == latest.daemon_socket_path
             && observed.worker_id == latest.worker_id
             && observed.wrapper_pid == latest.wrapper_pid
             && observed.process_start_ticks == latest.process_start_ticks
@@ -1313,6 +1314,25 @@ mod tests {
         let disk: DurableJobLease =
             serde_json::from_slice(&std::fs::read(&writer.path).unwrap()).unwrap();
         assert_eq!(disk.phase, "final-owner-update");
+    }
+
+    #[tokio::test]
+    async fn changed_daemon_owner_cannot_rebind_recovery() {
+        let (root, writer) = retained_namespace_fixture();
+        let original = writer.snapshot();
+        let mut replacement = original.clone();
+        replacement.daemon_socket_path = Some(root.join("another-daemon.sock"));
+        let replacement_bytes = serde_json::to_vec(&replacement).unwrap();
+        std::fs::write(&writer.path, &replacement_bytes).unwrap();
+        assert!(
+            claim_with(&writer, |_| async {
+                panic!("a different daemon owner must fail before process inspection")
+            })
+            .await
+            .is_err()
+        );
+        assert_eq!(writer.snapshot(), original);
+        assert_eq!(std::fs::read(&writer.path).unwrap(), replacement_bytes);
     }
 
     #[tokio::test]

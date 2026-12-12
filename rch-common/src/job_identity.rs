@@ -20,7 +20,7 @@
 //! recovery commands reconcile the same identity without replaying a command.
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 /// Locally-generated wrapper id, minted by `rch exec` before any daemon
@@ -38,6 +38,37 @@ pub const LOCAL_WRAPPER_ID_PREFIX: &str = "rchw-";
 /// Payload receipts have their own independent bound. Oversized documents
 /// remain evidence; rejecting them must not imply an absent or terminal job.
 pub const MAX_JOB_LEASE_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Version 2 binds a lease to the daemon socket that received its admission.
+/// Older readers reject this version rather than recover it through their own
+/// configured daemon. Current readers continue to accept unbound v1 journals.
+pub const DURABLE_JOB_LEASE_SCHEMA_VERSION: u32 = 2;
+
+/// Resolve a daemon endpoint before recording or comparing lease ownership.
+///
+/// Canonicalize the socket while it exists, including symlinks such as macOS's
+/// `/var`. If the daemon is down, canonicalize its nearest existing ancestor
+/// and retain the missing suffix. This keeps a recorded absolute endpoint
+/// usable after a restart and independent of a recovery caller's directory.
+pub fn normalize_daemon_socket_path(path: &Path) -> std::io::Result<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "daemon socket path is empty",
+        ));
+    }
+    let absolute = std::path::absolute(path)?;
+    match std::fs::canonicalize(&absolute) {
+        Ok(canonical) => Ok(canonical),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let Some((parent, name)) = absolute.parent().zip(absolute.file_name()) else {
+                return Err(error);
+            };
+            Ok(normalize_daemon_socket_path(parent)?.join(name))
+        }
+        Err(error) => Err(error),
+    }
+}
 
 /// Resolve the durable client-lease directory using RCH's shared state-home
 /// policy.  Both the hook and restart remediator use this function so they
@@ -287,7 +318,7 @@ pub mod journal {
         retention_ms: u64,
     ) -> bool {
         let wrapper = &lease.identity.local_wrapper_id;
-        lease.schema_version == 1
+        lease.has_supported_schema()
             && canonical_wrapper(wrapper)
             && path
                 .extension()
@@ -690,7 +721,7 @@ pub mod journal {
         let lease: DurableJobLease =
             serde_json::from_slice(&bytes).context("invalid retained journal")?;
         ensure!(
-            lease.schema_version == 1 && canonical_wrapper(&lease.identity.local_wrapper_id),
+            lease.has_supported_schema() && canonical_wrapper(&lease.identity.local_wrapper_id),
             "retained journal identity or schema is unsupported"
         );
         let digest = blake3::hash(&bytes).to_hex().to_string();
@@ -877,7 +908,7 @@ pub mod journal {
                 "released recovery custody cannot become a retained snapshot"
             );
             ensure!(
-                expected.schema_version == 1
+                expected.has_supported_schema()
                     && canonical_wrapper(&expected.identity.local_wrapper_id),
                 "cannot retain an unsupported journal identity or schema"
             );
@@ -2121,7 +2152,9 @@ pub mod journal {
                 let mut release = original.clone();
                 match change {
                     "version" => release.version = 2,
-                    "schema" => lease.schema_version = 2,
+                    "schema" => {
+                        lease.schema_version = super::super::DURABLE_JOB_LEASE_SCHEMA_VERSION + 1;
+                    }
                     "wrapper" => lease.identity.local_wrapper_id = "rchw-not-canonical".into(),
                     "state" => lease.state = super::super::JobLifecycleState::Running,
                     "ack" => lease.terminal_acknowledged = false,
@@ -2611,7 +2644,10 @@ pub mod journal {
                             super::super::JobIdentity::new_local().local_wrapper_id,
                         )
                     }
-                    "schema" => value["schema_version"] = 2.into(),
+                    "schema" => {
+                        value["schema_version"] =
+                            (super::super::DURABLE_JOB_LEASE_SCHEMA_VERSION + 1).into();
+                    }
                     "inner_identity" => {
                         value["identity"]["local_wrapper_id"] = "rchw-not-a-uuid".into()
                     }
@@ -2828,7 +2864,7 @@ impl JobLeaseCustodyRelease {
             .is_some_and(|suffix| Uuid::parse_str(suffix).is_ok_and(|id| id.to_string() == suffix));
         ensure!(
             self.version == 1
-                && lease.schema_version == 1
+                && lease.has_supported_schema()
                 && canonical_wrapper
                 && lease.state == JobLifecycleState::Finished
                 && lease.terminal_acknowledged
@@ -2922,6 +2958,11 @@ pub struct DurableJobLease {
     pub schema_version: u32,
     /// Stable local/remote correlation identity.
     pub identity: JobIdentity,
+    /// Absolute canonical socket used for admission. Absent only in legacy or
+    /// not-yet-bound leases; its presence overrides the recovering caller's
+    /// configuration. A daemon build ID is meaningful only at this endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_socket_path: Option<PathBuf>,
     /// PID of the wrapper process which owns this lease.
     pub wrapper_pid: u32,
     /// Linux `/proc/<pid>/stat` start tick, when available.
@@ -2964,8 +3005,9 @@ pub struct DurableJobLease {
 }
 
 impl DurableJobLease {
-    /// Create the pre-admission lease.  It stays nonterminal until the caller
-    /// has concrete daemon evidence for the final transition.
+    /// Create the unbound pre-admission lease. The writer upgrades it to version
+    /// 2 together with daemon ownership before dispatching any selection.
+    /// It stays nonterminal until the caller has concrete terminal evidence.
     #[must_use]
     #[allow(clippy::too_many_arguments)] // Lease evidence is intentionally explicit so callers cannot omit an identity component.
     pub fn new(
@@ -2981,6 +3023,7 @@ impl DurableJobLease {
         Self {
             schema_version: 1,
             identity,
+            daemon_socket_path: None,
             wrapper_pid,
             process_start_ticks,
             boot_id,
@@ -2997,6 +3040,39 @@ impl DurableJobLease {
             custody_release: None,
             exit_code: None,
         }
+    }
+
+    /// Supported durable formats, including the owner required by version 2.
+    /// Version 1 journals predate daemon ownership and may remain unbound.
+    #[must_use]
+    pub fn has_supported_schema(&self) -> bool {
+        self.schema_version == 1
+            || (self.schema_version == DURABLE_JOB_LEASE_SCHEMA_VERSION
+                && self
+                    .daemon_socket_path
+                    .as_ref()
+                    .is_some_and(|path| path.is_absolute()))
+    }
+
+    /// Whether this daemon may reconcile the lease. Unbound legacy journals
+    /// retain their previous behavior; malformed recorded owners never do.
+    pub fn is_owned_by_daemon_socket(&self, socket_path: &Path) -> std::io::Result<bool> {
+        if !self.has_supported_schema() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "job lease has an unsupported schema or no valid admitting daemon socket path",
+            ));
+        }
+        let Some(owner) = self.daemon_socket_path.as_deref() else {
+            return Ok(true);
+        };
+        if !owner.is_absolute() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "recorded daemon socket path is not absolute",
+            ));
+        }
+        Ok(normalize_daemon_socket_path(owner)? == normalize_daemon_socket_path(socket_path)?)
     }
 
     /// Prefer explicit native evidence. An invalid new field must never fall
@@ -3295,7 +3371,7 @@ pub fn pre_admission_settlement_candidate(lease: &DurableJobLease, now_unix_ms: 
         .local_wrapper_id
         .strip_prefix(LOCAL_WRAPPER_ID_PREFIX)
         .is_some_and(|suffix| Uuid::parse_str(suffix).is_ok_and(|id| id.to_string() == suffix));
-    lease.schema_version == 1
+    lease.has_supported_schema()
         && canonical_wrapper
         && lease.state == JobLifecycleState::Queued
         && matches!(
@@ -3343,7 +3419,7 @@ pub fn local_terminal_settlement_candidate(lease: &DurableJobLease) -> bool {
     let Some(recipe) = lease.recovery.as_ref() else {
         return false;
     };
-    if lease.schema_version != 1
+    if !lease.has_supported_schema()
         || !canonical_wrapper
         || !matches!(
             lease.state,
@@ -3521,7 +3597,7 @@ mod tests {
         ] {
             let mut lease = original.clone();
             match change {
-                "schema" => lease.schema_version = 2,
+                "schema" => lease.schema_version = DURABLE_JOB_LEASE_SCHEMA_VERSION + 1,
                 "wrapper" => lease.identity.local_wrapper_id = "../other-job".into(),
                 "noncanonical_wrapper" => {
                     lease.identity.local_wrapper_id =
@@ -3832,7 +3908,7 @@ mod tests {
         for change in ["schema", "wrapper", "build", "worker", "recipe", "state"] {
             let mut lease = local_settlement_lease(0);
             match change {
-                "schema" => lease.schema_version = 2,
+                "schema" => lease.schema_version = DURABLE_JOB_LEASE_SCHEMA_VERSION + 1,
                 "wrapper" => lease.identity.local_wrapper_id = "rchw-not-canonical".into(),
                 "build" => lease.identity.remote_build_id = None,
                 "worker" => lease.worker_id = None,
@@ -4342,6 +4418,113 @@ mod tests {
         let json = serde_json::to_string(&lease).expect("serialize");
         assert!(json.contains("command_fingerprint"));
         assert!(!json.contains("command\":"));
+    }
+
+    #[test]
+    fn daemon_ownership_roundtrips_and_v1_leases_remain_readable() {
+        let mut lease = DurableJobLease::new(
+            JobIdentity::new_local(),
+            42,
+            None,
+            None,
+            1,
+            false,
+            true,
+            "blake3:abc".to_string(),
+        );
+        assert_eq!(lease.schema_version, 1);
+        assert!(lease.has_supported_schema());
+        let legacy = serde_json::to_value(&lease).unwrap();
+        assert!(legacy.get("daemon_socket_path").is_none());
+        let legacy: DurableJobLease = serde_json::from_value(legacy).unwrap();
+        assert!(legacy.has_supported_schema());
+        assert!(legacy.daemon_socket_path.is_none());
+        assert!(
+            legacy
+                .is_owned_by_daemon_socket(Path::new("any.sock"))
+                .unwrap()
+        );
+
+        let owner = std::env::current_dir().unwrap().join("admitting.sock");
+        lease.schema_version = DURABLE_JOB_LEASE_SCHEMA_VERSION;
+        assert!(!lease.has_supported_schema());
+        assert!(lease.is_owned_by_daemon_socket(&owner).is_err());
+        lease.daemon_socket_path = Some(owner.clone());
+        assert!(lease.has_supported_schema());
+        lease.admit(42, "worker-a".into(), 2);
+        lease.heartbeat("execute", 3);
+        let json = serde_json::to_value(&lease).unwrap();
+        assert_eq!(json["daemon_socket_path"], owner.to_str().unwrap());
+        assert_eq!(
+            serde_json::from_value::<DurableJobLease>(json).unwrap(),
+            lease
+        );
+        lease.schema_version = DURABLE_JOB_LEASE_SCHEMA_VERSION + 1;
+        assert!(!lease.has_supported_schema());
+        assert!(lease.is_owned_by_daemon_socket(&owner).is_err());
+        lease.schema_version = DURABLE_JOB_LEASE_SCHEMA_VERSION;
+        lease.daemon_socket_path = Some(PathBuf::from("relative-owner.sock"));
+        assert!(!lease.has_supported_schema());
+        assert!(lease.is_owned_by_daemon_socket(&owner).is_err());
+        lease.daemon_socket_path = Some(PathBuf::new());
+        assert!(!lease.has_supported_schema());
+        assert!(lease.is_owned_by_daemon_socket(&owner).is_err());
+        assert!(normalize_daemon_socket_path(Path::new("")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_socket_ownership_handles_aliases_and_an_absent_socket() {
+        let root = crate::testing::short_socket_dir().keep();
+        let runtime = root.join("runtime");
+        std::fs::create_dir(&runtime).unwrap();
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&runtime, &alias).unwrap();
+        let owner = std::fs::canonicalize(&runtime).unwrap().join("owner.sock");
+        assert_eq!(
+            normalize_daemon_socket_path(&alias.join("owner.sock")).unwrap(),
+            owner
+        );
+        let _listener = std::os::unix::net::UnixListener::bind(&owner).unwrap();
+        assert_eq!(
+            normalize_daemon_socket_path(&alias.join("owner.sock")).unwrap(),
+            owner
+        );
+        let mut lease = DurableJobLease::new(
+            JobIdentity::new_local(),
+            42,
+            None,
+            None,
+            1,
+            false,
+            true,
+            "blake3:abc".into(),
+        );
+        lease.schema_version = DURABLE_JOB_LEASE_SCHEMA_VERSION;
+        lease.daemon_socket_path = Some(owner);
+        assert!(
+            lease
+                .is_owned_by_daemon_socket(&alias.join("owner.sock"))
+                .unwrap()
+        );
+        assert!(
+            !lease
+                .is_owned_by_daemon_socket(&runtime.join("other.sock"))
+                .unwrap()
+        );
+        assert_eq!(
+            normalize_daemon_socket_path(&alias.join("missing/next.sock")).unwrap(),
+            std::fs::canonicalize(&runtime)
+                .unwrap()
+                .join("missing/next.sock")
+        );
+        let relative = PathBuf::from(format!("./rch-{}.sock", uuid::Uuid::new_v4()));
+        assert_eq!(
+            normalize_daemon_socket_path(&relative).unwrap(),
+            std::fs::canonicalize(std::env::current_dir().unwrap())
+                .unwrap()
+                .join(relative.file_name().unwrap())
+        );
     }
 
     #[test]

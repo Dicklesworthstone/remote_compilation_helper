@@ -2349,7 +2349,7 @@ impl DurableLeaseWriter {
     fn decode_journal(bytes: &[u8], wrapper_id: &str) -> anyhow::Result<DurableJobLease> {
         let lease: DurableJobLease = serde_json::from_slice(bytes)?;
         anyhow::ensure!(
-            lease.schema_version == 1 && lease.identity.local_wrapper_id == wrapper_id,
+            lease.has_supported_schema() && lease.identity.local_wrapper_id == wrapper_id,
             "durable lease identity or schema mismatch"
         );
         Ok(lease)
@@ -2389,7 +2389,7 @@ impl DurableLeaseWriter {
         worker_id: &WorkerId,
     ) -> anyhow::Result<ExecAdmissionReference> {
         anyhow::ensure!(
-            lease.schema_version == 1
+            lease.has_supported_schema()
                 && !selection_is_pending(lease)
                 && build_id > 0
                 && build_id < (1_u64 << 63)
@@ -2432,7 +2432,7 @@ impl DurableLeaseWriter {
         let lease = self.lease.lock().unwrap_or_else(|p| p.into_inner());
         anyhow::ensure!(
             matches!(status, "completed" | "recovered")
-                && lease.schema_version == 1
+                && lease.has_supported_schema()
                 && lease.identity.local_wrapper_id == wrapper_id
                 && lease.terminal_acknowledged
                 && !selection_is_pending(&lease),
@@ -2681,6 +2681,35 @@ impl DurableLeaseWriter {
             .identity
             .local_wrapper_id
             .clone()
+    }
+
+    /// Persist the exact endpoint before dispatching selection. A failed
+    /// connection may reroute during self-healing, but a dispatched or admitted
+    /// attempt must retain its original owner even if caller config changes.
+    fn bind_daemon_socket(&self, socket_path: &Path) -> anyhow::Result<String> {
+        let socket_path = rch_common::job_identity::normalize_daemon_socket_path(socket_path)
+            .context("resolve the admitting daemon socket")?;
+        let socket = socket_path
+            .to_str()
+            .context("admitting daemon socket path is not UTF-8")?
+            .to_owned();
+        let mut lease = self.lease.lock().unwrap_or_else(|p| p.into_inner());
+        if lease.daemon_socket_path.as_ref() == Some(&socket_path) {
+            return Ok(socket);
+        }
+        anyhow::ensure!(
+            lease.identity.remote_build_id.is_none()
+                && lease.worker_id.is_none()
+                && lease.recovery.is_none()
+                && !lease.terminal_acknowledged
+                && !selection_is_pending(&lease),
+            "cannot change the daemon owning a dispatched or admitted job"
+        );
+        let mut next = lease.clone();
+        next.daemon_socket_path = Some(socket_path);
+        next.schema_version = rch_common::job_identity::DURABLE_JOB_LEASE_SCHEMA_VERSION;
+        self.publish_transition(&mut lease, next)?;
+        Ok(socket)
     }
 
     pub(crate) fn admit(&self, remote_build_id: u64, worker_id: &WorkerId) -> anyhow::Result<()> {
@@ -2974,7 +3003,8 @@ impl DurableLeaseWriter {
                     .as_deref()
                     .is_some_and(|worker| !worker.is_empty())
                 && lease.identity == observed.identity
-                && lease.worker_id == observed.worker_id,
+                && lease.worker_id == observed.worker_id
+                && lease.daemon_socket_path == observed.daemon_socket_path,
             "observed completion belongs to another admission; acknowledgement refused"
         );
         Self::ensure_terminal_evidence(&lease, exit_code, self.recovery_ownership.as_deref())?;
@@ -3077,7 +3107,8 @@ impl DurableLeaseWriter {
             anyhow::ensure!(
                 next.custody_release.as_ref() == Some(release)
                     && next.identity == lease.identity
-                    && next.worker_id == lease.worker_id,
+                    && next.worker_id == lease.worker_id
+                    && next.daemon_socket_path == lease.daemon_socket_path,
                 "final custody release cannot be superseded"
             );
         }
@@ -5493,6 +5524,9 @@ pub async fn run_exec(
     )?;
     let wrapper_id = durable_lease.wrapper_id();
 
+    config.general.socket_path =
+        durable_lease.bind_daemon_socket(Path::new(&config.general.socket_path))?;
+
     // A daemon restart closes admission for its drain window. Wait for it
     // (bounded) instead of failing every build that arrives meanwhile.
     if await_restart_admission(&config.general.socket_path, &durable_lease, &reporter).await?
@@ -5561,7 +5595,7 @@ pub async fn run_exec(
                 auto_start::try_auto_start_daemon(&config.self_healing, Path::new(&socket_path))
                     .await
             {
-                config.general.socket_path = recovered_socket.to_string_lossy().into_owned();
+                config.general.socket_path = durable_lease.bind_daemon_socket(&recovered_socket)?;
                 // The original endpoint's restart gate says nothing about
                 // a daemon discovered in another runtime-directory context.
                 if await_restart_admission(&config.general.socket_path, &durable_lease, &reporter)

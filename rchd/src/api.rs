@@ -207,6 +207,7 @@ enum ApiRequest {
     /// Retire an orphaned build no cancellation can confirm (`rch jobs forget`).
     ForgetBuild {
         build_id: u64,
+        local_wrapper_id: Option<String>,
     },
     BuildRecovery {
         build_id: u64,
@@ -337,6 +338,9 @@ pub struct WorkerStatusInfo {
     pub total_slots: u32,
     /// Speed score (0-100).
     pub speed_score: f64,
+    /// Last measured health-check latency in milliseconds, if observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
     /// Last error message, if any.
     pub last_error: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1339,12 +1343,36 @@ async fn handle_connection_with_metrics(
             let response = handle_cancel_all_builds(&ctx, force).await;
             (serde_json::to_string(&response)?, "application/json")
         }
-        Ok(ApiRequest::ForgetBuild { build_id }) => {
+        Ok(ApiRequest::ForgetBuild {
+            build_id,
+            local_wrapper_id,
+        }) => {
             metrics::inc_requests("forget-build");
-            let response = ctx
-                .cancellation
-                .forget_build(&ctx, build_id, crate::cancellation::ForgetOrigin::Operator)
-                .await;
+            let active = ctx.history.active_build(build_id);
+            let response = if local_wrapper_id.as_deref().is_some_and(|wrapper| {
+                active
+                    .as_ref()
+                    .and_then(|build| build.local_wrapper_id.as_deref())
+                    != Some(wrapper)
+            }) {
+                CancelBuildResponse {
+                    status: "error".into(),
+                    build_id,
+                    worker_id: None,
+                    project_id: None,
+                    message: Some(ownership_mismatch_message(
+                        build_id,
+                        active
+                            .as_ref()
+                            .map(|build| build.local_wrapper_id.as_deref()),
+                    )),
+                    slots_released: 0,
+                }
+            } else {
+                ctx.cancellation
+                    .forget_build(&ctx, build_id, crate::cancellation::ForgetOrigin::Operator)
+                    .await
+            };
             (serde_json::to_string(&response)?, "application/json")
         }
         Ok(ApiRequest::WorkerDrain { worker_id }) => {
@@ -1725,7 +1753,20 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
                 let build_id = parts[0]
                     .parse::<u64>()
                     .map_err(|_| anyhow!("Invalid build id: {}", parts[0]))?;
-                return Ok(ApiRequest::ForgetBuild { build_id });
+                let mut local_wrapper_id = None;
+                for param in query.split('&') {
+                    let (key, value) = param.split_once('=').unwrap_or((param, ""));
+                    if key == "local_wrapper_id" {
+                        anyhow::ensure!(local_wrapper_id.is_none(), "duplicate local_wrapper_id");
+                        let wrapper = percent_unescape_query_value(value);
+                        anyhow::ensure!(!wrapper.is_empty(), "local_wrapper_id cannot be empty");
+                        local_wrapper_id = Some(wrapper);
+                    }
+                }
+                return Ok(ApiRequest::ForgetBuild {
+                    build_id,
+                    local_wrapper_id,
+                });
             }
             if parts.len() == 2 && parts[1] == "cancel" {
                 let build_id = parts[0]
@@ -4313,6 +4354,7 @@ async fn bounded_client_lease_scan(ctx: &DaemonContext) -> Result<Vec<String>> {
     // first census over a large history completes over several polls.
     let lease_dir = ctx.client_lease_dir.clone();
     let census = ctx.client_lease_census.clone();
+    let socket = std::path::PathBuf::from(&ctx.socket_path);
     run_reported_client_lease_scan(
         ctx.client_lease_scans.clone(),
         Some(census.clone()),
@@ -4320,6 +4362,7 @@ async fn bounded_client_lease_scan(ctx: &DaemonContext) -> Result<Vec<String>> {
         move |progress| {
             inspect_client_leases(
                 &lease_dir,
+                &socket,
                 ClientLeaseScanMode::Admission,
                 &census,
                 progress,
@@ -4337,12 +4380,14 @@ async fn bounded_client_lease_maintenance(
 ) -> Result<Vec<String>> {
     let lease_dir = ctx.client_lease_dir.clone();
     let census = ctx.client_lease_census.clone();
+    let socket = std::path::PathBuf::from(&ctx.socket_path);
     run_bounded_client_lease_scan(
         maintenance.scans.clone(),
         Duration::from_secs(3),
         move |progress| {
             inspect_client_leases(
                 &lease_dir,
+                &socket,
                 ClientLeaseScanMode::Maintenance(maintenance),
                 &census,
                 progress,
@@ -4797,6 +4842,7 @@ const CLIENT_LEASE_ORPHAN_GATES: usize = 1024;
 fn scan_client_leases(lease_dir: &std::path::Path) -> Result<Vec<String>> {
     inspect_client_leases(
         lease_dir,
+        std::path::Path::new("/tmp/test.sock"),
         ClientLeaseScanMode::Admission,
         &ClientLeaseCensus::default(),
         &ClientLeaseScanProgress::default(),
@@ -4816,6 +4862,7 @@ fn reap_client_leases_with(
 ) -> Result<Vec<String>> {
     inspect_client_leases(
         lease_dir,
+        std::path::Path::new("/tmp/test.sock"),
         ClientLeaseScanMode::Maintenance(Arc::new(ClientLeaseMaintenance::default())),
         &ClientLeaseCensus::default(),
         &ClientLeaseScanProgress::default(),
@@ -4825,6 +4872,7 @@ fn reap_client_leases_with(
 
 fn inspect_client_leases(
     lease_dir: &std::path::Path,
+    socket: &std::path::Path,
     mode: ClientLeaseScanMode,
     census: &ClientLeaseCensus,
     progress: &ClientLeaseScanProgress,
@@ -4948,6 +4996,27 @@ fn inspect_client_leases(
             }
             Err(error) => return Err(anyhow!("cannot parse {}: {error}", path.display())),
         };
+        match lease.is_owned_by_daemon_socket(socket) {
+            Ok(true) => {}
+            Ok(false) => {
+                // This user's other daemons share the journal directory.
+                // Their live jobs neither fence our restart nor authorize
+                // us to retire their terminal evidence.
+                census.forget(&name);
+                continue;
+            }
+            Err(error) if maintenance.is_some() => {
+                census.forget(&name);
+                debug!(path = %path.display(), %error, "Retaining lease with unverifiable daemon ownership");
+                continue;
+            }
+            Err(error) => {
+                return Err(anyhow!(
+                    "cannot verify daemon ownership for {}: {error}",
+                    path.display()
+                ));
+            }
+        }
         let mut presence = None;
         if lease_blocks_restart(&lease, now_unix_ms, || {
             let observed = owner_presence(lease.wrapper_pid, lease.owner_identity().as_ref());
@@ -5434,66 +5503,74 @@ async fn handle_release_worker_from(
             mismatch,
         )?;
     }
-    let (release_worker_id, release_slots, record, remote_command_started, worker_endpoint) =
-        if let Some(build_id) = request.build_id {
-            let completion = ctx
-                .history
-                .complete_durable_with_disk_fault(
-                    build_id,
-                    request.worker_id.as_str(),
-                    request.local_wrapper_id.as_deref(),
-                    crate::history::BuildCompletion {
-                        exit_code,
-                        duration_ms: request.duration_ms,
-                        bytes_transferred: request.bytes_transferred,
-                        disk_peak_output_bytes: request.disk_peak_output_bytes,
-                        disk_peak_growth_bytes: request.disk_peak_growth_bytes,
-                        disk_observation: request.disk_observation,
-                        timing: request.timing,
-                        cancellation: None,
-                    },
-                    worker_disk_full.then_some(request.worker_disk_roots),
-                )
-                .inspect_err(|error| {
-                    if error.kind() == std::io::ErrorKind::PermissionDenied {
-                        let recorded = ctx.history.active_build(build_id);
-                        let recorded = recorded.as_ref();
-                        warn!(
-                            build_id,
-                            worker_id = %request.worker_id,
-                            presented_wrapper =
-                                request.local_wrapper_id.as_deref().unwrap_or("<none>"),
-                            recorded_worker =
-                                recorded.map_or("<none>", |state| state.worker_id.as_str()),
-                            recorded_wrapper = recorded
-                                .and_then(|state| state.local_wrapper_id.as_deref())
-                                .unwrap_or("<none>"),
-                            "Refusing release: build ownership mismatch"
-                        );
-                    }
-                })?;
-            // A retry acknowledges only its original, owner-validated fault.
-            // Its newly supplied flags/paths cannot rewrite a terminal build.
-            let Some((state, record)) = completion else {
-                if let Some(fault) = ctx.history.pending_disk_fault(build_id) {
-                    anyhow::ensure!(
-                        apply_pending_disk_fault(ctx, &fault).await?,
-                        "disk-fault endpoint is absent; durable incident is pending reintroduction"
+    let (
+        release_worker_id,
+        release_slots,
+        record,
+        remote_command_started,
+        released_disk_budget,
+        worker_endpoint,
+    ) = if let Some(build_id) = request.build_id {
+        let completion = ctx
+            .history
+            .complete_durable_with_disk_fault(
+                build_id,
+                request.worker_id.as_str(),
+                request.local_wrapper_id.as_deref(),
+                crate::history::BuildCompletion {
+                    exit_code,
+                    duration_ms: request.duration_ms,
+                    bytes_transferred: request.bytes_transferred,
+                    disk_peak_output_bytes: request.disk_peak_output_bytes,
+                    disk_peak_growth_bytes: request.disk_peak_growth_bytes,
+                    disk_observation: request.disk_observation,
+                    timing: request.timing,
+                    cancellation: None,
+                },
+                worker_disk_full.then_some(request.worker_disk_roots),
+            )
+            .inspect_err(|error| {
+                if error.kind() == std::io::ErrorKind::PermissionDenied {
+                    let recorded = ctx.history.active_build(build_id);
+                    let recorded = recorded.as_ref();
+                    warn!(
+                        build_id,
+                        worker_id = %request.worker_id,
+                        presented_wrapper =
+                            request.local_wrapper_id.as_deref().unwrap_or("<none>"),
+                        recorded_worker =
+                            recorded.map_or("<none>", |state| state.worker_id.as_str()),
+                        recorded_wrapper = recorded
+                            .and_then(|state| state.local_wrapper_id.as_deref())
+                            .unwrap_or("<none>"),
+                        "Refusing release: build ownership mismatch"
                     );
                 }
-                return Ok(());
-            };
-            let remote_command_started = state.remote_command_started();
-            (
-                WorkerId::new(state.worker_id),
-                state.slots,
-                Some(record),
-                remote_command_started,
-                state.worker_endpoint,
-            )
-        } else {
-            anyhow::bail!("release requires durable build_id; unowned slot release refused")
+            })?;
+        // A retry acknowledges only its original, owner-validated fault.
+        // Its newly supplied flags/paths cannot rewrite a terminal build.
+        let Some((state, record)) = completion else {
+            if let Some(fault) = ctx.history.pending_disk_fault(build_id) {
+                anyhow::ensure!(
+                    apply_pending_disk_fault(ctx, &fault).await?,
+                    "disk-fault endpoint is absent; durable incident is pending reintroduction"
+                );
+            }
+            return Ok(());
         };
+        let remote_command_started = state.remote_command_started();
+        let released_disk_budget = state.has_disk_budget_reservation();
+        (
+            WorkerId::new(state.worker_id),
+            state.slots,
+            Some(record),
+            remote_command_started,
+            released_disk_budget,
+            state.worker_endpoint,
+        )
+    } else {
+        anyhow::bail!("release requires durable build_id; unowned slot release refused")
+    };
     let ownership_done = started.elapsed();
 
     // A completed build's exact owner, not an uncorrelated error string or
@@ -5624,6 +5701,7 @@ async fn handle_release_worker_from(
         // without disk-full quarantine) indicates competing reservations or
         // stale free-space telemetry on this worker. Invalidate cached disk
         // capacity so subsequent selections refresh before picking it again.
+        let mut invalidated_disk_capacity = false;
         if exit_code == 120
             && request.worker_fault
             && !worker_disk_full
@@ -5631,11 +5709,29 @@ async fn handle_release_worker_from(
             && let Some(worker) = ctx.pool.get(&endpoint.config.id).await
             && worker.invalidate_disk_capacity_for_endpoint(endpoint).await
         {
+            invalidated_disk_capacity = true;
             info!(
                 build_id = rec.id,
                 worker_id = %release_worker_id,
                 exit_code,
                 "Invalidated cached worker disk capacity after prelaunch RCH-E330 admission refusal"
+            );
+        }
+
+        // Proactively refresh build-disk capacity in the background as soon as
+        // a disk-budgeted build finishes or E330 invalidates the old sample so
+        // the next selection sees a fresh sample instead of stalling inline
+        // over SSH (bd-yeb9u). Admission still enforces the completion fence
+        // until the fresh post-completion probe lands.
+        if (released_disk_budget || invalidated_disk_capacity)
+            && !worker_disk_full
+            && quarantine_result.is_ok()
+            && let Some(endpoint) = worker_endpoint.as_ref()
+            && let Some(worker) = ctx.pool.get(&endpoint.config.id).await
+        {
+            crate::health::spawn_background_disk_capacity_refresh(
+                worker,
+                ctx.worker_selector.ssh_pool.clone(),
             );
         }
     }
@@ -6592,6 +6688,7 @@ pub(crate) async fn handle_status(ctx: &DaemonContext) -> Result<DaemonFullStatu
             used_slots,
             total_slots,
             speed_score: worker.get_speed_score(),
+            latency_ms: worker.last_latency_ms(),
             last_error: worker.last_error().await,
             source_topology_mismatches: source_topology_mismatches.clone(),
             consecutive_failures: circuit_stats.consecutive_failures(),
@@ -10515,6 +10612,117 @@ mod tests {
         file.write_all(bytes).unwrap();
     }
 
+    #[tokio::test]
+    async fn shared_lease_directory_does_not_gate_or_reap_another_daemons_jobs() {
+        let directory = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let mut first = make_test_context(WorkerPool::new());
+        let mut second = make_test_context(WorkerPool::new());
+        first.client_lease_dir = directory.path().to_owned();
+        second.client_lease_dir = directory.path().to_owned();
+        first.socket_path = directory.path().join("first.sock").to_str().unwrap().into();
+        second.socket_path = directory
+            .path()
+            .join("second.sock")
+            .to_str()
+            .unwrap()
+            .into();
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        let stale = now - LEASE_REAP_RETENTION_MS - 1;
+        let mut live_ids = Vec::new();
+        let mut terminal_paths = Vec::new();
+        for owner in [Some(&first.socket_path), Some(&second.socket_path), None] {
+            let mut active = make_test_lease(now, std::process::id());
+            if let Some(socket) = owner {
+                active.schema_version = rch_common::job_identity::DURABLE_JOB_LEASE_SCHEMA_VERSION;
+                active.daemon_socket_path = Some(
+                    rch_common::job_identity::normalize_daemon_socket_path(std::path::Path::new(
+                        socket,
+                    ))
+                    .unwrap(),
+                );
+            }
+            let active_path = directory
+                .path()
+                .join(format!("{}.json", active.identity.local_wrapper_id));
+            write_private_test_journal(&active_path, &serde_json::to_vec(&active).unwrap());
+            live_ids.push(active.identity.local_wrapper_id.clone());
+
+            let mut terminal = make_test_lease(stale, 1);
+            if let Some(socket) = owner {
+                terminal.schema_version =
+                    rch_common::job_identity::DURABLE_JOB_LEASE_SCHEMA_VERSION;
+                terminal.daemon_socket_path = Some(
+                    rch_common::job_identity::normalize_daemon_socket_path(std::path::Path::new(
+                        socket,
+                    ))
+                    .unwrap(),
+                );
+            }
+            terminal.acknowledge_terminal(stale);
+            let path = directory
+                .path()
+                .join(format!("{}.json", terminal.identity.local_wrapper_id));
+            let bytes = serde_json::to_vec(&terminal).unwrap();
+            write_private_test_journal(&path, &bytes);
+            terminal_paths.push((path, bytes));
+        }
+        for (context, owned) in [(&first, 0), (&second, 1)] {
+            let mut expected = vec![live_ids[owned].clone(), live_ids[2].clone()];
+            expected.sort();
+            assert_eq!(bounded_client_lease_scan(context).await.unwrap(), expected);
+        }
+        bounded_client_lease_maintenance(
+            &first,
+            Arc::new(ClientLeaseMaintenance::default()),
+            |_| Ok(()),
+        )
+        .await
+        .unwrap();
+        assert!(!terminal_paths[0].0.exists());
+        assert!(!terminal_paths[2].0.exists());
+        assert_eq!(
+            std::fs::read(&terminal_paths[1].0).unwrap(),
+            terminal_paths[1].1,
+            "maintenance must leave another daemon's terminal evidence untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn unverifiable_daemon_ownership_cannot_authorize_restart_or_cleanup() {
+        let ctx = make_test_context(WorkerPool::new());
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        let stale = now - LEASE_REAP_RETENTION_MS - 1;
+        for owner in [None, Some(PathBuf::from("relative-owner.sock"))] {
+            let mut lease = make_test_lease(stale, 1);
+            lease.schema_version = rch_common::job_identity::DURABLE_JOB_LEASE_SCHEMA_VERSION;
+            lease.daemon_socket_path = owner;
+            lease.acknowledge_terminal(stale);
+            let path = ctx
+                .client_lease_dir
+                .join(format!("{}.json", lease.identity.local_wrapper_id));
+            let bytes = serde_json::to_vec(&lease).unwrap();
+            write_private_test_journal(&path, &bytes);
+            assert!(
+                bounded_client_lease_scan(&ctx)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("cannot verify daemon ownership")
+            );
+            bounded_client_lease_maintenance(
+                &ctx,
+                Arc::new(ClientLeaseMaintenance::default()),
+                |_| Ok(()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+    }
+
     #[test]
     fn restart_lease_census_is_read_only_even_for_reclaimable_history() {
         let directory = tempfile::Builder::new()
@@ -10539,6 +10747,7 @@ mod tests {
 
         let blocked = inspect_client_leases(
             directory.path(),
+            std::path::Path::new("/tmp/test.sock"),
             ClientLeaseScanMode::Admission,
             &ClientLeaseCensus::default(),
             &progress,
@@ -10722,6 +10931,7 @@ mod tests {
                 let progress = ClientLeaseScanProgress::default();
                 let blocked = inspect_client_leases(
                     directory.path(),
+                    std::path::Path::new("/tmp/test.sock"),
                     ClientLeaseScanMode::Maintenance(maintenance.clone()),
                     &ClientLeaseCensus::default(),
                     &progress,
@@ -10951,6 +11161,7 @@ mod tests {
             assert!(
                 inspect_client_leases(
                     directory.path(),
+                    std::path::Path::new("/tmp/test.sock"),
                     ClientLeaseScanMode::Maintenance(maintenance.clone()),
                     &ClientLeaseCensus::default(),
                     &ClientLeaseScanProgress::default(),
@@ -11023,6 +11234,7 @@ mod tests {
                 move |progress| {
                     let blocked = inspect_client_leases(
                         &lease_dir,
+                        std::path::Path::new("/tmp/test.sock"),
                         ClientLeaseScanMode::Admission,
                         &ClientLeaseCensus::default(),
                         progress,
@@ -11217,6 +11429,7 @@ mod tests {
             let progress = ClientLeaseScanProgress::default();
             let blocked = inspect_client_leases(
                 directory,
+                std::path::Path::new("/tmp/test.sock"),
                 ClientLeaseScanMode::Admission,
                 census,
                 &progress,
@@ -11304,6 +11517,7 @@ mod tests {
             assert!(
                 inspect_client_leases(
                     directory.path(),
+                    std::path::Path::new("/tmp/test.sock"),
                     ClientLeaseScanMode::Maintenance(maintenance.clone()),
                     &census,
                     &progress,
@@ -11923,7 +12137,7 @@ mod tests {
         }
         let mut future = make_test_lease(stale, 1);
         future.acknowledge_terminal(stale);
-        future.schema_version = 2;
+        future.schema_version = rch_common::job_identity::DURABLE_JOB_LEASE_SCHEMA_VERSION + 1;
         let path = directory
             .path()
             .join(format!("{}.json", future.identity.local_wrapper_id));
@@ -14420,6 +14634,7 @@ mod tests {
             used_slots: 2,
             total_slots: 8,
             speed_score: 95.5,
+            latency_ms: Some(14),
             last_error: None,
             consecutive_failures: 0,
             recovery_in_secs: None,
@@ -14839,6 +15054,90 @@ mod tests {
                 assert!(force);
             }
             _ => assert!(false, "expected cancel build request with force"),
+        }
+    }
+
+    #[test]
+    fn parse_forget_preserves_optional_wrapper_identity() {
+        for (request, expected) in [
+            ("POST /builds/42/forget", None),
+            (
+                "POST /builds/42/forget?local_wrapper_id=owner%26one",
+                Some("owner&one"),
+            ),
+        ] {
+            match parse_request(request).unwrap() {
+                ApiRequest::ForgetBuild {
+                    build_id,
+                    local_wrapper_id,
+                } => {
+                    assert_eq!(build_id, 42);
+                    assert_eq!(local_wrapper_id.as_deref(), expected);
+                }
+                request => panic!("wrong forget route: {request:?}"),
+            }
+        }
+        for request in [
+            "POST /builds/42/forget?local_wrapper_id",
+            "POST /builds/42/forget?local_wrapper_id=",
+            "POST /builds/42/forget?local_wrapper_id=owner&local_wrapper_id=other",
+        ] {
+            assert!(parse_request(request).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn forget_rejects_another_wrappers_build_before_requesting_cancellation() {
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("worker1", 8)).await;
+        let ctx = make_test_context(pool.clone());
+        let wrapper = rch_common::job_identity::JobIdentity::new_local().local_wrapper_id;
+        let build = ctx.history.start_active_build_with_wrapper(
+            "project".into(),
+            "worker1".into(),
+            "cargo test".into(),
+            std::process::id(),
+            Some(wrapper.clone()),
+            2,
+            rch_common::BuildLocation::Remote,
+        );
+        let worker = pool.get(&WorkerId::new("worker1")).await.unwrap();
+        worker.restore_slots(2).unwrap();
+        let other_wrapper = rch_common::job_identity::JobIdentity::new_local().local_wrapper_id;
+        for (requested, expected_status) in [(&other_wrapper, "error"), (&wrapper, "refused")] {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let (shutdown, _) = tokio::sync::mpsc::channel(1);
+            let handler = tokio::spawn(handle_connection(server, ctx.clone(), shutdown));
+            client
+                .write_all(
+                    format!(
+                        "POST /builds/{}/forget?local_wrapper_id={requested}\n",
+                        build.id,
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut response = String::new();
+            tokio::time::timeout(Duration::from_secs(5), client.read_to_string(&mut response))
+                .await
+                .expect("forget identity response must not wait on a worker")
+                .unwrap();
+            handler.await.unwrap().unwrap();
+            let body: serde_json::Value =
+                serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body["status"], expected_status, "{body}");
+            assert_eq!(body["slots_released"], 0);
+            assert_eq!(worker.used_slots(), 2);
+            assert_eq!(
+                ctx.history
+                    .active_build(build.id)
+                    .unwrap()
+                    .local_wrapper_id
+                    .as_deref(),
+                Some(wrapper.as_str()),
+            );
+            assert!(!ctx.history.has_terminal_build(build.id));
         }
     }
 
@@ -21046,5 +21345,148 @@ mod tests {
         // Fresh capability publication restores admission cleanly.
         worker.set_capabilities(caps).await;
         assert!(worker.disk_capacity_observation().await.is_some());
+    }
+
+    /// bd-yeb9u: releasing a disk-budgeted build spawns a background capability
+    /// refresh so subsequent selections find a fresh sample without stalling on
+    /// inline SSH, while still refusing admission on the fenced pre-completion
+    /// sample until that fresh probe lands (planted negative).
+    #[tokio::test]
+    async fn release_with_disk_budget_refreshes_background_while_fencing_immediate_selection() {
+        use crate::disk_pressure::{DiskHeadroomAdmission, DiskHeadroomRejection};
+
+        let _guard = test_guard!();
+        struct MockProbeGuard;
+        impl Drop for MockProbeGuard {
+            fn drop(&mut self) {
+                rch_common::mock::clear_thread_mock_override();
+            }
+        }
+        rch_common::mock::set_thread_mock_override(Some(true));
+        let _mock = MockProbeGuard;
+
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("w-bg-refresh", 4)).await;
+        let worker = pool.get(&WorkerId::new("w-bg-refresh")).await.unwrap();
+        let initial_caps = rch_common::WorkerCapabilities {
+            rustc_version: Some("rustc 1.96.0-nightly (mock)".to_string()),
+            disk_free_gb: Some(75.0),
+            disk_total_gb: Some(900.0),
+            build_disk_free_gb: Some(75.0),
+            build_disk_total_gb: Some(900.0),
+            ..Default::default()
+        };
+        worker.set_capabilities(initial_caps).await;
+
+        let mut ctx = make_test_context(pool.clone());
+        let mut selector = WorkerSelector::new();
+        selector.set_build_history(ctx.history.clone());
+        selector.set_ssh_pool(Some(Arc::new(rch_common::SshPool::new(
+            rch_common::SshOptions::default(),
+        ))));
+        ctx.worker_selector = Arc::new(selector);
+
+        let initial_obs = worker.disk_capacity_observation().await.unwrap();
+        let build = ctx
+            .history
+            .try_start_active_build_with_waiter(
+                "proj-bg".into(),
+                "w-bg-refresh".into(),
+                "cargo build".into(),
+                0,
+                Some("wrap-bg".into()),
+                1,
+                rch_common::BuildLocation::Remote,
+                None,
+                DiskHeadroomAdmission {
+                    requested_gib: 6,
+                    floor_gib: 10,
+                    capacity: Some(initial_obs),
+                    warm_policy: None,
+                },
+                Some(worker.endpoint_snapshot().await),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(worker.reserve_slots(1).await);
+
+        let selection_req = SelectionRequest {
+            project: "proj-bg-next".into(),
+            command: Some("cargo build".into()),
+            command_priority: rch_common::CommandPriority::Normal,
+            estimated_cores: 1,
+            disk_headroom_gib: 6,
+            disk_observation_version: 0,
+            preferred_workers: vec![],
+            toolchain: None,
+            required_runtime: rch_common::RequiredRuntime::Rust,
+            classification_duration_us: None,
+            hook_pid: None,
+            job_mode: false,
+            required_tools: vec![],
+            source_topology: None,
+            isolated_source: false,
+        };
+
+        // Hold the probe mutex to simulate an overlapping pre-completion probe
+        // and verify the planted negative: right after budget release, admission
+        // MUST still see DiskHeadroomRejection::Stale until a fresh probe lands.
+        let held_probe = worker.try_capability_probe().unwrap();
+        handle_release_worker(
+            &ctx,
+            ReleaseRequest {
+                worker_id: WorkerId::new("w-bg-refresh"),
+                slots: 1,
+                build_id: Some(build.id),
+                exit_code: Some(0),
+                duration_ms: Some(1500),
+                bytes_transferred: None,
+                transfer: None,
+                disk_peak_output_bytes: None,
+                disk_peak_growth_bytes: None,
+                disk_observation: None,
+                local_wrapper_id: Some("wrap-bg".into()),
+                timing: None,
+                worker_fault: false,
+                worker_disk_full: false,
+                worker_disk_roots: Vec::new(),
+                worker_live_checkout_refused: false,
+                worker_source_busy: false,
+                worker_source_topology_mismatch: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            ctx.worker_selector
+                .disk_headroom_failure(&worker, "w-bg-refresh", &selection_req)
+                .await,
+            Some(DiskHeadroomRejection::Stale),
+            "planted negative: immediate selection after release must still refuse stale disk sample"
+        );
+
+        // Release the held probe: the background refresh spawned by
+        // handle_release_worker completes automatically without any inline
+        // selection probe.
+        drop(held_probe);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while ctx
+            .worker_selector
+            .disk_headroom_failure(&worker, "w-bg-refresh", &selection_req)
+            .await
+            .is_some()
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "background refresh after release must clear DiskHeadroomRejection::Stale"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            worker.capabilities().await.build_disk_free_gb,
+            Some(1024.0),
+            "background refresh must have published the fresh post-release sample"
+        );
     }
 }

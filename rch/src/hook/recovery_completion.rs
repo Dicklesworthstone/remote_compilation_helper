@@ -8,6 +8,7 @@ use super::{
 use crate::hook::artifact_patterns::kind_produces_transferable_artifacts;
 use anyhow::{Context, Result};
 use serde_json::Value;
+use std::path::Path;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -17,7 +18,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// A single pinned endpoint for status, release and readback. Every operation
 /// has a whole-request deadline and a bounded response, including on errors.
-pub(super) async fn request(socket: &str, command: &str) -> Result<String> {
+pub(super) async fn request(socket: &Path, command: &str) -> Result<String> {
     tokio::time::timeout(REQUEST_TIMEOUT, async {
         let mut stream = UnixStream::connect(socket).await?;
         stream.write_all(command.as_bytes()).await?;
@@ -34,7 +35,18 @@ pub(super) async fn request(socket: &str, command: &str) -> Result<String> {
         String::from_utf8(bytes).context("non-UTF-8 recovery daemon reply")
     })
     .await
-    .context("recovery daemon request timed out; completion remains pending")?
+    .with_context(|| {
+        format!(
+            "recovery daemon request to {} timed out; completion remains pending",
+            socket.display()
+        )
+    })?
+    .with_context(|| {
+        format!(
+            "cannot contact admitting daemon at {}; completion remains pending",
+            socket.display()
+        )
+    })
 }
 
 fn body(response: &str) -> Result<Value> {
@@ -1115,7 +1127,7 @@ mod tests {
                 .await
                 .unwrap();
         };
-        let client = request(socket.to_str().unwrap(), command);
+        let client = request(&socket, command);
         let (reply, ()) = tokio::time::timeout(Duration::from_secs(2), async {
             tokio::join!(client, server)
         })

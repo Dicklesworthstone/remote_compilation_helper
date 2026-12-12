@@ -240,7 +240,7 @@ fn provably_unlaunched_before_source(
         }
         _ => false,
     };
-    lease.schema_version == 1
+    lease.has_supported_schema()
         && lease.identity.local_wrapper_id == wrapper
         && lease.wrapper_pid == build.hook_pid
         && lease.owner_identity().as_ref() == Some(&identity)
@@ -1469,6 +1469,12 @@ impl CancellationOrchestrator {
                                 state.remote_command_started(),
                             )
                             .await;
+                        if state.has_disk_budget_reservation() {
+                            crate::health::spawn_background_disk_capacity_refresh(
+                                worker,
+                                ctx.worker_selector.ssh_pool.clone(),
+                            );
+                        }
                     }
                     if let Some(endpoint) = state.worker_endpoint.as_ref() {
                         crate::bypass_recovery_service::request_recovery_after_settlement(

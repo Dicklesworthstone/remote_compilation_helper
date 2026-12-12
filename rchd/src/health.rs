@@ -1471,6 +1471,7 @@ pub async fn probe_worker_capabilities(
         timeout,
         ssh_pool,
         ToolchainVerdictRevocation::Always,
+        false,
     )
     .await
 }
@@ -1490,8 +1491,68 @@ pub(crate) async fn refresh_capabilities_after_heartbeat(
         timeout,
         ssh_pool,
         ToolchainVerdictRevocation::OnInventoryChange,
+        false,
     )
     .await
+}
+
+/// Refresh disk-capacity and capability facts in the background after a build
+/// release, cancellation, or prelaunch disk refusal fences the previous sample
+/// (bd-yeb9u). Waits for any older in-flight probe to finish before stamping
+/// `started_at`, and preserves concrete-toolchain verdicts unless the worker's
+/// rustc/rustup inventory changed.
+pub(crate) async fn refresh_capabilities_after_disk_event(
+    worker: &Arc<WorkerState>,
+    timeout: Duration,
+    ssh_pool: Option<&Arc<rch_common::SshPool>>,
+) -> Option<rch_common::WorkerCapabilities> {
+    probe_worker_capabilities_with(
+        worker,
+        timeout,
+        ssh_pool,
+        ToolchainVerdictRevocation::OnInventoryChange,
+        true,
+    )
+    .await
+}
+
+/// Trigger a coalesced, non-blocking background capability/disk-capacity
+/// refresh for `worker` (bd-yeb9u).
+///
+/// Only runs when a shared `ssh_pool` is configured (pool-less unit tests never
+/// spawn throwaway SSH sessions). Multiple completions on the same worker share
+/// a single runner task so `started_at` is guaranteed strictly after the latest
+/// completion without spawning overlapping SSH probes.
+pub(crate) fn spawn_background_disk_capacity_refresh(
+    worker: Arc<WorkerState>,
+    ssh_pool: Option<Arc<rch_common::SshPool>>,
+) {
+    let Some(ssh_pool) = ssh_pool else {
+        return;
+    };
+    worker.request_disk_capacity_refresh();
+    let Some(mut runner_guard) = worker.try_claim_disk_refresh_runner() else {
+        return;
+    };
+    tokio::spawn(async move {
+        loop {
+            while worker.take_disk_capacity_refresh_pending() {
+                if worker.is_disabled().await || worker.lifecycle().await.bypass_cause.is_some() {
+                    worker.clear_disk_capacity_refresh_pending();
+                    return;
+                }
+                let _ = refresh_capabilities_after_disk_event(
+                    &worker,
+                    scale_duration(CAPABILITY_PROBE_TIMEOUT),
+                    Some(&ssh_pool),
+                )
+                .await;
+            }
+            if !runner_guard.release_or_reacquire() {
+                break;
+            }
+        }
+    });
 }
 
 /// [`probe_worker_capabilities`] with an explicit effect on cached
@@ -1501,6 +1562,7 @@ async fn probe_worker_capabilities_with(
     timeout: Duration,
     ssh_pool: Option<&Arc<rch_common::SshPool>>,
     toolchain_verdicts: ToolchainVerdictRevocation,
+    wait_for_in_flight: bool,
 ) -> Option<rch_common::WorkerCapabilities> {
     let timeout = timeout.min(rch_common::timing::MAX_CONTROL_TIMEOUT);
     if timeout.is_zero() {
@@ -1514,8 +1576,15 @@ async fn probe_worker_capabilities_with(
         .saturating_add(Duration::from_secs(1))
         .min(rch_common::timing::MAX_CONTROL_TIMEOUT);
     let deadline = tokio::time::Instant::now().checked_add(budget)?;
-    probe_worker_capabilities_until_with(worker, timeout, ssh_pool, deadline, toolchain_verdicts)
-        .await
+    probe_worker_capabilities_until_with(
+        worker,
+        timeout,
+        ssh_pool,
+        deadline,
+        toolchain_verdicts,
+        wait_for_in_flight,
+    )
+    .await
 }
 
 /// Probe and publish within the caller's original response deadline. This is
@@ -1533,6 +1602,7 @@ pub(crate) async fn probe_worker_capabilities_until(
         ssh_pool,
         deadline,
         ToolchainVerdictRevocation::Always,
+        false,
     )
     .await
 }
@@ -1543,6 +1613,7 @@ async fn probe_worker_capabilities_until_with(
     ssh_pool: Option<&Arc<rch_common::SshPool>>,
     deadline: tokio::time::Instant,
     toolchain_verdicts: ToolchainVerdictRevocation,
+    wait_for_in_flight: bool,
 ) -> Option<rch_common::WorkerCapabilities> {
     let timeout = timeout.min(rch_common::timing::MAX_CONTROL_TIMEOUT);
     let now = tokio::time::Instant::now();
@@ -1560,6 +1631,7 @@ async fn probe_worker_capabilities_until_with(
                 ssh_pool,
                 deadline,
                 toolchain_verdicts,
+                wait_for_in_flight,
             ))
             .await
             .flatten()
@@ -1583,12 +1655,18 @@ async fn probe_worker_capabilities_allowed(
     ssh_pool: Option<&Arc<rch_common::SshPool>>,
     deadline: tokio::time::Instant,
     toolchain_verdicts: ToolchainVerdictRevocation,
+    wait_for_in_flight: bool,
 ) -> Option<rch_common::WorkerCapabilities> {
     use rch_common::{SshClient, SshOptions, WorkerCapabilities};
 
-    let Some(_probe_guard) = worker.try_capability_probe() else {
-        debug!("Skipping capability refresh: another probe is already running for this worker");
-        return None;
+    let _probe_guard = if wait_for_in_flight {
+        worker.lock_capability_probe_until(deadline).await?
+    } else {
+        let Some(guard) = worker.try_capability_probe() else {
+            debug!("Skipping capability refresh: another probe is already running for this worker");
+            return None;
+        };
+        guard
     };
     let context = worker
         .capability_probe_context()
@@ -4763,5 +4841,74 @@ mod tests {
 
         assert_eq!(health.circuit_state(), CircuitState::Closed);
         assert_eq!(health.status(), WorkerStatus::Healthy);
+    }
+
+    #[tokio::test]
+    async fn background_disk_refresh_coalesces_triggers_and_skips_disabled_workers() {
+        struct MockProbeGuard;
+        impl Drop for MockProbeGuard {
+            fn drop(&mut self) {
+                rch_common::mock::clear_thread_mock_override();
+            }
+        }
+        rch_common::mock::set_thread_mock_override(Some(true));
+        let _mock = MockProbeGuard;
+
+        let ssh_pool = Some(Arc::new(rch_common::SshPool::new(
+            rch_common::SshOptions::default(),
+        )));
+
+        // Disabled worker must not be probed in the background.
+        let disabled = Arc::new(WorkerState::new(WorkerConfig {
+            id: WorkerId::new("bg-disabled"),
+            total_slots: 4,
+            ..Default::default()
+        }));
+        disabled.disable(Some("maintenance".into())).await;
+        spawn_background_disk_capacity_refresh(Arc::clone(&disabled), ssh_pool.clone());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            disabled.disk_capacity_observation().await.is_none(),
+            "disabled worker must not receive background disk-capacity refreshes"
+        );
+        assert!(!disabled.disk_refresh_runner_active());
+
+        // Overlapping triggers coalesce behind a held pre-completion probe and
+        // publish a fresh post-release observation once the held probe exits.
+        let worker = Arc::new(WorkerState::new(WorkerConfig {
+            id: WorkerId::new("bg-coalesce"),
+            total_slots: 4,
+            ..Default::default()
+        }));
+        let held_probe = worker.try_capability_probe().unwrap();
+        let trigger_time = std::time::Instant::now();
+        for _ in 0..5 {
+            spawn_background_disk_capacity_refresh(Arc::clone(&worker), ssh_pool.clone());
+        }
+        assert!(worker.disk_refresh_runner_active());
+        tokio::task::yield_now().await;
+        assert!(
+            worker.disk_capacity_observation().await.is_none(),
+            "background refresh must wait for the held probe instead of overlapping"
+        );
+        drop(held_probe);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while worker.disk_capacity_observation().await.is_none()
+            || worker.disk_refresh_runner_active()
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "coalesced background refresh should publish and exit cleanly"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let obs = worker.disk_capacity_observation().await.unwrap();
+        assert!(
+            obs.observed_at() >= trigger_time,
+            "published observation must be stamped after the trigger"
+        );
+        assert!(!worker.disk_capacity_refresh_pending());
+        assert!(!worker.disk_refresh_runner_active());
     }
 }

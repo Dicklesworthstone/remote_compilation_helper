@@ -848,29 +848,6 @@ pub async fn send_daemon_command(_command: &str) -> Result<String> {
 /// Helper to send command to daemon socket.
 #[cfg(unix)]
 pub async fn send_daemon_command(command: &str) -> Result<String> {
-    send_daemon_command_with_cancellation_deadline(command, None).await
-}
-
-/// Let a same-identity job cancellation spend its remaining operation budget
-/// receiving the daemon's acknowledgement. The daemon may have a larger timing
-/// scale than the client; an explicit jobs timeout must reach this final read.
-#[cfg(unix)]
-pub(super) async fn send_daemon_cancellation(
-    command: &str,
-    deadline: std::time::Instant,
-) -> Result<String> {
-    send_daemon_command_with_cancellation_deadline(
-        command,
-        Some(tokio::time::Instant::from_std(deadline)),
-    )
-    .await
-}
-
-#[cfg(unix)]
-async fn send_daemon_command_with_cancellation_deadline(
-    command: &str,
-    cancellation_deadline: Option<tokio::time::Instant>,
-) -> Result<String> {
     let socket_path_str = configured_socket_path()?;
     let socket_path = Path::new(&socket_path_str);
     if !socket_path.exists() {
@@ -880,12 +857,7 @@ async fn send_daemon_command_with_cancellation_deadline(
         .into());
     }
 
-    send_daemon_command_to_socket_with_cancellation_deadline(
-        socket_path,
-        command,
-        cancellation_deadline,
-    )
-    .await
+    send_daemon_command_to_socket(socket_path, command).await
 }
 
 #[cfg(unix)]
@@ -896,6 +868,8 @@ pub(crate) async fn send_daemon_command_to_socket(
     send_daemon_command_to_socket_with_cancellation_deadline(socket_path, command, None).await
 }
 
+/// A same-identity cancellation may use its remaining operation budget for
+/// the acknowledgement, including when the client pins a recorded endpoint.
 #[cfg(unix)]
 pub(super) async fn send_daemon_command_to_socket_with_cancellation_deadline(
     socket_path: &Path,
