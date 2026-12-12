@@ -383,8 +383,8 @@ pub fn should_require_workers() -> bool {
 pub fn load_workers_or_skip() -> Option<TestWorkersConfig> {
     let required = should_require_workers();
 
-    if !required && should_skip_worker_check() {
-        eprintln!("Skipping: {ENV_SKIP_WORKER_CHECK} is set");
+    if !required && should_skip_all_tests() {
+        eprintln!("Skipping: {ENV_SKIP_ALL_TESTS} is set");
         return None;
     }
 
