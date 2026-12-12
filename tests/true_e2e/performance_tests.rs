@@ -19,10 +19,7 @@
 //!
 //! This implements bead bd-1nhd: True E2E Performance & Timing Budget Tests
 
-use rch_common::e2e::{
-    LogLevel, LogSource, TestConfigError, TestLoggerBuilder, TestWorkersConfig,
-    should_skip_worker_check,
-};
+use rch_common::e2e::{LogLevel, LogSource, TestLoggerBuilder, TestWorkersConfig};
 use rch_common::patterns::classify_command;
 use rch_common::ssh::{KnownHostsPolicy, SshClient, SshOptions};
 use std::time::{Duration, Instant};
@@ -122,28 +119,7 @@ impl TimingStats {
 
 /// Skip the test if no real workers are available.
 fn require_workers() -> Option<TestWorkersConfig> {
-    if should_skip_worker_check() {
-        eprintln!("Skipping: RCH_E2E_SKIP_WORKER_CHECK is set");
-        return None;
-    }
-
-    match TestWorkersConfig::load() {
-        Ok(config) => {
-            if !config.has_enabled_workers() {
-                eprintln!("Skipping: No enabled workers in configuration");
-                return None;
-            }
-            Some(config)
-        }
-        Err(TestConfigError::NotFound(path)) => {
-            eprintln!("Skipping: Config not found at {}", path.display());
-            None
-        }
-        Err(e) => {
-            eprintln!("Skipping: Failed to load config: {e}");
-            None
-        }
-    }
+    rch_common::e2e::load_workers_or_skip()
 }
 
 /// Get a single enabled worker for testing.
@@ -462,9 +438,11 @@ async fn test_worker_selection_timing() {
     };
 
     // Test SSH connection establishment time (this is part of "worker selection")
-    let mut samples = Vec::with_capacity(10);
+    let iterations = 10;
+    let mut samples = Vec::with_capacity(iterations);
+    let mut failures = Vec::new();
 
-    for i in 0..10 {
+    for i in 0..iterations {
         let worker_config = worker_entry.to_worker_config();
         let options = SshOptions {
             connect_timeout: Duration::from_secs(config.settings.ssh_connection_timeout_secs),
@@ -477,10 +455,22 @@ async fn test_worker_selection_timing() {
         let result = client.connect().await;
         let elapsed = start.elapsed();
 
-        if result.is_ok() {
-            samples.push(elapsed);
-            client.disconnect().await.ok();
-        }
+        let succeeded = match result {
+            Ok(()) => {
+                samples.push(elapsed);
+                client.disconnect().await.ok();
+                true
+            }
+            Err(e) => {
+                let msg = format!("iteration {i}: {e}");
+                logger.error(format!(
+                    "SSH connection failed for worker {} on {msg}",
+                    worker_entry.id
+                ));
+                failures.push(msg);
+                false
+            }
+        };
 
         logger.log_with_context(
             LogLevel::Info,
@@ -490,27 +480,52 @@ async fn test_worker_selection_timing() {
                 ("phase".to_string(), "measure".to_string()),
                 ("iteration".to_string(), i.to_string()),
                 ("elapsed_ms".to_string(), elapsed.as_millis().to_string()),
-                ("success".to_string(), result.is_ok().to_string()),
+                ("success".to_string(), succeeded.to_string()),
             ],
         );
     }
 
-    if !samples.is_empty() {
-        let stats = TimingStats::compute(&samples);
+    assert!(
+        failures.is_empty(),
+        "SSH connection failed during worker selection timing for worker {} ({}/{iterations} failed): {}",
+        worker_entry.id,
+        failures.len(),
+        failures.join("; ")
+    );
+    assert_eq!(
+        samples.len(),
+        iterations,
+        "All {iterations} SSH connection timing iterations must succeed for worker {}",
+        worker_entry.id
+    );
 
-        logger.log_with_context(
-            LogLevel::Info,
-            LogSource::Custom("performance".to_string()),
-            "Worker connection statistics",
-            vec![
-                ("phase".to_string(), "stats".to_string()),
-                ("samples".to_string(), stats.samples.to_string()),
-                ("mean_ms".to_string(), (stats.mean_us / 1000).to_string()),
-                ("p95_ms".to_string(), (stats.p95_us / 1000).to_string()),
-                ("max_ms".to_string(), (stats.max_us / 1000).to_string()),
-            ],
-        );
-    }
+    let stats = TimingStats::compute(&samples);
+    let timeout_secs = config.settings.ssh_connection_timeout_secs;
+    let timeout_budget_us = timeout_secs.saturating_mul(1_000_000);
+
+    logger.log_with_context(
+        LogLevel::Info,
+        LogSource::Custom("performance".to_string()),
+        "Worker connection statistics",
+        vec![
+            ("phase".to_string(), "stats".to_string()),
+            ("samples".to_string(), stats.samples.to_string()),
+            ("mean_ms".to_string(), (stats.mean_us / 1000).to_string()),
+            ("p95_ms".to_string(), (stats.p95_us / 1000).to_string()),
+            ("max_ms".to_string(), (stats.max_us / 1000).to_string()),
+            (
+                "timeout_budget_us".to_string(),
+                timeout_budget_us.to_string(),
+            ),
+        ],
+    );
+
+    assert!(
+        stats.p95_us <= timeout_budget_us,
+        "Worker {} connection p95 ({}us) exceeded SSH connection timeout budget ({timeout_budget_us}us)",
+        worker_entry.id,
+        stats.p95_us
+    );
 
     logger.info("Worker selection timing test completed");
     logger.print_summary();

@@ -77,3 +77,4 @@ pub use output::{
     BinaryComparison, CapturedOutput, ComparisonResult, NormalizationResult,
     NormalizationTransform, OutputComparison, OutputNormalizer,
 };
+pub use rch_common::e2e::{ENV_REQUIRE_WORKERS, load_workers_or_skip, should_require_workers};

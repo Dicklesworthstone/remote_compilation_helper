@@ -24,6 +24,7 @@ use rch_common::e2e::{HarnessResult, LogLevel, LogSource, TestHarnessBuilder, Te
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 /// Get the absolute path to the project root directory
@@ -37,6 +38,12 @@ fn project_root() -> PathBuf {
 
 /// Get the path to the rch binary
 fn rch_binary_path() -> PathBuf {
+    if let Some(bin) = option_env!("CARGO_BIN_EXE_rch") {
+        let path = PathBuf::from(bin);
+        if path.exists() {
+            return path;
+        }
+    }
     // Respect CARGO_TARGET_DIR if set, otherwise use default target/debug
     let target_dir = if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
         PathBuf::from(target_dir)
@@ -55,6 +62,68 @@ fn rchd_binary_path() -> PathBuf {
         project_root().join("target")
     };
     target_dir.join("debug").join("rchd")
+}
+
+/// Invoke the real `rch` binary in Claude Code PreToolUse hook mode with JSON on stdin,
+/// pointing at `socket_path` with daemon auto-start disabled so fail-open behavior is exercised.
+fn run_rch_hook(
+    socket_path: &std::path::Path,
+    config_home: &std::path::Path,
+    stdin_payload: &str,
+) -> std::io::Result<std::process::Output> {
+    let mut child = Command::new(rch_binary_path())
+        .env("RCH_SOCKET_PATH", socket_path)
+        .env("RCH_NO_SELF_HEALING", "1")
+        .env("RCH_HOOK_STARTS_DAEMON", "0")
+        .env("RCH_REQUIRE_REMOTE", "0")
+        .env("XDG_CONFIG_HOME", config_home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(stdin_payload.as_bytes())?;
+    }
+
+    child.wait_with_output()
+}
+
+/// Assert that hook stdout represents a fail-open allow (empty passthrough or non-denying JSON).
+fn assert_hook_failed_open(
+    harness: &rch_common::e2e::TestHarness,
+    output: &std::process::Output,
+    context: &str,
+) -> HarnessResult<()> {
+    let exit_code = output.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    harness.assert(
+        output.status.success(),
+        &format!(
+            "{context}: hook must exit 0 on fail-open, got {exit_code}; stdout={stdout:?}; stderr={stderr:?}"
+        ),
+    )?;
+
+    let trimmed = stdout.trim();
+    if !trimmed.is_empty() {
+        let parsed: serde_json::Value = serde_json::from_str(trimmed).unwrap_or_else(|e| {
+            panic!("{context}: non-empty hook stdout must be valid JSON ({e}): {trimmed}")
+        });
+        let decision = parsed
+            .pointer("/hookSpecificOutput/permissionDecision")
+            .and_then(|v| v.as_str());
+        harness.assert(
+            decision != Some("deny"),
+            &format!("{context}: hook must NOT deny on fail-open; stdout={trimmed}"),
+        )?;
+        harness.assert(
+            parsed.get("decision").and_then(|v| v.as_str()) != Some("block"),
+            &format!("{context}: hook must NOT block on fail-open; stdout={trimmed}"),
+        )?;
+    }
+    Ok(())
 }
 
 /// Send a request to the daemon via Unix socket and get the response body
@@ -183,25 +252,36 @@ fn test_failopen_daemon_not_running() -> HarnessResult<()> {
         )?;
     }
 
-    // Test that the rch binary handles missing daemon gracefully
-    // by checking if 'rch --help' works (doesn't require daemon)
-    let result = harness.exec_rch(["--help"])?;
+    // Exercise real `rch` hook mode against the nonexistent daemon socket with auto-start disabled.
+    // The hook MUST fail open (exit 0, never deny/block) so local compilation can proceed.
+    let isolated_config_home = harness.test_dir().join("isolated_xdg_config");
+    std::fs::create_dir_all(&isolated_config_home).expect("create isolated XDG_CONFIG_HOME");
+    let hook_payload = r#"{"tool_name":"Bash","tool_input":{"command":"cargo check"}}"#;
+    let hook_output = run_rch_hook(&socket_path, &isolated_config_home, hook_payload)
+        .expect("failed to execute rch in hook mode");
 
     logger.log_with_context(
         LogLevel::Info,
         LogSource::Custom("failopen".to_string()),
-        "rch --help execution",
+        "rch hook execution without daemon",
         vec![
-            ("phase".to_string(), "verify_binary".to_string()),
-            ("exit_code".to_string(), result.exit_code.to_string()),
+            ("phase".to_string(), "verify_hook_failopen".to_string()),
             (
-                "has_help_output".to_string(),
-                result.stdout.contains("Usage").to_string(),
+                "exit_code".to_string(),
+                hook_output.status.code().unwrap_or(-1).to_string(),
+            ),
+            (
+                "stdout_len".to_string(),
+                hook_output.stdout.len().to_string(),
             ),
         ],
     );
 
-    harness.assert_success(&result, "rch --help should succeed without daemon")?;
+    assert_hook_failed_open(
+        &harness,
+        &hook_output,
+        "compilation command with daemon not running",
+    )?;
 
     logger.info("Daemon-not-running fallback test passed");
     harness.mark_passed();
@@ -910,42 +990,64 @@ fn test_failopen_hook_graceful_degradation() -> HarnessResult<()> {
         .rchd_binary(rchd_binary_path())
         .build()?;
 
-    // Test that rch binary provides useful help even without daemon
-    let help_result = harness.exec_rch(["--help"])?;
+    // Exercise real hook mode graceful degradation under three conditions:
+    // 1. Compilation command when daemon socket does not exist -> fail-open allow (exit 0)
+    // 2. Non-compilation command -> immediate empty passthrough (exit 0)
+    // 3. Malformed JSON on stdin -> fail-open allow (exit 0, never crash or deny)
+    let socket_path = harness.test_dir().join("missing_degradation.sock");
+    let isolated_config_home = harness.test_dir().join("isolated_xdg_config");
+    std::fs::create_dir_all(&isolated_config_home).expect("create isolated XDG_CONFIG_HOME");
+
+    let compile_out = run_rch_hook(
+        &socket_path,
+        &isolated_config_home,
+        r#"{"tool_name":"Bash","tool_input":{"command":"cargo build --lib"}}"#,
+    )
+    .expect("failed to execute rch hook for compilation command");
+    assert_hook_failed_open(
+        &harness,
+        &compile_out,
+        "compilation command without running daemon",
+    )?;
+
+    let non_compile_out = run_rch_hook(
+        &socket_path,
+        &isolated_config_home,
+        r#"{"tool_name":"Bash","tool_input":{"command":"echo hello"}}"#,
+    )
+    .expect("failed to execute rch hook for non-compilation command");
+    assert_hook_failed_open(&harness, &non_compile_out, "non-compilation passthrough")?;
+    harness.assert(
+        String::from_utf8_lossy(&non_compile_out.stdout)
+            .trim()
+            .is_empty(),
+        "Non-compilation hook passthrough should emit empty stdout",
+    )?;
+
+    let malformed_out = run_rch_hook(&socket_path, &isolated_config_home, "{not-valid-json")
+        .expect("failed to execute rch hook with malformed stdin");
+    assert_hook_failed_open(&harness, &malformed_out, "malformed JSON stdin")?;
 
     logger.log_with_context(
         LogLevel::Info,
         LogSource::Custom("failopen".to_string()),
-        "Hook help output",
-        vec![
-            ("phase".to_string(), "test".to_string()),
-            ("exit_code".to_string(), help_result.exit_code.to_string()),
-            (
-                "has_usage".to_string(),
-                help_result.stdout.contains("Usage").to_string(),
-            ),
-        ],
-    );
-
-    harness.assert_success(&help_result, "rch --help should work without daemon")?;
-
-    // Test version command
-    let version_result = harness.exec_rch(["--version"])?;
-
-    logger.log_with_context(
-        LogLevel::Info,
-        LogSource::Custom("failopen".to_string()),
-        "Hook version output",
+        "Hook graceful degradation verified across compilation, passthrough, and malformed JSON",
         vec![
             ("phase".to_string(), "verify".to_string()),
             (
-                "exit_code".to_string(),
-                version_result.exit_code.to_string(),
+                "compile_exit".to_string(),
+                compile_out.status.code().unwrap_or(-1).to_string(),
+            ),
+            (
+                "non_compile_exit".to_string(),
+                non_compile_out.status.code().unwrap_or(-1).to_string(),
+            ),
+            (
+                "malformed_exit".to_string(),
+                malformed_out.status.code().unwrap_or(-1).to_string(),
             ),
         ],
     );
-
-    harness.assert_success(&version_result, "rch --version should work without daemon")?;
 
     logger.info("Hook graceful degradation test passed");
     harness.mark_passed();

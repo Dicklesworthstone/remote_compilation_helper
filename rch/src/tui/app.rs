@@ -16,8 +16,9 @@ use crate::tui::state::{ConfirmAction, ConfirmDialog};
 #[cfg(any(unix, test))]
 use crate::tui::{
     state::{
-        ActiveBuild, BuildProgress, BuildStatus, CircuitState, DaemonState, HistoricalBuild, Panel,
-        Status, TuiState, WorkerState, WorkerStatus,
+        ActiveBuild, BuildProgress, BuildStatus, CircuitState, DaemonState, HistoricalBuild,
+        HistoricalBuildDetailInfo, Panel, Status, TuiState, WorkerDetailInfo, WorkerState,
+        WorkerStatus,
     },
     widgets,
 };
@@ -37,9 +38,19 @@ use ftui_render::grapheme_pool::GraphemePool;
 #[cfg(unix)]
 use ftui_tty::{TtyBackend, TtySessionOptions};
 #[cfg(any(unix, test))]
+use std::collections::HashMap;
+#[cfg(unix)]
+use std::io::Write as _;
+#[cfg(any(unix, test))]
 use std::path::PathBuf;
 #[cfg(any(unix, test))]
 use std::time::{Duration, Instant};
+#[cfg(unix)]
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
+use tokio::net::UnixStream;
+#[cfg(unix)]
+use tokio::sync::mpsc;
 
 /// Configuration for the TUI dashboard.
 #[derive(Debug, Clone)]
@@ -256,6 +267,13 @@ fn state_to_json(state: &TuiState) -> serde_json::Value {
         "high_contrast": state.high_contrast,
         "color_blind": state.color_blind,
         "error": &state.error,
+        "detail_modal": &state.detail_modal,
+        "log_view": state.log_view.as_ref().map(|lv| serde_json::json!({
+            "build_id": &lv.build_id,
+            "line_count": lv.lines.len(),
+            "auto_scroll": lv.auto_scroll,
+            "status_message": &lv.status_message,
+        })),
         // Operator-facing remediation snapshot (bd-..14.4): present in the
         // dump-state automation surface so dashboards/scripts can read the same
         // redacted view the interactive overlay renders.
@@ -286,7 +304,7 @@ fn apply_mock_data(state: &mut TuiState) {
             circuit: CircuitState::Closed,
             total_slots: 16,
             used_slots: 4,
-            latency_ms: 12,
+            latency_ms: Some(12),
             last_seen: Utc::now(),
             builds_completed: 3,
         },
@@ -297,7 +315,7 @@ fn apply_mock_data(state: &mut TuiState) {
             circuit: CircuitState::HalfOpen,
             total_slots: 32,
             used_slots: 20,
-            latency_ms: 25,
+            latency_ms: Some(25),
             last_seen: Utc::now(),
             builds_completed: 9,
         },
@@ -308,7 +326,7 @@ fn apply_mock_data(state: &mut TuiState) {
             circuit: CircuitState::Open,
             total_slots: 8,
             used_slots: 7,
-            latency_ms: 40,
+            latency_ms: Some(40),
             last_seen: Utc::now(),
             builds_completed: 1,
         },
@@ -396,12 +414,257 @@ fn build_mock_remediation_view() -> rch_common::remediation_view::RemediationVie
     assemble(&inputs, 1_700_000_000_000)
 }
 
+/// Map daemon `heartbeat_phase` strings to `BuildStatus`.
+#[cfg(any(unix, test))]
+fn map_heartbeat_phase_to_status(phase: Option<&str>) -> BuildStatus {
+    match phase.map(str::to_ascii_lowercase).as_deref() {
+        Some("pending" | "queued") => BuildStatus::Pending,
+        Some("sync_up" | "sync" | "syncing" | "upload" | "transfer_in") => BuildStatus::Syncing,
+        Some("sync_down" | "download" | "downloading" | "finalize" | "artifacts") => {
+            BuildStatus::Downloading
+        }
+        Some("completed" | "done") => BuildStatus::Completed,
+        Some("failed" | "error") => BuildStatus::Failed,
+        _ => BuildStatus::Compiling,
+    }
+}
+
+/// Format a raw JSONL event line from daemon `GET /events` if it belongs to `target_build_id`.
+#[cfg(any(unix, test))]
+pub fn format_daemon_event_for_build(raw_line: &str, target_build_id: &str) -> Option<String> {
+    let trimmed = raw_line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let event: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    let event_name = event.get("event")?.as_str()?;
+    let data = event.get("data")?;
+
+    let matches_target = |v: &serde_json::Value| -> bool {
+        if let Some(id_num) = v.as_u64() {
+            id_num.to_string() == target_build_id
+        } else if let Some(id_str) = v.as_str() {
+            id_str == target_build_id
+        } else {
+            false
+        }
+    };
+
+    let build_matches = data.get("build_id").is_some_and(matches_target)
+        || data.get("id").is_some_and(matches_target)
+        || data.get("id_text").is_some_and(matches_target);
+    if !build_matches {
+        return None;
+    }
+
+    let ts = event
+        .get("timestamp")
+        .and_then(|t| t.as_str())
+        .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+        .map(|dt| dt.format("%H:%M:%S").to_string())
+        .unwrap_or_else(|| "--:--:--".to_string());
+
+    match event_name {
+        "build_started" => {
+            let worker = data
+                .get("worker_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            let cmd = data.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            Some(format!("[{ts}] Building on {worker}: {cmd}"))
+        }
+        "build_heartbeat" => {
+            let phase = data
+                .get("phase")
+                .and_then(|v| v.as_str())
+                .unwrap_or("execute");
+            let detail = data
+                .get("detail")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty());
+            let pct = data
+                .get("progress_percent")
+                .and_then(|v| v.as_f64())
+                .map(|p| format!(" ({:.0}%)", p.clamp(0.0, 100.0)))
+                .unwrap_or_default();
+            let counter = data
+                .get("progress_counter")
+                .and_then(|v| v.as_u64())
+                .map(|c| format!(" #{c}"))
+                .unwrap_or_default();
+            let detail_part = detail.map(|d| format!(": {d}")).unwrap_or_default();
+            Some(format!(
+                "[{ts}] Compiling [{phase}{pct}{counter}]{detail_part}"
+            ))
+        }
+        "build_preparation_completed" => {
+            let exit_code = data.get("exit_code").and_then(|v| v.as_i64()).unwrap_or(-1);
+            if exit_code == 0 {
+                Some(format!("[{ts}] Finished preparation (exit 0)"))
+            } else {
+                Some(format!(
+                    "[{ts}] error: preparation failed (exit {exit_code})"
+                ))
+            }
+        }
+        "build_completed" => {
+            let exit_code = data.get("exit_code").and_then(|v| v.as_i64()).unwrap_or(-1);
+            let duration_ms = data
+                .get("duration_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            if exit_code == 0 {
+                Some(format!("[{ts}] Finished build (exit 0, {duration_ms}ms)"))
+            } else {
+                Some(format!(
+                    "[{ts}] error: build failed (exit {exit_code}, {duration_ms}ms)"
+                ))
+            }
+        }
+        "build_cancelled" => {
+            let reason = data
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("cancelled");
+            Some(format!("[{ts}] warning: build cancelled ({reason})"))
+        }
+        other => Some(format!("[{ts}] {other}: {data}")),
+    }
+}
+
+/// Messages sent from the background daemon `/events` reader task to the TUI loop.
+#[cfg(unix)]
+enum LogStreamUpdate {
+    Line(String),
+    Status(String),
+}
+
+/// Connect to daemon Unix socket `GET /events` and stream formatted build log lines.
+#[cfg(unix)]
+async fn stream_build_events_from_socket(
+    socket_path: PathBuf,
+    build_id: String,
+    tx: mpsc::UnboundedSender<LogStreamUpdate>,
+) {
+    if socket_path.as_os_str().is_empty() {
+        let _ = tx.send(LogStreamUpdate::Status(
+            "Daemon socket path unavailable; showing status heartbeats only.".to_string(),
+        ));
+        return;
+    }
+
+    let stream = match UnixStream::connect(&socket_path).await {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = tx.send(LogStreamUpdate::Status(format!(
+                "Daemon event stream unavailable ({err}); showing status heartbeats."
+            )));
+            return;
+        }
+    };
+
+    let (reader, mut writer) = stream.into_split();
+    if let Err(err) = writer.write_all(b"GET /events\n").await {
+        let _ = tx.send(LogStreamUpdate::Status(format!(
+            "Failed to subscribe to daemon /events: {err}"
+        )));
+        return;
+    }
+    let _ = writer.flush().await;
+
+    let mut reader = BufReader::new(reader);
+    let mut header_line = String::new();
+    loop {
+        header_line.clear();
+        match reader.read_line(&mut header_line).await {
+            Ok(0) => {
+                let _ = tx.send(LogStreamUpdate::Status(
+                    "Daemon closed event stream before sending headers.".to_string(),
+                ));
+                return;
+            }
+            Ok(_) if header_line.trim().is_empty() => break,
+            Ok(_) => {}
+            Err(err) => {
+                let _ = tx.send(LogStreamUpdate::Status(format!(
+                    "Daemon event stream read error: {err}"
+                )));
+                return;
+            }
+        }
+    }
+
+    let _ = tx.send(LogStreamUpdate::Status(format!(
+        "Connected to daemon /events for build {build_id}; waiting for events..."
+    )));
+
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line).await {
+            Ok(0) => {
+                let _ = tx.send(LogStreamUpdate::Status(
+                    "Daemon event stream closed.".to_string(),
+                ));
+                break;
+            }
+            Ok(_) => {
+                if let Some(formatted) = format_daemon_event_for_build(&line, &build_id)
+                    && tx.send(LogStreamUpdate::Line(formatted)).is_err()
+                {
+                    break;
+                }
+            }
+            Err(err) => {
+                let _ = tx.send(LogStreamUpdate::Status(format!(
+                    "Daemon event stream disconnected: {err}"
+                )));
+                break;
+            }
+        }
+    }
+}
+
+/// Wrap an OSC-52 sequence for tmux DCS passthrough when running inside tmux.
+#[cfg(any(unix, test))]
+fn format_terminal_osc52(osc52: &str, in_tmux: bool) -> String {
+    if in_tmux {
+        let escaped = osc52.replace('\x1b', "\x1b\x1b");
+        format!("\x1bPtmux;{escaped}\x1b\\")
+    } else {
+        osc52.to_string()
+    }
+}
+
+/// Emit an OSC-52 clipboard sequence directly to the controlling terminal stdout.
+#[cfg(unix)]
+fn emit_osc52_to_terminal(osc52: &str) {
+    let in_tmux = std::env::var_os("TMUX").is_some();
+    let wire = format_terminal_osc52(osc52, in_tmux);
+    let mut stdout = std::io::stdout();
+    let _ = stdout.write_all(wire.as_bytes());
+    let _ = stdout.flush();
+}
+
 /// Convert daemon API response to TUI state types.
 #[cfg(any(unix, test))]
 fn update_state_from_daemon(state: &mut TuiState, response: DaemonFullStatusResponse) {
     // Operator-facing remediation snapshot (assembled by the daemon). Extract
     // before the rest of `response` is consumed field-by-field below.
     state.remediation = response.remediation;
+
+    // Aggregate real transfer volume and per-worker completed build counts from recent builds.
+    let mut total_bytes_transferred: u64 = 0;
+    let mut worker_build_counts: HashMap<String, u32> = HashMap::new();
+    for build in &response.recent_builds {
+        if let Some(bytes) = build.bytes_transferred {
+            total_bytes_transferred = total_bytes_transferred.saturating_add(bytes);
+        }
+        if let Some(ref wid) = build.worker_id {
+            let entry = worker_build_counts.entry(wid.clone()).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
+    }
 
     // Update daemon state
     state.daemon = DaemonState {
@@ -411,10 +674,11 @@ fn update_state_from_daemon(state: &mut TuiState, response: DaemonFullStatusResp
         config_path: PathBuf::new(),
         socket_path: PathBuf::from(&response.daemon.socket_path),
         builds_today: response.stats.total_builds as u32,
-        bytes_transferred: 0,
+        bytes_transferred: total_bytes_transferred,
     };
 
-    // Update workers
+    // Update workers and rich worker detail snapshots
+    state.worker_details.clear();
     state.workers = response
         .workers
         .into_iter()
@@ -432,6 +696,38 @@ fn update_state_from_daemon(state: &mut TuiState, response: DaemonFullStatusResp
                 "half_open" => CircuitState::HalfOpen,
                 _ => CircuitState::Open,
             };
+            let latency_ms = w.latency_ms.map(|ms| u32::try_from(ms).unwrap_or(u32::MAX));
+            let builds_completed = worker_build_counts.get(&w.id).copied().unwrap_or(0);
+            state.worker_details.insert(
+                w.id.clone(),
+                WorkerDetailInfo {
+                    user: w.user,
+                    speed_score: w.speed_score,
+                    consecutive_failures: w.consecutive_failures,
+                    recovery_in_secs: w.recovery_in_secs,
+                    failure_history: w.failure_history,
+                    last_error: w.last_error,
+                    pressure_state: w.pressure_state,
+                    pressure_confidence: w.pressure_confidence,
+                    pressure_reason_code: w.pressure_reason_code,
+                    pressure_disk_free_gb: w.pressure_disk_free_gb,
+                    pressure_disk_total_gb: w.pressure_disk_total_gb,
+                    pressure_disk_free_ratio: w.pressure_disk_free_ratio,
+                    pressure_build_disk_free_gb: w.pressure_build_disk_free_gb,
+                    pressure_build_disk_total_gb: w.pressure_build_disk_total_gb,
+                    pressure_disk_io_util_pct: w.pressure_disk_io_util_pct,
+                    pressure_memory_pressure: w.pressure_memory_pressure,
+                    pressure_telemetry_age_secs: w.pressure_telemetry_age_secs,
+                    pressure_telemetry_fresh: w.pressure_telemetry_fresh,
+                    bypass_reason: w
+                        .bypass
+                        .map(|b| format!("{} ({:?})", b.reason_code, b.failure_class)),
+                    admin_disable_reason: w.admin_disable.map(|a| {
+                        a.reason
+                            .unwrap_or_else(|| "administratively disabled".to_string())
+                    }),
+                },
+            );
             WorkerState {
                 id: w.id,
                 host: w.host,
@@ -439,14 +735,14 @@ fn update_state_from_daemon(state: &mut TuiState, response: DaemonFullStatusResp
                 circuit,
                 total_slots: w.total_slots,
                 used_slots: w.used_slots,
-                latency_ms: 0,
+                latency_ms,
                 last_seen: Utc::now(),
-                builds_completed: 0,
+                builds_completed,
             }
         })
         .collect();
 
-    // Update active builds
+    // Update active builds from real heartbeat phase/percent/detail fields
     state.active_builds = response
         .active_builds
         .into_iter()
@@ -454,23 +750,56 @@ fn update_state_from_daemon(state: &mut TuiState, response: DaemonFullStatusResp
             let started_at = DateTime::parse_from_rfc3339(&b.started_at)
                 .map(|dt| dt.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now());
+            let build_id = b.id_text.unwrap_or_else(|| b.id.to_string());
+            let status = map_heartbeat_phase_to_status(b.heartbeat_phase.as_deref());
+            let phase = b
+                .heartbeat_phase
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "compiling".to_string());
+            let percent = b
+                .heartbeat_percent
+                .filter(|p| p.is_finite())
+                .map(|p| p.round().clamp(0.0, 100.0) as u8);
+            let current_file = b.heartbeat_detail.filter(|s| !s.is_empty());
+
+            // If the log viewer is open on this active build, append distinct heartbeat updates.
+            if let Some(ref mut log_view) = state.log_view
+                && log_view.build_id == build_id
+            {
+                let pct_part = percent.map(|p| format!(" ({p}%)")).unwrap_or_default();
+                let detail_part = current_file
+                    .as_deref()
+                    .map(|d| format!(": {d}"))
+                    .unwrap_or_default();
+                let counter_part = b
+                    .heartbeat_counter
+                    .map(|c| format!(" #{c}"))
+                    .unwrap_or_default();
+                let snapshot_line =
+                    format!("Compiling [{phase}{pct_part}{counter_part}]{detail_part}");
+                if log_view.lines.back().map(String::as_str) != Some(snapshot_line.as_str()) {
+                    log_view.push_line(snapshot_line);
+                }
+            }
+
             ActiveBuild {
-                id: b.id.to_string(),
+                id: build_id,
                 command: b.command,
                 worker: Some(b.worker_id),
                 started_at,
                 progress: Some(BuildProgress {
-                    phase: "compiling".to_string(),
-                    percent: None,
-                    current_file: None,
+                    phase,
+                    percent,
+                    current_file,
                 }),
-                status: BuildStatus::Compiling,
+                status,
             }
         })
         .collect();
 
-    // Update build history
+    // Update build history and rich build detail snapshots
     state.build_history.clear();
+    state.build_details.clear();
     for b in response.recent_builds.into_iter().take(100) {
         let started_at = DateTime::parse_from_rfc3339(&b.started_at)
             .map(|dt| dt.with_timezone(&Utc))
@@ -478,8 +807,19 @@ fn update_state_from_daemon(state: &mut TuiState, response: DaemonFullStatusResp
         let completed_at = DateTime::parse_from_rfc3339(&b.completed_at)
             .map(|dt| dt.with_timezone(&Utc))
             .unwrap_or_else(|_| Utc::now());
+        let id = b.id.to_string();
+        state.build_details.insert(
+            id.clone(),
+            HistoricalBuildDetailInfo {
+                project_id: b.project_id,
+                location: b.location,
+                bytes_transferred: b.bytes_transferred,
+                timing: b.timing,
+                cancellation: b.cancellation,
+            },
+        );
         state.build_history.push_back(HistoricalBuild {
-            id: b.id.to_string(),
+            id,
             command: b.command,
             worker: b.worker_id,
             started_at,
@@ -498,8 +838,48 @@ async fn run_app(backend: &mut TtyBackend, state: &mut TuiState, config: &TuiCon
     let refresh_interval = Duration::from_millis(config.refresh_interval_ms * 5); // Refresh every 5 ticks
     let mut pool = GraphemePool::new();
     let mut prev_buf: Option<Buffer> = None;
+    let mut active_log_stream: Option<(
+        String,
+        mpsc::UnboundedReceiver<LogStreamUpdate>,
+        tokio::task::JoinHandle<()>,
+    )> = None;
 
     loop {
+        // Synchronize background daemon /events subscriber with the open log view.
+        let desired_build_id = state.log_view.as_ref().map(|lv| lv.build_id.clone());
+        match (&active_log_stream, desired_build_id) {
+            (Some((running_id, _, _)), Some(ref desired)) if running_id == desired => {}
+            (_, Some(desired)) => {
+                if let Some((_, _, handle)) = active_log_stream.take() {
+                    handle.abort();
+                }
+                if !config.mock_data {
+                    let (tx, rx) = mpsc::unbounded_channel();
+                    let socket_path = state.daemon.socket_path.clone();
+                    let build_id_clone = desired.clone();
+                    let handle = tokio::spawn(async move {
+                        stream_build_events_from_socket(socket_path, build_id_clone, tx).await;
+                    });
+                    active_log_stream = Some((desired, rx, handle));
+                }
+            }
+            (_, None) => {
+                if let Some((_, _, handle)) = active_log_stream.take() {
+                    handle.abort();
+                }
+            }
+        }
+
+        // Drain any live log lines or status updates received from daemon /events.
+        if let (Some((_, rx, _)), Some(log_view)) = (&mut active_log_stream, &mut state.log_view) {
+            while let Ok(update) = rx.try_recv() {
+                match update {
+                    LogStreamUpdate::Line(line) => log_view.push_line(line),
+                    LogStreamUpdate::Status(msg) => log_view.status_message = Some(msg),
+                }
+            }
+        }
+
         // Draw UI via ftui frame
         let (w, h) = backend.events().size()?;
         {
@@ -524,12 +904,16 @@ async fn run_app(backend: &mut TtyBackend, state: &mut TuiState, config: &TuiCon
             match action {
                 Action::Quit => {
                     // If an overlay is open, close it; otherwise quit
-                    if state.show_remediation {
+                    if state.detail_modal.is_some() {
+                        state.detail_modal = None;
+                    } else if state.show_remediation {
                         state.show_remediation = false;
                     } else if state.show_help {
                         state.show_help = false;
                     } else if state.filter_mode {
                         state.filter_mode = false;
+                    } else if state.log_view.is_some() {
+                        state.log_view = None;
                     } else {
                         state.should_quit = true;
                     }
@@ -613,7 +997,9 @@ async fn run_app(backend: &mut TtyBackend, state: &mut TuiState, config: &TuiCon
                 }
                 Action::Back => {
                     // Handle back action - close overlays or go back
-                    if state.show_remediation {
+                    if state.detail_modal.is_some() {
+                        state.detail_modal = None;
+                    } else if state.show_remediation {
                         state.show_remediation = false;
                     } else if state.show_help {
                         state.show_help = false;
@@ -640,8 +1026,11 @@ async fn run_app(backend: &mut TtyBackend, state: &mut TuiState, config: &TuiCon
                     }
                 }
                 Action::Copy => {
-                    // Copy selected item to clipboard
+                    // Copy selected item to clipboard via OSC-52 terminal sequence
                     state.copy_selected();
+                    if let Some(ref seq) = state.last_osc52 {
+                        emit_osc52_to_terminal(seq);
+                    }
                 }
                 Action::SortCycle => {
                     // Cycle sort order (only in build history panel)
@@ -822,6 +1211,9 @@ async fn run_app(backend: &mut TtyBackend, state: &mut TuiState, config: &TuiCon
         }
 
         if state.should_quit {
+            if let Some((_, _, handle)) = active_log_stream.take() {
+                handle.abort();
+            }
             break;
         }
     }
@@ -900,6 +1292,7 @@ mod tests {
             used_slots: 2,
             total_slots: 8,
             speed_score: 75.0,
+            latency_ms: Some(18),
             last_error: None,
             consecutive_failures: 0,
             recovery_in_secs: None,
@@ -1098,7 +1491,20 @@ mod tests {
         assert_eq!(state.active_builds[0].status, BuildStatus::Compiling);
         assert_eq!(
             state.active_builds[0].progress.as_ref().unwrap().phase,
-            "compiling"
+            "execute"
+        );
+        assert_eq!(
+            state.active_builds[0].progress.as_ref().unwrap().percent,
+            Some(50)
+        );
+        assert_eq!(
+            state.active_builds[0]
+                .progress
+                .as_ref()
+                .unwrap()
+                .current_file
+                .as_deref(),
+            Some("Compiling")
         );
         assert_eq!(state.active_builds[0].worker.as_deref(), Some("worker-1"));
         info!("TEST PASS: test_update_state_active_builds_mapping");
@@ -1602,5 +2008,122 @@ mod tests {
             assert!(!snapshot.is_empty());
         }
         info!("TEST PASS: test_render_with_selected_index");
+    }
+
+    #[test]
+    fn test_update_state_hydrates_live_metrics_and_details() {
+        let _guard = test_guard!();
+        let mut w1 = worker_status("worker-1", "healthy", "closed");
+        w1.latency_ms = Some(23);
+        w1.pressure_state = Some("healthy".to_string());
+        w1.pressure_disk_free_gb = Some(120.5);
+        w1.pressure_disk_total_gb = Some(256.0);
+
+        let mut w2 = worker_status("worker-2", "degraded", "half_open");
+        w2.latency_ms = None;
+
+        let mut active = active_build(77, "worker-1", "cargo build --release");
+        active.heartbeat_phase = Some("sync_up".to_string());
+        active.heartbeat_detail = Some("uploading crate graph".to_string());
+        active.heartbeat_percent = Some(33.6);
+
+        let mut rec1 = build_record(101, 0, "cargo test");
+        rec1.worker_id = Some("worker-1".to_string());
+        rec1.bytes_transferred = Some(4096);
+        let mut rec2 = build_record(102, 1, "cargo clippy");
+        rec2.worker_id = Some("worker-1".to_string());
+        rec2.bytes_transferred = Some(2048);
+
+        let response = make_response(vec![w1, w2], vec![active], vec![rec1, rec2]);
+        let mut state = TuiState::new();
+        update_state_from_daemon(&mut state, response);
+
+        assert_eq!(state.daemon.bytes_transferred, 6144);
+        assert_eq!(state.workers[0].latency_ms, Some(23));
+        assert_eq!(state.workers[0].builds_completed, 2);
+        assert_eq!(state.workers[1].latency_ms, None);
+        assert_eq!(state.workers[1].builds_completed, 0);
+        assert_eq!(state.active_builds[0].status, BuildStatus::Syncing);
+        let prog = state.active_builds[0].progress.as_ref().expect("progress");
+        assert_eq!(prog.phase, "sync_up");
+        assert_eq!(prog.percent, Some(34));
+        assert_eq!(prog.current_file.as_deref(), Some("uploading crate graph"));
+        assert!(state.worker_details.contains_key("worker-1"));
+        assert!(state.build_details.contains_key("101"));
+
+        // Verify dump-state JSON reflects live metrics cleanly.
+        let json = state_to_json(&state);
+        assert_eq!(json["daemon"]["bytes_transferred"], 6144);
+        assert_eq!(json["workers"][0]["latency_ms"], 23);
+        assert!(json["workers"][1]["latency_ms"].is_null());
+        assert_eq!(json["workers"][0]["builds_completed"], 2);
+    }
+
+    #[test]
+    fn test_format_terminal_osc52_plain_and_tmux() {
+        let osc = crate::tui::state::osc52_sequence("cargo test");
+        assert_eq!(format_terminal_osc52(&osc, false), osc);
+        let tmux = format_terminal_osc52(&osc, true);
+        assert!(tmux.starts_with("\x1bPtmux;\x1b\x1b]52;c;"));
+        assert!(tmux.ends_with("\x07\x1b\\"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_stream_build_events_from_live_unix_socket() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tokio::net::UnixListener;
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = PathBuf::from(format!(
+            "/tmp/rch-tui-ev-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create short socket dir");
+        let sock = dir.join("d.sock");
+
+        let listener = UnixListener::bind(&sock).expect("bind mock daemon socket");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept client");
+            let mut req = [0u8; 64];
+            let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut req).await;
+            let payload = concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\n\r\n",
+                "{\"event\":\"build_started\",\"data\":{\"build_id\":999,\"worker_id\":\"w-other\",\"command\":\"cargo check\"},\"timestamp\":\"2026-12-11T10:00:00Z\"}\n",
+                "{\"event\":\"build_started\",\"data\":{\"build_id\":42,\"worker_id\":\"hz4\",\"command\":\"cargo test\"},\"timestamp\":\"2026-12-11T10:00:01Z\"}\n",
+                "{\"event\":\"build_heartbeat\",\"data\":{\"build_id\":42,\"phase\":\"execute\",\"detail\":\"Compiling rch\",\"progress_percent\":65.0,\"progress_counter\":4},\"timestamp\":\"2026-12-11T10:00:02Z\"}\n",
+                "{\"event\":\"build_completed\",\"data\":{\"build_id\":42,\"exit_code\":0,\"duration_ms\":1850},\"timestamp\":\"2026-12-11T10:00:03Z\"}\n"
+            );
+            let _ = stream.write_all(payload.as_bytes()).await;
+            let _ = stream.flush().await;
+        });
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        stream_build_events_from_socket(sock.clone(), "42".to_string(), tx).await;
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut log_view = crate::tui::state::LogViewState {
+            build_id: "42".to_string(),
+            ..Default::default()
+        };
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                LogStreamUpdate::Line(line) => log_view.push_line(line),
+                LogStreamUpdate::Status(status) => log_view.status_message = Some(status),
+            }
+        }
+
+        assert_eq!(
+            log_view.lines.len(),
+            3,
+            "expected only events for build 42, got: {:?}",
+            log_view.lines
+        );
+        assert!(log_view.lines[0].contains("Building on hz4: cargo test"));
+        assert!(log_view.lines[1].contains("Compiling [execute (65%) #4]: Compiling rch"));
+        assert!(log_view.lines[2].contains("Finished build (exit 0, 1850ms)"));
     }
 }

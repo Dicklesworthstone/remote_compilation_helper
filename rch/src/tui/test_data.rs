@@ -54,7 +54,7 @@ pub fn mock_worker(id: &str) -> WorkerState {
         circuit: CircuitState::Closed,
         total_slots: 8,
         used_slots: 1,
-        latency_ms: 10,
+        latency_ms: Some(10),
         last_seen: Utc::now(),
         builds_completed: 0,
     }
@@ -83,7 +83,7 @@ pub fn mock_worker_with_status(
         circuit,
         total_slots: 8,
         used_slots: 2,
-        latency_ms: 15,
+        latency_ms: Some(15),
         last_seen: Utc::now(),
         builds_completed: 5,
     }
@@ -108,7 +108,7 @@ pub fn mock_worker_with_slots(id: &str, used_slots: u32, total_slots: u32) -> Wo
         circuit: CircuitState::Closed,
         total_slots,
         used_slots,
-        latency_ms: 10,
+        latency_ms: Some(10),
         last_seen: Utc::now(),
         builds_completed: 0,
     }
@@ -123,7 +123,7 @@ pub fn mock_worker_with_host(id: &str, host: &str) -> WorkerState {
         circuit: CircuitState::Closed,
         total_slots: 8,
         used_slots: 0,
-        latency_ms: 10,
+        latency_ms: Some(10),
         last_seen: Utc::now(),
         builds_completed: 0,
     }
@@ -389,6 +389,7 @@ pub fn mock_log_view(build_id: &str, line_count: usize) -> LogViewState {
         lines,
         scroll_offset: 0,
         auto_scroll: true,
+        status_message: None,
     }
 }
 
@@ -399,6 +400,7 @@ pub fn mock_log_view_empty(build_id: &str) -> LogViewState {
         lines: VecDeque::new(),
         scroll_offset: 0,
         auto_scroll: true,
+        status_message: None,
     }
 }
 

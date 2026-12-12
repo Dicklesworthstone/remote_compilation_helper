@@ -13,7 +13,7 @@
 //!
 //! This implements part of bead bd-12hi: True E2E Cargo Compilation Tests (bench component)
 
-use rch_common::e2e::{TestConfigError, TestWorkersConfig, should_skip_worker_check};
+use rch_common::e2e::TestWorkersConfig;
 use rch_common::ssh::{KnownHostsPolicy, SshClient, SshOptions};
 use rch_common::testing::{TestLogger, TestPhase};
 use rch_common::types::WorkerConfig;
@@ -62,28 +62,7 @@ fn bench_project_fixture_dir() -> PathBuf {
 
 /// Skip the test if no real workers are available.
 fn require_workers() -> Option<TestWorkersConfig> {
-    if should_skip_worker_check() {
-        eprintln!("Skipping: RCH_E2E_SKIP_WORKER_CHECK is set");
-        return None;
-    }
-
-    match TestWorkersConfig::load() {
-        Ok(config) => {
-            if !config.has_enabled_workers() {
-                eprintln!("Skipping: No enabled workers in configuration");
-                return None;
-            }
-            Some(config)
-        }
-        Err(TestConfigError::NotFound(path)) => {
-            eprintln!("Skipping: Config not found at {}", path.display());
-            None
-        }
-        Err(e) => {
-            eprintln!("Skipping: Failed to load config: {e}");
-            None
-        }
-    }
+    rch_common::e2e::load_workers_or_skip()
 }
 
 /// Get a single enabled worker for testing.

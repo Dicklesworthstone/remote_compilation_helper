@@ -20,37 +20,13 @@
 //!
 //! This implements bead bd-23n3: True E2E Error Handling & Recovery Tests
 
-use rch_common::e2e::{
-    LogLevel, LogSource, TestConfigError, TestLoggerBuilder, TestWorkersConfig,
-    should_skip_worker_check,
-};
+use rch_common::e2e::{LogLevel, LogSource, TestLoggerBuilder, TestWorkersConfig};
 use rch_common::ssh::{KnownHostsPolicy, SshClient, SshOptions};
 use std::time::Duration;
 
 /// Skip the test if no real workers are available.
 fn require_workers() -> Option<TestWorkersConfig> {
-    if should_skip_worker_check() {
-        eprintln!("Skipping: RCH_E2E_SKIP_WORKER_CHECK is set");
-        return None;
-    }
-
-    match TestWorkersConfig::load() {
-        Ok(config) => {
-            if !config.has_enabled_workers() {
-                eprintln!("Skipping: No enabled workers in configuration");
-                return None;
-            }
-            Some(config)
-        }
-        Err(TestConfigError::NotFound(path)) => {
-            eprintln!("Skipping: Config not found at {}", path.display());
-            None
-        }
-        Err(e) => {
-            eprintln!("Skipping: Failed to load config: {e}");
-            None
-        }
-    }
+    rch_common::e2e::load_workers_or_skip()
 }
 
 /// Get a single enabled worker for testing.
@@ -62,7 +38,7 @@ fn get_test_worker(config: &TestWorkersConfig) -> Option<&rch_common::e2e::TestW
 async fn get_connected_client(
     config: &TestWorkersConfig,
     worker_entry: &rch_common::e2e::TestWorkerEntry,
-) -> Option<SshClient> {
+) -> Result<SshClient, String> {
     let worker_config = worker_entry.to_worker_config();
     let options = SshOptions {
         connect_timeout: Duration::from_secs(config.settings.ssh_connection_timeout_secs),
@@ -72,8 +48,8 @@ async fn get_connected_client(
 
     let mut client = SshClient::new(worker_config, options);
     match client.connect().await {
-        Ok(()) => Some(client),
-        Err(_) => None,
+        Ok(()) => Ok(client),
+        Err(e) => Err(e.to_string()),
     }
 }
 
@@ -113,9 +89,16 @@ async fn test_circuit_breaker_state_tracking() {
         return;
     };
 
-    let Some(mut client) = get_connected_client(&config, worker_entry).await else {
-        logger.error("Failed to connect to worker");
-        return;
+    let mut client = match get_connected_client(&config, worker_entry).await {
+        Ok(client) => client,
+        Err(e) => {
+            logger.error(format!(
+                "Failed to connect to worker {}: {e}",
+                worker_entry.id
+            ));
+            logger.print_summary();
+            panic!("Failed to connect to worker {}: {e}", worker_entry.id);
+        }
     };
 
     // Phase: Test successful connection (circuit should be closed)
@@ -204,9 +187,16 @@ async fn test_circuit_breaker_failure_detection() {
         return;
     };
 
-    let Some(mut client) = get_connected_client(&config, worker_entry).await else {
-        logger.error("Failed to connect to worker");
-        return;
+    let mut client = match get_connected_client(&config, worker_entry).await {
+        Ok(client) => client,
+        Err(e) => {
+            logger.error(format!(
+                "Failed to connect to worker {}: {e}",
+                worker_entry.id
+            ));
+            logger.print_summary();
+            panic!("Failed to connect to worker {}: {e}", worker_entry.id);
+        }
     };
 
     // Phase: Execute commands that will fail
@@ -305,9 +295,16 @@ async fn test_toolchain_rust_availability() {
         return;
     };
 
-    let Some(mut client) = get_connected_client(&config, worker_entry).await else {
-        logger.error("Failed to connect to worker");
-        return;
+    let mut client = match get_connected_client(&config, worker_entry).await {
+        Ok(client) => client,
+        Err(e) => {
+            logger.error(format!(
+                "Failed to connect to worker {}: {e}",
+                worker_entry.id
+            ));
+            logger.print_summary();
+            panic!("Failed to connect to worker {}: {e}", worker_entry.id);
+        }
     };
 
     // Check for cargo
@@ -427,9 +424,16 @@ async fn test_toolchain_c_availability() {
         return;
     };
 
-    let Some(mut client) = get_connected_client(&config, worker_entry).await else {
-        logger.error("Failed to connect to worker");
-        return;
+    let mut client = match get_connected_client(&config, worker_entry).await {
+        Ok(client) => client,
+        Err(e) => {
+            logger.error(format!(
+                "Failed to connect to worker {}: {e}",
+                worker_entry.id
+            ));
+            logger.print_summary();
+            panic!("Failed to connect to worker {}: {e}", worker_entry.id);
+        }
     };
 
     // Check for gcc
@@ -558,9 +562,16 @@ async fn test_toolchain_missing_detection() {
         return;
     };
 
-    let Some(mut client) = get_connected_client(&config, worker_entry).await else {
-        logger.error("Failed to connect to worker");
-        return;
+    let mut client = match get_connected_client(&config, worker_entry).await {
+        Ok(client) => client,
+        Err(e) => {
+            logger.error(format!(
+                "Failed to connect to worker {}: {e}",
+                worker_entry.id
+            ));
+            logger.print_summary();
+            panic!("Failed to connect to worker {}: {e}", worker_entry.id);
+        }
     };
 
     // Test detection of non-existent tools
@@ -652,9 +663,16 @@ async fn test_worker_disk_space_check() {
         return;
     };
 
-    let Some(mut client) = get_connected_client(&config, worker_entry).await else {
-        logger.error("Failed to connect to worker");
-        return;
+    let mut client = match get_connected_client(&config, worker_entry).await {
+        Ok(client) => client,
+        Err(e) => {
+            logger.error(format!(
+                "Failed to connect to worker {}: {e}",
+                worker_entry.id
+            ));
+            logger.print_summary();
+            panic!("Failed to connect to worker {}: {e}", worker_entry.id);
+        }
     };
 
     // Get disk space info
@@ -758,67 +776,143 @@ async fn test_worker_memory_check() {
         return;
     };
 
-    let Some(mut client) = get_connected_client(&config, worker_entry).await else {
-        logger.error("Failed to connect to worker");
-        return;
+    let mut client = match get_connected_client(&config, worker_entry).await {
+        Ok(client) => client,
+        Err(e) => {
+            logger.error(format!(
+                "Failed to connect to worker {}: {e}",
+                worker_entry.id
+            ));
+            logger.print_summary();
+            panic!("Failed to connect to worker {}: {e}", worker_entry.id);
+        }
     };
 
-    // Get memory info
+    // Capture memory, load average, and CPU count before disconnecting so cleanup always runs.
     let mem_result = client.execute("free -h | grep Mem").await;
-
-    if let Ok(result) = &mem_result {
-        let parts: Vec<&str> = result.stdout.split_whitespace().collect();
-        if parts.len() >= 4 {
-            let total = parts.get(1).unwrap_or(&"unknown");
-            let used = parts.get(2).unwrap_or(&"unknown");
-            let available = parts.get(6).unwrap_or(&"unknown");
-
-            logger.log_with_context(
-                LogLevel::Info,
-                LogSource::Custom("health".to_string()),
-                "Memory info",
-                vec![
-                    ("phase".to_string(), "check_memory".to_string()),
-                    ("total".to_string(), total.to_string()),
-                    ("used".to_string(), used.to_string()),
-                    ("available".to_string(), available.to_string()),
-                ],
-            );
-        }
-    }
-
-    // Check load average
     let load_result = client.execute("cat /proc/loadavg").await;
-
-    if let Ok(result) = &load_result {
-        let parts: Vec<&str> = result.stdout.split_whitespace().collect();
-        if parts.len() >= 3 {
-            let load_1m = parts.first().copied().unwrap_or("unknown");
-            let load_5m = parts.get(1).copied().unwrap_or("unknown");
-            let load_15m = parts.get(2).copied().unwrap_or("unknown");
-
-            logger.log_with_context(
-                LogLevel::Info,
-                LogSource::Custom("health".to_string()),
-                "Load average",
-                vec![
-                    ("phase".to_string(), "check_load".to_string()),
-                    ("1m".to_string(), load_1m.to_string()),
-                    ("5m".to_string(), load_5m.to_string()),
-                    ("15m".to_string(), load_15m.to_string()),
-                ],
-            );
-        }
-    }
-
-    // Get CPU count for context
     let cpu_result = client
         .execute("nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1")
         .await;
-    let cpu_count = cpu_result
-        .as_ref()
-        .map(|r| r.stdout.trim().to_string())
-        .unwrap_or_else(|_| "unknown".to_string());
+
+    client.disconnect().await.ok();
+
+    // Verify memory info
+    let mem = match mem_result {
+        Ok(r) => r,
+        Err(e) => {
+            logger.error(format!("Memory check command failed: {e}"));
+            logger.print_summary();
+            panic!("Worker memory check command failed: {e}");
+        }
+    };
+    assert_eq!(
+        mem.exit_code, 0,
+        "Memory check command should exit 0, got {} (stderr: {})",
+        mem.exit_code, mem.stderr
+    );
+    let mem_parts: Vec<&str> = mem.stdout.split_whitespace().collect();
+    assert!(
+        mem_parts.len() >= 4,
+        "Memory output should have at least 4 whitespace-separated fields, got {}: {:?}",
+        mem_parts.len(),
+        mem.stdout
+    );
+    let total = mem_parts[1];
+    let used = mem_parts[2];
+    let available = mem_parts.get(6).copied().unwrap_or(mem_parts[3]);
+    assert!(!total.is_empty(), "Memory total field should be non-empty");
+    assert!(!used.is_empty(), "Memory used field should be non-empty");
+    assert!(
+        !available.is_empty(),
+        "Memory available field should be non-empty"
+    );
+
+    logger.log_with_context(
+        LogLevel::Info,
+        LogSource::Custom("health".to_string()),
+        "Memory info",
+        vec![
+            ("phase".to_string(), "check_memory".to_string()),
+            ("total".to_string(), total.to_string()),
+            ("used".to_string(), used.to_string()),
+            ("available".to_string(), available.to_string()),
+        ],
+    );
+
+    // Verify load average
+    let load = match load_result {
+        Ok(r) => r,
+        Err(e) => {
+            logger.error(format!("Load average command failed: {e}"));
+            logger.print_summary();
+            panic!("Worker load average command failed: {e}");
+        }
+    };
+    assert_eq!(
+        load.exit_code, 0,
+        "Load average command should exit 0, got {} (stderr: {})",
+        load.exit_code, load.stderr
+    );
+    let load_parts: Vec<&str> = load.stdout.split_whitespace().collect();
+    assert!(
+        load_parts.len() >= 3,
+        "Load average output should have at least 3 fields, got {}: {:?}",
+        load_parts.len(),
+        load.stdout
+    );
+    let load_1m = match load_parts[0].parse::<f64>() {
+        Ok(v) => v,
+        Err(e) => panic!("Failed to parse 1m load average '{}': {e}", load_parts[0]),
+    };
+    let load_5m = match load_parts[1].parse::<f64>() {
+        Ok(v) => v,
+        Err(e) => panic!("Failed to parse 5m load average '{}': {e}", load_parts[1]),
+    };
+    let load_15m = match load_parts[2].parse::<f64>() {
+        Ok(v) => v,
+        Err(e) => panic!("Failed to parse 15m load average '{}': {e}", load_parts[2]),
+    };
+    assert!(
+        load_1m.is_finite() && load_5m.is_finite() && load_15m.is_finite(),
+        "Load averages should be finite numbers: {load_1m}, {load_5m}, {load_15m}"
+    );
+
+    logger.log_with_context(
+        LogLevel::Info,
+        LogSource::Custom("health".to_string()),
+        "Load average",
+        vec![
+            ("phase".to_string(), "check_load".to_string()),
+            ("1m".to_string(), load_parts[0].to_string()),
+            ("5m".to_string(), load_parts[1].to_string()),
+            ("15m".to_string(), load_parts[2].to_string()),
+        ],
+    );
+
+    // Verify CPU count
+    let cpu = match cpu_result {
+        Ok(r) => r,
+        Err(e) => {
+            logger.error(format!("CPU count command failed: {e}"));
+            logger.print_summary();
+            panic!("Worker CPU count command failed: {e}");
+        }
+    };
+    assert_eq!(
+        cpu.exit_code, 0,
+        "CPU count command should exit 0, got {} (stderr: {})",
+        cpu.exit_code, cpu.stderr
+    );
+    let cpu_str = cpu.stdout.trim();
+    let cpu_count = match cpu_str.parse::<u32>() {
+        Ok(n) => n,
+        Err(e) => panic!("Failed to parse CPU count '{cpu_str}': {e}"),
+    };
+    assert!(
+        cpu_count >= 1,
+        "Worker CPU count should be >= 1, got {cpu_count}"
+    );
 
     logger.log_with_context(
         LogLevel::Info,
@@ -826,11 +920,10 @@ async fn test_worker_memory_check() {
         "CPU count",
         vec![
             ("phase".to_string(), "check_cpu".to_string()),
-            ("count".to_string(), cpu_count),
+            ("count".to_string(), cpu_count.to_string()),
         ],
     );
 
-    client.disconnect().await.ok();
     logger.info("Worker memory check test passed");
     logger.print_summary();
 }
@@ -864,9 +957,16 @@ async fn test_worker_rsync_availability() {
         return;
     };
 
-    let Some(mut client) = get_connected_client(&config, worker_entry).await else {
-        logger.error("Failed to connect to worker");
-        return;
+    let mut client = match get_connected_client(&config, worker_entry).await {
+        Ok(client) => client,
+        Err(e) => {
+            logger.error(format!(
+                "Failed to connect to worker {}: {e}",
+                worker_entry.id
+            ));
+            logger.print_summary();
+            panic!("Failed to connect to worker {}: {e}", worker_entry.id);
+        }
     };
 
     // Check rsync
@@ -957,9 +1057,16 @@ async fn test_transient_error_recovery() {
         return;
     };
 
-    let Some(mut client) = get_connected_client(&config, worker_entry).await else {
-        logger.error("Failed to connect to worker");
-        return;
+    let mut client = match get_connected_client(&config, worker_entry).await {
+        Ok(client) => client,
+        Err(e) => {
+            logger.error(format!(
+                "Failed to connect to worker {}: {e}",
+                worker_entry.id
+            ));
+            logger.print_summary();
+            panic!("Failed to connect to worker {}: {e}", worker_entry.id);
+        }
     };
 
     // Simulate transient errors followed by success
@@ -1050,9 +1157,16 @@ async fn test_disconnect_reconnect() {
     };
 
     // Phase 1: Initial connection
-    let Some(mut client) = get_connected_client(&config, worker_entry).await else {
-        logger.error("Failed to connect to worker");
-        return;
+    let mut client = match get_connected_client(&config, worker_entry).await {
+        Ok(client) => client,
+        Err(e) => {
+            logger.error(format!(
+                "Failed to connect to worker {}: {e}",
+                worker_entry.id
+            ));
+            logger.print_summary();
+            panic!("Failed to connect to worker {}: {e}", worker_entry.id);
+        }
     };
 
     let initial_check = client.execute("echo 'initial connection'").await;
@@ -1088,9 +1202,16 @@ async fn test_disconnect_reconnect() {
     );
 
     // Phase 3: Reconnect
-    let Some(mut new_client) = get_connected_client(&config, worker_entry).await else {
-        logger.error("Failed to reconnect to worker");
-        return;
+    let mut new_client = match get_connected_client(&config, worker_entry).await {
+        Ok(client) => client,
+        Err(e) => {
+            logger.error(format!(
+                "Failed to reconnect to worker {}: {e}",
+                worker_entry.id
+            ));
+            logger.print_summary();
+            panic!("Failed to reconnect to worker {}: {e}", worker_entry.id);
+        }
     };
 
     let reconnect_check = new_client.execute("echo 'reconnected'").await;

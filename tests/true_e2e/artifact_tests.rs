@@ -22,7 +22,7 @@
 //!
 //! This implements bead bd-20zz: True E2E Artifact Transfer & Retrieval Tests
 
-use rch_common::e2e::{TestConfigError, TestWorkersConfig, should_skip_worker_check};
+use rch_common::e2e::TestWorkersConfig;
 use rch_common::ssh::{KnownHostsPolicy, SshClient, SshOptions};
 use rch_common::testing::{TestLogger, TestPhase};
 use rch_common::types::WorkerConfig;
@@ -45,28 +45,7 @@ fn rust_workspace_fixture_dir() -> PathBuf {
 
 /// Skip the test if no real workers are available.
 fn require_workers() -> Option<TestWorkersConfig> {
-    if should_skip_worker_check() {
-        eprintln!("Skipping: RCH_E2E_SKIP_WORKER_CHECK is set");
-        return None;
-    }
-
-    match TestWorkersConfig::load() {
-        Ok(config) => {
-            if !config.has_enabled_workers() {
-                eprintln!("Skipping: No enabled workers in configuration");
-                return None;
-            }
-            Some(config)
-        }
-        Err(TestConfigError::NotFound(path)) => {
-            eprintln!("Skipping: Config not found at {}", path.display());
-            None
-        }
-        Err(e) => {
-            eprintln!("Skipping: Failed to load config: {e}");
-            None
-        }
-    }
+    rch_common::e2e::load_workers_or_skip()
 }
 
 /// Get a single enabled worker for testing.
@@ -371,7 +350,7 @@ async fn test_binary_artifact_integrity() {
     let worker_config = worker_entry.to_worker_config();
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.fail("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     let fixture_dir = hello_world_fixture_dir();
@@ -387,7 +366,8 @@ async fn test_binary_artifact_integrity() {
         sync_fixture_to_remote(&mut client, &worker_config, &fixture_dir, &remote_path).await
     {
         logger.fail(format!("Failed to sync fixture: {e}"));
-        return;
+        client.disconnect().await.ok();
+        panic!("Failed to sync fixture: {e}");
     }
 
     // Build on remote
@@ -398,15 +378,16 @@ async fn test_binary_artifact_integrity() {
         serde_json::json!({"cmd": "cargo build"}),
     );
 
-    let build_result = client.execute(&build_cmd).await;
-    if let Err(e) = &build_result {
-        logger.fail(format!("Remote build failed: {e}"));
-        let _ = cleanup_remote(&mut client, &remote_path).await;
-        client.disconnect().await.ok();
-        return;
-    }
+    let result = match client.execute(&build_cmd).await {
+        Ok(res) => res,
+        Err(e) => {
+            logger.fail(format!("Remote build failed: {e}"));
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+            client.disconnect().await.ok();
+            panic!("Remote build failed: {e}");
+        }
+    };
 
-    let result = build_result.unwrap();
     if !result.success() {
         logger.fail(format!("Remote build failed: {}", result.stderr));
         let _ = cleanup_remote(&mut client, &remote_path).await;
@@ -603,7 +584,7 @@ async fn test_debug_vs_release_artifacts() {
     let worker_config = worker_entry.to_worker_config();
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.fail("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     let fixture_dir = hello_world_fixture_dir();
@@ -614,29 +595,60 @@ async fn test_debug_vs_release_artifacts() {
         sync_fixture_to_remote(&mut client, &worker_config, &fixture_dir, &remote_path).await
     {
         logger.fail(format!("Failed to sync fixture: {e}"));
-        return;
+        client.disconnect().await.ok();
+        panic!("Failed to sync fixture: {e}");
     }
 
     // Build debug
     logger.log(TestPhase::Execute, "Building debug binary");
 
     let debug_cmd = format!("cd {} && cargo build", remote_path);
-    if let Err(e) = client.execute(&debug_cmd).await {
-        logger.fail(format!("Debug build failed: {e}"));
-        let _ = cleanup_remote(&mut client, &remote_path).await;
-        client.disconnect().await.ok();
-        return;
+    match client.execute(&debug_cmd).await {
+        Ok(res) if res.success() => {}
+        Ok(res) => {
+            logger.fail(format!(
+                "Debug build failed with exit code {}: {}",
+                res.exit_code, res.stderr
+            ));
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+            client.disconnect().await.ok();
+            panic!(
+                "Debug build failed with exit code {}: {}",
+                res.exit_code, res.stderr
+            );
+        }
+        Err(e) => {
+            logger.fail(format!("Debug build failed: {e}"));
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+            client.disconnect().await.ok();
+            panic!("Debug build failed: {e}");
+        }
     }
 
     // Build release
     logger.log(TestPhase::Execute, "Building release binary");
 
     let release_cmd = format!("cd {} && cargo build --release", remote_path);
-    if let Err(e) = client.execute(&release_cmd).await {
-        logger.fail(format!("Release build failed: {e}"));
-        let _ = cleanup_remote(&mut client, &remote_path).await;
-        client.disconnect().await.ok();
-        return;
+    match client.execute(&release_cmd).await {
+        Ok(res) if res.success() => {}
+        Ok(res) => {
+            logger.fail(format!(
+                "Release build failed with exit code {}: {}",
+                res.exit_code, res.stderr
+            ));
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+            client.disconnect().await.ok();
+            panic!(
+                "Release build failed with exit code {}: {}",
+                res.exit_code, res.stderr
+            );
+        }
+        Err(e) => {
+            logger.fail(format!("Release build failed: {e}"));
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+            client.disconnect().await.ok();
+            panic!("Release build failed: {e}");
+        }
     }
 
     // Get remote sizes
@@ -669,7 +681,7 @@ async fn test_debug_vs_release_artifacts() {
         logger.fail(format!("Failed to transfer artifacts: {e}"));
         let _ = cleanup_remote(&mut client, &remote_path).await;
         client.disconnect().await.ok();
-        return;
+        panic!("Failed to transfer artifacts: {e}");
     }
 
     // Verify both binaries exist locally
@@ -750,7 +762,7 @@ async fn test_library_artifact_retrieval() {
     let worker_config = worker_entry.to_worker_config();
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.fail("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     // Use workspace fixture which has library crates
@@ -762,7 +774,8 @@ async fn test_library_artifact_retrieval() {
         sync_fixture_to_remote(&mut client, &worker_config, &fixture_dir, &remote_path).await
     {
         logger.fail(format!("Failed to sync fixture: {e}"));
-        return;
+        client.disconnect().await.ok();
+        panic!("Failed to sync fixture: {e}");
     }
 
     // Build library only (core crate is a library)
@@ -773,13 +786,26 @@ async fn test_library_artifact_retrieval() {
     );
 
     let build_cmd = format!("cd {} && cargo build -p core", remote_path);
-    let result = client.execute(&build_cmd).await;
-
-    if let Err(e) = &result {
-        logger.fail(format!("Library build failed: {e}"));
-        let _ = cleanup_remote(&mut client, &remote_path).await;
-        client.disconnect().await.ok();
-        return;
+    match client.execute(&build_cmd).await {
+        Ok(res) if res.success() => {}
+        Ok(res) => {
+            logger.fail(format!(
+                "Library build failed with exit code {}: {}",
+                res.exit_code, res.stderr
+            ));
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+            client.disconnect().await.ok();
+            panic!(
+                "Library build failed with exit code {}: {}",
+                res.exit_code, res.stderr
+            );
+        }
+        Err(e) => {
+            logger.fail(format!("Library build failed: {e}"));
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+            client.disconnect().await.ok();
+            panic!("Library build failed: {e}");
+        }
     }
 
     // Transfer artifacts
@@ -787,7 +813,7 @@ async fn test_library_artifact_retrieval() {
         logger.fail(format!("Failed to transfer artifacts: {e}"));
         let _ = cleanup_remote(&mut client, &remote_path).await;
         client.disconnect().await.ok();
-        return;
+        panic!("Failed to transfer artifacts: {e}");
     }
 
     // Check for .rlib files
@@ -819,9 +845,15 @@ async fn test_library_artifact_retrieval() {
 
         assert!(rlib_count > 0, "Should have at least one .rlib file");
     } else {
-        logger.log(
-            TestPhase::Verify,
-            "deps directory not found - build may have failed",
+        logger.fail(format!(
+            "deps directory not found at {} - build may have failed",
+            deps_dir.display()
+        ));
+        let _ = cleanup_remote(&mut client, &remote_path).await;
+        client.disconnect().await.ok();
+        panic!(
+            "deps directory not found at {} - build may have failed",
+            deps_dir.display()
         );
     }
 
@@ -861,7 +893,7 @@ async fn test_incremental_artifact_sync() {
     let worker_config = worker_entry.to_worker_config();
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.fail("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     let fixture_dir = hello_world_fixture_dir();
@@ -872,65 +904,143 @@ async fn test_incremental_artifact_sync() {
         sync_fixture_to_remote(&mut client, &worker_config, &fixture_dir, &remote_path).await
     {
         logger.fail(format!("Failed to sync fixture: {e}"));
-        return;
+        client.disconnect().await.ok();
+        panic!("Failed to sync fixture: {e}");
     }
 
     // First build
     logger.log(TestPhase::Execute, "First build");
 
     let build_cmd = format!("cd {} && cargo build", remote_path);
-    if let Err(e) = client.execute(&build_cmd).await {
-        logger.fail(format!("First build failed: {e}"));
-        let _ = cleanup_remote(&mut client, &remote_path).await;
-        client.disconnect().await.ok();
-        return;
+    match client.execute(&build_cmd).await {
+        Ok(res) if res.exit_code == 0 => {}
+        Ok(res) => {
+            logger.fail(format!(
+                "First build failed with exit code {}: {}",
+                res.exit_code, res.stderr
+            ));
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+            client.disconnect().await.ok();
+            panic!(
+                "First build failed with exit code {}: {}",
+                res.exit_code, res.stderr
+            );
+        }
+        Err(e) => {
+            logger.fail(format!("First build failed: {e}"));
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+            client.disconnect().await.ok();
+            panic!("First build failed: {e}");
+        }
     }
 
     // First transfer
-    let first_transfer = sync_artifacts_from_remote(&worker_config, &remote_path, &fixture_dir)
-        .await
-        .ok();
+    let first_transfer =
+        match sync_artifacts_from_remote(&worker_config, &remote_path, &fixture_dir).await {
+            Ok(stats) => stats,
+            Err(e) => {
+                logger.fail(format!("First artifact transfer failed: {e}"));
+                let _ = cleanup_remote(&mut client, &remote_path).await;
+                client.disconnect().await.ok();
+                panic!("First artifact transfer failed: {e}");
+            }
+        };
 
-    let first_bytes = first_transfer
-        .as_ref()
-        .map(|s| s.bytes_transferred)
-        .unwrap_or(0);
+    let first_bytes = first_transfer.bytes_transferred;
 
     logger.log_with_data(
         TestPhase::Execute,
         "First transfer complete",
-        serde_json::json!({"bytes": first_bytes}),
+        serde_json::json!({
+            "bytes": first_bytes,
+            "files": first_transfer.files_transferred
+        }),
+    );
+
+    let local_binary = fixture_dir.join("target/debug/hello_world");
+    if first_bytes == 0 || !local_binary.exists() {
+        let _ = cleanup_remote(&mut client, &remote_path).await;
+        client.disconnect().await.ok();
+    }
+    assert!(
+        first_bytes > 0,
+        "First artifact transfer should transfer > 0 bytes"
+    );
+    assert!(
+        local_binary.exists(),
+        "Synced binary should exist at {}",
+        local_binary.display()
     );
 
     // Touch a source file on remote to trigger rebuild (without changing content)
     let touch_cmd = format!("touch {}/src/main.rs", remote_path);
-    let _ = client.execute(&touch_cmd).await;
+    match client.execute(&touch_cmd).await {
+        Ok(res) if res.exit_code == 0 => {}
+        Ok(res) => {
+            logger.fail(format!(
+                "Failed to touch src/main.rs (exit code {}): {}",
+                res.exit_code, res.stderr
+            ));
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+            client.disconnect().await.ok();
+            panic!(
+                "Failed to touch src/main.rs (exit code {}): {}",
+                res.exit_code, res.stderr
+            );
+        }
+        Err(e) => {
+            logger.fail(format!("Failed to touch src/main.rs: {e}"));
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+            client.disconnect().await.ok();
+            panic!("Failed to touch src/main.rs: {e}");
+        }
+    }
 
     // Second build (incremental)
     logger.log(TestPhase::Execute, "Second build (incremental)");
 
-    if let Err(e) = client.execute(&build_cmd).await {
-        logger.log(
-            TestPhase::Execute,
-            format!("Warning: Second build failed: {e}"),
-        );
+    match client.execute(&build_cmd).await {
+        Ok(res) if res.exit_code == 0 => {}
+        Ok(res) => {
+            logger.fail(format!(
+                "Second build failed with exit code {}: {}",
+                res.exit_code, res.stderr
+            ));
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+            client.disconnect().await.ok();
+            panic!(
+                "Second build failed with exit code {}: {}",
+                res.exit_code, res.stderr
+            );
+        }
+        Err(e) => {
+            logger.fail(format!("Second build failed: {e}"));
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+            client.disconnect().await.ok();
+            panic!("Second build failed: {e}");
+        }
     }
 
     // Second transfer
-    let second_transfer = sync_artifacts_from_remote(&worker_config, &remote_path, &fixture_dir)
-        .await
-        .ok();
+    let second_transfer =
+        match sync_artifacts_from_remote(&worker_config, &remote_path, &fixture_dir).await {
+            Ok(stats) => stats,
+            Err(e) => {
+                logger.fail(format!("Second artifact transfer failed: {e}"));
+                let _ = cleanup_remote(&mut client, &remote_path).await;
+                client.disconnect().await.ok();
+                panic!("Second artifact transfer failed: {e}");
+            }
+        };
 
-    let second_bytes = second_transfer
-        .as_ref()
-        .map(|s| s.bytes_transferred)
-        .unwrap_or(0);
+    let second_bytes = second_transfer.bytes_transferred;
 
     logger.log_with_data(
         TestPhase::Execute,
         "Second transfer complete",
         serde_json::json!({
             "bytes": second_bytes,
+            "files": second_transfer.files_transferred,
             "reduction_pct": if first_bytes > 0 {
                 format!("{:.1}", (1.0 - second_bytes as f64 / first_bytes as f64) * 100.0)
             } else {
@@ -940,11 +1050,45 @@ async fn test_incremental_artifact_sync() {
     );
 
     // Note: We don't assert on byte reduction because rsync behavior depends on
-    // many factors. The important thing is that both transfers succeed.
+    // many factors. The important thing is that both builds and transfers succeed
+    // and the synced local binary remains valid and executable.
 
     // Cleanup
     let _ = cleanup_remote(&mut client, &remote_path).await;
     client.disconnect().await.ok();
+
+    assert!(
+        local_binary.exists(),
+        "Synced binary should still exist at {} after incremental sync",
+        local_binary.display()
+    );
+
+    match std::process::Command::new(&local_binary).output() {
+        Ok(output) => {
+            let exit_code = output.status.code().unwrap_or(-1);
+            logger.log_with_data(
+                TestPhase::Verify,
+                "Incremental binary execution result",
+                serde_json::json!({
+                    "exit_code": exit_code,
+                    "success": output.status.success()
+                }),
+            );
+            assert_eq!(
+                exit_code,
+                0,
+                "Synced binary should execute with exit code 0, stderr: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        Err(e) => {
+            logger.fail(format!("Binary execution failed: {e}"));
+            panic!(
+                "Failed to execute synced binary {}: {e}",
+                local_binary.display()
+            );
+        }
+    }
 
     logger.log(TestPhase::Verify, "Test completed");
     logger.pass();
@@ -977,7 +1121,7 @@ async fn test_large_artifact_handling() {
     let worker_config = worker_entry.to_worker_config();
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.fail("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     // Use workspace fixture which produces more artifacts
@@ -989,7 +1133,8 @@ async fn test_large_artifact_handling() {
         sync_fixture_to_remote(&mut client, &worker_config, &fixture_dir, &remote_path).await
     {
         logger.fail(format!("Failed to sync fixture: {e}"));
-        return;
+        client.disconnect().await.ok();
+        panic!("Failed to sync fixture: {e}");
     }
 
     // Build entire workspace
@@ -1000,11 +1145,26 @@ async fn test_large_artifact_handling() {
     let result = client.execute(&build_cmd).await;
     let build_duration = build_start.elapsed();
 
-    if let Err(e) = &result {
-        logger.fail(format!("Build failed: {e}"));
-        let _ = cleanup_remote(&mut client, &remote_path).await;
-        client.disconnect().await.ok();
-        return;
+    match result {
+        Ok(res) if res.success() => {}
+        Ok(res) => {
+            logger.fail(format!(
+                "Build failed with exit code {}: {}",
+                res.exit_code, res.stderr
+            ));
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+            client.disconnect().await.ok();
+            panic!(
+                "Build failed with exit code {}: {}",
+                res.exit_code, res.stderr
+            );
+        }
+        Err(e) => {
+            logger.fail(format!("Build failed: {e}"));
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+            client.disconnect().await.ok();
+            panic!("Build failed: {e}");
+        }
     }
 
     logger.log_with_data(
@@ -1061,7 +1221,9 @@ async fn test_large_artifact_handling() {
         }
         Err(e) => {
             logger.fail(format!("Transfer failed: {e}"));
-            panic!("Large artifact transfer failed");
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+            client.disconnect().await.ok();
+            panic!("Large artifact transfer failed: {e}");
         }
     }
 

@@ -19,10 +19,7 @@
 //! cargo test --features true-e2e ssh_tests -- --nocapture
 //! ```
 
-use rch_common::e2e::{
-    LogLevel, LogSource, TestConfigError, TestLoggerBuilder, TestWorkersConfig,
-    should_skip_worker_check,
-};
+use rch_common::e2e::{LogLevel, LogSource, TestLoggerBuilder, TestWorkersConfig};
 use rch_common::ssh::{KnownHostsPolicy, SshClient, SshOptions, SshPool};
 use rch_common::types::{WorkerConfig, WorkerId};
 use std::env;
@@ -34,28 +31,7 @@ use std::time::{Duration, Instant};
 /// Skip the test if no real workers are available.
 /// Returns the loaded config if workers are available.
 fn require_workers() -> Option<TestWorkersConfig> {
-    if should_skip_worker_check() {
-        eprintln!("Skipping: RCH_E2E_SKIP_WORKER_CHECK is set");
-        return None;
-    }
-
-    match TestWorkersConfig::load() {
-        Ok(config) => {
-            if !config.has_enabled_workers() {
-                eprintln!("Skipping: No enabled workers in configuration");
-                return None;
-            }
-            Some(config)
-        }
-        Err(TestConfigError::NotFound(path)) => {
-            eprintln!("Skipping: Config not found at {}", path.display());
-            None
-        }
-        Err(e) => {
-            eprintln!("Skipping: Failed to load config: {e}");
-            None
-        }
-    }
+    rch_common::e2e::load_workers_or_skip()
 }
 
 /// Get a single enabled worker for testing.
@@ -470,7 +446,9 @@ async fn run_key_auth_test(test_name: &str, key_type: KeyType) {
         }
     }
 
-    let result = client.execute("whoami").await.expect("whoami should work");
+    let result = client.execute("whoami").await;
+    client.disconnect().await.ok();
+    let result = result.expect("whoami should work");
     log_phase(
         &logger,
         LogLevel::Info,
@@ -484,11 +462,15 @@ async fn run_key_auth_test(test_name: &str, key_type: KeyType) {
     );
 
     assert!(
+        result.success(),
+        "whoami should succeed, got exit code {}",
+        result.exit_code
+    );
+    assert!(
         result.stdout.trim() == worker_entry.user,
         "whoami should return configured user"
     );
 
-    client.disconnect().await.ok();
     logger.info(format!(
         "SSH {} key authentication test passed",
         key_type.as_str()
@@ -536,6 +518,18 @@ async fn test_ssh_agent_authentication() {
     let agent_sock = match env::var("SSH_AUTH_SOCK") {
         Ok(value) if !value.trim().is_empty() => value,
         _ => {
+            if env::var(ENV_FORCE_AGENT_AUTH).is_ok() {
+                log_phase(
+                    &logger,
+                    LogLevel::Error,
+                    LogSource::Custom("ssh".to_string()),
+                    "agent",
+                    "RCH_E2E_FORCE_AGENT_AUTH is set, but SSH_AUTH_SOCK is not set",
+                    vec![],
+                );
+                logger.print_summary();
+                panic!("RCH_E2E_FORCE_AGENT_AUTH is set, but SSH_AUTH_SOCK is not set");
+            }
             log_phase(
                 &logger,
                 LogLevel::Warn,
@@ -620,7 +614,7 @@ async fn test_ssh_agent_authentication() {
         Err(e) => {
             log_phase(
                 &logger,
-                LogLevel::Warn,
+                LogLevel::Error,
                 LogSource::Custom("ssh".to_string()),
                 "auth",
                 "SSH agent authentication failed",
@@ -630,11 +624,47 @@ async fn test_ssh_agent_authentication() {
                 ],
             );
             logger.print_summary();
-            return;
+            panic!(
+                "SSH agent authentication failed against worker {}: {e}",
+                worker_entry.id
+            );
         }
     }
 
+    let exec_result = client.execute("echo agent_auth_ok").await;
     client.disconnect().await.ok();
+
+    let res = match exec_result {
+        Ok(res) => res,
+        Err(e) => {
+            log_phase(
+                &logger,
+                LogLevel::Error,
+                LogSource::Custom("ssh".to_string()),
+                "execute",
+                "Command execution over agent-authenticated session failed",
+                vec![
+                    ("worker".to_string(), worker_entry.id.clone()),
+                    ("error".to_string(), e.to_string()),
+                ],
+            );
+            logger.print_summary();
+            panic!(
+                "Command execution after SSH agent auth failed on worker {}: {e}",
+                worker_entry.id
+            );
+        }
+    };
+
+    assert!(
+        res.exit_code == 0 && res.stdout.trim() == "agent_auth_ok",
+        "Agent auth echo failed on worker {}: exit_code={} stdout={:?} stderr={:?}",
+        worker_entry.id,
+        res.exit_code,
+        res.stdout,
+        res.stderr
+    );
+
     logger.info("SSH agent authentication test passed");
     logger.print_summary();
 }
@@ -712,9 +742,10 @@ async fn test_ssh_wrong_key_rejection() {
 
     let result = client.connect().await;
     if result.is_ok() {
+        client.disconnect().await.ok();
         log_phase(
             &logger,
-            LogLevel::Warn,
+            LogLevel::Error,
             LogSource::Custom("ssh".to_string()),
             "auth",
             "Unexpected SSH authentication success with wrong key",

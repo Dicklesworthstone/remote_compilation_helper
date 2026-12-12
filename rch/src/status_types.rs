@@ -64,6 +64,9 @@ pub struct WorkerStatusFromApi {
     pub used_slots: u32,
     pub total_slots: u32,
     pub speed_score: f64,
+    /// Last measured health-check latency in milliseconds, if reported by daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
     pub last_error: Option<String>,
     /// Confirmed exclusions for particular source-root mappings. Other
     /// topologies can still use this worker's healthy capacity.
@@ -1919,6 +1922,7 @@ mod tests {
             used_slots: 0,
             total_slots: 8,
             speed_score: 50.0,
+            latency_ms: None,
             last_error: None,
             consecutive_failures: 0,
             recovery_in_secs: None,

@@ -28,10 +28,7 @@
 //!
 //! This implements bead bd-1yj8: Test: Exit Code Preservation & Propagation
 
-use rch_common::e2e::{
-    LogLevel, LogSource, TestConfigError, TestLoggerBuilder, TestWorkersConfig,
-    should_skip_worker_check,
-};
+use rch_common::e2e::{LogLevel, LogSource, TestLoggerBuilder, TestWorkersConfig};
 use rch_common::ssh::{KnownHostsPolicy, SshClient, SshOptions};
 use rch_common::types::WorkerConfig;
 use rch_common::{CompilationKind, TierDecision, classify_command_detailed};
@@ -81,28 +78,7 @@ fn broken_rustc_fixture_dir() -> PathBuf {
 
 /// Skip the test if no real workers are available.
 fn require_workers() -> Option<TestWorkersConfig> {
-    if should_skip_worker_check() {
-        eprintln!("Skipping: RCH_E2E_SKIP_WORKER_CHECK is set");
-        return None;
-    }
-
-    match TestWorkersConfig::load() {
-        Ok(config) => {
-            if !config.has_enabled_workers() {
-                eprintln!("Skipping: No enabled workers in configuration");
-                return None;
-            }
-            Some(config)
-        }
-        Err(TestConfigError::NotFound(path)) => {
-            eprintln!("Skipping: Config not found at {}", path.display());
-            None
-        }
-        Err(e) => {
-            eprintln!("Skipping: Failed to load config: {e}");
-            None
-        }
-    }
+    rch_common::e2e::load_workers_or_skip()
 }
 
 /// Get a single enabled worker for testing.
@@ -407,7 +383,7 @@ async fn test_exit_code_cargo_build_success() {
     let worker_config = worker_entry.to_worker_config();
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.error("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     let fixture_dir = hello_world_fixture_dir();
@@ -440,7 +416,11 @@ async fn test_exit_code_cargo_build_success() {
         sync_fixture_to_remote(&mut client, &worker_config, &fixture_dir, &remote_path).await
     {
         logger.error(format!("Failed to sync fixture: {e}"));
-        return;
+        if config.settings.cleanup_after_test {
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+        }
+        client.disconnect().await.ok();
+        panic!("Failed to sync fixture to remote: {e}");
     }
 
     // Phase: Remote execution
@@ -541,7 +521,7 @@ async fn test_exit_code_cargo_test_success() {
     let worker_config = worker_entry.to_worker_config();
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.error("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     let fixture_dir = hello_world_fixture_dir();
@@ -571,7 +551,11 @@ async fn test_exit_code_cargo_test_success() {
         sync_fixture_to_remote(&mut client, &worker_config, &fixture_dir, &remote_path).await
     {
         logger.error(format!("Failed to sync fixture: {e}"));
-        return;
+        if config.settings.cleanup_after_test {
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+        }
+        client.disconnect().await.ok();
+        panic!("Failed to sync fixture to remote: {e}");
     }
 
     // Phase: Remote execution
@@ -660,7 +644,7 @@ async fn test_exit_code_cargo_build_error() {
     let worker_config = worker_entry.to_worker_config();
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.error("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     let fixture_dir = broken_project_fixture_dir();
@@ -699,7 +683,11 @@ async fn test_exit_code_cargo_build_error() {
         sync_fixture_to_remote(&mut client, &worker_config, &fixture_dir, &remote_path).await
     {
         logger.error(format!("Failed to sync fixture: {e}"));
-        return;
+        if config.settings.cleanup_after_test {
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+        }
+        client.disconnect().await.ok();
+        panic!("Failed to sync fixture to remote: {e}");
     }
 
     // Phase: Remote execution
@@ -799,7 +787,7 @@ async fn test_exit_code_cargo_test_failures() {
     let worker_config = worker_entry.to_worker_config();
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.error("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     let fixture_dir = failing_tests_fixture_dir();
@@ -841,7 +829,11 @@ async fn test_exit_code_cargo_test_failures() {
         sync_fixture_to_remote(&mut client, &worker_config, &fixture_dir, &remote_path).await
     {
         logger.error(format!("Failed to sync fixture: {e}"));
-        return;
+        if config.settings.cleanup_after_test {
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+        }
+        client.disconnect().await.ok();
+        panic!("Failed to sync fixture to remote: {e}");
     }
 
     // Phase: Remote execution
@@ -936,7 +928,7 @@ async fn test_exit_code_rustc_success() {
     let worker_config = worker_entry.to_worker_config();
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.error("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     let fixture_dir = broken_rustc_fixture_dir();
@@ -982,7 +974,11 @@ async fn test_exit_code_rustc_success() {
         sync_fixture_to_remote(&mut client, &worker_config, &fixture_dir, &remote_path).await
     {
         logger.error(format!("Failed to sync fixture: {e}"));
-        return;
+        if config.settings.cleanup_after_test {
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+        }
+        client.disconnect().await.ok();
+        panic!("Failed to sync fixture to remote: {e}");
     }
 
     // Phase: Remote execution
@@ -1072,7 +1068,7 @@ async fn test_exit_code_rustc_error() {
     let worker_config = worker_entry.to_worker_config();
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.error("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     let fixture_dir = broken_rustc_fixture_dir();
@@ -1115,7 +1111,11 @@ async fn test_exit_code_rustc_error() {
         sync_fixture_to_remote(&mut client, &worker_config, &fixture_dir, &remote_path).await
     {
         logger.error(format!("Failed to sync fixture: {e}"));
-        return;
+        if config.settings.cleanup_after_test {
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+        }
+        client.disconnect().await.ok();
+        panic!("Failed to sync fixture to remote: {e}");
     }
 
     // Phase: Remote execution
@@ -1212,7 +1212,7 @@ async fn test_exit_code_gcc_success() {
     let worker_config = worker_entry.to_worker_config();
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.error("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     let fixture_dir = hello_c_fixture_dir();
@@ -1251,7 +1251,11 @@ async fn test_exit_code_gcc_success() {
         sync_fixture_to_remote(&mut client, &worker_config, &fixture_dir, &remote_path).await
     {
         logger.error(format!("Failed to sync fixture: {e}"));
-        return;
+        if config.settings.cleanup_after_test {
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+        }
+        client.disconnect().await.ok();
+        panic!("Failed to sync fixture to remote: {e}");
     }
 
     // Phase: Remote execution
@@ -1335,7 +1339,7 @@ async fn test_exit_code_gcc_error() {
     let worker_config = worker_entry.to_worker_config();
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.error("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     let fixture_dir = broken_c_fixture_dir();
@@ -1374,7 +1378,11 @@ async fn test_exit_code_gcc_error() {
         sync_fixture_to_remote(&mut client, &worker_config, &fixture_dir, &remote_path).await
     {
         logger.error(format!("Failed to sync fixture: {e}"));
-        return;
+        if config.settings.cleanup_after_test {
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+        }
+        client.disconnect().await.ok();
+        panic!("Failed to sync fixture to remote: {e}");
     }
 
     // Phase: Remote execution
@@ -1488,7 +1496,7 @@ async fn test_exit_code_clang_make_success() {
     let worker_config = worker_entry.to_worker_config();
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.error("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     let Some(remote_clang) = remote_tool_version(&mut client, "clang").await else {
@@ -1524,7 +1532,7 @@ async fn test_exit_code_clang_make_success() {
         Err(e) => {
             logger.error(format!("Failed to create temp fixture copy: {e}"));
             client.disconnect().await.ok();
-            return;
+            panic!("Failed to create temp fixture copy: {e}");
         }
     };
 
@@ -1560,7 +1568,11 @@ async fn test_exit_code_clang_make_success() {
         sync_fixture_to_remote(&mut client, &worker_config, &fixture_src, &remote_path).await
     {
         logger.error(format!("Failed to sync fixture: {e}"));
-        return;
+        if config.settings.cleanup_after_test {
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+        }
+        client.disconnect().await.ok();
+        panic!("Failed to sync fixture to remote: {e}");
     }
 
     // Phase: Remote execution
@@ -1724,7 +1736,7 @@ async fn test_exit_code_gpp_success() {
     let worker_config = worker_entry.to_worker_config();
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.error("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     let Some(remote_gpp) = remote_tool_version(&mut client, "g++").await else {
@@ -1786,7 +1798,11 @@ int main() {
         sync_fixture_to_remote(&mut client, &worker_config, &local_fixture, &remote_path).await
     {
         logger.error(format!("Failed to sync fixture: {e}"));
-        return;
+        if config.settings.cleanup_after_test {
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+        }
+        client.disconnect().await.ok();
+        panic!("Failed to sync fixture to remote: {e}");
     }
 
     // Phase: Remote execution
@@ -1895,7 +1911,7 @@ async fn test_exit_code_clangpp_success() {
     let worker_config = worker_entry.to_worker_config();
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.error("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     let Some(remote_clangpp) = remote_tool_version(&mut client, "clang++").await else {
@@ -1956,7 +1972,11 @@ int main() {
         sync_fixture_to_remote(&mut client, &worker_config, &local_fixture, &remote_path).await
     {
         logger.error(format!("Failed to sync fixture: {e}"));
-        return;
+        if config.settings.cleanup_after_test {
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+        }
+        client.disconnect().await.ok();
+        panic!("Failed to sync fixture to remote: {e}");
     }
 
     let remote_cmd = format!("cd {} && {} 2>&1", remote_path, compile_cmd);
@@ -2042,7 +2062,7 @@ async fn test_exit_code_cmake_build_success() {
     let worker_config = worker_entry.to_worker_config();
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.error("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     let Some(remote_cmake) = remote_tool_version(&mut client, "cmake").await else {
@@ -2077,7 +2097,7 @@ async fn test_exit_code_cmake_build_success() {
         Err(e) => {
             logger.error(format!("Failed to create temp fixture copy: {e}"));
             client.disconnect().await.ok();
-            return;
+            panic!("Failed to create temp fixture copy: {e}");
         }
     };
 
@@ -2105,7 +2125,11 @@ async fn test_exit_code_cmake_build_success() {
         sync_fixture_to_remote(&mut client, &worker_config, &fixture_src, &remote_path).await
     {
         logger.error(format!("Failed to sync fixture: {e}"));
-        return;
+        if config.settings.cleanup_after_test {
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+        }
+        client.disconnect().await.ok();
+        panic!("Failed to sync fixture to remote: {e}");
     }
 
     let remote_configure = format!(
@@ -2205,7 +2229,7 @@ async fn test_exit_code_ninja_build_success() {
     let worker_config = worker_entry.to_worker_config();
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.error("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     if remote_tool_version(&mut client, "ninja").await.is_none() {
@@ -2234,7 +2258,7 @@ async fn test_exit_code_ninja_build_success() {
         Err(e) => {
             logger.error(format!("Failed to create temp fixture copy: {e}"));
             client.disconnect().await.ok();
-            return;
+            panic!("Failed to create temp fixture copy: {e}");
         }
     };
 
@@ -2257,7 +2281,11 @@ async fn test_exit_code_ninja_build_success() {
         sync_fixture_to_remote(&mut client, &worker_config, &fixture_src, &remote_path).await
     {
         logger.error(format!("Failed to sync fixture: {e}"));
-        return;
+        if config.settings.cleanup_after_test {
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+        }
+        client.disconnect().await.ok();
+        panic!("Failed to sync fixture to remote: {e}");
     }
 
     let remote_configure = format!(
@@ -2341,7 +2369,7 @@ async fn test_exit_code_make_error() {
     let worker_config = worker_entry.to_worker_config();
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.error("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     let fixture_dir = broken_make_fixture_dir();
@@ -2380,7 +2408,11 @@ async fn test_exit_code_make_error() {
         sync_fixture_to_remote(&mut client, &worker_config, &fixture_dir, &remote_path).await
     {
         logger.error(format!("Failed to sync fixture: {e}"));
-        return;
+        if config.settings.cleanup_after_test {
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+        }
+        client.disconnect().await.ok();
+        panic!("Failed to sync fixture to remote: {e}");
     }
 
     // Phase: Remote execution
@@ -2476,7 +2508,7 @@ async fn test_exit_code_signal_sigterm() {
 
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.error("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     // Phase: Local baseline - run a shell command that kills itself with SIGTERM
@@ -2602,7 +2634,7 @@ async fn test_exit_code_signal_sigkill() {
 
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.error("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     // Phase: Remote execution
@@ -2686,7 +2718,7 @@ async fn test_exit_code_arbitrary() {
 
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.error("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     // Test various exit codes
@@ -2758,7 +2790,7 @@ async fn test_exit_code_summary() {
 
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.error("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     // Test matrix: (command, expected_exit_code, description)

@@ -17,10 +17,7 @@
 //! cargo test --features true-e2e ssh_command_tests -- --nocapture
 //! ```
 
-use rch_common::e2e::{
-    LogLevel, LogSource, TestConfigError, TestLoggerBuilder, TestWorkersConfig,
-    should_skip_worker_check,
-};
+use rch_common::e2e::{LogLevel, LogSource, TestLoggerBuilder, TestWorkersConfig};
 use rch_common::ssh::{KnownHostsPolicy, SshClient, SshOptions};
 use rch_common::types::WorkerConfig;
 use std::time::{Duration, Instant};
@@ -28,28 +25,7 @@ use std::time::{Duration, Instant};
 /// Skip the test if no real workers are available.
 /// Returns the loaded config if workers are available.
 fn require_workers() -> Option<TestWorkersConfig> {
-    if should_skip_worker_check() {
-        eprintln!("Skipping: RCH_E2E_SKIP_WORKER_CHECK is set");
-        return None;
-    }
-
-    match TestWorkersConfig::load() {
-        Ok(config) => {
-            if !config.has_enabled_workers() {
-                eprintln!("Skipping: No enabled workers in configuration");
-                return None;
-            }
-            Some(config)
-        }
-        Err(TestConfigError::NotFound(path)) => {
-            eprintln!("Skipping: Config not found at {}", path.display());
-            None
-        }
-        Err(e) => {
-            eprintln!("Skipping: Failed to load config: {e}");
-            None
-        }
-    }
+    rch_common::e2e::load_workers_or_skip()
 }
 
 /// Get a single enabled worker for testing.
@@ -66,7 +42,7 @@ fn to_worker_config(entry: &rch_common::e2e::TestWorkerEntry) -> WorkerConfig {
 async fn get_connected_client(
     config: &TestWorkersConfig,
     worker_entry: &rch_common::e2e::TestWorkerEntry,
-) -> Option<SshClient> {
+) -> Result<SshClient, String> {
     let worker_config = to_worker_config(worker_entry);
     let options = SshOptions {
         connect_timeout: Duration::from_secs(config.settings.ssh_connection_timeout_secs),
@@ -76,8 +52,8 @@ async fn get_connected_client(
 
     let mut client = SshClient::new(worker_config, options);
     match client.connect().await {
-        Ok(()) => Some(client),
-        Err(_) => None,
+        Ok(()) => Ok(client),
+        Err(e) => Err(e.to_string()),
     }
 }
 
@@ -104,9 +80,16 @@ async fn test_cmd_simple_echo() {
         return;
     };
 
-    let Some(mut client) = get_connected_client(&config, worker_entry).await else {
-        logger.error("Failed to connect to worker");
-        return;
+    let mut client = match get_connected_client(&config, worker_entry).await {
+        Ok(client) => client,
+        Err(e) => {
+            logger.error(format!(
+                "Failed to connect to worker {}: {e}",
+                worker_entry.id
+            ));
+            logger.print_summary();
+            panic!("Failed to connect to worker {}: {e}", worker_entry.id);
+        }
     };
 
     // Phase: Execute
@@ -188,9 +171,16 @@ async fn test_cmd_exit_code() {
         return;
     };
 
-    let Some(mut client) = get_connected_client(&config, worker_entry).await else {
-        logger.error("Failed to connect to worker");
-        return;
+    let mut client = match get_connected_client(&config, worker_entry).await {
+        Ok(client) => client,
+        Err(e) => {
+            logger.error(format!(
+                "Failed to connect to worker {}: {e}",
+                worker_entry.id
+            ));
+            logger.print_summary();
+            panic!("Failed to connect to worker {}: {e}", worker_entry.id);
+        }
     };
 
     // Test various exit codes
@@ -265,9 +255,16 @@ async fn test_cmd_stderr_output() {
         return;
     };
 
-    let Some(mut client) = get_connected_client(&config, worker_entry).await else {
-        logger.error("Failed to connect to worker");
-        return;
+    let mut client = match get_connected_client(&config, worker_entry).await {
+        Ok(client) => client,
+        Err(e) => {
+            logger.error(format!(
+                "Failed to connect to worker {}: {e}",
+                worker_entry.id
+            ));
+            logger.print_summary();
+            panic!("Failed to connect to worker {}: {e}", worker_entry.id);
+        }
     };
 
     // Command that writes to stderr
@@ -351,9 +348,16 @@ async fn test_cmd_working_directory() {
         return;
     };
 
-    let Some(mut client) = get_connected_client(&config, worker_entry).await else {
-        logger.error("Failed to connect to worker");
-        return;
+    let mut client = match get_connected_client(&config, worker_entry).await {
+        Ok(client) => client,
+        Err(e) => {
+            logger.error(format!(
+                "Failed to connect to worker {}: {e}",
+                worker_entry.id
+            ));
+            logger.print_summary();
+            panic!("Failed to connect to worker {}: {e}", worker_entry.id);
+        }
     };
 
     // Test changing directory and running pwd
@@ -417,9 +421,16 @@ async fn test_cmd_environment_variables() {
         return;
     };
 
-    let Some(mut client) = get_connected_client(&config, worker_entry).await else {
-        logger.error("Failed to connect to worker");
-        return;
+    let mut client = match get_connected_client(&config, worker_entry).await {
+        Ok(client) => client,
+        Err(e) => {
+            logger.error(format!(
+                "Failed to connect to worker {}: {e}",
+                worker_entry.id
+            ));
+            logger.print_summary();
+            panic!("Failed to connect to worker {}: {e}", worker_entry.id);
+        }
     };
 
     // Test setting and reading environment variable
@@ -492,9 +503,16 @@ async fn test_cmd_long_output() {
         return;
     };
 
-    let Some(mut client) = get_connected_client(&config, worker_entry).await else {
-        logger.error("Failed to connect to worker");
-        return;
+    let mut client = match get_connected_client(&config, worker_entry).await {
+        Ok(client) => client,
+        Err(e) => {
+            logger.error(format!(
+                "Failed to connect to worker {}: {e}",
+                worker_entry.id
+            ));
+            logger.print_summary();
+            panic!("Failed to connect to worker {}: {e}", worker_entry.id);
+        }
     };
 
     // Generate ~100KB of output (10000 lines of 10 chars each)
@@ -577,9 +595,16 @@ async fn test_cmd_binary_output() {
         return;
     };
 
-    let Some(mut client) = get_connected_client(&config, worker_entry).await else {
-        logger.error("Failed to connect to worker");
-        return;
+    let mut client = match get_connected_client(&config, worker_entry).await {
+        Ok(client) => client,
+        Err(e) => {
+            logger.error(format!(
+                "Failed to connect to worker {}: {e}",
+                worker_entry.id
+            ));
+            logger.print_summary();
+            panic!("Failed to connect to worker {}: {e}", worker_entry.id);
+        }
     };
 
     // Generate some binary-like output using printf with hex escapes
@@ -623,8 +648,9 @@ async fn test_cmd_binary_output() {
         }
         Err(e) => {
             logger.error(format!("Command failed: {e}"));
-            // Binary output handling is best-effort, don't fail the test
-            logger.warn("Binary output handling may have limitations");
+            client.disconnect().await.ok();
+            logger.print_summary();
+            panic!("Binary output test failed: {e}");
         }
     }
 
@@ -652,9 +678,16 @@ async fn test_cmd_timed_execution() {
         return;
     };
 
-    let Some(mut client) = get_connected_client(&config, worker_entry).await else {
-        logger.error("Failed to connect to worker");
-        return;
+    let mut client = match get_connected_client(&config, worker_entry).await {
+        Ok(client) => client,
+        Err(e) => {
+            logger.error(format!(
+                "Failed to connect to worker {}: {e}",
+                worker_entry.id
+            ));
+            logger.print_summary();
+            panic!("Failed to connect to worker {}: {e}", worker_entry.id);
+        }
     };
 
     // Short sleep to verify timing
@@ -740,9 +773,16 @@ async fn test_cmd_not_found() {
         return;
     };
 
-    let Some(mut client) = get_connected_client(&config, worker_entry).await else {
-        logger.error("Failed to connect to worker");
-        return;
+    let mut client = match get_connected_client(&config, worker_entry).await {
+        Ok(client) => client,
+        Err(e) => {
+            logger.error(format!(
+                "Failed to connect to worker {}: {e}",
+                worker_entry.id
+            ));
+            logger.print_summary();
+            panic!("Failed to connect to worker {}: {e}", worker_entry.id);
+        }
     };
 
     // Try to run a command that doesn't exist
@@ -793,14 +833,15 @@ async fn test_cmd_not_found() {
             );
         }
         Err(e) => {
-            // Some SSH implementations might return an error instead of result
             logger.log_with_context(
-                LogLevel::Info,
+                LogLevel::Error,
                 LogSource::Custom("ssh".to_string()),
-                "Command not found as error",
+                "SSH transport error during command not found test",
                 vec![("error".to_string(), e.to_string())],
             );
-            // This is acceptable behavior
+            client.disconnect().await.ok();
+            logger.print_summary();
+            panic!("Command not found test failed due to SSH error: {e}");
         }
     }
 
@@ -828,9 +869,16 @@ async fn test_cmd_permission_denied() {
         return;
     };
 
-    let Some(mut client) = get_connected_client(&config, worker_entry).await else {
-        logger.error("Failed to connect to worker");
-        return;
+    let mut client = match get_connected_client(&config, worker_entry).await {
+        Ok(client) => client,
+        Err(e) => {
+            logger.error(format!(
+                "Failed to connect to worker {}: {e}",
+                worker_entry.id
+            ));
+            logger.print_summary();
+            panic!("Failed to connect to worker {}: {e}", worker_entry.id);
+        }
     };
 
     // Try to access a file without permission (root-only file)
@@ -872,11 +920,14 @@ async fn test_cmd_permission_denied() {
         }
         Err(e) => {
             logger.log_with_context(
-                LogLevel::Info,
+                LogLevel::Error,
                 LogSource::Custom("ssh".to_string()),
-                "Permission denied as error",
+                "SSH transport error during permission denied test",
                 vec![("error".to_string(), e.to_string())],
             );
+            client.disconnect().await.ok();
+            logger.print_summary();
+            panic!("Permission denied test failed due to SSH error: {e}");
         }
     }
 
@@ -904,9 +955,16 @@ async fn test_cmd_mixed_output() {
         return;
     };
 
-    let Some(mut client) = get_connected_client(&config, worker_entry).await else {
-        logger.error("Failed to connect to worker");
-        return;
+    let mut client = match get_connected_client(&config, worker_entry).await {
+        Ok(client) => client,
+        Err(e) => {
+            logger.error(format!(
+                "Failed to connect to worker {}: {e}",
+                worker_entry.id
+            ));
+            logger.print_summary();
+            panic!("Failed to connect to worker {}: {e}", worker_entry.id);
+        }
     };
 
     // Command that writes to both stdout and stderr
@@ -977,9 +1035,16 @@ async fn test_cmd_pipe() {
         return;
     };
 
-    let Some(mut client) = get_connected_client(&config, worker_entry).await else {
-        logger.error("Failed to connect to worker");
-        return;
+    let mut client = match get_connected_client(&config, worker_entry).await {
+        Ok(client) => client,
+        Err(e) => {
+            logger.error(format!(
+                "Failed to connect to worker {}: {e}",
+                worker_entry.id
+            ));
+            logger.print_summary();
+            panic!("Failed to connect to worker {}: {e}", worker_entry.id);
+        }
     };
 
     // Test pipe with grep
@@ -1040,9 +1105,16 @@ async fn test_cmd_subshell() {
         return;
     };
 
-    let Some(mut client) = get_connected_client(&config, worker_entry).await else {
-        logger.error("Failed to connect to worker");
-        return;
+    let mut client = match get_connected_client(&config, worker_entry).await {
+        Ok(client) => client,
+        Err(e) => {
+            logger.error(format!(
+                "Failed to connect to worker {}: {e}",
+                worker_entry.id
+            ));
+            logger.print_summary();
+            panic!("Failed to connect to worker {}: {e}", worker_entry.id);
+        }
     };
 
     // Test subshell with command substitution

@@ -77,12 +77,40 @@ legacy_args_detected() {
     return 1
 }
 
+suite_only_args_detected() {
+    for arg in "$@"; do
+        case "$arg" in
+            --filter|--list|--junit|--log-dir|--parallel|--serial|--help|-h)
+                return 0
+                ;;
+        esac
+    done
+    return 1
+}
+
+mock_ssh_env_enabled() {
+    case "${RCH_MOCK_SSH:-}" in
+        1|true|TRUE|True|yes|YES)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
 if legacy_args_detected "$@"; then
     if [[ ! -x "$LEGACY_SCRIPT" ]]; then
         echo "[E2E] ERROR: Missing legacy script $LEGACY_SCRIPT" >&2
         exit 2
     fi
     exec "$LEGACY_SCRIPT" "$@"
+fi
+
+if mock_ssh_env_enabled && ! suite_only_args_detected "$@"; then
+    if [[ ! -x "$LEGACY_SCRIPT" ]]; then
+        echo "[E2E] ERROR: Missing legacy script $LEGACY_SCRIPT" >&2
+        exit 2
+    fi
+    exec "$LEGACY_SCRIPT" --mock "$@"
 fi
 
 parse_args() {

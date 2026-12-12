@@ -3,7 +3,8 @@
 //! Custom widgets for workers, builds, and status display.
 
 use crate::tui::state::{
-    BuildStatus, CircuitState, ColorBlindMode, ConfirmDialog, Panel, TuiState, WorkerStatus,
+    BuildStatus, CircuitState, ColorBlindMode, ConfirmDialog, DetailModal, Panel, TuiState,
+    WorkerStatus,
 };
 use crate::ui::theme::{StatusIndicator, Symbols};
 use ftui::Frame;
@@ -160,6 +161,10 @@ pub fn render(frame: &mut Frame, state: &TuiState) {
     }
 
     // Render overlays on top
+    if let Some(ref modal) = state.detail_modal {
+        render_detail_modal(frame, modal, state, &colors);
+    }
+
     if state.show_remediation {
         render_remediation_overlay(frame, state, &colors);
     }
@@ -295,6 +300,12 @@ fn render_header(frame: &mut Frame, area: Rect, state: &TuiState, colors: &Color
     };
     let status_style = Style::new().fg(status_color);
 
+    let transfer_summary = if state.daemon.bytes_transferred > 0 {
+        format!(" | Xfer: {}", format_bytes(state.daemon.bytes_transferred))
+    } else {
+        String::new()
+    };
+
     let header = Paragraph::new(Line::from_spans(vec![
         Span::styled("RCH Dashboard", Style::new().fg(colors.highlight).bold()),
         Span::raw(" | "),
@@ -302,9 +313,10 @@ fn render_header(frame: &mut Frame, area: Rect, state: &TuiState, colors: &Color
         Span::raw(" | "),
         Span::styled(
             format!(
-                "Workers: {} | Builds: {}",
+                "Workers: {} | Builds: {}{}",
                 state.workers.len(),
-                state.active_builds.len()
+                state.active_builds.len(),
+                transfer_summary,
             ),
             Style::new().fg(colors.fg),
         ),
@@ -582,6 +594,23 @@ fn render_build_history_panel(
     list.render(area, frame);
 }
 
+/// Format bytes in human-readable units.
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.1} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 /// Format duration in human-readable form.
 fn format_duration_ms(ms: u64) -> String {
     if ms < 1000 {
@@ -664,7 +693,9 @@ fn render_detail_bar(frame: &mut Frame, area: Rect, state: &TuiState, colors: &C
 
 /// Render the footer with help hints.
 fn render_footer(frame: &mut Frame, area: Rect, state: &TuiState, colors: &ColorScheme) {
-    let hints = if state.filter_mode {
+    let hints = if state.detail_modal.is_some() {
+        vec![("Esc/Enter", "Close details"), ("y", "Copy")]
+    } else if state.filter_mode {
         vec![("Esc", "Exit filter"), ("Enter", "Apply")]
     } else if state.log_view.is_some() {
         vec![("Esc", "Close logs"), ("↑/↓", "Scroll"), ("y", "Copy")]
@@ -932,6 +963,201 @@ fn render_remediation_overlay(frame: &mut Frame, state: &TuiState, colors: &Colo
     overlay.render(overlay_area, frame);
 }
 
+/// Render centered detail modal for Workers or BuildHistory items (Enter drawer).
+fn render_detail_modal(
+    frame: &mut Frame,
+    modal: &DetailModal,
+    state: &TuiState,
+    colors: &ColorScheme,
+) {
+    let area = frame.bounds();
+    let width = 72.min(area.width.saturating_sub(4));
+    let height = 24.min(area.height.saturating_sub(4));
+    if width < 10 || height < 6 {
+        return;
+    }
+    let x = (area.width.saturating_sub(width)) / 2;
+    let y = (area.height.saturating_sub(height)) / 2;
+    let modal_area = Rect::new(x, y, width, height);
+
+    frame
+        .buffer
+        .fill(modal_area, ftui_render::cell::Cell::default());
+
+    let (title, lines) = match modal {
+        DetailModal::Worker(worker_id) => {
+            let mut lines = Vec::new();
+            if let Some(worker) = state.workers.iter().find(|w| &w.id == worker_id) {
+                let latency = worker
+                    .latency_ms
+                    .map(|ms| format!("{ms}ms"))
+                    .unwrap_or_else(|| "n/a".to_string());
+                lines.push(Line::from(Span::styled(
+                    format!("Worker: {} ({})", worker.id, worker.host),
+                    Style::new().fg(colors.highlight).bold(),
+                )));
+                lines.push(Line::from(format!(
+                    "Status: {:?}  |  Circuit: {:?}  |  Slots: {}/{}",
+                    worker.status, worker.circuit, worker.used_slots, worker.total_slots
+                )));
+                lines.push(Line::from(format!(
+                    "Latency: {latency}  |  Recent builds: {}",
+                    worker.builds_completed
+                )));
+
+                if let Some(detail) = state.worker_details.get(worker_id) {
+                    lines.push(Line::from(format!(
+                        "User: {}  |  Speed score: {:.1}  |  Consecutive failures: {}",
+                        detail.user, detail.speed_score, detail.consecutive_failures
+                    )));
+                    if let Some(recovery) = detail.recovery_in_secs {
+                        lines.push(Line::from(format!("Circuit recovery in: {recovery}s")));
+                    }
+                    if !detail.failure_history.is_empty() {
+                        let spark: String = detail
+                            .failure_history
+                            .iter()
+                            .map(|ok| if *ok { '✓' } else { '✗' })
+                            .collect();
+                        lines.push(Line::from(format!("Health history: {spark}")));
+                    }
+                    if let Some(ref pstate) = detail.pressure_state {
+                        let disk =
+                            match (detail.pressure_disk_free_gb, detail.pressure_disk_total_gb) {
+                                (Some(free), Some(total)) => {
+                                    format!(" ({free:.1}/{total:.1} GB free)")
+                                }
+                                (Some(free), None) => format!(" ({free:.1} GB free)"),
+                                _ => String::new(),
+                            };
+                        let build_disk = match (
+                            detail.pressure_build_disk_free_gb,
+                            detail.pressure_build_disk_total_gb,
+                        ) {
+                            (Some(free), Some(total)) => {
+                                format!(" | build-disk: {free:.1}/{total:.1} GB")
+                            }
+                            _ => String::new(),
+                        };
+                        lines.push(Line::from(format!(
+                            "Disk pressure: {pstate}{disk}{build_disk}"
+                        )));
+                    }
+                    if let Some(mem) = detail.pressure_memory_pressure {
+                        lines.push(Line::from(format!("Memory pressure: {mem:.1}%")));
+                    }
+                    if let Some(ref err) = detail.last_error {
+                        lines.push(Line::from(Span::styled(
+                            format!("Last error: {err}"),
+                            Style::new().fg(colors.error),
+                        )));
+                    }
+                    if let Some(ref bypass) = detail.bypass_reason {
+                        lines.push(Line::from(Span::styled(
+                            format!("Bypass: {bypass}"),
+                            Style::new().fg(colors.warning),
+                        )));
+                    }
+                    if let Some(ref admin) = detail.admin_disable_reason {
+                        lines.push(Line::from(Span::styled(
+                            format!("Admin disabled: {admin}"),
+                            Style::new().fg(colors.warning),
+                        )));
+                    }
+                }
+            } else {
+                lines.push(Line::from(format!(
+                    "Worker '{worker_id}' no longer present."
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "Press Enter or Esc to close",
+                Style::new().fg(colors.muted),
+            )));
+            ("Worker Details", lines)
+        }
+        DetailModal::HistoricalBuild(build_id) => {
+            let mut lines = Vec::new();
+            if let Some(build) = state.build_history.iter().find(|b| &b.id == build_id) {
+                let worker = build.worker.as_deref().unwrap_or("local");
+                let status = if build.success { "SUCCESS" } else { "FAILED" };
+                let exit = build
+                    .exit_code
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "n/a".to_string());
+                lines.push(Line::from(Span::styled(
+                    format!("Build {} ({status}, exit={exit})", build.id),
+                    Style::new()
+                        .fg(if build.success {
+                            colors.success
+                        } else {
+                            colors.error
+                        })
+                        .bold(),
+                )));
+                lines.push(Line::from(format!("Command: {}", build.command)));
+                lines.push(Line::from(format!(
+                    "Worker: {worker}  |  Duration: {}",
+                    format_duration_ms(build.duration_ms)
+                )));
+
+                if let Some(detail) = state.build_details.get(build_id) {
+                    let xfer = detail
+                        .bytes_transferred
+                        .map(format_bytes)
+                        .unwrap_or_else(|| "n/a".to_string());
+                    lines.push(Line::from(format!(
+                        "Project: {}  |  Location: {}  |  Transferred: {xfer}",
+                        detail.project_id, detail.location
+                    )));
+                    if let Some(ref timing) = detail.timing {
+                        let fmt_opt_ms = |d: Option<std::time::Duration>| {
+                            d.map(|v| format!("{}ms", v.as_millis()))
+                                .unwrap_or_else(|| "n/a".to_string())
+                        };
+                        lines.push(Line::from(format!(
+                            "Timing: sync_up={}  exec={}  sync_down={}  total={}",
+                            fmt_opt_ms(timing.sync_up),
+                            fmt_opt_ms(timing.exec),
+                            fmt_opt_ms(timing.sync_down),
+                            fmt_opt_ms(timing.total),
+                        )));
+                    }
+                    if let Some(ref cancel) = detail.cancellation {
+                        lines.push(Line::from(Span::styled(
+                            format!("Cancellation: {} ({})", cancel.origin, cancel.reason_code),
+                            Style::new().fg(colors.warning),
+                        )));
+                    }
+                }
+            } else {
+                lines.push(Line::from(format!(
+                    "Build '{build_id}' no longer in history."
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "Press Enter or Esc to close",
+                Style::new().fg(colors.muted),
+            )));
+            ("Build Details", lines)
+        }
+    };
+
+    let overlay = Paragraph::new(ftui_text::Text::from_lines(lines))
+        .block(
+            Block::new()
+                .borders(Borders::ALL)
+                .title(title)
+                .border_style(Style::new().fg(colors.highlight)),
+        )
+        .alignment(Alignment::Left)
+        .wrap(WrapMode::Word);
+
+    overlay.render(modal_area, frame);
+}
+
 /// Render error bar at bottom of screen.
 fn render_error_bar(frame: &mut Frame, error: &str, colors: &ColorScheme) {
     let area = frame.bounds();
@@ -990,28 +1216,39 @@ fn render_logs_panel(frame: &mut Frame, area: Rect, state: &TuiState, colors: &C
         .min(total_lines.saturating_sub(visible_height));
     let end_line = (scroll_offset + visible_height).min(total_lines);
 
-    // Get visible lines with scroll offset
-    let items: Vec<ListItem> = log_view
-        .lines
-        .iter()
-        .skip(scroll_offset)
-        .take(visible_height)
-        .map(|line| {
-            // Color code log lines based on content
-            let style = if line.contains("error") || line.contains("Error") {
-                Style::new().fg(colors.error)
-            } else if line.contains("warning") || line.contains("Warning") {
-                Style::new().fg(colors.warning)
-            } else if line.contains("Compiling") || line.contains("Building") {
-                Style::new().fg(colors.info)
-            } else if line.contains("Finished") {
-                Style::new().fg(colors.success)
-            } else {
-                Style::new().fg(colors.fg)
-            };
-            ListItem::new(Line::from(Span::styled(line.as_str(), style)))
-        })
-        .collect();
+    // Get visible lines with scroll offset, or show an honest stream status when empty
+    let items: Vec<ListItem> = if log_view.lines.is_empty() {
+        let placeholder = log_view
+            .status_message
+            .as_deref()
+            .unwrap_or("Waiting for daemon build events...");
+        vec![ListItem::new(Line::from(Span::styled(
+            placeholder,
+            Style::new().fg(colors.muted),
+        )))]
+    } else {
+        log_view
+            .lines
+            .iter()
+            .skip(scroll_offset)
+            .take(visible_height)
+            .map(|line| {
+                // Color code log lines based on content
+                let style = if line.contains("error") || line.contains("Error") {
+                    Style::new().fg(colors.error)
+                } else if line.contains("warning") || line.contains("Warning") {
+                    Style::new().fg(colors.warning)
+                } else if line.contains("Compiling") || line.contains("Building") {
+                    Style::new().fg(colors.info)
+                } else if line.contains("Finished") {
+                    Style::new().fg(colors.success)
+                } else {
+                    Style::new().fg(colors.fg)
+                };
+                ListItem::new(Line::from(Span::styled(line.as_str(), style)))
+            })
+            .collect()
+    };
 
     // Build title with scroll position indicator
     let scroll_indicator = if total_lines > visible_height {
@@ -1162,7 +1399,7 @@ mod tests {
             circuit,
             total_slots: 8,
             used_slots: 2,
-            latency_ms: 10,
+            latency_ms: Some(10),
             last_seen: Utc::now(),
             builds_completed: 3,
         }
@@ -2814,5 +3051,66 @@ mod tests {
             !content.contains("Overall posture"),
             "overlay must not render when toggled off"
         );
+    }
+
+    #[test]
+    fn test_detail_modal_renders_worker_and_build_history_details() {
+        use crate::tui::state::{HistoricalBuild, HistoricalBuildDetailInfo, WorkerDetailInfo};
+
+        let mut state = TuiState::new();
+        state.workers.push(sample_worker(
+            "hz4",
+            WorkerStatus::Healthy,
+            CircuitState::Closed,
+        ));
+        state.worker_details.insert(
+            "hz4".to_string(),
+            WorkerDetailInfo {
+                user: "ubuntu".to_string(),
+                speed_score: 88.5,
+                pressure_state: Some("healthy".to_string()),
+                pressure_disk_free_gb: Some(90.0),
+                pressure_disk_total_gb: Some(200.0),
+                failure_history: vec![true, true, false],
+                ..Default::default()
+            },
+        );
+        state.detail_modal = Some(DetailModal::Worker("hz4".to_string()));
+        let worker_view = render_to_string(90, 30, |f| render(f, &state));
+        assert!(worker_view.contains("Worker Details"), "{worker_view}");
+        assert!(
+            worker_view.contains("Disk pressure: healthy"),
+            "{worker_view}"
+        );
+        assert!(worker_view.contains("Speed score: 88.5"), "{worker_view}");
+
+        state.build_history.push_back(HistoricalBuild {
+            id: "b-77".to_string(),
+            command: "cargo test --workspace".to_string(),
+            worker: Some("hz4".to_string()),
+            started_at: Utc::now(),
+            completed_at: Utc::now(),
+            duration_ms: 2500,
+            success: true,
+            exit_code: Some(0),
+        });
+        state.build_details.insert(
+            "b-77".to_string(),
+            HistoricalBuildDetailInfo {
+                project_id: "rch".to_string(),
+                location: "remote".to_string(),
+                bytes_transferred: Some(1_048_576),
+                timing: None,
+                cancellation: None,
+            },
+        );
+        state.detail_modal = Some(DetailModal::HistoricalBuild("b-77".to_string()));
+        let build_view = render_to_string(90, 30, |f| render(f, &state));
+        assert!(build_view.contains("Build Details"), "{build_view}");
+        assert!(
+            build_view.contains("cargo test --workspace"),
+            "{build_view}"
+        );
+        assert!(build_view.contains("1.0 MiB"), "{build_view}");
     }
 }

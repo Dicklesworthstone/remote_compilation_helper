@@ -40,6 +40,10 @@ pub const ENV_WORKERS_CONFIG: &str = "RCH_E2E_WORKERS_CONFIG";
 /// Environment variable to skip worker availability checks.
 pub const ENV_SKIP_WORKER_CHECK: &str = "RCH_E2E_SKIP_WORKER_CHECK";
 
+/// Environment variable that turns missing/disabled/unreachable worker configs
+/// into a hard test failure instead of a silent skip (use in CI/worker gates).
+pub const ENV_REQUIRE_WORKERS: &str = "RCH_E2E_REQUIRE_WORKERS";
+
 /// Environment variable to skip all true E2E tests.
 pub const ENV_SKIP_ALL_TESTS: &str = "RCH_E2E_SKIP";
 
@@ -361,8 +365,64 @@ pub fn expand_tilde_path(path: &str) -> TestConfigResult<PathBuf> {
 /// Check if worker availability checks should be skipped.
 pub fn should_skip_worker_check() -> bool {
     std::env::var(ENV_SKIP_WORKER_CHECK)
-        .map(|v| v == "1" || v.to_lowercase() == "true")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false)
+}
+
+/// Check if missing/empty/unreachable worker configs must fail the test rather than skip.
+pub fn should_require_workers() -> bool {
+    std::env::var(ENV_REQUIRE_WORKERS)
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+/// Load enabled true-E2E test workers, or skip cleanly when workers are not configured.
+///
+/// When `RCH_E2E_REQUIRE_WORKERS=1` (or `true`) is set, missing, unreadable, or
+/// worker-less configurations panic instead of silently skipping the test.
+pub fn load_workers_or_skip() -> Option<TestWorkersConfig> {
+    let required = should_require_workers();
+
+    if !required && should_skip_worker_check() {
+        eprintln!("Skipping: {ENV_SKIP_WORKER_CHECK} is set");
+        return None;
+    }
+
+    match TestWorkersConfig::load() {
+        Ok(config) => {
+            if !config.has_enabled_workers() {
+                if required {
+                    panic!(
+                        "{ENV_REQUIRE_WORKERS} is set, but {} has no enabled workers",
+                        get_config_path().display()
+                    );
+                }
+                eprintln!("Skipping: No enabled workers in configuration");
+                return None;
+            }
+            Some(config)
+        }
+        Err(TestConfigError::NotFound(path)) => {
+            if required {
+                panic!(
+                    "{ENV_REQUIRE_WORKERS} is set, but worker config was not found at {}",
+                    path.display()
+                );
+            }
+            eprintln!("Skipping: Config not found at {}", path.display());
+            None
+        }
+        Err(e) => {
+            if required {
+                panic!(
+                    "{ENV_REQUIRE_WORKERS} is set, but failed to load worker config {}: {e}",
+                    get_config_path().display()
+                );
+            }
+            eprintln!("Skipping: Failed to load config: {e}");
+            None
+        }
+    }
 }
 
 /// Check if all true E2E tests should be skipped.
@@ -432,7 +492,9 @@ pub fn require_workers(logger: &TestLogger) -> Option<TestWorkersConfig> {
         ],
     );
 
-    if should_skip_all_tests() {
+    let required = should_require_workers();
+
+    if !required && should_skip_all_tests() {
         log_skip_event(
             logger,
             LogLevel::Info,
@@ -449,6 +511,12 @@ pub fn require_workers(logger: &TestLogger) -> Option<TestWorkersConfig> {
     let config = match TestWorkersConfig::load_from(&config_path) {
         Ok(config) => config,
         Err(TestConfigError::NotFound(path)) => {
+            if required {
+                panic!(
+                    "{ENV_REQUIRE_WORKERS} is set, but worker config was not found at {}",
+                    path.display()
+                );
+            }
             log_skip_event(
                 logger,
                 LogLevel::Info,
@@ -462,6 +530,12 @@ pub fn require_workers(logger: &TestLogger) -> Option<TestWorkersConfig> {
             return None;
         }
         Err(e) => {
+            if required {
+                panic!(
+                    "{ENV_REQUIRE_WORKERS} is set, but failed to load worker config {}: {e}",
+                    config_path.display()
+                );
+            }
             log_skip_event(
                 logger,
                 LogLevel::Warn,
@@ -477,6 +551,12 @@ pub fn require_workers(logger: &TestLogger) -> Option<TestWorkersConfig> {
     };
 
     if !config.has_enabled_workers() {
+        if required {
+            panic!(
+                "{ENV_REQUIRE_WORKERS} is set, but {} has no enabled workers",
+                config_path.display()
+            );
+        }
         log_skip_event(
             logger,
             LogLevel::Info,
@@ -563,6 +643,12 @@ pub fn require_workers(logger: &TestLogger) -> Option<TestWorkersConfig> {
     }
 
     if reachable == 0 {
+        if required {
+            panic!(
+                "{ENV_REQUIRE_WORKERS} is set, but 0 of {} enabled workers were reachable",
+                config.enabled_workers().len()
+            );
+        }
         log_skip_event(
             logger,
             LogLevel::Info,
@@ -895,6 +981,41 @@ total_slots = 16
         unsafe {
             std::env::remove_var(ENV_SKIP_WORKER_CHECK);
         }
+    }
+
+    #[test]
+    fn test_load_workers_or_skip_enforces_require_workers_env() {
+        struct ResetEnv;
+        impl Drop for ResetEnv {
+            fn drop(&mut self) {
+                unsafe {
+                    std::env::remove_var(ENV_REQUIRE_WORKERS);
+                    std::env::remove_var(ENV_SKIP_WORKER_CHECK);
+                    std::env::remove_var(ENV_WORKERS_CONFIG);
+                }
+            }
+        }
+
+        let _env = ENV_LOCK.lock().unwrap();
+        let _reset = ResetEnv;
+
+        unsafe {
+            std::env::remove_var(ENV_REQUIRE_WORKERS);
+            std::env::remove_var(ENV_SKIP_WORKER_CHECK);
+            std::env::set_var(ENV_WORKERS_CONFIG, "/nonexistent/rch-e2e-workers.toml");
+        }
+        assert!(!should_require_workers());
+        assert!(load_workers_or_skip().is_none());
+
+        unsafe {
+            std::env::set_var(ENV_REQUIRE_WORKERS, "1");
+        }
+        assert!(should_require_workers());
+        let panicked = std::panic::catch_unwind(load_workers_or_skip);
+        assert!(
+            panicked.is_err(),
+            "RCH_E2E_REQUIRE_WORKERS=1 must fail loudly when workers config is missing"
+        );
     }
 
     #[test]

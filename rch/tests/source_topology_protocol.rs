@@ -1,69 +1,786 @@
 //! Registry/topology regressions against the compiled shell constants.
-//! These exercise local worker protocol transactions, not a live SSH fleet.
+//! These exercise local worker protocol transactions with real kernel locks,
+//! hashes, and durability barriers; no SSH fleet is contacted.
 //! Namespace path behavior is covered by the common module and worker CLI tests.
 #![cfg(target_os = "linux")]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::path::Path;
+use std::io::Write as _;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use sha2::{Digest as _, Sha256};
 
-#[test]
-fn source_topology_acknowledgement_and_release_protocol() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root");
-    let fixture = tempfile::tempdir().expect("protocol fixture");
-    let registry = fixture.path().join("registry.sh");
-    let helpers = fixture.path().join("helpers.sh");
-    let retry = fixture.path().join("retry.sh");
-    std::fs::write(
-        &registry,
-        format!(
-            "{}\n{}",
-            rch_common::wkr_locate::WKR_LOCATE_SHELL,
-            include_str!("../src/hook/source_claim_registry.sh"),
-        ),
-    )
-    .expect("write compiled registry");
-    std::fs::write(
-        &helpers,
-        rch_common::stale_target_reap::SOURCE_CLAIM_RECORD_HELPERS,
-    )
-    .expect("write compiled helpers");
-    std::fs::write(
-        &retry,
-        format!(
-            "{}\n{}",
-            rch_common::wkr_locate::WKR_LOCATE_SHELL,
-            include_str!("../src/hook/source_claim_admission.sh"),
-        ),
-    )
-    .expect("write compiled admission retry");
+fn worker_binary() -> PathBuf {
+    static WORKER: OnceLock<PathBuf> = OnceLock::new();
+    WORKER
+        .get_or_init(|| {
+            if std::env::var_os("RCH_WKR_BIN").is_none() {
+                let exe = std::env::current_exe().expect("locate current test executable");
+                if let Some(profile) = exe
+                    .ancestors()
+                    .skip(1)
+                    .take(5)
+                    .find(|dir| {
+                        matches!(
+                            dir.file_name().and_then(|n| n.to_str()),
+                            Some("deps" | "build")
+                        )
+                    })
+                    .and_then(Path::parent)
+                {
+                    let expected = profile.join(format!("rch-wkr{}", std::env::consts::EXE_SUFFIX));
+                    if !expected.is_file() {
+                        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+                            .parent()
+                            .expect("workspace root");
+                        let status = Command::new("cargo")
+                            .args(["build", "--locked", "-p", "rch-wkr", "--bin", "rch-wkr"])
+                            .current_dir(root)
+                            .status()
+                            .expect("build rch-wkr for protocol tests");
+                        assert!(status.success(), "cargo build -p rch-wkr failed: {status}");
+                    }
+                }
+            }
+            rch_common::testing::worker_binary()
+        })
+        .clone()
+}
 
-    let output = Command::new("python3")
-        .arg(root.join("scripts/tests/test_source_topology.py"))
-        .env("RCH_TEST_SOURCE_TOPOLOGY_SCRIPT", &registry)
-        .env("RCH_TEST_SOURCE_TOPOLOGY_HELPERS", &helpers)
-        .env("RCH_TEST_SOURCE_TOPOLOGY_RETRY", &retry)
-        .env("RCH_TEST_SOURCE_TOPOLOGY_SHELL", "sh")
-        .env("RCH_WKR_BIN", rch_common::testing::worker_binary())
-        .output()
-        .expect("Python 3 is required for the source-topology registry regressions");
+fn quote(value: &str) -> String {
+    shell_escape::escape(value.into()).into_owned()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut digest = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        write!(&mut digest, "{byte:02x}").unwrap();
+    }
+    digest
+}
+
+fn root_bytes(roots: &[PathBuf]) -> Vec<u8> {
+    let unique: BTreeSet<String> = roots
+        .iter()
+        .map(|p| p.to_str().expect("utf-8 test path").to_string())
+        .collect();
+    let mut out = String::new();
+    for root in unique {
+        out.push_str(&root);
+        out.push('\n');
+    }
+    out.into_bytes()
+}
+
+fn compiled_registry_script() -> String {
+    format!(
+        "{}\n{}\n{}",
+        rch_common::wkr_locate::WKR_LOCATE_SHELL,
+        rch_common::stale_target_reap::SOURCE_CLAIM_RECORD_HELPERS,
+        include_str!("../src/hook/source_claim_registry.sh")
+    )
+}
+
+fn compiled_retry_script() -> String {
+    format!(
+        "{}\n{}",
+        rch_common::wkr_locate::WKR_LOCATE_SHELL,
+        include_str!("../src/hook/source_claim_admission.sh")
+    )
+}
+
+fn assert_success(output: &Output) {
     assert!(
         output.status.success(),
-        "source-topology protocol failed:\n{}\n{}",
+        "expected exit 0, got {:?}\nstdout:\n{}\nstderr:\n{}",
+        output.status.code(),
         String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stderr)
     );
+}
+
+fn assert_accepted(output: &Output, expected_stdout: &[u8]) {
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, expected_stdout);
+    assert!(
+        output.stderr.is_empty(),
+        "expected empty stderr, got:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct FileSnapshot {
+    bytes: Vec<u8>,
+    ino: u64,
+    mtime_nsec: i64,
+}
+
+fn collect_inventory(root: &Path, dir: &Path, out: &mut BTreeMap<String, FileSnapshot>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        if meta.is_dir() {
+            collect_inventory(root, &path, out);
+        } else if meta.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            out.insert(
+                rel,
+                FileSnapshot {
+                    bytes: std::fs::read(&path).unwrap(),
+                    ino: meta.ino(),
+                    mtime_nsec: meta.mtime() * 1_000_000_000 + meta.mtime_nsec(),
+                },
+            );
+        }
+    }
+}
+
+fn count_ext(dir: &Path, ext: &str) -> usize {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|e| e == ext)
+        })
+        .count()
+}
+
+struct TopologyProtocolFixture {
+    root: tempfile::TempDir,
+    registry: PathBuf,
+    canonical: PathBuf,
+    alias: PathBuf,
+    worker: PathBuf,
+    tool_dir_counter: std::cell::Cell<usize>,
+}
+
+impl TopologyProtocolFixture {
+    fn new() -> Self {
+        let root = tempfile::tempdir().expect("topology fixture tempdir");
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let registry = root.path().join("registry");
+        for subdir in ["", "released", "cancelled", "quarantine"] {
+            let dir_path = registry.join(subdir);
+            std::fs::create_dir_all(&dir_path).unwrap();
+            std::fs::set_permissions(&dir_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        std::fs::write(registry.join("metadata.lock"), b"").unwrap();
+        let canonical = root.path().join("projects with spaces");
+        let alias = root.path().join("dp");
+        let worker = worker_binary();
+        Self {
+            root,
+            registry,
+            canonical,
+            alias,
+            worker,
+            tool_dir_counter: std::cell::Cell::new(0),
+        }
+    }
+
+    fn scope(&self) -> Vec<PathBuf> {
+        vec![self.canonical.clone(), self.alias.clone()]
+    }
+
+    fn base_env(&self) -> Vec<(String, String)> {
+        vec![
+            ("LC_ALL".into(), "C".into()),
+            (
+                "RCH_WKR_BIN".into(),
+                self.worker.to_string_lossy().into_owned(),
+            ),
+            (
+                "PATH".into(),
+                std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),
+            ),
+        ]
+    }
+
+    fn fault_tools(&self, tools: &[(&str, String)]) -> Vec<(String, String)> {
+        let idx = self.tool_dir_counter.get();
+        self.tool_dir_counter.set(idx + 1);
+        let dir = self.root.path().join(format!("tools-{idx}"));
+        std::fs::create_dir(&dir).unwrap();
+        for (name, body) in tools {
+            let path = dir.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut env = self.base_env();
+        let old_path = env
+            .iter()
+            .find(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        for (k, v) in &mut env {
+            if k == "PATH" {
+                *v = format!("{}:{old_path}", dir.display());
+            }
+            if k == "RCH_WKR_BIN" && tools.iter().any(|(name, _)| *name == "rch-wkr") {
+                *v = dir.join("rch-wkr").to_string_lossy().into_owned();
+            }
+        }
+        env
+    }
+
+    fn barrier_tools(&self, program: &str) -> Vec<(String, String)> {
+        let wkr_body = format!(
+            "if [ \"${{1-}}\" = file-sync ] && [ \"${{2-}}\" = sync ]; then\n\
+               barrier() {{\n{program}\n  }}\n\
+               barrier \"$3\" || exit\n\
+             fi\n\
+             exec {} \"$@\"",
+            quote(self.worker.to_str().unwrap())
+        );
+        self.fault_tools(&[("rch-wkr", wkr_body), ("sync", "exit 97".to_string())])
+    }
+
+    fn build_flock_args(
+        &self,
+        operation: &str,
+        token: &str,
+        roots: &[PathBuf],
+        extra: &[String],
+    ) -> (Vec<String>, Vec<u8>) {
+        let data = root_bytes(roots);
+        let digest = sha256_hex(&data);
+        let mut args = vec![
+            "-x".into(),
+            self.registry.join("metadata.lock").to_str().unwrap().into(),
+            "sh".into(),
+            "-c".into(),
+            compiled_registry_script(),
+            "rch-source-registry".into(),
+            self.registry.to_str().unwrap().into(),
+            token.into(),
+            digest,
+            operation.into(),
+        ];
+        args.extend(extra.iter().cloned());
+        (args, data)
+    }
+
+    fn run_op(
+        &self,
+        operation: &str,
+        token: &str,
+        roots: &[PathBuf],
+        extra: &[String],
+        env: Option<&[(String, String)]>,
+    ) -> Output {
+        let (args, data) = self.build_flock_args(operation, token, roots, extra);
+        let mut cmd = Command::new("flock");
+        cmd.args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let env_pairs = env.map_or_else(|| self.base_env(), |slice| slice.to_vec());
+        for (k, v) in env_pairs {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().expect("spawn flock registry transaction");
+        child.stdin.take().unwrap().write_all(&data).unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    fn topology_commands(&self) -> (String, String) {
+        let canonical = quote(self.canonical.to_str().unwrap());
+        let alias = quote(self.alias.to_str().unwrap());
+        let check = format!(
+            "[ -d {canonical} ] && [ -L {alias} ] && \
+             [ \"$(readlink -f -- {alias})\" = \"$(readlink -f -- {canonical})\" ]"
+        );
+        let create = format!(
+            "set -eu; mkdir -p -- {canonical}; \
+             if [ ! -e {alias} ] && [ ! -L {alias} ]; then \
+             created=$(ln -s -- {canonical} {alias} 2>&1) || exit 44; fi; \
+             printf \"RCH_TOPOLOGY_OK\\n\""
+        );
+        (check, create)
+    }
+
+    fn topology(
+        &self,
+        token: &str,
+        create_override: Option<&str>,
+        env: Option<&[(String, String)]>,
+    ) -> Output {
+        let (check, default_create) = self.topology_commands();
+        let create = create_override.unwrap_or(&default_create).to_string();
+        self.run_op("topology", token, &self.scope(), &[check, create], env)
+    }
+
+    fn initialize(&self) {
+        assert_accepted(&self.topology("cc", None, None), b"RCH_TOPOLOGY_OK\n");
+        assert_eq!(
+            std::fs::canonicalize(&self.alias).unwrap(),
+            std::fs::canonicalize(&self.canonical).unwrap()
+        );
+    }
+
+    fn inventory(&self) -> BTreeMap<String, FileSnapshot> {
+        let mut out = BTreeMap::new();
+        collect_inventory(&self.registry, &self.registry, &mut out);
+        out
+    }
+
+    fn race_alias(&self, symlink_race: bool) {
+        let other = self.root.path().join("unrelated live tree");
+        std::fs::create_dir(&other).unwrap();
+        let real_ln = which::which("ln").expect("locate ln binary");
+        let real_ln_q = quote(real_ln.to_str().unwrap());
+        let dest_q = quote(self.alias.to_str().unwrap());
+        let create_race = if symlink_race {
+            format!(
+                "{real_ln_q} -s -- {} {dest_q}",
+                quote(other.to_str().unwrap())
+            )
+        } else {
+            format!("mkdir -- {dest_q}")
+        };
+        let body = format!("{create_race}\nexec {real_ln_q} \"$@\"");
+        let env = self.fault_tools(&[("ln", body.clone()), ("gln", body)]);
+        let result = self.topology("cc", None, Some(&env));
+        assert_eq!(
+            result.status.code(),
+            Some(73),
+            "stderr:\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(result.stdout.is_empty());
+        assert_eq!(std::fs::read_dir(&other).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(&self.alias).unwrap().count(), 0);
+        let keys: BTreeSet<String> = self.inventory().into_keys().collect();
+        assert_eq!(keys, BTreeSet::from(["metadata.lock".to_string()]));
+    }
+
+    fn start_retry(
+        &self,
+        retry_seconds: u32,
+    ) -> (std::process::Child, Vec<PathBuf>, PathBuf, PathBuf) {
+        let roots = vec![self.canonical.join("repo")];
+        assert_accepted(&self.run_op("acquire", "a1", &roots, &[], None), b"");
+        let (args, data) = self.build_flock_args("try-acquire", "b1", &roots, &[]);
+        let lock = self.root.path().join("source.lock");
+        let counter = self.root.path().join("attempts");
+        let joined_cmd = std::iter::once("flock".to_string())
+            .chain(args)
+            .map(|a| quote(&a))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let data_str = String::from_utf8(data).unwrap();
+        let script = format!(
+            "rch_source_attempt() {{ (\nset -eu\n\
+             exec 9<>{lock_q}\nflock -x 9\n\
+             printf 'attempt\\n' >> {counter_q}\n\
+             exec {joined_cmd} <<'RCH_RETRY_ROOTS'\n\
+             {data_str}RCH_RETRY_ROOTS\n); }}\n\
+             rch_admission_retry_seconds={retry_seconds}\n{}",
+            compiled_retry_script(),
+            lock_q = quote(lock.to_str().unwrap()),
+            counter_q = quote(counter.to_str().unwrap()),
+        );
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", &script])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (k, v) in self.base_env() {
+            cmd.env(k, v);
+        }
+        cmd.env("RCH_TIMING_SCALE", "1");
+        let mut child = cmd.spawn().expect("spawn retry worker");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !counter.exists() && child.try_wait().unwrap().is_none() && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(counter.exists(), "retry attempt did not start");
+        (child, roots, lock, counter)
+    }
+}
+
+#[test]
+fn namespace_never_becomes_a_durable_build_claim() {
+    let f = TopologyProtocolFixture::new();
+    let before = f.inventory();
+    f.initialize();
+    assert_eq!(before, f.inventory());
+    assert_eq!(std::fs::read_dir(&f.canonical).unwrap().count(), 0);
+}
+
+#[test]
+fn unrelated_repositories_coexist_through_the_shared_alias() {
+    let f = TopologyProtocolFixture::new();
+    f.initialize();
+    let a = vec![f.canonical.join("a"), f.canonical.join("a/.rch-target")];
+    let b = vec![f.alias.join("b"), f.alias.join("b/.rch-target")];
+    assert_accepted(&f.run_op("try-acquire", "a1", &a, &[], None), b"");
+    assert_accepted(&f.run_op("try-acquire", "b1", &b, &[], None), b"");
+    assert_eq!(count_ext(&f.registry, "claim"), 2);
+    for entry in std::fs::read_dir(&f.registry).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "claim") {
+            let text = std::fs::read_to_string(&path).unwrap();
+            let lines: Vec<&str> = text.lines().collect();
+            assert!(!lines.contains(&f.canonical.to_str().unwrap()));
+            assert!(!lines.contains(&f.alias.to_str().unwrap()));
+        }
+    }
+}
+
+#[test]
+fn sequential_repository_jobs_require_exact_release() {
+    let f = TopologyProtocolFixture::new();
+    f.initialize();
+    let roots = vec![
+        f.canonical.join("repo"),
+        f.canonical.join("repo/.rch-target"),
+    ];
+    for token in ["01", "02", "03"] {
+        assert_accepted(&f.run_op("try-acquire", token, &roots, &[], None), b"");
+        assert_eq!(
+            f.run_op("try-acquire", "ffff", &roots, &[], None)
+                .status
+                .code(),
+            Some(75)
+        );
+        assert_accepted(&f.run_op("release", token, &roots, &[], None), b"");
+    }
+    assert_eq!(count_ext(&f.registry.join("released"), "claim"), 3);
+}
+
+#[test]
+fn parent_child_alias_pool_and_dependency_overlaps_remain_exclusive() {
+    let f = TopologyProtocolFixture::new();
+    f.initialize();
+    let roots = vec![
+        f.canonical.join("repo/nested"),
+        f.root.path().join("pools/shared"),
+        f.canonical.join("dependency"),
+    ];
+    assert_accepted(&f.run_op("try-acquire", "a1", &roots, &[], None), b"");
+    let before = f.inventory();
+    let candidates = [
+        f.canonical.join("repo"),
+        f.canonical.join("repo/nested/child"),
+        f.alias.join("repo/nested"),
+        roots[1].clone(),
+        roots[2].clone(),
+    ];
+    for candidate in candidates {
+        assert_eq!(
+            f.run_op(
+                "try-acquire",
+                "b1",
+                std::slice::from_ref(&candidate),
+                &[],
+                None
+            )
+            .status
+            .code(),
+            Some(75),
+            "candidate={}",
+            candidate.display()
+        );
+        assert_eq!(
+            f.run_op("acquire", "b1", std::slice::from_ref(&candidate), &[], None)
+                .status
+                .code(),
+            Some(73),
+            "candidate={}",
+            candidate.display()
+        );
+    }
+    assert_eq!(before, f.inventory());
+}
+
+#[test]
+fn missing_namespace_cannot_bypass_a_physical_owner() {
+    let f = TopologyProtocolFixture::new();
+    let physical = f.root.path().join("physical");
+    std::fs::create_dir(&physical).unwrap();
+    std::os::unix::fs::symlink(&physical, &f.canonical).unwrap();
+    let roots = vec![physical.join("repo")];
+    assert_accepted(&f.run_op("acquire", "a1", &roots, &[], None), b"");
+    let before = f.inventory();
+    assert_eq!(f.topology("cc", None, None).status.code(), Some(75));
+    assert!(!f.alias.exists());
+    assert_eq!(before, f.inventory());
+    assert_accepted(&f.run_op("release", "a1", &roots, &[], None), b"");
+    f.initialize();
+}
+
+#[test]
+fn healthy_namespace_does_not_need_parent_authority() {
+    let f = TopologyProtocolFixture::new();
+    f.initialize();
+    assert_accepted(
+        &f.run_op("acquire", "a1", &[f.canonical.join("a")], &[], None),
+        b"",
+    );
+    let before = f.inventory();
+    assert_accepted(
+        &f.topology("cc", Some("exit 97"), None),
+        b"RCH_TOPOLOGY_OK\n",
+    );
+    assert_eq!(before, f.inventory());
+}
+
+#[test]
+fn legacy_broad_claim_is_not_rewritten_or_expired() {
+    let f = TopologyProtocolFixture::new();
+    f.initialize();
+    let scope = f.scope();
+    assert_accepted(&f.run_op("acquire", "a1", &scope, &[], None), b"");
+    let before = f.inventory();
+    assert_accepted(&f.topology("cc", None, None), b"RCH_TOPOLOGY_OK\n");
+    assert_eq!(
+        f.run_op("try-acquire", "b1", &[f.alias.join("unrelated")], &[], None)
+            .status
+            .code(),
+        Some(75)
+    );
+    assert_eq!(before, f.inventory());
+    assert_accepted(&f.run_op("release", "a1", &scope, &[], None), b"");
+    assert_accepted(
+        &f.run_op("try-acquire", "b1", &[f.alias.join("unrelated")], &[], None),
+        b"",
+    );
+}
+
+#[test]
+fn successful_noop_mutator_cannot_acknowledge_missing_topology() {
+    let f = TopologyProtocolFixture::new();
+    let result = f.topology("cc", Some("printf \"RCH_TOPOLOGY_OK\\n\""), None);
+    assert_eq!(result.status.code(), Some(73));
+    assert!(result.stdout.is_empty());
+    assert!(!f.canonical.exists());
+    let keys: BTreeSet<String> = f.inventory().into_keys().collect();
+    assert_eq!(keys, BTreeSet::from(["metadata.lock".to_string()]));
+}
+
+#[test]
+fn mutator_stdout_is_not_a_success_acknowledgement() {
+    let f = TopologyProtocolFixture::new();
+    let result = f.topology("cc", Some("printf \"RCH_TOPOLOGY_OK\\n\"; exit 75"), None);
+    assert_eq!(result.status.code(), Some(73));
+    assert!(result.stdout.is_empty());
+    let keys: BTreeSet<String> = f.inventory().into_keys().collect();
+    assert_eq!(keys, BTreeSet::from(["metadata.lock".to_string()]));
+}
+
+#[test]
+fn durability_failure_refuses_then_additive_setup_can_resume() {
+    let f = TopologyProtocolFixture::new();
+    let env = f.barrier_tools("exit 1");
+    let result = f.topology("cc", None, Some(&env));
+    assert_eq!(result.status.code(), Some(73));
+    assert!(result.stdout.is_empty());
+    assert!(
+        std::fs::symlink_metadata(&f.alias)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "failed barriers must preserve additive setup"
+    );
+    let keys: BTreeSet<String> = f.inventory().into_keys().collect();
+    assert_eq!(keys, BTreeSet::from(["metadata.lock".to_string()]));
+    f.initialize();
+}
+
+#[test]
+fn already_present_fast_path_reestablishes_durability() {
+    let f = TopologyProtocolFixture::new();
+    f.initialize();
+    let env = f.barrier_tools("exit 1");
+    let result = f.topology("cc", None, Some(&env));
+    assert_eq!(result.status.code(), Some(73));
+    assert!(result.stdout.is_empty());
+    assert_eq!(
+        std::fs::canonicalize(&f.alias).unwrap(),
+        std::fs::canonicalize(&f.canonical).unwrap()
+    );
+}
+
+#[test]
+fn raced_directory_never_receives_a_nested_symlink() {
+    let f = TopologyProtocolFixture::new();
+    f.race_alias(false);
+}
+
+#[test]
+fn raced_symlink_never_writes_into_another_tree() {
+    let f = TopologyProtocolFixture::new();
+    f.race_alias(true);
+}
+
+#[test]
+fn ready_and_new_claim_wait_for_complete_namespace_confirmation() {
+    let f = TopologyProtocolFixture::new();
+    let entered = f.root.path().join("entered");
+    let gate = f.root.path().join("continue");
+    let env = f.barrier_tools(&format!(
+        "touch {}\nwhile [ ! -e {} ]; do sleep 0.01; done",
+        quote(entered.to_str().unwrap()),
+        quote(gate.to_str().unwrap())
+    ));
+    let (check, create) = f.topology_commands();
+    let (init_args, init_data) = f.build_flock_args("topology", "a1", &f.scope(), &[check, create]);
+    let mut init_cmd = Command::new("flock");
+    init_cmd
+        .args(&init_args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in env {
+        init_cmd.env(k, v);
+    }
+    let mut initializer = init_cmd.spawn().expect("spawn topology initializer");
+    initializer
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&init_data)
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !entered.exists()
+        && initializer.try_wait().unwrap().is_none()
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        entered.exists(),
+        "initialization skipped its durability barrier"
+    );
+    assert!(
+        initializer.try_wait().unwrap().is_none(),
+        "initializer exited before namespace confirmation"
+    );
+
+    let (cont_args, cont_data) =
+        f.build_flock_args("try-acquire", "b1", &[f.alias.join("repo")], &[]);
+    let mut cont_cmd = Command::new("flock");
+    cont_cmd
+        .args(&cont_args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in f.base_env() {
+        cont_cmd.env(k, v);
+    }
+    let mut contender = cont_cmd.spawn().expect("spawn contender");
+    contender
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&cont_data)
+        .unwrap();
+
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(
+        contender.try_wait().unwrap().is_none(),
+        "admission crossed an unfinished namespace change"
+    );
+    assert_eq!(count_ext(&f.registry, "claim"), 0);
+
+    std::fs::write(&gate, b"").unwrap();
+    let init_out = initializer.wait_with_output().unwrap();
+    assert_accepted(&init_out, b"RCH_TOPOLOGY_OK\n");
+    let cont_out = contender.wait_with_output().unwrap();
+    assert_accepted(&cont_out, b"");
+    assert_eq!(count_ext(&f.registry, "claim"), 1);
+}
+
+#[test]
+fn delayed_release_can_take_source_locks_between_retry_attempts() {
+    let f = TopologyProtocolFixture::new();
+    f.initialize();
+    let (child, roots, lock, counter) = f.start_retry(10);
+    let (rel_args, rel_data) = f.build_flock_args("release", "a1", &roots, &[]);
+    let mut rel_cmd = Command::new("flock");
+    rel_cmd
+        .args(["-x", lock.to_str().unwrap(), "flock"])
+        .args(&rel_args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in f.base_env() {
+        rel_cmd.env(k, v);
+    }
+    let mut rel_child = rel_cmd.spawn().unwrap();
+    rel_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&rel_data)
+        .unwrap();
+    let rel_out = rel_child.wait_with_output().unwrap();
+    assert_accepted(&rel_out, b"");
+
+    let retry_out = child.wait_with_output().unwrap();
+    assert_eq!(
+        retry_out.status.code(),
+        Some(0),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&retry_out.stderr)
+    );
+    assert!(retry_out.stdout.is_empty());
+    let attempts = std::fs::read_to_string(&counter).unwrap();
+    assert!(attempts.lines().count() >= 2, "attempts:\n{attempts}");
+    assert_eq!(count_ext(&f.registry, "claim"), 1);
+    assert_eq!(count_ext(&f.registry.join("released"), "claim"), 1);
+}
+
+#[test]
+fn persistent_active_owner_expires_retry_without_stealing_it() {
+    let f = TopologyProtocolFixture::new();
+    f.initialize();
+    let started = Instant::now();
+    let (child, _roots, _lock, counter) = f.start_retry(2);
+    let before = f.inventory();
+    let retry_out = child.wait_with_output().unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(
+        retry_out.status.code(),
+        Some(75),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&retry_out.stderr)
+    );
+    assert!(retry_out.stdout.is_empty());
+    assert!(elapsed >= Duration::from_secs(2), "elapsed={elapsed:?}");
+    assert!(elapsed < Duration::from_secs(10), "elapsed={elapsed:?}");
+    let attempts = std::fs::read_to_string(&counter).unwrap();
+    assert!(!attempts.lines().collect::<Vec<_>>().is_empty());
+    assert_eq!(before, f.inventory());
 }
 
 struct NativeTopologyFixture {
     root: tempfile::TempDir,
-    registry: std::path::PathBuf,
-    canonical: std::path::PathBuf,
-    alias: std::path::PathBuf,
+    registry: PathBuf,
+    canonical: PathBuf,
+    alias: PathBuf,
     roots: String,
     digest: String,
 }
@@ -79,10 +796,7 @@ impl NativeTopologyFixture {
         let canonical = root.path().join("canonical");
         let alias = root.path().join("alias");
         let roots = format!("{}\n{}\n", alias.display(), canonical.display());
-        let mut digest = String::with_capacity(64);
-        for byte in Sha256::digest(roots.as_bytes()) {
-            write!(&mut digest, "{byte:02x}").unwrap();
-        }
+        let digest = sha256_hex(roots.as_bytes());
         Self {
             root,
             registry,
@@ -101,12 +815,7 @@ impl NativeTopologyFixture {
             self.registry.join("metadata.lock").to_str().unwrap().into(),
             "sh".into(),
             "-c".into(),
-            format!(
-                "{}\n{}\n{}",
-                rch_common::wkr_locate::WKR_LOCATE_SHELL,
-                rch_common::stale_target_reap::SOURCE_CLAIM_RECORD_HELPERS,
-                include_str!("../src/hook/source_claim_registry.sh")
-            ),
+            compiled_registry_script(),
             "rch-native-topology-test".into(),
             self.registry.to_str().unwrap().into(),
             token.into(),
@@ -116,10 +825,9 @@ impl NativeTopologyFixture {
     }
 
     fn operation(&self, operation: &str, token: &str) -> Output {
-        use std::io::Write as _;
         let mut child = Command::new("flock")
             .args(self.arguments(operation, token))
-            .env("RCH_WKR_BIN", rch_common::testing::worker_binary())
+            .env("RCH_WKR_BIN", worker_binary())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -135,7 +843,6 @@ impl NativeTopologyFixture {
     }
 
     fn retry_command(&self) -> Command {
-        let quote = |value: &str| shell_escape::escape(value.into()).into_owned();
         let adapter = rch_common::source_namespace_paths::shell_script(include_str!(
             "../src/hook/source_namespace_paths.sh"
         ));
@@ -157,16 +864,15 @@ impl NativeTopologyFixture {
              flock {invocation} <<'RCH_TOPOLOGY_TEST_ROOTS'\n{}\
              RCH_TOPOLOGY_TEST_ROOTS\n\
              status=$?\nprintf '%s\\n' \"$status\" >> {}\nexit \"$status\"\n\
-             ); }}\nrch_admission_retry_seconds=3\n{}\n{}",
+             ); }}\nrch_admission_retry_seconds=3\n{}",
             self.roots,
             quote(self.root.path().join("attempts").to_str().unwrap()),
-            rch_common::wkr_locate::WKR_LOCATE_SHELL,
-            include_str!("../src/hook/source_claim_admission.sh")
+            compiled_retry_script(),
         );
         let mut command = Command::new("sh");
         command
             .args(["-c", &program])
-            .env("RCH_WKR_BIN", rch_common::testing::worker_binary())
+            .env("RCH_WKR_BIN", worker_binary())
             .env("RCH_TIMING_SCALE", "1")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -186,14 +892,6 @@ impl NativeTopologyFixture {
             )
         }));
     }
-}
-
-fn assert_success(output: &Output) {
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
 }
 
 #[test]
@@ -220,9 +918,9 @@ fn native_namespace_retry_releases_metadata_lock_for_legacy_owner_release() {
     let fixture = NativeTopologyFixture::new();
     assert_success(&fixture.operation("acquire", "a1"));
     let mut child = fixture.retry_command().spawn().unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(5);
     while fixture.attempts().is_empty() {
-        if std::time::Instant::now() >= deadline || child.try_wait().unwrap().is_some() {
+        if Instant::now() >= deadline || child.try_wait().unwrap().is_some() {
             let _ = child.kill();
             let output = child.wait_with_output().unwrap();
             panic!(
@@ -230,7 +928,7 @@ fn native_namespace_retry_releases_metadata_lock_for_legacy_owner_release() {
                 String::from_utf8_lossy(&output.stderr)
             );
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(10));
     }
     let no_paths_before_release =
         !fixture.canonical.exists() && std::fs::symlink_metadata(&fixture.alias).is_err();
@@ -254,16 +952,5 @@ fn native_namespace_retry_releases_metadata_lock_for_legacy_owner_release() {
         fixture.canonical
     );
     fixture.assert_no_live_claims();
-    assert_eq!(
-        std::fs::read_dir(fixture.registry.join("released"))
-            .unwrap()
-            .filter(|entry| entry
-                .as_ref()
-                .unwrap()
-                .path()
-                .extension()
-                .is_some_and(|ext| ext == "claim"))
-            .count(),
-        1
-    );
+    assert_eq!(count_ext(&fixture.registry.join("released"), "claim"), 1);
 }

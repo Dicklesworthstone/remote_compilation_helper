@@ -4,10 +4,87 @@
 
 use chrono::{DateTime, Utc};
 use clap::ValueEnum;
+use rch_common::{BuildCancellationMetadata, CommandTimingBreakdown};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+
+/// Maximum number of log lines kept in memory for an open build log view.
+pub const MAX_LOG_LINES: usize = 1000;
+
+/// Encode bytes using standard RFC 4648 base64 (for OSC-52 clipboard payloads).
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Build a standard OSC-52 terminal clipboard escape sequence (`BEL`-terminated).
+pub fn osc52_sequence(text: &str) -> String {
+    format!("\x1b]52;c;{}\x07", encode_base64(text.as_bytes()))
+}
+
+/// Modal detail drawer opened via Enter on Workers or BuildHistory items.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+pub enum DetailModal {
+    Worker(String),
+    HistoricalBuild(String),
+}
+
+/// Extended worker diagnostics captured from `/status` for the Worker detail modal.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkerDetailInfo {
+    pub user: String,
+    pub speed_score: f64,
+    pub consecutive_failures: u32,
+    pub recovery_in_secs: Option<u64>,
+    pub failure_history: Vec<bool>,
+    pub last_error: Option<String>,
+    pub pressure_state: Option<String>,
+    pub pressure_confidence: Option<String>,
+    pub pressure_reason_code: Option<String>,
+    pub pressure_disk_free_gb: Option<f64>,
+    pub pressure_disk_total_gb: Option<f64>,
+    pub pressure_disk_free_ratio: Option<f64>,
+    pub pressure_build_disk_free_gb: Option<f64>,
+    pub pressure_build_disk_total_gb: Option<f64>,
+    pub pressure_disk_io_util_pct: Option<f64>,
+    pub pressure_memory_pressure: Option<f64>,
+    pub pressure_telemetry_age_secs: Option<u64>,
+    pub pressure_telemetry_fresh: Option<bool>,
+    pub bypass_reason: Option<String>,
+    pub admin_disable_reason: Option<String>,
+}
+
+/// Extended historical build metadata captured from `/status` for the BuildHistory detail modal.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HistoricalBuildDetailInfo {
+    pub project_id: String,
+    pub location: String,
+    pub bytes_transferred: Option<u64>,
+    pub timing: Option<CommandTimingBreakdown>,
+    pub cancellation: Option<BuildCancellationMetadata>,
+}
 
 /// Which panel is currently selected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -135,8 +212,16 @@ pub struct TuiState {
     pub color_blind: ColorBlindMode,
     /// Last copied text (for feedback).
     pub last_copied: Option<String>,
+    /// Last generated OSC-52 clipboard escape sequence (emitted to terminal on copy).
+    pub last_osc52: Option<String>,
     /// Pending confirmation dialog for destructive actions.
     pub confirm_dialog: Option<ConfirmDialog>,
+    /// Open item detail modal (Workers or BuildHistory Enter drawer).
+    pub detail_modal: Option<DetailModal>,
+    /// Rich per-worker detail snapshots keyed by worker ID.
+    pub worker_details: HashMap<String, WorkerDetailInfo>,
+    /// Rich per-historical-build detail snapshots keyed by build ID.
+    pub build_details: HashMap<String, HistoricalBuildDetailInfo>,
     /// Build history sort order.
     pub build_history_sort: BuildHistorySort,
     /// Show detail bar for selected item (full untruncated content).
@@ -168,7 +253,11 @@ impl Default for TuiState {
             high_contrast: false,
             color_blind: ColorBlindMode::None,
             last_copied: None,
+            last_osc52: None,
             confirm_dialog: None,
+            detail_modal: None,
+            worker_details: HashMap::new(),
+            build_details: HashMap::new(),
             show_detail: true,
             show_remediation: false,
             remediation: None,
@@ -202,7 +291,7 @@ impl TuiState {
         match self.selected_panel {
             Panel::Workers => self.workers.len(),
             Panel::ActiveBuilds => self.active_builds.len(),
-            Panel::BuildHistory => self.build_history.len(),
+            Panel::BuildHistory => self.filtered_build_history().len(),
             Panel::Logs => 0,
         }
     }
@@ -232,30 +321,43 @@ impl TuiState {
         match self.selected_panel {
             Panel::Workers => {
                 let w = self.workers.get(self.selected_index)?;
+                let latency = w
+                    .latency_ms
+                    .map(|ms| format!("{ms}ms"))
+                    .unwrap_or_else(|| "n/a".to_string());
                 Some(format!(
-                    "{} | host: {} | status: {:?} | slots: {}/{} | latency: {}ms | builds: {}",
+                    "{} | host: {} | status: {:?} | slots: {}/{} | latency: {} | builds: {}",
                     w.id,
                     w.host,
                     w.status,
                     w.used_slots,
                     w.total_slots,
-                    w.latency_ms,
+                    latency,
                     w.builds_completed,
                 ))
             }
             Panel::ActiveBuilds => {
                 let b = self.active_builds.get(self.selected_index)?;
                 let worker = b.worker.as_deref().unwrap_or("pending");
+                let phase = b
+                    .progress
+                    .as_ref()
+                    .map(|p| format!(" [{}]", p.phase))
+                    .unwrap_or_default();
                 let progress = b
                     .progress
                     .as_ref()
                     .and_then(|p| p.percent)
-                    .map(|p| format!(" ({}%)", p))
+                    .map(|p| format!(" ({p}%)"))
                     .unwrap_or_default();
-                Some(format!("{} → {} | {}{}", b.command, worker, b.id, progress,))
+                Some(format!(
+                    "{} → {} | {}{}{}",
+                    b.command, worker, b.id, phase, progress,
+                ))
             }
             Panel::BuildHistory => {
-                let b = self.build_history.get(self.selected_index)?;
+                let filtered = self.filtered_build_history();
+                let b = filtered.get(self.selected_index)?;
                 let worker = b.worker.as_deref().unwrap_or("local");
                 let status = if b.success { "ok" } else { "FAIL" };
                 let exit = b
@@ -307,23 +409,58 @@ impl TuiState {
 
     /// Handle selection action on current item.
     pub fn handle_select(&mut self) {
+        if self.detail_modal.is_some() {
+            self.detail_modal = None;
+            return;
+        }
         match self.selected_panel {
             Panel::Workers => {
-                // Could expand worker details or toggle drain
+                if let Some(worker) = self.workers.get(self.selected_index) {
+                    self.detail_modal = Some(DetailModal::Worker(worker.id.clone()));
+                }
             }
             Panel::ActiveBuilds => {
-                // Open log view for selected build
+                // Open log view for selected build and seed initial snapshot metadata.
                 if let Some(build) = self.active_builds.get(self.selected_index) {
-                    self.log_view = Some(LogViewState {
+                    let mut log_view = LogViewState {
                         build_id: build.id.clone(),
-                        lines: std::collections::VecDeque::new(),
+                        lines: VecDeque::with_capacity(MAX_LOG_LINES),
                         scroll_offset: 0,
                         auto_scroll: true,
-                    });
+                        status_message: Some(format!(
+                            "Streaming daemon events for build {}...",
+                            build.id
+                        )),
+                    };
+                    let worker = build.worker.as_deref().unwrap_or("pending");
+                    let phase_summary = build
+                        .progress
+                        .as_ref()
+                        .map(|p| {
+                            let pct = p.percent.map(|v| format!(" {v}%")).unwrap_or_default();
+                            let detail = p
+                                .current_file
+                                .as_deref()
+                                .map(|d| format!(" ({d})"))
+                                .unwrap_or_default();
+                            format!("{}{pct}{detail}", p.phase)
+                        })
+                        .unwrap_or_else(|| format!("{:?}", build.status));
+                    log_view.push_line(format!(
+                        "Build {} on {} [{}]: {}",
+                        build.id, worker, phase_summary, build.command
+                    ));
+                    self.log_view = Some(log_view);
                 }
             }
             Panel::BuildHistory => {
-                // Could show build details
+                let selected_id = self
+                    .filtered_build_history()
+                    .get(self.selected_index)
+                    .map(|b| b.id.clone());
+                if let Some(build_id) = selected_id {
+                    self.detail_modal = Some(DetailModal::HistoricalBuild(build_id));
+                }
             }
             Panel::Logs => {
                 // Toggle auto-scroll
@@ -334,7 +471,7 @@ impl TuiState {
         }
     }
 
-    /// Copy selected item info to clipboard (or store for display).
+    /// Copy selected item info to clipboard (generates OSC-52 payload and stores for display).
     pub fn copy_selected(&mut self) {
         let text = match self.selected_panel {
             Panel::Workers => self
@@ -346,7 +483,7 @@ impl TuiState {
                 .get(self.selected_index)
                 .map(|b| b.command.clone()),
             Panel::BuildHistory => self
-                .build_history
+                .filtered_build_history()
                 .get(self.selected_index)
                 .map(|b| b.command.clone()),
             Panel::Logs => self
@@ -354,6 +491,7 @@ impl TuiState {
                 .as_ref()
                 .map(|l| l.lines.iter().cloned().collect::<Vec<_>>().join("\n")),
         };
+        self.last_osc52 = text.as_deref().map(osc52_sequence);
         self.last_copied = text;
     }
 
@@ -460,7 +598,8 @@ pub struct WorkerState {
     pub circuit: CircuitState,
     pub total_slots: u32,
     pub used_slots: u32,
-    pub latency_ms: u32,
+    #[serde(default)]
+    pub latency_ms: Option<u32>,
     pub last_seen: DateTime<Utc>,
     pub builds_completed: u32,
 }
@@ -567,15 +706,34 @@ pub struct LogViewState {
     pub lines: VecDeque<String>,
     pub scroll_offset: usize,
     pub auto_scroll: bool,
+    /// Honest stream connection / waiting status shown when no lines have arrived yet.
+    pub status_message: Option<String>,
 }
 
 impl Default for LogViewState {
     fn default() -> Self {
         Self {
             build_id: String::new(),
-            lines: VecDeque::with_capacity(1000),
+            lines: VecDeque::with_capacity(MAX_LOG_LINES),
             scroll_offset: 0,
             auto_scroll: true,
+            status_message: None,
+        }
+    }
+}
+
+impl LogViewState {
+    /// Append a log line to the bounded ring buffer, keeping auto-scroll pinned at bottom.
+    pub fn push_line(&mut self, line: String) {
+        while self.lines.len() >= MAX_LOG_LINES {
+            self.lines.pop_front();
+            if !self.auto_scroll {
+                self.scroll_offset = self.scroll_offset.saturating_sub(1);
+            }
+        }
+        self.lines.push_back(line);
+        if self.auto_scroll {
+            self.scroll_offset = usize::MAX;
         }
     }
 }
@@ -600,7 +758,7 @@ mod tests {
             circuit: CircuitState::Closed,
             total_slots: 8,
             used_slots: 1,
-            latency_ms: 10,
+            latency_ms: Some(10),
             last_seen: Utc::now(),
             builds_completed: 0,
         }
@@ -977,10 +1135,9 @@ mod tests {
     }
 
     #[test]
-    fn test_handle_select_on_build_history_no_op() {
+    fn test_handle_select_on_build_history_toggles_detail_modal() {
         init_test_logging();
-        info!("TEST START: test_handle_select_on_build_history_no_op");
-        // BuildHistory select is currently a no-op (placeholder for future functionality)
+        info!("TEST START: test_handle_select_on_build_history_toggles_detail_modal");
         let mut state = TuiState {
             build_history: VecDeque::from([make_history("hist-1", "cargo test", Some("w1"), true)]),
             selected_panel: Panel::BuildHistory,
@@ -990,22 +1147,79 @@ mod tests {
         state.handle_select();
         // Log view should NOT be opened for build history (unlike active builds)
         assert!(state.log_view.is_none());
-        info!("TEST PASS: test_handle_select_on_build_history_no_op");
+        assert_eq!(
+            state.detail_modal,
+            Some(DetailModal::HistoricalBuild("hist-1".to_string()))
+        );
+        // Pressing Enter again dismisses the detail modal.
+        state.handle_select();
+        assert!(state.detail_modal.is_none());
+        info!("TEST PASS: test_handle_select_on_build_history_toggles_detail_modal");
     }
 
     #[test]
-    fn test_handle_select_on_workers_no_op() {
+    fn test_handle_select_on_workers_toggles_detail_modal() {
         init_test_logging();
-        info!("TEST START: test_handle_select_on_workers_no_op");
+        info!("TEST START: test_handle_select_on_workers_toggles_detail_modal");
         let mut state = TuiState {
             workers: vec![make_worker("w1")],
             selected_panel: Panel::Workers,
             ..Default::default()
         };
         state.handle_select();
-        // Selecting a worker doesn't open log view
+        // Selecting a worker opens worker detail modal rather than log view.
         assert!(state.log_view.is_none());
-        info!("TEST PASS: test_handle_select_on_workers_no_op");
+        assert_eq!(
+            state.detail_modal,
+            Some(DetailModal::Worker("w1".to_string()))
+        );
+        state.handle_select();
+        assert!(state.detail_modal.is_none());
+        info!("TEST PASS: test_handle_select_on_workers_toggles_detail_modal");
+    }
+
+    #[test]
+    fn test_copy_selected_generates_osc52_payload() {
+        let mut state = TuiState {
+            workers: vec![make_worker("w1")],
+            selected_panel: Panel::Workers,
+            ..Default::default()
+        };
+        state.copy_selected();
+        assert_eq!(state.last_copied.as_deref(), Some("w1@host"));
+        assert_eq!(
+            state.last_osc52.as_deref(),
+            Some("\x1b]52;c;dzFAaG9zdA==\x07")
+        );
+    }
+
+    #[test]
+    fn test_log_view_push_line_enforces_ring_buffer_and_autoscroll() {
+        let mut lv = LogViewState::default();
+        for idx in 0..(MAX_LOG_LINES + 25) {
+            lv.push_line(format!("line-{idx}"));
+        }
+        assert_eq!(lv.lines.len(), MAX_LOG_LINES);
+        assert_eq!(lv.lines.front().map(String::as_str), Some("line-25"));
+        assert_eq!(
+            lv.lines.back().map(String::as_str),
+            Some(format!("line-{}", MAX_LOG_LINES + 24).as_str())
+        );
+        assert_eq!(lv.scroll_offset, usize::MAX);
+    }
+
+    #[test]
+    fn test_selected_detail_formats_missing_latency_honestly() {
+        let mut w = make_worker("w-unmeasured");
+        w.latency_ms = None;
+        let state = TuiState {
+            workers: vec![w],
+            selected_panel: Panel::Workers,
+            ..Default::default()
+        };
+        let detail = state.selected_detail().expect("detail string");
+        assert!(detail.contains("latency: n/a"), "got: {detail}");
+        assert!(!detail.contains("latency: 0ms"), "got: {detail}");
     }
 
     // ==================== Filter state tests ====================
@@ -1242,7 +1456,7 @@ mod tests {
             circuit: CircuitState::Closed,
             total_slots: 8,
             used_slots: 2,
-            latency_ms: 10,
+            latency_ms: Some(10),
             last_seen: chrono::Utc::now(),
             builds_completed: 5,
         });
@@ -1267,7 +1481,7 @@ mod tests {
             circuit: CircuitState::Closed,
             total_slots: 8,
             used_slots: 2,
-            latency_ms: 10,
+            latency_ms: Some(10),
             last_seen: chrono::Utc::now(),
             builds_completed: 5,
         });

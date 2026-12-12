@@ -10,10 +10,7 @@
 //! - All phases emit structured JSON logs via TestLogger.
 
 use rch_common::classify_command_detailed;
-use rch_common::e2e::{
-    LogLevel, LogSource, TestConfigError, TestLoggerBuilder, TestWorkersConfig,
-    should_skip_worker_check,
-};
+use rch_common::e2e::{LogLevel, LogSource, TestLoggerBuilder, TestWorkersConfig};
 use rch_common::ssh::{KnownHostsPolicy, SshClient, SshOptions};
 use rch_common::types::WorkerConfig;
 use std::path::{Path, PathBuf};
@@ -33,28 +30,7 @@ fn broken_c_fixture_dir() -> PathBuf {
 
 /// Skip the test if no real workers are available.
 fn require_workers() -> Option<TestWorkersConfig> {
-    if should_skip_worker_check() {
-        eprintln!("Skipping: RCH_E2E_SKIP_WORKER_CHECK is set");
-        return None;
-    }
-
-    match TestWorkersConfig::load() {
-        Ok(config) => {
-            if !config.has_enabled_workers() {
-                eprintln!("Skipping: No enabled workers in configuration");
-                return None;
-            }
-            Some(config)
-        }
-        Err(TestConfigError::NotFound(path)) => {
-            eprintln!("Skipping: Config not found at {}", path.display());
-            None
-        }
-        Err(e) => {
-            eprintln!("Skipping: Failed to load config: {e}");
-            None
-        }
-    }
+    rch_common::e2e::load_workers_or_skip()
 }
 
 fn get_test_worker(config: &TestWorkersConfig) -> Option<&rch_common::e2e::TestWorkerEntry> {
@@ -380,7 +356,7 @@ async fn test_true_e2e_gcc_direct_compile_and_sync() {
     let worker_config = worker_entry.to_worker_config();
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.error("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     let (has_gcc, gcc_version) =
@@ -417,7 +393,7 @@ async fn test_true_e2e_gcc_direct_compile_and_sync() {
         Err(e) => {
             logger.error(format!("Failed to copy fixture: {e}"));
             client.disconnect().await.ok();
-            return;
+            panic!("Failed to copy fixture: {e}");
         }
     };
 
@@ -466,8 +442,11 @@ async fn test_true_e2e_gcc_direct_compile_and_sync() {
         sync_fixture_to_remote(&mut client, &worker_config, temp.path(), &remote_path).await
     {
         logger.error(format!("Failed to sync fixture: {e}"));
+        if config.settings.cleanup_after_test {
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+        }
         client.disconnect().await.ok();
-        return;
+        panic!("Failed to sync fixture to remote: {e}");
     }
 
     let remote_cmd = format!("cd {} && {}", remote_path, command);
@@ -478,8 +457,11 @@ async fn test_true_e2e_gcc_direct_compile_and_sync() {
         Ok(result) => (result.exit_code, result.stdout, result.stderr),
         Err(err) => {
             logger.error(format!("Remote execution failed: {err}"));
+            if config.settings.cleanup_after_test {
+                let _ = cleanup_remote(&mut client, &remote_path).await;
+            }
             client.disconnect().await.ok();
-            return;
+            panic!("Remote execution failed: {err}");
         }
     };
 
@@ -520,36 +502,42 @@ async fn test_true_e2e_gcc_direct_compile_and_sync() {
     assert_eq!(remote_exit_code, 0, "remote gcc should succeed");
 
     // Artifact sync down + verification
-    let stats = sync_remote_file_to_local(
+    let stats = match sync_remote_file_to_local(
         &worker_config,
-        &format!("{}/hello_gcc", remote_path),
+        &format!("{remote_path}/hello_gcc"),
         temp.path(),
-    )
-    .map_err(|e| logger.error(format!("Failed to sync artifact: {e}")))
-    .ok();
+    ) {
+        Ok(stats) => stats,
+        Err(e) => {
+            logger.error(format!("Failed to sync artifact: {e}"));
+            if config.settings.cleanup_after_test {
+                let _ = cleanup_remote(&mut client, &remote_path).await;
+            }
+            client.disconnect().await.ok();
+            panic!("Failed to sync artifact from remote: {e}");
+        }
+    };
 
-    if let Some(stats) = stats {
-        logger.log_with_context(
-            LogLevel::Info,
-            LogSource::Custom("sync_down".to_string()),
-            "Artifact synced",
-            vec![
-                ("phase".to_string(), "sync_down".to_string()),
-                (
-                    "bytes_transferred".to_string(),
-                    stats.bytes_transferred.to_string(),
-                ),
-                (
-                    "files_transferred".to_string(),
-                    stats.files_transferred.to_string(),
-                ),
-                (
-                    "duration_ms".to_string(),
-                    stats.duration.as_millis().to_string(),
-                ),
-            ],
-        );
-    }
+    logger.log_with_context(
+        LogLevel::Info,
+        LogSource::Custom("sync_down".to_string()),
+        "Artifact synced",
+        vec![
+            ("phase".to_string(), "sync_down".to_string()),
+            (
+                "bytes_transferred".to_string(),
+                stats.bytes_transferred.to_string(),
+            ),
+            (
+                "files_transferred".to_string(),
+                stats.files_transferred.to_string(),
+            ),
+            (
+                "duration_ms".to_string(),
+                stats.duration.as_millis().to_string(),
+            ),
+        ],
+    );
 
     let binary_path = temp.path().join("hello_gcc");
     assert_binary_runs(&logger, &binary_path);
@@ -582,7 +570,7 @@ async fn test_true_e2e_gcc_error_propagation() {
     let worker_config = worker_entry.to_worker_config();
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.error("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     let fixture_dir = broken_c_fixture_dir();
@@ -600,7 +588,7 @@ async fn test_true_e2e_gcc_error_propagation() {
         Err(e) => {
             logger.error(format!("Failed to copy fixture: {e}"));
             client.disconnect().await.ok();
-            return;
+            panic!("Failed to copy fixture: {e}");
         }
     };
 
@@ -638,8 +626,11 @@ async fn test_true_e2e_gcc_error_propagation() {
         sync_fixture_to_remote(&mut client, &worker_config, temp.path(), &remote_path).await
     {
         logger.error(format!("Failed to sync fixture: {e}"));
+        if config.settings.cleanup_after_test {
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+        }
         client.disconnect().await.ok();
-        return;
+        panic!("Failed to sync fixture to remote: {e}");
     }
 
     let remote_cmd = format!("cd {} && {}", remote_path, command);
@@ -648,8 +639,11 @@ async fn test_true_e2e_gcc_error_propagation() {
         Ok(result) => (result.exit_code, result.stdout, result.stderr),
         Err(err) => {
             logger.error(format!("Remote execution failed: {err}"));
+            if config.settings.cleanup_after_test {
+                let _ = cleanup_remote(&mut client, &remote_path).await;
+            }
             client.disconnect().await.ok();
-            return;
+            panic!("Remote execution failed: {err}");
         }
     };
 
@@ -713,7 +707,7 @@ async fn test_true_e2e_make_build_and_sync() {
     let worker_config = worker_entry.to_worker_config();
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.error("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     let (has_make, make_version) =
@@ -750,7 +744,7 @@ async fn test_true_e2e_make_build_and_sync() {
         Err(e) => {
             logger.error(format!("Failed to copy fixture: {e}"));
             client.disconnect().await.ok();
-            return;
+            panic!("Failed to copy fixture: {e}");
         }
     };
 
@@ -785,8 +779,11 @@ async fn test_true_e2e_make_build_and_sync() {
         sync_fixture_to_remote(&mut client, &worker_config, temp.path(), &remote_path).await
     {
         logger.error(format!("Failed to sync fixture: {e}"));
+        if config.settings.cleanup_after_test {
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+        }
         client.disconnect().await.ok();
-        return;
+        panic!("Failed to sync fixture to remote: {e}");
     }
 
     let remote_cmd = format!("cd {} && {}", remote_path, command);
@@ -797,8 +794,11 @@ async fn test_true_e2e_make_build_and_sync() {
         Ok(result) => (result.exit_code, result.stdout, result.stderr),
         Err(err) => {
             logger.error(format!("Remote execution failed: {err}"));
+            if config.settings.cleanup_after_test {
+                let _ = cleanup_remote(&mut client, &remote_path).await;
+            }
             client.disconnect().await.ok();
-            return;
+            panic!("Remote execution failed: {err}");
         }
     };
 
@@ -838,36 +838,42 @@ async fn test_true_e2e_make_build_and_sync() {
 
     assert_eq!(remote_exit_code, 0, "remote make should succeed");
 
-    let stats = sync_remote_file_to_local(
+    let stats = match sync_remote_file_to_local(
         &worker_config,
-        &format!("{}/hello", remote_path),
+        &format!("{remote_path}/hello"),
         temp.path(),
-    )
-    .map_err(|e| logger.error(format!("Failed to sync artifact: {e}")))
-    .ok();
+    ) {
+        Ok(stats) => stats,
+        Err(e) => {
+            logger.error(format!("Failed to sync artifact: {e}"));
+            if config.settings.cleanup_after_test {
+                let _ = cleanup_remote(&mut client, &remote_path).await;
+            }
+            client.disconnect().await.ok();
+            panic!("Failed to sync artifact from remote: {e}");
+        }
+    };
 
-    if let Some(stats) = stats {
-        logger.log_with_context(
-            LogLevel::Info,
-            LogSource::Custom("sync_down".to_string()),
-            "Artifact synced",
-            vec![
-                ("phase".to_string(), "sync_down".to_string()),
-                (
-                    "bytes_transferred".to_string(),
-                    stats.bytes_transferred.to_string(),
-                ),
-                (
-                    "files_transferred".to_string(),
-                    stats.files_transferred.to_string(),
-                ),
-                (
-                    "duration_ms".to_string(),
-                    stats.duration.as_millis().to_string(),
-                ),
-            ],
-        );
-    }
+    logger.log_with_context(
+        LogLevel::Info,
+        LogSource::Custom("sync_down".to_string()),
+        "Artifact synced",
+        vec![
+            ("phase".to_string(), "sync_down".to_string()),
+            (
+                "bytes_transferred".to_string(),
+                stats.bytes_transferred.to_string(),
+            ),
+            (
+                "files_transferred".to_string(),
+                stats.files_transferred.to_string(),
+            ),
+            (
+                "duration_ms".to_string(),
+                stats.duration.as_millis().to_string(),
+            ),
+        ],
+    );
 
     let binary_path = temp.path().join("hello");
     assert_binary_runs(&logger, &binary_path);
@@ -900,7 +906,7 @@ async fn test_true_e2e_cmake_build_and_sync() {
     let worker_config = worker_entry.to_worker_config();
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.error("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     let (has_cmake, cmake_version) =
@@ -937,7 +943,7 @@ async fn test_true_e2e_cmake_build_and_sync() {
         Err(e) => {
             logger.error(format!("Failed to copy fixture: {e}"));
             client.disconnect().await.ok();
-            return;
+            panic!("Failed to copy fixture: {e}");
         }
     };
 
@@ -970,8 +976,11 @@ async fn test_true_e2e_cmake_build_and_sync() {
         sync_fixture_to_remote(&mut client, &worker_config, temp.path(), &remote_path).await
     {
         logger.error(format!("Failed to sync fixture: {e}"));
+        if config.settings.cleanup_after_test {
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+        }
         client.disconnect().await.ok();
-        return;
+        panic!("Failed to sync fixture to remote: {e}");
     }
 
     // Configure on remote (not intercepted by classifier; still part of workflow)
@@ -990,10 +999,29 @@ async fn test_true_e2e_cmake_build_and_sync() {
             ],
         );
     }
-    if configure_result.as_ref().map(|r| r.exit_code).unwrap_or(-1) != 0 {
-        logger.warn("Remote cmake configure failed; skipping build");
-        client.disconnect().await.ok();
-        return;
+    match configure_result {
+        Ok(result) if result.exit_code == 0 => {}
+        Ok(result) => {
+            let msg = format!(
+                "Remote cmake configure failed (exit {}): {}",
+                result.exit_code, result.stderr
+            );
+            logger.error(msg.as_str());
+            if config.settings.cleanup_after_test {
+                let _ = cleanup_remote(&mut client, &remote_path).await;
+            }
+            client.disconnect().await.ok();
+            panic!("{msg}");
+        }
+        Err(err) => {
+            let msg = format!("Remote cmake configure execution failed: {err}");
+            logger.error(msg.as_str());
+            if config.settings.cleanup_after_test {
+                let _ = cleanup_remote(&mut client, &remote_path).await;
+            }
+            client.disconnect().await.ok();
+            panic!("{msg}");
+        }
     }
 
     let remote_build_cmd = format!("cd {} && {}", remote_path, build_cmd);
@@ -1004,8 +1032,11 @@ async fn test_true_e2e_cmake_build_and_sync() {
         Ok(result) => (result.exit_code, result.stdout, result.stderr),
         Err(err) => {
             logger.error(format!("Remote build failed: {err}"));
+            if config.settings.cleanup_after_test {
+                let _ = cleanup_remote(&mut client, &remote_path).await;
+            }
             client.disconnect().await.ok();
-            return;
+            panic!("Remote cmake build failed: {err}");
         }
     };
 
@@ -1036,36 +1067,42 @@ async fn test_true_e2e_cmake_build_and_sync() {
     assert_eq!(exit_code, 0, "remote cmake --build should succeed");
 
     // Pull back the built executable (hello_app)
-    let stats = sync_remote_file_to_local(
+    let stats = match sync_remote_file_to_local(
         &worker_config,
-        &format!("{}/build/hello_app", remote_path),
+        &format!("{remote_path}/build/hello_app"),
         temp.path(),
-    )
-    .map_err(|e| logger.error(format!("Failed to sync artifact: {e}")))
-    .ok();
+    ) {
+        Ok(stats) => stats,
+        Err(e) => {
+            logger.error(format!("Failed to sync artifact: {e}"));
+            if config.settings.cleanup_after_test {
+                let _ = cleanup_remote(&mut client, &remote_path).await;
+            }
+            client.disconnect().await.ok();
+            panic!("Failed to sync artifact from remote: {e}");
+        }
+    };
 
-    if let Some(stats) = stats {
-        logger.log_with_context(
-            LogLevel::Info,
-            LogSource::Custom("sync_down".to_string()),
-            "Artifact synced",
-            vec![
-                ("phase".to_string(), "sync_down".to_string()),
-                (
-                    "bytes_transferred".to_string(),
-                    stats.bytes_transferred.to_string(),
-                ),
-                (
-                    "files_transferred".to_string(),
-                    stats.files_transferred.to_string(),
-                ),
-                (
-                    "duration_ms".to_string(),
-                    stats.duration.as_millis().to_string(),
-                ),
-            ],
-        );
-    }
+    logger.log_with_context(
+        LogLevel::Info,
+        LogSource::Custom("sync_down".to_string()),
+        "Artifact synced",
+        vec![
+            ("phase".to_string(), "sync_down".to_string()),
+            (
+                "bytes_transferred".to_string(),
+                stats.bytes_transferred.to_string(),
+            ),
+            (
+                "files_transferred".to_string(),
+                stats.files_transferred.to_string(),
+            ),
+            (
+                "duration_ms".to_string(),
+                stats.duration.as_millis().to_string(),
+            ),
+        ],
+    );
 
     let binary_path = temp.path().join("hello_app");
     assert_binary_runs(&logger, &binary_path);
@@ -1098,7 +1135,7 @@ async fn test_true_e2e_ninja_build_and_sync() {
     let worker_config = worker_entry.to_worker_config();
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.error("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     let (has_cmake, _cmake_version) =
@@ -1139,7 +1176,7 @@ async fn test_true_e2e_ninja_build_and_sync() {
         Err(e) => {
             logger.error(format!("Failed to copy fixture: {e}"));
             client.disconnect().await.ok();
-            return;
+            panic!("Failed to copy fixture: {e}");
         }
     };
 
@@ -1148,17 +1185,39 @@ async fn test_true_e2e_ninja_build_and_sync() {
         sync_fixture_to_remote(&mut client, &worker_config, temp.path(), &remote_path).await
     {
         logger.error(format!("Failed to sync fixture: {e}"));
+        if config.settings.cleanup_after_test {
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+        }
         client.disconnect().await.ok();
-        return;
+        panic!("Failed to sync fixture to remote: {e}");
     }
 
     // Configure with Ninja generator
     let configure_cmd = format!("cd {} && cmake -S . -B build -G Ninja", remote_path);
     let configure_result = client.execute(&configure_cmd).await;
-    if configure_result.as_ref().map(|r| r.exit_code).unwrap_or(-1) != 0 {
-        logger.warn("Remote cmake -G Ninja configure failed; skipping build");
-        client.disconnect().await.ok();
-        return;
+    match configure_result {
+        Ok(result) if result.exit_code == 0 => {}
+        Ok(result) => {
+            let msg = format!(
+                "Remote cmake -G Ninja configure failed (exit {}): {}",
+                result.exit_code, result.stderr
+            );
+            logger.error(msg.as_str());
+            if config.settings.cleanup_after_test {
+                let _ = cleanup_remote(&mut client, &remote_path).await;
+            }
+            client.disconnect().await.ok();
+            panic!("{msg}");
+        }
+        Err(err) => {
+            let msg = format!("Remote cmake -G Ninja configure execution failed: {err}");
+            logger.error(msg.as_str());
+            if config.settings.cleanup_after_test {
+                let _ = cleanup_remote(&mut client, &remote_path).await;
+            }
+            client.disconnect().await.ok();
+            panic!("{msg}");
+        }
     }
 
     let build_cmd = "ninja -C build";
@@ -1172,8 +1231,11 @@ async fn test_true_e2e_ninja_build_and_sync() {
         Ok(result) => (result.exit_code, result.stdout, result.stderr),
         Err(err) => {
             logger.error(format!("Remote ninja build failed: {err}"));
+            if config.settings.cleanup_after_test {
+                let _ = cleanup_remote(&mut client, &remote_path).await;
+            }
             client.disconnect().await.ok();
-            return;
+            panic!("Remote ninja build failed: {err}");
         }
     };
 
@@ -1203,36 +1265,42 @@ async fn test_true_e2e_ninja_build_and_sync() {
 
     assert_eq!(exit_code, 0, "remote ninja build should succeed");
 
-    let stats = sync_remote_file_to_local(
+    let stats = match sync_remote_file_to_local(
         &worker_config,
-        &format!("{}/build/hello_app", remote_path),
+        &format!("{remote_path}/build/hello_app"),
         temp.path(),
-    )
-    .map_err(|e| logger.error(format!("Failed to sync artifact: {e}")))
-    .ok();
+    ) {
+        Ok(stats) => stats,
+        Err(e) => {
+            logger.error(format!("Failed to sync artifact: {e}"));
+            if config.settings.cleanup_after_test {
+                let _ = cleanup_remote(&mut client, &remote_path).await;
+            }
+            client.disconnect().await.ok();
+            panic!("Failed to sync artifact from remote: {e}");
+        }
+    };
 
-    if let Some(stats) = stats {
-        logger.log_with_context(
-            LogLevel::Info,
-            LogSource::Custom("sync_down".to_string()),
-            "Artifact synced",
-            vec![
-                ("phase".to_string(), "sync_down".to_string()),
-                (
-                    "bytes_transferred".to_string(),
-                    stats.bytes_transferred.to_string(),
-                ),
-                (
-                    "files_transferred".to_string(),
-                    stats.files_transferred.to_string(),
-                ),
-                (
-                    "duration_ms".to_string(),
-                    stats.duration.as_millis().to_string(),
-                ),
-            ],
-        );
-    }
+    logger.log_with_context(
+        LogLevel::Info,
+        LogSource::Custom("sync_down".to_string()),
+        "Artifact synced",
+        vec![
+            ("phase".to_string(), "sync_down".to_string()),
+            (
+                "bytes_transferred".to_string(),
+                stats.bytes_transferred.to_string(),
+            ),
+            (
+                "files_transferred".to_string(),
+                stats.files_transferred.to_string(),
+            ),
+            (
+                "duration_ms".to_string(),
+                stats.duration.as_millis().to_string(),
+            ),
+        ],
+    );
 
     let binary_path = temp.path().join("hello_app");
     assert_binary_runs(&logger, &binary_path);

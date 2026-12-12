@@ -22,10 +22,7 @@
 //!
 //! This implements bead bd-2kr0: Test: cargo build Remote Execution
 
-use rch_common::e2e::{
-    LogLevel, LogSource, TestConfigError, TestLoggerBuilder, TestWorkersConfig,
-    should_skip_worker_check,
-};
+use rch_common::e2e::{LogLevel, LogSource, TestLoggerBuilder, TestWorkersConfig};
 use rch_common::ssh::{KnownHostsPolicy, SshClient, SshOptions};
 use rch_common::types::WorkerConfig;
 use std::path::{Path, PathBuf};
@@ -52,28 +49,7 @@ fn with_build_rs_fixture_dir() -> PathBuf {
 /// Skip the test if no real workers are available.
 /// Returns the loaded config if workers are available.
 fn require_workers() -> Option<TestWorkersConfig> {
-    if should_skip_worker_check() {
-        eprintln!("Skipping: RCH_E2E_SKIP_WORKER_CHECK is set");
-        return None;
-    }
-
-    match TestWorkersConfig::load() {
-        Ok(config) => {
-            if !config.has_enabled_workers() {
-                eprintln!("Skipping: No enabled workers in configuration");
-                return None;
-            }
-            Some(config)
-        }
-        Err(TestConfigError::NotFound(path)) => {
-            eprintln!("Skipping: Config not found at {}", path.display());
-            None
-        }
-        Err(e) => {
-            eprintln!("Skipping: Failed to load config: {e}");
-            None
-        }
-    }
+    rch_common::e2e::load_workers_or_skip()
 }
 
 /// Get a single enabled worker for testing.
@@ -227,7 +203,7 @@ async fn test_cargo_build_basic() {
     let worker_config = worker_entry.to_worker_config();
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.error("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     let fixture_dir = hello_world_fixture_dir();
@@ -250,7 +226,8 @@ async fn test_cargo_build_basic() {
         sync_fixture_to_remote(&mut client, &worker_config, &fixture_dir, &remote_path).await
     {
         logger.error(format!("Failed to sync fixture: {e}"));
-        return;
+        client.disconnect().await.ok();
+        panic!("Failed to sync fixture: {e}");
     }
 
     // Phase: Execute local baseline
@@ -336,7 +313,10 @@ async fn test_cargo_build_basic() {
             if let Err(e) =
                 sync_artifacts_from_remote(&worker_config, &remote_path, &fixture_dir).await
             {
-                logger.warn(format!("Failed to sync artifacts back: {e}"));
+                logger.error(format!("Failed to sync artifacts back: {e}"));
+                let _ = cleanup_remote(&mut client, &remote_path).await;
+                client.disconnect().await.ok();
+                panic!("Failed to sync artifacts back: {e}");
             }
 
             // Phase: Verify binary exists
@@ -452,7 +432,7 @@ async fn test_cargo_build_with_build_rs_fixture() {
     let worker_config = worker_entry.to_worker_config();
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.error("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     let fixture_dir = with_build_rs_fixture_dir();
@@ -531,7 +511,12 @@ async fn test_cargo_build_with_build_rs_fixture() {
             if let Err(e) =
                 sync_artifacts_from_remote(&worker_config, &remote_path, &fixture_dir).await
             {
-                logger.warn(format!("Failed to sync artifacts back: {e}"));
+                logger.error(format!("Failed to sync artifacts back: {e}"));
+                if config.settings.cleanup_after_test {
+                    let _ = cleanup_remote(&mut client, &remote_path).await;
+                }
+                client.disconnect().await.ok();
+                panic!("Failed to sync artifacts back: {e}");
             }
 
             // Verify binary exists
@@ -620,7 +605,7 @@ async fn test_cargo_build_release() {
     let worker_config = worker_entry.to_worker_config();
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.error("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     let fixture_dir = hello_world_fixture_dir();
@@ -641,7 +626,8 @@ async fn test_cargo_build_release() {
         sync_fixture_to_remote(&mut client, &worker_config, &fixture_dir, &remote_path).await
     {
         logger.error(format!("Failed to sync fixture: {e}"));
-        return;
+        client.disconnect().await.ok();
+        panic!("Failed to sync fixture: {e}");
     }
 
     // Phase: Execute remote build with --release
@@ -685,7 +671,14 @@ async fn test_cargo_build_release() {
             }
 
             // Sync artifacts back
-            let _ = sync_artifacts_from_remote(&worker_config, &remote_path, &fixture_dir).await;
+            if let Err(e) =
+                sync_artifacts_from_remote(&worker_config, &remote_path, &fixture_dir).await
+            {
+                logger.error(format!("Failed to sync artifacts back: {e}"));
+                let _ = cleanup_remote(&mut client, &remote_path).await;
+                client.disconnect().await.ok();
+                panic!("Failed to sync artifacts back: {e}");
+            }
 
             // Verify release binary exists
             let release_binary = fixture_dir.join("target/release/hello_world");
@@ -793,7 +786,7 @@ async fn test_cargo_build_specific_target() {
     let worker_config = worker_entry.to_worker_config();
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.error("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     let fixture_dir = hello_world_fixture_dir();
@@ -804,7 +797,8 @@ async fn test_cargo_build_specific_target() {
         sync_fixture_to_remote(&mut client, &worker_config, &fixture_dir, &remote_path).await
     {
         logger.error(format!("Failed to sync fixture: {e}"));
-        return;
+        client.disconnect().await.ok();
+        panic!("Failed to sync fixture: {e}");
     }
 
     // Execute remote build with --bin
@@ -854,7 +848,14 @@ async fn test_cargo_build_specific_target() {
             }
 
             // Sync artifacts back
-            let _ = sync_artifacts_from_remote(&worker_config, &remote_path, &fixture_dir).await;
+            if let Err(e) =
+                sync_artifacts_from_remote(&worker_config, &remote_path, &fixture_dir).await
+            {
+                logger.error(format!("Failed to sync artifacts back: {e}"));
+                let _ = cleanup_remote(&mut client, &remote_path).await;
+                client.disconnect().await.ok();
+                panic!("Failed to sync artifacts back: {e}");
+            }
 
             // Verify binary exists
             let binary_path = fixture_dir.join("target/debug/hello_world");
@@ -927,7 +928,7 @@ async fn test_cargo_build_workspace() {
     let worker_config = worker_entry.to_worker_config();
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.error("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     let fixture_dir = rust_workspace_fixture_dir();
@@ -949,7 +950,8 @@ async fn test_cargo_build_workspace() {
         sync_fixture_to_remote(&mut client, &worker_config, &fixture_dir, &remote_path).await
     {
         logger.error(format!("Failed to sync fixture: {e}"));
-        return;
+        client.disconnect().await.ok();
+        panic!("Failed to sync fixture: {e}");
     }
 
     // Execute remote build with --workspace
@@ -992,7 +994,14 @@ async fn test_cargo_build_workspace() {
             }
 
             // Sync artifacts back
-            let _ = sync_artifacts_from_remote(&worker_config, &remote_path, &fixture_dir).await;
+            if let Err(e) =
+                sync_artifacts_from_remote(&worker_config, &remote_path, &fixture_dir).await
+            {
+                logger.error(format!("Failed to sync artifacts back: {e}"));
+                let _ = cleanup_remote(&mut client, &remote_path).await;
+                client.disconnect().await.ok();
+                panic!("Failed to sync artifacts back: {e}");
+            }
 
             // Verify workspace packages were built by checking for the app binary
             // (workspace structure: crates/app, crates/core, crates/utils)
@@ -1078,7 +1087,7 @@ async fn test_cargo_build_package_specific() {
     let worker_config = worker_entry.to_worker_config();
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.error("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     let fixture_dir = hello_world_fixture_dir();
@@ -1089,7 +1098,8 @@ async fn test_cargo_build_package_specific() {
         sync_fixture_to_remote(&mut client, &worker_config, &fixture_dir, &remote_path).await
     {
         logger.error(format!("Failed to sync fixture: {e}"));
-        return;
+        client.disconnect().await.ok();
+        panic!("Failed to sync fixture: {e}");
     }
 
     // Execute remote build with -p package
@@ -1133,7 +1143,14 @@ async fn test_cargo_build_package_specific() {
             }
 
             // Sync artifacts back
-            let _ = sync_artifacts_from_remote(&worker_config, &remote_path, &fixture_dir).await;
+            if let Err(e) =
+                sync_artifacts_from_remote(&worker_config, &remote_path, &fixture_dir).await
+            {
+                logger.error(format!("Failed to sync artifacts back: {e}"));
+                let _ = cleanup_remote(&mut client, &remote_path).await;
+                client.disconnect().await.ok();
+                panic!("Failed to sync artifacts back: {e}");
+            }
 
             // Verify package binary exists
             let binary_path = fixture_dir.join("target/debug/hello_world");
@@ -1205,7 +1222,7 @@ async fn test_cargo_build_exit_code_success() {
     let worker_config = worker_entry.to_worker_config();
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.error("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     let fixture_dir = hello_world_fixture_dir();
@@ -1216,7 +1233,8 @@ async fn test_cargo_build_exit_code_success() {
         sync_fixture_to_remote(&mut client, &worker_config, &fixture_dir, &remote_path).await
     {
         logger.error(format!("Failed to sync fixture: {e}"));
-        return;
+        client.disconnect().await.ok();
+        panic!("Failed to sync fixture: {e}");
     }
 
     // Execute
@@ -1291,7 +1309,7 @@ async fn test_cargo_build_cleanup() {
     let worker_config = worker_entry.to_worker_config();
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.error("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     let fixture_dir = hello_world_fixture_dir();
@@ -1305,18 +1323,45 @@ async fn test_cargo_build_cleanup() {
         sync_fixture_to_remote(&mut client, &worker_config, &fixture_dir, &remote_path).await
     {
         logger.error(format!("Failed to sync fixture: {e}"));
-        return;
+        client.disconnect().await.ok();
+        panic!("Failed to sync fixture: {e}");
     }
 
     let build_cmd = format!("cd {} && cargo build", remote_path);
-    let _ = client.execute(&build_cmd).await;
+    match client.execute(&build_cmd).await {
+        Ok(res) if res.success() => {}
+        Ok(res) => {
+            logger.error(format!(
+                "Remote build failed with exit code {}: {}",
+                res.exit_code, res.stderr
+            ));
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+            client.disconnect().await.ok();
+            panic!(
+                "Remote cargo build failed with exit code {}: {}",
+                res.exit_code, res.stderr
+            );
+        }
+        Err(e) => {
+            logger.error(format!("Remote build command failed: {e}"));
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+            client.disconnect().await.ok();
+            panic!("Remote cargo build command failed: {e}");
+        }
+    }
 
     // Verify directory exists before cleanup
     let check_exists = format!("test -d {} && echo 'exists' || echo 'missing'", remote_path);
-    let before_cleanup = client.execute(&check_exists).await;
-    let exists_before = before_cleanup
-        .map(|r| r.stdout.contains("exists"))
-        .unwrap_or(false);
+    let before_cleanup = match client.execute(&check_exists).await {
+        Ok(res) => res,
+        Err(e) => {
+            logger.error(format!("Pre-cleanup directory check failed: {e}"));
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+            client.disconnect().await.ok();
+            panic!("Pre-cleanup directory check failed: {e}");
+        }
+    };
+    let exists_before = before_cleanup.stdout.contains("exists");
 
     logger.log_with_context(
         LogLevel::Info,
@@ -1333,13 +1378,22 @@ async fn test_cargo_build_cleanup() {
     );
 
     // Cleanup
-    let _ = cleanup_remote(&mut client, &remote_path).await;
+    if let Err(e) = cleanup_remote(&mut client, &remote_path).await {
+        logger.error(format!("Remote cleanup failed: {e}"));
+        client.disconnect().await.ok();
+        panic!("Remote cleanup failed: {e}");
+    }
 
     // Verify directory no longer exists
-    let after_cleanup = client.execute(&check_exists).await;
-    let exists_after = after_cleanup
-        .map(|r| r.stdout.contains("exists"))
-        .unwrap_or(false);
+    let after_cleanup = match client.execute(&check_exists).await {
+        Ok(res) => res,
+        Err(e) => {
+            logger.error(format!("Post-cleanup directory check failed: {e}"));
+            client.disconnect().await.ok();
+            panic!("Post-cleanup directory check failed: {e}");
+        }
+    };
+    let exists_after = after_cleanup.stdout.contains("exists");
 
     logger.log_with_context(
         LogLevel::Info,
@@ -1411,7 +1465,7 @@ async fn test_cargo_build_with_features() {
     let worker_config = worker_entry.to_worker_config();
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.error("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     let fixture_dir = feature_flags_fixture_dir();
@@ -1444,7 +1498,8 @@ async fn test_cargo_build_with_features() {
         sync_fixture_to_remote(&mut client, &worker_config, &fixture_dir, &remote_path).await
     {
         logger.error(format!("Failed to sync fixture: {e}"));
-        return;
+        client.disconnect().await.ok();
+        panic!("Failed to sync fixture: {e}");
     }
 
     // Phase: Execute - build without features first (baseline)
@@ -1467,6 +1522,28 @@ async fn test_cargo_build_with_features() {
             ),
         ],
     );
+
+    match &baseline_result {
+        Ok(res) if res.success() => {}
+        Ok(res) => {
+            logger.error(format!(
+                "Baseline build (no features) failed with exit code {}: {}",
+                res.exit_code, res.stderr
+            ));
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+            client.disconnect().await.ok();
+            panic!(
+                "Baseline build (no features) failed with exit code {}: {}",
+                res.exit_code, res.stderr
+            );
+        }
+        Err(e) => {
+            logger.error(format!("Baseline build command failed: {e}"));
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+            client.disconnect().await.ok();
+            panic!("Baseline build command failed: {e}");
+        }
+    }
 
     // Clean target for fresh build with features
     let clean_cmd = format!("cd {} && cargo clean", remote_path);
@@ -1566,6 +1643,9 @@ async fn test_cargo_build_with_features() {
                 }
                 Err(e) => {
                     logger.error(format!("Test command failed: {e}"));
+                    let _ = cleanup_remote(&mut client, &remote_path).await;
+                    client.disconnect().await.ok();
+                    panic!("Test command with feature failed: {e}");
                 }
             }
         }
@@ -1610,7 +1690,10 @@ async fn test_cargo_build_with_features() {
             );
         }
         Err(e) => {
-            logger.warn(format!("All features build failed: {e}"));
+            logger.error(format!("All features build failed: {e}"));
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+            client.disconnect().await.ok();
+            panic!("cargo build --all-features command failed: {e}");
         }
     }
 
@@ -1661,7 +1744,7 @@ async fn test_cargo_build_incremental() {
     let worker_config = worker_entry.to_worker_config();
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.error("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     let fixture_dir = hello_world_fixture_dir();
@@ -1685,7 +1768,8 @@ async fn test_cargo_build_incremental() {
         sync_fixture_to_remote(&mut client, &worker_config, &fixture_dir, &remote_path).await
     {
         logger.error(format!("Failed to sync fixture: {e}"));
-        return;
+        client.disconnect().await.ok();
+        panic!("Failed to sync fixture: {e}");
     }
 
     // Phase: First build - full compilation
@@ -1817,7 +1901,27 @@ async fn test_cargo_build_incremental() {
 
     // Phase: Touch source file and rebuild - should recompile only affected file
     let touch_cmd = format!("cd {} && touch src/main.rs && sleep 1", remote_path);
-    let _ = client.execute(&touch_cmd).await;
+    match client.execute(&touch_cmd).await {
+        Ok(res) if res.success() => {}
+        Ok(res) => {
+            logger.error(format!(
+                "Failed to touch src/main.rs (exit code {}): {}",
+                res.exit_code, res.stderr
+            ));
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+            client.disconnect().await.ok();
+            panic!(
+                "Failed to touch src/main.rs (exit code {}): {}",
+                res.exit_code, res.stderr
+            );
+        }
+        Err(e) => {
+            logger.error(format!("Failed to touch src/main.rs: {e}"));
+            let _ = cleanup_remote(&mut client, &remote_path).await;
+            client.disconnect().await.ok();
+            panic!("Failed to touch src/main.rs: {e}");
+        }
+    }
 
     logger.log_with_context(
         LogLevel::Info,

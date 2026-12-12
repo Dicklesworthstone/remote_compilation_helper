@@ -94,9 +94,10 @@ pub use process_triage::{
     evaluate_triage_action, process_triage_request_schema, process_triage_response_schema,
 };
 pub use test_workers::{
-    ENV_SKIP_WORKER_CHECK, ENV_TIMEOUT_SECS, ENV_WORKERS_CONFIG, TestConfigError, TestConfigResult,
-    TestSettings, TestWorkerEntry, TestWorkersConfig, expand_tilde_path, get_config_path,
-    is_mock_ssh_mode, should_skip_worker_check,
+    ENV_REQUIRE_WORKERS, ENV_SKIP_WORKER_CHECK, ENV_TIMEOUT_SECS, ENV_WORKERS_CONFIG,
+    TestConfigError, TestConfigResult, TestSettings, TestWorkerEntry, TestWorkersConfig,
+    expand_tilde_path, get_config_path, is_mock_ssh_mode, load_workers_or_skip,
+    should_require_workers, should_skip_worker_check,
 };
 pub use verification::{RemoteCompilationTest, VerificationConfig, VerificationResult};
 

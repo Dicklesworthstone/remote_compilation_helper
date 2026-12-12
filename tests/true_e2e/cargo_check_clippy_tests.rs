@@ -26,10 +26,7 @@
 //!
 //! This implements part of bead bd-12hi: True E2E Cargo Compilation Tests (check/clippy)
 
-use rch_common::e2e::{
-    LogLevel, LogSource, TestConfigError, TestLoggerBuilder, TestWorkersConfig,
-    should_skip_worker_check,
-};
+use rch_common::e2e::{LogLevel, LogSource, TestLoggerBuilder, TestWorkersConfig};
 use rch_common::ssh::{KnownHostsPolicy, SshClient, SshOptions};
 use rch_common::types::WorkerConfig;
 use std::path::{Path, PathBuf};
@@ -61,28 +58,7 @@ fn rust_workspace_fixture_dir() -> PathBuf {
 /// Skip the test if no real workers are available.
 /// Returns the loaded config if workers are available.
 fn require_workers() -> Option<TestWorkersConfig> {
-    if should_skip_worker_check() {
-        eprintln!("Skipping: RCH_E2E_SKIP_WORKER_CHECK is set");
-        return None;
-    }
-
-    match TestWorkersConfig::load() {
-        Ok(config) => {
-            if !config.has_enabled_workers() {
-                eprintln!("Skipping: No enabled workers in configuration");
-                return None;
-            }
-            Some(config)
-        }
-        Err(TestConfigError::NotFound(path)) => {
-            eprintln!("Skipping: Config not found at {}", path.display());
-            None
-        }
-        Err(e) => {
-            eprintln!("Skipping: Failed to load config: {e}");
-            None
-        }
-    }
+    rch_common::e2e::load_workers_or_skip()
 }
 
 /// Get a single enabled worker for testing.
@@ -202,7 +178,7 @@ async fn test_cargo_check_clean() {
     let worker_config = worker_entry.to_worker_config();
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.error("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     let fixture_dir = hello_world_fixture_dir();
@@ -223,7 +199,8 @@ async fn test_cargo_check_clean() {
         sync_fixture_to_remote(&mut client, &worker_config, &fixture_dir, &remote_path).await
     {
         logger.error(format!("Failed to sync fixture: {e}"));
-        return;
+        client.disconnect().await.ok();
+        panic!("Failed to sync fixture: {e}");
     }
 
     // Phase: Execute remote cargo check
@@ -331,7 +308,7 @@ async fn test_cargo_check_with_warnings() {
     let worker_config = worker_entry.to_worker_config();
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.error("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     let fixture_dir = clippy_warnings_fixture_dir();
@@ -351,7 +328,8 @@ async fn test_cargo_check_with_warnings() {
         sync_fixture_to_remote(&mut client, &worker_config, &fixture_dir, &remote_path).await
     {
         logger.error(format!("Failed to sync fixture: {e}"));
-        return;
+        client.disconnect().await.ok();
+        panic!("Failed to sync fixture: {e}");
     }
 
     let check_cmd = format!("cd {} && cargo check 2>&1", remote_path);
@@ -444,7 +422,7 @@ async fn test_cargo_check_with_errors() {
     let worker_config = worker_entry.to_worker_config();
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.error("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     let fixture_dir = broken_project_fixture_dir();
@@ -466,7 +444,8 @@ async fn test_cargo_check_with_errors() {
         sync_fixture_to_remote(&mut client, &worker_config, &fixture_dir, &remote_path).await
     {
         logger.error(format!("Failed to sync fixture: {e}"));
-        return;
+        client.disconnect().await.ok();
+        panic!("Failed to sync fixture: {e}");
     }
 
     // Phase: Execute remote cargo check (expect failure)
@@ -569,7 +548,7 @@ async fn test_cargo_check_workspace() {
     let worker_config = worker_entry.to_worker_config();
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.error("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     let fixture_dir = rust_workspace_fixture_dir();
@@ -591,7 +570,8 @@ async fn test_cargo_check_workspace() {
         sync_fixture_to_remote(&mut client, &worker_config, &fixture_dir, &remote_path).await
     {
         logger.error(format!("Failed to sync fixture: {e}"));
-        return;
+        client.disconnect().await.ok();
+        panic!("Failed to sync fixture: {e}");
     }
 
     // Execute with --workspace
@@ -678,7 +658,7 @@ async fn test_cargo_clippy_clean() {
     let worker_config = worker_entry.to_worker_config();
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.error("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     let fixture_dir = hello_world_fixture_dir();
@@ -689,7 +669,8 @@ async fn test_cargo_clippy_clean() {
         sync_fixture_to_remote(&mut client, &worker_config, &fixture_dir, &remote_path).await
     {
         logger.error(format!("Failed to sync fixture: {e}"));
-        return;
+        client.disconnect().await.ok();
+        panic!("Failed to sync fixture: {e}");
     }
 
     // Phase: Execute remote cargo clippy
@@ -797,7 +778,7 @@ async fn test_cargo_clippy_with_warnings() {
     let worker_config = worker_entry.to_worker_config();
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.error("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     let fixture_dir = clippy_warnings_fixture_dir();
@@ -819,7 +800,8 @@ async fn test_cargo_clippy_with_warnings() {
         sync_fixture_to_remote(&mut client, &worker_config, &fixture_dir, &remote_path).await
     {
         logger.error(format!("Failed to sync fixture: {e}"));
-        return;
+        client.disconnect().await.ok();
+        panic!("Failed to sync fixture: {e}");
     }
 
     // Phase: Execute remote cargo clippy
@@ -926,7 +908,7 @@ async fn test_cargo_clippy_deny_warnings() {
     let worker_config = worker_entry.to_worker_config();
     let Some(mut client) = get_connected_client(&config, worker_entry).await else {
         logger.error("Failed to connect to worker");
-        return;
+        panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
     let fixture_dir = clippy_warnings_fixture_dir();
@@ -948,7 +930,8 @@ async fn test_cargo_clippy_deny_warnings() {
         sync_fixture_to_remote(&mut client, &worker_config, &fixture_dir, &remote_path).await
     {
         logger.error(format!("Failed to sync fixture: {e}"));
-        return;
+        client.disconnect().await.ok();
+        panic!("Failed to sync fixture: {e}");
     }
 
     // Phase: Execute remote cargo clippy with -D warnings
