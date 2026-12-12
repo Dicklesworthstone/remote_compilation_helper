@@ -7241,7 +7241,7 @@ async fn handle_self_test_load_canary(
         selection_request,
         false,
         true,
-        QueueWait::Seconds(timeout_secs),
+        QueueWait::Standard(Some(timeout_secs)),
         Some(request.submission_id.clone()),
         false,
         Some(&mut queue_obs),
@@ -7276,8 +7276,10 @@ async fn handle_self_test_load_canary(
         });
     };
 
+    let admitted_slots = selected.reserved_slots.unwrap_or(slots);
+
     let Some(build_id) = selection.build_id else {
-        ctx.pool.release_slots(&selected.id, selected.slots).await;
+        ctx.pool.release_slots(&selected.id, admitted_slots).await;
         return Ok(LoadCanaryReceipt {
             submission_id: request.submission_id,
             disposition: LiveDisposition::ProofRefused,
@@ -7307,7 +7309,7 @@ async fn handle_self_test_load_canary(
         ctx,
         ReleaseRequest {
             worker_id: selected.id.clone(),
-            slots: selected.slots,
+            slots: admitted_slots,
             build_id: Some(build_id),
             exit_code: Some(exit_code),
             duration_ms: Some(runtime_ms),
@@ -7334,7 +7336,7 @@ async fn handle_self_test_load_canary(
             disposition: LiveDisposition::Remote,
             selected_worker: Some(selected.id.to_string()),
             remote_job_id: Some(build_id),
-            admitted_slots: selected.slots,
+            admitted_slots,
             queued: queue_obs.queued,
             queue_depth: queue_obs.queue_depth,
             queue_wait_ms: queue_obs.queue_wait_ms,
@@ -21841,9 +21843,12 @@ mod tests {
         for id in ["w-load-1", "w-load-2", "w-load-disabled"] {
             pool.add_worker(make_test_worker(id, 4)).await;
             let worker = pool.get(&WorkerId::new(id)).await.unwrap();
-            worker
-                .set_capabilities(rch_common::WorkerCapabilities::mock_with_rust())
-                .await;
+            let mut caps = rch_common::WorkerCapabilities::mock_with_rust();
+            caps.disk_free_gb = Some(100.0);
+            caps.disk_total_gb = Some(200.0);
+            caps.build_disk_free_gb = Some(100.0);
+            caps.build_disk_total_gb = Some(200.0);
+            worker.set_capabilities(caps).await;
         }
         let disabled = pool.get(&WorkerId::new("w-load-disabled")).await.unwrap();
         disabled.disable(Some("maintenance".into())).await;
@@ -21870,7 +21875,11 @@ mod tests {
             receipt
                 .validate_for(&submission_id)
                 .expect("receipt must pass strict contract validation");
-            assert_eq!(receipt.disposition, LiveDisposition::Remote);
+            assert_eq!(
+                receipt.disposition,
+                LiveDisposition::Remote,
+                "unexpected load canary receipt: {receipt:?}"
+            );
             assert!(receipt.canary_verified);
             assert_ne!(receipt.selected_worker.as_deref(), Some("w-load-disabled"));
             receipts.push(receipt);
