@@ -499,7 +499,6 @@ mod tests {
     #[test]
     fn contextual_selector_preserves_env_cwd_stdin_and_status_with_restricted_path() {
         use std::io::Write;
-        use std::os::unix::fs::PermissionsExt;
         use std::process::Stdio;
 
         // Protocol fixtures isolate the selector from package-manager behavior.
@@ -538,8 +537,7 @@ mod tests {
             (project.join("node_modules/.bin/npm"), workload_script),
             (restricted.join("npm"), "#!/bin/sh\nexit 97\n".to_owned()),
         ] {
-            std::fs::write(&path, script).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            rch_common::testing::write_program(&path, script, 0o700);
         }
         for (reset, expected_preserved) in [("-i", "unset"), ("-u REMOVE", "inherited")] {
             let source = format!(
@@ -598,7 +596,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn selector_refuses_changed_cwd_before_preparation_or_workload() {
-        use std::os::unix::fs::PermissionsExt;
         use std::process::Stdio;
 
         let fixture = tempfile::tempdir().unwrap();
@@ -608,15 +605,14 @@ mod tests {
         let worker = fixture.path().join("worker");
         let marker = fixture.path().join("prepared");
         let output = fixture.path().join("workload");
-        std::fs::write(
+        rch_common::testing::write_program(
             &worker,
             format!(
                 "#!/bin/sh\nprintf touched > {}\nprintf '%s\\n' RCH_PREPARED_NODE_MODULES:0\n",
                 super::super::quote_shell_argument(marker.to_str().unwrap())
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+            0o700,
+        );
         let mut selector = selector_command(
             &worker,
             fixture.path(),
@@ -707,7 +703,6 @@ mod tests {
     #[test]
     fn disk_selector_keeps_verified_manager_path_stdin_and_status() {
         use std::io::Write;
-        use std::os::unix::fs::PermissionsExt;
         use std::process::Stdio;
 
         // Explicit protocol fixtures, not substitute Yarn semantics. An
@@ -733,8 +728,7 @@ mod tests {
                 "#!/bin/sh\nexit 97\n",
             ),
         ] {
-            std::fs::write(&path, source).unwrap();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            rch_common::testing::write_program(&path, source, 0o755);
         }
         let original = "tsc --noEmit --incremental false --composite false --project 'config with spaces.json'";
         let arguments = yarn_arguments(original).unwrap();

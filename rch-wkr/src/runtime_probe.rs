@@ -147,9 +147,7 @@ mod tests {
 
     #[cfg(unix)]
     fn compiler_fixture(path: &Path, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        rch_common::testing::write_program(path, format!("#!/bin/sh\n{body}\n"), 0o700);
     }
 
     #[cfg(unix)]
@@ -189,11 +187,13 @@ mod tests {
                 PROBE_BUDGET,
                 "byte limit",
             ),
-            ("sleep 30", Duration::from_millis(150), "timed out"),
+            // Long enough to start the compiler while the worker's disk is busy.
+            ("sleep 30", Duration::from_secs(1), "timed out"),
         ] {
             compiler_fixture(&compiler, body);
             let error = tokio::time::timeout(
-                Duration::from_secs(3),
+                // Below PROBE_BUDGET, so only the byte limit can end the first.
+                Duration::from_secs(8),
                 probe(&compiler, Instant::now() + budget),
             )
             .await

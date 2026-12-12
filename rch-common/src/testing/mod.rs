@@ -104,6 +104,34 @@ pub fn short_socket_dir() -> tempfile::TempDir {
         })
 }
 
+/// Write a program that the calling test is about to run.
+///
+/// A child process does the writing, so the multithreaded test binary never
+/// holds a write descriptor for it. A sibling test's fork would inherit that
+/// descriptor until its own exec, and running the program in that window fails
+/// with `ETXTBSY` ("Text file busy").
+#[cfg(unix)]
+#[track_caller]
+pub fn write_program(path: &std::path::Path, body: impl AsRef<[u8]>, mode: u32) {
+    use std::io::Write;
+
+    let mut writer = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod \"$2\" \"$1\"", "sh"])
+        .arg(path)
+        .arg(format!("{mode:o}"))
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("start the program writer");
+    writer
+        .stdin
+        .take()
+        .expect("program writer stdin")
+        .write_all(body.as_ref())
+        .expect("send the program text");
+    let status = writer.wait().expect("wait for the program writer");
+    assert!(status.success(), "write {}: {status}", path.display());
+}
+
 /// Pin worker-side protocol tests to the explicitly selected or sibling build.
 ///
 /// Cargo places test executables under either `deps` or the per-unit

@@ -1222,9 +1222,7 @@ mod tests {
 
     #[cfg(unix)]
     fn launcher(path: &Path, bytes: &[u8]) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::write(path, bytes).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        rch_common::testing::write_program(path, bytes, 0o700);
     }
 
     #[cfg(unix)]

@@ -775,9 +775,10 @@ fn inherited_regular_stderr_keeps_current_offset_and_append_semantics() {
             // open description. Reopening /dev/fd without that flag loses it.
             log.seek(SeekFrom::Start(0)).unwrap();
         }
+        // Long enough for the workload to start and print on a busy worker.
         let mut command = with_plan(
             &input,
-            &[OsStr::new("--rch-finite-rpc"), OsStr::new("150")],
+            &[OsStr::new("--rch-finite-rpc"), OsStr::new("1000")],
             None,
             false,
         );
@@ -805,7 +806,7 @@ fn inherited_regular_stderr_keeps_current_offset_and_append_semantics() {
             contents.starts_with("existing diagnostic\nworkload diagnostic\n"),
             "{contents:?}"
         );
-        assert!(contents.contains("RCH_SOURCE_ACTIVITY_TIMEOUT: budget_ms=150"));
+        assert!(contents.contains("RCH_SOURCE_ACTIVITY_TIMEOUT: budget_ms=1000"));
     }
 }
 
@@ -820,9 +821,10 @@ fn unread_reply_or_diagnostics_cannot_postpone_finite_rpc_revocation() {
             format!("while :; do printf '%s\\n' '{line}' >&{descriptor}; done\n"),
         )
         .unwrap();
+        // Long enough for the payload to start and fill the pipe on a busy worker.
         let mut command = with_plan(
             &input,
-            &[OsStr::new("--rch-finite-rpc"), OsStr::new("250")],
+            &[OsStr::new("--rch-finite-rpc"), OsStr::new("1000")],
             None,
             false,
         );

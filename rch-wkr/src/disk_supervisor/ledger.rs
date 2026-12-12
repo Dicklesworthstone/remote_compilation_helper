@@ -2024,6 +2024,8 @@ mod tests {
         assert!(failure.detail.contains("lock deadline"));
         assert_eq!(fixture.bytes(), before);
         drop(held);
+        // A sibling test's fork can keep the dropped lock until its exec.
+        fixture.registry.lock_timeout = Duration::from_secs(5);
         fixture
             .registry
             .admit_with(

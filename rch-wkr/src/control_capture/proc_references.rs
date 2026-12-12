@@ -239,6 +239,20 @@ mod tests {
         }
     }
 
+    // For tests that scan the running test binary: sibling tests hold fixtures
+    // with newlines in their names. Refusing those is tested on its own, in
+    // partial_or_unframeable_observations_are_never_free.
+    fn own_references() -> References<Vec<u8>> {
+        References {
+            read_link: |link| {
+                let target = fs::read_link(link)?;
+                let framed = !target.as_os_str().as_bytes().contains(&b'\n');
+                Ok(if framed { target } else { "/sibling".into() })
+            },
+            ..references()
+        }
+    }
+
     fn task(root: &Path, id: u32) -> std::path::PathBuf {
         let path = root.join("task").join(id.to_string());
         fs::create_dir_all(path.join("fd")).unwrap();
@@ -392,8 +406,8 @@ mod tests {
         };
         let pid = std::process::id();
         let process = Path::new("/proc").join(pid.to_string());
-        let result =
-            (0..300).try_for_each(|_| scan_process(&process, pid, &mut references(), |_| false));
+        let result = (0..300)
+            .try_for_each(|_| scan_process(&process, pid, &mut own_references(), |_| false));
         stop.store(true, Ordering::Relaxed);
         churn.join().unwrap();
         result.unwrap();
@@ -483,20 +497,10 @@ mod tests {
                 }
             })
         }));
-        // This scans the whole test binary, and sibling tests hold fixtures with
-        // newlines in their names. Refusing those is tested on its own below.
-        let references = || References {
-            read_link: |link| {
-                let target = fs::read_link(link)?;
-                let framed = !target.as_os_str().as_bytes().contains(&b'\n');
-                Ok(if framed { target } else { "/sibling".into() })
-            },
-            ..references()
-        };
         let pid = std::process::id();
         let process = Path::new("/proc").join(pid.to_string());
-        let result =
-            (0..100).try_for_each(|_| scan_process(&process, pid, &mut references(), |_| false));
+        let result = (0..100)
+            .try_for_each(|_| scan_process(&process, pid, &mut own_references(), |_| false));
         stop.store(true, Ordering::Relaxed);
         release.wait();
         for thread in threads {

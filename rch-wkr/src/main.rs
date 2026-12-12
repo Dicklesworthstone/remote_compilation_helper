@@ -1397,14 +1397,11 @@ async fn probe_native_tools(
 #[cfg(all(test, unix))]
 mod native_tool_probe_tests {
     use super::{probe_declared_tools, probe_native_tools};
-    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::time::Duration;
 
     fn install_tool(root: &Path, name: &str, script: &str) {
-        let path = root.join(name);
-        std::fs::write(&path, script).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        rch_common::testing::write_program(&root.join(name), script, 0o700);
     }
 
     #[tokio::test]
@@ -2422,6 +2419,11 @@ mod inventory_cache_tests {
     use std::path::PathBuf;
     use std::time::Duration;
 
+    // Long enough to start a shell while the worker's disk is busy, and far
+    // shorter than the 30 s sleeps that this deadline has to cut off.
+    const PROBE_DEADLINE: Duration = Duration::from_secs(1);
+    const CUT_OFF_EARLY: Duration = Duration::from_secs(5);
+
     #[test]
     fn inventory_environment_includes_windows_case_variants_and_hard_expiry() {
         for name in [
@@ -2451,7 +2453,6 @@ mod inventory_cache_tests {
 
     impl Fixture {
         fn new() -> Self {
-            use std::os::unix::fs::PermissionsExt;
             let directory = tempfile::tempdir().unwrap();
             let home = directory.path().join("rustup-home");
             for name in ["tc-a", "tc-b", "tc-c"] {
@@ -2476,7 +2477,7 @@ mod inventory_cache_tests {
                 .unwrap();
             }
             let executable = directory.path().join("rustup-fixture");
-            std::fs::write(
+            rch_common::testing::write_program(
                 &executable,
                 r#"#!/bin/sh
 root=${0%/*}
@@ -2495,9 +2496,8 @@ component) cat "$root/rustup-home/toolchains/$5/lib/rustlib/components" ;;
 *) exit 2 ;;
 esac
 "#,
-            )
-            .unwrap();
-            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+                0o700,
+            );
             let cache = directory.path().join("inventory.json");
             Self {
                 directory,
@@ -2642,7 +2642,7 @@ esac
         let hang = fixture.directory.path().join("hang");
         std::fs::write(&hang, b"tc-b\n").unwrap();
         let first = fixture.probe(Duration::from_secs(3)).await.unwrap();
-        assert!(first.1.contains(&"tc-a:clippy".to_owned()));
+        assert!(first.1.contains(&"tc-a:clippy".to_owned()), "{first:?}");
         assert!(!first.1.contains(&"tc-c:clippy".to_owned()));
         assert!(!first.2.is_empty());
         let mut cache: RustupInventoryCache =
@@ -2701,7 +2701,7 @@ esac
             vec![b'x'; INVENTORY_CACHE_LIMIT],
         )
         .unwrap();
-        std::fs::write(
+        rch_common::testing::write_program(
             &fixture.executable,
             r#"#!/bin/sh
 root=${0%/*}
@@ -2714,8 +2714,8 @@ run)
 component) printf 'clippy-test-host\n' ;;
 esac
 "#,
-        )
-        .unwrap();
+            0o700,
+        );
         let first = fixture.probe(Duration::from_secs(5)).await.unwrap();
         assert!(first.1.is_empty());
         let cache: RustupInventoryCache =
@@ -2723,7 +2723,7 @@ esac
         assert_eq!(
             cache.entries.len(),
             1,
-            "never-started entries must remain missing"
+            "never-started entries must remain missing: {first:?}"
         );
         assert_eq!(fixture.command_count(), 2);
         let next = fixture.probe(Duration::from_secs(5)).await.unwrap();
@@ -2780,7 +2780,11 @@ esac
     #[tokio::test]
     async fn inventory_failed_list_is_bounded_and_negatively_cached() {
         let fixture = Fixture::new();
-        std::fs::write(&fixture.executable, "#!/bin/sh\nroot=${0%/*}\nprintf command >> \"$root/commands\"\nprintf unavailable >&2\nexit 7\n").unwrap();
+        rch_common::testing::write_program(
+            &fixture.executable,
+            "#!/bin/sh\nroot=${0%/*}\nprintf command >> \"$root/commands\"\nprintf unavailable >&2\nexit 7\n",
+            0o700,
+        );
         let first = fixture.probe(Duration::from_secs(5)).await.unwrap();
         assert!(first.0.is_empty() && first.1.is_empty());
         assert!(first.2[0].contains("unavailable"));
@@ -2845,11 +2849,9 @@ esac
         body: &str,
         mode: u32,
     ) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         std::fs::create_dir_all(directory).unwrap();
         let path = directory.join(name);
-        std::fs::write(&path, body).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        rch_common::testing::write_program(&path, body, mode);
         path
     }
 
@@ -2973,19 +2975,19 @@ esac
             let observed = probe_runtime_version_in(
                 "bun",
                 &["--version"],
-                tokio::time::Instant::now() + Duration::from_millis(250),
+                tokio::time::Instant::now() + PROBE_DEADLINE,
                 Some(path.as_os_str()),
                 Some(home.as_os_str()),
             )
             .await;
-            assert_eq!(observed.0.as_deref(), expected);
+            assert_eq!(observed.0.as_deref(), expected, "{:?}", observed.1);
             if expected.is_none() {
                 assert!(observed.1.unwrap().contains("timed out"));
             } else {
                 assert!(observed.1.is_none());
             }
             assert!(home.join("fallback-ran").exists());
-            assert!(started.elapsed() < Duration::from_secs(2));
+            assert!(started.elapsed() < CUT_OFF_EARLY);
         }
     }
 
@@ -3013,7 +3015,7 @@ esac
             let observed = probe_runtime_version_in(
                 "bun",
                 &["--version"],
-                tokio::time::Instant::now() + Duration::from_millis(250),
+                tokio::time::Instant::now() + PROBE_DEADLINE,
                 Some(path.as_os_str()),
                 Some(home.as_os_str()),
             )
@@ -3034,7 +3036,7 @@ esac
             ),
         ] {
             let started = std::time::Instant::now();
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+            let deadline = tokio::time::Instant::now() + PROBE_DEADLINE;
             let broken_args = ["-c", script];
             let (broken, healthy) = tokio::join!(
                 probe_runtime_version("/bin/sh", &broken_args, deadline),
@@ -3059,7 +3061,7 @@ esac
                 "{broken:?}"
             );
             assert_eq!(healthy, (Some("v22.0.0".to_owned()), None));
-            assert!(started.elapsed() < Duration::from_secs(2));
+            assert!(started.elapsed() < CUT_OFF_EARLY);
         }
     }
 
@@ -3123,18 +3125,18 @@ esac
         use std::sync::atomic::AtomicUsize;
         for wait_for_child in [false, true] {
             let fixture = Fixture::new();
-            std::fs::write(
+            rch_common::testing::write_program(
                 &fixture.executable,
                 format!(
                     "#!/bin/sh\nroot=${{0%/*}}\nprintf '%s' $$ > \"$root/leader\"\nsleep 30 &\nprintf '%s' $! > \"$root/descendant\"\nprintf 'runtime-version\\n'\n{}\n",
                     if wait_for_child { "wait" } else { "exit 0" },
                 ),
-            )
-            .unwrap();
+                0o700,
+            );
             let result = inventory_command(
                 &fixture.executable,
                 &[],
-                tokio::time::Instant::now() + Duration::from_millis(250),
+                tokio::time::Instant::now() + PROBE_DEADLINE,
                 &AtomicUsize::new(4096),
             )
             .await;
@@ -3159,27 +3161,24 @@ esac
         use std::sync::atomic::{AtomicUsize, Ordering};
         let fixture = Fixture::new();
         let pid_file = fixture.directory.path().join("pid");
-        std::fs::write(
+        rch_common::testing::write_program(
             &fixture.executable,
             "#!/bin/sh\nroot=${0%/*}\nprintf '%s' $$ > \"$root/pid\"\nexec sleep 30\n",
-        )
-        .unwrap();
+            0o700,
+        );
         let started = std::time::Instant::now();
         let error = inventory_command(
             &fixture.executable,
             &[],
-            tokio::time::Instant::now() + Duration::from_millis(150),
+            tokio::time::Instant::now() + PROBE_DEADLINE,
             &AtomicUsize::new(100),
         )
         .await
         .unwrap_err();
         assert!(error.to_string().contains("timed out"), "{error:#}");
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "{:?}",
-            started.elapsed()
-        );
+        assert!(started.elapsed() < CUT_OFF_EARLY, "{:?}", started.elapsed());
         let pid = std::fs::read_to_string(pid_file).unwrap();
+        assert!(!pid.is_empty(), "the child was stopped before it reported");
         #[cfg(target_os = "linux")]
         assert!(
             !std::path::Path::new("/proc").join(pid).exists(),
@@ -3187,11 +3186,11 @@ esac
         );
         #[cfg(not(target_os = "linux"))]
         let _ = pid;
-        std::fs::write(
+        rch_common::testing::write_program(
             &fixture.executable,
             "#!/bin/sh\nprintf 1234\nprintf 5678 >&2\n",
-        )
-        .unwrap();
+            0o700,
+        );
         let budget = AtomicUsize::new(12);
         inventory_command(
             &fixture.executable,

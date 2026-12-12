@@ -561,7 +561,10 @@ mod unix {
             let lock = fs::File::open(fixture.registry.join("metadata.lock")).unwrap();
             rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive).unwrap();
             assert!(format!("{:#}", fixture.inventory().unwrap_err()).contains("lock is busy"));
-            drop(lock);
+            // Unlock rather than close: a sibling test's fork can keep the lock
+            // until its exec, and the next refusal must come from the symlink.
+            rustix::fs::flock(&lock, FlockOperation::Unlock).unwrap();
+            fixture.inventory().unwrap();
             let old = fixture.registry.join("released-old");
             fs::rename(fixture.registry.join("released"), &old).unwrap();
             symlink(&old, fixture.registry.join("released")).unwrap();

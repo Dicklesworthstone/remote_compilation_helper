@@ -752,7 +752,9 @@ mod unix {
             let mutex = File::open(registry.root.join("metadata.lock")).unwrap();
             rustix::fs::flock(&mutex, FlockOperation::NonBlockingLockExclusive).unwrap();
             assert!(!registry.observed());
-            drop(mutex);
+            // Closing is not enough: a sibling test's fork holds a copy of the
+            // descriptor, and with it the lock, until its exec.
+            rustix::fs::flock(&mutex, FlockOperation::Unlock).unwrap();
             assert!(registry.observed());
         }
 
