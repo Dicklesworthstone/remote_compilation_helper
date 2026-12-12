@@ -220,18 +220,6 @@ impl DiskCapacityObservation {
         self.observed_at
     }
 
-    /// Whether admission may use this sample for `worker_id`: it is the
-    /// worker's current, unexpired probe, and that probe started after
-    /// `cutoff`, the worker's latest disk-budget release (completed output
-    /// still occupies disk the old sample counted as free).
-    pub(crate) fn is_fresh_after(&self, worker_id: &str, cutoff: Option<Instant>) -> bool {
-        self.worker_id == worker_id
-            && self.observed_at.elapsed()
-                <= DiskPressurePolicyConfig::default().telemetry_stale_after
-            && self.generations_are_current()
-            && cutoff.is_none_or(|cutoff| self.observed_at > cutoff)
-    }
-
     #[cfg(test)]
     pub(crate) fn fixture(worker_id: &str, free_gib: f64, age: Duration) -> Self {
         let mut sample = Self::from_capabilities(
@@ -353,7 +341,11 @@ impl DiskHeadroomAdmission {
             .as_ref()
             .filter(|sample| sample.worker_id == worker_id)
             .ok_or(DiskHeadroomRejection::Unknown)?;
-        if !capacity.is_fresh_after(worker_id, capacity_after) {
+        if capacity.observed_at.elapsed()
+            > DiskPressurePolicyConfig::default().telemetry_stale_after
+            || !capacity.generations_are_current()
+            || capacity_after.is_some_and(|cutoff| capacity.observed_at <= cutoff)
+        {
             return Err(DiskHeadroomRejection::Stale);
         }
         let required_gib = reserved_gib

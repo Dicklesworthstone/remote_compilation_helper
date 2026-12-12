@@ -502,10 +502,6 @@ pub struct BuildHistory {
     /// Transient: startup loads history before probing workers, and WorkerState
     /// never restores capacity observations from disk.
     disk_budget_completed_at: Mutex<HashMap<String, Instant>>,
-    /// Receives the worker id after each fence above, so the daemon can
-    /// re-probe that worker's disk in the background instead of making the
-    /// next selection probe it inline (bd-yeb9u). Unset in tests and tools.
-    disk_release_notifier: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<String>>,
     /// Failed remote builds whose client lease may still own worker source
     /// (bd-jqhno). Rebuilt from recent terminal receipts after a restart.
     source_fences: Mutex<Vec<SourceFence>>,
@@ -579,7 +575,6 @@ impl BuildHistory {
             records: RwLock::new(VecDeque::with_capacity(capacity)),
             active: RwLock::new(HashMap::new()),
             disk_budget_completed_at: Mutex::new(HashMap::new()),
-            disk_release_notifier: std::sync::OnceLock::new(),
             source_fences: Mutex::new(Vec::new()),
             live_checkout_fences: Mutex::new(HashMap::new()),
             source_busy_fences: Mutex::new(HashMap::new()),
@@ -1549,22 +1544,6 @@ impl BuildHistory {
             }
             _ => DiskHeadroomAvailability::Unavailable(failure),
         }
-    }
-
-    /// Install the background disk re-probe's channel (once, at daemon startup).
-    pub fn set_disk_release_notifier(&self, notifier: tokio::sync::mpsc::UnboundedSender<String>) {
-        let _ = self.disk_release_notifier.set(notifier);
-    }
-
-    /// The worker's latest disk-budget release: a capacity sample must come
-    /// from a probe that started after it.
-    pub fn disk_budget_completed_at(&self, worker_id: &str) -> Option<Instant> {
-        let _active = self.active.read().unwrap_or_else(|e| e.into_inner());
-        self.disk_budget_completed_at
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(worker_id)
-            .copied()
     }
 
     fn check_disk_headroom_locked(
@@ -3223,7 +3202,6 @@ impl BuildHistory {
             records: RwLock::new(records),
             active: RwLock::new(active),
             disk_budget_completed_at: Mutex::new(HashMap::new()),
-            disk_release_notifier: std::sync::OnceLock::new(),
             source_fences: Mutex::new(source_fences),
             live_checkout_fences: Mutex::new(HashMap::new()),
             source_busy_fences: Mutex::new(HashMap::new()),
@@ -3740,11 +3718,6 @@ impl BuildHistory {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(state.worker_id.clone(), Instant::now());
-            // Non-blocking; safe while `active` is held. A closed receiver
-            // only means the inline refresh stays the sole path.
-            if let Some(notifier) = self.disk_release_notifier.get() {
-                let _ = notifier.send(state.worker_id.clone());
-            }
         }
         if let Some(fence) = SourceFence::from_record(&record, wrapper, Instant::now()) {
             let mut fences = self.source_fences.lock().unwrap_or_else(|e| e.into_inner());
