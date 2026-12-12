@@ -24,21 +24,18 @@ mkdir -p "$OUT"
 log() { printf '%s\n' "$*" >&2; }
 
 cargo build -q -p rch-wkr --bin rch-wkr
-WKR=$(cargo metadata --no-deps --format-version 1 \
-  | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/debug/rch-wkr
+WKR=$(cargo metadata --no-deps --format-version 1 | jq -r '.target_directory')/debug/rch-wkr
 [ -x "$WKR" ] || { log "rch-wkr not built at $WKR"; exit 2; }
 log "worker binary: $WKR"
 
 # ---- 1. no declarations: the tool fact lists must be absent entirely -------
 "$WKR" capabilities >"$OUT/caps-bare.json" 2>"$OUT/caps-bare.stderr"
-python3 - "$OUT/caps-bare.json" <<'PY'
-import json, sys
-caps = json.load(open(sys.argv[1]))
-assert "tools_present" not in caps, f"unrequested probe reported tools_present: {caps.get('tools_present')}"
-assert "tools_absent" not in caps, f"unrequested probe reported tools_absent: {caps.get('tools_absent')}"
-assert caps.get("rustc_version"), "capabilities JSON lost its ordinary facts"
-print("bare capabilities unchanged (no tool facts, ordinary facts intact)")
-PY
+jq -e '
+  (has("tools_present") | not)
+  and (has("tools_absent") | not)
+  and ((.rustc_version // "") | length > 0)
+' "$OUT/caps-bare.json" >/dev/null
+echo "bare capabilities unchanged (no tool facts, ordinary facts intact)"
 
 # ---- 2. declarations: exit status decides ---------------------------------
 # `true` succeeds and prints nothing; `false` exists and exits 1; the third
@@ -48,26 +45,23 @@ PY
   {"name":"failing","command":["false"]},
   {"name":"missing","command":["rch-no-such-binary-9f3a"]}
 ]' >"$OUT/caps-tools.json" 2>"$OUT/caps-tools.stderr"
-python3 - "$OUT/caps-tools.json" <<'PY'
-import json, sys
-caps = json.load(open(sys.argv[1]))
-present, absent = caps.get("tools_present", []), caps.get("tools_absent", [])
-assert present == ["present"], f"tools_present={present}"
-assert absent == ["failing", "missing"], f"tools_absent={absent}"
-assert caps.get("rustc_version"), "tool probing must not disturb the other facts"
-print(f"verified={present} failed={absent}")
-PY
+jq -e '
+  ((.tools_present // []) == ["present"])
+  and ((.tools_absent // []) == ["failing", "missing"])
+  and ((.rustc_version // "") | length > 0)
+' "$OUT/caps-tools.json" >/dev/null
+printf 'verified=%s failed=%s\n' \
+  "$(jq -c '.tools_present // []' "$OUT/caps-tools.json")" \
+  "$(jq -c '.tools_absent // []' "$OUT/caps-tools.json")"
 
 # ---- 3. a malformed declaration warns and verifies nothing ----------------
 "$WKR" capabilities --tool-probe '[{"name":"bad name","command":["true"]}]' \
   >"$OUT/caps-bad.json" 2>"$OUT/caps-bad.stderr"
-python3 - "$OUT/caps-bad.json" <<'PY'
-import json, sys
-caps = json.load(open(sys.argv[1]))
-assert not caps.get("tools_present"), "a malformed declaration must never verify a tool"
-warnings = caps.get("probe_warnings", [])
-assert any("ignored tool declaration" in w for w in warnings), f"no warning in {warnings}"
-print(f"malformed declaration warned: {[w for w in warnings if 'ignored' in w]}")
-PY
+jq -e '
+  ((.tools_present // []) | length == 0)
+  and (((.probe_warnings // []) | map(select(contains("ignored tool declaration"))) | length) > 0)
+' "$OUT/caps-bad.json" >/dev/null
+printf 'malformed declaration warned: %s\n' \
+  "$(jq -c '[(.probe_warnings // [])[] | select(contains("ignored"))]' "$OUT/caps-bad.json")"
 
 log "PASS: rch-wkr executes declared probes and reports them by exit status"

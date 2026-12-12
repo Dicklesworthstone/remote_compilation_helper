@@ -90,15 +90,17 @@ impl Fixture {
         // PATH contains only fixtures, so even an installed host rustup cannot
         // repair a deliberately missing executable or contact the network.
         symlink("/bin/sh", root.path().join("bin/sh")).expect("provide worker's shell");
-        let python = std::env::var_os("PATH")
-            .into_iter()
-            .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
-            .map(|path| path.join("python3"))
-            .find(|path| path.is_file())
-            .and_then(|path| fs::canonicalize(path).ok())
-            .expect("guarded worker integration tests require Python 3.8+");
-        symlink(python, root.path().join("bin/python3"))
-            .expect("provide the stdlib-only disk supervisor");
+        for tool in ["sleep", "dd", "tr", "wc"] {
+            let resolved = std::env::var_os("PATH")
+                .into_iter()
+                .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
+                .map(|path| path.join(tool))
+                .find(|path| path.is_file())
+                .and_then(|path| fs::canonicalize(path).ok())
+                .unwrap_or_else(|| panic!("guarded worker integration tests require POSIX {tool}"));
+            symlink(resolved, root.path().join("bin").join(tool))
+                .unwrap_or_else(|e| panic!("symlink fixture {tool}: {e}"));
+        }
         executable(&root.path().join("bin/cargo"), CARGO);
         if mode != "missing" {
             executable(&root.path().join("bin/rustup"), RUSTUP);
@@ -410,10 +412,11 @@ case "${RCH_TEST_PROBE_MODE:-ok}:$route" in
         ;;
     timeout:PATH)
         printf '%s\n' "$$" > "$RCH_TEST_STATE/probe-pid"
-        exec python3 -c 'import time; time.sleep(30)'
+        exec sleep 30
         ;;
     oversized:PATH)
-        exec python3 -c 'import sys; sys.stdout.write("x" * 32768)'
+        dd if=/dev/zero bs=1024 count=32 2>/dev/null | tr '\0' 'x'
+        exit 0
         ;;
 esac
 printf 'cargo 1.99.0 (fixture)\n'
@@ -605,21 +608,15 @@ fn declared_tool_probe_deadline_preserves_partial_facts_and_reaps_owned_child() 
     // The finite sleeper exceeds the named-probe phase budget but stays below
     // this harness's outer timeout. The old blocking implementation therefore
     // fails this test after naturally reaping its child, without leaking it.
-    let sleeper = r#"import os, pathlib, time
-state = pathlib.Path(os.environ["RCH_TEST_STATE"])
-(state / "named-probe-pid").write_text(str(os.getpid()))
-(state / "named-probe-markers").write_text(
-    os.environ.get("RCH_CARGO_WRAPPER_BYPASS", "unset") + "|" +
-    os.environ.get("RCH_CARGO_WRAPPER_ORIGIN", "unset"))
-time.sleep(12)
+    let sleeper = r#"printf '%s' "$$" > "$RCH_TEST_STATE/named-probe-pid"
+printf '%s|%s' "${RCH_CARGO_WRAPPER_BYPASS:-unset}" "${RCH_CARGO_WRAPPER_ORIGIN:-unset}" > "$RCH_TEST_STATE/named-probe-markers"
+exec sleep 12
 "#;
-    let late_probe = r#"import os, pathlib
-pathlib.Path(os.environ["RCH_TEST_STATE"], "late-probe-started").write_text("started")
-"#;
+    let late_probe = r#"printf started > "$RCH_TEST_STATE/late-probe-started""#;
     let probes = serde_json::json!([
         {"name": "healthy-tool", "command": ["sh", "-c", "exit 0"]},
-        {"name": "hung-tool", "command": ["python3", "-I", "-c", sleeper]},
-        {"name": "late-tool", "command": ["python3", "-I", "-c", late_probe]}
+        {"name": "hung-tool", "command": ["sh", "-c", sleeper]},
+        {"name": "late-tool", "command": ["sh", "-c", late_probe]}
     ]);
     command.args(["--tool-probe", &probes.to_string()]);
 
@@ -655,20 +652,13 @@ pathlib.Path(os.environ["RCH_TEST_STATE"], "late-probe-started").write_text("sta
         "1|rch"
     );
     let pid = fs::read_to_string(fixture.path("named-probe-pid")).expect("owned probe PID");
-    assert!(pid.parse::<u32>().expect("numeric probe PID") > 1);
+    let pid_num = pid.trim().parse::<i32>().expect("numeric probe PID");
+    assert!(pid_num > 1);
     // kill(0) observes zombies too, so ESRCH confirms the foreground child
     // was reaped. Inspecting /proc by PID is unreliable in nested namespaces.
-    let reaped = Command::new(fixture.path("bin/python3"))
-        .args([
-            "-I",
-            "-c",
-            "import os, sys\ntry:\n    os.kill(int(sys.argv[1]), 0)\nexcept ProcessLookupError:\n    pass\nelse:\n    raise SystemExit('named probe is still alive or unreaped')\n",
-            &pid,
-        ])
-        .status()
-        .expect("inspect owned probe lifecycle");
-    assert!(
-        reaped.success(),
+    assert_eq!(
+        rustix::process::test_kill_process(rustix::process::Pid::from_raw(pid_num).unwrap()),
+        Err(rustix::io::Errno::SRCH),
         "owned named probe must be killed and reaped"
     );
 }
@@ -679,17 +669,17 @@ fn declared_tool_probes_discard_large_non_utf8_output_and_use_exit_status() {
     let mut command = fixture.capability_command("ok");
     // Named probes are fixed argv judged only by status. Their output is not
     // a version string and must not enter the Cargo/inventory output parser.
-    let noisy_probe = r#"import os, sys
-assert os.read(0, 1) == b""
-assert os.environ["RCH_CARGO_WRAPPER_BYPASS"] == "1"
-assert os.environ["RCH_CARGO_WRAPPER_ORIGIN"] == "rch"
-os.write(1, b"\xff" * 65536)
-os.write(2, b"\xfe" * 65536)
-sys.exit(int(sys.argv[1]))
+    let noisy_probe = r#"set -eu
+[ "$(wc -c | tr -d '[:space:]')" = 0 ] || exit 91
+[ "${RCH_CARGO_WRAPPER_BYPASS:-}" = 1 ] || exit 92
+[ "${RCH_CARGO_WRAPPER_ORIGIN:-}" = rch ] || exit 93
+LC_ALL=C dd if=/dev/zero bs=4096 count=16 2>/dev/null | LC_ALL=C tr '\0' '\377'
+LC_ALL=C dd if=/dev/zero bs=4096 count=16 2>/dev/null | LC_ALL=C tr '\0' '\376' >&2
+exit "$1"
 "#;
     let probes = serde_json::json!([
-        {"name": "loud-success", "command": ["python3", "-I", "-c", noisy_probe, "0"]},
-        {"name": "loud-failure", "command": ["python3", "-I", "-c", noisy_probe, "23"]},
+        {"name": "loud-success", "command": ["sh", "-c", noisy_probe, "_", "0"]},
+        {"name": "loud-failure", "command": ["sh", "-c", noisy_probe, "_", "23"]},
         {"name": "missing", "command": ["rch-no-such-declared-tool-fixture"]}
     ]);
     command.args(["--tool-probe", &probes.to_string()]);

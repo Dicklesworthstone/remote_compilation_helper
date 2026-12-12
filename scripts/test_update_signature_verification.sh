@@ -48,19 +48,15 @@ FAIL=0
 
 emit() {
     local phase="$1" event="$2" status="$3" detail="${4:-}"
-    EMIT_RUN_ID="$RUN_ID" EMIT_PHASE="$phase" EMIT_EVENT="$event" \
-    EMIT_STATUS="$status" EMIT_DETAIL="$detail" \
-    python3 -c '
-import json, os, time
-print(json.dumps({
-  "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-  "run_id": os.environ.get("EMIT_RUN_ID", ""),
-  "test": "e2e_update_signature_verification",
-  "phase": os.environ.get("EMIT_PHASE", ""),
-  "event": os.environ.get("EMIT_EVENT", ""),
-  "status": os.environ.get("EMIT_STATUS", ""),
-  "detail": os.environ.get("EMIT_DETAIL", ""),
-}))' >>"$LOG_FILE"
+    jq -cn \
+        --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        --arg run_id "$RUN_ID" \
+        --arg phase "$phase" \
+        --arg event "$event" \
+        --arg status "$status" \
+        --arg detail "$detail" \
+        '{ts:$ts,run_id:$run_id,test:"e2e_update_signature_verification",phase:$phase,event:$event,status:$status,detail:$detail}' \
+        >>"$LOG_FILE"
     echo "[$(date +%H:%M:%S)] [$status] $phase: $event ${detail:+- $detail}"
 }
 
@@ -69,33 +65,24 @@ emit setup begin INFO "log=$LOG_FILE test_log=$TEST_LOG root=$PROJECT_ROOT"
 # The repository key is what external installers use; accepting it as a valid
 # minisign key is insufficient if it differs from the updater's pinned signer.
 # Check the exact payload and little-endian key id, not just its comment (#89).
-if python3 - "$PROJECT_ROOT" <<'PY'
-import base64
-from pathlib import Path
-import re
-import sys
-
-root = Path(sys.argv[1])
-
-def require(condition, message):
-    if not condition:
-        raise SystemExit(message)
-
-document = (root / ".github/rch-minisign.pub").read_text(encoding="utf-8").splitlines()
-require(len(document) == 2, "published key must contain one comment and one key")
-keys = re.findall(
-    r'const\s+RELEASE_MINISIGN_PUBLIC_KEY\s*:\s*&str\s*=\s*"([A-Za-z0-9+/=]+)"\s*;',
-    (root / "rch/src/update/verify.rs").read_text(encoding="utf-8"),
+if (
+    set -euo pipefail
+    pub_file="$PROJECT_ROOT/.github/rch-minisign.pub"
+    verify_file="$PROJECT_ROOT/rch/src/update/verify.rs"
+    mapfile -t doc < "$pub_file"
+    [ "${#doc[@]}" -eq 2 ] || { echo "published key must contain one comment and one key" >&2; exit 1; }
+    mapfile -t keys < <(tr '\r\n' '  ' < "$verify_file" | grep -oE 'const[[:space:]]+RELEASE_MINISIGN_PUBLIC_KEY[[:space:]]*:[[:space:]]*&str[[:space:]]*=[[:space:]]*"[A-Za-z0-9+/=]+"[[:space:]]*;' | sed -nE 's/.*"([A-Za-z0-9+\/=]+)".*/\1/p')
+    [ "${#keys[@]}" -eq 1 ] || { echo "updater must pin one unambiguous release key" >&2; exit 1; }
+    pub_hex=$(printf '%s' "${doc[1]}" | base64 -d | od -An -tx1 -v | tr -d ' \n')
+    pin_hex=$(printf '%s' "${keys[0]}" | base64 -d | od -An -tx1 -v | tr -d ' \n')
+    # 42 bytes = 84 hex chars; prefix "Ed" = 4564
+    [ "${#pub_hex}" -eq 84 ] && [ "${pub_hex#4564}" != "$pub_hex" ] || { echo "invalid minisign public key" >&2; exit 1; }
+    [ "$pub_hex" = "$pin_hex" ] || { echo "published minisign key differs from updater trust root" >&2; exit 1; }
+    key_id=$(printf '%s' "${pub_hex:4:16}" | sed 's/../& /g' | awk '{ for (i = NF; i >= 1; i--) printf "%s", toupper($i) }')
+    expected_comment="untrusted comment: minisign public key $key_id"
+    [ "${doc[0]}" = "$expected_comment" ] || { echo "published key id mismatch" >&2; exit 1; }
+    echo "Published release key matches updater: $key_id"
 )
-require(len(keys) == 1, "updater must pin one unambiguous release key")
-published = base64.b64decode(document[1], validate=True)
-pinned = base64.b64decode(keys[0], validate=True)
-require(len(published) == 42 and published[:2] == b"Ed", "invalid minisign public key")
-require(published == pinned, "published minisign key differs from updater trust root")
-key_id = int.from_bytes(published[2:10], "little")
-require(document[0] == f"untrusted comment: minisign public key {key_id:016X}", "published key id mismatch")
-print(f"Published release key matches updater: {key_id:016X}")
-PY
 then
     PASS=$((PASS + 1))
     emit published_key matches_updater PASS

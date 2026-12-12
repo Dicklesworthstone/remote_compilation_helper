@@ -45,19 +45,15 @@ SKIPPED=0
 
 emit() {
     local phase="$1" event="$2" status="$3" detail="${4:-}"
-    EMIT_RUN_ID="$RUN_ID" EMIT_PHASE="$phase" EMIT_EVENT="$event" \
-    EMIT_STATUS="$status" EMIT_DETAIL="$detail" \
-    python3 -c '
-import json, os, time
-print(json.dumps({
-  "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-  "run_id": os.environ.get("EMIT_RUN_ID", ""),
-  "test": "e2e_self_test_full",
-  "phase": os.environ.get("EMIT_PHASE", ""),
-  "event": os.environ.get("EMIT_EVENT", ""),
-  "status": os.environ.get("EMIT_STATUS", ""),
-  "detail": os.environ.get("EMIT_DETAIL", ""),
-}))' >>"$LOG_FILE"
+    jq -cn \
+        --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        --arg run_id "$RUN_ID" \
+        --arg phase "$phase" \
+        --arg event "$event" \
+        --arg status "$status" \
+        --arg detail "$detail" \
+        '{ts:$ts,run_id:$run_id,test:"e2e_self_test_full",phase:$phase,event:$event,status:$status,detail:$detail}' \
+        >>"$LOG_FILE"
     echo "[$(date +%H:%M:%S)] [$status] $phase: $event ${detail:+- $detail}"
 }
 

@@ -91,17 +91,7 @@ if grep -Eq "SSH Key|Live status" "$JSON_OUT"; then
   exit 1
 fi
 
-python3 - "$JSON_OUT" <<'PY'
-import json
-import sys
-
-with open(sys.argv[1], "r", encoding="utf-8") as f:
-    data = json.load(f)
-
-assert data["success"] is True
-assert data["data"]["count"] == 1
-assert data["data"]["workers"][0]["id"] == "builder-1"
-PY
+jq -e '.success == true and .data.count == 1 and .data.workers[0].id == "builder-1"' "$JSON_OUT" >/dev/null
 
 echo "verbose flag checks passed"
 echo "artifacts: $CONFIG_HOME"

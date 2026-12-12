@@ -45,8 +45,7 @@ log "host inventory -> $OUT/host.txt"
 
 # ------------------------------------------------------------------- render
 cargo build -q -p rabs-key --bin layer0_render
-RENDER=$(cargo metadata --no-deps --format-version 1 \
-  | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/debug/layer0_render
+RENDER=$(cargo metadata --no-deps --format-version 1 | jq -r '.target_directory')/debug/layer0_render
 [ -x "$RENDER" ] || { log "layer0_render not built at $RENDER"; exit 2; }
 
 # Two renders. The BARE one proves the pack's default posture: no opt-in knob
@@ -129,7 +128,14 @@ fn main() {
 RS
 done
 
-now_ms() { python3 -c 'import time; print(int(time.time()*1000))'; }
+now_ms() {
+  local ms
+  ms=$(date +%s%3N 2>/dev/null || true)
+  case "$ms" in
+    *[!0-9]*|'') printf '%s000\n' "$(date +%s)" ;;
+    *) printf '%s\n' "$ms" ;;
+  esac
+}
 
 emit() { # variant scenario iteration duration_ms exit
   printf '{"v":1,"kind":"layer0-baseline","repo":"l0_proof_subject","host":"%s","toolchain":"%s","variant":"%s","scenario":"%s","iteration":%s,"duration_ms":%s,"exit":%s}\n' \
@@ -217,13 +223,14 @@ else
   }
 fi
 
-python3 - "$OUT/layer0-baseline.ndjson" >"$OUT/summary.txt" <<'PY'
-import json, statistics, sys
-rows = [json.loads(line) for line in open(sys.argv[1]) if line.strip()]
-for variant in ("stock", "layer0"):
-    times = [r["duration_ms"] for r in rows if r["variant"] == variant]
-    if times:
-        print(f"{variant}: n={len(times)} min={min(times)} median={int(statistics.median(times))} max={max(times)}")
-PY
+jq -sr '
+  . as $rows
+  | ["stock", "layer0"][] as $v
+  | [$rows[] | select(.variant == $v) | .duration_ms] | sort
+  | select(length > 0)
+  | (length) as $n
+  | (if ($n % 2) == 1 then .[$n / 2 | floor] else ((.[$n / 2 - 1] + .[$n / 2]) / 2 | floor) end) as $med
+  | "\($v): n=\($n) min=\(.[0]) median=\($med) max=\(.[-1])"
+' "$OUT/layer0-baseline.ndjson" >"$OUT/summary.txt"
 cat "$OUT/summary.txt" >&2
 log "PASS: rendered pack applied, built, and its flags reached rustc"

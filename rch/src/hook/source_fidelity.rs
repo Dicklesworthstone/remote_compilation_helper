@@ -2469,36 +2469,66 @@ mod tests {
                 let ssh = fixture.path().join("ssh");
                 fs::write(
                     &ssh,
-                    r#"#!/usr/bin/env python3
-import json, os, subprocess, sys, tempfile
-for index, argument in enumerate(sys.argv[1:], 1):
-    if argument in ("source-proof.invalid", "worker@source-proof.invalid"):
-        command = " ".join(sys.argv[index + 1:])
-        original = "/var/tmp/rch-source-authority-locks/claims-v1"
-        registry = os.environ["RCH_SOURCE_PROOF_REGISTRY"]
-        command = command.replace(original, registry)
-        script = b""
-        if "sh -s" in command:
-            script = sys.stdin.buffer.read().replace(original.encode(), registry.encode())
-            payload = tempfile.TemporaryFile()
-            payload.write(script)
-            payload.seek(0)
-            os.dup2(payload.fileno(), 0)
-        verifying = "verify-source-content verify" in command or b"verify-source-content verify" in script
-        if not verifying:
-            os.execvp("sh", ["sh", "-c", command])
-        status = subprocess.call(["sh", "-c", command])
-        mutation = os.path.join(os.environ["RCH_SOURCE_PROOF_ROOT"], "mutate-after-verifier.json")
-        if status == 0 and os.path.isfile(mutation):
-            with open(mutation) as stream:
-                target = json.load(stream)
-            before = os.stat(target)
-            with open(target, "wb") as stream:
-                stream.write(b"changed!\n")
-            os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
-            os.rename(mutation, mutation + ".applied")
-        sys.exit(status)
-sys.exit(99)
+                    r#"#!/bin/sh
+set -eu
+found=0
+while [ "$#" -gt 0 ]; do
+    arg=$1
+    shift
+    if [ "$arg" = "source-proof.invalid" ] || [ "$arg" = "worker@source-proof.invalid" ]; then
+        found=1
+        break
+    fi
+done
+[ "$found" -eq 1 ] || exit 99
+IFS=' '
+raw_cmd="$*"
+orig="/var/tmp/rch-source-authority-locks/claims-v1"
+reg="$RCH_SOURCE_PROOF_REGISTRY"
+replace_literal() {
+    RCH_OLD="$orig" RCH_NEW="$reg" awk '
+        BEGIN { old = ENVIRON["RCH_OLD"]; new = ENVIRON["RCH_NEW"]; olen = length(old) }
+        {
+            line = $0; out = ""
+            while ((pos = index(line, old)) > 0) {
+                out = out substr(line, 1, pos - 1) new
+                line = substr(line, pos + olen)
+            }
+            printf "%s\n", out line
+        }'
+}
+cmd=$(printf '%s\n' "$raw_cmd" | replace_literal)
+verifying=0
+case "$cmd" in
+    *"verify-source-content verify"*) verifying=1 ;;
+esac
+case "$cmd" in
+    *"sh -s"*)
+        tmp_in="$RCH_SOURCE_PROOF_ROOT/stdin.$$"
+        replace_literal > "$tmp_in"
+        if grep -Fq "verify-source-content verify" "$tmp_in"; then
+            verifying=1
+        fi
+        exec 0<"$tmp_in"
+        rm -f "$tmp_in"
+        ;;
+esac
+if [ "$verifying" -eq 0 ]; then
+    exec sh -c "$cmd"
+fi
+status=0
+sh -c "$cmd" || status=$?
+mutation="$RCH_SOURCE_PROOF_ROOT/mutate-after-verifier.path"
+if [ "$status" -eq 0 ] && [ -f "$mutation" ]; then
+    target=$(cat "$mutation")
+    ref="$RCH_SOURCE_PROOF_ROOT/mutate-stat-ref.$$"
+    cp -p "$target" "$ref"
+    printf 'changed!\n' > "$target"
+    touch -r "$ref" "$target"
+    rm -f "$ref"
+    mv "$mutation" "$mutation.applied"
+fi
+exit "$status"
 "#,
                 )
                 .unwrap();
@@ -2710,10 +2740,14 @@ sys.exit(99)
 
             let local_change = Fixture::new("local-recapture").await;
             let root = PathBuf::from(std::env::var_os("RCH_SOURCE_PROOF_ROOT").unwrap());
-            let mutation = root.join("mutate-after-verifier.json");
+            let mutation = root.join("mutate-after-verifier.path");
             fs::write(
                 &mutation,
-                serde_json::to_vec(&local_change.local.join("input.txt")).unwrap(),
+                local_change
+                    .local
+                    .join("input.txt")
+                    .as_os_str()
+                    .as_encoded_bytes(),
             )
             .unwrap();
             let error = local_change.receipt().await.unwrap_err();
@@ -2721,7 +2755,7 @@ sys.exit(99)
                 error.to_string().contains("local source-content changed"),
                 "{error:#}"
             );
-            assert!(root.join("mutate-after-verifier.json.applied").is_file());
+            assert!(root.join("mutate-after-verifier.path.applied").is_file());
             assert_eq!(
                 fs::read(local_change.local.join("input.txt")).unwrap(),
                 b"changed!\n"

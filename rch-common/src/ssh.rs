@@ -3189,10 +3189,10 @@ mod capability_probe_tests {
         std::fs::write(
             &program,
             format!(
-                "#!/usr/bin/env python3\n\
-                 import pathlib, sys\n\
-                 assert sys.argv[1:] == ['-G', '-F', '/dev/null', '-T', 'none']\n\
-                 root = pathlib.Path(__file__).parent\n{body}\n"
+                "#!/bin/sh\n\
+                 set -eu\n\
+                 [ \"$#\" = 5 ] && [ \"$1\" = \"-G\" ] && [ \"$2\" = \"-F\" ] && [ \"$3\" = \"/dev/null\" ] && [ \"$4\" = \"-T\" ] && [ \"$5\" = \"none\" ] || exit 98\n\
+                 root=$(dirname \"$0\")\n{body}\n"
             ),
         )
         .unwrap();
@@ -3202,11 +3202,9 @@ mod capability_probe_tests {
 
     fn response_client(stdout: &[u8], stderr: &[u8], exit_code: u8) -> PathBuf {
         let program = executable_client(
-            "sys.stdout.buffer.write((root / 'stdout').read_bytes())\n\
-             sys.stdout.buffer.flush()\n\
-             sys.stderr.buffer.write((root / 'stderr').read_bytes())\n\
-             sys.stderr.buffer.flush()\n\
-             sys.exit(int((root / 'exit-code').read_text()))",
+            "cat \"$root/stdout\"\n\
+             cat \"$root/stderr\" >&2\n\
+             exit \"$(cat \"$root/exit-code\")\"",
         );
         let directory = program.parent().unwrap();
         std::fs::write(directory.join("stdout"), stdout).unwrap();
@@ -3357,14 +3355,16 @@ mod capability_probe_tests {
         }
 
         let program = executable_client(
-            r"import os, subprocess, time
-proxy = subprocess.Popen(['sleep', '30'])
-(root / 'ready.tmp').write_text(f'{os.getpid()} {proxy.pid}')
-os.replace(root / 'ready.tmp', root / 'ready')
-while not (root / 'release').exists():
-    time.sleep(0.01)
-sys.stdout.write('hostname none\nforkafterauthentication no\n')
-sys.stdout.flush()",
+            "sleep 30 &\n\
+             proxy=$!\n\
+             printf '%s %s' \"$$\" \"$proxy\" > \"$root/ready.tmp\"\n\
+             mv \"$root/ready.tmp\" \"$root/ready\"\n\
+             i=0\n\
+             while [ ! -e \"$root/release\" ] && [ \"$i\" -lt 3000 ]; do\n\
+                 sleep 0.01\n\
+                 i=$((i + 1))\n\
+             done\n\
+             printf 'hostname none\\nforkafterauthentication no\\n'",
         );
         let directory = program.parent().unwrap();
         let mut probe = Box::pin(ssh_can_disable_background(&program, Duration::from_secs(5)));
@@ -3570,22 +3570,22 @@ mod tests {
         let directory = tempfile::tempdir().unwrap().keep();
         let ready = directory.join("ready");
         let release = directory.join("release");
-        let mut command = tokio::process::Command::new("python3");
+        let mut command = tokio::process::Command::new("/bin/sh");
         command
             .args([
                 "-c",
-                r#"import os, signal, sys, time
-descendant = os.fork()
-signal.alarm(30)
-if descendant == 0:
-    while True: signal.pause()
-with open(sys.argv[1] + '.pending', 'x') as output:
-    output.write(f'{os.getpid()} {descendant}')
-os.rename(sys.argv[1] + '.pending', sys.argv[1])
-while not os.path.exists(sys.argv[2]): time.sleep(0.01)
-os.write(1, b'x' * 129)
-while True: signal.pause()
-"#,
+                "sleep 30 &\n\
+                 desc=$!\n\
+                 printf '%s %s' \"$$\" \"$desc\" > \"$1.pending\"\n\
+                 mv \"$1.pending\" \"$1\"\n\
+                 i=0\n\
+                 while [ ! -e \"$2\" ] && [ \"$i\" -lt 3000 ]; do\n\
+                     sleep 0.01\n\
+                     i=$((i + 1))\n\
+                 done\n\
+                 dd if=/dev/zero bs=129 count=1 2>/dev/null | tr '\\0' 'x'\n\
+                 exec sleep 30\n",
+                "sh",
             ])
             .arg(&ready)
             .arg(&release)
@@ -3640,23 +3640,24 @@ while True: signal.pause()
 
     #[tokio::test]
     async fn control_capture_drains_both_outputs_while_uploading() {
+        let input = vec![0x80; 512 * 1024];
+        let expected_input = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(expected_input.path(), &input).unwrap();
         for ownership in [
             ControlCaptureOwnership::ProcessGroup,
             ControlCaptureOwnership::InheritedGroup,
         ] {
-            let input = vec![0x80; 512 * 1024];
             let limit = 256 * 1024;
-            let mut command = tokio::process::Command::new("python3");
-            command.args([
-                "-c",
-                "import sys\n\
-                 sys.stdout.buffer.write(bytes([254]) * 262144)\n\
-                 sys.stdout.buffer.flush()\n\
-                 sys.stderr.buffer.write(bytes([255]) * 262144)\n\
-                 sys.stderr.buffer.flush()\n\
-                 data = sys.stdin.buffer.read()\n\
-                 sys.exit(17 if data == bytes([128]) * 524288 else 23)",
-            ]);
+            let mut command = tokio::process::Command::new("/bin/sh");
+            command
+                .args([
+                    "-c",
+                    "LC_ALL=C dd if=/dev/zero bs=4096 count=64 2>/dev/null | LC_ALL=C tr '\\0' '\\376'\n\
+                     LC_ALL=C dd if=/dev/zero bs=4096 count=64 2>/dev/null | LC_ALL=C tr '\\0' '\\377' >&2\n\
+                     if cmp -s - \"$1\"; then exit 17; else exit 23; fi\n",
+                    "sh",
+                ])
+                .arg(expected_input.path());
             let output = capture_control_output_with_ownership(
                 &mut command,
                 Some(&input),
@@ -3737,12 +3738,12 @@ while True: signal.pause()
     async fn supervised_capture_keeps_the_outer_group_without_changing_transport_ownership() {
         let parent_group = rustix::process::getpgrp().as_raw_nonzero().get();
         for inherited in [false, true] {
-            let mut command = tokio::process::Command::new("python3");
+            let mut command = tokio::process::Command::new("/bin/sh");
             command
                 // An earlier builder setting must not silently defeat either
                 // API's ownership. The APIs explicitly select their own mode.
                 .process_group(if inherited { 0 } else { parent_group })
-                .args(["-c", "import os\nprint(os.getpid(), os.getpgrp())"]);
+                .args(["-c", "ps -o pid=,pgid= -p \"$$\""]);
             let deadline = Instant::now() + Duration::from_secs(5);
             let output = if inherited {
                 capture_supervised_output_inherited_group(&mut command, None, 128, 128, deadline)
@@ -3787,19 +3788,20 @@ while True: signal.pause()
             let directory = tempfile::tempdir().unwrap().keep();
             let ready = directory.join("ready");
             let release = directory.join("release");
-            let mut command = tokio::process::Command::new("python3");
+            let mut command = tokio::process::Command::new("/bin/sh");
             command
                 .args([
                     "-c",
-                    r#"import os, signal, sys, time
-signal.alarm(30)
-with open(sys.argv[1] + '.pending', 'x') as output:
-    output.write(f'{os.getpid()} {os.getpgrp()}')
-os.rename(sys.argv[1] + '.pending', sys.argv[1])
-while not os.path.exists(sys.argv[2]): time.sleep(0.01)
-os.write(1, b'x' * 129)
-while True: signal.pause()
-"#,
+                    "ps -o pid=,pgid= -p \"$$\" > \"$1.pending\"\n\
+                     mv \"$1.pending\" \"$1\"\n\
+                     i=0\n\
+                     while [ ! -e \"$2\" ] && [ \"$i\" -lt 3000 ]; do\n\
+                         sleep 0.01\n\
+                         i=$((i + 1))\n\
+                     done\n\
+                     dd if=/dev/zero bs=129 count=1 2>/dev/null | tr '\\0' 'x'\n\
+                     exec sleep 30\n",
+                    "sh",
                 ])
                 .arg(&ready)
                 .arg(&release);

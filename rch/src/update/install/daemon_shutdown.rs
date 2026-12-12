@@ -865,67 +865,131 @@ mod tests {
         assert!(!socket.exists());
     }
 
-    /// A real child binds its socket and identifies itself using its own PID.
-    /// It self-terminates after a bounded fixture lifetime; no real daemon,
-    /// service manager, user configuration or shared socket is touched.
-    const READY_CHILD: &str = r#"import json, os, socket, stat, sys, time
-path, done, mode = sys.argv[1:]
-null = os.stat(os.devnull)
-for descriptor in (0, 1, 2):
-    metadata = os.fstat(descriptor)
-    assert stat.S_ISCHR(metadata.st_mode) and metadata.st_rdev == null.st_rdev
-if mode == 'delegated' and os.fork() != 0:
-    sys.exit(0)
-if mode == 'delayed':
-    time.sleep(0.05)
-server = socket.socket(socket.AF_UNIX)
-server.bind(path)
-server.listen(4)
-server.settimeout(0.05)
-deadline = time.monotonic() + 1.0
-while time.monotonic() < deadline:
-    try:
-        connection, _ = server.accept()
-    except TimeoutError:
-        continue
-    with connection:
-        connection.settimeout(0.2)
-        data = b''
-        while True:
-            chunk = connection.recv(4096)
-            if not chunk:
-                break
-            data += chunk
-        if data == b'GET /status\n':
-            value = {'daemon': {'pid': os.getpid(), 'version': '9.1.2', 'socket_path': path}}
-        elif data == b'GET /restart-admission\n':
-            value = {'admission_closed': False, 'restart_permitted': False,
-                     'active_build_ids': [], 'queued_build_ids': [], 'client_lease_ids': [],
-                     'client_lease_scan_error': None,
-                     'success': True, 'status': 'open',
-                     'daemon_incarnation': 'a12ca740-4c39-4486-9872-1490f0b6c263',
-                     'maintenance_closed': False, 'ownership_failed': False,
-                     'shutdown_committed': False, 'maintenance_owner': None}
-        else:
-            raise ValueError('unexpected mutation: ' + repr(data))
-        connection.sendall(b'HTTP/1.1 200 OK\r\n\r\n' + json.dumps(value).encode())
-server.close()
-# Publish atomically: the test polls for `done` and reads it at once.
-with open(done + '.tmp', 'w') as output:
-    output.write('finished')
-os.replace(done + '.tmp', done)
-"#;
+    /// Real child process helper for `update_start_waits_for_real_child_and_detaches_output_pipes`.
+    /// Verifies fds 0/1/2 are attached to `/dev/null`, binds the Unix socket, answers
+    /// read-only readiness probes with its own PID for 1s, and atomically writes `done`.
+    #[test]
+    #[ignore = "invoked as a separate OS process by update_start_waits_for_real_child_and_detaches_output_pipes"]
+    fn update_start_ready_child_helper() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener as StdUnixListener;
+
+        let socket = std::env::var("RCH_TEST_READY_SOCKET").unwrap();
+        let done = std::env::var("RCH_TEST_READY_DONE").unwrap();
+        let mode = std::env::var("RCH_TEST_READY_MODE").unwrap();
+
+        let null_stat = rustix::fs::stat("/dev/null").unwrap();
+        let check_devnull = |stat: rustix::fs::Stat, name: &str| {
+            assert_eq!(
+                rustix::fs::FileType::from_raw_mode(stat.st_mode),
+                rustix::fs::FileType::CharacterDevice,
+                "{name} must be a character device"
+            );
+            assert_eq!(
+                stat.st_rdev, null_stat.st_rdev,
+                "{name} must point to /dev/null"
+            );
+        };
+        check_devnull(rustix::fs::fstat(std::io::stdin()).unwrap(), "stdin");
+        check_devnull(rustix::fs::fstat(std::io::stdout()).unwrap(), "stdout");
+        check_devnull(rustix::fs::fstat(std::io::stderr()).unwrap(), "stderr");
+
+        if mode == "delegated" {
+            // Spawn a detached grandchild serving the socket and exit 0 immediately,
+            // exercising the same launcher-exits-before-daemon-binds flow as double-fork.
+            let _grandchild = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "update::install::daemon_shutdown::tests::update_start_ready_child_helper",
+                    "--ignored",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("RCH_TEST_READY_SOCKET", &socket)
+                .env("RCH_TEST_READY_DONE", &done)
+                .env("RCH_TEST_READY_MODE", "immediate")
+                .stdin(std::process::Stdio::inherit())
+                .stdout(std::process::Stdio::inherit())
+                .stderr(std::process::Stdio::inherit())
+                .spawn()
+                .unwrap();
+            return;
+        }
+        if mode == "delayed" {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        let listener = StdUnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while std::time::Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                    let mut req = Vec::new();
+                    let _ = stream.read_to_end(&mut req);
+                    let value = match req.as_slice() {
+                        b"GET /status\n" => json!({
+                            "daemon": {
+                                "pid": std::process::id(),
+                                "version": "9.1.2",
+                                "socket_path": socket,
+                            }
+                        }),
+                        b"GET /restart-admission\n" => json!({
+                            "admission_closed": false,
+                            "restart_permitted": false,
+                            "active_build_ids": [],
+                            "queued_build_ids": [],
+                            "client_lease_ids": [],
+                            "client_lease_scan_error": null,
+                            "success": true,
+                            "status": "open",
+                            "daemon_incarnation": "a12ca740-4c39-4486-9872-1490f0b6c263",
+                            "maintenance_closed": false,
+                            "ownership_failed": false,
+                            "shutdown_committed": false,
+                            "maintenance_owner": null,
+                        }),
+                        other => {
+                            panic!("unexpected mutation: {:?}", String::from_utf8_lossy(other))
+                        }
+                    };
+                    let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\n\r\n{value}").as_bytes());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("accept failed: {error}"),
+            }
+        }
+        drop(listener);
+        // Publish atomically: the test polls for `done` and reads it at once.
+        let tmp = format!("{done}.tmp");
+        std::fs::write(&tmp, b"finished").unwrap();
+        std::fs::rename(&tmp, &done).unwrap();
+    }
 
     #[tokio::test]
     async fn update_start_waits_for_real_child_and_detaches_output_pipes() {
+        let exe = std::env::current_exe().unwrap();
         for mode in ["immediate", "delayed", "delegated"] {
             let directory = rch_common::testing::short_socket_dir();
             let socket = directory.path().join("custom : daemon.sock");
-            let fixture = directory.path().join("child.py");
             let done = directory.path().join("done");
-            std::fs::write(&fixture, READY_CHILD).unwrap();
-            let mut command = start_command("exec python3 -I -S \"$@\"");
-            command.arg(&fixture).arg(&socket).arg(&done).arg(mode);
+            let mut command = std::process::Command::new(&exe);
+            command
+                .args([
+                    "--exact",
+                    "update::install::daemon_shutdown::tests::update_start_ready_child_helper",
+                    "--ignored",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("RCH_TEST_READY_SOCKET", &socket)
+                .env("RCH_TEST_READY_DONE", &done)
+                .env("RCH_TEST_READY_MODE", mode);
             // Even an explicitly piped caller command must not leave pipes
             // connected to a permanent daemon (or kill it when dropped).
             command
@@ -990,6 +1054,104 @@ os.replace(done + '.tmp', done)
     }
 
     #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "invoked as a separate OS process by update_shutdown_confirms_real_peer_exit_after_lease_only_drain"]
+    fn update_shutdown_peer_child_helper() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener as StdUnixListener;
+
+        let path = std::env::var("RCH_TEST_PEER_SOCKET").unwrap();
+        let opened: Value =
+            serde_json::from_str(&std::env::var("RCH_TEST_PEER_OPENED").unwrap()).unwrap();
+        let owned: Value =
+            serde_json::from_str(&std::env::var("RCH_TEST_PEER_OWNED").unwrap()).unwrap();
+        let listener = StdUnixListener::bind(&path).unwrap();
+        println!("RCH_PEER_READY");
+        std::io::stdout().flush().unwrap();
+
+        let mut token: Option<String> = None;
+        let routes = [
+            "/restart-admission",
+            "/restart-admission",
+            "/restart-admission/renew",
+            "/restart-admission/renew",
+            "/shutdown",
+        ];
+        for (step, expected) in routes.into_iter().enumerate() {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut raw = String::new();
+            stream.read_to_string(&mut raw).unwrap();
+            let mut parts = raw.trim().split_whitespace();
+            let method = parts.next().expect("HTTP method");
+            let target = parts.next().expect("HTTP target");
+            assert!(
+                parts.next().is_none(),
+                "unexpected trailing tokens: {raw:?}"
+            );
+            let (route, query) = target.split_once('?').unwrap_or((target, ""));
+            assert_eq!(route, expected);
+            let mut value = if step == 0 {
+                opened.clone()
+            } else {
+                owned.clone()
+            };
+            if step > 0 {
+                let mut fields: std::collections::HashMap<String, String> =
+                    std::collections::HashMap::new();
+                for pair in query.split('&').filter(|entry| !entry.is_empty()) {
+                    let (k, v) = pair.split_once('=').unwrap();
+                    let decoded = urlencoding::decode(v).unwrap().into_owned();
+                    fields.insert(k.to_string(), decoded);
+                }
+                assert_eq!(method, "POST");
+                assert_eq!(
+                    fields.get("daemon_incarnation").map(String::as_str),
+                    opened["daemon_incarnation"].as_str()
+                );
+                let req_token = fields.get("token").expect("token param").clone();
+                match &token {
+                    None => token = Some(req_token.clone()),
+                    Some(existing) => assert_eq!(existing, &req_token),
+                }
+                if step == 1 {
+                    let birth = &owned["maintenance_owner"]["process_identity"];
+                    let expected_identity = format!(
+                        "{}:{}",
+                        birth["boot_id"].as_str().unwrap(),
+                        birth["start"]["ticks"].as_u64().unwrap()
+                    );
+                    assert_eq!(
+                        fields.get("owner_identity").map(String::as_str),
+                        Some(expected_identity.as_str())
+                    );
+                } else {
+                    assert!(!fields.contains_key("owner_identity"));
+                }
+                value["maintenance_owner"]["token"] = json!(req_token);
+            }
+            if step < 2 {
+                value["active_build_ids"] = json!([41]);
+                value["queued_build_ids"] = json!([42]);
+            }
+            if step < 3 {
+                value["client_lease_ids"] = json!(["durable-wrapper"]);
+            }
+            if step >= 3 {
+                value["restart_permitted"] = json!(true);
+            }
+            if step == 4 {
+                value["status"] = json!("shutting_down");
+                value["shutdown_committed"] = json!(true);
+            }
+            stream
+                .write_all(format!("HTTP/1.1 200 OK\r\n\r\n{value}").as_bytes())
+                .unwrap();
+        }
+        drop(listener);
+        std::fs::rename(&path, format!("{path}.retired")).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn update_shutdown_confirms_real_peer_exit_after_lease_only_drain() {
         use tokio::io::AsyncBufReadExt;
@@ -999,62 +1161,17 @@ os.replace(done + '.tmp', done)
         // A separate process is essential: retiring a listener owned by this
         // test thread cannot prove daemon process exit. The fixture also keeps
         // a client lease after its active/queued work has drained.
-        let script = r#"
-import json, os, socket, sys
-from urllib.parse import parse_qs
-path, opened, owned = sys.argv[1:]
-opened, owned = json.loads(opened), json.loads(owned)
-listener = socket.socket(socket.AF_UNIX)
-listener.bind(path)
-listener.listen(4)
-print('ready', flush=True)
-token = None
-routes = ['/restart-admission', '/restart-admission', '/restart-admission/renew', '/restart-admission/renew', '/shutdown']
-for step, expected in enumerate(routes):
-    stream, _ = listener.accept()
-    data = b''
-    while True:
-        chunk = stream.recv(4096)
-        if not chunk:
-            break
-        data += chunk
-    method, target = data.decode().strip().split()
-    route, _, query = target.partition('?')
-    assert route == expected
-    value = json.loads(json.dumps(opened if step == 0 else owned))
-    if step:
-        fields = parse_qs(query)
-        assert method == 'POST'
-        assert fields['daemon_incarnation'] == [opened['daemon_incarnation']]
-        if token is None:
-            token = fields['token'][0]
-        assert fields['token'] == [token]
-        if step == 1:
-            birth = owned['maintenance_owner']['process_identity']
-            assert fields['owner_identity'] == [f"{birth['boot_id']}:{birth['start']['ticks']}"]
-        else:
-            assert 'owner_identity' not in fields
-        value['maintenance_owner']['token'] = token
-    if step < 2:
-        value['active_build_ids'] = [41]
-        value['queued_build_ids'] = [42]
-    if step < 3:
-        value['client_lease_ids'] = ['durable-wrapper']
-    if step >= 3:
-        value['restart_permitted'] = True
-    if step == 4:
-        value['status'] = 'shutting_down'
-        value['shutdown_committed'] = True
-    stream.sendall(b'HTTP/1.1 200 OK\r\n\r\n' + json.dumps(value).encode())
-    stream.close()
-listener.close()
-os.rename(path, path + '.retired')
-"#;
-        let mut child = tokio::process::Command::new("python3")
-            .args(["-I", "-S", "-c", script])
-            .arg(&socket)
-            .arg(admission(false, false).to_string())
-            .arg(admission(true, false).to_string())
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "update::install::daemon_shutdown::tests::update_shutdown_peer_child_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("RCH_TEST_PEER_SOCKET", &socket)
+            .env("RCH_TEST_PEER_OPENED", admission(false, false).to_string())
+            .env("RCH_TEST_PEER_OWNED", admission(true, false).to_string())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::inherit())
@@ -1062,12 +1179,19 @@ os.rename(path, path + '.retired')
             .spawn()
             .unwrap();
         let mut ready = tokio::io::BufReader::new(child.stdout.take().unwrap());
-        let mut line = String::new();
-        timeout(Duration::from_secs(2), ready.read_line(&mut line))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(line, "ready\n");
+        timeout(Duration::from_secs(2), async {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let read = ready.read_line(&mut line).await.unwrap();
+                assert!(read > 0, "peer helper exited before emitting readiness");
+                if line == "RCH_PEER_READY\n" {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
         let confirmed = stop_with_timing(
             &socket,
             Duration::from_secs(2),

@@ -18,8 +18,7 @@ mkdir -p "$OUT"
 log() { printf '%s\n' "$*" >&2; }
 
 cargo build -q -p rch --bin rch
-RCH=$(cargo metadata --no-deps --format-version 1 \
-  | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/debug/rch
+RCH=$(cargo metadata --no-deps --format-version 1 | jq -r '.target_directory')/debug/rch
 [ -x "$RCH" ] || { log "rch not built at $RCH"; exit 2; }
 log "binary: $RCH"
 
@@ -40,34 +39,34 @@ run job-view -- --job -- ./run_shards.sh --shard 3
 run job-tools -- --job --require-tool clang --require-tool ld.lld -- ./run_shards.sh
 run job-compile -- --job -- cargo test --workspace
 
-python3 - "$OUT" <<'PY'
-import json, sys, pathlib
-out = pathlib.Path(sys.argv[1])
-def data(name):
-    payload = json.loads((out / f"{name}.json").read_text())
-    assert payload.get("success") is True, f"{name}: {payload}"
-    return payload["data"]
+jq -e '
+  .success == true
+  and .data.is_compilation == false
+  and .data.base_recommendation == "local"
+  and ((.data.job_mode // false) == false)
+' "$OUT/compile-view.json" >/dev/null
+printf 'non-job view: recommendation=%s\n' "$(jq -r '.data.base_recommendation' "$OUT/compile-view.json")"
 
-compile_view = data("compile-view")
-assert compile_view["is_compilation"] is False, compile_view
-assert compile_view["base_recommendation"] == "local", compile_view
-assert not compile_view.get("job_mode"), compile_view
-print(f"non-job view: recommendation={compile_view['base_recommendation']}")
+jq -e '
+  .success == true
+  and .data.job_mode == true
+  and .data.base_recommendation == "offload"
+  and .data.is_compilation == false
+' "$OUT/job-view.json" >/dev/null
+printf 'job view: recommendation=%s (classifier bypassed)\n' "$(jq -r '.data.base_recommendation' "$OUT/job-view.json")"
 
-job_view = data("job-view")
-assert job_view["job_mode"] is True, job_view
-assert job_view["base_recommendation"] == "offload", job_view
-assert job_view["is_compilation"] is False, "classification facts must be kept"
-print(f"job view: recommendation={job_view['base_recommendation']} (classifier bypassed)")
+jq -e '
+  .success == true
+  and .data.required.needs_tools == ["clang", "ld.lld"]
+' "$OUT/job-tools.json" >/dev/null
+printf 'required tools reached the preflight: %s\n' "$(jq -c '.data.required.needs_tools' "$OUT/job-tools.json")"
 
-tools = data("job-tools")
-assert tools["required"]["needs_tools"] == ["clang", "ld.lld"], tools["required"]
-print(f"required tools reached the preflight: {tools['required']['needs_tools']}")
-
-compiled = data("job-compile")
-assert compiled["is_compilation"] is True and compiled["family"] == "cargo_test", compiled
-assert compiled["base_recommendation"] == "offload", compiled
-print("a compilation passed to --job keeps its family visible")
-PY
+jq -e '
+  .success == true
+  and .data.is_compilation == true
+  and .data.family == "cargo_test"
+  and .data.base_recommendation == "offload"
+' "$OUT/job-compile.json" >/dev/null
+echo "a compilation passed to --job keeps its family visible"
 
 log "PASS: rch admit --job is wired to the job-mode preflight"

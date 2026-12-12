@@ -8479,12 +8479,12 @@ mod tests {
         // All three streams exceed a pipe's capacity. A writer awaited before
         // the output readers deadlocks: the child fills stdout before reading
         // input, then fills stderr before waiting for the input's closing EOF.
-        let mut command = tokio::process::Command::new("python3");
+        let mut command = tokio::process::Command::new("/bin/sh");
         command.args([
-            "-I",
-            "-S",
             "-c",
-            "import sys\nsys.stdout.write('O' * 262144)\nsys.stdout.flush()\nsys.stderr.write('E' * 262144)\nsys.stderr.flush()\ndata = sys.stdin.buffer.read()\nprint('INPUT:' + str(len(data)))\n",
+            "dd if=/dev/zero bs=4096 count=64 2>/dev/null | tr '\\0' 'O'\n\
+             dd if=/dev/zero bs=4096 count=64 2>/dev/null | tr '\\0' 'E' >&2\n\
+             printf 'INPUT:%s\\n' \"$(wc -c | tr -d '[:space:]')\"\n",
         ]);
         let input = "x".repeat(1024 * 1024);
         let mut budget = GC_OUTPUT_LIMIT;
