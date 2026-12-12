@@ -1,5 +1,9 @@
 //! ShutdownSequence - Graceful termination display for rchd daemon.
 //!
+//! NOTE (`bd-fuf8y`, 2026-12-11 reality check): currently unwired (`#![allow(dead_code)]`,
+//! zero production callers in `rchd`). Retained pending explicit wire-vs-retire /
+//! RULE 1 removal approval.
+//!
 //! This module provides beautiful, informative shutdown messaging including:
 //! - SIGTERM/SIGINT receipt acknowledgment
 //! - In-flight job status and drain progress

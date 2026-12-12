@@ -1,5 +1,9 @@
 //! Retry utilities for benchmark execution.
 //!
+//! NOTE (`bd-fuf8y`, 2026-12-11 reality check): used only by the currently
+//! unwired `benchmarks::network` module (zero production callers). Retained
+//! pending explicit wire-vs-retire / RULE 1 removal approval.
+//!
 //! Provides a generic retry policy with exponential backoff and jitter,
 //! and a helper to run benchmark phases with retryable errors.
 

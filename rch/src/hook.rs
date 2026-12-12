@@ -39,6 +39,8 @@ use rch_common::repo_updater_contract::{
     RepoUpdaterAuthContext, RepoUpdaterAuthMode, RepoUpdaterCredentialSource,
     RepoUpdaterOperatorOverride, RepoUpdaterTrustedHostIdentity, RepoUpdaterVerifiedHostIdentity,
 };
+#[cfg(all(feature = "rich-ui", unix))]
+use rch_common::ui::RchTheme;
 use rch_common::{
     BuildHeartbeatPhase, BuildHeartbeatRequest, Classification, ColorMode, CommandPriority,
     CommandTimingBreakdown, CompilationKind, ControlState, DependencyClosurePlan, HookInput,
@@ -54,7 +56,7 @@ use rch_common::{
     redaction::{redact_path, redact_secrets},
     ui::{
         ArtifactSummary, CelebrationSummary, CompilationProgress, CompletionCelebration, Icons,
-        OutputContext, RchTheme, TransferProgress,
+        OutputContext, TransferProgress,
     },
 };
 use rch_telemetry::protocol::{

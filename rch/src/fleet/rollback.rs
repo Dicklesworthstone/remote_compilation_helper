@@ -441,11 +441,11 @@ impl RollbackManager {
         Ok(results)
     }
 
-    /// Create a backup of a worker's current binary.
-    ///
-    /// This creates a local backup record. The actual remote backup creation
-    /// (copying the binary on the worker) is done by `backup_before_deploy`
-    /// in the executor module which uses SSH.
+    /// Retired stub (`bd-fuf8y`): returns `binary_hash: "unknown"` and has zero
+    /// production callers. Live deployments record verified SHA-256 hashes via
+    /// [`Self::create_backup_entry`] from `executor.rs`. Kept `#[cfg(test)]` only
+    /// for existing unit-test coverage.
+    #[cfg(test)]
     pub async fn create_backup(
         &self,
         worker: &WorkerConfig,

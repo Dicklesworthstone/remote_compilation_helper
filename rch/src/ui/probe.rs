@@ -21,7 +21,9 @@ use rich_rust::prelude::*;
 #[cfg(all(feature = "rich-ui", unix))]
 use rich_rust::renderables::{Column, Row, Table};
 
-use rch_common::ui::{Icons, OutputContext, RchTheme};
+#[cfg(all(feature = "rich-ui", unix))]
+use rch_common::ui::RchTheme;
+use rch_common::ui::{Icons, OutputContext};
 
 /// Latency threshold for "excellent" (green) - under 50ms.
 const LATENCY_EXCELLENT_MS: u64 = 50;
@@ -306,6 +308,7 @@ impl<'a> ProbeResultTable<'a> {
     }
 
     /// Format boolean status with icon.
+    #[cfg(all(feature = "rich-ui", unix))]
     fn format_bool_status(&self, value: bool) -> String {
         if value {
             Icons::check(self.context).to_string()

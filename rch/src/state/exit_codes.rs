@@ -1,8 +1,14 @@
-//! Exit codes for RCH CLI commands.
+//! RETIRED / UNWIRED (`bd-fuf8y`) — DO NOT WIRE INTO PRODUCTION CLI PATHS.
 //!
-//! These follow sysexits.h conventions where applicable, with RCH-specific
-//! codes in the 100-127 range for clear differentiation.
-
+//! This legacy exit-code table has zero production callers and its constants
+//! `101` (`DAEMON_DOWN`), `102` (`NO_WORKERS`), and `103` (`ALREADY_CURRENT`)
+//! directly collide with the live hook/exec exit-code contract in
+//! `rch/src/hook.rs` (`EXIT_TEST_FAILURES = 101`,
+//! `EXIT_ARTIFACT_TRANSFER_FAILED = 102`, `EXIT_REMOTE_REQUIRED_REFUSED = 103`).
+//! It is quarantined behind `#[cfg(test)]` in `rch/src/state/mod.rs` pending
+//! explicit RULE 1 removal approval.
+//!
+//! Original legacy notes:
 //! Exit codes following sysexits.h conventions where applicable.
 //!
 //! Standard codes (0-63):
