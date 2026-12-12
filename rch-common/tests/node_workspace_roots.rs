@@ -255,11 +255,12 @@ fn linked_or_special_workspace_authority_is_refused_without_blocking() {
     let fifo = project(r#"["packages/*"]"#);
     std::fs::write(fifo.path().join("pnpm-lock.yaml"), b"root").unwrap();
     member(fifo.path(), "packages/app", r#"{"name":"app"}"#);
-    rustix::fs::mkfifoat(
-        rustix::fs::CWD,
-        fifo.path().join("pnpm-workspace.yaml"),
-        rustix::fs::Mode::RUSR,
-    )
-    .unwrap();
+    // rustix has no mkfifoat on Apple targets.
+    let made = std::process::Command::new("mkfifo")
+        .args(["-m", "400"])
+        .arg(fifo.path().join("pnpm-workspace.yaml"))
+        .status()
+        .unwrap();
+    assert!(made.success());
     assert!(resolve_preparation_root(&fifo.path().join("packages/app"), None).is_err());
 }

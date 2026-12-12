@@ -931,9 +931,37 @@ mod tests {
         }
     }
 
+    /// The budget also covers `CARGO_TARGET_DIR`. Inherited from an outer
+    /// `cargo test`, that is the directory every other test is writing to, so
+    /// their output would be charged here. Returns whether the caller may run:
+    /// if the variable is set, runs `test` in a child without it instead.
+    #[cfg(target_os = "linux")]
+    fn owns_every_budgeted_directory(test: &str) -> bool {
+        if std::env::var_os("CARGO_TARGET_DIR").is_none() {
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .env_remove("CARGO_TARGET_DIR")
+            .output()
+            .unwrap();
+        let report = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && report.contains("test result: ok. 1 passed"),
+            "{report}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn disk_budget_small_workload_preserves_success_and_compiler_failure() {
+        if !owns_every_budgeted_directory(
+            "executor::tests::disk_budget_small_workload_preserves_success_and_compiler_failure",
+        ) {
+            return;
+        }
         let directory = tempfile::tempdir().unwrap();
         let budget = Some(rch_common::BuildDiskBudget {
             max_growth_bytes: 8 << 20,
@@ -985,6 +1013,11 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn disk_budget_workspace_output_growth_stops_and_preserves_artifacts() {
+        if !owns_every_budgeted_directory(
+            "executor::tests::disk_budget_workspace_output_growth_stops_and_preserves_artifacts",
+        ) {
+            return;
+        }
         let directory = tempfile::tempdir().unwrap();
         let error = tokio::time::timeout(
             std::time::Duration::from_secs(10),
