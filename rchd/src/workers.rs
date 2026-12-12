@@ -2425,23 +2425,27 @@ impl WorkerState {
 
     /// Record that a build completion or disk invalidation requires a fresh
     /// post-event capability/disk-capacity observation (bd-yeb9u).
+    ///
+    /// Uses `SeqCst` to pair with `DiskRefreshRunnerGuard::release_or_reacquire`
+    /// (Dekker store-load synchronization so no wakeup can be lost between
+    /// setting `pending` and checking `runner_active`).
     pub(crate) fn request_disk_capacity_refresh(&self) {
-        self.disk_refresh_pending.store(true, Ordering::Release);
+        self.disk_refresh_pending.store(true, Ordering::SeqCst);
     }
 
     /// Atomically consume a pending disk-capacity refresh request.
     pub(crate) fn take_disk_capacity_refresh_pending(&self) -> bool {
-        self.disk_refresh_pending.swap(false, Ordering::AcqRel)
+        self.disk_refresh_pending.swap(false, Ordering::SeqCst)
     }
 
     /// Clear any pending disk-capacity refresh (e.g. when disabled/bypassed).
     pub(crate) fn clear_disk_capacity_refresh_pending(&self) {
-        self.disk_refresh_pending.store(false, Ordering::Release);
+        self.disk_refresh_pending.store(false, Ordering::SeqCst);
     }
 
     /// Whether a background disk-capacity refresh is still pending.
     pub(crate) fn disk_capacity_refresh_pending(&self) -> bool {
-        self.disk_refresh_pending.load(Ordering::Acquire)
+        self.disk_refresh_pending.load(Ordering::SeqCst)
     }
 
     /// Claim the single-flight background disk-capacity refresh runner for this
@@ -2451,7 +2455,7 @@ impl WorkerState {
         self: &Arc<Self>,
     ) -> Option<DiskRefreshRunnerGuard> {
         self.disk_refresh_runner_active
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .ok()
             .map(|_| DiskRefreshRunnerGuard {
                 worker: Arc::clone(self),
@@ -2461,7 +2465,7 @@ impl WorkerState {
 
     #[cfg(test)]
     pub(crate) fn disk_refresh_runner_active(&self) -> bool {
-        self.disk_refresh_runner_active.load(Ordering::Acquire)
+        self.disk_refresh_runner_active.load(Ordering::SeqCst)
     }
 }
 
@@ -2482,12 +2486,12 @@ impl DiskRefreshRunnerGuard {
         self.active = false;
         self.worker
             .disk_refresh_runner_active
-            .store(false, Ordering::Release);
+            .store(false, Ordering::SeqCst);
         if self.worker.disk_capacity_refresh_pending()
             && self
                 .worker
                 .disk_refresh_runner_active
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
         {
             self.active = true;
@@ -2502,7 +2506,7 @@ impl Drop for DiskRefreshRunnerGuard {
         if self.active {
             self.worker
                 .disk_refresh_runner_active
-                .store(false, Ordering::Release);
+                .store(false, Ordering::SeqCst);
         }
     }
 }
