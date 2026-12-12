@@ -3092,6 +3092,7 @@ async fn clean_overlay_nested_pins_invalidate_warm_archives_and_cargo_artifacts(
             )
             .unwrap();
             let transport = root.join(".rch-clean-overlay-base.tar");
+            let worker_bin = rch_common::testing::worker_binary();
             let cache = |operation: &str| {
                 let output = std::process::Command::new("/bin/sh")
                     .args([
@@ -3101,12 +3102,10 @@ async fn clean_overlay_nested_pins_invalidate_warm_archives_and_cargo_artifacts(
                         "/usr/bin/timeout",
                         "--kill-after=5",
                         "120",
-                        "/usr/bin/python3",
-                        "-I",
-                        "-c",
-                        include_str!("../transfer/git_archive_cache.py"),
-                        operation,
                     ])
+                    .arg(&worker_bin)
+                    .arg("git-archive-cache")
+                    .arg(operation)
                     .arg(&root)
                     .arg(&pool)
                     .arg(&slot)
@@ -10051,6 +10050,7 @@ fn disk_budget_failures_preserve_owner_peak_and_never_replay_started_work() {
                 peak_output_bytes: Some(101 * rch_common::BuildDiskBudget::GIB),
                 required_growth_bytes: None,
                 detail: "guard stopped before ENOSPC".into(),
+                exit_code: None,
             };
             let error = anyhow::Error::new(failure.clone());
             assert_eq!(
@@ -10125,6 +10125,7 @@ fn disk_budget_failures_preserve_owner_peak_and_never_replay_started_work() {
         peak_output_bytes: Some(1),
         required_growth_bytes: None,
         detail: "unexpected non-zero growth before launch".into(),
+        exit_code: None,
     };
     assert!(!mutating_refusal.is_prelaunch_admission_refusal());
     assert_eq!(
@@ -10132,6 +10133,94 @@ fn disk_budget_failures_preserve_owner_peak_and_never_replay_started_work() {
         RemotePipelineFailurePolicy::FailClosedNoLocalFallback,
         "non-zero disk growth must never silently retry"
     );
+}
+
+#[test]
+fn remote_build_cancelled_reports_cancelled_without_e330_worker_fault_or_lease_contradiction() {
+    let worker = WorkerId::new("vmi1156319");
+    for exit_code in [120, 137] {
+        let cancelled = crate::transfer::RemoteBuildCancelled {
+            worker_id: worker.as_str().into(),
+            started: true,
+            exit_code,
+            detail: "cancelled by remote disk guardian".into(),
+        };
+        let error = anyhow::Error::new(cancelled);
+        assert_eq!(
+            classify_remote_pipeline_failure(&error),
+            RemotePipelineFailurePolicy::FailClosedNoLocalFallback,
+            "cancelled builds must never retry or fall back locally"
+        );
+        assert_eq!(remote_failure_exit_code(&error), exit_code);
+        let summary = remote_pipeline_failure_summary(&worker, &error);
+        assert!(summary.contains("cancelled"), "{summary}");
+        assert!(!summary.contains("RCH-E330"), "{summary}");
+        assert!(!summary.contains("disk_budget_exceeded"), "{summary}");
+        assert_eq!(
+            remote_release_faults(&Err(error), &worker),
+            daemon_ipc::ReleaseFaults::default(),
+            "user cancellation must not mark a healthy worker faulty or disk-full"
+        );
+    }
+
+    // Durable lease consistency: both a cancelled build exiting 120 and a
+    // started missing-receipt disk refusal exiting 120 must record the exact
+    // observed exit code matching recovery.returned so acknowledge_terminal()
+    // succeeds without a contradiction error (bd-9upyh).
+    let cases: [(&str, anyhow::Error, i32); 2] = [
+        (
+            "cancelled",
+            anyhow::Error::new(crate::transfer::RemoteBuildCancelled {
+                worker_id: worker.as_str().into(),
+                started: true,
+                exit_code: 120,
+                detail: "cancelled by remote disk guardian".into(),
+            }),
+            120,
+        ),
+        (
+            "missing_receipt_e330",
+            anyhow::Error::new(crate::transfer::RemoteBuildDiskBudgetExceeded {
+                worker_id: worker.as_str().into(),
+                roots: vec!["/data/projects/demo".into()],
+                reason: "monitor_unavailable".into(),
+                free_bytes: 0,
+                growth_bytes: 0,
+                max_growth_bytes: 10 * rch_common::BuildDiskBudget::GIB,
+                min_free_bytes: 8 * rch_common::BuildDiskBudget::GIB,
+                started: true,
+                peak_output_bytes: None,
+                required_growth_bytes: None,
+                detail: "disk supervisor did not publish a complete receipt; execution cannot be replayed"
+                    .into(),
+                exit_code: Some(120),
+            }),
+            120,
+        ),
+    ];
+    for (label, error, expected_exit) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = DurableLeaseWriter::create_in(dir.path(), "cargo build", false, true).unwrap();
+        writer.admit(42, &worker).unwrap();
+        writer
+            .set_recovery(serde_json::json!({
+                "retired": true,
+                "returned": expected_exit,
+                "wrapper_id": writer.wrapper_id(),
+                "build_id": 42,
+                "worker": {"id": worker.as_str()},
+            }))
+            .unwrap();
+        let recorded_exit = remote_failure_exit_code(&error);
+        assert_eq!(recorded_exit, expected_exit, "{label}");
+        writer.record_exit(recorded_exit).unwrap();
+        writer
+            .acknowledge_terminal()
+            .unwrap_or_else(|err| panic!("{label}: terminal lease acknowledgement failed: {err}"));
+        let snapshot = writer.snapshot();
+        assert!(snapshot.terminal_acknowledged, "{label}");
+        assert_eq!(snapshot.exit_code, Some(expected_exit), "{label}");
+    }
 }
 
 #[cfg(unix)]
@@ -10323,6 +10412,7 @@ async fn prelaunch_disk_admission_refusal_relocates_to_highest_disk_worker_and_q
             peak_output_bytes: Some(0),
             required_growth_bytes: None,
             detail: "free space cannot cover active build reservations and protected floor".into(),
+            exit_code: None,
         };
         assert!(failure.is_prelaunch_admission_refusal());
         assert_eq!(
@@ -10785,6 +10875,7 @@ fn changed_pool_requires_one_owner_confirmed_cold_readmission_before_launch() {
         peak_output_bytes: Some(81 * gib),
         required_growth_bytes: Some(105 * gib),
         detail: "pool changed before launch".into(),
+        exit_code: None,
     };
     let error = anyhow::Error::new(refusal.clone());
     assert_eq!(cold_disk_retry_gib(&error, &worker, true, false), Some(105));

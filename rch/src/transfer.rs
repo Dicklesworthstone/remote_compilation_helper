@@ -1474,6 +1474,11 @@ pub(crate) struct RemoteBuildDiskBudgetExceeded {
     pub worker_id: String,
     #[serde(skip)]
     pub roots: Vec<String>,
+    /// Observed remote command exit status (`120`, `125`, or `137`) when
+    /// reported from an actual execution attempt, so durable lease exit
+    /// recording matches `recovery.returned` instead of guessing (bd-9upyh).
+    #[serde(skip)]
+    pub exit_code: Option<i32>,
 }
 
 impl RemoteBuildDiskBudgetExceeded {
@@ -1482,6 +1487,46 @@ impl RemoteBuildDiskBudgetExceeded {
     pub(crate) fn is_prelaunch_admission_refusal(&self) -> bool {
         !self.started && self.growth_bytes == 0 && self.reason == "admission"
     }
+
+    /// Whether this failure is the synthetic `with_disk_receipt_replay`
+    /// fallback emitted when the supervisor died before publishing a receipt
+    /// (such as when the guardian killed the group after a cancellation signal).
+    pub(crate) fn is_missing_receipt_fallback(&self) -> bool {
+        self.reason == "monitor_unavailable"
+            && self.free_bytes == 0
+            && self.growth_bytes == 0
+            && self
+                .detail
+                .contains("disk supervisor did not publish a complete receipt")
+    }
+
+    /// Whether the inner disk supervisor itself reported stopping due to a
+    /// cancellation signal (`SIGHUP`/`SIGINT`/`SIGTERM`).
+    pub(crate) fn is_supervisor_signal_cancellation(&self) -> bool {
+        self.reason == "interrupted" && self.detail.starts_with("supervisor received signal ")
+    }
+}
+
+/// Attempt-bound diagnostic line emitted by `rch-wkr disk-supervise`'s
+/// guardian (`{prefix}_DISK_GUARDIAN:{...}`) right before it tears down the
+/// remote build process group.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub(crate) struct DiskGuardianEvent {
+    pub reason: String,
+    pub started: bool,
+}
+
+/// Attempt-bound remote cancellation confirmed by the disk supervisor or its
+/// guardian. Like a started disk refusal, a cancelled execution must never be
+/// replayed locally or on another worker, but it is reported as a cancellation
+/// rather than an `RCH-E330` disk budget failure or a worker fault (bd-9upyh).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("remote build cancelled on {worker_id}: {detail}")]
+pub(crate) struct RemoteBuildCancelled {
+    pub worker_id: String,
+    pub started: bool,
+    pub exit_code: i32,
+    pub detail: String,
 }
 
 /// Attempt-bound worker admission refusal. The payload has not started, but
@@ -7078,6 +7123,64 @@ exit \"$__rch_disk_status\"; }}"
         Some(failure)
     }
 
+    /// Parse an attempt-bound `_DISK_GUARDIAN:` diagnostic emitted by
+    /// `rch-wkr disk-supervise`'s guardian right before group teardown.
+    pub(crate) fn parse_disk_guardian_marker(&self, line: &str) -> Option<DiskGuardianEvent> {
+        self.disk_budget?;
+        if line.len() > 8192 {
+            return None;
+        }
+        let body = line.strip_suffix('\n')?.trim_end_matches('\r');
+        let prefix = format!("{}_DISK_GUARDIAN:", self.deadline_marker);
+        let event: DiskGuardianEvent = serde_json::from_str(body.strip_prefix(&prefix)?).ok()?;
+        matches!(
+            event.reason.as_str(),
+            "cancelled" | "parent_lost" | "heartbeat_timeout" | "supervisor_exit_unconfirmed"
+        )
+        .then_some(event)
+    }
+
+    /// Distinguish a build stopped by its own cancellation from a disk budget
+    /// refusal (`RCH-E330`). Real disk refusals (`growth`, `free_floor`,
+    /// `admission`, `cold_required`) and missing receipts without a
+    /// cancellation never match here and keep `RCH-E330` (bd-9upyh).
+    pub(crate) fn classify_disk_cancellation(
+        &self,
+        worker_id: &str,
+        exit_code: i32,
+        guardian: Option<&DiskGuardianEvent>,
+        disk_failure: Option<&RemoteBuildDiskBudgetExceeded>,
+    ) -> Option<RemoteBuildCancelled> {
+        self.disk_budget?;
+        if let Some(event) = guardian
+            && event.reason == "cancelled"
+            && matches!(exit_code, 120 | 129 | 130 | 137 | 143)
+            && disk_failure.is_none_or(|failure| {
+                failure.is_missing_receipt_fallback() || failure.is_supervisor_signal_cancellation()
+            })
+        {
+            return Some(RemoteBuildCancelled {
+                worker_id: worker_id.to_owned(),
+                started: event.started || disk_failure.is_some_and(|failure| failure.started),
+                exit_code,
+                detail: "cancelled by remote disk guardian".to_owned(),
+            });
+        }
+        if let Some(failure) = disk_failure
+            && failure.is_supervisor_signal_cancellation()
+            && ((failure.started && matches!(exit_code, 120 | 137))
+                || (!failure.started && matches!(exit_code, 120 | 125)))
+        {
+            return Some(RemoteBuildCancelled {
+                worker_id: worker_id.to_owned(),
+                started: failure.started,
+                exit_code,
+                detail: failure.detail.clone(),
+            });
+        }
+        None
+    }
+
     fn parse_complete_disk_usage(&self, line: &str) -> Option<RemoteBuildDiskUsage> {
         let budget = self.disk_budget?;
         if line.len() > 8192 {
@@ -7161,15 +7264,39 @@ exit \"$__rch_disk_status\"; }}"
                 return Err(RemoteExecutionUnconfirmed.into());
             }
         }
-        for line in result.stderr.split_inclusive('\n').rev() {
-            if let Some(failure) = self.parse_disk_budget_marker(line) {
-                if (!failure.started && matches!(result.exit_code, 120 | 125))
-                    || (failure.started && matches!(result.exit_code, 120 | 137))
-                {
-                    return Err(failure.into());
-                }
+        let disk_guardian = result
+            .stderr
+            .split_inclusive('\n')
+            .rev()
+            .find_map(|line| self.parse_disk_guardian_marker(line));
+        let disk_failure = result
+            .stderr
+            .split_inclusive('\n')
+            .rev()
+            .find_map(|line| self.parse_disk_budget_marker(line));
+        if let Some(cancelled) = self.classify_disk_cancellation(
+            "",
+            result.exit_code,
+            disk_guardian.as_ref(),
+            disk_failure.as_ref(),
+        ) {
+            if result
+                .stderr
+                .split_inclusive('\n')
+                .any(|line| self.parse_complete_disk_usage(line).is_some())
+            {
                 return Err(RemoteExecutionUnconfirmed.into());
             }
+            return Err(cancelled.into());
+        }
+        if let Some(mut failure) = disk_failure {
+            if (!failure.started && matches!(result.exit_code, 120 | 125))
+                || (failure.started && matches!(result.exit_code, 120 | 137))
+            {
+                failure.exit_code = Some(result.exit_code);
+                return Err(failure.into());
+            }
+            return Err(RemoteExecutionUnconfirmed.into());
         }
         let mut complete_usage = false;
         for line in result.stderr.split_inclusive('\n') {
@@ -12637,24 +12764,21 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn source_rpc_upload_drains_both_streams_before_waiting_for_input() {
-        let mut command = Command::new("python3");
-        command.args([
-            "-I",
-            "-S",
-            "-c",
-            r#"import sys
-sys.stdout.buffer.write(b'o' * (128 * 1024))
-sys.stdout.buffer.flush()
-sys.stderr.buffer.write(b'e' * (128 * 1024))
-sys.stderr.buffer.flush()
-payload = sys.stdin.buffer.read()
-if payload != b'p' * (256 * 1024):
-    raise SystemExit(91)
-sys.stdout.buffer.write(b'complete')
-"#,
-        ]);
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let program = vec![b'p'; 256 * 1024];
+        let expected_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(expected_file.path(), &program).unwrap();
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                "dd if=/dev/zero bs=4096 count=32 2>/dev/null | tr '\\0' 'o'\n\
+                 dd if=/dev/zero bs=4096 count=32 2>/dev/null | tr '\\0' 'e' >&2\n\
+                 cmp -s - \"$1\" || exit 91\n\
+                 printf complete\n",
+                "sh",
+            ])
+            .arg(expected_file.path());
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let output = run_source_content_rsync_capture(
             command,
             "finite source RPC upload",
@@ -13125,24 +13249,17 @@ cat "$root/$kind.receipt"
 
         let directory = tempfile::tempdir().unwrap().keep();
         let ready = directory.join("processes.json");
-        let mut command = tokio::process::Command::new("python3");
+        let mut command = tokio::process::Command::new("/bin/sh");
         command
-            .arg("-c")
-            .arg(
-                r#"import json, os, signal, sys
-descendant = os.fork()
-signal.alarm(120)
-if descendant == 0:
-    while True:
-        signal.pause()
-pending = sys.argv[1] + '.pending'
-with open(pending, 'x') as output:
-    json.dump([os.getpid(), descendant], output)
-os.rename(pending, sys.argv[1])
-while True:
-    signal.pause()
-"#,
-            )
+            .args([
+                "-c",
+                "sleep 120 &\n\
+                 desc=$!\n\
+                 printf '[%s,%s]' \"$$\" \"$desc\" > \"$1.pending\"\n\
+                 mv \"$1.pending\" \"$1\"\n\
+                 exec sleep 120\n",
+                "sh",
+            ])
             .arg(&ready);
         let deadline = TokioInstant::now() + Duration::from_secs(60);
         let mut capture = Box::pin(receipt_probe_before(
@@ -13221,22 +13338,34 @@ while True:
             let peer = directory.join("ssh");
             std::fs::write(
                 &peer,
-                r#"#!/usr/bin/env python3
-import os, sys
-sys.stdin.buffer.read()
-mode = os.environ['RCH_TEST_BOUNDED_STREAM_MODE']
-if mode == 'stdout-overflow':
-    sys.stdout.buffer.write(b'x' * (10 * 1024 * 1024 + 1))
-elif mode == 'stderr-overflow':
-    sys.stderr.buffer.write(b'x' * (10 * 1024 * 1024 + 1))
-elif mode == 'invalid-utf8':
-    sys.stdout.buffer.write(b'valid prefix\ninvalid byte: \xff\n')
-else:
-    line = b'x' * (1024 * 1024 - 1) + b'\n'
-    for stream in [sys.stdout.buffer, sys.stderr.buffer]:
-        for _ in range(11):
-            stream.write(line)
-        stream.write(b'RCH_LATE_CONTROL_RECEIPT\n')
+                r#"#!/bin/sh
+set -eu
+cat >/dev/null
+case "$RCH_TEST_BOUNDED_STREAM_MODE" in
+  stdout-overflow)
+    dd if=/dev/zero bs=1048576 count=10 2>/dev/null | tr '\0' 'x'
+    printf x
+    ;;
+  stderr-overflow)
+    { dd if=/dev/zero bs=1048576 count=10 2>/dev/null | tr '\0' 'x'; printf x; } >&2
+    ;;
+  invalid-utf8)
+    printf 'valid prefix\ninvalid byte: \377\n'
+    ;;
+  *)
+    line_file=$(mktemp)
+    trap 'rm -f "$line_file"' EXIT
+    {
+      dd if=/dev/zero bs=1024 count=1023 2>/dev/null | tr '\0' 'x'
+      dd if=/dev/zero bs=1023 count=1 2>/dev/null | tr '\0' 'x'
+      printf '\n'
+    } > "$line_file"
+    for _i in 1 2 3 4 5 6 7 8 9 10 11; do cat "$line_file"; done
+    printf 'RCH_LATE_CONTROL_RECEIPT\n'
+    for _i in 1 2 3 4 5 6 7 8 9 10 11; do cat "$line_file" >&2; done
+    printf 'RCH_LATE_CONTROL_RECEIPT\n' >&2
+    ;;
+esac
 "#,
             )
             .unwrap();
@@ -16114,6 +16243,169 @@ Number of files transferred: 42
         assert!(
             pipeline
                 .ensure_remote_disk_budget(&incomplete)
+                .unwrap_err()
+                .is::<RemoteExecutionUnconfirmed>()
+        );
+    }
+
+    #[test]
+    fn disk_guardian_cancellation_replaces_missing_receipt_without_masking_disk_failures() {
+        let pipeline = disk_budget_test_pipeline(Path::new("/tmp/disk-cancel-test"), Some(7), 20);
+        let other = disk_budget_test_pipeline(Path::new("/tmp/disk-cancel-test"), Some(7), 20);
+        let fallback = format!(
+            "{}\n",
+            pipeline.disk_failure_line(
+                "disk supervisor did not publish a complete receipt; execution cannot be replayed",
+                true,
+            )
+        );
+        let guardian = |p: &TransferPipeline, reason: &str, started: bool| {
+            format!(
+                "{}_DISK_GUARDIAN:{{\"reason\":\"{reason}\",\"started\":{started},\"heartbeat_age_seconds\":0.12}}\n",
+                p.deadline_marker
+            )
+        };
+
+        // 1. Exact bd-9upyh sequence: guardian emits cancelled, outer shell
+        // emits the missing-receipt fallback and exits 120. Must classify as
+        // RemoteBuildCancelled (never RCH-E330).
+        let cancelled = CommandResult {
+            exit_code: 120,
+            stderr: format!("{}{}", guardian(&pipeline, "cancelled", true), fallback),
+            stdout: String::new(),
+            duration_ms: 0,
+        };
+        let err = pipeline.ensure_remote_disk_budget(&cancelled).unwrap_err();
+        let typed = err
+            .downcast_ref::<RemoteBuildCancelled>()
+            .expect("cancelled guardian + fallback must classify as RemoteBuildCancelled");
+        assert!(typed.started);
+        assert_eq!(typed.exit_code, 120);
+        assert!(!err.is::<RemoteBuildDiskBudgetExceeded>());
+
+        // 2. Inner supervisor caught cancellation signal directly before the
+        // guardian's poll loop woke up -> DISK_BUDGET reason=interrupted with
+        // "supervisor received signal 15" and exit 137.
+        let supervisor_sig = CommandResult {
+            exit_code: 137,
+            stderr: format!(
+                "{}_DISK_BUDGET:{{\"reason\":\"interrupted\",\"free_bytes\":0,\"growth_bytes\":0,\"max_growth_bytes\":{},\"min_free_bytes\":{},\"started\":true,\"detail\":\"supervisor received signal 15\"}}\n",
+                pipeline.deadline_marker,
+                8u64 << 20,
+                1u64 << 20,
+            ),
+            stdout: String::new(),
+            duration_ms: 0,
+        };
+        let err = pipeline
+            .ensure_remote_disk_budget(&supervisor_sig)
+            .unwrap_err();
+        let typed = err
+            .downcast_ref::<RemoteBuildCancelled>()
+            .expect("inner supervisor signal must classify as RemoteBuildCancelled");
+        assert!(typed.started);
+        assert_eq!(typed.exit_code, 137);
+        assert!(typed.detail.contains("supervisor received signal 15"));
+
+        // 3. Missing receipt WITHOUT cancellation keeps today's E330 refusal,
+        // and records the exact exit code (120) so lease ack never contradicts.
+        let uncancelled_missing = CommandResult {
+            exit_code: 120,
+            stderr: fallback.clone(),
+            stdout: String::new(),
+            duration_ms: 0,
+        };
+        let err = pipeline
+            .ensure_remote_disk_budget(&uncancelled_missing)
+            .unwrap_err();
+        let disk = err
+            .downcast_ref::<RemoteBuildDiskBudgetExceeded>()
+            .expect("missing receipt without cancellation must stay E330");
+        assert_eq!(disk.reason, "monitor_unavailable");
+        assert!(disk.started);
+        assert_eq!(disk.exit_code, Some(120));
+
+        // 4. Non-cancellation guardian reasons and wrong-nonce guardian lines
+        // must never suppress E330.
+        for bad_guardian in [
+            guardian(&pipeline, "heartbeat_timeout", true),
+            guardian(&pipeline, "parent_lost", true),
+            guardian(&pipeline, "supervisor_exit_unconfirmed", true),
+            guardian(&other, "cancelled", true),
+        ] {
+            let result = CommandResult {
+                exit_code: 120,
+                stderr: format!("{bad_guardian}{fallback}"),
+                stdout: String::new(),
+                duration_ms: 0,
+            };
+            let err = pipeline.ensure_remote_disk_budget(&result).unwrap_err();
+            assert!(
+                err.is::<RemoteBuildDiskBudgetExceeded>(),
+                "must keep E330 for {bad_guardian}"
+            );
+        }
+
+        // 5. A real disk growth/free_floor refusal must NEVER be masked by a
+        // guardian cancelled line.
+        for reason in ["growth", "free_floor"] {
+            let real_disk = CommandResult {
+                exit_code: 137,
+                stderr: format!(
+                    "{}{}_DISK_BUDGET:{{\"reason\":\"{reason}\",\"free_bytes\":1024,\"growth_bytes\":{},\"max_growth_bytes\":{},\"min_free_bytes\":{},\"started\":true,\"detail\":\"disk budget exceeded\"}}\n",
+                    guardian(&pipeline, "cancelled", true),
+                    pipeline.deadline_marker,
+                    9u64 << 20,
+                    8u64 << 20,
+                    1u64 << 20,
+                ),
+                stdout: String::new(),
+                duration_ms: 0,
+            };
+            let err = pipeline.ensure_remote_disk_budget(&real_disk).unwrap_err();
+            let disk = err
+                .downcast_ref::<RemoteBuildDiskBudgetExceeded>()
+                .expect("real disk refusal must never be masked as cancelled");
+            assert_eq!(disk.reason, reason);
+            assert_eq!(disk.exit_code, Some(137));
+        }
+
+        // 6. Non-signal `interrupted` detail (e.g. leader disappeared) stays E330.
+        let leader_gone = CommandResult {
+            exit_code: 137,
+            stderr: format!(
+                "{}_DISK_BUDGET:{{\"reason\":\"interrupted\",\"free_bytes\":0,\"growth_bytes\":0,\"max_growth_bytes\":{},\"min_free_bytes\":{},\"started\":true,\"detail\":\"build group leader disappeared\"}}\n",
+                pipeline.deadline_marker,
+                8u64 << 20,
+                1u64 << 20,
+            ),
+            stdout: String::new(),
+            duration_ms: 0,
+        };
+        assert!(
+            pipeline
+                .ensure_remote_disk_budget(&leader_gone)
+                .unwrap_err()
+                .is::<RemoteBuildDiskBudgetExceeded>()
+        );
+
+        // 7. Contradictory guardian cancellation + complete DISK_USAGE fails
+        // closed as unconfirmed execution rather than reporting cancelled.
+        let contradictory = CommandResult {
+            exit_code: 120,
+            stderr: format!(
+                "{}{}_DISK_USAGE:{{\"peak_growth_bytes\":0,\"peak_output_bytes\":1024,\"max_growth_bytes\":{},\"min_free_bytes\":{},\"complete\":true,\"exit_code\":120}}\n",
+                guardian(&pipeline, "cancelled", true),
+                pipeline.deadline_marker,
+                8u64 << 20,
+                1u64 << 20,
+            ),
+            stdout: String::new(),
+            duration_ms: 0,
+        };
+        assert!(
+            pipeline
+                .ensure_remote_disk_budget(&contradictory)
                 .unwrap_err()
                 .is::<RemoteExecutionUnconfirmed>()
         );

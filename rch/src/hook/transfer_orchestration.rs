@@ -287,6 +287,18 @@ pub(super) fn capture_disk_budget_diagnostic(
     Some(failure)
 }
 
+fn capture_disk_guardian_diagnostic(
+    pipeline: &TransferPipeline,
+    line: &str,
+    state: &mut CompileUiState,
+    capture: &mut String,
+    emit: impl FnMut(&str),
+) -> Option<crate::transfer::DiskGuardianEvent> {
+    let event = pipeline.parse_disk_guardian_marker(line)?;
+    state.capture_stderr(line, capture, true, emit);
+    Some(event)
+}
+
 fn capture_cpu_budget_diagnostic(
     pipeline: &TransferPipeline,
     line: &str,
@@ -1301,6 +1313,7 @@ fn require_guarded_warm_source_mode(
             required_growth_bytes: Some(policy.cold_growth_bytes),
             detail: "this source preparation mode requires a cold reservation before uploading"
                 .to_owned(),
+            exit_code: None,
         })
         .context(ColdDiskPreparationRequired),
     )
@@ -3572,6 +3585,7 @@ async fn execute_remote_compilation_inner(
     let stderr_capture_cell = Rc::new(RefCell::new(String::new()));
     let deadline_triggered = Rc::new(Cell::new(false));
     let disk_failure = Rc::new(RefCell::new(None));
+    let disk_guardian = Rc::new(RefCell::new(None));
     let cpu_failure = Rc::new(RefCell::new(None));
     let cpu_failure_conflict = Rc::new(Cell::new(false));
     let disk_usage = Rc::new(RefCell::new(DiskUsageCapture::default()));
@@ -3630,6 +3644,7 @@ async fn execute_remote_compilation_inner(
     let stderr_capture_stderr = Rc::clone(&stderr_capture_cell);
     let deadline_triggered_stderr = Rc::clone(&deadline_triggered);
     let disk_failure_stderr = Rc::clone(&disk_failure);
+    let disk_guardian_stderr = Rc::clone(&disk_guardian);
     let cpu_failure_stderr = Rc::clone(&cpu_failure);
     let cpu_failure_conflict_stderr = Rc::clone(&cpu_failure_conflict);
     let disk_usage_stderr = Rc::clone(&disk_usage);
@@ -3729,6 +3744,16 @@ async fn execute_remote_compilation_inner(
                 *captured = Some(failure);
                 return;
             }
+            if let Some(event) = capture_disk_guardian_diagnostic(
+                &deadline_pipeline,
+                line,
+                &mut ui_state_stderr.borrow_mut(),
+                &mut stderr_capture_stderr.borrow_mut(),
+                |line| eprint!("{line}"),
+            ) {
+                *disk_guardian_stderr.borrow_mut() = Some(event);
+                return;
+            }
             if let Some(failure) = capture_disk_budget_diagnostic(
                 &deadline_pipeline,
                 line,
@@ -3799,6 +3824,7 @@ async fn execute_remote_compilation_inner(
     }
 
     let mut captured_disk_failure = disk_failure.borrow_mut().take();
+    let mut captured_disk_guardian = disk_guardian.borrow_mut().take();
     let mut captured_cpu_failure = cpu_failure.borrow_mut().take();
     // Mock transport never runs the remote disk supervisor, so it has neither
     // a receipt to read nor usage to certify (as in `execute_remote`).
@@ -3818,6 +3844,9 @@ async fn execute_remote_compilation_inner(
             for line in receipt.split_inclusive('\n') {
                 if pipeline.is_deadline_marker(line) {
                     deadline_triggered.set(true);
+                }
+                if let Some(event) = pipeline.parse_disk_guardian_marker(line) {
+                    captured_disk_guardian = Some(event);
                 }
                 if let Some(failure) = pipeline.parse_disk_budget_marker(line) {
                     captured_disk_failure = Some(failure);
@@ -3866,6 +3895,30 @@ async fn execute_remote_compilation_inner(
         }
         return Err(failure.into());
     }
+    if let Some(cancelled) = pipeline.classify_disk_cancellation(
+        worker.id.as_str(),
+        result.exit_code,
+        captured_disk_guardian.as_ref(),
+        captured_disk_failure.as_ref(),
+    ) {
+        confirm_source_pair_execution(source_pair_lock.as_mut(), result.exit_code)?;
+        anyhow::ensure!(
+            disk_usage.borrow().is_missing(),
+            crate::transfer::RemoteExecutionUnconfirmed
+        );
+        if let Some(session) = recovery_session.as_mut() {
+            session
+                .returned(result.exit_code)
+                .context(crate::transfer::RemoteExecutionUnconfirmed)?;
+            drop(source_authority_lock.take());
+            drop(source_pair_lock.take());
+            session
+                .retire_returned()
+                .await
+                .context(crate::transfer::RemoteExecutionUnconfirmed)?;
+        }
+        return Err(cancelled.into());
+    }
     if let Some(mut failure) = captured_disk_failure {
         // The holder may have disappeared while its durable receipts were
         // read. Recheck before turning pre-start evidence into a retry grant.
@@ -3878,6 +3931,7 @@ async fn execute_remote_compilation_inner(
             crate::transfer::RemoteExecutionUnconfirmed
         );
         failure.worker_id = worker.id.as_str().to_string();
+        failure.exit_code = Some(result.exit_code);
         if let Some(session) = recovery_session.as_mut() {
             session
                 .returned(result.exit_code)
@@ -6517,29 +6571,52 @@ mod tests {
             // worker's registry into this fixture's private filesystem.
             std::fs::write(
                 &ssh,
-                r#"#!/usr/bin/env python3
-import os, sys, tempfile
-for index, arg in enumerate(sys.argv[1:], 1):
-    if arg in ("fixture.invalid", "worker@fixture.invalid"):
-        command = " ".join(sys.argv[index + 1:])
-        worker_registry = "/var/tmp/rch-source-authority-locks/claims-v1"
-        registry = os.environ["RCH_CUSTOM_TARGET_REGISTRY"]
-        command = command.replace(worker_registry, registry)
-        script = b""
-        if command == "sh -s":
-            # Header probes carry their authority wrapper on stdin. Only
-            # translate shell-script input; rsync's binary stream stays intact.
-            script = sys.stdin.buffer.read().replace(worker_registry.encode(), registry.encode())
-            payload = tempfile.TemporaryFile()
-            payload.write(script)
-            payload.seek(0)
-            os.dup2(payload.fileno(), 0)
-        identity = os.environ["RCH_CUSTOM_TARGET_IDENTITY"]
-        if identity in command or identity.encode() in script:
-            with open(os.environ["RCH_CUSTOM_TARGET_STARTED"], "a") as started:
-                started.write(str(os.getpid()) + "\n")
-        os.execvp("sh", ["sh", "-c", command])
-sys.exit(99)
+                r#"#!/bin/sh
+set -eu
+found=0
+while [ "$#" -gt 0 ]; do
+    arg=$1
+    shift
+    if [ "$arg" = "fixture.invalid" ] || [ "$arg" = "worker@fixture.invalid" ]; then
+        found=1
+        break
+    fi
+done
+[ "$found" -eq 1 ] || exit 99
+IFS=' '
+raw_cmd="$*"
+orig="/var/tmp/rch-source-authority-locks/claims-v1"
+reg="$RCH_CUSTOM_TARGET_REGISTRY"
+replace_literal() {
+    RCH_OLD="$orig" RCH_NEW="$reg" awk '
+        BEGIN { old = ENVIRON["RCH_OLD"]; new = ENVIRON["RCH_NEW"]; olen = length(old) }
+        {
+            line = $0; out = ""
+            while ((pos = index(line, old)) > 0) {
+                out = out substr(line, 1, pos - 1) new
+                line = substr(line, pos + olen)
+            }
+            printf "%s\n", out line
+        }'
+}
+cmd=$(printf '%s\n' "$raw_cmd" | replace_literal)
+id_found=0
+case "$cmd" in
+    *"$RCH_CUSTOM_TARGET_IDENTITY"*) id_found=1 ;;
+esac
+if [ "$cmd" = "sh -s" ]; then
+    tmp_in="$(dirname "$RCH_CUSTOM_TARGET_REGISTRY")/stdin.$$"
+    replace_literal > "$tmp_in"
+    if grep -Fq "$RCH_CUSTOM_TARGET_IDENTITY" "$tmp_in"; then
+        id_found=1
+    fi
+    exec 0<"$tmp_in"
+    rm -f "$tmp_in"
+fi
+if [ "$id_found" -eq 1 ]; then
+    printf '%s\n' "$$" >> "$RCH_CUSTOM_TARGET_STARTED"
+fi
+exec sh -c "$cmd"
 "#,
             )
             .unwrap();
@@ -7545,7 +7622,7 @@ mod concurrent_upload_tests {
             .unwrap();
             let mut local = Vec::new();
             let mut pipelines = Vec::new();
-            let mut rules = serde_json::Map::new();
+            let mut rules_tsv = String::new();
             for (index, root) in roots.iter().enumerate() {
                 let source = directory.join(format!("local source {index}"));
                 fs::create_dir_all(source.join("empty/nested")).unwrap();
@@ -7555,14 +7632,11 @@ mod concurrent_upload_tests {
                 fs::set_permissions(source.join("run.sh"), fs::Permissions::from_mode(0o755))
                     .unwrap();
                 symlink("input.txt", source.join("input-link")).unwrap();
-                rules.insert(
-                    root.clone(),
-                    serde_json::json!({
-                        "label": index,
-                        "directory": directory,
-                        "fail": fail == Some(index),
-                    }),
-                );
+                let should_fail = if fail == Some(index) { "1" } else { "0" };
+                rules_tsv.push_str(&format!(
+                    "{root}\t{}\t{index}\t{should_fail}\n",
+                    directory.display()
+                ));
                 let pipeline = TransferPipeline::new(
                     source.clone(),
                     format!("source-{index}"),
@@ -7582,11 +7656,7 @@ mod concurrent_upload_tests {
                 local.push(source);
                 pipelines.push(pipeline);
             }
-            fs::write(
-                base.join("receivers.json"),
-                serde_json::to_vec(&rules).unwrap(),
-            )
-            .unwrap();
+            fs::write(base.join("receivers.tsv"), rules_tsv).unwrap();
             Self {
                 directory,
                 local,
@@ -7860,47 +7930,81 @@ mod concurrent_upload_tests {
         failure.assert_bytes(1);
     }
 
-    const SSH: &str = r#"#!/usr/bin/env python3
-import os, sys
-for index, argument in enumerate(sys.argv[1:], 1):
-    if argument in ("concurrent-upload.invalid", "worker@concurrent-upload.invalid"):
-        command = " ".join(sys.argv[index + 1:])
-        command = command.replace("/var/tmp/rch-source-authority-locks/claims-v1",
-                                  os.path.join(os.environ["RCH_UPLOAD_FIXTURE"], "registry"))
-        os.execvp("sh", ["sh", "-c", command])
-sys.exit(99)
+    const SSH: &str = r#"#!/bin/sh
+set -eu
+found=0
+while [ "$#" -gt 0 ]; do
+    arg=$1
+    shift
+    if [ "$arg" = "concurrent-upload.invalid" ] || [ "$arg" = "worker@concurrent-upload.invalid" ]; then
+        found=1
+        break
+    fi
+done
+[ "$found" -eq 1 ] || exit 99
+IFS=' '
+raw_cmd="$*"
+cmd=$(printf '%s\n' "$raw_cmd" | RCH_OLD="/var/tmp/rch-source-authority-locks/claims-v1" RCH_NEW="$RCH_UPLOAD_FIXTURE/registry" awk '
+    BEGIN { old = ENVIRON["RCH_OLD"]; new = ENVIRON["RCH_NEW"]; olen = length(old) }
+    {
+        line = $0; out = ""
+        while ((pos = index(line, old)) > 0) {
+            out = out substr(line, 1, pos - 1) new
+            line = substr(line, pos + olen)
+        }
+        printf "%s\n", out line
+    }')
+exec sh -c "$cmd"
 "#;
 
-    const RECEIVER: &str = r#"#!/usr/bin/env python3
-import fcntl, json, os, pathlib, subprocess, sys, time
-base = pathlib.Path(os.environ["RCH_UPLOAD_FIXTURE"])
-with (base / "receivers.json").open() as source:
-    rules = json.load(source)
-rule = rules[os.path.normpath(sys.argv[-1])]
-directory = pathlib.Path(rule["directory"])
-label = str(rule["label"])
-def record(event):
-    with (directory / "receivers.log").open("a") as log:
-        fcntl.flock(log.fileno(), fcntl.LOCK_EX)
-        log.write(event + " " + label + "\n")
-        log.flush()
-record("enter")
-(directory / (label + ".entered")).touch()
-status = 99
-try:
-    deadline = time.monotonic() + 15
-    while not (directory / (label + ".release")).exists():
-        if time.monotonic() > deadline:
-            raise RuntimeError("fixture did not release receiver " + label)
-        time.sleep(0.01)
-    if rule["fail"]:
-        sys.stderr.write("injected source receiver failure\n")
-        status = 23
-    else:
-        status = subprocess.call([os.environ["RCH_UPLOAD_REAL_RSYNC"], *sys.argv[1:]])
-finally:
-    record("exit")
-    (directory / (label + ".exited")).touch()
-sys.exit(status)
+    const RECEIVER: &str = r#"#!/bin/sh
+set -eu
+last=""
+for arg in "$@"; do
+    last="$arg"
+done
+norm=$(printf '%s' "$last" | sed 's://*:/:g; s:/$::')
+tab=$(printf '\t')
+found=0
+while IFS="$tab" read -r r_root r_dir r_label r_fail; do
+    if [ "$r_root" = "$norm" ]; then
+        found=1
+        break
+    fi
+done < "$RCH_UPLOAD_FIXTURE/receivers.tsv"
+[ "$found" -eq 1 ] || { printf 'missing receiver rule for %s\n' "$norm" >&2; exit 98; }
+
+record() {
+    while ! mkdir "$r_dir/receivers.log.lock" 2>/dev/null; do
+        sleep 0.005
+    done
+    printf '%s %s\n' "$1" "$r_label" >> "$r_dir/receivers.log"
+    rmdir "$r_dir/receivers.log.lock"
+}
+
+record enter
+: > "$r_dir/$r_label.entered"
+status=99
+i=0
+while [ ! -e "$r_dir/$r_label.release" ]; do
+    if [ "$i" -ge 1500 ]; then
+        printf 'fixture did not release receiver %s\n' "$r_label" >&2
+        record exit
+        : > "$r_dir/$r_label.exited"
+        exit 97
+    fi
+    sleep 0.01
+    i=$((i + 1))
+done
+if [ "$r_fail" = "1" ]; then
+    printf 'injected source receiver failure\n' >&2
+    status=23
+else
+    status=0
+    "$RCH_UPLOAD_REAL_RSYNC" "$@" || status=$?
+fi
+record exit
+: > "$r_dir/$r_label.exited"
+exit "$status"
 "#;
 }

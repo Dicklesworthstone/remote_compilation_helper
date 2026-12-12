@@ -457,6 +457,7 @@ async fn confirm_pre_execution_release(
 fn classify_remote_pipeline_failure(error: &anyhow::Error) -> RemotePipelineFailurePolicy {
     if requires_recovery_before_release(error)
         || (is_ssh_command_timeout_error(error) && !error.is::<SourceNamespacePreflightFailure>())
+        || error.is::<crate::transfer::RemoteBuildCancelled>()
         || error
             .downcast_ref::<crate::transfer::RemoteBuildDiskBudgetExceeded>()
             .is_some_and(|failure| failure.started || failure.growth_bytes > 0)
@@ -499,15 +500,19 @@ fn remote_failure_exit_code(error: &anyhow::Error) -> i32 {
     if is_remote_execution_unconfirmed(error) {
         return EXIT_BUILD_ERROR;
     }
+    if let Some(cancelled) = error.downcast_ref::<crate::transfer::RemoteBuildCancelled>() {
+        return cancelled.exit_code;
+    }
     if error.is::<crate::transfer::RemoteBuildCpuBudgetExceeded>() {
         return 120;
     }
     error
         .downcast_ref::<crate::transfer::RemoteBuildDiskBudgetExceeded>()
-        .map_or(
-            EXIT_BUILD_ERROR,
-            |failure| if failure.started { 137 } else { 120 },
-        )
+        .map_or(EXIT_BUILD_ERROR, |failure| {
+            failure
+                .exit_code
+                .unwrap_or(if failure.started { 137 } else { 120 })
+        })
 }
 
 /// Only an exact prelaunch refusal, followed by acknowledged ownership release,
@@ -665,6 +670,9 @@ fn remote_pipeline_failure_summary(worker_id: &WorkerId, error: &anyhow::Error) 
             "[RCH] remote {} completion unconfirmed; ownership retained for recovery (no local fallback)",
             worker_id
         );
+    }
+    if error.is::<crate::transfer::RemoteBuildCancelled>() {
+        return format!("[RCH] remote {worker_id} cancelled");
     }
     if let Some(failure) = error.downcast_ref::<crate::transfer::RemoteBuildDiskBudgetExceeded>() {
         return format!(
@@ -6148,7 +6156,8 @@ pub async fn run_exec(
         } else if let Err(error) = result.as_ref()
             && !retain_recovery_ownership
             && (error.is::<crate::transfer::RemoteBuildDiskBudgetExceeded>()
-                || error.is::<crate::transfer::RemoteBuildCpuBudgetExceeded>())
+                || error.is::<crate::transfer::RemoteBuildCpuBudgetExceeded>()
+                || error.is::<crate::transfer::RemoteBuildCancelled>())
         {
             durable_lease.record_exit(release_exit_code)?;
         }
@@ -6727,6 +6736,8 @@ pub async fn run_exec(
                     reporter.summary_critical(&remote_pipeline_failure_summary(&worker.id, &e));
                     let disk_failure = !is_remote_execution_unconfirmed(&e)
                         && e.is::<crate::transfer::RemoteBuildDiskBudgetExceeded>();
+                    let cancelled_failure = !is_remote_execution_unconfirmed(&e)
+                        && e.is::<crate::transfer::RemoteBuildCancelled>();
                     if release_acknowledged && let Err(error) = durable_lease.acknowledge_terminal()
                     {
                         warn!(
@@ -6737,17 +6748,24 @@ pub async fn run_exec(
                     emit_exec_envelope(&ExecResultEnvelope {
                         api_version: "1.0",
                         command: &remote_command,
-                        outcome: if disk_failure {
+                        outcome: if cancelled_failure {
+                            "cancelled"
+                        } else if disk_failure {
                             "disk_budget_exceeded"
                         } else {
                             "transport_error"
                         },
                         location: "remote",
-                        fallback_reason: Some("fail_closed_no_local_fallback"),
+                        fallback_reason: if cancelled_failure {
+                            None
+                        } else {
+                            Some("fail_closed_no_local_fallback")
+                        },
                         worker_id: Some(worker.id.as_str()),
                         timing: exec_timing.as_ref(),
                         result_dirs: exec_dir_stats.as_deref(),
-                        remote_exit_code: disk_failure.then_some(release_exit_code),
+                        remote_exit_code: (disk_failure || cancelled_failure)
+                            .then_some(release_exit_code),
                         duration_ms: Some(exec_start.elapsed().as_millis() as u64),
                         error_code: disk_failure.then_some("RCH-E330"),
                         admission: durable_lease.machine_admission_reference(
@@ -7859,7 +7877,8 @@ async fn handle_selection_response(
         Err(e) => {
             if !is_remote_execution_unconfirmed(&e)
                 && (e.is::<crate::transfer::RemoteBuildDiskBudgetExceeded>()
-                    || e.is::<crate::transfer::RemoteBuildCpuBudgetExceeded>())
+                    || e.is::<crate::transfer::RemoteBuildCpuBudgetExceeded>()
+                    || e.is::<crate::transfer::RemoteBuildCancelled>())
             {
                 reporter.summary_critical(&remote_pipeline_failure_summary(&worker.id, &e));
                 return HookOutput::allow_with_modified_command(format!(
