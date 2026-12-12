@@ -799,7 +799,11 @@ __gc_capture() {
 /// `lsof +D` walks the whole tree, and a warm pool holds millions of inodes):
 ///
 /// * `$__held` — every path currently open anywhere on the worker: each
-///   process's cwd plus every open file descriptor. Read straight from
+///   process's cwd plus every open file descriptor. An installed census
+///   reader (`/usr/local/libexec/rch/gc-proc-references-v1`, file
+///   capabilities on non-root workers) is the only source when present, since
+///   it alone sees other users' processes; a failed reader is unknown, never
+///   a fallback (bd-2cdie). Otherwise read straight from
 ///   `/proc/<pid>/{cwd,fd}` with one GNU `find -printf '%l'` (no fork per
 ///   pid); if `/proc` is unusable it falls back to a single system-wide
 ///   `lsof -F n`. `$__held_ok` is 1 only when a snapshot was actually
@@ -826,7 +830,15 @@ fn gate_snapshot_fragment() -> String {
     let snapshots = concat!(
         "__held=\"\"; __held_ok=0; __hsrc=none; __proc=\"\"; __proc_ok=0; ",
         "if __held=$(rch_gc_mktemp); then ",
-        "  if [ -d /proc/self/fd ] && ",
+        // An installed census reader sees every process; a non-root `find`
+        // fails on root's /proc entries and lsof silently omits them
+        // (bd-2cdie). Like the claims census, never downgrade a failed
+        // reader to a partial listing.
+        "  if [ -e /usr/local/libexec/rch/gc-proc-references-v1 ]; then ",
+        "    if [ -d /proc/self/fd ] && ",
+        "      __gc_capture \"$__held\" /usr/local/libexec/rch/gc-proc-references-v1 && ",
+        "      [ -s \"$__held\" ]; then __hsrc=reader; __held_ok=1; fi; ",
+        "  elif [ -d /proc/self/fd ] && ",
         "    __gc_capture \"$__held\" find /proc/[0-9]*/cwd /proc/[0-9]*/fd -maxdepth 1 -printf '%l\\n' && ",
         "    [ -s \"$__held\" ]; then __hsrc=proc; __held_ok=1; ",
         "  elif command -v lsof >/dev/null 2>&1 && ",
@@ -4028,6 +4040,54 @@ exit "$TEST_CYGPATH_STATUS"
         assert!(cmd.contains("[ \"$(__gc_procs \"$1\")\" = free ] || return 1"));
         assert!(cmd.contains("__held_ok\" -ne 1 ]; then printf unknown"));
         assert!(cmd.contains("__proc_ok\" -ne 1 ]; then printf unknown"));
+        // bd-2cdie: an installed census reader is the only handle source, and
+        // a failed one leaves the gate unknown instead of falling through to
+        // a find or lsof listing that cannot see other users' processes.
+        let reader = cmd
+            .find("if [ -e /usr/local/libexec/rch/gc-proc-references-v1 ]; then")
+            .expect("reader-first handle snapshot");
+        let find = cmd
+            .find("elif [ -d /proc/self/fd ] &&")
+            .expect("find fallback");
+        let lsof = cmd.find("lsof -w -n -P -F n").expect("lsof fallback");
+        assert!(reader < find && find < lsof);
+        assert!(cmd.contains("then __hsrc=reader; __held_ok=1; fi; "));
+    }
+
+    /// bd-2cdie, executed: where the census reader is installed (every
+    /// non-root Linux fleet worker but omarchy), the real gate takes its handle
+    /// snapshot from it rather than from a partial `find`/lsof listing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gate_handle_snapshot_uses_the_installed_census_reader() {
+        let base = tempfile::tempdir().unwrap();
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(enumerate_targets_command(base.path().to_str().unwrap()))
+            .env("TMPDIR", base.path())
+            .env("RCH_WKR_BIN", crate::testing::worker_binary())
+            .output()
+            .expect("enumerate should execute");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let gates = stdout
+            .lines()
+            .find(|line| line.starts_with("RCH_GC_GATES "))
+            .unwrap_or_else(|| {
+                panic!(
+                    "no gate line: {stdout} {}",
+                    String::from_utf8_lossy(&out.stderr)
+                )
+            });
+        let source = gates
+            .split_whitespace()
+            .find_map(|token| token.strip_prefix("handles_source="))
+            .expect("handles_source");
+        if std::path::Path::new("/usr/local/libexec/rch/gc-proc-references-v1").exists() {
+            assert_eq!(source, "reader", "{gates}");
+            assert!(gates.contains("handles=1"), "{gates}");
+        } else {
+            assert_ne!(source, "reader", "{gates}");
+        }
     }
 
     #[cfg(unix)]
