@@ -50,10 +50,13 @@ use rch_common::bypass_recovery::{
 use rch_common::capability_probe::{
     FACT_PREFIX, NamedToolProbe, ProbeSpec, build_capability_probe_script, parse_capability_probe,
 };
+use rch_common::incident::{IncidentEventType, IncidentSource, SelectedMode};
 use rch_common::ssh::{SshClient, SshOptions};
 use rch_common::timing::{MAX_CONTROL_TIMEOUT, scale_duration, shell_prefix};
 use rch_common::{BypassFailureClass, WorkerConfig, WorkerId};
-use rch_telemetry::remediation::{self, BypassTransition, SelfHealingAction, SelfHealingOutcome};
+use rch_telemetry::remediation::{
+    self, BypassTransition, RemediationAttributes, SelfHealingAction, SelfHealingOutcome,
+};
 
 use crate::history::{BuildHistory, PendingDiskFault};
 use crate::telemetry::TelemetryStore;
@@ -1070,6 +1073,19 @@ async fn record_worker_bypass(
         .expect("test bypass publication must acquire its live destinations");
 }
 
+fn record_worker_bypass_incident(worker_id: &str, class: BypassFailureClass, fingerprint: &str) {
+    let attrs = RemediationAttributes::new(
+        IncidentEventType::WorkerLifecycle,
+        class.incident_reason_code(),
+        IncidentSource::Daemon,
+        SelectedMode::Remote,
+        fingerprint,
+        "fleet",
+    )
+    .with_worker(worker_id);
+    remediation::record_incident(&attrs);
+}
+
 /// Caller retains the bypass store and current endpoint guards throughout the
 /// eligibility transition and its durable publication, with the lifecycle
 /// destination already locked so the commit cannot suspend partway through.
@@ -1102,9 +1118,10 @@ fn record_worker_bypass_locked(
     };
     lifecycle.enter_bypass(class);
     // Remediation observability (bead 14.5): a worker just entered temporary
-    // bypass — record the lifecycle transition and the ineligibility reason.
+    // bypass — record the lifecycle transition, ineligibility reason, and incident.
     remediation::record_bypass_transition(BypassTransition::Bypassed);
     remediation::record_worker_ineligible(class);
+    record_worker_bypass_incident(&id, class, &format!("worker_bypass:{}", class.as_str()));
 
     let mut record = if let Some(existing) = store.get(&id) {
         let mut rec = existing.clone();
@@ -1267,6 +1284,11 @@ async fn record_owned_execution_failure(
     store.upsert(record)?;
     remediation::record_bypass_transition(BypassTransition::Bypassed);
     remediation::record_worker_ineligible(requested_class);
+    record_worker_bypass_incident(
+        id,
+        requested_class,
+        &format!("worker_bypass:{}", requested_class.as_str()),
+    );
     Ok(())
 }
 
@@ -1532,6 +1554,11 @@ async fn record_worker_disk_bypass_locked(
     if !already_recorded {
         remediation::record_bypass_transition(BypassTransition::Bypassed);
         remediation::record_worker_ineligible(BypassFailureClass::DiskInodePressure);
+        record_worker_bypass_incident(
+            worker_id,
+            BypassFailureClass::DiskInodePressure,
+            "worker_bypass:disk_inode_pressure",
+        );
     }
     Ok(())
 }
@@ -2189,6 +2216,11 @@ impl<P: RecoveryProber + 'static> BypassRecoveryService<P> {
                         CanaryDecision::Relapse { record } => {
                             warn!(worker = %worker_id, "canary failed; relapsing into bypass");
                             remediation::record_bypass_transition(BypassTransition::Relapse);
+                            record_worker_bypass_incident(
+                                &worker_id,
+                                record.failure_class,
+                                "worker_bypass:canary_relapse",
+                            );
                             lifecycle.enter_bypass(record.failure_class);
                             if let Err(error) = store.upsert(*record) {
                                 warn!(%error, "failed to persist bypass record");
@@ -6993,5 +7025,41 @@ mod tests {
         let linux = worker_config("linux-worker");
         assert!(!recovery_telemetry_ok(&linux, false));
         assert!(recovery_telemetry_ok(&linux, true));
+    }
+
+    #[test]
+    fn worker_bypass_entry_records_remediation_incident_metric() {
+        let metrics = remediation::init_global(
+            remediation::RemediationMetrics::new().expect("remediation metrics"),
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = BypassRecordStore::load(dir.path().join("bypass.json"));
+        let mut lifecycle = crate::workers::WorkerLifecycle::default();
+        let cfg = worker_config("incident-worker");
+
+        let before = metrics.incident_count(
+            IncidentEventType::WorkerLifecycle,
+            BypassFailureClass::WorkerBinary.incident_reason_code(),
+            IncidentSource::Daemon,
+        );
+
+        record_worker_bypass_locked(
+            &mut store,
+            &mut lifecycle,
+            &cfg,
+            BypassFailureClass::WorkerBinary,
+            "rch-wkr binary missing".to_string(),
+            1_700_000_000_000,
+        );
+
+        assert_eq!(
+            metrics.incident_count(
+                IncidentEventType::WorkerLifecycle,
+                BypassFailureClass::WorkerBinary.incident_reason_code(),
+                IncidentSource::Daemon,
+            ),
+            before + 1,
+            "entering worker bypass must record a daemon WorkerLifecycle incident"
+        );
     }
 }

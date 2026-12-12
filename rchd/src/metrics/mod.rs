@@ -534,12 +534,19 @@ pub fn observe_transfer_timing(timing: &CommandTimingBreakdown) {
 }
 
 /// Add the bytes and files a completed build's release reported to the
-/// upload and download counters.
+/// upload and download counters (and remediation artifact-retrieval counters).
 pub fn record_transfer_counts(transfer: &ReleaseTransferCounts) {
     inc_transfer_bytes("upload", transfer.upload_bytes);
     inc_transfer_files("upload", transfer.upload_files);
     inc_transfer_bytes("download", transfer.download_bytes);
     inc_transfer_files("download", transfer.download_files);
+    if transfer.download_files > 0 || transfer.download_bytes > 0 {
+        rch_telemetry::remediation::record_artifact_retrieval(
+            rch_common::artifact_cost::RetrievalMode::Glob,
+            transfer.download_files,
+            transfer.download_bytes,
+        );
+    }
 }
 
 // ============================================================================
@@ -1214,6 +1221,59 @@ mod tests {
             "rch_request_duration_seconds",
             &["observe_request_duration(", "RequestDuration::start("],
         ),
+        (
+            "rch_remediation_incident_total",
+            &["remediation::record_incident("],
+        ),
+        (
+            "rch_remediation_admission_total",
+            &["remediation::record_admission("],
+        ),
+        ("rch_remediation_queue_depth", &["set_build_queue_depth("]),
+        (
+            "rch_remediation_queue_wait_seconds",
+            &["remediation::observe_queue_wait("],
+        ),
+        (
+            "rch_remediation_queue_outcome_total",
+            &["remediation::record_queue_outcome("],
+        ),
+        (
+            "rch_remediation_worker_ineligible_total",
+            &["remediation::record_worker_ineligible("],
+        ),
+        (
+            "rch_remediation_bypass_transition_total",
+            &["remediation::record_bypass_transition("],
+        ),
+        (
+            "rch_remediation_canary_total",
+            &["remediation::record_canary("],
+        ),
+        (
+            "rch_remediation_disk_pressure_level",
+            &["remediation::set_disk_pressure("],
+        ),
+        (
+            "rch_remediation_telemetry_freshness_total",
+            &["remediation::record_telemetry_freshness("],
+        ),
+        (
+            "rch_remediation_telemetry_confidence",
+            &["remediation::record_telemetry_freshness("],
+        ),
+        (
+            "rch_remediation_artifact_files_total",
+            &["record_transfer_counts("],
+        ),
+        (
+            "rch_remediation_artifact_bytes_total",
+            &["record_transfer_counts("],
+        ),
+        (
+            "rch_remediation_self_healing_total",
+            &["remediation::record_self_healing("],
+        ),
     ];
 
     fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -1330,6 +1390,47 @@ mod tests {
         metrics.observe_request_duration("rchd_api", 0.01);
     }
 
+    fn touch_all_remediation_metrics(metrics: &rch_telemetry::remediation::RemediationMetrics) {
+        use rch_common::BypassFailureClass;
+        use rch_common::artifact_cost::RetrievalMode;
+        use rch_common::bypass_recovery::CanaryOutcome;
+        use rch_common::disk_pressure_report::{DiskRootKind, PressureLevel};
+        use rch_common::incident::{IncidentEventType, IncidentSource, SelectedMode};
+        use rch_common::proof_replay::{ProofState, ReplayOutcome};
+        use rch_common::queue_contract::QueueContractOutcome;
+        use rch_common::telemetry_freshness::FreshnessVerdict;
+        use rch_telemetry::remediation::{
+            AdmissionDecision, BypassTransition, RemediationAttributes, SelfHealingAction,
+            SelfHealingOutcome,
+        };
+
+        metrics.record_incident(&RemediationAttributes::new(
+            IncidentEventType::WorkerLifecycle,
+            BypassFailureClass::Ssh.incident_reason_code(),
+            IncidentSource::Daemon,
+            SelectedMode::Remote,
+            "worker_bypass:ssh",
+            "fleet",
+        ));
+        metrics.record_admission(AdmissionDecision::Remote, "success");
+        metrics.set_proof_state(ProofState::Queued, 1);
+        metrics.record_proof_transition(ProofState::Queued, ProofState::Replaying);
+        metrics.record_proof_outcome(ReplayOutcome::Succeeded);
+        metrics.set_queue_depth(1);
+        metrics.observe_queue_wait(0.2);
+        metrics.record_queue_outcome(&QueueContractOutcome::StartedRunning);
+        metrics.record_worker_ineligible(BypassFailureClass::Ssh);
+        metrics.record_bypass_transition(BypassTransition::Bypassed);
+        metrics.record_canary(CanaryOutcome::Passed);
+        metrics.set_disk_pressure(DiskRootKind::TargetRoot, PressureLevel::Ok);
+        metrics.record_telemetry_freshness(FreshnessVerdict::Fresh, 1.0);
+        metrics.record_artifact_retrieval(RetrievalMode::Glob, 2, 1024);
+        metrics.record_self_healing(
+            SelfHealingAction::DaemonInstallHooks,
+            SelfHealingOutcome::Noop,
+        );
+    }
+
     fn daemon_registered_family_names() -> Vec<String> {
         let mut names = std::collections::BTreeSet::new();
         for collector in daemon_collectors() {
@@ -1350,6 +1451,18 @@ mod tests {
             names.insert(mf.name().to_string());
         }
 
+        // Verify the exact remediation families registered by daemon startup.
+        let remediation_registry = Registry::new();
+        let remediation_metrics =
+            rch_telemetry::remediation::RemediationMetrics::new().expect("construct remediation");
+        remediation_metrics
+            .register_daemon(&remediation_registry)
+            .expect("register daemon remediation metrics");
+        touch_all_remediation_metrics(&remediation_metrics);
+        for mf in remediation_registry.gather() {
+            names.insert(mf.name().to_string());
+        }
+
         names.into_iter().collect()
     }
 
@@ -1361,6 +1474,12 @@ mod tests {
         for family in registered_families {
             if family.starts_with("rch_doctor_") || family.starts_with("rch_hook_") {
                 dead.push(format!("{family} (CLI-only family registered in rchd)"));
+                continue;
+            }
+            if family.starts_with("rch_remediation_proof_") {
+                dead.push(format!(
+                    "{family} (non-daemon proof-replay family registered in rchd)"
+                ));
                 continue;
             }
             if KNOWN_UNMEASURED_DAEMON_FAMILIES
@@ -1451,5 +1570,57 @@ mod tests {
             12,
             "expected all 12 zero-producer doctor/hook families to be flagged, got: {cli_err:?}"
         );
+
+        // Case 3: accidentally registering full 17 remediation families instead of daemon 14.
+        let full_rem_registry = Registry::new();
+        let full_rem =
+            rch_telemetry::remediation::RemediationMetrics::new().expect("construct remediation");
+        full_rem
+            .register(&full_rem_registry)
+            .expect("register full remediation metrics");
+        touch_all_remediation_metrics(&full_rem);
+        let full_rem_families: Vec<String> = full_rem_registry
+            .gather()
+            .into_iter()
+            .map(|mf| mf.name().to_string())
+            .collect();
+        let proof_err = audit_daemon_metric_families(&full_rem_families, &corpus)
+            .expect_err("guard must reject non-daemon proof families in rchd registry");
+        assert_eq!(
+            proof_err.len(),
+            3,
+            "expected all 3 zero-producer proof families to be flagged, got: {proof_err:?}"
+        );
+    }
+
+    #[test]
+    fn record_transfer_counts_feeds_remediation_artifact_retrieval() {
+        let _guard = test_guard!();
+        let metrics = rch_telemetry::remediation::init_global(
+            rch_telemetry::remediation::RemediationMetrics::new().expect("construct remediation"),
+        );
+        let mode = rch_common::artifact_cost::RetrievalMode::Glob;
+        let files_before = metrics.artifact_files_count(mode);
+        let bytes_before = metrics.artifact_bytes_count(mode);
+
+        // Upload-only transfer must not advance artifact retrieval counters.
+        record_transfer_counts(&ReleaseTransferCounts {
+            upload_bytes: 2048,
+            upload_files: 3,
+            download_bytes: 0,
+            download_files: 0,
+        });
+        assert_eq!(metrics.artifact_files_count(mode), files_before);
+        assert_eq!(metrics.artifact_bytes_count(mode), bytes_before);
+
+        // Non-empty download advances both files and bytes counters.
+        record_transfer_counts(&ReleaseTransferCounts {
+            upload_bytes: 512,
+            upload_files: 1,
+            download_bytes: 16_384,
+            download_files: 7,
+        });
+        assert_eq!(metrics.artifact_files_count(mode), files_before + 7);
+        assert_eq!(metrics.artifact_bytes_count(mode), bytes_before + 16_384);
     }
 }
