@@ -9,7 +9,7 @@
 #      expected results and failing controls).
 #   3. Real-peer ATP compatibility vector test in rabs-asupersync.
 #
-# Pure POSIX sh + Cargo (RULE 0.75: no Python).
+# Pure POSIX sh + Cargo (RULE 0.75).
 # Honors RCH_EXEC_PREFIX (for example "rch exec --") when offloading Cargo.
 
 set -eu
