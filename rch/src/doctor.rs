@@ -11216,9 +11216,18 @@ mod rustc_wrapper_tests {
                 remediation_outcomes: Vec::new(),
             };
             let opts = DoctorOptions {
+                fix: false,
+                dry_run: false,
                 reliability: true,
+                check_schemas: false,
+                verbose: false,
+                strict: false,
+                lenient: false,
+                scope: ReliabilityScopeSet::default(),
                 watch: true,
-                ..DoctorOptions::default()
+                watch_interval_secs: 5,
+                transitions_only: false,
+                watch_snapshot: None,
             };
             emit_reliability_verdict_and_diagnostics(&opts, &response, 2);
         }
