@@ -661,15 +661,15 @@ async fn test_cmd_binary_output() {
 
     // Invalid UTF-8 bytes must be cleanly rejected with a UTF-8 decode error (not hang or crash).
     let invalid_utf8_cmd = "printf '\\377\\376\\375'";
-    if let Err(err) = client.execute(invalid_utf8_cmd).await {
-        let msg = err.to_string().to_ascii_lowercase();
-        assert!(
-            msg.contains("utf-8") || msg.contains("utf8") || msg.contains("invalid"),
-            "Unexpected error for invalid UTF-8 output: {err}"
-        );
-    }
-
+    let invalid_res = client.execute(invalid_utf8_cmd).await;
     client.disconnect().await.ok();
+    let err = invalid_res.expect_err("SshClient::execute must reject invalid UTF-8 stdout bytes");
+    let msg = err.to_string().to_ascii_lowercase();
+    assert!(
+        msg.contains("utf-8") || msg.contains("utf8") || msg.contains("invalid"),
+        "Unexpected error for invalid UTF-8 output: {err}"
+    );
+
     logger.info("Binary output test passed");
     logger.print_summary();
 }

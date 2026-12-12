@@ -19,7 +19,7 @@ use rch_common::testing::{TestLogger, TestPhase};
 use rch_common::types::WorkerConfig;
 use shell_escape::escape;
 use std::borrow::Cow;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 

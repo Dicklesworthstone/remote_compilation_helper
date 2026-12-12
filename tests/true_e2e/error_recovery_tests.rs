@@ -675,28 +675,37 @@ async fn test_worker_disk_space_check() {
         }
     };
 
-    // Get disk space info (must succeed on a healthy worker).
-    let df_result = client.execute("LC_ALL=C df -h /tmp | tail -1").await;
+    // Get disk space info using POSIX single-line format (-P) without a pipe masking df's exit code.
+    let df_result = client.execute("LC_ALL=C df -P -h /tmp").await;
     let df_out = match df_result {
         Ok(r) => r,
         Err(e) => {
             client.disconnect().await.ok();
-            panic!("Worker df -h /tmp command failed: {e}");
+            panic!("Worker df -P -h /tmp command failed: {e}");
         }
     };
-    assert_eq!(
-        df_out.exit_code, 0,
-        "Worker df -h /tmp should exit 0, got {} (stderr: {})",
-        df_out.exit_code, df_out.stderr
-    );
-    let parts: Vec<&str> = df_out.stdout.split_whitespace().collect();
-    assert!(
-        parts.len() >= 4,
-        "df -h /tmp output should have at least 4 fields, got: {:?}",
-        df_out.stdout
-    );
+    if df_out.exit_code != 0 {
+        client.disconnect().await.ok();
+        panic!(
+            "Worker df -P -h /tmp should exit 0, got {} (stderr: {})",
+            df_out.exit_code, df_out.stderr
+        );
+    }
+    let data_line = df_out
+        .stdout
+        .lines()
+        .rfind(|line| !line.trim().is_empty())
+        .unwrap_or("");
+    let parts: Vec<&str> = data_line.split_whitespace().collect();
+    if parts.len() < 5 {
+        client.disconnect().await.ok();
+        panic!(
+            "df -P -h /tmp output should have at least 5 POSIX fields, got: {:?}",
+            df_out.stdout
+        );
+    }
     let available = parts[3];
-    let use_percent = parts.get(4).copied().unwrap_or("unknown");
+    let use_percent = parts[4];
 
     logger.log_with_context(
         LogLevel::Info,

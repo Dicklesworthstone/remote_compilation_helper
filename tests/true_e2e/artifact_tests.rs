@@ -27,7 +27,7 @@ use rch_common::ssh::{KnownHostsPolicy, SshClient, SshOptions};
 use rch_common::testing::{TestLogger, TestPhase};
 use rch_common::types::WorkerConfig;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// Get an isolated per-test copy of the hello_world fixture directory

@@ -53,19 +53,19 @@ fn failing_tests_fixture_dir() -> crate::IsolatedFixture {
     crate::isolated_fixture("failing_tests")
 }
 
-/// Get the hello_c fixture directory (valid C project)
-fn hello_c_fixture_dir() -> PathBuf {
-    crate::fixtures_dir().join("hello_c")
+/// Get an isolated per-test copy of the hello_c fixture directory (valid C project)
+fn hello_c_fixture_dir() -> crate::IsolatedFixture {
+    crate::isolated_fixture("hello_c")
 }
 
-/// Get the broken_c fixture directory (C compilation errors)
-fn broken_c_fixture_dir() -> PathBuf {
-    crate::fixtures_dir().join("broken_c")
+/// Get an isolated per-test copy of the broken_c fixture directory (C compilation errors)
+fn broken_c_fixture_dir() -> crate::IsolatedFixture {
+    crate::isolated_fixture("broken_c")
 }
 
-/// Get the broken_make fixture directory (Makefile errors)
-fn broken_make_fixture_dir() -> PathBuf {
-    crate::fixtures_dir().join("broken_make")
+/// Get an isolated per-test copy of the broken_make fixture directory (Makefile errors)
+fn broken_make_fixture_dir() -> crate::IsolatedFixture {
+    crate::isolated_fixture("broken_make")
 }
 
 /// Get the broken_rustc fixture directory (direct rustc files)
