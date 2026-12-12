@@ -483,6 +483,16 @@ mod tests {
                 }
             })
         }));
+        // This scans the whole test binary, and sibling tests hold fixtures with
+        // newlines in their names. Refusing those is tested on its own below.
+        let references = || References {
+            read_link: |link| {
+                let target = fs::read_link(link)?;
+                let framed = !target.as_os_str().as_bytes().contains(&b'\n');
+                Ok(if framed { target } else { "/sibling".into() })
+            },
+            ..references()
+        };
         let pid = std::process::id();
         let process = Path::new("/proc").join(pid.to_string());
         let result =

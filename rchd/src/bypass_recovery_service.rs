@@ -6086,7 +6086,9 @@ mod tests {
         assert!(worker.lifecycle().await.is_schedulable());
     }
 
-    #[tokio::test]
+    // Paused time: on a loaded worker the healthy probe could not finish inside
+    // a real 10 ms budget, so the test measured the host, not the scan.
+    #[tokio::test(start_paused = true)]
     async fn stalled_recovery_releases_its_permit_within_the_total_probe_budget() {
         let pool = pool_with(&["blocked", "healthy"]).await;
         let store = store();

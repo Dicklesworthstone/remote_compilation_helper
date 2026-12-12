@@ -4201,6 +4201,7 @@ cat "$RCH_OWNERSHIP_TEST_DIR/payload"
         );
     }
 
+    #[cfg(target_os = "linux")]
     async fn test_source_intent(
         registry: &Path,
         roots: &[String],

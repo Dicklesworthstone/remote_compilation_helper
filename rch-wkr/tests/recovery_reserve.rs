@@ -403,7 +403,16 @@ fn ready_reserve_admits_while_another_opener_loads_its_header() {
     assert!(probe.status.success(), "{}", stderr(&probe));
     drop(joiner);
     let creator = private_directory(&fixture);
-    rustix::fs::flock(&creator, FlockOperation::NonBlockingLockExclusive).unwrap();
+    // A sibling test's fork can hold the dropped joiner's descriptor until it
+    // execs, so the shared lock may outlive `drop` for a moment.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while let Err(error) = rustix::fs::flock(&creator, FlockOperation::NonBlockingLockExclusive) {
+        assert!(
+            error == rustix::io::Errno::WOULDBLOCK && std::time::Instant::now() < deadline,
+            "lock the reserve as its creator: {error}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     let blocked = fixture
         .registry
         .parent()

@@ -814,6 +814,8 @@ mod tests {
                     socket
                         .set_write_timeout(Some(std::time::Duration::from_secs(2)))
                         .unwrap();
+                    // EPIPE even if a sibling test's fork still holds `peer`.
+                    socket.shutdown(std::net::Shutdown::Write).unwrap();
                     drop(peer);
                     let stdout = if buffered {
                         OutputWriter::new(std::io::BufWriter::with_capacity(8192, socket), false)

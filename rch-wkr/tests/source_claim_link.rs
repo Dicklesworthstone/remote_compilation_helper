@@ -20,8 +20,11 @@ struct Fixture {
 
 impl Fixture {
     fn new(route: usize, bytes: Vec<u8>) -> Self {
+        // The registry's parent must be private too; a bare tempdir takes its
+        // mode from the umask, which is 002 on the fleet (bd-t19ig).
         let directory = tempfile::Builder::new()
             .prefix("source-claim-link-cli-")
+            .permissions(fs::Permissions::from_mode(0o700))
             .disable_cleanup(true)
             .tempdir()
             .unwrap();

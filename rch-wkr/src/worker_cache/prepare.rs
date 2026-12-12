@@ -1579,7 +1579,9 @@ mod tests {
     fn cache_prepare_endpoint_aliases_and_lifetime_descriptions_share_one_lock() {
         let directory = rch_common::testing::short_socket_dir();
         let sockets = directory.path().join("sockets");
-        std::fs::create_dir(&sockets).unwrap();
+        // Not `create_dir`: the fleet's umask 002 would make it group-writable,
+        // and startup refuses such a directory (bd-t19ig).
+        drop(private_directory(&sockets).unwrap());
         let alias = directory.path().join("socket-alias");
         symlink(&sockets, &alias).unwrap();
         let mut owner = StartupLock::new(
@@ -1603,6 +1605,9 @@ mod tests {
             ),
             Err(Errno::WOULDBLOCK)
         );
+        // The last holder releases it for everyone. Unlock before the drop: a
+        // sibling test's fork can keep a copy of this descriptor until it execs.
+        rustix::fs::flock(&inherited, FlockOperation::Unlock).unwrap();
         drop(inherited);
         rustix::fs::flock(
             &contender.endpoint_lock,

@@ -839,7 +839,18 @@ mod unix {
                 Err(Errno::AGAIN)
             );
             drop(second);
-            rustix::fs::flock(&activity, FlockOperation::NonBlockingLockExclusive).unwrap();
+            // A sibling test's fork can keep a copy of the dropped lease until
+            // it execs, so its release may take a moment to show.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while let Err(error) =
+                rustix::fs::flock(&activity, FlockOperation::NonBlockingLockExclusive)
+            {
+                assert!(
+                    error == Errno::AGAIN && std::time::Instant::now() < deadline,
+                    "both uploads released the activity lock: {error}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
             rustix::fs::flock(&activity, FlockOperation::Unlock).unwrap();
 
             for suffix in ["", "nested/leaf"] {

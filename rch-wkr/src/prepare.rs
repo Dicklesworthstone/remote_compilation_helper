@@ -925,7 +925,9 @@ mod tests {
         let path = first.path.clone();
         first.record(IDLE).unwrap();
         drop(first);
-        let second = PrepareTransaction::acquire_in(&project, &directory, Duration::ZERO)
+        // A sibling test's fork can hold the dropped lock's descriptor until
+        // it execs, so allow the release a moment.
+        let second = PrepareTransaction::acquire_in(&project, &directory, Duration::from_secs(5))
             .await
             .unwrap();
         assert_eq!(second.path, path);

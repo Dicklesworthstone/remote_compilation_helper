@@ -274,7 +274,20 @@ fn run_cli(root: &Path, socket: &Path, action: &str, json_output: bool, flags: &
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = command.spawn().unwrap();
+    // A sibling test's fork can still hold the write handle of a copied CLI
+    // until it execs; running the copy then fails with ETXTBSY (bd-04yji).
+    let mut attempts = 0;
+    let mut child = loop {
+        match command.spawn() {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 50 =>
+            {
+                attempts += 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            result => break result.unwrap(),
+        }
+    };
     let deadline = Instant::now() + Duration::from_secs(20);
     while child.try_wait().unwrap().is_none() {
         if Instant::now() >= deadline {

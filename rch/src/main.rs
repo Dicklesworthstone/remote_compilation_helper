@@ -7652,6 +7652,8 @@ mod tests {
         socket
             .set_write_timeout(Some(std::time::Duration::from_secs(2)))
             .unwrap();
+        // EPIPE even if a sibling test's fork still holds `peer`.
+        socket.shutdown(std::net::Shutdown::Write).unwrap();
         drop(peer);
         let ctx = OutputContext::with_writers(
             OutputConfig {
@@ -12485,6 +12487,8 @@ mod tests {
                     socket
                         .set_write_timeout(Some(std::time::Duration::from_secs(2)))
                         .unwrap();
+                    // EPIPE even if a sibling test's fork still holds `peer`.
+                    socket.shutdown(std::net::Shutdown::Write).unwrap();
                     drop(peer);
                     ui::OutputWriter::new(socket, false)
                 } else {

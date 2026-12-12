@@ -4982,6 +4982,18 @@ mod tests {
         .unwrap()
     }
 
+    /// The shared policy's cold prior for a request, and the budget it funds,
+    /// both in GiB. Literals went stale when the policy changed (bd-ul5g5).
+    fn warm_test_cold_gib(request: &rch_common::SelectionRequest) -> (f64, u64) {
+        let prior = rch_common::BuildDiskBudget::cold_growth_gib(
+            request.command.as_deref().expect("test command"),
+        )
+        .expect("test command has a cold prior");
+        let prior = f64::from(prior);
+        let budget = rch_common::BuildDiskBudget::growth_budget_gib(prior);
+        (prior, u64::from(budget))
+    }
+
     fn warm_test_disk(
         endpoint: &WorkerEndpointSnapshot,
         budget: rch_common::BuildDiskBudget,
@@ -5122,7 +5134,8 @@ mod tests {
                 .build_disk_budget_for_endpoint(request, &endpoint)
                 .unwrap()
         };
-        assert_eq!(budget(&narrow).max_growth_bytes, 30 * GIB);
+        let (_, cold_budget) = warm_test_cold_gib(&narrow);
+        assert_eq!(budget(&narrow).max_growth_bytes, cold_budget * GIB);
         assert!(budget(&narrow).warm_policy.is_none());
         assert_eq!(budget(&wide).max_growth_bytes, 102 * GIB);
         let admitted = warm_test_admit(
@@ -5134,7 +5147,10 @@ mod tests {
             60.0,
         )
         .expect("the same narrow command is admitted before any new successful run");
-        assert_eq!(history.reserved_disk_headroom_gib(&admitted.worker_id), 30);
+        assert_eq!(
+            history.reserved_disk_headroom_gib(&admitted.worker_id),
+            cold_budget
+        );
         finish_owned(&history, &admitted, 130);
 
         // A small warmed exact observation does not prove that a wide job
@@ -5210,15 +5226,17 @@ mod tests {
                 .estimate_gib(&family, now),
             Some(2.0)
         );
+        let (cold_prior, cold_budget) = warm_test_cold_gib(&request);
+        assert!(cold_prior > 2.0, "the observed growth must stay below it");
         assert_eq!(
             history.learned_footprint_gib("pooled", request.command.as_deref().unwrap()),
-            Some(24.0),
+            Some(cold_prior),
             "a nonempty baseline proves growth, not the full cost on an empty worker"
         );
         let repeated_budget = selector
             .build_disk_budget_for_endpoint(&request, &endpoint)
             .unwrap();
-        assert_eq!(repeated_budget.max_growth_bytes, 30 * GIB);
+        assert_eq!(repeated_budget.max_growth_bytes, cold_budget * GIB);
         assert!(repeated_budget.warm_policy.is_none());
         let repeated = warm_test_admit(
             &history,
@@ -5241,21 +5259,21 @@ mod tests {
             .unwrap();
         assert_eq!(qualified.max_growth_bytes, 4 * GIB);
         let condition = qualified.warm_policy.unwrap();
-        assert_eq!(condition.cold_growth_bytes, 30 * GIB);
+        assert_eq!(condition.cold_growth_bytes, cold_budget * GIB);
         assert_eq!(condition.pools[0], Some(after));
         let mut empty_worker = endpoint.clone();
         empty_worker.config.host = "empty-worker".into();
         let empty_budget = selector
             .build_disk_budget_for_endpoint(&request, &empty_worker)
             .unwrap();
-        assert_eq!(empty_budget.max_growth_bytes, 30 * GIB);
+        assert_eq!(empty_budget.max_growth_bytes, cold_budget * GIB);
         assert!(empty_budget.warm_policy.is_none());
 
         let next = warm_test_request("pooled", "cargo test -p core --test second");
         let next_budget = selector
             .build_disk_budget_for_endpoint(&next, &endpoint)
             .unwrap();
-        assert_eq!(next_budget.max_growth_bytes, 30 * GIB);
+        assert_eq!(next_budget.max_growth_bytes, cold_budget * GIB);
         assert!(next_budget.warm_policy.is_none());
 
         // Larger attributed allocations from a completed failed build still
@@ -5557,7 +5575,8 @@ mod tests {
             220.0,
         )
         .unwrap();
-        assert_eq!(budget.max_growth_bytes, 30 * GIB);
+        let (_, cold_budget) = warm_test_cold_gib(&request);
+        assert_eq!(budget.max_growth_bytes, cold_budget * GIB);
         record_test_execution(&history, &active);
         let completion = |peak, growth, exit_code| BuildCompletion {
             disk_peak_output_bytes: peak,
@@ -5585,7 +5604,10 @@ mod tests {
                 .unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
             assert!(history.active_build(active.id).is_some());
-            assert_eq!(history.reserved_disk_headroom_gib(&active.worker_id), 30);
+            assert_eq!(
+                history.reserved_disk_headroom_gib(&active.worker_id),
+                cold_budget
+            );
             assert_eq!(
                 history.learned_footprint_gib("failed-growth", request.command.as_deref().unwrap()),
                 None

@@ -450,6 +450,19 @@ mod imp {
     const REGISTRY: usize = 1;
     const PRIVATE_DIR: usize = 2;
 
+    /// A worker process holds one reserve, and exiting releases its locks. The
+    /// unit tests drop reserves inside one process whose sibling tests fork;
+    /// such a child keeps copies of these descriptors until it execs, and the
+    /// locks with them. Unlock explicitly so a drop means what an exit means.
+    #[cfg(test)]
+    impl Drop for Reserve {
+        fn drop(&mut self) {
+            for fd in [&self.fd, &self.dirs[PRIVATE_DIR].fd] {
+                let _ = rustix::fs::flock(fd, FlockOperation::Unlock);
+            }
+        }
+    }
+
     impl Reserve {
         pub(super) fn open(
             registry: &str,
