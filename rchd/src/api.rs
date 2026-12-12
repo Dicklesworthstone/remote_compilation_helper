@@ -6957,12 +6957,12 @@ async fn handle_repo_convergence_dry_run(
     }
 }
 
-/// Handle POST /repo-convergence/repair — trigger convergence repair for a worker.
+/// Handle POST /repo-convergence/repair — reset tracked convergence state for a worker.
 ///
-/// Resets budget and marks the worker for re-convergence. Bypasses hysteresis
-/// since this is a deliberate operator action. Does NOT invoke the actual
-/// adapter (that happens in the background convergence loop); this just
-/// unblocks the state machine so the next convergence cycle picks it up.
+/// Resets budget and marks a tracked worker for re-convergence. Bypasses
+/// hysteresis since this is a deliberate operator action. Note (`bd-vkjgg`):
+/// no daemon-side convergence adapter currently populates `RepoConvergenceService`;
+/// per-build sync runs on demand via `rch`, so untracked workers return `noop`.
 async fn handle_repo_convergence_repair(
     ctx: &DaemonContext,
     worker_id: &WorkerId,
@@ -6979,7 +6979,7 @@ async fn handle_repo_convergence_repair(
                 previous_state: previous_state.to_string(),
                 new_state: new_state.to_string(),
                 message: format!(
-                    "Worker convergence reset from {} to {}. Next convergence cycle will attempt sync.",
+                    "Worker convergence state reset from {} to {}.",
                     previous_state, new_state
                 ),
             })
@@ -6990,7 +6990,7 @@ async fn handle_repo_convergence_repair(
             action: "none".into(),
             previous_state: "stale".into(),
             new_state: "stale".into(),
-            message: "Worker not tracked — nothing to repair.".into(),
+            message: "Worker not tracked — daemon-side repo convergence adapter is not wired; per-build sync runs on demand via rch.".into(),
         }),
     }
 }

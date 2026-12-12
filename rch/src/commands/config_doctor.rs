@@ -1029,9 +1029,11 @@ mod tests {
         config.path_topology.canonical_root = Some("/data/projects".to_string());
         config.path_topology.alias_root = Some("/dp".to_string());
 
-        let mut worker = WorkerConfig::default();
-        worker.id = rch_common::WorkerId::new("worker-valid");
-        worker.remote_base = Some("/var/tmp/rch-worker".to_string());
+        let worker = WorkerConfig {
+            id: rch_common::WorkerId::new("worker-valid"),
+            remote_base: Some("/var/tmp/rch-worker".to_string()),
+            ..Default::default()
+        };
 
         let mut diagnostics = Vec::new();
         check_remote_paths_with_workers(&config, &[worker], &mut diagnostics);
@@ -1050,9 +1052,11 @@ mod tests {
         config.path_topology.canonical_root = Some("/".to_string());
         config.path_topology.alias_root = Some("/dp;rm -rf /".to_string());
 
-        let mut worker = WorkerConfig::default();
-        worker.id = rch_common::WorkerId::new("worker-bad");
-        worker.remote_base = Some("/tmp/bad$(whoami)".to_string());
+        let worker = WorkerConfig {
+            id: rch_common::WorkerId::new("worker-bad"),
+            remote_base: Some("/tmp/bad$(whoami)".to_string()),
+            ..Default::default()
+        };
 
         let mut diagnostics = Vec::new();
         check_remote_paths_with_workers(&config, &[worker], &mut diagnostics);

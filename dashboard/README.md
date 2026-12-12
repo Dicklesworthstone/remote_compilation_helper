@@ -179,6 +179,26 @@ fleet view that looks live.
 
 Set `RCH_DASH_VERCEL_PROJECT` to control the project name.
 
+### Opening from the CLI (`rch web`)
+
+Once the dashboard is deployed, register its URL in your RCH configuration so
+operators can jump straight to it from any terminal:
+
+```sh
+rch config set dashboard.url https://<your-project>.vercel.app
+rch web                     # opens the configured dashboard URL in your browser
+rch web --url https://...   # open a one-off URL without modifying config
+rch web --print-only        # print the resolved URL (useful over SSH / scripts)
+```
+
+For clean-checkout verification without a live snapshot or production secrets,
+`npm run build && npm run build:api && npm test` bundles an empty fallback
+envelope (so `/api/fleet` answers `200` on `?view=help` and `500` on bundled
+reads) and executes the full endpoint test suite against a synthetic encrypted
+fixture. Production deploys via `scripts/deploy-vercel.sh` enforce
+`RCH_DASH_REQUIRE_SNAPSHOT=1` and still refuse to publish unless a real
+encrypted `public/data/fleet.enc.json` exists.
+
 ### GitHub Pages
 
 ```sh

@@ -102,3 +102,37 @@ build (`run3/baseline.json`, probes re-run on desktop, 390px, and 4×-throttled 
 
 Round-2 conclusion: unchanged. Steady state remains single-digit ms with zero long tasks; the
 only measured hotspot is still the intentional security parameter. Truthful null result again.
+
+---
+
+# Round 3 — gzip-before-encrypt, string-table compaction, and clean-checkout harness (2026-12-11, `bd-fzcbe`)
+
+Measured on Linux x86_64, Node v26.15.0, Vite 7.3.6, after landing gzip-before-encrypt
+(`tools/envelope.mjs`), string-table interning/rehydration (`tools/snapshot.mjs` +
+`src/crypto.ts:162-178`), and the scaling harness (`tools/scaling.mjs`).
+
+## Clean-checkout bundle & endpoint measurements
+
+- **Production client bundle (`npm run build`):** `268.41 kB` JS (`83.04 kB` gzip), `21.77 kB` CSS (`5.13 kB` gzip), `1.48 kB` HTML (`0.61 kB` gzip), built in `823 ms`.
+- **Clean-checkout API bundle (`RCH_DASH_BUNDLED_SNAPSHOT=/nonexistent npm run build:api`):** exits `0` via virtual empty fallback `{}`; `/api/fleet?view=help` returns `200`, authenticated bundled requests return `500 no snapshot bundled with this deployment`; `RCH_DASH_REQUIRE_SNAPSHOT=1` (enforced by `scripts/deploy-vercel.sh`) fails closed when `public/data/fleet.enc.json` is absent.
+- **Endpoint KDF-cache & wire checks (`npm test`, synthetic n=10 encrypted fixture):**
+  - Warm authenticated request: `2.7 ms` CPU vs `81.8 ms` uncached (`30.3×` for wrong passphrase, `32.6×` for near-miss).
+  - Compressed envelope ciphertext: `7,479 B` (~7.3 KB) for a `~53.8 KB` plaintext snapshot; TOON response `7,774 B` vs `20,330 B` JSON (`62%` smaller).
+
+## Pure-stage scaling sweep (`node tools/scaling.mjs --n 1,10,50`)
+
+| Metric / Stage | n=1 (2w) | n=10 (16w) | n=50 (80w) | Verdict |
+|---|---|---|---|---|
+| Plaintext JSON | 21.0 KB | 53.8 KB | 213.0 KB | linear |
+| Gzip -9 payload | 2.4 KB | 7.3 KB (7.4×) | 30.5 KB (7.0×) | linear |
+| Encrypted envelope on disk | 3.5 KB | 10.0 KB | 41.0 KB | linear |
+| LLM view (TOON) | 2.0 KB | 7.6 KB | 24.6 KB | linear |
+| `internSnapshotStrings` CPU | 0.082 ms | 0.203 ms | 0.948 ms | linear |
+| `gzip -9` CPU | 0.202 ms | 0.731 ms | 6.440 ms | linear |
+| `AES-GCM encrypt` CPU | 0.169 ms | 0.071 ms | 0.263 ms | linear |
+| `gunzip` inflate CPU | 0.074 ms | 0.118 ms | 0.701 ms | linear |
+| `rehydrateStrings` CPU | 0.108 ms | 0.333 ms | 2.760 ms | linear |
+| `classifyAll` CPU | 0.012 ms | 0.036 ms | 0.873 ms | linear |
+| `encodeView toon` CPU | 0.517 ms | 1.755 ms | 2.626 ms | linear |
+
+**Super-linear stages (`exponent >= 1.18, R² >= 0.85`):** none observed up to `n=50` (80 workers / 3,200 observations). PBKDF2 (`~82 ms` uncached) remains the intentional dominant CPU cost; all collector/deflate/intern/inflate/classify stages stay under `7 ms` even at 5× today's fleet size.
