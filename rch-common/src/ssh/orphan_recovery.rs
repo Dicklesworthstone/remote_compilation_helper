@@ -411,7 +411,12 @@ mod tests {
 
     #[test]
     fn candidate_refuses_non_socket_and_symlinked_children_without_removing_them() {
-        let temp = tempfile::tempdir().unwrap();
+        // Directory::open refuses a group-writable root, which is what a plain
+        // tempdir() is under umask 002.
+        let temp = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
         let root = Directory::open(temp.path()).unwrap();
         let name = OsString::from("rch-abc123");
         let child = temp.path().join(&name);

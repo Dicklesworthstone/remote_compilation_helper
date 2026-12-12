@@ -346,62 +346,35 @@ fn create_running_image_alias(alias: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Give the helper its own file, never another name for the running executable.
+///
+/// macOS identifies a process by the newest name of its executable's inode. A
+/// hard link here therefore renamed the live daemon to this private temporary
+/// path: macOS saved the user's removable-volume permission for that path and
+/// refused the daemon again at the next SSH master (bd-646my). A symlink does
+/// not work either: XNU takes the process name from the resolved final
+/// component, so a kill by daemon name would select the helper too.
 #[cfg(any(not(target_os = "linux"), test))]
 fn create_executable_alias(executable: &Path, alias: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
     let original = std::fs::symlink_metadata(executable)?;
     if !original.is_file() {
         return Err(io::Error::other(
             "SSH guardian executable is not a regular file",
         ));
     }
-    match std::fs::hard_link(executable, alias) {
-        Ok(()) => {
-            let linked = std::fs::symlink_metadata(alias)?;
-            if !linked.is_file() || !same_file(&original, &linked) {
-                return Err(io::Error::other("SSH guardian executable identity changed"));
-            }
-            // Do not chmod a hard link: it is the installed executable inode.
-            Ok(())
-        }
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::CrossesDevices
-                    | io::ErrorKind::PermissionDenied
-                    | io::ErrorKind::Unsupported
-            ) =>
-        {
-            // XNU uses the resolved final component for the kernel process
-            // name, so a symlink would leave it as rchd. Split-filesystem or
-            // protected installations need a private executable copy instead.
-            // Prefer the zero-copy hard link, and retire either with its dir.
-            copy_executable_alias(executable, alias, &original)
-        }
-        // In particular, never replace an already existing alias.
-        Err(error) => Err(error),
-    }
-}
-
-#[cfg(any(not(target_os = "linux"), test))]
-fn copy_executable_alias(
-    executable: &Path,
-    alias: &Path,
-    original: &std::fs::Metadata,
-) -> io::Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
     let mut source = std::fs::File::open(executable)?;
-    if !same_file(original, &source.metadata()?) {
+    if !same_file(&original, &source.metadata()?) {
         return Err(io::Error::other("SSH guardian executable identity changed"));
     }
-    let mut destination = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o700)
-        .open(alias)?;
-    let copied = io::copy(&mut source, &mut destination)?;
+    // Neither form replaces an already existing alias.
+    let destination = match clone_executable(&source, alias)? {
+        Some(clone) => clone,
+        None => copy_executable(&mut source, alias)?,
+    };
     let after = source.metadata()?;
-    if copied != original.len()
+    if destination.metadata()?.len() != original.len()
         || after.len() != original.len()
         || after.mtime() != original.mtime()
         || after.mtime_nsec() != original.mtime_nsec()
@@ -416,6 +389,38 @@ fn copy_executable_alias(
         return Err(io::Error::other("SSH guardian executable alias changed"));
     }
     Ok(())
+}
+
+/// Clone on APFS: immediate, and no second copy of the executable on disk.
+/// `None` means this filesystem pair cannot clone and nothing was created.
+#[cfg(target_os = "macos")]
+fn clone_executable(source: &std::fs::File, alias: &Path) -> io::Result<Option<std::fs::File>> {
+    use rustix::fs::{CWD, CloneFlags, fclonefileat};
+    use rustix::io::Errno;
+
+    match fclonefileat(source, CWD, alias, CloneFlags::empty()) {
+        Ok(()) => std::fs::File::open(alias).map(Some),
+        Err(Errno::XDEV | Errno::NOTSUP) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(all(any(not(target_os = "linux"), test), not(target_os = "macos")))]
+fn clone_executable(_: &std::fs::File, _: &Path) -> io::Result<Option<std::fs::File>> {
+    Ok(None)
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+fn copy_executable(source: &mut std::fs::File, alias: &Path) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut destination = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .open(alias)?;
+    io::copy(source, &mut destination)?;
+    Ok(destination)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -751,7 +756,14 @@ exit 37
         let alias = root.path().join(EXECUTABLE_NAME);
         // A small disposable native executable keeps this regression separate
         // from the test runner's own image and any concurrently running tests.
-        std::fs::copy("/bin/sh", &executable).unwrap();
+        // Let cp hold the only writable descriptor. One opened here can leak
+        // into a concurrent test's fork and fail the spawn with ETXTBSY.
+        let copied = std::process::Command::new("cp")
+            .arg("/bin/sh")
+            .arg(&executable)
+            .status()
+            .unwrap();
+        assert!(copied.success());
         create_running_image_alias(&alias).unwrap();
         assert_eq!(
             std::fs::read_link(&alias).unwrap(),
@@ -814,22 +826,6 @@ exec "$1/rch-ssh-guard" -c 'printf "resumed\n" > "$1/resumed"' rch-image-resumed
     }
 
     #[test]
-    fn executable_hard_link_preserves_installed_file_permissions() {
-        let root = tempfile::tempdir().unwrap();
-        let executable = root.path().join("installed-rchd");
-        let alias = root.path().join(EXECUTABLE_NAME);
-        std::fs::write(&executable, b"private fixture executable").unwrap();
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o500)).unwrap();
-        let original = std::fs::metadata(&executable).unwrap();
-        create_executable_alias(&executable, &alias).unwrap();
-        assert!(same_file(
-            &original,
-            &std::fs::symlink_metadata(&alias).unwrap()
-        ));
-        assert_eq!(std::fs::metadata(executable).unwrap().mode() & 0o777, 0o500);
-    }
-
-    #[test]
     fn executable_alias_never_replaces_an_existing_path() {
         let root = tempfile::tempdir().unwrap();
         let executable = root.path().join("installed-rchd");
@@ -851,31 +847,24 @@ exec "$1/rch-ssh-guard" -c 'printf "resumed\n" > "$1/resumed"' rch-image-resumed
     }
 
     #[test]
-    fn executable_copy_is_private_complete_and_never_overwrites() {
+    fn executable_alias_is_a_private_complete_file_not_another_link() {
         let root = tempfile::tempdir().unwrap();
         let executable = root.path().join("installed-rchd");
         let alias = root.path().join(EXECUTABLE_NAME);
         let bytes: Vec<u8> = (0..=255).cycle().take(17 * 1024).collect();
         std::fs::write(&executable, &bytes).unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o500)).unwrap();
-        let original = std::fs::metadata(&executable).unwrap();
-        copy_executable_alias(&executable, &alias, &original).unwrap();
+        create_executable_alias(&executable, &alias).unwrap();
         let copied = std::fs::symlink_metadata(&alias).unwrap();
         assert!(copied.is_file());
-        assert!(!same_file(&original, &copied));
         assert_eq!(copied.mode() & 0o777, 0o700);
         assert_eq!(std::fs::read(&alias).unwrap(), bytes);
-        assert_eq!(
-            std::fs::metadata(&executable).unwrap().mode() & 0o777,
-            0o500
-        );
-        assert_eq!(
-            copy_executable_alias(&executable, &alias, &original)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::AlreadyExists
-        );
-        assert_eq!(std::fs::read(alias).unwrap(), bytes);
+        // A second link to the installed inode is what renames a running
+        // daemon on macOS. It must keep its only name, and its own mode.
+        let installed = std::fs::symlink_metadata(&executable).unwrap();
+        assert!(!same_file(&installed, &copied));
+        assert_eq!(installed.nlink(), 1);
+        assert_eq!(installed.mode() & 0o777, 0o500);
     }
 
     #[test]
