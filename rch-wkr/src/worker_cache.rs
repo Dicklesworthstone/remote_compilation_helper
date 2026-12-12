@@ -58,6 +58,15 @@ mod native {
     const ACTIVE: &str = "RCH_RABS_WORKER_ACTIVE";
     const MILLISECOND: u64 = 1_000_000;
     const CLEANUP: Duration = Duration::from_millis(250);
+    /// Time to prove that the preparation session is empty. The proof starts a
+    /// checker process that reads every process on the worker twice, and Cargo
+    /// is refused when the time runs out, so a busy worker needs far more than
+    /// the few milliseconds an idle one takes (bd-yeumf).
+    const SETTLEMENT: Duration = Duration::from_secs(5);
+    /// Time for the relay process to start and pass on a diagnostic. It only
+    /// delays Cargo when the reader of stderr is stuck; too short a limit drops
+    /// the one line that says why Cargo was refused.
+    const RELAY: Duration = Duration::from_secs(1);
     const RESPONSE_LIMIT: usize = 1024 * 1024;
     const LOG_LIMIT: usize = 16 * 1024;
     const HEADER: usize = 10;
@@ -340,13 +349,11 @@ mod native {
         }
 
         fn settle(&mut self) -> Result<()> {
-            let end = now_ns() + CLEANUP.as_nanos() as u64;
+            let end = now_ns() + SETTLEMENT.as_nanos() as u64;
             self.kill()?;
             // Keep the guardian unreaped through the independent full-session
             // census. A dead main thread with live siblings is not settlement.
-            if !crate::source_control::session_quiescent(self.pid, CLEANUP)? {
-                return Err(invalid("preparation session is not quiescent"));
-            }
+            crate::source_control::session_quiescent(self.pid, SETTLEMENT)?;
             self.reap(end)
         }
     }
@@ -499,10 +506,9 @@ mod native {
         })();
         let settled = guardian.settle();
         drop(owner);
-        if settled.is_err() {
-            return Err(invalid(
-                "preparation cleanup is unconfirmed; Cargo was not run",
-            ));
+        if let Err(error) = settled {
+            // Never `Interrupted`, which the caller reads as a cancellation.
+            return Err(io::Error::other(error.to_string()));
         }
         if signals.number() != 0 {
             return Err(io::Error::new(
@@ -738,7 +744,7 @@ mod native {
     fn diagnostic_relay() -> Result<()> {
         close_inherited_descriptors()?;
         let group = rustix::process::setsid()?;
-        let deadline = now_ns() + 100 * MILLISECOND;
+        let deadline = now_ns() + RELAY.as_nanos() as u64;
         std::thread::spawn(move || {
             while now_ns() < deadline {
                 std::thread::sleep(Duration::from_millis(5));
@@ -757,7 +763,7 @@ mod native {
             return;
         }
         let result = (|| -> Result<()> {
-            let end = now_ns() + 100 * MILLISECOND;
+            let end = now_ns() + RELAY.as_nanos() as u64;
             let child = Command::new(native_worker_executable()?)
                 .args(["worker-cache", "--diagnostics"])
                 .stdin(Stdio::piped())
@@ -839,7 +845,10 @@ mod native {
             return exec_command(arguments, None);
         }
         let end = now_ns() + budget * MILLISECOND;
-        let Ok(watchdog) = Watchdog::new(end + 1_000 * MILLISECOND) else {
+        // The watchdog covers a blocked owner, so it must outlast every bounded
+        // step that follows preparation.
+        let hard_end = end + (SETTLEMENT + RELAY).as_nanos() as u64 + 1_000 * MILLISECOND;
+        let Ok(watchdog) = Watchdog::new(hard_end) else {
             // No preparation child or daemon exists yet. Failure to acquire
             // supervision resources can still safely preserve stock Cargo.
             return setup_unavailable(arguments, policy, "preparation watchdog is unavailable");
@@ -883,10 +892,13 @@ mod native {
                     number as i32
                 }
             }
-            Ok(_) if number != 0 => 128 + number as i32,
-            _ => {
+            Ok(_) => 128 + number as i32,
+            Err(error) => {
                 replay_diagnostics(
-                    b"rch: RABS preparation cleanup is unconfirmed; Cargo was not run\n",
+                    format!(
+                        "rch: RABS preparation cleanup is unconfirmed; Cargo was not run ({error})\n"
+                    )
+                    .as_bytes(),
                 );
                 UNCONFIRMED
             }

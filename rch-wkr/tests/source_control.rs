@@ -146,6 +146,18 @@ impl Running {
             thread::sleep(Duration::from_millis(5));
         }
     }
+
+    /// The marker alone cannot tell an operator what to fix.
+    #[cfg(target_os = "linux")]
+    fn refused_because(&self, reason: &str) {
+        let err = String::from_utf8_lossy(&self.err);
+        let marker = "RCH_SOURCE_NAMESPACE_CONTROL_UNSETTLED cause=execution-or-process-settlement-unconfirmed: ";
+        assert!(
+            err.strip_prefix(marker)
+                .is_some_and(|rest| rest.starts_with(reason) && rest.lines().count() == 1),
+            "{err}"
+        );
+    }
 }
 
 impl Drop for Running {
@@ -801,6 +813,7 @@ fn killed_or_stopped_guardian_never_authorizes_readiness() {
         guardian.signal(signal);
         assert_eq!(running.finish(5), 73);
         assert!(running.out.is_empty());
+        running.refused_because("the guardian ");
         fixture.wait_dead(2);
         guardian.wait_dead(2);
     }
@@ -934,6 +947,7 @@ fn stopped_or_killed_census_never_authorizes_readiness() {
         checker.signal(signal);
         assert_eq!(running.finish(5), 73);
         assert!(running.out.is_empty());
+        running.refused_because("the process census gave no answer (");
         checker.wait_dead(2);
         assert!(
             !fixture.dead(),

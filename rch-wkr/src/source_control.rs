@@ -13,7 +13,7 @@ use std::ffi::OsString;
 pub(crate) fn session_quiescent(
     leader: rustix::process::Pid,
     allowance: std::time::Duration,
-) -> std::io::Result<bool> {
+) -> std::io::Result<()> {
     imp::session_quiescent(leader, allowance)
 }
 
@@ -62,7 +62,10 @@ mod imp {
     const TICK: u64 = 20_000_000;
     const GUARDIAN: &str = "--guardian";
     const CHECKER: &str = "--checker";
-    const UNSETTLED: &[u8] = b"RCH_SOURCE_NAMESPACE_CONTROL_UNSETTLED cause=execution-or-process-settlement-unconfirmed\n";
+    /// Controllers match this prefix; the reason after it is for people.
+    const UNSETTLED: &str =
+        "RCH_SOURCE_NAMESPACE_CONTROL_UNSETTLED cause=execution-or-process-settlement-unconfirmed";
+    const REASON_LIMIT: usize = 512;
     const OVERFLOW: &[u8] = b"RCH: namespace control output exceeded its byte bound\n";
     const READINESS: &[u8] = b"RCH: namespace control returned invalid readiness\n";
 
@@ -70,6 +73,24 @@ mod imp {
 
     fn invalid(message: &'static str) -> io::Error {
         io::Error::new(io::ErrorKind::InvalidData, message)
+    }
+
+    /// One bounded ASCII line, whatever a process name or record contained.
+    fn reason(text: &str) -> String {
+        let mut line = String::new();
+        for character in text.chars() {
+            if character == ' ' || character.is_ascii_graphic() {
+                line.push(character);
+            } else {
+                line.extend(character.escape_default());
+            }
+        }
+        line.truncate(REASON_LIMIT);
+        line
+    }
+
+    fn unsettled(error: &io::Error) -> Vec<u8> {
+        format!("{UNSETTLED}: {}\n", reason(&error.to_string())).into_bytes()
     }
 
     fn now() -> u64 {
@@ -265,7 +286,7 @@ mod imp {
         };
         match observe(replies, scale) {
             Ok(status) => status,
-            Err(_) => diagnostic(UNSETTLED),
+            Err(error) => diagnostic(&unsettled(&error)),
         }
     }
 
@@ -508,28 +529,30 @@ mod imp {
         let mut eof = false;
         let mut payload = None;
         let mut requested = false;
-        let mut failure = UNSETTLED;
-        let result = (|| -> Result<bool> {
+        let mut failure = None;
+        let result = (|| -> Result<()> {
             while now() < settlement && !interrupted.load(Ordering::SeqCst) {
                 if receive(&owner, &mut frame, FRAME_LIMIT, &mut eof)? {
-                    return Ok(false);
+                    return Err(invalid("the guardian's reply exceeded its bound"));
                 }
                 if frame.first() == Some(&b'X') {
                     if frame.len() >= 2 {
                         if frame == b"XO" {
-                            failure = OVERFLOW;
+                            failure = Some(OVERFLOW);
                         }
-                        return Ok(false);
+                        return Err(invalid("the guardian reported a failure"));
                     }
                 } else if !requested && let Some(result) = Payload::read(&frame)? {
                     if result.code == 0 && !replies.contains(&result.stdout.as_slice()) {
-                        failure = READINESS;
-                        return Ok(false);
+                        failure = Some(READINESS);
+                        return Err(invalid("the program's reply was not expected"));
                     }
                     // A stop, continue, or death before this request cannot
                     // authorize a receipt, even if program bytes look valid.
-                    if guardian.state(true)?.is_some() {
-                        return Ok(false);
+                    if let Some(state) = guardian.state(true)? {
+                        return Err(io::Error::other(format!(
+                            "the guardian changed state before its result was accepted: {state:?}"
+                        )));
                     }
                     write_before(&owner, b"F", execution, &interrupted)?;
                     payload = Some(result);
@@ -537,7 +560,9 @@ mod imp {
                 }
                 if let Some(state) = guardian.state(true)? {
                     if !requested || state.stopped() || state.continued() {
-                        return Ok(false);
+                        return Err(io::Error::other(format!(
+                            "the guardian changed state early (result accepted: {requested}): {state:?}"
+                        )));
                     }
                     break;
                 }
@@ -547,44 +572,55 @@ mod imp {
                 pause(&mut [PollFd::new(&owner, PollFlags::IN)], settlement)?;
             }
             guardian.signal()?;
-            if !requested || interrupted.load(Ordering::SeqCst) || now() >= settlement {
-                return Ok(false);
+            let check = || {
+                if interrupted.load(Ordering::SeqCst) {
+                    Err(invalid("interrupted"))
+                } else if now() >= settlement {
+                    Err(invalid("the time limit passed"))
+                } else {
+                    Ok(())
+                }
+            };
+            check()?;
+            if !requested {
+                return Err(invalid("the guardian ended without a result"));
             }
             // The guardian stays unreaped throughout both complete snapshots.
-            if !quiescent(guardian.pid, settlement, &interrupted)? {
-                return Ok(false);
-            }
+            quiescent(guardian.pid, settlement, &interrupted)?;
             let status = guardian.reap(settlement)?;
             while !eof {
                 if receive(&owner, &mut frame, FRAME_LIMIT, &mut eof)? {
-                    return Ok(false);
+                    return Err(invalid("the guardian's reply exceeded its bound"));
                 }
-                if !eof && now() >= settlement {
-                    return Ok(false);
+                if !eof {
+                    check()?;
                 }
             }
             let Some(payload) = &payload else {
-                return Ok(false);
+                return Err(invalid("the guardian ended without a result"));
             };
             let mut expected = payload.frame();
             expected.push(b'D');
-            Ok(status.signal() == Some(signal_hook::consts::SIGKILL)
-                && frame == expected
-                && now() < settlement
-                && !interrupted.load(Ordering::SeqCst))
+            if status.signal() != Some(signal_hook::consts::SIGKILL) || frame != expected {
+                return Err(io::Error::other(format!(
+                    "the guardian did not confirm its result ({status}; {} of {} reply bytes)",
+                    frame.len(),
+                    expected.len()
+                )));
+            }
+            check()
         })();
         // Drop always attempts exact-child and pinned-group revocation before
         // releasing ownership, including every malformed/oversized response.
         drop(guardian);
         drop(owner);
-        let mut output = if matches!(result, Ok(true)) {
-            payload.ok_or_else(|| invalid("missing settled result"))?
-        } else {
-            Payload {
+        let mut output = match result {
+            Ok(()) => payload.ok_or_else(|| invalid("missing settled result"))?,
+            Err(error) => Payload {
                 code: REFUSED as u8,
                 stdout: Vec::new(),
-                stderr: failure.to_vec(),
-            }
+                stderr: failure.map_or_else(|| unsettled(&error), <[u8]>::to_vec),
+            },
         };
         if output.code >= 128 {
             output.stderr.extend_from_slice(format!(
@@ -864,48 +900,60 @@ mod imp {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn session_quiescent(group: Pid, allowance: Duration) -> Result<bool> {
+    pub(super) fn session_quiescent(group: Pid, allowance: Duration) -> Result<()> {
         let nanos = u64::try_from(allowance.as_nanos())
             .map_err(|_| invalid("unbounded session-settlement allowance"))?;
         quiescent(group, now().saturating_add(nanos), &AtomicBool::new(false))
     }
 
-    fn quiescent(group: Pid, deadline: u64, interrupted: &AtomicBool) -> Result<bool> {
+    /// Ok only after the checker's exact receipt; every error says why not.
+    fn quiescent(group: Pid, deadline: u64, interrupted: &AtomicBool) -> Result<()> {
         let (mut child, owner) = launch(
             CHECKER,
             &[group.as_raw_pid().to_string(), deadline.to_string()],
             false,
             deadline,
         )?;
+        let refused = |bytes: &[u8], end: &str| {
+            io::Error::other(if bytes.is_empty() {
+                format!("the process census gave no answer ({end})")
+            } else {
+                format!("process census: {}", String::from_utf8_lossy(bytes))
+            })
+        };
         let mut bytes = Vec::new();
         let mut eof = false;
         while now() < deadline && !interrupted.load(Ordering::SeqCst) {
-            if receive(&owner, &mut bytes, 1, &mut eof)? {
-                return Ok(false);
+            if receive(&owner, &mut bytes, REASON_LIMIT, &mut eof)? {
+                return Err(invalid("the process census answer exceeded its bound"));
             }
             if let Some(state) = child.state(true)? {
                 if state.stopped() || state.continued() {
-                    return Ok(false);
+                    return Err(refused(&[], &format!("{state:?}")));
                 }
                 // Keep its PID pinned through signalling its own ps/helper
                 // group, just as for the execution guardian.
                 child.signal()?;
                 let status = child.reap(deadline)?;
                 while !eof {
-                    if receive(&owner, &mut bytes, 1, &mut eof)? || now() >= deadline {
-                        return Ok(false);
+                    if receive(&owner, &mut bytes, REASON_LIMIT, &mut eof)? || now() >= deadline {
+                        return Err(invalid("the process census answer was incomplete"));
                     }
                 }
-                return Ok(status.success()
-                    && bytes == b"E"
-                    && !interrupted.load(Ordering::SeqCst));
+                if interrupted.load(Ordering::SeqCst) {
+                    return Err(invalid("interrupted"));
+                }
+                if status.success() && bytes == b"E" {
+                    return Ok(());
+                }
+                return Err(refused(&bytes, &status.to_string()));
             }
             if eof && bytes != b"E" {
-                return Ok(false);
+                return Err(refused(&bytes, "it closed its channel"));
             }
             pause(&mut [PollFd::new(&owner, PollFlags::IN)], deadline)?;
         }
-        Ok(false)
+        Err(invalid("the process census did not finish in time"))
     }
 
     fn checker(arguments: &[OsString]) -> Result<i32> {
@@ -938,6 +986,26 @@ mod imp {
         for descriptor in descriptors {
             let _ = nix::unistd::close(descriptor);
         }
+        if let Err(error) = settled_session(group, deadline, &interrupted) {
+            // Sent before this returns: dropping `own` kills this process too.
+            let text = reason(&error.to_string());
+            let _ = write_before(
+                rustix::stdio::stdout(),
+                text.as_bytes(),
+                deadline,
+                &interrupted,
+            );
+            return Err(error);
+        }
+        write_before(rustix::stdio::stdout(), b"E", deadline, &interrupted)?;
+        // Normal exit, not the Drop-time group kill, is part of the
+        // receipt. The observer still signals the pinned checker group.
+        std::mem::forget(own);
+        Ok(0)
+    }
+
+    /// Ok once two complete consecutive censuses found the session empty.
+    fn settled_session(group: Pid, deadline: u64, interrupted: &AtomicBool) -> Result<()> {
         let mut consecutive = 0;
         while now() < deadline && !interrupted.load(Ordering::SeqCst) {
             consecutive = if session_empty(group)? {
@@ -946,17 +1014,13 @@ mod imp {
                 0
             };
             if consecutive == 2 {
-                write_before(rustix::stdio::stdout(), b"E", deadline, &interrupted)?;
-                // Normal exit, not the Drop-time group kill, is part of the
-                // receipt. The observer still signals the pinned checker group.
-                std::mem::forget(own);
-                return Ok(0);
+                return Ok(());
             }
             std::thread::sleep(Duration::from_millis(10));
         }
         Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            "source census expired",
+            "the session was still running when the time limit passed",
         ))
     }
 
@@ -985,7 +1049,40 @@ mod imp {
 
     #[cfg(target_os = "linux")]
     fn record(path: impl AsRef<Path>) -> Result<Record> {
-        let bytes = bounded_file(path, 8192)?;
+        let path = path.as_ref();
+        record_from(path, || bounded_file(path, 8192))
+    }
+
+    /// Parses one stat record, reading it once more if the first copy is
+    /// rejected, as the disk supervisor's census does (bd-3cgr2).
+    ///
+    /// A process that is looked up just before the kernel removes it prints
+    /// state X, group and session -1 and no threads. One such stranger anywhere
+    /// on the worker used to refuse the whole control (bd-f4vf9). The second
+    /// read finds it gone, which keeps its errno and is ordinary churn for
+    /// every caller. A second rejection still fails closed, and names the
+    /// record.
+    #[cfg(target_os = "linux")]
+    fn record_from(path: &Path, mut read: impl FnMut() -> Result<Vec<u8>>) -> Result<Record> {
+        if let Ok(record) = parse_record(&read()?) {
+            return Ok(record);
+        }
+        let bytes = read()?;
+        parse_record(&bytes).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "{error} at {} on two reads ({} bytes: {})",
+                    path.display(),
+                    bytes.len(),
+                    String::from_utf8_lossy(&bytes[..bytes.len().min(160)])
+                ),
+            )
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn parse_record(bytes: &[u8]) -> Result<Record> {
         let separator = bytes
             .windows(2)
             .rposition(|bytes| bytes == b") ")
@@ -1318,9 +1415,57 @@ mod imp {
                     ..leader()
                 }),
             ] {
-                std::fs::write(&path, malformed).unwrap();
-                assert!(record(&path).is_err());
+                std::fs::write(&path, &malformed).unwrap();
+                let error = record(&path).unwrap_err().to_string();
+                let evidence = format!("({} bytes: {malformed})", malformed.len());
+                assert!(
+                    error.contains(path.to_str().unwrap()) && error.ends_with(&evidence),
+                    "{error}"
+                );
             }
+        }
+
+        #[test]
+        fn rejected_record_is_read_again_before_it_refuses_the_census() {
+            // As read on a busy worker on 2026-12-12.
+            const EXITING: &str = "3804040 (true) X 0 -1 -1 0 -1 4227084 82 0 0 0 0 1 0 0 16 -4 \
+                0 0 18541036 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 17 4 0 0 0 0 0 0 0 0 0 0 0 0 0\n";
+            let replay = |reads: Vec<Result<String>>| {
+                let mut reads = reads.into_iter();
+                let mut count = 0;
+                let result = record_from(Path::new("/proc/41/stat"), || {
+                    count += 1;
+                    reads.next().unwrap().map(String::into_bytes)
+                });
+                (result, count)
+            };
+            let valid = || Ok(encode(&leader()));
+            let exiting = || Ok(EXITING.to_owned());
+
+            let (accepted, reads) = replay(vec![valid()]);
+            assert_eq!((accepted.unwrap(), reads), (leader(), 1));
+
+            // The errno must survive: callers skip a process that is gone.
+            for errno in [Errno::NOENT, Errno::SRCH] {
+                let (gone, reads) = replay(vec![exiting(), Err(errno.into())]);
+                assert_eq!(
+                    (gone.unwrap_err().raw_os_error(), reads),
+                    (Some(errno.raw_os_error()), 2)
+                );
+            }
+
+            let (reread, reads) = replay(vec![exiting(), valid()]);
+            assert_eq!((reread.unwrap(), reads), (leader(), 2));
+
+            let (rejected, reads) = replay(vec![exiting(), exiting()]);
+            let rejected = rejected.unwrap_err();
+            assert_eq!((rejected.raw_os_error(), reads), (None, 2));
+            assert!(
+                rejected
+                    .to_string()
+                    .starts_with("invalid process number at /proc/41/stat on two reads ("),
+                "{rejected}"
+            );
         }
 
         #[test]
@@ -1410,6 +1555,12 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn refusal_reason_is_one_bounded_ascii_line() {
+            assert_eq!(reason("(a\tb)\nRCH_X é"), "(a\\tb)\\nRCH_X \\u{e9}");
+            assert_eq!(reason(&"é".repeat(8192)).len(), REASON_LIMIT);
+        }
 
         #[test]
         fn strict_scale_and_reply_contracts() {

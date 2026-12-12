@@ -374,7 +374,9 @@ fn attach_only_never_starts_or_recovers_a_missing_or_stale_daemon() {
             if stale {
                 let listener = UnixListener::bind(&fixture.socket).unwrap();
                 fs::set_permissions(&fixture.socket, fs::Permissions::from_mode(0o600)).unwrap();
-                drop(listener);
+                // Closing is not enough: a sibling test's fork can hold a copy
+                // until it execs, and connecting would then still succeed.
+                rustix::net::shutdown(&listener, rustix::net::Shutdown::Both).unwrap();
             }
             let arguments = opaque_arguments();
             let mut policy = vec!["--no-start"];
@@ -567,7 +569,8 @@ fn bounded_configuration_failure_reaps_stopped_descendants_before_cargo() {
         let mut command = fixture.command_with_policy(&arguments, policy);
         command
             .env("RCH_TEST_CONFIG_MODE", "stopped-tree")
-            .env("RCH_RABS_PREPARE_TIMEOUT_MS", "500")
+            // Must cover starting both fixture processes on a busy worker.
+            .env("RCH_RABS_PREPARE_TIMEOUT_MS", "1500")
             .stderr(Stdio::piped());
         let running = Running::start(&mut command);
         let config = Process::from_record(&fixture.root.join("config.pid"));
@@ -777,11 +780,14 @@ fn cargo_keeps_jobserver_descriptors_that_preparation_does_not_inherit() {
 fn record_process(root: &Path, role: &str) {
     let pid = std::process::id();
     let start = process_identity(pid).unwrap().0;
+    // Renamed into place: the test reads the record as soon as the name exists.
+    let partial = root.join(format!("{role}.partial"));
     fs::write(
-        root.join(format!("{role}.pid")),
+        &partial,
         serde_json::to_vec(&json!({"pid":pid,"start":start})).unwrap(),
     )
     .unwrap();
+    fs::rename(partial, root.join(format!("{role}.pid"))).unwrap();
 }
 
 fn fixture_config(root: &Path) {

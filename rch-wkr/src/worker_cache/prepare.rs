@@ -1559,7 +1559,9 @@ mod tests {
     fn cache_prepare_only_connect_refusal_is_stale_evidence() {
         let directory = rch_common::testing::short_socket_dir();
         let stale = directory.path().join("stale.sock");
-        drop(private_listener(&stale));
+        // Closing is not enough: a sibling test's fork can hold a copy of the
+        // listener until it execs, and connecting would then still succeed.
+        rustix::net::shutdown(private_listener(&stale), rustix::net::Shutdown::Both).unwrap();
         assert!(matches!(
             probe(&stale, deadline(), None, None).unwrap(),
             Probe::Stale(_)
