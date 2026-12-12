@@ -248,6 +248,29 @@ impl DeliveryEngine {
         }
     }
 
+    /// Reconstruct a recovered engine from a persisted [`DurableDeliveryState`]
+    /// loaded across a process restart or incarnation handoff.
+    #[must_use]
+    pub fn recover_from_durable(plan: DeliveryPlan, durable: DurableDeliveryState) -> Self {
+        let mut recovered = Self {
+            plan,
+            durable,
+            exposing: None,
+            unresolved_uncertain: None,
+        };
+        if let RecoveryClass::DeliveryUncertain { seq } = recovered.classify() {
+            recovered.unresolved_uncertain = Some(seq);
+        }
+        recovered
+    }
+
+    /// Read-only view of the durable state that must be persisted before
+    /// exposing stateful items and reloaded across reconnects.
+    #[must_use]
+    pub const fn durable_state(&self) -> &DurableDeliveryState {
+        &self.durable
+    }
+
     fn next_seq(&self) -> u64 {
         self.durable.acked_frontier + 1
     }
