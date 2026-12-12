@@ -70,6 +70,16 @@ struct CleanupMetrics {
     free_after_gb: f64,
     low_disk_mode: bool,
     remove_errors: u64,
+    /// Candidates kept because of a `.rch-retention-v1` or `.sbh-protect`
+    /// marker. They never age out.
+    held_dirs: u64,
+}
+
+/// The first hold the sweep reported, as `dir=<path> marker=<path>`.
+fn first_retention_hold(stderr: &str) -> Option<&str> {
+    stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("RCH_CLEANUP_RETENTION_HOLD "))
 }
 
 fn cleanup_threshold_kb(min_free_gb: u64) -> u64 {
@@ -344,7 +354,7 @@ fn build_cleanup_command_with_source_guard(
          fi; \
          ratio_kb=$((total_kb / 1000 * low_disk_permille)); \
          if [ \"$ratio_kb\" -gt \"$threshold_kb\" ]; then threshold_kb=$ratio_kb; fi; \
-         removed=0; freed_kb=0; low_disk=0; remove_errors=0; orphans_killed=0; \
+         removed=0; freed_kb=0; low_disk=0; remove_errors=0; orphans_killed=0; held=0; \
          if [ \"$before_kb\" -lt \"$threshold_kb\" ]; then low_disk=1; fi; \
          run_root={run_root}; \
          if [ -d \"$run_root\" ]; then \
@@ -373,6 +383,7 @@ fn build_cleanup_command_with_source_guard(
            find \"$run_root\" -mindepth 1 -maxdepth 1 -type d -empty -mmin +{empty_run_dir_minutes} -exec rmdir -- {{}} + 2>/dev/null || :; \
          fi; \
          {source_guard}\n\
+         rch_ignore_synced_markers=1\n\
          {activity_guard}\n\
          {source_transaction}\n\
          candidates=$(rch_gc_mktemp) || {{ printf 'RCH_CLEANUP_SCRATCH_FAILED candidates\\n' >&2; exit 1; }}; \
@@ -402,7 +413,8 @@ fn build_cleanup_command_with_source_guard(
            case \"$dir\" in \"$base\"/*) ;; *) continue ;; esac; \
            case \"$dir\" in \"$base\"/{cargo_cache_prefix}*/*) continue ;; esac; \
            if rch_retained_source_gc_hold \"$dir\"; then \
-             printf 'RCH_CLEANUP_RETENTION_HOLD dir=%s\\n' \"$dir\" >&2; continue; \
+             held=$((held + 1)); \
+             printf 'RCH_CLEANUP_RETENTION_HOLD dir=%s marker=%s\\n' \"$dir\" \"$rch_retained_marker\" >&2; continue; \
            else \
              rch_retention_status=$?; \
            fi; \
@@ -463,7 +475,7 @@ fn build_cleanup_command_with_source_guard(
          fi; \
          rch_cleanup_measure_disk || {{ printf 'RCH_CLEANUP_DISK_UNKNOWN final\\n' >&2; exit 1; }}; \
          after_kb=$available_kb; \
-         printf 'RCH_CLEANUP_METRICS removed=%s freed_kb=%s before_kb=%s after_kb=%s low_disk=%s remove_errors=%s orphans_killed=%s\\n' \"$removed\" \"$freed_kb\" \"$before_kb\" \"$after_kb\" \"$low_disk\" \"$remove_errors\" \"$orphans_killed\"; \
+         printf 'RCH_CLEANUP_METRICS removed=%s freed_kb=%s before_kb=%s after_kb=%s low_disk=%s remove_errors=%s orphans_killed=%s held=%s\\n' \"$removed\" \"$freed_kb\" \"$before_kb\" \"$after_kb\" \"$low_disk\" \"$remove_errors\" \"$orphans_killed\" \"$held\"; \
          if [ \"$remove_errors\" -gt 0 ]; then exit 1; fi",
         timing = rch_common::timing::shell_prefix(),
         scratch = rch_common::recovery_reserve::GC_SHELL_HELPERS,
@@ -496,6 +508,7 @@ fn parse_cleanup_metrics(stdout: &str) -> Option<CleanupMetrics> {
     let mut after_kb = None;
     let mut low_disk = None;
     let mut remove_errors = None;
+    let mut held_dirs = None;
 
     for token in line.split_whitespace().skip(1) {
         let Some((key, value)) = token.split_once('=') else {
@@ -508,6 +521,7 @@ fn parse_cleanup_metrics(stdout: &str) -> Option<CleanupMetrics> {
             "after_kb" => after_kb = value.parse::<u64>().ok(),
             "low_disk" => low_disk = Some(value == "1"),
             "remove_errors" => remove_errors = value.parse::<u64>().ok(),
+            "held" => held_dirs = value.parse::<u64>().ok(),
             _ => {}
         }
     }
@@ -519,6 +533,7 @@ fn parse_cleanup_metrics(stdout: &str) -> Option<CleanupMetrics> {
         free_after_gb: after_kb.unwrap_or(0) as f64 / (1024.0 * 1024.0),
         low_disk_mode: low_disk.unwrap_or(false),
         remove_errors: remove_errors.unwrap_or(0),
+        held_dirs: held_dirs.unwrap_or(0),
     })
 }
 
@@ -859,13 +874,14 @@ impl CacheCleanupScheduler {
             .as_ref()
             .map(|m| {
                 format!(
-                    "removed={}, freed_mb={}, before_free_gb={:.2}, after_free_gb={:.2}, low_disk={}, remove_errors={}",
+                    "removed={}, freed_mb={}, before_free_gb={:.2}, after_free_gb={:.2}, low_disk={}, remove_errors={}, held={}",
                     m.removed_dirs,
                     m.freed_bytes / (1024 * 1024),
                     m.free_before_gb,
                     m.free_after_gb,
                     m.low_disk_mode,
-                    m.remove_errors
+                    m.remove_errors,
+                    m.held_dirs
                 )
             })
             .unwrap_or_else(|| "metrics=unavailable".to_string());
@@ -875,6 +891,14 @@ impl CacheCleanupScheduler {
                 "Cache cleanup completed on worker {} in {:?} ({})",
                 config.id, duration, metrics_summary
             );
+            if let Some(hold) = first_retention_hold(&result.stderr) {
+                info!(
+                    "Cache cleanup on worker {} kept {} cache(s) that carry a keep marker; first: {}",
+                    config.id,
+                    metrics.as_ref().map_or(0, |m| m.held_dirs),
+                    hold
+                );
+            }
             if let Some(ref parsed) = metrics
                 && parsed.free_after_gb < self.config.min_free_gb as f64
             {
@@ -3285,17 +3309,19 @@ printf '%s\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on' "fs 20
             .expect("write recent file");
         age_dir(&active_mirror);
 
-        let protected_mirror = kept_parent.join("protected-clone");
-        std::fs::create_dir_all(protected_mirror.join("src")).expect("protected mirror");
-        let protected_file = protected_mirror.join("src/lib.rs");
-        std::fs::write(&protected_file, "pub fn protected() {}\n").expect("write protected file");
-        age_record(&protected_file);
-        std::fs::write(protected_mirror.join(".sbh-protect"), "hold\n").expect("write sbh protect");
-        age_dir(&protected_mirror);
+        // No job ran here, so nothing shows that the marker came with the source.
+        let protected_mirror = marked_mirror(&kept_parent, "protected-clone", "src/.sbh-protect");
 
         let (stdout, stderr, code) = run_sweep(base.path(), &[]);
         assert_eq!(code, Some(0), "{stdout}{stderr}");
         assert!(stdout.contains("removed=1"), "{stdout}{stderr}");
+        let metrics = parse_cleanup_metrics(&stdout).expect("metrics");
+        assert_eq!(metrics.held_dirs, 1, "{stdout}{stderr}");
+        assert_eq!(
+            first_retention_hold(&stderr),
+            Some(hold_line(&protected_mirror, "src/.sbh-protect").as_str()),
+            "{stderr}"
+        );
         assert!(!idle_mirror.exists(), "idle offroot mirror must be reaped");
         assert!(
             !idle_parent.exists(),
@@ -3305,9 +3331,84 @@ printf '%s\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on' "fs 20
             active_mirror.exists(),
             "offroot mirror with recent activity must be kept"
         );
-        assert!(
-            protected_mirror.exists(),
-            "offroot mirror with .sbh-protect must be kept"
-        );
+    }
+
+    fn marked_mirror(parent: &std::path::Path, name: &str, marker: &str) -> std::path::PathBuf {
+        let mirror = parent.join(name);
+        std::fs::create_dir_all(mirror.join("src")).expect("marked mirror");
+        for file in ["src/lib.rs", marker] {
+            let file = mirror.join(file);
+            std::fs::write(&file, "kept\n").expect("write mirror file");
+            age_record(&file);
+        }
+        age_dir(&mirror);
+        mirror
+    }
+
+    fn start_job(mirror: &std::path::Path) {
+        let scratch = mirror.join(".rch-tmp");
+        std::fs::create_dir(&scratch).expect("job scratch");
+        age_dir(&scratch);
+        age_dir(mirror);
+    }
+
+    fn hold_line(mirror: &std::path::Path, marker: &str) -> String {
+        let physical = std::fs::canonicalize(mirror).expect("held mirror must be kept");
+        format!(
+            "dir={} marker={}",
+            physical.display(),
+            physical.join(marker).display()
+        )
+    }
+
+    /// A marker committed in a project reaches every mirror of it and must not
+    /// pin them (bd-zi8zr). Only a marker older than the mirror's first job is
+    /// known to be such a copy. Birth times come from GNU-style `stat`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cleanup_command_reaps_a_mirror_whose_only_marker_came_with_its_source() {
+        let _guard = test_guard!();
+        let base = tempfile::tempdir().expect("base");
+        let parent = base.path().join("offroot").join("0123456789abcdef");
+        let copied = marked_mirror(&parent, "copied", "src/.sbh-protect");
+        let at_root = marked_mirror(&parent, "at-root", ".sbh-protect");
+        let retained = marked_mirror(&parent, "retained", "src/.rch-retention-v1");
+        let both = marked_mirror(&parent, "both", "src/.sbh-protect");
+        // `stat` reports whole seconds.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        for mirror in [&copied, &at_root, &retained, &both] {
+            start_job(mirror);
+        }
+        let placed = both.join(".rch-tmp/.sbh-protect");
+        std::fs::write(&placed, "keep\n").expect("place marker on the worker");
+        age_record(&placed);
+        age_dir(&both.join(".rch-tmp"));
+
+        // Only this sweep may discount a copy; every other caller still holds.
+        let other_caller = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "{RETAINED_SOURCE_GC_GUARD}\nrch_retained_source_gc_hold \"$1\""
+            ))
+            .arg("retention-guard")
+            .arg(&copied)
+            .status()
+            .expect("run guard");
+        assert_eq!(other_caller.code(), Some(0));
+
+        let (stdout, stderr, code) = run_sweep(base.path(), &[]);
+        assert_eq!(code, Some(0), "{stdout}{stderr}");
+        assert!(!copied.exists(), "{stdout}{stderr}");
+        let metrics = parse_cleanup_metrics(&stdout).expect("metrics");
+        assert_eq!(metrics.removed_dirs, 1, "{stdout}{stderr}");
+        assert_eq!(metrics.held_dirs, 3, "{stdout}{stderr}");
+        for (mirror, marker) in [
+            (&at_root, ".sbh-protect"),
+            (&retained, "src/.rch-retention-v1"),
+            (&both, ".rch-tmp/.sbh-protect"),
+        ] {
+            let hold = hold_line(mirror, marker);
+            assert!(stderr.contains(&hold), "missing {hold}: {stderr}");
+        }
     }
 }

@@ -413,10 +413,52 @@ pub fn source_claim_gc_guard_fragment() -> String {
 /// Inspect only each ancestor's immediate marker, never its sibling trees.
 /// Marker presence alone is a hold; symlink targets are not followed.
 /// Return 0 for retained, 1 for known unmarked, and 2 for unknown inspection.
+/// On 0, `rch_retained_marker` names the marker that holds the candidate.
+///
+/// The staging-mirror sweep sets `rch_ignore_synced_markers=1`. A mirror is a
+/// copy of a dispatcher's source, and a project may commit a `.sbh-protect`
+/// for one of its own directories; that copy must not pin the whole mirror
+/// (bd-zi8zr). Uploads restamp files, so mtimes cannot tell a copy from a
+/// marker placed here. The first job can: it creates `.rch-tmp` or
+/// `.rch-target*` beside the source after the upload, so a marker whose inode
+/// is older than both came with that upload. Everything else still holds: a
+/// newer marker, one at the mirror root or above it, a symlink, every
+/// `.rch-retention-v1`, a mirror where no job ran, and a worker whose `stat`
+/// cannot report birth times.
 pub const RETAINED_SOURCE_GC_GUARD: &str = r#"
+rch_marker_came_with_source() {
+    case "$2" in "$1"/.sbh-protect) return 1;; "$1"/*/.sbh-protect) ;; *) return 1;; esac
+    [ -f "$2" ] && [ ! -L "$2" ] || return 1
+    rch_marker_arrived=$(stat -c %Z "$2" 2>/dev/null) || return 1
+    rch_marker_dir=${2%/*}
+    while :; do
+        rch_first_job=$(stat -c %W "$rch_marker_dir"/.rch-tmp "$rch_marker_dir"/.rch-target* \
+            2>/dev/null | sort -n | head -n 1)
+        [ -z "$rch_first_job" ] || break
+        [ "$rch_marker_dir" != "$1" ] || return 1
+        rch_marker_dir=${rch_marker_dir%/*}
+    done
+    [ "$rch_first_job" -gt 0 ] 2>/dev/null && [ "$rch_marker_arrived" -lt "$rch_first_job" ]
+}
+rch_inner_hold_marker() {
+    if [ "${rch_ignore_synced_markers:-0}" != 1 ]; then
+        find "$1" \( -name '.rch-retention-v1' -o -name '.sbh-protect' \) -print -quit
+        return
+    fi
+    rch_inner_markers=$(find "$1" \( -name '.rch-retention-v1' -o -name '.sbh-protect' \) -print) ||
+        return 1
+    [ -n "$rch_inner_markers" ] || return 0
+    while IFS= read -r rch_inner_marker; do
+        rch_marker_came_with_source "$1" "$rch_inner_marker" && continue
+        printf '%s\n' "$rch_inner_marker"
+        break
+    done <<RCH_INNER_MARKERS
+$rch_inner_markers
+RCH_INNER_MARKERS
+}
 rch_retained_source_gc_hold() {
     case "$1" in /*) ;; *) return 2;; esac
-    if rch_retained_marker=$(find "$1" \( -name '.rch-retention-v1' -o -name '.sbh-protect' \) -print -quit); then
+    if rch_retained_marker=$(rch_inner_hold_marker "$1"); then
         if [ -n "$rch_retained_marker" ]; then return 0; fi
     else
         printf 'RCH_CLEANUP_RETENTION_UNKNOWN dir=%s\n' "$1" >&2
@@ -431,8 +473,8 @@ rch_retained_source_gc_hold() {
         # still cannot rule a marker out.
         rch_retained_marker=${rch_retained_parent%/}/.rch-retention-v1
         if [ -e "$rch_retained_marker" ] || [ -L "$rch_retained_marker" ]; then return 0; fi
-        rch_sbh_marker=${rch_retained_parent%/}/.sbh-protect
-        if [ -e "$rch_sbh_marker" ] || [ -L "$rch_sbh_marker" ]; then return 0; fi
+        rch_retained_marker=${rch_retained_parent%/}/.sbh-protect
+        if [ -e "$rch_retained_marker" ] || [ -L "$rch_retained_marker" ]; then return 0; fi
         if [ ! -d "$rch_retained_parent" ] || [ ! -x "$rch_retained_parent" ]; then
             printf 'RCH_CLEANUP_RETENTION_UNKNOWN dir=%s ancestor=%s\n' \
                 "$1" "$rch_retained_parent" >&2
