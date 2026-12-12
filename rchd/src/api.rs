@@ -180,6 +180,8 @@ enum ApiRequest {
         limit: usize,
     },
     SelfTestRun(SelfTestRunRequest),
+    /// Scheduler-admitted live load canary (`POST /self-test/load-canary`, `bd-tx1bf`).
+    SelfTestLoadCanary(LoadCanaryRequest),
     Shutdown {
         fence: MaintenanceFence,
         force: bool,
@@ -514,6 +516,15 @@ pub struct ReadyResponse {
 // ============================================================================
 // Self-Test Response Types (per bead remote_compilation_helper-cs7)
 // ============================================================================
+
+/// Request to run a scheduler-admitted live load canary (`POST /self-test/load-canary`, `bd-tx1bf`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadCanaryRequest {
+    pub submission_id: String,
+    pub worker_id: Option<String>,
+    pub slots: u32,
+    pub timeout_secs: u64,
+}
 
 /// Request to run a self-test.
 #[derive(Debug)]
@@ -1209,6 +1220,11 @@ async fn handle_connection_with_metrics(
             };
             (serde_json::to_string(&response)?, "application/json")
         }
+        Ok(ApiRequest::SelfTestLoadCanary(request)) => {
+            metrics::inc_requests("self-test-load-canary");
+            let receipt = handle_self_test_load_canary(&ctx, request).await?;
+            (serde_json::to_string(&receipt)?, "application/json")
+        }
         Ok(ApiRequest::Shutdown { fence, force }) => {
             metrics::inc_requests("shutdown");
             let response =
@@ -1890,6 +1906,62 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
             release_mode,
             scheduled,
             retries,
+        }));
+    }
+
+    if let Some(query) = query_for_exact_route(path, "/self-test/load-canary") {
+        if method != "POST" {
+            return Err(anyhow!(
+                "Only POST method supported for self-test load canary"
+            ));
+        }
+
+        let mut submission_id: Option<String> = None;
+        let mut worker_id: Option<String> = None;
+        let mut slots: u32 = 1;
+        let mut timeout_secs: u64 = 60;
+
+        for param in query.split('&') {
+            if param.is_empty() {
+                continue;
+            }
+            let mut kv = param.splitn(2, '=');
+            let key = kv.next().unwrap_or("");
+            let value = kv.next().unwrap_or("");
+            match key {
+                "submission_id" => {
+                    let decoded = percent_unescape_query_value(value);
+                    if !decoded.trim().is_empty() {
+                        submission_id = Some(decoded);
+                    }
+                }
+                "worker" => {
+                    let decoded = percent_unescape_query_value(value);
+                    if !decoded.trim().is_empty() {
+                        worker_id = Some(decoded);
+                    }
+                }
+                "slots" => {
+                    if let Ok(parsed) = value.parse::<u32>() {
+                        slots = parsed.clamp(1, 8);
+                    }
+                }
+                "timeout" => {
+                    if let Ok(parsed) = value.parse::<u64>() {
+                        timeout_secs = parsed.clamp(1, 600);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let submission_id = submission_id
+            .ok_or_else(|| anyhow!("Missing required submission_id parameter for load canary"))?;
+        return Ok(ApiRequest::SelfTestLoadCanary(LoadCanaryRequest {
+            submission_id,
+            worker_id,
+            slots,
+            timeout_secs,
         }));
     }
 
@@ -3253,6 +3325,25 @@ fn classify_selection_admission(
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct SelectionQueueObservation {
+    queued: bool,
+    queue_depth: u32,
+    queue_wait_ms: u64,
+}
+
+struct QueueWaitStamp<'a> {
+    obs: &'a mut SelectionQueueObservation,
+    queued_at: Instant,
+}
+
+impl Drop for QueueWaitStamp<'_> {
+    fn drop(&mut self) {
+        self.obs.queue_wait_ms =
+            u64::try_from(self.queued_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+    }
+}
+
 /// Select (or queue for) a worker. With `default_job_cores`, every selection
 /// attempt fits the job's default estimate to the requested workers as they
 /// are at that moment (`fit_default_job_cores`); the queue identity and its
@@ -3267,6 +3358,7 @@ async fn handle_select_worker_request(
     local_wrapper_id: Option<String>,
     resume_queued: bool,
 ) -> Result<SelectionResponse> {
+    let mut queue_obs = SelectionQueueObservation::default();
     let (response, reason_override) = handle_select_worker_request_inner(
         ctx,
         request,
@@ -3275,6 +3367,7 @@ async fn handle_select_worker_request(
         wait.into(),
         local_wrapper_id,
         resume_queued,
+        Some(&mut queue_obs),
     )
     .await?;
     let (decision, default_reason) = classify_selection_admission(&response);
@@ -3285,6 +3378,7 @@ async fn handle_select_worker_request(
     Ok(response)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_select_worker_request_inner(
     ctx: &DaemonContext,
     request: SelectionRequest,
@@ -3293,7 +3387,11 @@ async fn handle_select_worker_request_inner(
     wait: QueueWait,
     local_wrapper_id: Option<String>,
     resume_queued: bool,
+    mut queue_obs: Option<&mut SelectionQueueObservation>,
 ) -> Result<(SelectionResponse, Option<&'static str>)> {
+    if let Some(obs) = queue_obs.as_deref_mut() {
+        obs.queue_depth = u32::try_from(ctx.history.queue_depth()).unwrap_or(u32::MAX);
+    }
     recover_restart_admission(ctx).await;
     // Resume refusal must close the exchange, never look like a confirmed busy
     // response that permits local fallback. No selector runs before this claim.
@@ -3866,6 +3964,14 @@ async fn handle_select_worker_request_inner(
             "all_workers_busy",
         );
     }
+    let _queue_wait_stamp = queue_obs.map(|obs| {
+        obs.queued = true;
+        obs.queue_depth = u32::try_from(ctx.history.queue_depth()).unwrap_or(u32::MAX);
+        QueueWaitStamp {
+            obs,
+            queued_at: queued.queued_at_mono,
+        }
+    });
     ctx.history.update_queue_estimates();
     if !cfg!(test) {
         metrics::set_build_queue_depth(ctx.history.queue_depth());
@@ -7053,6 +7159,210 @@ async fn handle_repo_convergence_dry_run(
         }),
     }
 }
+
+    /// Execute a scheduler-admitted live load canary (`POST /self-test/load-canary`, `bd-tx1bf`).
+    ///
+    /// Runs through the real daemon scheduler, capacity queue, and durable
+    /// `BuildHistory` ownership, verifies remote toolchain execution without
+    /// falling back to a local build, always releases its admitted slots/build_id,
+    /// and returns an authoritative [`rch_common::storm_control::LoadCanaryReceipt`].
+    async fn execute_load_canary_on_worker(
+        ctx: &DaemonContext,
+        worker_id: &WorkerId,
+        timeout: Duration,
+    ) -> Result<()> {
+        if rch_common::mock::is_mock_enabled() {
+            return Ok(());
+        }
+        let worker = ctx
+            .pool
+            .get(worker_id)
+            .await
+            .ok_or_else(|| anyhow!("admitted worker '{}' disappeared from pool", worker_id))?;
+        let worker_config = worker.config.read().await.clone();
+        let deadline = tokio::time::Instant::now() + timeout;
+        let cmd = "rustc --version";
+
+        let result = if let Some(pool) = ctx.worker_selector.ssh_pool.as_ref() {
+            pool.run_with_timeout_until(&worker_config, cmd, timeout, deadline)
+                .await?
+        } else {
+            let ssh_options = rch_common::SshOptions {
+                connect_timeout: timeout,
+                command_timeout: timeout,
+                control_master: false,
+                ..Default::default()
+            };
+            let mut client = rch_common::SshClient::new(worker_config, ssh_options);
+            client.connect().await?;
+            let out = client.execute(cmd).await;
+            let _ = client.disconnect().await;
+            out?
+        };
+        anyhow::ensure!(
+            result.success(),
+            "remote load canary exited {} on {}: {}",
+            result.exit_code,
+            worker_id,
+            result.stderr.trim()
+        );
+        Ok(())
+    }
+
+    async fn handle_self_test_load_canary(
+        ctx: &DaemonContext,
+        request: LoadCanaryRequest,
+    ) -> Result<rch_common::storm_control::LoadCanaryReceipt> {
+        use rch_common::storm_control::{LiveDisposition, LoadCanaryReceipt};
+
+        let timeout_secs = request.timeout_secs.clamp(1, 600);
+        let slots = request.slots.clamp(1, 8);
+        let selection_request = SelectionRequest {
+            project: format!("rch-load-canary-{}", request.submission_id),
+            command: Some("cargo check".to_string()),
+            command_priority: CommandPriority::Normal,
+            estimated_cores: slots,
+            disk_headroom_gib: 0,
+            disk_observation_version: 0,
+            preferred_workers: request
+                .worker_id
+                .into_iter()
+                .map(WorkerId::new)
+                .collect(),
+            toolchain: None,
+            required_runtime: RequiredRuntime::Rust,
+            classification_duration_us: None,
+            hook_pid: None,
+            job_mode: false,
+            required_tools: Vec::new(),
+            source_topology: None,
+            isolated_source: false,
+        };
+
+        let mut queue_obs = SelectionQueueObservation::default();
+        let (selection, reason_override) = handle_select_worker_request_inner(
+            ctx,
+            selection_request,
+            false,
+            true,
+            QueueWait::Seconds(timeout_secs),
+            Some(request.submission_id.clone()),
+            false,
+            Some(&mut queue_obs),
+        )
+        .await?;
+        let (decision, default_reason) = classify_selection_admission(&selection);
+        let reason_label = reason_override.unwrap_or(default_reason);
+        rch_telemetry::remediation::record_admission(decision, reason_label);
+
+        let Some(selected) = selection.worker else {
+            let disposition = match &selection.reason {
+                SelectionReason::SelectionError(msg)
+                    if msg == "cancelled" || msg == "job_cancelled_before_start" =>
+                {
+                    LiveDisposition::Cancelled
+                }
+                _ => LiveDisposition::ProofRefused,
+            };
+            return Ok(LoadCanaryReceipt {
+                submission_id: request.submission_id,
+                disposition,
+                selected_worker: None,
+                remote_job_id: None,
+                admitted_slots: 0,
+                queued: queue_obs.queued,
+                queue_depth: queue_obs.queue_depth,
+                queue_wait_ms: queue_obs.queue_wait_ms,
+                runtime_ms: 0,
+                canary_verified: false,
+                reason: reason_label.to_string(),
+                detail: Some(selection.reason.to_string()),
+            });
+        };
+
+        let Some(build_id) = selection.build_id else {
+            ctx.pool.release_slots(&selected.id, selected.slots).await;
+            return Ok(LoadCanaryReceipt {
+                submission_id: request.submission_id,
+                disposition: LiveDisposition::ProofRefused,
+                selected_worker: None,
+                remote_job_id: None,
+                admitted_slots: 0,
+                queued: queue_obs.queued,
+                queue_depth: queue_obs.queue_depth,
+                queue_wait_ms: queue_obs.queue_wait_ms,
+                runtime_ms: 0,
+                canary_verified: false,
+                reason: "missing_build_id".to_string(),
+                detail: Some(
+                    "Scheduler selected a worker without issuing a durable build_id".to_string(),
+                ),
+            });
+        };
+
+        let exec_started = Instant::now();
+        let exec_timeout = Duration::from_secs(timeout_secs);
+        let exec_result = execute_load_canary_on_worker(ctx, &selected.id, exec_timeout).await;
+        let runtime_ms = u64::try_from(exec_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let exit_code = if exec_result.is_ok() { 0 } else { 1 };
+
+        // Always release admitted slots and durable BuildHistory ownership.
+        let _ = handle_release_worker(
+            ctx,
+            ReleaseRequest {
+                worker_id: selected.id.clone(),
+                slots: selected.slots,
+                build_id: Some(build_id),
+                exit_code: Some(exit_code),
+                duration_ms: Some(runtime_ms),
+                bytes_transferred: None,
+                transfer: None,
+                disk_peak_output_bytes: None,
+                disk_peak_growth_bytes: None,
+                disk_observation: None,
+                local_wrapper_id: Some(request.submission_id.clone()),
+                timing: None,
+                worker_fault: exec_result.is_err(),
+                worker_disk_full: false,
+                worker_disk_roots: Vec::new(),
+                worker_live_checkout_refused: false,
+                worker_source_busy: false,
+                worker_source_topology_mismatch: None,
+            },
+        )
+        .await;
+
+        match exec_result {
+            Ok(()) => Ok(LoadCanaryReceipt {
+                submission_id: request.submission_id,
+                disposition: LiveDisposition::Remote,
+                selected_worker: Some(selected.id.to_string()),
+                remote_job_id: Some(build_id),
+                admitted_slots: selected.slots,
+                queued: queue_obs.queued,
+                queue_depth: queue_obs.queue_depth,
+                queue_wait_ms: queue_obs.queue_wait_ms,
+                runtime_ms,
+                canary_verified: true,
+                reason: "admitted_and_verified".to_string(),
+                detail: None,
+            }),
+            Err(error) => Ok(LoadCanaryReceipt {
+                submission_id: request.submission_id,
+                disposition: LiveDisposition::ProofRefused,
+                selected_worker: None,
+                remote_job_id: None,
+                admitted_slots: 0,
+                queued: queue_obs.queued,
+                queue_depth: queue_obs.queue_depth,
+                queue_wait_ms: queue_obs.queue_wait_ms,
+                runtime_ms,
+                canary_verified: false,
+                reason: "canary_remote_execution_failed".to_string(),
+                detail: Some(format!("{error:#}")),
+            }),
+        }
+    }
 
 /// Handle POST /repo-convergence/repair — reset tracked convergence state for a worker.
 ///
@@ -21488,5 +21798,147 @@ mod tests {
             Some(1024.0),
             "background refresh must have published the fresh post-release sample"
         );
+    }
+
+    #[test]
+    fn parse_self_test_load_canary_route_validates_method_and_params() {
+        let _guard = test_guard!();
+        let req = parse_request(
+            "POST /self-test/load-canary?submission_id=rchw-load-42&worker=w1&slots=2&timeout=45",
+        )
+        .expect("valid POST load-canary route");
+        match req {
+            ApiRequest::SelfTestLoadCanary(parsed) => {
+                assert_eq!(parsed.submission_id, "rchw-load-42");
+                assert_eq!(parsed.worker_id.as_deref(), Some("w1"));
+                assert_eq!(parsed.slots, 2);
+                assert_eq!(parsed.timeout_secs, 45);
+            }
+            other => panic!("expected SelfTestLoadCanary, got {other:?}"),
+        }
+        assert!(parse_request("GET /self-test/load-canary?submission_id=rchw-1").is_err());
+        assert!(parse_request("POST /self-test/load-canary?slots=1").is_err());
+    }
+
+    /// bd-tx1bf: real daemon scheduler issues unique BuildHistory receipts for
+    /// concurrent load canaries, releases all slots, never selects an
+    /// admin-disabled worker, and satisfies all 5 storm-control invariants.
+    #[tokio::test]
+    async fn handle_self_test_load_canary_issues_real_receipts_and_upholds_storm_invariants() {
+        use rch_common::storm_control::{
+            DEFAULT_LIVE_FAIRNESS_TOLERANCE, DEFAULT_LIVE_MAX_FALLBACK_RATIO, LiveDisposition,
+            StormConfig, StormWorker, WorkerEligibility, all_passed, build_live_storm_run,
+            check_all_invariants,
+        };
+
+        let _guard = test_guard!();
+        struct MockProbeGuard;
+        impl Drop for MockProbeGuard {
+            fn drop(&mut self) {
+                rch_common::mock::clear_thread_mock_override();
+            }
+        }
+        rch_common::mock::set_thread_mock_override(Some(true));
+        let _mock = MockProbeGuard;
+
+        let pool = WorkerPool::new();
+        for id in ["w-load-1", "w-load-2", "w-load-disabled"] {
+            pool.add_worker(make_test_worker(id, 4)).await;
+            let worker = pool.get(&WorkerId::new(id)).await.unwrap();
+            worker
+                .set_capabilities(rch_common::WorkerCapabilities::mock_with_rust())
+                .await;
+        }
+        let disabled = pool.get(&WorkerId::new("w-load-disabled")).await.unwrap();
+        disabled.disable(Some("maintenance".into())).await;
+
+        let mut ctx = make_test_context(pool.clone());
+        let mut selector = WorkerSelector::new();
+        selector.set_build_history(ctx.history.clone());
+        ctx.worker_selector = Arc::new(selector);
+
+        let mut receipts = Vec::new();
+        for idx in 0..6 {
+            let submission_id = format!("rchw-load-test-{idx}");
+            let receipt = handle_self_test_load_canary(
+                &ctx,
+                LoadCanaryRequest {
+                    submission_id: submission_id.clone(),
+                    worker_id: None,
+                    slots: 1,
+                    timeout_secs: 15,
+                },
+            )
+            .await
+            .expect("load canary receipt");
+            receipt
+                .validate_for(&submission_id)
+                .expect("receipt must pass strict contract validation");
+            assert_eq!(receipt.disposition, LiveDisposition::Remote);
+            assert!(receipt.canary_verified);
+            assert_ne!(receipt.selected_worker.as_deref(), Some("w-load-disabled"));
+            receipts.push(receipt);
+        }
+
+        // All admitted slots must be released back to zero.
+        for id in ["w-load-1", "w-load-2", "w-load-disabled"] {
+            let worker = pool.get(&WorkerId::new(id)).await.unwrap();
+            assert_eq!(
+                worker.used_slots(),
+                0,
+                "worker {id} must not leak slots after load canary"
+            );
+        }
+
+        let workers = vec![
+            StormWorker::healthy("w-load-1", 4, 100.0),
+            StormWorker::healthy("w-load-2", 4, 100.0),
+            StormWorker::healthy("w-load-disabled", 4, 100.0)
+                .with_eligibility(WorkerEligibility::AdminDisabled),
+        ];
+        let outcomes: Vec<_> = receipts
+            .iter()
+            .map(rch_common::storm_control::LoadCanaryReceipt::to_live_job_outcome)
+            .collect();
+        let cfg = StormConfig::new("live-load-test", "bd-tx1bf");
+        let run = build_live_storm_run(&cfg, &workers, &outcomes);
+        let reports = check_all_invariants(
+            &run,
+            &workers,
+            DEFAULT_LIVE_FAIRNESS_TOLERANCE,
+            DEFAULT_LIVE_MAX_FALLBACK_RATIO,
+        );
+        assert!(
+            all_passed(&reports),
+            "daemon-issued receipts must satisfy all 5 invariants: {reports:?}"
+        );
+        assert_eq!(run.summary.remote_successes, 6);
+
+        // Planted refusal case: disabling every worker yields a strict ProofRefused receipt.
+        for id in ["w-load-1", "w-load-2"] {
+            pool.get(&WorkerId::new(id))
+                .await
+                .unwrap()
+                .disable(Some("offline".into()))
+                .await;
+        }
+        let refused = handle_self_test_load_canary(
+            &ctx,
+            LoadCanaryRequest {
+                submission_id: "rchw-load-refused".to_string(),
+                worker_id: None,
+                slots: 1,
+                timeout_secs: 5,
+            },
+        )
+        .await
+        .expect("refused receipt");
+        refused
+            .validate_for("rchw-load-refused")
+            .expect("refused receipt must validate cleanly");
+        assert_eq!(refused.disposition, LiveDisposition::ProofRefused);
+        assert!(refused.remote_job_id.is_none());
+        assert!(refused.selected_worker.is_none());
+        assert!(!refused.canary_verified);
     }
 }

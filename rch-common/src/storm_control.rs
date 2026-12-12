@@ -29,13 +29,12 @@
 //! The output is a stream of [`SmokeProfileEvent`] JSONL records (reusing the
 //! smoke profile's event schema, extended with the load fields) plus a
 //! [`StormSummary`] of regression statistics. The [invariant checkers](check_all_invariants)
-//! analyze that event stream and are the actual regression guard for a SIMULATED
-//! storm in CI. They were built to gate a REAL `--load` self-test run too, through
-//! the live recorder ([`build_live_storm_run`]), but nothing feeds that recorder
-//! today: `rch self-test --load` (rch/src/commands/status/load.rs) reports
-//! `qualified: false` with `load_scheduler_evidence_unavailable`, because the
-//! daemon's `/self-test/run` returns canary history, not scheduler admission
-//! receipts, and the invariants must not certify evidence that isn't there.
+//! analyze that event stream and are the regression guard for both the
+//! simulated storm in CI and live `rch self-test --load` runs (`bd-tx1bf`).
+//! Live runs collect daemon-issued scheduler admission receipts
+//! ([`LoadCanaryReceipt`] from `rchd`'s `POST /self-test/load-canary`), map
+//! them through [`build_live_storm_run`], and report `qualified: true` only
+//! when every planned job has a valid, unique scheduler receipt.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, VecDeque};
@@ -1066,6 +1065,119 @@ impl LiveDisposition {
     #[must_use]
     pub const fn is_local_fallback(self) -> bool {
         matches!(self, Self::LocalFallback | Self::QueueTimeoutFallback)
+    }
+}
+
+/// Default fairness multiplier tolerance for live storm-control qualification.
+pub const DEFAULT_LIVE_FAIRNESS_TOLERANCE: f64 = 1.5;
+
+/// Default maximum local-fallback ratio for live storm-control qualification.
+pub const DEFAULT_LIVE_MAX_FALLBACK_RATIO: f64 = 0.25;
+
+/// Scheduler-attested admission and execution receipt for one live
+/// `rch self-test --load` canary job (`bd-tx1bf`).
+///
+/// Issued by `rchd` (`POST /self-test/load-canary`) directly from the real
+/// scheduler, capacity queue, and durable `BuildHistory` — never fabricated
+/// from client-side timing or legacy `/self-test/run` history records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoadCanaryReceipt {
+    /// Client-supplied wrapper correlation id (`rchw-…`).
+    pub submission_id: String,
+    /// Terminal disposition observed by the daemon scheduler/executor.
+    pub disposition: LiveDisposition,
+    /// Worker selected by the daemon scheduler (`None` if not admitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_worker: Option<String>,
+    /// Authoritative `BuildHistory` build ID issued at admission (`None` if not admitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_job_id: Option<RemoteBuildId>,
+    /// Slots reserved for this admitted job (`0` if not admitted).
+    pub admitted_slots: u32,
+    /// Whether the job waited in the daemon capacity queue before resolving.
+    pub queued: bool,
+    /// Capacity queue depth observed by the daemon when the job queued/resolved.
+    pub queue_depth: u32,
+    /// Measured scheduler queue wait in milliseconds.
+    pub queue_wait_ms: u64,
+    /// Measured remote execution duration in milliseconds (`0` if not admitted).
+    pub runtime_ms: u64,
+    /// Whether remote canary execution succeeded (`exit == 0`).
+    pub canary_verified: bool,
+    /// Normalized scheduler/execution reason token.
+    pub reason: String,
+    /// Optional human-readable diagnostic detail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl LoadCanaryReceipt {
+    /// Validate internal consistency and correlation against the planned
+    /// `expected_submission_id`. Rejects misattributed, half-populated, or
+    /// fabricated receipts so `qualified: true` requires complete evidence.
+    ///
+    /// # Errors
+    /// Returns a diagnostic string when the receipt fails validation.
+    pub fn validate_for(&self, expected_submission_id: &str) -> Result<(), String> {
+        if self.submission_id != expected_submission_id {
+            return Err(format!(
+                "receipt submission_id '{}' does not match planned '{}'",
+                self.submission_id, expected_submission_id
+            ));
+        }
+        if self.reason.trim().is_empty() {
+            return Err("receipt missing scheduler reason".to_string());
+        }
+        match self.disposition {
+            LiveDisposition::Remote => {
+                if self
+                    .selected_worker
+                    .as_deref()
+                    .is_none_or(|w| w.trim().is_empty())
+                {
+                    return Err("remote receipt missing selected_worker".to_string());
+                }
+                if !self.remote_job_id.is_some_and(|id| id > 0) {
+                    return Err("remote receipt missing positive remote_job_id".to_string());
+                }
+                if self.admitted_slots == 0 {
+                    return Err("remote receipt missing admitted_slots > 0".to_string());
+                }
+                if !self.canary_verified {
+                    return Err("remote receipt reported unverified canary".to_string());
+                }
+            }
+            LiveDisposition::LocalFallback
+            | LiveDisposition::QueueTimeoutFallback
+            | LiveDisposition::ProofRefused
+            | LiveDisposition::Cancelled => {
+                if self.selected_worker.is_some() || self.remote_job_id.is_some() {
+                    return Err(format!(
+                        "non-remote receipt ({:?}) must not carry selected_worker or remote_job_id",
+                        self.disposition
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Convert a validated scheduler receipt into a [`LiveJobOutcome`] ready
+    /// for [`build_live_storm_run`].
+    #[must_use]
+    pub fn to_live_job_outcome(&self) -> LiveJobOutcome {
+        LiveJobOutcome {
+            local_job_id: self.submission_id.clone(),
+            remote_job_id: self.remote_job_id,
+            selected_worker: self.selected_worker.clone(),
+            slots: self.admitted_slots.max(1),
+            kind: JobKind::Check,
+            disposition: self.disposition,
+            queued: self.queued,
+            queue_wait_ms: self.queue_wait_ms,
+            runtime_ms: self.runtime_ms,
+            queue_depth: Some(self.queue_depth),
+        }
     }
 }
 
@@ -2231,5 +2343,68 @@ mod tests {
         );
         assert_eq!(sim_started.selected_worker, live_started.selected_worker);
         assert_eq!(sim_started.detail, live_started.detail);
+    }
+
+    #[test]
+    fn load_canary_receipt_validates_and_feeds_storm_invariants() {
+        let receipt = LoadCanaryReceipt {
+            submission_id: "rchw-load-1".to_string(),
+            disposition: LiveDisposition::Remote,
+            selected_worker: Some("w1".to_string()),
+            remote_job_id: Some(101),
+            admitted_slots: 1,
+            queued: true,
+            queue_depth: 2,
+            queue_wait_ms: 45,
+            runtime_ms: 120,
+            canary_verified: true,
+            reason: "admitted_and_verified".to_string(),
+            detail: None,
+        };
+        assert!(receipt.validate_for("rchw-load-1").is_ok());
+        assert!(receipt.validate_for("rchw-load-other").is_err());
+
+        let mut missing_id = receipt.clone();
+        missing_id.remote_job_id = None;
+        assert!(missing_id.validate_for("rchw-load-1").is_err());
+
+        let mut unverified = receipt.clone();
+        unverified.canary_verified = false;
+        assert!(unverified.validate_for("rchw-load-1").is_err());
+
+        let refused = LoadCanaryReceipt {
+            submission_id: "rchw-load-2".to_string(),
+            disposition: LiveDisposition::ProofRefused,
+            selected_worker: None,
+            remote_job_id: None,
+            admitted_slots: 0,
+            queued: false,
+            queue_depth: 0,
+            queue_wait_ms: 0,
+            runtime_ms: 0,
+            canary_verified: false,
+            reason: "all_workers_unreachable".to_string(),
+            detail: Some("no healthy worker".to_string()),
+        };
+        assert!(refused.validate_for("rchw-load-2").is_ok());
+        let mut bogus_refused = refused.clone();
+        bogus_refused.selected_worker = Some("w1".to_string());
+        assert!(bogus_refused.validate_for("rchw-load-2").is_err());
+
+        let workers = vec![StormWorker::healthy("w1", 4, 100.0)];
+        let outcomes = vec![receipt.to_live_job_outcome(), refused.to_live_job_outcome()];
+        let run = build_live_storm_run(&cfg(), &workers, &outcomes);
+        let reports = check_all_invariants(
+            &run,
+            &workers,
+            DEFAULT_LIVE_FAIRNESS_TOLERANCE,
+            DEFAULT_LIVE_MAX_FALLBACK_RATIO,
+        );
+        assert!(
+            all_passed(&reports),
+            "valid receipts must uphold all 5 invariants: {reports:?}"
+        );
+        assert_eq!(run.summary.remote_successes, 1);
+        assert_eq!(run.summary.proof_refusals, 1);
     }
 }

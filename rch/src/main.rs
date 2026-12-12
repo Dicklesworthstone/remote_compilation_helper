@@ -2232,9 +2232,9 @@ fn main() {
 /// A failed load report was delivered in full; do not append an error document.
 #[derive(Debug, thiserror::Error)]
 #[error("storm-control invariants failed: {held}/{total} held")]
-struct LoadStormReportFailure {
-    held: usize,
-    total: usize,
+pub(crate) struct LoadStormReportFailure {
+    pub(crate) held: usize,
+    pub(crate) total: usize,
 }
 
 fn load_storm_report_delivered(error: &anyhow::Error) -> bool {
