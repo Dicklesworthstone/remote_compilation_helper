@@ -1887,7 +1887,21 @@ fn output_root_identity_and_existing_prefix(root: &Path) -> anyhow::Result<(Path
 /// phase publication. It is deliberately NOT held across the remote build:
 /// dispatchers share one CARGO_TARGET_DIR (and run concurrent jobs in one
 /// project), and a job-long lock failed every overlapping build outright.
-async fn lock_output_root(root: &Path) -> anyhow::Result<File> {
+/// Exclusive output-root flock guard.
+///
+/// Explicitly unlocks on drop (`flock(LOCK_UN)`) so a concurrent `fork()` in
+/// another thread (whose `O_CLOEXEC` copy of the open file description stays
+/// open until `execve()` finishes) cannot keep the output lock held after the
+/// publication worker drops its handle.
+pub(super) struct OutputRootLock(File);
+
+impl Drop for OutputRootLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+async fn lock_output_root(root: &Path) -> anyhow::Result<OutputRootLock> {
     let identity = output_lock_root_identity(root)?;
     let directory = default_job_lease_directory().join("output-locks");
     std::fs::create_dir_all(&directory)?;
@@ -1904,12 +1918,13 @@ async fn lock_output_root(root: &Path) -> anyhow::Result<File> {
     loop {
         match file.try_lock() {
             Ok(()) => {
+                let lock = OutputRootLock(file);
                 anyhow::ensure!(
                     output_lock_root_identity(root)? == identity,
                     "output root changed while waiting for publication ownership: {}; journal retained",
                     root.display()
                 );
-                return Ok(file);
+                return Ok(lock);
             }
             Err(std::fs::TryLockError::WouldBlock) if tokio::time::Instant::now() < deadline => {
                 // The CLI uses a current-thread runtime. Blocking here stalls
@@ -15857,9 +15872,17 @@ func TestValue(t *testing.T) {{
         let (_directory, _stage_owner, session) = publication_fixture();
         let root = session.recipe.project_root.clone();
         let first = lock_output_root(&root).await.unwrap();
+        // Simulate a concurrent fork() in another thread holding a duplicated
+        // open-file-description fd before execve() closes O_CLOEXEC handles.
+        let inherited_pre_exec = first.0.try_clone().unwrap();
         drop(first);
-        // A second wrapper can publish into the same root once the first is done.
-        let _second = lock_output_root(&root).await.unwrap();
+        // A second wrapper can publish into the same root immediately because
+        // Drop explicitly issues flock(LOCK_UN) on the open file description.
+        let _second = tokio::time::timeout(Duration::from_millis(250), lock_output_root(&root))
+            .await
+            .expect("OutputRootLock drop must release flock even with a duplicated descriptor")
+            .unwrap();
+        drop(inherited_pre_exec);
     }
 
     /// Keep a real kernel lock held independently of the Tokio reactor. The

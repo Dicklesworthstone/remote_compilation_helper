@@ -8,7 +8,7 @@
 //! phase. Checkpoints bound cooperative work, not in-flight filesystem
 //! operations. In particular, cancellation may wait for a slow fsync.
 
-use super::{File, RecoveryRecipe, RecoverySession};
+use super::{OutputRootLock, RecoveryRecipe, RecoverySession};
 use anyhow::{Context, Result};
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -140,7 +140,7 @@ fn reload_before_publication(session: &mut RecoverySession) -> Result<()> {
 
 pub(super) async fn run(
     session: &mut RecoverySession,
-    publication_lock: File,
+    publication_lock: OutputRootLock,
     work: impl FnOnce(&mut RecoverySession) -> Result<()> + Send + 'static,
 ) -> Result<()> {
     let mut owned = RecoverySession {
