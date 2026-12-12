@@ -143,6 +143,12 @@ impl EdgeOwnership {
         }
     }
 
+    /// Stable edge identity owning this fence.
+    #[must_use]
+    pub fn edge_id(&self) -> &str {
+        &self.edge_id
+    }
+
     /// Current boot generation.
     #[must_use]
     pub const fn boot_generation(&self) -> u64 {
