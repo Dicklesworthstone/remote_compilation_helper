@@ -1,0 +1,71 @@
+#!/bin/sh
+# End-to-end verification of the FrankenOS UCR-39 / §26.6 exported RCH/RABS
+# action, admission, and recovery contract boundary (bd-fos-ucr-39-e7p).
+#
+# Runs:
+#   1. Dependency-closure check on rabs-protocol (must have zero runtime deps).
+#   2. Focused unit tests and reproducible consumer fixture through the
+#      exported rabs-protocol::action_contract boundary (with independent
+#      expected results and failing controls).
+#   3. Real-peer ATP compatibility vector test in rabs-asupersync.
+#
+# Pure POSIX sh + Cargo (RULE 0.75: no Python).
+# Honors RCH_EXEC_PREFIX (for example "rch exec --") when offloading Cargo.
+
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+cd "$REPO_ROOT"
+
+REVISION=$(git rev-parse --short=12 HEAD 2>/dev/null || printf 'unknown')
+HOST_TARGET=$(rustc -vV | awk '/^host:/ { print $2 }')
+CARGO_CMD="${RCH_EXEC_PREFIX:-}"
+
+run_cargo() {
+    if [ -n "$CARGO_CMD" ]; then
+        # shellcheck disable=SC2086
+        env $CARGO_CMD cargo "$@"
+    else
+        cargo "$@"
+    fi
+}
+
+printf '=== UCR-39 Contract E2E Verification ===\n'
+printf 'revision=%s\n' "$REVISION"
+printf 'target=%s\n' "$HOST_TARGET"
+printf 'features=default\n'
+
+# 1. Dependency closure check: rabs-protocol must have zero runtime dependencies.
+TREE_OUT=$(cargo tree -p rabs-protocol --edges normal --depth 2)
+TREE_LINES=$(printf '%s\n' "$TREE_OUT" | wc -l | tr -d ' ')
+if [ "$TREE_LINES" -ne 1 ]; then
+    printf 'FAIL: rabs-protocol dependency closure is not empty:\n%s\n' "$TREE_OUT" >&2
+    exit 1
+fi
+printf 'dependency_closure=clean (1 node: %s)\n' "$TREE_OUT"
+
+# 2. Focused unit, boundary, direction, budget, golden, and consumer fixture tests.
+CONSUMER_OUT=$(run_cargo test -p rabs-protocol --lib --test boundary --test dependency_direction --test dependency_budget --test wire_goldens --test ucr39_action_contract -- --nocapture)
+printf '%s\n' "$CONSUMER_OUT"
+
+QUAL_LINE=$(printf '%s\n' "$CONSUMER_OUT" | tr -d '\r' | grep '^UCR39_QUALIFICATION ' | tail -n 1 || true)
+if [ -z "$QUAL_LINE" ]; then
+    printf 'FAIL: missing UCR39_QUALIFICATION summary line from consumer fixture\n' >&2
+    exit 1
+fi
+case "$QUAL_LINE" in
+    *"passed=7 failed=0 unrun=0 failing_controls=3 first_divergence=none"*) ;;
+    *)
+        printf 'FAIL: unexpected qualification summary: %s\n' "$QUAL_LINE" >&2
+        exit 1
+        ;;
+esac
+
+# 3. Real-peer storage (rabs-cas SQLite) and ATP codec (rabs-asupersync) compatibility tests.
+run_cargo test -p rabs-cas --test ucr39_storage_provider -p rabs-asupersync --test ucr39_atp_peer_vectors
+
+printf '=== UCR-39 Qualification Summary ===\n'
+printf '%s\n' "$QUAL_LINE"
+printf 'replay_command=scripts/e2e_ucr39_contract.sh\n'
+printf 'PASS\n'
