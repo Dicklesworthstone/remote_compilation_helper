@@ -3576,7 +3576,7 @@ wait
 
         // Guardrail: an abandoned POSIX build with a recorded pgid path still
         // requires remote worker confirmation.
-        let unix_worker = WorkerState::new(rch_common::WorkerConfig {
+        let unix_worker = crate::workers::WorkerState::new(rch_common::WorkerConfig {
             id: WorkerId::new("linux-1"),
             total_slots: 4,
             tags: vec!["rust".to_string()],
