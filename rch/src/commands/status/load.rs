@@ -1301,7 +1301,7 @@ mod tests {
                         .unwrap()
                         .to_string();
                     let seq = counter.fetch_add(1, Ordering::SeqCst);
-                    let worker = if seq % 2 == 0 { "w1" } else { "w2" };
+                    let worker = if seq.is_multiple_of(2) { "w1" } else { "w2" };
                     let receipt = LoadCanaryReceipt {
                         submission_id: sub_id,
                         disposition: LiveDisposition::Remote,
