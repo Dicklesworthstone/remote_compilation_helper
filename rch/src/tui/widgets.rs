@@ -13,11 +13,11 @@ use ftui_layout::{Constraint, Flex};
 use ftui_render::cell::PackedRgba;
 use ftui_style::Style;
 use ftui_text::{Line, Span, WrapMode};
-use ftui_widgets::Widget;
 use ftui_widgets::block::{Alignment, Block};
 use ftui_widgets::borders::Borders;
 use ftui_widgets::list::{List, ListItem};
 use ftui_widgets::paragraph::Paragraph;
+use ftui_widgets::Widget;
 
 // ANSI 16 color palette as PackedRgba constants
 const C_WHITE: PackedRgba = PackedRgba::rgb(255, 255, 255);
@@ -1537,18 +1537,38 @@ mod tests {
         for i in 0..10 {
             log_view.lines.push_back(format!("line {}", i));
         }
+        // When auto_scroll is enabled, the panel follows the tail even if
+        // scroll_offset lags behind.
         log_view.scroll_offset = 2;
-        let state = TuiState {
+        log_view.auto_scroll = true;
+        let auto_state = TuiState {
+            log_view: Some(log_view.clone()),
+            selected_panel: Panel::Logs,
+            ..Default::default()
+        };
+        let auto_content = render_to_string(80, 6, |f| {
+            let colors = get_colors(false, ColorBlindMode::None);
+            render_logs_panel(f, Rect::new(0, 0, 80, 6), &auto_state, &colors);
+        });
+        assert!(auto_content.contains("[7-10/10]"), "got: {auto_content}");
+        assert!(auto_content.contains("[AUTO]"), "got: {auto_content}");
+        assert!(auto_content.contains("line 9"), "got: {auto_content}");
+
+        // When auto_scroll is disabled, the panel honors scroll_offset directly.
+        log_view.auto_scroll = false;
+        let manual_state = TuiState {
             log_view: Some(log_view),
             selected_panel: Panel::Logs,
             ..Default::default()
         };
-        let content = render_to_string(80, 6, |f| {
+        let manual_content = render_to_string(80, 6, |f| {
             let colors = get_colors(false, ColorBlindMode::None);
-            render_logs_panel(f, Rect::new(0, 0, 80, 6), &state, &colors);
+            render_logs_panel(f, Rect::new(0, 0, 80, 6), &manual_state, &colors);
         });
-        assert!(content.contains("[3-6/10]"));
-        assert!(content.contains("AUTO"));
+        assert!(manual_content.contains("[3-6/10]"), "got: {manual_content}");
+        assert!(!manual_content.contains("[AUTO]"), "got: {manual_content}");
+        assert!(manual_content.contains("line 2"), "got: {manual_content}");
+        assert!(manual_content.contains("line 5"), "got: {manual_content}");
         info!("TEST PASS: test_render_logs_panel_scroll_indicator");
     }
 
