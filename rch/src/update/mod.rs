@@ -177,26 +177,26 @@ pub async fn run_update(
     let result = install_update(ctx, &download, !no_restart, drain_timeout).await?;
 
     if ctx.is_json() {
-        ctx.json(&ApiResponse::ok(
-            "update",
-            serde_json::json!({
-                "updated": true,
-                "previous_version": update_info.current_version.to_string(),
-                "version": update_info.latest_version.to_string(),
-                "backup_path": result.backup_path.display().to_string(),
-            }),
-        ))?;
+        let mut payload = serde_json::json!({
+            "updated": true,
+            "previous_version": update_info.current_version.to_string(),
+            "version": update_info.latest_version.to_string(),
+            "backup_path": result.backup_path.display().to_string(),
+        });
+        if fleet {
+            let fleet_payload = update_fleet_captured(ctx, &update_info, dry_run).await?;
+            payload["fleet"] = fleet_payload;
+        }
+        ctx.json(&ApiResponse::ok("update", payload))?;
     } else {
         println!(
             "Successfully updated to {} (backup: {})",
             update_info.latest_version,
             result.backup_path.display()
         );
-    }
-
-    // Fleet update if requested
-    if fleet {
-        update_fleet(ctx, &update_info, dry_run).await?;
+        if fleet {
+            update_fleet(ctx, &update_info, dry_run).await?;
+        }
     }
 
     Ok(())
@@ -437,6 +437,59 @@ async fn probe_installed_version(
         "installed {name} did not report the expected version {expected}: {output:?}"
     );
     Ok(version.to_owned())
+}
+
+/// Capture `update_fleet` JSON output so `rch update --fleet --json` emits a
+/// single well-formed `ApiResponse` document instead of two JSON documents.
+async fn update_fleet_captured(
+    parent_ctx: &OutputContext,
+    info: &UpdateCheck,
+    dry_run: bool,
+) -> Result<serde_json::Value> {
+    use crate::ui::context::{ColorChoice, OutputConfig, OutputFormat, OutputMode};
+    use crate::ui::writer::OutputWriter;
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
+    impl Write for SharedBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let mut guard = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let capture_ctx = OutputContext::with_writers(
+        OutputConfig {
+            force_mode: Some(OutputMode::Json),
+            color: ColorChoice::Never,
+            format: OutputFormat::Json,
+            verbose: parent_ctx.is_verbose(),
+            quiet: parent_ctx.is_quiet(),
+            ..Default::default()
+        },
+        OutputWriter::new(SharedBuffer(Arc::clone(&buf)), false),
+        OutputWriter::stderr(),
+    );
+    update_fleet(&capture_ctx, info, dry_run).await?;
+    let bytes = buf
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    Ok(serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+        serde_json::json!({
+            "completed": true,
+            "dry_run": dry_run,
+        })
+    }))
 }
 
 /// Update fleet of workers.

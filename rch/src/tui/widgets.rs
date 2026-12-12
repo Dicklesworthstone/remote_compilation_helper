@@ -1211,9 +1211,12 @@ fn render_logs_panel(frame: &mut Frame, area: Rect, state: &TuiState, colors: &C
     // Calculate visible window
     let visible_height = area.height.saturating_sub(2) as usize; // Account for borders
     let total_lines = log_view.lines.len();
-    let scroll_offset = log_view
-        .scroll_offset
-        .min(total_lines.saturating_sub(visible_height));
+    let max_offset = total_lines.saturating_sub(visible_height);
+    let scroll_offset = if log_view.auto_scroll {
+        max_offset
+    } else {
+        log_view.scroll_offset.min(max_offset)
+    };
     let end_line = (scroll_offset + visible_height).min(total_lines);
 
     // Get visible lines with scroll offset, or show an honest stream status when empty
@@ -1259,9 +1262,16 @@ fn render_logs_panel(frame: &mut Frame, area: Rect, state: &TuiState, colors: &C
 
     let auto_scroll_indicator = if log_view.auto_scroll { " [AUTO]" } else { "" };
 
+    let status_suffix = log_view
+        .status_message
+        .as_deref()
+        .filter(|_| !log_view.lines.is_empty())
+        .map(|msg| format!(" — {msg}"))
+        .unwrap_or_default();
+
     let title = format!(
-        "Build Logs: {}{}{} (Esc to close, PgUp/PgDn to scroll)",
-        log_view.build_id, scroll_indicator, auto_scroll_indicator,
+        "Build Logs: {}{}{}{} (Esc to close, PgUp/PgDn to scroll)",
+        log_view.build_id, scroll_indicator, auto_scroll_indicator, status_suffix,
     );
 
     let list = List::new(items).block(

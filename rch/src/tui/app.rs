@@ -452,7 +452,8 @@ pub fn format_daemon_event_for_build(raw_line: &str, target_build_id: &str) -> O
 
     let build_matches = data.get("build_id").is_some_and(matches_target)
         || data.get("id").is_some_and(matches_target)
-        || data.get("id_text").is_some_and(matches_target);
+        || data.get("id_text").is_some_and(matches_target)
+        || data.get("build_id_text").is_some_and(matches_target);
     if !build_matches {
         return None;
     }
@@ -477,6 +478,7 @@ pub fn format_daemon_event_for_build(raw_line: &str, target_build_id: &str) -> O
             let phase = data
                 .get("phase")
                 .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
                 .unwrap_or("execute");
             let detail = data
                 .get("detail")
@@ -485,7 +487,8 @@ pub fn format_daemon_event_for_build(raw_line: &str, target_build_id: &str) -> O
             let pct = data
                 .get("progress_percent")
                 .and_then(|v| v.as_f64())
-                .map(|p| format!(" ({:.0}%)", p.clamp(0.0, 100.0)))
+                .filter(|p| p.is_finite())
+                .map(|p| format!(" ({:.0}%)", p.round().clamp(0.0, 100.0)))
                 .unwrap_or_default();
             let counter = data
                 .get("progress_counter")
@@ -521,15 +524,32 @@ pub fn format_daemon_event_for_build(raw_line: &str, target_build_id: &str) -> O
                 ))
             }
         }
-        "build_cancelled" => {
+        "build_cancelled"
+        | "cancellation_requested"
+        | "cancellation_completed"
+        | "cancellation_failed"
+        | "cancellation_escalated" => {
             let reason = data
                 .get("reason")
+                .or_else(|| data.get("detail"))
+                .or_else(|| data.get("outcome"))
                 .and_then(|v| v.as_str())
-                .unwrap_or("cancelled");
-            Some(format!("[{ts}] warning: build cancelled ({reason})"))
+                .unwrap_or(event_name);
+            Some(format!("[{ts}] warning: {event_name} ({reason})"))
         }
         other => Some(format!("[{ts}] {other}: {data}")),
     }
+}
+
+/// Extract canonical heartbeat body (stripping leading `[HH:MM:SS] `) for deduplication.
+#[cfg(any(unix, test))]
+fn canonical_heartbeat_signature(line: &str) -> Option<&str> {
+    let body = line
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once("] "))
+        .map(|(_, tail)| tail)
+        .unwrap_or(line);
+    body.starts_with("Compiling [").then_some(body)
 }
 
 /// Messages sent from the background daemon `/events` reader task to the TUI loop.
@@ -574,6 +594,7 @@ async fn stream_build_events_from_socket(
 
     let mut reader = BufReader::new(reader);
     let mut header_line = String::new();
+    let mut saw_status_line = false;
     loop {
         header_line.clear();
         match reader.read_line(&mut header_line).await {
@@ -584,7 +605,18 @@ async fn stream_build_events_from_socket(
                 return;
             }
             Ok(_) if header_line.trim().is_empty() => break,
-            Ok(_) => {}
+            Ok(_) => {
+                if !saw_status_line {
+                    saw_status_line = true;
+                    let status = header_line.trim();
+                    if !(status.starts_with("HTTP/") && status.contains(" 200")) {
+                        let _ = tx.send(LogStreamUpdate::Status(format!(
+                            "Daemon /events refused subscription ({status}); showing status heartbeats."
+                        )));
+                        return;
+                    }
+                }
+            }
             Err(err) => {
                 let _ = tx.send(LogStreamUpdate::Status(format!(
                     "Daemon event stream read error: {err}"
@@ -592,6 +624,12 @@ async fn stream_build_events_from_socket(
                 return;
             }
         }
+    }
+    if !saw_status_line {
+        let _ = tx.send(LogStreamUpdate::Status(
+            "Daemon /events returned empty HTTP header.".to_string(),
+        ));
+        return;
     }
 
     let _ = tx.send(LogStreamUpdate::Status(format!(
@@ -762,7 +800,8 @@ fn update_state_from_daemon(state: &mut TuiState, response: DaemonFullStatusResp
                 .map(|p| p.round().clamp(0.0, 100.0) as u8);
             let current_file = b.heartbeat_detail.filter(|s| !s.is_empty());
 
-            // If the log viewer is open on this active build, append distinct heartbeat updates.
+            // If the log viewer is open on this active build, append distinct heartbeat updates
+            // deduplicated against heartbeats already delivered by `/events`.
             if let Some(ref mut log_view) = state.log_view
                 && log_view.build_id == build_id
             {
@@ -777,7 +816,8 @@ fn update_state_from_daemon(state: &mut TuiState, response: DaemonFullStatusResp
                     .unwrap_or_default();
                 let snapshot_line =
                     format!("Compiling [{phase}{pct_part}{counter_part}]{detail_part}");
-                if log_view.lines.back().map(String::as_str) != Some(snapshot_line.as_str()) {
+                if log_view.last_heartbeat_sig.as_deref() != Some(snapshot_line.as_str()) {
+                    log_view.last_heartbeat_sig = Some(snapshot_line.clone());
                     log_view.push_line(snapshot_line);
                 }
             }
@@ -829,6 +869,32 @@ fn update_state_from_daemon(state: &mut TuiState, response: DaemonFullStatusResp
             exit_code: Some(b.exit_code),
         });
     }
+
+    // If the open log view's build has left active_builds and landed in recent_builds
+    // (e.g. when `/events` was unavailable), append a single terminal completion line.
+    if let Some(ref mut log_view) = state.log_view
+        && !log_view.completion_recorded
+        && !state
+            .active_builds
+            .iter()
+            .any(|b| b.id == log_view.build_id)
+        && let Some(done) = state
+            .build_history
+            .iter()
+            .find(|b| b.id == log_view.build_id)
+    {
+        let exit = done.exit_code.unwrap_or(-1);
+        let msg = if exit == 0 {
+            format!("Finished build (exit 0, {}ms)", done.duration_ms)
+        } else {
+            format!("error: build failed (exit {exit}, {}ms)", done.duration_ms)
+        };
+        log_view.completion_recorded = true;
+        log_view.push_line(msg);
+    }
+
+    // Keep cursor selection in-bounds whenever lists shrink on refresh.
+    state.clamp_selection();
 }
 
 /// Main application loop.
@@ -840,41 +906,64 @@ async fn run_app(backend: &mut TtyBackend, state: &mut TuiState, config: &TuiCon
     let mut prev_buf: Option<Buffer> = None;
     let mut active_log_stream: Option<(
         String,
+        PathBuf,
         mpsc::UnboundedReceiver<LogStreamUpdate>,
         tokio::task::JoinHandle<()>,
+        Instant,
     )> = None;
+    const LOG_STREAM_RECONNECT_BACKOFF: Duration = Duration::from_secs(2);
 
     loop {
-        // Synchronize background daemon /events subscriber with the open log view.
+        state.expire_copy_feedback();
+
+        // Synchronize background daemon /events subscriber with the open log view,
+        // reconnecting if the daemon socket path becomes available or a prior stream ended.
         let desired_build_id = state.log_view.as_ref().map(|lv| lv.build_id.clone());
+        let current_socket = state.daemon.socket_path.clone();
         match (&active_log_stream, desired_build_id) {
-            (Some((running_id, _, _)), Some(ref desired)) if running_id == desired => {}
+            (Some((running_id, running_sock, _, handle, started_at)), Some(ref desired))
+                if running_id == desired
+                    && (!handle.is_finished()
+                        || (running_sock == &current_socket
+                            && started_at.elapsed() < LOG_STREAM_RECONNECT_BACKOFF)) => {}
             (_, Some(desired)) => {
-                if let Some((_, _, handle)) = active_log_stream.take() {
+                if let Some((_, _, _, handle, _)) = active_log_stream.take() {
                     handle.abort();
                 }
                 if !config.mock_data {
                     let (tx, rx) = mpsc::unbounded_channel();
-                    let socket_path = state.daemon.socket_path.clone();
+                    let socket_path = current_socket.clone();
                     let build_id_clone = desired.clone();
                     let handle = tokio::spawn(async move {
                         stream_build_events_from_socket(socket_path, build_id_clone, tx).await;
                     });
-                    active_log_stream = Some((desired, rx, handle));
+                    active_log_stream = Some((desired, current_socket, rx, handle, Instant::now()));
                 }
             }
             (_, None) => {
-                if let Some((_, _, handle)) = active_log_stream.take() {
+                if let Some((_, _, _, handle, _)) = active_log_stream.take() {
                     handle.abort();
                 }
             }
         }
 
         // Drain any live log lines or status updates received from daemon /events.
-        if let (Some((_, rx, _)), Some(log_view)) = (&mut active_log_stream, &mut state.log_view) {
+        if let (Some((_, _, rx, _, _)), Some(log_view)) =
+            (&mut active_log_stream, &mut state.log_view)
+        {
             while let Ok(update) = rx.try_recv() {
                 match update {
-                    LogStreamUpdate::Line(line) => log_view.push_line(line),
+                    LogStreamUpdate::Line(line) => {
+                        if let Some(sig) = canonical_heartbeat_signature(&line) {
+                            log_view.last_heartbeat_sig = Some(sig.to_string());
+                        }
+                        if line.contains("Finished build (")
+                            || line.contains("error: build failed (")
+                        {
+                            log_view.completion_recorded = true;
+                        }
+                        log_view.push_line(line);
+                    }
                     LogStreamUpdate::Status(msg) => log_view.status_message = Some(msg),
                 }
             }
@@ -882,6 +971,9 @@ async fn run_app(backend: &mut TtyBackend, state: &mut TuiState, config: &TuiCon
 
         // Draw UI via ftui frame
         let (w, h) = backend.events().size()?;
+        let log_visible_height = h
+            .saturating_sub(if state.show_detail { 9 } else { 7 })
+            .max(1) as usize;
         {
             let mut frame = Frame::new(w, h, &mut pool);
             widgets::render(&mut frame, state);
@@ -903,8 +995,10 @@ async fn run_app(backend: &mut TtyBackend, state: &mut TuiState, config: &TuiCon
         {
             match action {
                 Action::Quit => {
-                    // If an overlay is open, close it; otherwise quit
-                    if state.detail_modal.is_some() {
+                    // Close topmost overlay first (confirm dialog before detail/remediation/help/log).
+                    if state.confirm_dialog.is_some() {
+                        state.confirm_dialog = None;
+                    } else if state.detail_modal.is_some() {
                         state.detail_modal = None;
                     } else if state.show_remediation {
                         state.show_remediation = false;
@@ -912,73 +1006,75 @@ async fn run_app(backend: &mut TtyBackend, state: &mut TuiState, config: &TuiCon
                         state.show_help = false;
                     } else if state.filter_mode {
                         state.filter_mode = false;
+                        state.clamp_selection();
                     } else if state.log_view.is_some() {
-                        state.log_view = None;
+                        state.close_log_view();
                     } else {
                         state.should_quit = true;
                     }
                 }
                 Action::Up => {
-                    if !state.show_help && !state.filter_mode {
+                    if !state.has_blocking_overlay() {
                         if let Some(ref mut log_view) = state.log_view {
-                            // Scroll log view up
-                            log_view.scroll_offset = log_view.scroll_offset.saturating_sub(1);
-                            log_view.auto_scroll = false;
+                            log_view.scroll_up(1, log_visible_height);
                         } else {
                             state.select_up();
                         }
                     }
                 }
                 Action::Down => {
-                    if !state.show_help && !state.filter_mode {
+                    if !state.has_blocking_overlay() {
                         if let Some(ref mut log_view) = state.log_view {
-                            // Scroll log view down
-                            log_view.scroll_offset = log_view.scroll_offset.saturating_add(1);
+                            log_view.scroll_down(1, log_visible_height);
                         } else {
                             state.select_down();
                         }
                     }
                 }
                 Action::PageUp => {
-                    if let Some(ref mut log_view) = state.log_view {
-                        log_view.scroll_offset = log_view.scroll_offset.saturating_sub(20);
-                        log_view.auto_scroll = false;
+                    if !state.has_blocking_overlay()
+                        && let Some(ref mut log_view) = state.log_view
+                    {
+                        log_view.scroll_up(20, log_visible_height);
                     }
                 }
                 Action::PageDown => {
-                    if let Some(ref mut log_view) = state.log_view {
-                        log_view.scroll_offset = log_view.scroll_offset.saturating_add(20);
+                    if !state.has_blocking_overlay()
+                        && let Some(ref mut log_view) = state.log_view
+                    {
+                        log_view.scroll_down(20, log_visible_height);
                     }
                 }
                 Action::JumpTop => {
-                    if let Some(ref mut log_view) = state.log_view {
-                        log_view.scroll_offset = 0;
-                        log_view.auto_scroll = false;
-                    } else if !state.show_help && !state.filter_mode {
-                        state.select_first();
+                    if !state.has_blocking_overlay() {
+                        if let Some(ref mut log_view) = state.log_view {
+                            log_view.jump_top();
+                        } else {
+                            state.select_first();
+                        }
                     }
                 }
                 Action::JumpBottom => {
-                    if let Some(ref mut log_view) = state.log_view {
-                        // Set to max, will be clamped on render
-                        log_view.scroll_offset = usize::MAX;
-                        log_view.auto_scroll = true;
-                    } else if !state.show_help && !state.filter_mode {
-                        state.select_last();
+                    if !state.has_blocking_overlay() {
+                        if let Some(ref mut log_view) = state.log_view {
+                            log_view.jump_bottom(log_visible_height);
+                        } else {
+                            state.select_last();
+                        }
                     }
                 }
                 Action::JumpToPanel(index) => {
-                    if !state.show_help && !state.filter_mode {
+                    if !state.has_blocking_overlay() && state.log_view.is_none() {
                         state.jump_to_panel(index);
                     }
                 }
                 Action::NextPanel => {
-                    if !state.show_help && !state.filter_mode {
+                    if !state.has_blocking_overlay() && state.log_view.is_none() {
                         state.next_panel();
                     }
                 }
                 Action::PrevPanel => {
-                    if !state.show_help && !state.filter_mode {
+                    if !state.has_blocking_overlay() && state.log_view.is_none() {
                         state.prev_panel();
                     }
                 }
@@ -990,14 +1086,20 @@ async fn run_app(backend: &mut TtyBackend, state: &mut TuiState, config: &TuiCon
                     if state.filter_mode {
                         // Apply filter and exit filter mode
                         state.filter_mode = false;
-                        state.selected_index = 0; // Reset selection after filtering
-                    } else if !state.show_help {
+                        state.selected_index = 0;
+                        state.clamp_selection();
+                    } else if !state.show_help
+                        && !state.show_remediation
+                        && state.confirm_dialog.is_none()
+                    {
                         state.handle_select();
                     }
                 }
                 Action::Back => {
-                    // Handle back action - close overlays or go back
-                    if state.detail_modal.is_some() {
+                    // Close topmost overlay first.
+                    if state.confirm_dialog.is_some() {
+                        state.confirm_dialog = None;
+                    } else if state.detail_modal.is_some() {
                         state.detail_modal = None;
                     } else if state.show_remediation {
                         state.show_remediation = false;
@@ -1005,55 +1107,66 @@ async fn run_app(backend: &mut TtyBackend, state: &mut TuiState, config: &TuiCon
                         state.show_help = false;
                     } else if state.filter_mode {
                         state.filter_mode = false;
-                        // Optionally clear filter when cancelled
-                        // state.filter.query.clear();
+                        state.clamp_selection();
                     } else if state.log_view.is_some() {
-                        state.log_view = None;
+                        state.close_log_view();
                     }
                 }
                 Action::Help => {
-                    // Toggle help overlay
-                    state.show_help = !state.show_help;
+                    if state.confirm_dialog.is_none() && state.detail_modal.is_none() {
+                        state.show_remediation = false;
+                        state.show_help = !state.show_help;
+                    }
                 }
                 Action::ToggleRemediation => {
-                    // Toggle the operator-facing remediation overlay.
-                    state.show_remediation = !state.show_remediation;
+                    if state.confirm_dialog.is_none() && state.detail_modal.is_none() {
+                        state.show_help = false;
+                        state.show_remediation = !state.show_remediation;
+                    }
                 }
                 Action::Filter => {
-                    // Toggle filter mode
-                    if !state.show_help {
+                    if !state.show_help
+                        && !state.show_remediation
+                        && state.detail_modal.is_none()
+                        && state.confirm_dialog.is_none()
+                        && state.log_view.is_none()
+                    {
                         state.filter_mode = !state.filter_mode;
+                        state.clamp_selection();
                     }
                 }
                 Action::Copy => {
-                    // Copy selected item to clipboard via OSC-52 terminal sequence
-                    state.copy_selected();
-                    if let Some(ref seq) = state.last_osc52 {
-                        emit_osc52_to_terminal(seq);
+                    // Copy selected item (or open modal/log view) via OSC-52.
+                    if !state.show_help
+                        && !state.show_remediation
+                        && !state.filter_mode
+                        && state.confirm_dialog.is_none()
+                    {
+                        state.copy_selected();
+                        if let Some(ref seq) = state.last_osc52 {
+                            emit_osc52_to_terminal(seq);
+                        }
                     }
                 }
                 Action::SortCycle => {
-                    // Cycle sort order (only in build history panel)
-                    if !state.show_help
-                        && !state.filter_mode
+                    if !state.has_blocking_overlay()
+                        && state.log_view.is_none()
                         && state.selected_panel == Panel::BuildHistory
                     {
                         state.cycle_build_history_sort();
                     }
                 }
                 Action::SortReverse => {
-                    // Reverse sort direction (only in build history panel)
-                    if !state.show_help
-                        && !state.filter_mode
+                    if !state.has_blocking_overlay()
+                        && state.log_view.is_none()
                         && state.selected_panel == Panel::BuildHistory
                     {
                         state.reverse_build_history_sort();
                     }
                 }
                 Action::DrainWorker => {
-                    // Show confirmation dialog before draining
-                    if !state.show_help
-                        && !state.filter_mode
+                    if !state.has_blocking_overlay()
+                        && state.log_view.is_none()
                         && state.selected_panel == Panel::Workers
                         && let Some(worker) = state.selected_worker()
                     {
@@ -1066,9 +1179,8 @@ async fn run_app(backend: &mut TtyBackend, state: &mut TuiState, config: &TuiCon
                     }
                 }
                 Action::EnableWorker => {
-                    // Enable is non-destructive, no confirmation needed
-                    if !state.show_help
-                        && !state.filter_mode
+                    if !state.has_blocking_overlay()
+                        && state.log_view.is_none()
                         && state.selected_panel == Panel::Workers
                         && let Some(worker) = state.selected_worker()
                     {
@@ -1081,8 +1193,8 @@ async fn run_app(backend: &mut TtyBackend, state: &mut TuiState, config: &TuiCon
                     }
                 }
                 Action::DrainAllWorkers => {
-                    if !state.show_help
-                        && !state.filter_mode
+                    if !state.has_blocking_overlay()
+                        && state.log_view.is_none()
                         && state.selected_panel == Panel::Workers
                         && !state.workers.is_empty()
                     {
@@ -1094,9 +1206,8 @@ async fn run_app(backend: &mut TtyBackend, state: &mut TuiState, config: &TuiCon
                     }
                 }
                 Action::EnableAllWorkers => {
-                    // Enable all is non-destructive, no confirmation needed
-                    if !state.show_help
-                        && !state.filter_mode
+                    if !state.has_blocking_overlay()
+                        && state.log_view.is_none()
                         && state.selected_panel == Panel::Workers
                     {
                         let worker_ids: Vec<String> =
@@ -1115,8 +1226,8 @@ async fn run_app(backend: &mut TtyBackend, state: &mut TuiState, config: &TuiCon
                     }
                 }
                 Action::CancelBuild => {
-                    if !state.show_help
-                        && !state.filter_mode
+                    if !state.has_blocking_overlay()
+                        && state.log_view.is_none()
                         && state.selected_panel == Panel::ActiveBuilds
                         && let Some(build) = state.selected_active_build()
                     {
@@ -1129,8 +1240,8 @@ async fn run_app(backend: &mut TtyBackend, state: &mut TuiState, config: &TuiCon
                     }
                 }
                 Action::ForceKillBuild => {
-                    if !state.show_help
-                        && !state.filter_mode
+                    if !state.has_blocking_overlay()
+                        && state.log_view.is_none()
                         && state.selected_panel == Panel::ActiveBuilds
                         && let Some(build) = state.selected_active_build()
                     {
@@ -1193,15 +1304,18 @@ async fn run_app(backend: &mut TtyBackend, state: &mut TuiState, config: &TuiCon
                     // Append character to filter query (only active in filter_mode)
                     if state.filter_mode {
                         state.filter.query.push(c);
+                        state.clamp_selection();
                     }
                 }
                 Action::DeleteChar => {
                     // Delete last character from filter query
                     if state.filter_mode {
                         state.filter.query.pop();
+                        state.clamp_selection();
                     }
                 }
                 Action::Tick => {
+                    state.expire_copy_feedback();
                     // Regular tick - refresh data periodically
                     if state.last_update.elapsed() >= refresh_interval {
                         refresh_state(state, config).await;
@@ -1211,7 +1325,7 @@ async fn run_app(backend: &mut TtyBackend, state: &mut TuiState, config: &TuiCon
         }
 
         if state.should_quit {
-            if let Some((_, _, handle)) = active_log_stream.take() {
+            if let Some((_, _, _, handle, _)) = active_log_stream.take() {
                 handle.abort();
             }
             break;
@@ -2125,5 +2239,33 @@ mod tests {
         assert!(log_view.lines[0].contains("Building on hz4: cargo test"));
         assert!(log_view.lines[1].contains("Compiling [execute (65%) #4]: Compiling rch"));
         assert!(log_view.lines[2].contains("Finished build (exit 0, 1850ms)"));
+
+        // Regression: status heartbeat matching an `/events` heartbeat must not duplicate.
+        if let Some(sig) = canonical_heartbeat_signature(&log_view.lines[1]) {
+            log_view.last_heartbeat_sig = Some(sig.to_string());
+        }
+        let mut state = TuiState {
+            log_view: Some(log_view),
+            ..Default::default()
+        };
+        let mut active = active_build(42, "hz4", "cargo test");
+        active.heartbeat_phase = Some("execute".to_string());
+        active.heartbeat_detail = Some("Compiling rch".to_string());
+        active.heartbeat_percent = Some(65.0);
+        active.heartbeat_counter = Some(4);
+        update_state_from_daemon(&mut state, make_response(vec![], vec![active], vec![]));
+        assert_eq!(
+            state.log_view.as_ref().unwrap().lines.len(),
+            3,
+            "duplicate /status heartbeat must not be appended when /events already emitted it"
+        );
+
+        // Regression: cancellation_requested with build_id_text formats cleanly.
+        let cancel_line = r#"{"event":"cancellation_requested","data":{"build_id_text":"42","reason":"operator"},"timestamp":"2026-12-11T10:00:04Z"}"#;
+        let formatted = format_daemon_event_for_build(cancel_line, "42").expect("cancel formatted");
+        assert!(
+            formatted.contains("warning: cancellation_requested (operator)"),
+            "got: {formatted}"
+        );
     }
 }

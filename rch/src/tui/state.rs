@@ -13,6 +13,13 @@ use std::time::{Duration, Instant};
 /// Maximum number of log lines kept in memory for an open build log view.
 pub const MAX_LOG_LINES: usize = 1000;
 
+/// Maximum raw UTF-8 bytes encoded into an OSC-52 clipboard sequence
+/// (~96 KiB base64, safely below the 100 KiB terminal/tmux OSC-52 limit).
+pub const MAX_OSC52_RAW_BYTES: usize = 72_000;
+
+/// How long the "Copied to clipboard!" feedback banner stays visible.
+pub const COPY_FEEDBACK_DURATION: Duration = Duration::from_secs(3);
+
 /// Encode bytes using standard RFC 4648 base64 (for OSC-52 clipboard payloads).
 pub fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -38,9 +45,19 @@ pub fn encode_base64(input: &[u8]) -> String {
     out
 }
 
-/// Build a standard OSC-52 terminal clipboard escape sequence (`BEL`-terminated).
+/// Build a standard OSC-52 terminal clipboard escape sequence (`BEL`-terminated),
+/// truncating oversized payloads at a UTF-8 boundary to stay under terminal limits.
 pub fn osc52_sequence(text: &str) -> String {
-    format!("\x1b]52;c;{}\x07", encode_base64(text.as_bytes()))
+    let bounded = if text.len() > MAX_OSC52_RAW_BYTES {
+        let mut end = MAX_OSC52_RAW_BYTES;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        &text[..end]
+    } else {
+        text
+    };
+    format!("\x1b]52;c;{}\x07", encode_base64(bounded.as_bytes()))
 }
 
 /// Modal detail drawer opened via Enter on Workers or BuildHistory items.
@@ -212,6 +229,8 @@ pub struct TuiState {
     pub color_blind: ColorBlindMode,
     /// Last copied text (for feedback).
     pub last_copied: Option<String>,
+    /// Timestamp when `last_copied` was set (used to expire the feedback banner).
+    pub last_copied_at: Option<Instant>,
     /// Last generated OSC-52 clipboard escape sequence (emitted to terminal on copy).
     pub last_osc52: Option<String>,
     /// Pending confirmation dialog for destructive actions.
@@ -253,6 +272,7 @@ impl Default for TuiState {
             high_contrast: false,
             color_blind: ColorBlindMode::None,
             last_copied: None,
+            last_copied_at: None,
             last_osc52: None,
             confirm_dialog: None,
             detail_modal: None,
@@ -273,6 +293,7 @@ impl TuiState {
 
     /// Move selection up.
     pub fn select_up(&mut self) {
+        self.clamp_selection();
         if self.selected_index > 0 {
             self.selected_index -= 1;
         }
@@ -280,9 +301,40 @@ impl TuiState {
 
     /// Move selection down.
     pub fn select_down(&mut self) {
+        self.clamp_selection();
         let max_index = self.current_list_len().saturating_sub(1);
         if self.selected_index < max_index {
             self.selected_index += 1;
+        }
+    }
+
+    /// Clamp `selected_index` to stay within the current panel's bounds.
+    pub fn clamp_selection(&mut self) {
+        let len = self.current_list_len();
+        if len == 0 {
+            self.selected_index = 0;
+        } else if self.selected_index >= len {
+            self.selected_index = len - 1;
+        }
+    }
+
+    /// Whether a blocking overlay/modal is active that should trap background actions.
+    pub fn has_blocking_overlay(&self) -> bool {
+        self.confirm_dialog.is_some()
+            || self.detail_modal.is_some()
+            || self.show_remediation
+            || self.show_help
+            || self.filter_mode
+    }
+
+    /// Clear expired clipboard copy feedback banner.
+    pub fn expire_copy_feedback(&mut self) {
+        if self
+            .last_copied_at
+            .is_some_and(|at| at.elapsed() >= COPY_FEEDBACK_DURATION)
+        {
+            self.last_copied = None;
+            self.last_copied_at = None;
         }
     }
 
@@ -413,6 +465,12 @@ impl TuiState {
             self.detail_modal = None;
             return;
         }
+        if self.log_view.is_some() {
+            if let Some(ref mut log_view) = self.log_view {
+                log_view.auto_scroll = !log_view.auto_scroll;
+            }
+            return;
+        }
         match self.selected_panel {
             Panel::Workers => {
                 if let Some(worker) = self.workers.get(self.selected_index) {
@@ -420,7 +478,8 @@ impl TuiState {
                 }
             }
             Panel::ActiveBuilds => {
-                // Open log view for selected build and seed initial snapshot metadata.
+                // Open log view for selected build and focus Panel::Logs so Enter/Copy/Cancel
+                // operate on the log viewer rather than the hidden ActiveBuilds table.
                 if let Some(build) = self.active_builds.get(self.selected_index) {
                     let mut log_view = LogViewState {
                         build_id: build.id.clone(),
@@ -431,6 +490,8 @@ impl TuiState {
                             "Streaming daemon events for build {}...",
                             build.id
                         )),
+                        last_heartbeat_sig: None,
+                        completion_recorded: false,
                     };
                     let worker = build.worker.as_deref().unwrap_or("pending");
                     let phase_summary = build
@@ -451,6 +512,7 @@ impl TuiState {
                         build.id, worker, phase_summary, build.command
                     ));
                     self.log_view = Some(log_view);
+                    self.selected_panel = Panel::Logs;
                 }
             }
             Panel::BuildHistory => {
@@ -462,36 +524,61 @@ impl TuiState {
                     self.detail_modal = Some(DetailModal::HistoricalBuild(build_id));
                 }
             }
-            Panel::Logs => {
-                // Toggle auto-scroll
-                if let Some(ref mut log_view) = self.log_view {
-                    log_view.auto_scroll = !log_view.auto_scroll;
-                }
-            }
+            Panel::Logs => {}
+        }
+    }
+
+    /// Close the open log view and restore panel focus back to ActiveBuilds if needed.
+    pub fn close_log_view(&mut self) {
+        self.log_view = None;
+        if self.selected_panel == Panel::Logs {
+            self.selected_panel = Panel::ActiveBuilds;
+            self.clamp_selection();
         }
     }
 
     /// Copy selected item info to clipboard (generates OSC-52 payload and stores for display).
     pub fn copy_selected(&mut self) {
-        let text = match self.selected_panel {
-            Panel::Workers => self
-                .workers
-                .get(self.selected_index)
-                .map(|w| format!("{}@{}", w.id, w.host)),
-            Panel::ActiveBuilds => self
-                .active_builds
-                .get(self.selected_index)
-                .map(|b| b.command.clone()),
-            Panel::BuildHistory => self
-                .filtered_build_history()
-                .get(self.selected_index)
-                .map(|b| b.command.clone()),
-            Panel::Logs => self
-                .log_view
-                .as_ref()
-                .map(|l| l.lines.iter().cloned().collect::<Vec<_>>().join("\n")),
+        let text = if let Some(ref modal) = self.detail_modal {
+            match modal {
+                DetailModal::Worker(id) => self
+                    .workers
+                    .iter()
+                    .find(|w| &w.id == id)
+                    .map(|w| format!("{}@{}", w.id, w.host)),
+                DetailModal::HistoricalBuild(id) => self
+                    .build_history
+                    .iter()
+                    .find(|b| &b.id == id)
+                    .map(|b| b.command.clone()),
+            }
+        } else if self.log_view.is_some() || self.selected_panel == Panel::Logs {
+            self.log_view.as_ref().and_then(|l| {
+                if l.lines.is_empty() {
+                    None
+                } else {
+                    Some(l.lines.iter().cloned().collect::<Vec<_>>().join("\n"))
+                }
+            })
+        } else {
+            match self.selected_panel {
+                Panel::Workers => self
+                    .workers
+                    .get(self.selected_index)
+                    .map(|w| format!("{}@{}", w.id, w.host)),
+                Panel::ActiveBuilds => self
+                    .active_builds
+                    .get(self.selected_index)
+                    .map(|b| b.command.clone()),
+                Panel::BuildHistory => self
+                    .filtered_build_history()
+                    .get(self.selected_index)
+                    .map(|b| b.command.clone()),
+                Panel::Logs => None,
+            }
         };
         self.last_osc52 = text.as_deref().map(osc52_sequence);
+        self.last_copied_at = text.as_ref().map(|_| Instant::now());
         self.last_copied = text;
     }
 
@@ -706,8 +793,12 @@ pub struct LogViewState {
     pub lines: VecDeque<String>,
     pub scroll_offset: usize,
     pub auto_scroll: bool,
-    /// Honest stream connection / waiting status shown when no lines have arrived yet.
+    /// Honest stream connection / waiting status shown in header and when empty.
     pub status_message: Option<String>,
+    /// Canonical body of the last heartbeat line to prevent `/events` vs `/status` duplicates.
+    pub last_heartbeat_sig: Option<String>,
+    /// True once a terminal completion line has been recorded for this build.
+    pub completion_recorded: bool,
 }
 
 impl Default for LogViewState {
@@ -718,11 +809,54 @@ impl Default for LogViewState {
             scroll_offset: 0,
             auto_scroll: true,
             status_message: None,
+            last_heartbeat_sig: None,
+            completion_recorded: false,
         }
     }
 }
 
 impl LogViewState {
+    /// Maximum valid top-line scroll offset for a viewport of `visible_height` lines.
+    pub fn max_scroll_offset(&self, visible_height: usize) -> usize {
+        self.lines.len().saturating_sub(visible_height.max(1))
+    }
+
+    /// Scroll upward by `delta` lines, first resolving auto-scroll / `usize::MAX` to the
+    /// actual bottom offset so the very first Up/PageUp keypress moves immediately.
+    pub fn scroll_up(&mut self, delta: usize, visible_height: usize) {
+        let max_offset = self.max_scroll_offset(visible_height);
+        let current = if self.auto_scroll {
+            max_offset
+        } else {
+            self.scroll_offset.min(max_offset)
+        };
+        self.scroll_offset = current.saturating_sub(delta);
+        self.auto_scroll = false;
+    }
+
+    /// Scroll downward by `delta` lines, clamped at the real bottom offset (no overshoot).
+    pub fn scroll_down(&mut self, delta: usize, visible_height: usize) {
+        let max_offset = self.max_scroll_offset(visible_height);
+        let current = if self.auto_scroll {
+            max_offset
+        } else {
+            self.scroll_offset.min(max_offset)
+        };
+        self.scroll_offset = current.saturating_add(delta).min(max_offset);
+    }
+
+    /// Jump directly to the first line and disable auto-scroll.
+    pub fn jump_top(&mut self) {
+        self.scroll_offset = 0;
+        self.auto_scroll = false;
+    }
+
+    /// Jump directly to the bottom and re-enable auto-scroll.
+    pub fn jump_bottom(&mut self, visible_height: usize) {
+        self.scroll_offset = self.max_scroll_offset(visible_height);
+        self.auto_scroll = true;
+    }
+
     /// Append a log line to the bounded ring buffer, keeping auto-scroll pinned at bottom.
     pub fn push_line(&mut self, line: String) {
         while self.lines.len() >= MAX_LOG_LINES {
@@ -733,7 +867,7 @@ impl LogViewState {
         }
         self.lines.push_back(line);
         if self.auto_scroll {
-            self.scroll_offset = usize::MAX;
+            self.scroll_offset = self.lines.len().saturating_sub(1);
         }
     }
 }
@@ -1205,7 +1339,65 @@ mod tests {
             lv.lines.back().map(String::as_str),
             Some(format!("line-{}", MAX_LOG_LINES + 24).as_str())
         );
-        assert_eq!(lv.scroll_offset, usize::MAX);
+        assert_eq!(lv.scroll_offset, MAX_LOG_LINES - 1);
+
+        // Regression: pressing Up immediately from auto-scroll must move up by 1 line
+        // rather than getting stuck near usize::MAX.
+        lv.scroll_up(1, 20);
+        assert!(!lv.auto_scroll);
+        assert_eq!(lv.scroll_offset, MAX_LOG_LINES - 20 - 1);
+
+        // Regression: scrolling down clamps cleanly at max_scroll_offset without overshoot.
+        lv.scroll_down(100, 20);
+        assert_eq!(lv.scroll_offset, MAX_LOG_LINES - 20);
+    }
+
+    #[test]
+    fn test_osc52_sequence_bounds_oversized_payloads_on_utf8_boundary() {
+        let oversized = "é".repeat(MAX_OSC52_RAW_BYTES);
+        let seq = osc52_sequence(&oversized);
+        assert!(seq.starts_with("\x1b]52;c;"));
+        assert!(seq.ends_with('\x07'));
+        // Base64 overhead is 4/3 -> <= 96,000 bytes + framing, strictly below 100 KiB.
+        assert!(
+            seq.len() <= 100_000,
+            "OSC-52 sequence too large: {}",
+            seq.len()
+        );
+    }
+
+    #[test]
+    fn test_opening_logs_focuses_logs_panel_and_enter_toggles_autoscroll_without_wiping() {
+        let mut state = TuiState {
+            active_builds: vec![make_active_build("b1", "cargo build")],
+            selected_panel: Panel::ActiveBuilds,
+            ..Default::default()
+        };
+        state.handle_select();
+        assert_eq!(state.selected_panel, Panel::Logs);
+        let lv = state.log_view.as_mut().expect("log view opened");
+        lv.push_line("extra-line".to_string());
+        assert_eq!(lv.lines.len(), 2);
+
+        // Pressing Enter again toggles auto_scroll instead of wiping lines.
+        state.handle_select();
+        let lv = state.log_view.as_ref().expect("log view still open");
+        assert!(!lv.auto_scroll);
+        assert_eq!(lv.lines.len(), 2);
+
+        // Copy copies the log lines, not the ActiveBuilds command.
+        state.copy_selected();
+        assert!(
+            state
+                .last_copied
+                .as_deref()
+                .is_some_and(|s| s.contains("extra-line"))
+        );
+
+        // Closing restores Panel::ActiveBuilds.
+        state.close_log_view();
+        assert!(state.log_view.is_none());
+        assert_eq!(state.selected_panel, Panel::ActiveBuilds);
     }
 
     #[test]
@@ -1331,8 +1523,9 @@ mod tests {
             ..Default::default()
         };
         state.copy_selected();
-        // Empty lines joins to empty string
-        assert_eq!(state.last_copied.as_deref(), Some(""));
+        // Empty log view must not emit an empty OSC-52 payload that wipes the user's clipboard.
+        assert!(state.last_copied.is_none());
+        assert!(state.last_osc52.is_none());
         info!("TEST PASS: test_copy_selected_empty_log_view");
     }
 

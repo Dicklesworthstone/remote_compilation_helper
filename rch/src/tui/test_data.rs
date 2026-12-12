@@ -390,6 +390,7 @@ pub fn mock_log_view(build_id: &str, line_count: usize) -> LogViewState {
         scroll_offset: 0,
         auto_scroll: true,
         status_message: None,
+        ..Default::default()
     }
 }
 
@@ -401,6 +402,7 @@ pub fn mock_log_view_empty(build_id: &str) -> LogViewState {
         scroll_offset: 0,
         auto_scroll: true,
         status_message: None,
+        ..Default::default()
     }
 }
 
