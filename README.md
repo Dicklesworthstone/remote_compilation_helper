@@ -830,7 +830,7 @@ admission. `attach`, `cancel`, `recover`, and `forget` use that recorded daemon
 even when the current shell's `RCH_SOCKET_PATH` names another one. If the
 recorded endpoint is unavailable, the job remains unresolved; another daemon's
 missing history cannot settle it. `rch jobs --json` exposes the address as
-`lease.daemon_socket_path`. Each daemon's background recovery and history
+`data.jobs[].lease.daemon_socket_path`. Each daemon's background recovery and history
 maintenance leave other daemons' leases alone.
 
 `jobs forget` still accepts a numeric build ID when it identifies a single
