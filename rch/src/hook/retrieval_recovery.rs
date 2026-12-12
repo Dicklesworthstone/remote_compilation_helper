@@ -16100,23 +16100,28 @@ func TestValue(t *testing.T) {{
         }
         let lock = lock_output_root(&local).await.unwrap();
         let (release, holder) = hold_publication_lock(lock);
-        let publications = tokio::time::timeout(Duration::from_secs(1), async {
+        // Two durable publications take as long as the disk needs, so this bound
+        // only catches a hang. The holder's 2 s limit is what catches a stall.
+        let publications = tokio::time::timeout(Duration::from_secs(60), async {
             tokio::join!(first.publish("project"), second.publish("project"), async {
                 // A heartbeat/recovery timer must still run while both jobs
                 // wait. Neither may touch the shared output before ownership.
                 tokio::time::sleep(Duration::from_millis(25)).await;
                 assert_eq!(
                     std::fs::read(local.join("build/app")).unwrap(),
-                    b"before both jobs"
+                    b"before both jobs",
+                    "a waiting publication stalled the timer past the holder's limit"
                 );
-                release.send(()).unwrap();
+                release
+                    .send(())
+                    .expect("a waiting publication stalled the timer past the holder's limit");
             })
         })
         .await;
         drop(release);
         holder.join().unwrap();
-        let (first_result, second_result, ()) = publications
-            .expect("contended publication prevented the timer from releasing its owner");
+        let (first_result, second_result, ()) =
+            publications.expect("publications did not finish after their owner released the lock");
         first_result.unwrap();
         second_result.unwrap();
         assert!(first.recipe.phases[0].complete);
