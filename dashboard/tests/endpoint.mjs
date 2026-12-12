@@ -51,14 +51,14 @@ try {
   const builtBundlePath = resolve(process.env.API_BUNDLE?.trim() || ".vercel-fn/index.mjs");
   const hasRealSnapshot = existsSync(defaultSnapshotPath);
   const hasExplicitBundleAndPassphrase =
-    Boolean(process.env.RCH_DASH_PASSPHRASE) &&
-    (hasRealSnapshot || (Boolean(process.env.API_BUNDLE?.trim()) && existsSync(builtBundlePath)));
+    Boolean(process.env.RCH_DASH_PASSPHRASE) && hasRealSnapshot && existsSync(builtBundlePath);
 
   // Always verify the clean-checkout empty-snapshot bundle contract. On clean checkouts
-  // (no local snapshot), verify the ACTUAL `.vercel-fn/index.mjs` produced by `tools/build-api.mjs`!
+  // (no local snapshot and no custom API_BUNDLE), verify the ACTUAL `.vercel-fn/index.mjs`
+  // produced by `tools/build-api.mjs`!
   {
     let emptyBundle = builtBundlePath;
-    if (hasRealSnapshot || !existsSync(builtBundlePath)) {
+    if (hasRealSnapshot || Boolean(process.env.API_BUNDLE?.trim()) || !existsSync(builtBundlePath)) {
       const emptyDir = await mkdtemp(join(tmpdir(), "rch-endpoint-empty-"));
       tmpRoots.push(emptyDir);
       emptyBundle = join(emptyDir, "index.mjs");
