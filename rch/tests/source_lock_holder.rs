@@ -197,16 +197,20 @@ fn read_until_marker(
     let (tx, rx) = mpsc::channel::<std::io::Result<Vec<u8>>>();
     thread::spawn(move || {
         let mut chunk = [0u8; 256];
+        let mut receiver_open = true;
         loop {
             match reader.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if tx.send(Ok(chunk[..n].to_vec())).is_err() {
-                        break;
+                    if receiver_open && tx.send(Ok(chunk[..n].to_vec())).is_err() {
+                        // Keep draining stdout to EOF so post-marker writes never hit SIGPIPE.
+                        receiver_open = false;
                     }
                 }
                 Err(err) => {
-                    let _ = tx.send(Err(err));
+                    if receiver_open {
+                        let _ = tx.send(Err(err));
+                    }
                     break;
                 }
             }
