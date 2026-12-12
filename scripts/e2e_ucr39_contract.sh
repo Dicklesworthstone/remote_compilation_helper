@@ -46,7 +46,7 @@ fi
 printf 'dependency_closure=clean (1 node: %s)\n' "$TREE_OUT"
 
 # 2. Focused unit, boundary, direction, budget, golden, and consumer fixture tests.
-CONSUMER_OUT=$(run_cargo test -p rabs-protocol --lib --test boundary --test dependency_direction --test dependency_budget --test wire_goldens --test ucr39_action_contract -- --nocapture)
+CONSUMER_OUT=$(run_cargo test -p rabs-protocol --lib --test boundary --test dependency_direction --test dependency_budget --test wire_goldens --test ucr39_action_contract -- --nocapture 2>&1)
 printf '%s\n' "$CONSUMER_OUT"
 
 QUAL_LINE=$(printf '%s\n' "$CONSUMER_OUT" | tr -d '\r' | grep '^UCR39_QUALIFICATION ' | tail -n 1 || true)
@@ -54,13 +54,11 @@ if [ -z "$QUAL_LINE" ]; then
     printf 'FAIL: missing UCR39_QUALIFICATION summary line from consumer fixture\n' >&2
     exit 1
 fi
-case "$QUAL_LINE" in
-    *"passed=7 failed=0 unrun=0 failing_controls=3 first_divergence=none"*) ;;
-    *)
-        printf 'FAIL: unexpected qualification summary: %s\n' "$QUAL_LINE" >&2
-        exit 1
-        ;;
-esac
+EXPECTED_QUAL="UCR39_QUALIFICATION contract=rch-rabs.action-admission-recovery version=1 passed=7 failed=0 unrun=0 failing_controls=3 first_divergence=none fixture_digest=818124634c1001ad"
+if [ "$QUAL_LINE" != "$EXPECTED_QUAL" ]; then
+    printf 'FAIL: qualification summary mismatch\nexpected: %s\nobserved: %s\n' "$EXPECTED_QUAL" "$QUAL_LINE" >&2
+    exit 1
+fi
 
 # 3. Real-peer storage (rabs-cas SQLite) and ATP codec (rabs-asupersync) compatibility tests.
 run_cargo test -p rabs-cas --test ucr39_storage_provider -p rabs-asupersync --test ucr39_atp_peer_vectors
