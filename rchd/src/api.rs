@@ -7172,6 +7172,7 @@ async fn execute_load_canary_on_worker(
     timeout: Duration,
 ) -> Result<()> {
     if rch_common::mock::is_mock_enabled() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
         return Ok(());
     }
     let worker = ctx
@@ -21842,7 +21843,7 @@ mod tests {
 
         let pool = WorkerPool::new();
         for id in ["w-load-1", "w-load-2", "w-load-disabled"] {
-            pool.add_worker(make_test_worker(id, 4)).await;
+            pool.add_worker(make_test_worker(id, 2)).await;
             let worker = pool.get(&WorkerId::new(id)).await.unwrap();
             let mut caps = rch_common::WorkerCapabilities::mock_with_rust();
             caps.disk_free_gb = Some(100.0);
@@ -21859,32 +21860,47 @@ mod tests {
         selector.set_build_history(ctx.history.clone());
         ctx.worker_selector = Arc::new(selector);
 
-        let mut receipts = Vec::new();
-        for idx in 0..6 {
-            let submission_id = format!("rchw-load-test-{idx}");
-            let receipt = handle_self_test_load_canary(
-                &ctx,
-                LoadCanaryRequest {
-                    submission_id: submission_id.clone(),
-                    worker_id: None,
-                    slots: 1,
-                    timeout_secs: 15,
-                },
-            )
-            .await
-            .expect("load canary receipt");
-            receipt
-                .validate_for(&submission_id)
-                .expect("receipt must pass strict contract validation");
-            assert_eq!(
-                receipt.disposition,
-                LiveDisposition::Remote,
-                "unexpected load canary receipt: {receipt:?}"
-            );
-            assert!(receipt.canary_verified);
-            assert_ne!(receipt.selected_worker.as_deref(), Some("w-load-disabled"));
-            receipts.push(receipt);
-        }
+        let run_one = |idx: usize| {
+            let ctx = &ctx;
+            async move {
+                let submission_id = format!("rchw-load-test-{idx}");
+                let receipt = handle_self_test_load_canary(
+                    ctx,
+                    LoadCanaryRequest {
+                        submission_id: submission_id.clone(),
+                        worker_id: None,
+                        slots: 1,
+                        timeout_secs: 15,
+                    },
+                )
+                .await
+                .expect("load canary receipt");
+                receipt
+                    .validate_for(&submission_id)
+                    .expect("receipt must pass strict contract validation");
+                assert_eq!(
+                    receipt.disposition,
+                    LiveDisposition::Remote,
+                    "unexpected load canary receipt: {receipt:?}"
+                );
+                assert!(receipt.canary_verified);
+                assert_ne!(receipt.selected_worker.as_deref(), Some("w-load-disabled"));
+                receipt
+            }
+        };
+        let (r0, r1, r2, r3, r4, r5) = tokio::join!(
+            run_one(0),
+            run_one(1),
+            run_one(2),
+            run_one(3),
+            run_one(4),
+            run_one(5)
+        );
+        let receipts = vec![r0, r1, r2, r3, r4, r5];
+        assert!(
+            receipts.iter().any(|r| r.queued),
+            "6 concurrent 1-slot canaries across 4 total slots must observe real daemon queueing: {receipts:?}"
+        );
 
         // All admitted slots must be released back to zero.
         for id in ["w-load-1", "w-load-2", "w-load-disabled"] {
@@ -21897,9 +21913,9 @@ mod tests {
         }
 
         let workers = vec![
-            StormWorker::healthy("w-load-1", 4, 100.0),
-            StormWorker::healthy("w-load-2", 4, 100.0),
-            StormWorker::healthy("w-load-disabled", 4, 100.0)
+            StormWorker::healthy("w-load-1", 2, 100.0),
+            StormWorker::healthy("w-load-2", 2, 100.0),
+            StormWorker::healthy("w-load-disabled", 2, 100.0)
                 .with_eligibility(WorkerEligibility::AdminDisabled),
         ];
         let outcomes: Vec<_> = receipts
