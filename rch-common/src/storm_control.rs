@@ -1025,16 +1025,14 @@ fn cancel_guidance(local_id: &str) -> String {
 // Live recorder: real canary outcomes -> StormRun
 // ===========================================================================
 //
-// The deterministic simulator above proves the SCHEDULER LOGIC in CI. A live
-// consumer would launch a bounded swarm of REAL tiny canary builds on a
-// deployed fleet, observe how each one actually resolved, and feed those
-// observations here. [`build_live_storm_run`] turns the observed outcomes into
-// the exact same [`StormRun`] shape (JSONL event stream + [`StormSummary`]) the
-// simulator produces, so the *same five* [`check_all_invariants`] could gate a
-// live run. No caller does today: `rch self-test --load` stopped feeding it once
-// it was clear the daemon's canary history isn't scheduler evidence (see the
-// module doc). The recorder owns the event vocabulary and summary accounting; a
-// consumer would own only the real execution and the evidence of how it resolved.
+// The deterministic simulator above proves the SCHEDULER LOGIC in CI. Live
+// qualification (`rch self-test --load` via `POST /self-test/load-canary`,
+// `bd-tx1bf`) routes each planned canary through `rchd`'s real scheduler,
+// capacity queue, and durable `BuildHistory`, validates the resulting
+// [`LoadCanaryReceipt`]s, and feeds them into [`build_live_storm_run`] so the
+// exact same five [`check_all_invariants`] gate the live run. The recorder
+// owns the event vocabulary and summary accounting; the daemon owns real
+// admission/execution and receipt attestation.
 
 /// The terminal disposition of one observed live canary job. Mirrors the
 /// simulator's internal `Disposition` but is the public input the live consumer
@@ -1154,6 +1152,12 @@ impl LoadCanaryReceipt {
                 if self.selected_worker.is_some() || self.remote_job_id.is_some() {
                     return Err(format!(
                         "non-remote receipt ({:?}) must not carry selected_worker or remote_job_id",
+                        self.disposition
+                    ));
+                }
+                if self.admitted_slots > 0 || self.canary_verified {
+                    return Err(format!(
+                        "non-remote receipt ({:?}) must not report admitted_slots > 0 or canary_verified",
                         self.disposition
                     ));
                 }
@@ -2390,6 +2394,14 @@ mod tests {
         let mut bogus_refused = refused.clone();
         bogus_refused.selected_worker = Some("w1".to_string());
         assert!(bogus_refused.validate_for("rchw-load-2").is_err());
+
+        let mut bogus_slots = refused.clone();
+        bogus_slots.admitted_slots = 1;
+        assert!(bogus_slots.validate_for("rchw-load-2").is_err());
+
+        let mut bogus_verified = refused.clone();
+        bogus_verified.canary_verified = true;
+        assert!(bogus_verified.validate_for("rchw-load-2").is_err());
 
         let workers = vec![StormWorker::healthy("w1", 4, 100.0)];
         let outcomes = vec![receipt.to_live_job_outcome(), refused.to_live_job_outcome()];

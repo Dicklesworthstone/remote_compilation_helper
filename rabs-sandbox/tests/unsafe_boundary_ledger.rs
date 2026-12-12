@@ -95,10 +95,109 @@ fn discover_rabs_workspace_crates(root: &Path) -> Vec<String> {
         .collect()
 }
 
-fn check_manifests_forbid_unsafe(manifests: &[(&str, &str)]) -> Result<(), Vec<String>> {
+fn strip_toml_comment(raw_line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in raw_line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '#' => return &raw_line[..idx],
+            _ => {}
+        }
+    }
+    raw_line
+}
+
+fn manifest_section_forbids_unsafe(manifest: &str, target_section: &str) -> bool {
+    let mut section = "";
+    for raw_line in manifest.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            section = line;
+            continue;
+        }
+        if section != target_section {
+            continue;
+        }
+        if let Some((key, val)) = line.split_once('=')
+            && key.trim() == "unsafe_code"
+        {
+            let value = val.trim();
+            if value == "\"forbid\"" || value == "'forbid'" {
+                return true;
+            }
+            // Support inline table form: `unsafe_code = { level = "forbid", priority = -1 }`
+            if value.starts_with('{') && value.ends_with('}') {
+                let inner = &value[1..value.len() - 1];
+                for pair in inner.split(',') {
+                    if let Some((k, v)) = pair.split_once('=')
+                        && k.trim() == "level"
+                        && matches!(v.trim(), "\"forbid\"" | "'forbid'")
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn manifest_inherits_workspace_lints(manifest: &str) -> bool {
+    let mut section = "";
+    for raw_line in manifest.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            section = line;
+            continue;
+        }
+        if section == "[lints]"
+            && let Some((key, val)) = line.split_once('=')
+            && key.trim() == "workspace"
+            && val.trim() == "true"
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn check_manifests_forbid_unsafe(
+    manifests: &[(&str, &str)],
+    workspace_forbids_unsafe: bool,
+) -> Result<(), Vec<String>> {
     let mut offenders = Vec::new();
     for (krate, manifest) in manifests {
-        if !manifest.contains(r#"unsafe_code = "forbid""#) {
+        let forbids_directly = manifest_section_forbids_unsafe(manifest, "[lints.rust]");
+        let forbids_via_workspace =
+            workspace_forbids_unsafe && manifest_inherits_workspace_lints(manifest);
+        if !forbids_directly && !forbids_via_workspace {
             offenders.push((*krate).to_string());
         }
     }
@@ -110,7 +209,8 @@ fn check_manifests_forbid_unsafe(manifests: &[(&str, &str)]) -> Result<(), Vec<S
 }
 
 /// Collect all binary target names declared across workspace crates (explicit
-/// `[[bin]] name = "..."` entries plus implicit `src/main.rs` package binaries).
+/// `[[bin]] name = "..."` entries plus Cargo's implicit `src/main.rs`,
+/// `src/bin/*.rs`, and `src/bin/*/main.rs` targets unless `autobins = false`).
 fn discover_workspace_binary_targets(root: &Path) -> BTreeSet<String> {
     let manifest_text = fs::read_to_string(root.join("Cargo.toml"))
         .unwrap_or_else(|e| panic!("read workspace Cargo.toml: {e}"));
@@ -123,40 +223,58 @@ fn discover_workspace_binary_targets(root: &Path) -> BTreeSet<String> {
         };
         let mut package_name: Option<String> = None;
         let mut section = "";
-        let mut has_explicit_bin = false;
+        let mut autobins = true;
 
         for raw_line in cargo_toml.lines() {
-            let line = raw_line.split('#').next().unwrap_or("").trim();
+            let line = strip_toml_comment(raw_line).trim();
             if line.is_empty() {
                 continue;
             }
             if line.starts_with('[') {
                 section = line;
-                if section == "[[bin]]" {
-                    has_explicit_bin = true;
-                }
                 continue;
             }
-            if let Some(rest) = line.strip_prefix("name")
-                && let Some((_, value)) = rest.split_once('=')
-            {
-                let mut extracted = Vec::new();
-                extract_quoted_items(value, &mut extracted);
-                if let Some(name) = extracted.into_iter().next() {
-                    if section == "[package]" {
-                        package_name = Some(name);
-                    } else if section == "[[bin]]" {
-                        bins.insert(name);
+            if let Some((key, value)) = line.split_once('=') {
+                let key = key.trim();
+                if section == "[package]" && key == "autobins" && value.trim() == "false" {
+                    autobins = false;
+                } else if key == "name" {
+                    let mut extracted = Vec::new();
+                    extract_quoted_items(value, &mut extracted);
+                    if let Some(name) = extracted.into_iter().next() {
+                        if section == "[package]" {
+                            package_name = Some(name);
+                        } else if section == "[[bin]]" {
+                            bins.insert(name);
+                        }
                     }
                 }
             }
         }
 
-        if !has_explicit_bin
-            && member_dir.join("src/main.rs").exists()
-            && let Some(pkg) = package_name
-        {
-            bins.insert(pkg);
+        if autobins {
+            if member_dir.join("src/main.rs").is_file()
+                && let Some(pkg) = package_name
+            {
+                bins.insert(pkg);
+            }
+            let src_bin = member_dir.join("src/bin");
+            if let Ok(entries) = fs::read_dir(&src_bin) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_file()
+                        && path.extension().and_then(|e| e.to_str()) == Some("rs")
+                        && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                    {
+                        bins.insert(stem.to_string());
+                    } else if path.is_dir()
+                        && path.join("main.rs").is_file()
+                        && let Some(dir_name) = path.file_name().and_then(|s| s.to_str())
+                    {
+                        bins.insert(dir_name.to_string());
+                    }
+                }
+            }
         }
     }
 
@@ -170,9 +288,43 @@ struct LedgerEntry {
     is_implemented: bool,
 }
 
+fn classify_ledger_status(status_line: &str) -> Result<bool, String> {
+    // Prefer the leading backticked status token (e.g. `` `SHIPPED / IMPLEMENTED` — ... ``)
+    // so prose notes like "(originally designed in ...)" can never mask a SHIPPED claim.
+    let token = if let Some(after_open) = status_line.trim_start().strip_prefix('`') {
+        let Some((inside, _)) = after_open.split_once('`') else {
+            return Err(format!("unclosed backtick in Status line: `{status_line}`"));
+        };
+        inside.trim()
+    } else {
+        status_line
+            .split(['—', '(', ';'])
+            .next()
+            .unwrap_or(status_line)
+            .split("--")
+            .next()
+            .unwrap_or(status_line)
+            .trim()
+    };
+
+    let normalized = token.to_ascii_uppercase();
+    match normalized.as_str() {
+        "SHIPPED / IMPLEMENTED" | "SHIPPED" | "IMPLEMENTED" => Ok(true),
+        "DESIGNED / NOT_IMPLEMENTED"
+        | "DESIGNED / NOT IMPLEMENTED"
+        | "DESIGNED"
+        | "NOT_IMPLEMENTED"
+        | "NOT IMPLEMENTED" => Ok(false),
+        _ => Err(format!(
+            "unrecognized or ambiguous Status token `{token}` in `{status_line}`"
+        )),
+    }
+}
+
 fn parse_ledger_entries(ledger_text: &str) -> Result<Vec<LedgerEntry>, Vec<String>> {
     let mut entries = Vec::new();
     let mut errors = Vec::new();
+    let mut in_entries_section = false;
     let mut current_binary: Option<String> = None;
     let mut current_status: Option<String> = None;
 
@@ -182,25 +334,18 @@ fn parse_ledger_entries(ledger_text: &str) -> Result<Vec<LedgerEntry>, Vec<Strin
                  errors: &mut Vec<String>| {
         if let Some(bin) = binary {
             match status {
-                Some(status_line) => {
-                    let upper = status_line.to_ascii_uppercase();
-                    let is_not_implemented = upper.contains("NOT_IMPLEMENTED")
-                        || upper.contains("NOT IMPLEMENTED")
-                        || upper.contains("DESIGNED");
-                    let claims_implemented =
-                        upper.contains("IMPLEMENTED") || upper.contains("SHIPPED");
-                    if !claims_implemented && !is_not_implemented {
-                        errors.push(format!(
-                            "ledger entry `{bin}` has unrecognized Status line: `{status_line}`"
-                        ));
-                    } else {
+                Some(status_line) => match classify_ledger_status(&status_line) {
+                    Ok(is_implemented) => {
                         entries.push(LedgerEntry {
                             binary_name: bin,
                             status_line,
-                            is_implemented: claims_implemented && !is_not_implemented,
+                            is_implemented,
                         });
                     }
-                }
+                    Err(err) => {
+                        errors.push(format!("ledger entry `{bin}`: {err}"));
+                    }
+                },
                 None => {
                     errors.push(format!(
                         "ledger entry `{bin}` is missing a `- **Status**:` field"
@@ -212,29 +357,52 @@ fn parse_ledger_entries(ledger_text: &str) -> Result<Vec<LedgerEntry>, Vec<Strin
 
     for raw_line in ledger_text.lines() {
         let line = raw_line.trim();
+        if line.starts_with("## ") {
+            flush(
+                current_binary.take(),
+                current_status.take(),
+                &mut entries,
+                &mut errors,
+            );
+            in_entries_section = line == "## Entries";
+            continue;
+        }
+        if !in_entries_section {
+            continue;
+        }
         if let Some(after_h3) = line.strip_prefix("### ") {
-            // Numbered entry headings have the form: `### 1. \`binary-name\` (...)`
+            // Match either numbered (`### 1. \`binary-name\` ...`) or unnumbered
+            // (`### \`binary-name\` ...`) entry headings inside `## Entries`.
             let mut chars = after_h3.chars().peekable();
             let mut saw_digit = false;
             while chars.peek().is_some_and(char::is_ascii_digit) {
                 saw_digit = true;
                 chars.next();
             }
-            if saw_digit && chars.next() == Some('.') {
+            let is_numbered = saw_digit && chars.peek() == Some(&'.');
+            let is_unnumbered_binary = after_h3.starts_with('`');
+
+            if is_numbered || is_unnumbered_binary {
                 flush(
                     current_binary.take(),
                     current_status.take(),
                     &mut entries,
                     &mut errors,
                 );
-                let rest: String = chars.collect();
+                let rest: String = if is_numbered {
+                    chars.next();
+                    chars.collect()
+                } else {
+                    after_h3.to_string()
+                };
                 if let Some((_, after_tick)) = rest.split_once('`')
                     && let Some((name, _)) = after_tick.split_once('`')
+                    && !name.trim().is_empty()
                 {
-                    current_binary = Some(name.to_string());
+                    current_binary = Some(name.trim().to_string());
                 } else {
                     errors.push(format!(
-                        "numbered ledger entry heading missing backticked binary name: `{line}`"
+                        "ledger entry heading missing backticked binary name: `{line}`"
                     ));
                 }
             } else if current_binary.is_some() {
@@ -245,13 +413,6 @@ fn parse_ledger_entries(ledger_text: &str) -> Result<Vec<LedgerEntry>, Vec<Strin
                     &mut errors,
                 );
             }
-        } else if line.starts_with("## ") && current_binary.is_some() {
-            flush(
-                current_binary.take(),
-                current_status.take(),
-                &mut entries,
-                &mut errors,
-            );
         } else if current_binary.is_some()
             && let Some(status) = line.strip_prefix("- **Status**:")
         {
@@ -357,7 +518,12 @@ fn all_rabs_workspace_crates_forbid_unsafe_code() {
         .map(|(k, m)| (k.as_str(), m.as_str()))
         .collect();
 
-    if let Err(offenders) = check_manifests_forbid_unsafe(&refs) {
+    let root_manifest = fs::read_to_string(root.join("Cargo.toml"))
+        .unwrap_or_else(|e| panic!("read workspace Cargo.toml: {e}"));
+    let workspace_forbids_unsafe =
+        manifest_section_forbids_unsafe(&root_manifest, "[workspace.lints.rust]");
+
+    if let Err(offenders) = check_manifests_forbid_unsafe(&refs, workspace_forbids_unsafe) {
         panic!(
             "RABS crates missing `unsafe_code = \"forbid\"`: {offenders:?}; \
              privileged operations must live in ledgered helper binaries, not in libraries"
@@ -403,11 +569,30 @@ fn implemented_ledger_entries_match_real_workspace_binaries() {
 fn planted_missing_forbid_unsafe_crate_is_caught() {
     let synthetic = [
         ("rabs-good", "[lints.rust]\nunsafe_code = \"forbid\"\n"),
-        ("rabs-bad", "[lints.rust]\nunsafe_code = \"deny\"\n"),
+        (
+            "rabs-inline",
+            "[lints.rust]\nunsafe_code = { level = \"forbid\", priority = -1 }\n",
+        ),
+        ("rabs-bad-deny", "[lints.rust]\nunsafe_code = \"deny\"\n"),
+        (
+            "rabs-bad-commented",
+            "[lints.rust]\n# unsafe_code = \"forbid\"\n",
+        ),
+        (
+            "rabs-bad-wrong-section",
+            "[package]\nunsafe_code = \"forbid\"\n",
+        ),
     ];
-    let err = check_manifests_forbid_unsafe(&synthetic)
-        .expect_err("guard must fail when a RABS crate omits unsafe_code = \"forbid\"");
-    assert_eq!(err, vec!["rabs-bad".to_string()]);
+    let err = check_manifests_forbid_unsafe(&synthetic, false)
+        .expect_err("guard must fail when a RABS crate omits active [lints.rust] forbid");
+    assert_eq!(
+        err,
+        vec![
+            "rabs-bad-deny".to_string(),
+            "rabs-bad-commented".to_string(),
+            "rabs-bad-wrong-section".to_string(),
+        ]
+    );
 }
 
 #[test]
@@ -417,15 +602,24 @@ fn planted_phantom_implemented_helper_is_caught() {
 
 ### 1. `rabs-macos-root-helper` (Bead D013)
 
-- **Status**: `SHIPPED / IMPLEMENTED`
+- **Status**: `SHIPPED / IMPLEMENTED` (originally designed in D013)
 - **What boundary it crosses**: Root privilege.
+
+### `rabs-unnumbered-phantom` (Extra helper)
+
+- **Status**: `IMPLEMENTED`
 ";
     let empty_bins = BTreeSet::new();
     let err = verify_implemented_entries_exist(synthetic_ledger, &empty_bins)
-        .expect_err("guard must reject a phantom helper marked IMPLEMENTED");
+        .expect_err("guard must reject phantom helpers marked IMPLEMENTED even with prose");
     assert!(
         err.iter()
             .any(|msg| msg.contains("rabs-macos-root-helper") && msg.contains("IMPLEMENTED")),
-        "expected phantom helper name in error, got: {err:?}"
+        "expected numbered phantom helper in error, got: {err:?}"
+    );
+    assert!(
+        err.iter()
+            .any(|msg| msg.contains("rabs-unnumbered-phantom") && msg.contains("IMPLEMENTED")),
+        "expected unnumbered phantom helper in error, got: {err:?}"
     );
 }

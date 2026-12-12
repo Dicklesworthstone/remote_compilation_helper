@@ -164,8 +164,13 @@ impl LoadOutcome {
 }
 
 fn worker_is_diagnostic_target(worker: &WorkerStatusFromApi) -> bool {
-    worker.bypass.is_none()
+    worker.total_slots > 0
+        && worker.bypass.is_none()
         && worker.circuit_state.eq_ignore_ascii_case("closed")
+        && !worker
+            .pressure_state
+            .as_deref()
+            .is_some_and(|state| state.eq_ignore_ascii_case("critical"))
         && matches!(
             worker.status.to_ascii_lowercase().as_str(),
             "healthy" | "ready" | "busy" | "degraded"
@@ -327,6 +332,15 @@ fn decode_load_canary_receipt(spec: &LoadJobSpec, response: &str) -> Result<Load
     receipt
         .validate_for(&spec.submission_id)
         .map_err(|err| anyhow::anyhow!("Invalid load-canary receipt: {err}"))?;
+    if let Some(pinned) = spec.pinned_worker.as_deref()
+        && receipt.disposition == LiveDisposition::Remote
+    {
+        anyhow::ensure!(
+            receipt.selected_worker.as_deref() == Some(pinned),
+            "Load-canary receipt selected worker {:?}, expected pinned worker '{pinned}'",
+            receipt.selected_worker
+        );
+    }
     Ok(LoadOutcome::from_receipt(spec, receipt))
 }
 
@@ -613,20 +627,25 @@ impl LoadTrace {
     fn finish(
         &mut self,
         outcomes: &[LoadOutcome],
-        storm_run: Option<&StormRun>,
-        invariants: &[InvariantReport],
+        qualification: &LoadQualification,
     ) -> Result<()> {
         for outcome in outcomes {
             self.record(&serde_json::json!({"record": "outcome", "outcome": outcome}))?;
         }
-        if let Some(run) = storm_run {
+        if let Some(run) = qualification.storm_run.as_ref() {
             for event in &run.events {
                 self.record(&serde_json::json!({"record": "storm_event", "event": event}))?;
             }
         }
-        for invariant in invariants {
+        for invariant in &qualification.invariants {
             self.record(&serde_json::json!({"record": "invariant", "invariant": invariant}))?;
         }
+        self.record(&serde_json::json!({
+            "record": "verdict",
+            "qualified": qualification.qualified,
+            "passed": qualification.passed,
+            "reason_code": qualification.reason_code,
+        }))?;
         self.file.sync_all()?;
         Ok(())
     }
@@ -637,14 +656,23 @@ fn storm_workers_from_status(workers: &[WorkerStatusFromApi]) -> Vec<StormWorker
         .iter()
         .map(|worker| {
             let status_lower = worker.status.to_ascii_lowercase();
-            let eligibility = if status_lower == "disabled" || status_lower == "drained" {
+            let critical_pressure = worker
+                .pressure_state
+                .as_deref()
+                .is_some_and(|state| state.eq_ignore_ascii_case("critical"));
+            let eligibility = if status_lower == "disabled"
+                || status_lower == "drained"
+                || status_lower == "draining"
+            {
                 WorkerEligibility::AdminDisabled
             } else if worker.bypass.is_some()
                 || !worker.circuit_state.eq_ignore_ascii_case("closed")
                 || status_lower == "unreachable"
             {
                 WorkerEligibility::TemporaryBypass
-            } else if status_lower == "degraded" || status_lower == "draining" {
+            } else if worker.total_slots == 0 || critical_pressure {
+                WorkerEligibility::CapabilityInadmissible
+            } else if status_lower == "degraded" {
                 WorkerEligibility::Degraded
             } else if worker_is_diagnostic_target(worker) {
                 WorkerEligibility::Healthy
@@ -857,11 +885,7 @@ pub(super) async fn run_load_storm(
     };
     let log_path = trace.as_ref().map(|trace| trace.path.clone());
     if let Some(trace) = trace.as_mut()
-        && let Err(error) = trace.finish(
-            &outcomes,
-            qualification.storm_run.as_ref(),
-            &qualification.invariants,
-        )
+        && let Err(error) = trace.finish(&outcomes, &qualification)
     {
         problem = Some(format!("Incomplete retained load trace: {error:#}"));
     }
@@ -900,17 +924,19 @@ pub(super) async fn run_load_storm(
     });
     if ctx.is_json() {
         ctx.json(&payload)?;
-        if dry_run || (qualification.qualified && qualification.passed) {
+        if dry_run || (qualification.qualified && qualification.passed && problem.is_none()) {
             return Ok(());
         }
-        if qualification.qualified {
+        if qualification.qualified && !qualification.passed {
             return Err(anyhow::Error::new(crate::LoadStormReportFailure {
                 held,
                 total: total_invariants,
             }));
         }
-        // Unqualified load run: JSON document already delivered; exit 1 without
-        // appending a second error envelope.
+        // Unqualified or incomplete-trace load run: JSON document already
+        // delivered; flush streams and exit 1 without appending a second envelope.
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
         std::process::exit(1);
     }
     let header = if qualification.qualified && qualification.passed {
@@ -939,20 +965,23 @@ pub(super) async fn run_load_storm(
             "  Admission identities, queue contention, slots, fairness and native artifacts: NOT OBSERVED"
         );
     }
-    if let Some(problem) = problem {
-        println!("  {problem}");
+    if let Some(problem_msg) = problem.as_deref() {
+        println!("  {problem_msg}");
     }
     if let Some(path) = log_path {
         println!("  retained trace: {path}");
     }
-    if dry_run || (qualification.qualified && qualification.passed) {
+    if dry_run || (qualification.qualified && qualification.passed && problem.is_none()) {
         return Ok(());
     }
-    if qualification.qualified {
+    if qualification.qualified && !qualification.passed {
         return Err(anyhow::Error::new(crate::LoadStormReportFailure {
             held,
             total: total_invariants,
         }));
+    }
+    if let Some(problem_msg) = problem {
+        anyhow::bail!("{problem_msg}");
     }
     anyhow::bail!(
         "{MISSING_SCHEDULER_EVIDENCE}: missing daemon scheduler receipts; fleet qualification incomplete"
@@ -1443,5 +1472,57 @@ mod tests {
             "expected no_ineligible_worker_selected failure: {:?}",
             q.invariants
         );
+    }
+
+    #[test]
+    fn draining_zero_slot_and_critical_pressure_workers_are_ineligible_and_pin_mismatch_rejected() {
+        let mut critical_worker = status_worker("w-crit", "healthy", "closed");
+        critical_worker.total_slots = 0;
+        critical_worker.pressure_state = Some("critical".to_string());
+        let workers = vec![
+            status_worker("w-healthy", "healthy", "closed"),
+            status_worker("w-draining", "draining", "closed"),
+            critical_worker,
+        ];
+        assert!(worker_is_diagnostic_target(&workers[0]));
+        assert!(!worker_is_diagnostic_target(&workers[1]));
+        assert!(!worker_is_diagnostic_target(&workers[2]));
+
+        let storm_workers = storm_workers_from_status(&workers);
+        assert_eq!(storm_workers[0].eligibility, WorkerEligibility::Healthy);
+        assert_eq!(
+            storm_workers[1].eligibility,
+            WorkerEligibility::AdminDisabled
+        );
+        assert_eq!(
+            storm_workers[2].eligibility,
+            WorkerEligibility::CapabilityInadmissible
+        );
+
+        let pinned_spec = LoadJobSpec {
+            submission_id: "rchw-pin-1".to_string(),
+            requested_worker: "w-healthy".to_string(),
+            pinned_worker: Some("w-healthy".to_string()),
+        };
+        let wrong_worker_receipt = LoadCanaryReceipt {
+            submission_id: "rchw-pin-1".to_string(),
+            disposition: LiveDisposition::Remote,
+            selected_worker: Some("w-other".to_string()),
+            remote_job_id: Some(777),
+            admitted_slots: 1,
+            queued: false,
+            queue_depth: 0,
+            queue_wait_ms: 0,
+            runtime_ms: 10,
+            canary_verified: true,
+            reason: "admitted_and_verified".to_string(),
+            detail: None,
+        };
+        let err = decode_load_canary_receipt(
+            &pinned_spec,
+            &serde_json::to_string(&wrong_worker_receipt).unwrap(),
+        )
+        .expect_err("pinned --worker mismatch must be rejected");
+        assert!(err.to_string().contains("expected pinned worker"));
     }
 }

@@ -149,10 +149,10 @@ pub struct CpuMemoryMetrics {
     pub candidate_user_cpu_ms: u64,
     /// Total candidate child-tree system CPU time (ms).
     pub candidate_sys_cpu_ms: u64,
-    /// Peak observed baseline resident set size (KiB).
-    pub baseline_peak_rss_kib: u64,
-    /// Peak observed candidate resident set size (KiB).
-    pub candidate_peak_rss_kib: u64,
+    /// Peak observed baseline resident set size (KiB), or `None` if child exited before sampling.
+    pub baseline_peak_rss_kib: Option<u64>,
+    /// Peak observed candidate resident set size (KiB), or `None` if child exited before sampling.
+    pub candidate_peak_rss_kib: Option<u64>,
 }
 
 /// Target-directory storage footprint and reclamation accounting (H014/B008).
@@ -345,10 +345,16 @@ impl BenchmarkReport {
     }
 
     /// Count how many of the 12 B008 metric groups carry measured telemetry
-    /// (4 core session groups + up to 8 instrumented stage/resource groups).
+    /// (up to 4 core session groups + up to 8 instrumented stage/resource groups).
     #[must_use]
     pub const fn instrumented_group_count(&self) -> usize {
-        let mut count = 4;
+        let mut count = if self.baseline_latency.is_some() { 1 } else { 0 }
+            + if self.candidate_latency.is_some() {
+                1
+            } else {
+                0
+            }
+            + if self.divergence.rows > 0 { 2 } else { 0 };
         if matches!(self.first_diagnostic_latency, MetricGroup::Measured(_)) {
             count += 1;
         }
