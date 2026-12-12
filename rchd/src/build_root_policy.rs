@@ -23,8 +23,11 @@
 //! worker-specific overrides — are unit-tested without touching a real
 //! filesystem.
 
-// Foundational policy for bd-...-11.1: the pre-admission caller (admission /
-// worker-fact consumer, bd-...-6.x / .12.1) wires this in as a follow-on.
+// Status (bd-vkjgg): UNWIRED / SUPERSEDED — zero production callers.
+// Production mount/tmpfs/staging disk protection is handled natively by
+// `disk_pressure.rs` (GH #78 / #117) and `rch_common::{path_topology,gc_roots}`;
+// worker probes do not collect per-mount inode counts for `MountStats`.
+// Retained pending explicit RULE 1 `git rm` approval.
 #![allow(dead_code)]
 
 use serde::Serialize;

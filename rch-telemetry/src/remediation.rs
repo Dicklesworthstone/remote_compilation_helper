@@ -856,11 +856,24 @@ impl RemediationMetrics {
     /// # Errors
     /// Returns a [`prometheus::Error`] for any non-duplicate registration error.
     pub fn register(&self, registry: &Registry) -> prometheus::Result<()> {
-        register_collector(registry, Box::new(self.incident_total.clone()))?;
-        register_collector(registry, Box::new(self.admission_total.clone()))?;
+        self.register_daemon(registry)?;
         register_collector(registry, Box::new(self.proof_state.clone()))?;
         register_collector(registry, Box::new(self.proof_transition_total.clone()))?;
         register_collector(registry, Box::new(self.proof_outcome_total.clone()))?;
+        Ok(())
+    }
+
+    /// Register only the 14 daemon-produced remediation collectors with `registry`.
+    ///
+    /// Proof-replay (`rch_remediation_proof_*`) is not executed by `rchd`; omitting
+    /// those three collectors from the daemon's `/metrics` registry avoids exposing
+    /// permanently zero families alongside live daemon telemetry.
+    ///
+    /// # Errors
+    /// Returns a [`prometheus::Error`] for any non-duplicate registration error.
+    pub fn register_daemon(&self, registry: &Registry) -> prometheus::Result<()> {
+        register_collector(registry, Box::new(self.incident_total.clone()))?;
+        register_collector(registry, Box::new(self.admission_total.clone()))?;
         register_collector(registry, Box::new(self.queue_depth.clone()))?;
         register_collector(registry, Box::new(self.queue_wait_seconds.clone()))?;
         register_collector(registry, Box::new(self.queue_outcome_total.clone()))?;
@@ -889,6 +902,23 @@ impl RemediationMetrics {
             ])
             .inc();
         attrs.emit_span();
+    }
+
+    /// Current counter value for one `(event_type, reason_code, source)` incident series.
+    #[must_use]
+    pub fn incident_count(
+        &self,
+        event_type: IncidentEventType,
+        reason_code: IncidentReasonCode,
+        source: IncidentSource,
+    ) -> u64 {
+        self.incident_total
+            .with_label_values(&[
+                event_type_label(event_type),
+                reason_code.code(),
+                source_label(source),
+            ])
+            .get() as u64
     }
 
     /// Record an admission decision by selected location and (normalized) reason.
@@ -992,6 +1022,14 @@ impl RemediationMetrics {
             .set(pressure_rank(level));
     }
 
+    /// Current disk-pressure severity gauge value for `root`.
+    #[must_use]
+    pub fn disk_pressure_rank(&self, root: DiskRootKind) -> f64 {
+        self.disk_pressure_level
+            .with_label_values(&[root.as_str()])
+            .get()
+    }
+
     /// Record a telemetry freshness assessment (verdict + confidence in `[0,1]`).
     pub fn record_telemetry_freshness(&self, verdict: FreshnessVerdict, confidence: f64) {
         self.telemetry_freshness_total
@@ -999,6 +1037,20 @@ impl RemediationMetrics {
             .inc();
         self.telemetry_confidence
             .observe(confidence.clamp(0.0, 1.0));
+    }
+
+    /// Current counter value for one telemetry freshness verdict series.
+    #[must_use]
+    pub fn telemetry_freshness_count(&self, verdict: FreshnessVerdict) -> u64 {
+        self.telemetry_freshness_total
+            .with_label_values(&[freshness_verdict_label(verdict)])
+            .get() as u64
+    }
+
+    /// Total number of telemetry confidence observations recorded so far.
+    #[must_use]
+    pub fn telemetry_confidence_sample_count(&self) -> u64 {
+        self.telemetry_confidence.get_sample_count()
     }
 
     /// Record an artifact retrieval (file and byte counts) by retrieval mode.
@@ -1012,11 +1064,39 @@ impl RemediationMetrics {
             .inc_by(bytes as f64);
     }
 
+    /// Current retrieved file counter for `mode`.
+    #[must_use]
+    pub fn artifact_files_count(&self, mode: RetrievalMode) -> u64 {
+        self.artifact_files_total
+            .with_label_values(&[retrieval_mode_label(mode)])
+            .get() as u64
+    }
+
+    /// Current retrieved byte counter for `mode`.
+    #[must_use]
+    pub fn artifact_bytes_count(&self, mode: RetrievalMode) -> u64 {
+        self.artifact_bytes_total
+            .with_label_values(&[retrieval_mode_label(mode)])
+            .get() as u64
+    }
+
     /// Record a daemon/hook self-healing action and its outcome.
     pub fn record_self_healing(&self, action: SelfHealingAction, outcome: SelfHealingOutcome) {
         self.self_healing_total
             .with_label_values(&[action.as_str(), outcome.as_str()])
             .inc();
+    }
+
+    /// Current self-healing counter value for `(action, outcome)`.
+    #[must_use]
+    pub fn self_healing_count(
+        &self,
+        action: SelfHealingAction,
+        outcome: SelfHealingOutcome,
+    ) -> u64 {
+        self.self_healing_total
+            .with_label_values(&[action.as_str(), outcome.as_str()])
+            .get() as u64
     }
 }
 
@@ -1466,5 +1546,60 @@ mod tests {
         assert!(global().is_some());
         // The installed handle is the same as the global one.
         assert!(std::ptr::eq(installed, global().unwrap()));
+    }
+
+    #[test]
+    fn register_daemon_registers_14_daemon_families_and_omits_proof_families() {
+        let registry = Registry::new();
+        let metrics = RemediationMetrics::new().expect("construct");
+        metrics.register_daemon(&registry).expect("register daemon");
+
+        // Touch every collector so all registered families appear in gather().
+        metrics.record_incident(&RemediationAttributes::new(
+            IncidentEventType::WorkerLifecycle,
+            BypassFailureClass::Ssh.incident_reason_code(),
+            IncidentSource::Daemon,
+            SelectedMode::Remote,
+            "worker_bypass:ssh",
+            "fleet",
+        ));
+        metrics.record_admission(AdmissionDecision::Remote, "success");
+        metrics.set_proof_state(ProofState::Queued, 1);
+        metrics.record_proof_transition(ProofState::Queued, ProofState::Replaying);
+        metrics.record_proof_outcome(ReplayOutcome::Succeeded);
+        metrics.set_queue_depth(1);
+        metrics.observe_queue_wait(0.2);
+        metrics.record_queue_outcome(&QueueContractOutcome::StartedRunning);
+        metrics.record_worker_ineligible(BypassFailureClass::Ssh);
+        metrics.record_bypass_transition(BypassTransition::Bypassed);
+        metrics.record_canary(CanaryOutcome::Passed);
+        metrics.set_disk_pressure(DiskRootKind::TargetRoot, PressureLevel::Warning);
+        metrics.record_telemetry_freshness(FreshnessVerdict::Fresh, 1.0);
+        metrics.record_artifact_retrieval(RetrievalMode::Glob, 4, 1024);
+        metrics.record_self_healing(
+            SelfHealingAction::DaemonInstallHooks,
+            SelfHealingOutcome::Noop,
+        );
+
+        let names: Vec<String> = registry
+            .gather()
+            .into_iter()
+            .map(|mf| mf.name().to_string())
+            .collect();
+        assert_eq!(
+            names.len(),
+            14,
+            "expected 14 daemon families, got: {names:?}"
+        );
+        for omitted in [
+            "rch_remediation_proof_state",
+            "rch_remediation_proof_transition_total",
+            "rch_remediation_proof_outcome_total",
+        ] {
+            assert!(
+                !names.iter().any(|name| name == omitted),
+                "daemon registry must omit non-daemon proof family {omitted}: {names:?}"
+            );
+        }
     }
 }

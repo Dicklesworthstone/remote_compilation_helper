@@ -102,6 +102,148 @@ pub struct DivergenceMetrics {
     pub skipped: usize,
 }
 
+/// Tool execution time breakdown across baseline vs candidate (B003/B008).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolSecondsMetrics {
+    /// Primary tool identifier inferred from the command (`cargo`, `rustc`, `sh`, …).
+    pub tool: String,
+    /// Cumulative baseline execution wall time (ms).
+    pub baseline_executed_ms: u64,
+    /// Cumulative candidate execution wall time (ms).
+    pub candidate_executed_ms: u64,
+    /// Signed wall-time delta saved by candidate (`baseline - candidate`, ms).
+    pub net_saved_ms: i64,
+    /// Total arm invocations observed across baseline and candidate.
+    pub invocations_observed: usize,
+    /// Candidate invocations that actually executed rather than hitting cache.
+    pub candidate_executed_invocations: usize,
+}
+
+/// Transfer & materialization byte/file counters across baseline vs candidate (H-series/B008).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferMetrics {
+    /// Total stdout + stderr stream bytes captured on baseline runs.
+    pub baseline_stream_bytes: u64,
+    /// Total stdout + stderr stream bytes captured on candidate runs.
+    pub candidate_stream_bytes: u64,
+    /// Total target-directory regular artifact bytes materialized on baseline.
+    pub baseline_artifact_bytes: u64,
+    /// Total target-directory regular artifact bytes materialized on candidate.
+    pub candidate_artifact_bytes: u64,
+    /// Total target-directory regular artifact files materialized on candidate.
+    pub candidate_artifact_files: u64,
+    /// Number of declared parity-artifact byte comparisons executed.
+    pub verified_artifact_checks: usize,
+    /// Total bytes verified byte-for-byte across declared parity artifacts.
+    pub verified_artifact_bytes: u64,
+}
+
+/// CPU and resident memory accounting for subprocess trees (E004/B008).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CpuMemoryMetrics {
+    /// Total baseline child-tree user CPU time (ms).
+    pub baseline_user_cpu_ms: u64,
+    /// Total baseline child-tree system CPU time (ms).
+    pub baseline_sys_cpu_ms: u64,
+    /// Total candidate child-tree user CPU time (ms).
+    pub candidate_user_cpu_ms: u64,
+    /// Total candidate child-tree system CPU time (ms).
+    pub candidate_sys_cpu_ms: u64,
+    /// Peak observed baseline resident set size (KiB).
+    pub baseline_peak_rss_kib: u64,
+    /// Peak observed candidate resident set size (KiB).
+    pub candidate_peak_rss_kib: u64,
+}
+
+/// Target-directory storage footprint and reclamation accounting (H014/B008).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorageGrowthMetrics {
+    /// Mean target-directory footprint per baseline iteration (bytes).
+    pub baseline_mean_target_bytes: u64,
+    /// Mean target-directory footprint per candidate iteration (bytes).
+    pub candidate_mean_target_bytes: u64,
+    /// Peak single-iteration candidate target-directory footprint (bytes).
+    pub candidate_peak_target_bytes: u64,
+    /// Signed mean footprint delta (`candidate_mean - baseline_mean`, bytes).
+    pub mean_delta_bytes: i64,
+    /// Storage growth over baseline in permille (`max(0, delta) * 1000 / max(1, baseline_mean)`).
+    pub growth_permille: u32,
+    /// Number of isolated per-arm scratch target directories reclaimed after pairing.
+    pub scratch_dirs_reclaimed: usize,
+}
+
+/// Coordinator concurrency / speculation telemetry observed during candidate runs (L-series/B008).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpeculationMetrics {
+    /// Whether a live `rabsd` Unix socket was probed during candidate runs.
+    pub daemon_socket_probed: bool,
+    /// Maximum coordinator `open_flights` observed across candidate probes.
+    pub max_open_flights: u64,
+    /// Maximum `prepared_jobs.queued` observed across candidate probes.
+    pub max_prepared_queued: u64,
+    /// Maximum `prepared_jobs.active` observed across candidate probes.
+    pub max_prepared_active: u64,
+    /// Speculative actions observed/dispatched during the run.
+    pub speculative_actions_observed: u64,
+    /// True iff every daemon probe reported `available: true` (false when unprobed).
+    pub daemon_available_all_probes: bool,
+}
+
+/// Real observed telemetry attached to a paired benchmark session.
+///
+/// Defaults to honest [`MetricGroup::NotInstrumented`] markers for bare
+/// [`SessionReport`] runs that did not run subprocess stream/resource/store taps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BenchmarkTelemetry {
+    /// First-diagnostic stream latency distribution.
+    pub first_diagnostic_latency: MetricGroup<Percentiles>,
+    /// First `.rmeta` metadata-ready latency distribution.
+    pub first_metadata_ready_latency: MetricGroup<Percentiles>,
+    /// Per-tool executed vs saved wall time.
+    pub tool_seconds: MetricGroup<ToolSecondsMetrics>,
+    /// Spawn / daemon control-plane queue delay distribution.
+    pub queue_delay: MetricGroup<Percentiles>,
+    /// Stream and materialized artifact byte transfer accounting.
+    pub transfer: MetricGroup<TransferMetrics>,
+    /// Child-tree CPU and peak RSS resource envelopes.
+    pub cpu_memory: MetricGroup<CpuMemoryMetrics>,
+    /// Per-iteration target storage growth and reclamation accounting.
+    pub storage_growth: MetricGroup<StorageGrowthMetrics>,
+    /// Coordinator flight/queue/speculation telemetry.
+    pub speculation: MetricGroup<SpeculationMetrics>,
+}
+
+impl Default for BenchmarkTelemetry {
+    fn default() -> Self {
+        Self {
+            first_diagnostic_latency: MetricGroup::NotInstrumented {
+                needs: "C007 stream tap (first-line timestamps)",
+            },
+            first_metadata_ready_latency: MetricGroup::NotInstrumented {
+                needs: "K-series MetadataReady pipeline tap",
+            },
+            tool_seconds: MetricGroup::NotInstrumented {
+                needs: "B003 per-tool context capture",
+            },
+            queue_delay: MetricGroup::NotInstrumented {
+                needs: "G-series scheduler queue counters",
+            },
+            transfer: MetricGroup::NotInstrumented {
+                needs: "H-series store transfer/dedup counters",
+            },
+            cpu_memory: MetricGroup::NotInstrumented {
+                needs: "E004 cgroup resource envelopes",
+            },
+            storage_growth: MetricGroup::NotInstrumented {
+                needs: "H014 GC accounting tap",
+            },
+            speculation: MetricGroup::NotInstrumented {
+                needs: "L-series speculation engine",
+            },
+        }
+    }
+}
+
 /// The one report format (B008). Field-for-field, the full metric set;
 /// unmeasurable groups carry their missing source by name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,32 +256,40 @@ pub struct BenchmarkReport {
     pub availability: AvailabilityMetrics,
     /// Correctness/divergence result.
     pub divergence: DivergenceMetrics,
-    /// First-diagnostic latency (needs the C007 stream tap).
+    /// First-diagnostic latency (stream tap).
     pub first_diagnostic_latency: MetricGroup<Percentiles>,
-    /// First-metadata-ready latency (needs the K-series pipeline tap).
+    /// First-metadata-ready latency (`.rmeta` / pipeline tap).
     pub first_metadata_ready_latency: MetricGroup<Percentiles>,
-    /// Compiler/linker/test seconds executed vs saved (needs B003
-    /// per-tool context capture).
-    pub tool_seconds: MetricGroup<()>,
-    /// Queue delay (needs the G-series scheduler counters).
+    /// Compiler/linker/test seconds executed vs saved (per-tool context capture).
+    pub tool_seconds: MetricGroup<ToolSecondsMetrics>,
+    /// Queue / dispatch delay (daemon socket + spawn enqueue latency).
     pub queue_delay: MetricGroup<Percentiles>,
-    /// Transfer bytes/dedup/throughput (needs the H-series store
-    /// counters).
-    pub transfer: MetricGroup<()>,
-    /// CPU + memory local/remote (needs the E004 cgroup envelopes).
-    pub cpu_memory: MetricGroup<()>,
-    /// Storage growth (needs the H014 GC accounting tap).
-    pub storage_growth: MetricGroup<()>,
-    /// Speculation cost/value (needs the L-series speculation engine).
-    pub speculation: MetricGroup<()>,
+    /// Transfer bytes/files/parity-verified artifact accounting.
+    pub transfer: MetricGroup<TransferMetrics>,
+    /// CPU + memory local/remote resource accounting.
+    pub cpu_memory: MetricGroup<CpuMemoryMetrics>,
+    /// Target storage footprint growth and scratch reclamation.
+    pub storage_growth: MetricGroup<StorageGrowthMetrics>,
+    /// Coordinator concurrency and speculation telemetry.
+    pub speculation: MetricGroup<SpeculationMetrics>,
 }
 
 impl BenchmarkReport {
-    /// Build the report from one replay session. Every measured figure
-    /// comes from the session's rows; every unmeasured group names its
-    /// missing source.
+    /// Build the report from one bare replay session. Every measured figure
+    /// comes from the session's rows; uncollected stream/resource/store groups
+    /// remain [`MetricGroup::NotInstrumented`] naming their missing source.
     #[must_use]
     pub fn from_session(session: &SessionReport) -> Self {
+        Self::from_session_with_telemetry(session, BenchmarkTelemetry::default())
+    }
+
+    /// Build the report from one replay session plus real observed subprocess,
+    /// filesystem, resource, and daemon telemetry.
+    #[must_use]
+    pub fn from_session_with_telemetry(
+        session: &SessionReport,
+        telemetry: BenchmarkTelemetry,
+    ) -> Self {
         let baseline: Vec<u64> = session
             .rows
             .iter()
@@ -183,31 +333,47 @@ impl BenchmarkReport {
                 stderr: session.rows.iter().filter(|r| r.stderr_diverged).count(),
                 skipped: session.skipped_redacted + session.skipped_malformed,
             },
-            first_diagnostic_latency: MetricGroup::NotInstrumented {
-                needs: "C007 stream tap (first-line timestamps)",
-            },
-            first_metadata_ready_latency: MetricGroup::NotInstrumented {
-                needs: "K-series MetadataReady pipeline tap",
-            },
-            tool_seconds: MetricGroup::NotInstrumented {
-                needs: "B003 per-tool context capture",
-            },
-            queue_delay: MetricGroup::NotInstrumented {
-                needs: "G-series scheduler queue counters",
-            },
-            transfer: MetricGroup::NotInstrumented {
-                needs: "H-series store transfer/dedup counters",
-            },
-            cpu_memory: MetricGroup::NotInstrumented {
-                needs: "E004 cgroup resource envelopes",
-            },
-            storage_growth: MetricGroup::NotInstrumented {
-                needs: "H014 GC accounting tap",
-            },
-            speculation: MetricGroup::NotInstrumented {
-                needs: "L-series speculation engine",
-            },
+            first_diagnostic_latency: telemetry.first_diagnostic_latency,
+            first_metadata_ready_latency: telemetry.first_metadata_ready_latency,
+            tool_seconds: telemetry.tool_seconds,
+            queue_delay: telemetry.queue_delay,
+            transfer: telemetry.transfer,
+            cpu_memory: telemetry.cpu_memory,
+            storage_growth: telemetry.storage_growth,
+            speculation: telemetry.speculation,
         }
+    }
+
+    /// Count how many of the 12 B008 metric groups carry measured telemetry
+    /// (4 core session groups + up to 8 instrumented stage/resource groups).
+    #[must_use]
+    pub const fn instrumented_group_count(&self) -> usize {
+        let mut count = 4;
+        if matches!(self.first_diagnostic_latency, MetricGroup::Measured(_)) {
+            count += 1;
+        }
+        if matches!(self.first_metadata_ready_latency, MetricGroup::Measured(_)) {
+            count += 1;
+        }
+        if matches!(self.tool_seconds, MetricGroup::Measured(_)) {
+            count += 1;
+        }
+        if matches!(self.queue_delay, MetricGroup::Measured(_)) {
+            count += 1;
+        }
+        if matches!(self.transfer, MetricGroup::Measured(_)) {
+            count += 1;
+        }
+        if matches!(self.cpu_memory, MetricGroup::Measured(_)) {
+            count += 1;
+        }
+        if matches!(self.storage_growth, MetricGroup::Measured(_)) {
+            count += 1;
+        }
+        if matches!(self.speculation, MetricGroup::Measured(_)) {
+            count += 1;
+        }
+        count
     }
 
     /// The stable machine-readable line B013's gates parse.
@@ -222,14 +388,74 @@ impl BenchmarkReport {
             }),
             None => serde_json::Value::Null,
         };
-        let group = |g: &MetricGroup<Percentiles>| match g {
+        let pct_group = |g: &MetricGroup<Percentiles>| match g {
             MetricGroup::Measured(p) => latency(&Some(*p)),
             MetricGroup::NotInstrumented { needs } => {
                 serde_json::json!({ "not_instrumented": needs })
             }
         };
-        let unit_group = |g: &MetricGroup<()>| match g {
-            MetricGroup::Measured(()) => serde_json::json!({}),
+        let tool_seconds_json = match &self.tool_seconds {
+            MetricGroup::Measured(m) => serde_json::json!({
+                "tool": m.tool,
+                "baseline_executed_ms": m.baseline_executed_ms,
+                "candidate_executed_ms": m.candidate_executed_ms,
+                "net_saved_ms": m.net_saved_ms,
+                "invocations_observed": m.invocations_observed,
+                "candidate_executed_invocations": m.candidate_executed_invocations,
+            }),
+            MetricGroup::NotInstrumented { needs } => {
+                serde_json::json!({ "not_instrumented": needs })
+            }
+        };
+        let transfer_json = match &self.transfer {
+            MetricGroup::Measured(m) => serde_json::json!({
+                "baseline_stream_bytes": m.baseline_stream_bytes,
+                "candidate_stream_bytes": m.candidate_stream_bytes,
+                "baseline_artifact_bytes": m.baseline_artifact_bytes,
+                "candidate_artifact_bytes": m.candidate_artifact_bytes,
+                "candidate_artifact_files": m.candidate_artifact_files,
+                "verified_artifact_checks": m.verified_artifact_checks,
+                "verified_artifact_bytes": m.verified_artifact_bytes,
+            }),
+            MetricGroup::NotInstrumented { needs } => {
+                serde_json::json!({ "not_instrumented": needs })
+            }
+        };
+        let cpu_memory_json = match &self.cpu_memory {
+            MetricGroup::Measured(m) => serde_json::json!({
+                "baseline_user_cpu_ms": m.baseline_user_cpu_ms,
+                "baseline_sys_cpu_ms": m.baseline_sys_cpu_ms,
+                "candidate_user_cpu_ms": m.candidate_user_cpu_ms,
+                "candidate_sys_cpu_ms": m.candidate_sys_cpu_ms,
+                "baseline_peak_rss_kib": m.baseline_peak_rss_kib,
+                "candidate_peak_rss_kib": m.candidate_peak_rss_kib,
+            }),
+            MetricGroup::NotInstrumented { needs } => {
+                serde_json::json!({ "not_instrumented": needs })
+            }
+        };
+        let storage_growth_json = match &self.storage_growth {
+            MetricGroup::Measured(m) => serde_json::json!({
+                "baseline_mean_target_bytes": m.baseline_mean_target_bytes,
+                "candidate_mean_target_bytes": m.candidate_mean_target_bytes,
+                "candidate_peak_target_bytes": m.candidate_peak_target_bytes,
+                "mean_delta_bytes": m.mean_delta_bytes,
+                "growth_permille": m.growth_permille,
+                "scratch_dirs_reclaimed": m.scratch_dirs_reclaimed,
+            }),
+            MetricGroup::NotInstrumented { needs } => {
+                serde_json::json!({ "not_instrumented": needs })
+            }
+        };
+        let speculation_json = match &self.speculation {
+            MetricGroup::Measured(m) => serde_json::json!({
+                "daemon_socket_probed": m.daemon_socket_probed,
+                "max_open_flights": m.max_open_flights,
+                "max_prepared_queued": m.max_prepared_queued,
+                "max_prepared_active": m.max_prepared_active,
+                "speculative_actions_observed": m.speculative_actions_observed,
+                "daemon_available_all_probes": m.daemon_available_all_probes,
+            }),
             MetricGroup::NotInstrumented { needs } => {
                 serde_json::json!({ "not_instrumented": needs })
             }
@@ -253,14 +479,14 @@ impl BenchmarkReport {
                 "stderr": self.divergence.stderr,
                 "skipped": self.divergence.skipped,
             },
-            "first_diagnostic_latency": group(&self.first_diagnostic_latency),
-            "first_metadata_ready_latency": group(&self.first_metadata_ready_latency),
-            "tool_seconds": unit_group(&self.tool_seconds),
-            "queue_delay": group(&self.queue_delay),
-            "transfer": unit_group(&self.transfer),
-            "cpu_memory": unit_group(&self.cpu_memory),
-            "storage_growth": unit_group(&self.storage_growth),
-            "speculation": unit_group(&self.speculation),
+            "first_diagnostic_latency": pct_group(&self.first_diagnostic_latency),
+            "first_metadata_ready_latency": pct_group(&self.first_metadata_ready_latency),
+            "tool_seconds": tool_seconds_json,
+            "queue_delay": pct_group(&self.queue_delay),
+            "transfer": transfer_json,
+            "cpu_memory": cpu_memory_json,
+            "storage_growth": storage_growth_json,
+            "speculation": speculation_json,
         })
         .to_string()
     }

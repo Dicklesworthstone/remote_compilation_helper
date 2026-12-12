@@ -1,17 +1,30 @@
-//! Daemon-side RepoConvergence service for multi-repo dependency graphs.
+//! Daemon-side RepoConvergence state tracker (currently unwired in production).
 //!
-//! Computes required repo hull from active builds, tracks per-worker drift
-//! states with deterministic transitions and hysteresis, and drives bounded
-//! convergence through the repo_updater adapter contract.
+//! # Production Status (`bd-vkjgg`)
+//!
+//! Actual repository synchronization runs on demand per build inside `rch`
+//! (`rch/src/hook/repo_updater.rs` + `rch/src/transfer.rs`). No daemon-side
+//! `repo_updater` adapter currently populates `RepoConvergenceService`
+//! (`update_required_repos`, `record_convergence_attempt`, `mark_converging`
+//! have zero production callers), and `WorkerSelector::set_repo_convergence` is
+//! not called in `rchd/src/main.rs`.
+//!
+//! This module remains in place so the `/repo-convergence/{status,dry-run,repair}`
+//! API endpoints keep a stable wire schema for `rch status` / `rch doctor` /
+//! `rch sync --force`, while the hollow background `ConvergenceLoop` is gated
+//! to `#[cfg(test)]` rather than polling an empty map every 30s in production.
 
 use rch_common::WorkerId;
 use rch_common::remediation_config::ReconciliationConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
+#[cfg(test)]
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
-use tracing::{info, warn};
+use tracing::info;
+#[cfg(test)]
+use tracing::warn;
 
 use crate::events::EventBus;
 
@@ -534,6 +547,7 @@ impl RepoConvergenceService {
     }
 
     /// Check and mark workers as Stale if their last status check is too old.
+    #[cfg(test)]
     pub async fn check_staleness(&self) {
         let reconciliation = self.reconciliation;
         let now_ms = SystemTime::now()
@@ -678,24 +692,29 @@ impl RepoConvergenceService {
     }
 }
 
-// ── Background Convergence Loop (bd-vvmd.3.4) ────────────────────────────
+// ── Background Convergence Loop (bd-vvmd.3.4; unwired in production, bd-vkjgg) ──
 
 /// Default interval between convergence loop ticks.
+#[cfg(test)]
 const CONVERGENCE_LOOP_INTERVAL_SECS: u64 = 30;
 
 /// Sustained drift alert threshold: alert if a worker stays Drifting for this
 /// many consecutive ticks without improvement.
+#[cfg(test)]
 const SUSTAINED_DRIFT_ALERT_TICKS: u32 = 6;
 
 /// Sustained failure alert threshold: alert if a worker stays Failed for this
 /// many consecutive ticks.
+#[cfg(test)]
 const SUSTAINED_FAILURE_ALERT_TICKS: u32 = 2;
 
 /// Alert debounce window: suppress repeat alerts for the same worker within
 /// this many ticks after an alert fires.
+#[cfg(test)]
 const ALERT_DEBOUNCE_TICKS: u32 = 10;
 
 /// Per-worker tracking for the convergence loop.
+#[cfg(test)]
 #[derive(Debug, Clone)]
 struct LoopWorkerState {
     /// Consecutive ticks in Drifting state.
@@ -708,6 +727,7 @@ struct LoopWorkerState {
     last_state: ConvergenceDriftState,
 }
 
+#[cfg(test)]
 impl LoopWorkerState {
     fn new() -> Self {
         Self {
@@ -720,6 +740,7 @@ impl LoopWorkerState {
 }
 
 /// Configuration for the background convergence loop.
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub struct ConvergenceLoopConfig {
     /// Interval between convergence ticks.
@@ -732,6 +753,7 @@ pub struct ConvergenceLoopConfig {
     pub alert_debounce_ticks: u32,
 }
 
+#[cfg(test)]
 impl Default for ConvergenceLoopConfig {
     fn default() -> Self {
         Self {
@@ -744,6 +766,7 @@ impl Default for ConvergenceLoopConfig {
 }
 
 /// Alert emitted by the convergence loop for sustained drift or failure.
+#[cfg(test)]
 #[derive(Debug, Clone, Serialize)]
 pub struct ConvergenceAlert {
     pub worker_id: String,
@@ -756,6 +779,7 @@ pub struct ConvergenceAlert {
 }
 
 /// Summary of a single convergence loop tick.
+#[cfg(test)]
 #[derive(Debug, Clone, Serialize)]
 pub struct ConvergenceLoopTickSummary {
     pub tick_number: u64,
@@ -771,6 +795,7 @@ pub struct ConvergenceLoopTickSummary {
 ///
 /// Follows workload-aware throttling: workers with active builds (used_slots > 0)
 /// are skipped to avoid interfering with in-flight compilations.
+#[cfg(test)]
 pub struct ConvergenceLoop {
     convergence: Arc<RepoConvergenceService>,
     pool: crate::workers::WorkerPool,
@@ -780,6 +805,7 @@ pub struct ConvergenceLoop {
     tracker: HashMap<String, LoopWorkerState>,
 }
 
+#[cfg(test)]
 impl ConvergenceLoop {
     /// Create a new convergence loop.
     pub fn new(
@@ -799,6 +825,7 @@ impl ConvergenceLoop {
     }
 
     /// Start the background convergence loop. Returns a JoinHandle.
+    #[allow(dead_code)]
     pub fn start(mut self) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             use tokio::time::interval;

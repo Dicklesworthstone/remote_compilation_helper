@@ -13,7 +13,12 @@
 //! - Bounded action budgets prevent over-deletion.
 //! - Dry-run mode provides preview without side effects.
 
-#![allow(dead_code)] // Initial integration; consumers land in follow-on beads.
+// Status (bd-vkjgg): UNWIRED / SUPERSEDED — zero production callers (ADR-006
+// `storage_ballast_helper` adapter was never shipped). Production worker disk
+// protection is handled natively by `disk_pressure.rs`, `admission.rs`,
+// `cache_cleanup.rs`, `stale_target_reap.rs`, and `rch-wkr` (`disk-supervise` /
+// `recovery-reserve`). Retained pending explicit RULE 1 `git rm` approval.
+#![allow(dead_code)]
 
 use crate::disk_pressure::{PressureAssessment, PressureState};
 use crate::history::{ActiveBuildState, BuildHistory};

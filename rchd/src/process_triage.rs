@@ -3,7 +3,11 @@
 //! Implements escalation from observe → TERM → KILL with auditing,
 //! safety guardrails, and policy evaluation per the process-triage contract.
 
-#![allow(dead_code)] // Initial integration surface; consumers land in follow-on beads.
+// Status (bd-vkjgg): UNWIRED / SUPERSEDED — zero production callers.
+// Production build cancellation and orphan process reaping are handled natively
+// by `cancellation.rs`, `cleanup.rs`, `orphan_quarantine.rs`, and `rch-wkr`.
+// Retained pending explicit RULE 1 `git rm` approval.
+#![allow(dead_code)]
 
 use crate::events::EventBus;
 use crate::metrics;

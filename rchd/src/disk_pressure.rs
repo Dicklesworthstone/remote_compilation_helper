@@ -779,19 +779,32 @@ impl DiskPressureMonitor {
 
     async fn evaluate_once(&self) -> anyhow::Result<()> {
         let workers = self.pool.all_workers().await;
+        let mut worst_level: Option<rch_common::disk_pressure_report::PressureLevel> = None;
         for worker in workers {
-            self.evaluate_worker(worker).await;
+            if let Some(assessment) = self.evaluate_worker(worker).await {
+                let (verdict, confidence) = telemetry_freshness_sample(&assessment);
+                rch_telemetry::remediation::record_telemetry_freshness(verdict, confidence);
+                let level = pressure_level_for_state(assessment.state);
+                worst_level = Some(match worst_level {
+                    Some(prev) => worse_pressure_level(prev, level),
+                    None => level,
+                });
+            }
+        }
+        if let Some(level) = worst_level {
+            rch_telemetry::remediation::set_disk_pressure(
+                rch_common::disk_pressure_report::DiskRootKind::TargetRoot,
+                level,
+            );
         }
         Ok(())
     }
 
-    async fn evaluate_worker(&self, worker: Arc<WorkerState>) {
+    async fn evaluate_worker(&self, worker: Arc<WorkerState>) -> Option<PressureAssessment> {
         let endpoint = worker.endpoint_snapshot().await;
         // This evaluation is local. Keep its observations and publication on
         // one endpoint, so a retarget cannot inherit an old pressure verdict.
-        let Some(_endpoint_guard) = worker.lock_current_endpoint(&endpoint).await else {
-            return;
-        };
+        let _endpoint_guard = worker.lock_current_endpoint(&endpoint).await?;
         let worker_id = endpoint.config.id.to_string();
         if let Some(history) = &self.history
             && let Some(sample) = worker.disk_capacity_observation().await
@@ -864,6 +877,50 @@ impl DiskPressureMonitor {
                 ),
             }
         }
+        Some(next)
+    }
+}
+
+fn pressure_level_for_state(
+    state: PressureState,
+) -> rch_common::disk_pressure_report::PressureLevel {
+    use rch_common::disk_pressure_report::PressureLevel;
+    match state {
+        PressureState::Healthy => PressureLevel::Ok,
+        PressureState::TelemetryGap => PressureLevel::Unknown,
+        PressureState::Warning => PressureLevel::Warning,
+        PressureState::Critical => PressureLevel::Critical,
+    }
+}
+
+fn worse_pressure_level(
+    current: rch_common::disk_pressure_report::PressureLevel,
+    candidate: rch_common::disk_pressure_report::PressureLevel,
+) -> rch_common::disk_pressure_report::PressureLevel {
+    if rch_telemetry::remediation::pressure_rank(candidate)
+        > rch_telemetry::remediation::pressure_rank(current)
+    {
+        candidate
+    } else {
+        current
+    }
+}
+
+fn telemetry_freshness_sample(
+    assessment: &PressureAssessment,
+) -> (rch_common::telemetry_freshness::FreshnessVerdict, f64) {
+    use rch_common::telemetry_freshness::FreshnessVerdict;
+    let base_confidence = match assessment.confidence {
+        PressureConfidence::High => 1.0,
+        PressureConfidence::Medium => 0.7,
+        PressureConfidence::Low => 0.3,
+    };
+    if assessment.telemetry_age_secs.is_none() {
+        (FreshnessVerdict::Unknown, 0.0)
+    } else if assessment.telemetry_fresh {
+        (FreshnessVerdict::Fresh, base_confidence)
+    } else {
+        (FreshnessVerdict::Stale, base_confidence.min(0.3))
     }
 }
 
@@ -2882,5 +2939,149 @@ mod tests {
             assert_eq!(result.state, PressureState::TelemetryGap, "{free}/{total}");
             assert_eq!(result.reason_code, "disk_metrics_unavailable");
         }
+    }
+
+    #[test]
+    fn telemetry_freshness_sample_and_pressure_rank_mapping() {
+        use rch_common::disk_pressure_report::PressureLevel;
+        use rch_common::telemetry_freshness::FreshnessVerdict;
+
+        assert_eq!(
+            pressure_level_for_state(PressureState::Healthy),
+            PressureLevel::Ok
+        );
+        assert_eq!(
+            pressure_level_for_state(PressureState::TelemetryGap),
+            PressureLevel::Unknown
+        );
+        assert_eq!(
+            pressure_level_for_state(PressureState::Warning),
+            PressureLevel::Warning
+        );
+        assert_eq!(
+            pressure_level_for_state(PressureState::Critical),
+            PressureLevel::Critical
+        );
+        assert_eq!(
+            worse_pressure_level(PressureLevel::Ok, PressureLevel::Unknown),
+            PressureLevel::Unknown
+        );
+        assert_eq!(
+            worse_pressure_level(PressureLevel::Warning, PressureLevel::Unknown),
+            PressureLevel::Warning
+        );
+        assert_eq!(
+            worse_pressure_level(PressureLevel::Warning, PressureLevel::Critical),
+            PressureLevel::Critical
+        );
+
+        let unknown = PressureAssessment::default();
+        assert_eq!(
+            telemetry_freshness_sample(&unknown),
+            (FreshnessVerdict::Unknown, 0.0)
+        );
+
+        let fresh = PressureAssessment {
+            confidence: PressureConfidence::High,
+            telemetry_age_secs: Some(5),
+            telemetry_fresh: true,
+            ..PressureAssessment::default()
+        };
+        assert_eq!(
+            telemetry_freshness_sample(&fresh),
+            (FreshnessVerdict::Fresh, 1.0)
+        );
+
+        let stale = PressureAssessment {
+            confidence: PressureConfidence::Medium,
+            telemetry_age_secs: Some(300),
+            telemetry_fresh: false,
+            ..PressureAssessment::default()
+        };
+        assert_eq!(
+            telemetry_freshness_sample(&stale),
+            (FreshnessVerdict::Stale, 0.3)
+        );
+    }
+
+    #[tokio::test]
+    async fn evaluate_once_records_remediation_disk_pressure_and_freshness_metrics() {
+        use rch_common::disk_pressure_report::{DiskRootKind, PressureLevel};
+        use rch_common::telemetry_freshness::FreshnessVerdict;
+        use rch_common::{WorkerConfig, WorkerId};
+
+        let metrics = rch_telemetry::remediation::init_global(
+            rch_telemetry::remediation::RemediationMetrics::new().expect("remediation metrics"),
+        );
+
+        let pool = WorkerPool::new();
+        let w_ok = WorkerConfig {
+            id: WorkerId::new("remediation-ok"),
+            host: "10.0.0.11".to_string(),
+            user: "ubuntu".to_string(),
+            identity_file: "~/.ssh/id_rsa".to_string(),
+            total_slots: 8,
+            priority: 100,
+            tags: vec![],
+            remote_base: None,
+            tools: vec![],
+        };
+        let w_crit = WorkerConfig {
+            id: WorkerId::new("remediation-crit"),
+            host: "10.0.0.12".to_string(),
+            user: "ubuntu".to_string(),
+            identity_file: "~/.ssh/id_rsa".to_string(),
+            total_slots: 8,
+            priority: 100,
+            tags: vec![],
+            remote_base: None,
+            tools: vec![],
+        };
+        pool.add_worker(w_ok).await;
+        pool.add_worker(w_crit).await;
+
+        let ok_state = pool.get(&WorkerId::new("remediation-ok")).await.unwrap();
+        ok_state
+            .set_capabilities(test_capabilities(150.0, 300.0))
+            .await;
+        let crit_state = pool.get(&WorkerId::new("remediation-crit")).await.unwrap();
+        crit_state
+            .set_capabilities(test_capabilities(5.0, 200.0))
+            .await;
+
+        let telemetry = Arc::new(TelemetryStore::new(Duration::from_secs(300), None));
+        let mut fresh_sample = test_received_telemetry(10.0, 20.0, 5);
+        fresh_sample.telemetry.worker_id = "remediation-ok".to_string();
+        telemetry.ingest_for_endpoint(
+            fresh_sample.telemetry,
+            rch_telemetry::protocol::TelemetrySource::SshPoll,
+            &ok_state.endpoint_snapshot().await,
+        );
+        let monitor =
+            DiskPressureMonitor::new(pool, telemetry, DiskPressurePolicyConfig::default());
+
+        let before_fresh = metrics.telemetry_freshness_count(FreshnessVerdict::Fresh);
+        let before_unknown = metrics.telemetry_freshness_count(FreshnessVerdict::Unknown);
+        let before_conf = metrics.telemetry_confidence_sample_count();
+
+        monitor.evaluate_once().await.expect("evaluate_once");
+
+        assert!(
+            metrics.telemetry_freshness_count(FreshnessVerdict::Fresh) > before_fresh,
+            "fresh worker telemetry should increment freshness counter"
+        );
+        assert!(
+            metrics.telemetry_freshness_count(FreshnessVerdict::Unknown) > before_unknown,
+            "worker without telemetry should increment unknown freshness counter"
+        );
+        assert!(
+            metrics.telemetry_confidence_sample_count() >= before_conf + 2,
+            "both evaluated workers should record confidence samples"
+        );
+        assert_eq!(
+            metrics.disk_pressure_rank(DiskRootKind::TargetRoot),
+            rch_telemetry::remediation::pressure_rank(PressureLevel::Critical),
+            "fleet worst pressure level should reflect critical worker"
+        );
     }
 }

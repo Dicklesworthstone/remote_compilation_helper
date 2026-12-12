@@ -22,7 +22,12 @@
 //! They exit quarantine only after `recovery_ticks` consecutive evaluations
 //! with debt below `recovery_threshold`, preventing flapping.
 
-#![allow(dead_code)] // Integration wiring lands in follow-on beads.
+// Status (bd-vkjgg): UNWIRED / SUPERSEDED — zero production callers.
+// Production worker exclusion/scoring is handled directly by `selection.rs`,
+// `disk_pressure.rs`, `admission.rs`, and `bypass_recovery_service.rs`; two of
+// this aggregator's five inputs (`process_triage`, `repo_convergence`) have no
+// production producer. Retained pending explicit RULE 1 `git rm` approval.
+#![allow(dead_code)]
 
 use crate::admission::{AdmissionGate, AdmissionVerdict};
 use crate::cancellation::CancellationOrchestrator;

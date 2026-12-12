@@ -1336,13 +1336,15 @@ async fn async_main() -> Result<()> {
     }
     metrics::set_daemon_info(env!("CARGO_PKG_VERSION"));
 
-    // Register remediation-state observability (bead 14.5) into the same served
-    // registry and install the process-global handle so daemon decision points
-    // can record via `rch_telemetry::remediation::record_*`. Best-effort: a
-    // construction/registration failure must never block the daemon.
+    // Register the 14 daemon-produced remediation collectors (bead 14.5 / bd-vkjgg)
+    // into the same served registry and install the process-global handle so daemon
+    // decision points can record via `rch_telemetry::remediation::record_*`.
+    // Proof-replay families (`rch_remediation_proof_*`) are intentionally excluded
+    // because `rchd` does not execute proof replay. Best-effort: a construction or
+    // registration failure must never block the daemon.
     match rch_telemetry::remediation::RemediationMetrics::new() {
         Ok(remediation) => {
-            if let Err(e) = remediation.register(&metrics::REGISTRY) {
+            if let Err(e) = remediation.register_daemon(&metrics::REGISTRY) {
                 warn!("Failed to register remediation metrics: {}", e);
             }
             rch_telemetry::remediation::init_global(remediation);
@@ -1395,8 +1397,9 @@ async fn async_main() -> Result<()> {
     }
 
     // Verify and install Claude Code hook if needed (self-healing)
-    if rch_config.self_healing.daemon_installs_hooks {
-        match rch_common::verify_and_install_claude_code_hook() {
+    let hook_install_result = if rch_config.self_healing.daemon_installs_hooks {
+        let result = rch_common::verify_and_install_claude_code_hook();
+        match &result {
             Ok(rch_common::HookResult::AlreadyInstalled) => {
                 tracing::debug!("Claude Code hook already installed");
             }
@@ -1413,9 +1416,18 @@ async fn async_main() -> Result<()> {
                 warn!("Failed to verify/install Claude Code hook: {}", e);
             }
         }
+        Some(result)
     } else {
         tracing::debug!("Hook auto-installation disabled via config");
-    }
+        None
+    };
+    rch_telemetry::remediation::record_self_healing(
+        rch_telemetry::remediation::SelfHealingAction::DaemonInstallHooks,
+        daemon_hook_install_outcome(
+            rch_config.self_healing.daemon_installs_hooks,
+            hook_install_result.as_ref(),
+        ),
+    );
 
     // daemon.toml (read before logging started) for queue + cache cleanup settings
     let daemon_config = match daemon_config_load {
@@ -1824,15 +1836,10 @@ async fn async_main() -> Result<()> {
     let _disk_pressure_handle = disk_pressure_monitor.start();
     info!("Disk pressure monitor started");
 
-    // Start background convergence loop (bd-vvmd.3.4)
-    let convergence_loop = repo_convergence::ConvergenceLoop::new(
-        context.repo_convergence.clone(),
-        worker_pool.clone(),
-        event_bus.clone(),
-        repo_convergence::ConvergenceLoopConfig::default(),
-    );
-    let _convergence_loop_handle = convergence_loop.start();
-    info!("Convergence loop started");
+    // Note (bd-vkjgg): Per-build repository sync is performed on demand by `rch`
+    // (`rch/src/hook/repo_updater.rs` + `rch/src/transfer.rs`), and no daemon-side
+    // convergence adapter populates `context.repo_convergence`. We intentionally
+    // do not spawn `repo_convergence::ConvergenceLoop` to poll an empty map.
 
     // Nontransport quarantines retain their richer diagnostic/canary policy;
     // ordinary offline transport is owned by the bounded health probe above.
@@ -2319,6 +2326,23 @@ fn init_test_logging() {
     rch_common::testing::init_global_test_logging();
 }
 
+fn daemon_hook_install_outcome(
+    enabled: bool,
+    result: Option<&anyhow::Result<rch_common::HookResult>>,
+) -> rch_telemetry::remediation::SelfHealingOutcome {
+    use rch_telemetry::remediation::SelfHealingOutcome;
+    if !enabled {
+        return SelfHealingOutcome::Skipped;
+    }
+    match result {
+        Some(Ok(rch_common::HookResult::Installed)) => SelfHealingOutcome::Success,
+        Some(Ok(rch_common::HookResult::AlreadyInstalled)) => SelfHealingOutcome::Noop,
+        Some(Ok(rch_common::HookResult::NotApplicable | rch_common::HookResult::Skipped(_)))
+        | None => SelfHealingOutcome::Skipped,
+        Some(Err(_)) => SelfHealingOutcome::Failure,
+    }
+}
+
 #[cfg(test)]
 fn socket_test_dir() -> PathBuf {
     // Remote jobs can set TMPDIR longer than sockaddr_un can represent.
@@ -2333,6 +2357,58 @@ fn socket_test_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daemon_hook_install_outcome_maps_all_self_healing_branches() {
+        use rch_telemetry::remediation::{SelfHealingAction, SelfHealingOutcome};
+
+        assert_eq!(
+            daemon_hook_install_outcome(false, None),
+            SelfHealingOutcome::Skipped
+        );
+        assert_eq!(
+            daemon_hook_install_outcome(true, Some(&Ok(rch_common::HookResult::Installed))),
+            SelfHealingOutcome::Success
+        );
+        assert_eq!(
+            daemon_hook_install_outcome(true, Some(&Ok(rch_common::HookResult::AlreadyInstalled))),
+            SelfHealingOutcome::Noop
+        );
+        assert_eq!(
+            daemon_hook_install_outcome(true, Some(&Ok(rch_common::HookResult::NotApplicable))),
+            SelfHealingOutcome::Skipped
+        );
+        assert_eq!(
+            daemon_hook_install_outcome(
+                true,
+                Some(&Ok(rch_common::HookResult::Skipped("no home".into()))),
+            ),
+            SelfHealingOutcome::Skipped
+        );
+        assert_eq!(
+            daemon_hook_install_outcome(true, Some(&Err(anyhow::anyhow!("io error")))),
+            SelfHealingOutcome::Failure
+        );
+
+        let metrics = rch_telemetry::remediation::init_global(
+            rch_telemetry::remediation::RemediationMetrics::new().expect("remediation metrics"),
+        );
+        let before = metrics.self_healing_count(
+            SelfHealingAction::DaemonInstallHooks,
+            SelfHealingOutcome::Success,
+        );
+        rch_telemetry::remediation::record_self_healing(
+            SelfHealingAction::DaemonInstallHooks,
+            daemon_hook_install_outcome(true, Some(&Ok(rch_common::HookResult::Installed))),
+        );
+        assert_eq!(
+            metrics.self_healing_count(
+                SelfHealingAction::DaemonInstallHooks,
+                SelfHealingOutcome::Success,
+            ),
+            before + 1
+        );
+    }
 
     #[cfg(unix)]
     #[test]
