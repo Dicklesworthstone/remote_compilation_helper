@@ -7306,7 +7306,7 @@ async fn handle_self_test_load_canary(
     let exit_code = if exec_result.is_ok() { 0 } else { 1 };
 
     // Always release admitted slots and durable BuildHistory ownership.
-    let _ = handle_release_worker_from(
+    if let Err(release_err) = handle_release_worker_from(
         ctx,
         ReleaseRequest {
             worker_id: selected.id.clone(),
@@ -7330,7 +7330,19 @@ async fn handle_self_test_load_canary(
         },
         None,
     )
-    .await;
+    .await
+    {
+        // Do NOT call `ctx.pool.release_slots` here: `handle_release_worker_from`
+        // may return `Err` after slots were already released (e.g. quarantine
+        // journal error), or while `BuildHistory` still owns `build_id`.
+        warn!(
+            worker = %selected.id,
+            build_id,
+            admitted_slots,
+            error = %release_err,
+            "load canary release returned error"
+        );
+    }
 
     match exec_result {
         Ok(()) => Ok(LoadCanaryReceipt {
