@@ -10344,6 +10344,7 @@ async fn prelaunch_disk_admission_refusal_relocates_to_highest_disk_worker_and_q
                 is_admission_contention: true,
                 allow_queue_on_busy: true,
             }),
+            placement_refusal: None,
         };
         let tried = vec![WorkerId::new("refused-a")];
 
@@ -10429,6 +10430,271 @@ async fn prelaunch_disk_admission_refusal_relocates_to_highest_disk_worker_and_q
     let (requests, ()) = tokio::join!(server, client);
     assert_eq!(requests.len(), 6);
     let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// A build that asks for 4 cores failed on worker `refused-a`; the retry asks
+/// the daemon for the others by name.
+///
+/// bd-qtz55: the daemon refuses a named worker smaller than the request, so the
+/// retry asks a smaller worker for its free slots, or for all of them when it
+/// is full. A worker pinned by the caller keeps the caller's count.
+///
+/// bd-1tash: a worker that refuses the source before granting it must not cost
+/// the build because every other worker is busy at that instant, so the retry
+/// waits once. A live checkout spends no attempt, not even the last one.
+/// Nothing waits when the caller disabled it or after other failures.
+#[cfg(unix)]
+#[tokio::test]
+async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
+    struct Case {
+        name: &'static str,
+        error: anyhow::Error,
+        queue_when_busy: bool,
+        attempt: u32,
+        pin: &'static [&'static str],
+        /// Id, used and total slots.
+        others: &'static [(&'static str, u32, u32)],
+        /// Request, then answer: "busy", "refused" or the placed worker.
+        exchanges: &'static [(&'static str, &'static str)],
+        /// Worker and attempt number, or `None` when the retry gives up.
+        placed: Option<(&'static str, u32)>,
+    }
+    let _guard = test_guard!();
+    let live_checkout = || {
+        anyhow::Error::new(crate::transfer::LiveCheckoutRefused(
+            "RCH_SYNC_LIVE_CHECKOUT_REFUSED: /data/projects/demo".into(),
+        ))
+        .context("source namespace initialization refused")
+    };
+    let source_busy = || {
+        anyhow::Error::new(crate::transfer::SourceAuthorityBusy(
+            "timed out waiting for source-authority locks".into(),
+        ))
+        .context("source namespace initialization refused")
+    };
+    let dropped = || anyhow::anyhow!("rsync error");
+    let full_worker = |name, error| Case {
+        name,
+        error,
+        queue_when_busy: true,
+        attempt: 1,
+        pin: &[],
+        others: &[("b", 8, 8)],
+        exchanges: &[("b cores=4", "busy"), ("b cores=4 wait", "b")],
+        placed: Some(("b", 1)),
+    };
+    let toolchain =
+        rch_common::ToolchainInfo::new("nightly", Some("2026-08-31".into()), "rustc 1.97.0");
+    for case in [
+        Case {
+            attempt: 3,
+            placed: Some(("b", 3)),
+            ..full_worker("live checkout on the last attempt", live_checkout())
+        },
+        Case {
+            attempt: 2,
+            placed: Some(("b", 3)),
+            ..full_worker("busy source spends an attempt", source_busy())
+        },
+        Case {
+            queue_when_busy: false,
+            exchanges: &[("b cores=4", "busy")],
+            placed: None,
+            ..full_worker("queueing disabled", live_checkout())
+        },
+        Case {
+            exchanges: &[("b cores=4", "busy")],
+            placed: None,
+            ..full_worker("other failures do not wait", dropped())
+        },
+        Case {
+            others: &[("b", 3, 3), ("c", 2, 2)],
+            exchanges: &[
+                ("b cores=3", "busy"),
+                ("c cores=2", "busy"),
+                ("b,c cores=3 wait", "b"),
+            ],
+            ..full_worker("wait for the largest smaller worker", live_checkout())
+        },
+        Case {
+            others: &[("b", 0, 3)],
+            exchanges: &[("b cores=3", "b")],
+            placed: Some(("b", 2)),
+            ..full_worker("idle smaller worker", dropped())
+        },
+        Case {
+            others: &[("b", 2, 3)],
+            exchanges: &[("b cores=1", "b")],
+            placed: Some(("b", 2)),
+            ..full_worker("partly used smaller worker", dropped())
+        },
+        Case {
+            pin: &["refused-a", "b"],
+            others: &[("b", 0, 3)],
+            exchanges: &[("b cores=4", "refused")],
+            placed: None,
+            ..full_worker("smaller worker pinned by the caller", dropped())
+        },
+    ] {
+        let name = case.name;
+        let directory = tempfile::tempdir().unwrap();
+        let sockets = rch_common::testing::short_socket_dir();
+        let socket = sockets.path().join("placement.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let workers = std::iter::once(&("refused-a", 0, 8))
+            .chain(case.others)
+            .map(|(id, used, total)| {
+                serde_json::json!({
+                    "id": id, "host": "worker.invalid", "user": "test",
+                    "status": "healthy", "circuit_state": "closed",
+                    "used_slots": used, "total_slots": total, "speed_score": 50.0,
+                    "last_error": null
+                })
+            })
+            .collect::<Vec<_>>();
+        let status = serde_json::json!({
+            "daemon": {
+                "pid": 11, "uptime_secs": 10, "version": "placement-retry",
+                "socket_path": socket, "started_at": "2026-12-12T00:00:00Z",
+                "workers_total": workers.len(), "workers_healthy": workers.len(),
+                "slots_total": 16, "slots_available": 16
+            },
+            "workers": workers,
+            "active_builds": [], "recent_builds": [], "issues": [],
+            "stats": {
+                "total_builds": 0, "success_count": 0, "failure_count": 0,
+                "remote_count": 0, "local_count": 0, "avg_duration_ms": 0
+            }
+        });
+        let server = async {
+            for (expected, answer) in std::iter::once(&("status", "")).chain(case.exchanges) {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (reader, mut output) = stream.into_split();
+                let mut request = String::new();
+                TokioBufReader::new(reader)
+                    .read_line(&mut request)
+                    .await
+                    .unwrap();
+                let asked = if request == "GET /status\n" {
+                    "status".to_string()
+                } else {
+                    let values = |key: &str| {
+                        request
+                            .trim_end()
+                            .split('&')
+                            .filter_map(|field| field.strip_prefix(key))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    };
+                    let wait = if values("wait=") == "1" { " wait" } else { "" };
+                    format!("{} cores={}{wait}", values("worker="), values("cores="))
+                };
+                assert_eq!(asked, *expected, "{name}: {request}");
+                let body = if asked == "status" {
+                    status.to_string()
+                } else {
+                    let placed = !matches!(*answer, "busy" | "refused");
+                    serde_json::to_string(&SelectionResponse {
+                        worker: placed.then(|| rch_common::SelectedWorker {
+                            id: WorkerId::new(*answer),
+                            host: "worker.invalid".into(),
+                            user: "test".into(),
+                            identity_file: "/unused/key".into(),
+                            remote_base: None,
+                            slots_available: 8,
+                            reserved_slots: Some(2),
+                            speed_score: 50.0,
+                            declared_os: None,
+                            project_lane: 0,
+                            disk_budget: None,
+                        }),
+                        build_id: placed.then_some(1003),
+                        reason: match *answer {
+                            "busy" => SelectionReason::AllWorkersBusy,
+                            "refused" => SelectionReason::NoAdmissibleWorkers(
+                                "insufficient_total_slots=1".into(),
+                            ),
+                            _ => SelectionReason::Success,
+                        },
+                        diagnostics: None,
+                    })
+                    .unwrap()
+                };
+                output
+                    .write_all(format!("HTTP/1.0 200 OK\r\n\r\n{body}").as_bytes())
+                    .await
+                    .unwrap();
+                output.shutdown().await.unwrap();
+            }
+        };
+
+        let writer = retry_selection_test_lease(directory.path().join("lease.json"));
+        let mut budget = RemoteRetryBudget {
+            attempt: case.attempt,
+            max_attempts: 3,
+            source_content_receipt: false,
+        };
+        let fault = RetryableRemoteFault {
+            placement_refusal: PlacementRefusal::from_error(&case.error, case.queue_when_busy),
+            ..retry_budget_test_fault("refused-a", false)
+        };
+        let pin = case
+            .pin
+            .iter()
+            .copied()
+            .map(WorkerId::new)
+            .collect::<Vec<_>>();
+        let topology = rch_common::SourceTopology::from_policy(&PathTopologyPolicy::default());
+        let reporter = HookReporter::new(OutputVisibility::None);
+        let client = try_retry_on_bigger_worker(
+            &mut budget,
+            &fault,
+            socket.to_str().unwrap(),
+            "demo",
+            4,
+            0,
+            "cargo test",
+            Some(&toolchain),
+            RequiredRuntime::Rust,
+            CommandPriority::Normal,
+            std::slice::from_ref(&fault.failed_worker),
+            &pin,
+            false,
+            &[],
+            &topology,
+            false,
+            &writer,
+            true,
+            &reporter,
+        );
+        let (selection, ()) = timeout(Duration::from_secs(5), async {
+            tokio::join!(client, server)
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{name}: retry did not finish"));
+        match (selection.unwrap(), case.placed) {
+            (
+                RetryWorkerSelection::Selected {
+                    response,
+                    worker_id,
+                },
+                Some((worker, attempt)),
+            ) => {
+                assert_eq!(worker_id, WorkerId::new(worker), "{name}");
+                assert_eq!(response.build_id, Some(1003), "{name}");
+                assert_eq!(budget.attempt, attempt, "{name}");
+            }
+            (RetryWorkerSelection::TemporarilyUnavailable { worker_ids }, None) => {
+                assert_eq!(case.exchanges.last().unwrap().1, "busy", "{name}");
+                assert_eq!(worker_ids, vec![WorkerId::new("b")], "{name}");
+                assert_eq!(budget.attempt, case.attempt, "{name}");
+            }
+            (RetryWorkerSelection::Exhausted, None) => {
+                assert_eq!(case.exchanges.last().unwrap().1, "refused", "{name}");
+            }
+            _ => panic!("{name}: unexpected retry outcome"),
+        }
+    }
 }
 
 #[test]

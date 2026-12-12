@@ -1796,6 +1796,27 @@ struct PrelaunchDiskRefusal {
     allow_queue_on_busy: bool,
 }
 
+/// The worker refused this project's source before granting it, so nothing ran
+/// there. The placement was wrong, not the build, and a fleet that is busy at
+/// that instant must not turn it into a lost build (bd-1tash).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PlacementRefusal {
+    /// The worker's own live checkout refuses every build of this project, so
+    /// the refusal spends no attempt. A busy source does: it can free up.
+    live_checkout: bool,
+    allow_queue_on_busy: bool,
+}
+
+impl PlacementRefusal {
+    fn from_error(error: &anyhow::Error, allow_queue_on_busy: bool) -> Option<Self> {
+        let live_checkout = crate::transfer::sync_refused_by_live_checkout(error);
+        (live_checkout || crate::transfer::source_authority_busy(error)).then_some(Self {
+            live_checkout,
+            allow_queue_on_busy,
+        })
+    }
+}
+
 /// Worker-fault failure (OOM / signal kill, missing worker system dependency,
 /// missing toolchain, prelaunch admission refusal, or a generic pipeline error):
 /// retry it on a different eligible worker before the terminal action.
@@ -1809,6 +1830,8 @@ struct RetryableRemoteFault {
     /// Present when relocating after a confirmed prelaunch `RCH-E330` disk
     /// refusal (`started == false && growth_bytes == 0`).
     disk_refusal: Option<PrelaunchDiskRefusal>,
+    /// Present when the worker refused the source before any grant.
+    placement_refusal: Option<PlacementRefusal>,
 }
 
 impl RetryableRemoteFault {
@@ -1822,6 +1845,7 @@ impl RetryableRemoteFault {
             failed_worker,
             on_exhaust,
             disk_refusal: None,
+            placement_refusal: None,
         }
     }
 
@@ -1836,6 +1860,9 @@ impl RetryableRemoteFault {
     fn allows_queued_retry_on_busy(&self) -> bool {
         self.disk_refusal
             .is_some_and(|refusal| refusal.is_admission_contention && refusal.allow_queue_on_busy)
+            || self
+                .placement_refusal
+                .is_some_and(|refusal| refusal.allow_queue_on_busy)
     }
 }
 
@@ -1858,7 +1885,10 @@ impl RemoteRetryBudget {
         if matches!(
             &fault.on_exhaust,
             RemoteFaultExhaustAction::RefuseSourceTopology { .. }
-        ) {
+        ) || fault
+            .placement_refusal
+            .is_some_and(|refusal| refusal.live_checkout)
+        {
             return Some(self.attempt);
         }
         self.attempt
@@ -1937,6 +1967,36 @@ async fn try_retry_on_bigger_worker(
     let Some(next_attempt) = budget.next_attempt(fault) else {
         return Ok(RetryWorkerSelection::Exhausted);
     };
+    let ask = async |preferred: &[WorkerId], cores: u32, wait_for_worker: bool| {
+        let wrapper_id = durable_lease.wrapper_id();
+        dispatch_retry_selection(durable_lease, release_acknowledged, async || {
+            query_daemon(
+                socket_path,
+                project,
+                daemon_ipc::CoreRequest {
+                    cores,
+                    ..estimated_cores
+                },
+                disk_headroom_gib,
+                remote_command,
+                toolchain,
+                required_runtime,
+                command_priority,
+                None, // the first selection reported the classification time
+                Some(std::process::id()),
+                Some(&wrapper_id),
+                wait_for_worker,
+                preferred,
+                job_mode,
+                required_tools,
+                Some(source_topology),
+                isolated_source,
+            )
+            .await
+        })
+        .await
+    };
+
     let status = match crate::status_display::query_daemon_full_status_at_socket(socket_path).await
     {
         Ok(status) => status,
@@ -1953,35 +2013,25 @@ async fn try_retry_on_bigger_worker(
     // rather than ending retries while eligible workers sit idle.
     let mut passed_over = tried_workers.to_vec();
     let mut busy_workers = Vec::new();
-    while let Some(chosen) =
+    let mut busy_cores = 0;
+    while let Some(candidate) =
         pick_retry_worker(snapshots.as_slice(), &passed_over, worker_pin, strategy)
     {
-        let preferred = vec![chosen.clone()];
-        let wrapper_id = durable_lease.wrapper_id();
-        match dispatch_retry_selection(durable_lease, release_acknowledged, async || {
-            query_daemon(
-                socket_path,
-                project,
-                estimated_cores,
-                disk_headroom_gib,
-                remote_command,
-                toolchain,
-                required_runtime,
-                command_priority,
-                None, // the first selection reported the classification time
-                Some(std::process::id()),
-                Some(&wrapper_id),
-                false, // do not block waiting on one specific worker during a retry
-                &preferred,
-                job_mode,
-                required_tools,
-                Some(source_topology),
-                isolated_source,
+        let chosen = candidate.id.clone();
+        // rchd never shrinks a build to fit a worker the request names. That
+        // protects a caller's pin, but these names are our own choice, and on
+        // most dispatchers nearly every worker is smaller than the estimate.
+        let requested = estimated_cores.cores;
+        let (cores, queued_cores) = if worker_pin.is_empty() {
+            (
+                candidate.fitted_cores(requested),
+                candidate.total_slots.min(requested),
             )
-            .await
-        })
-        .await?
-        {
+        } else {
+            (requested, requested)
+        };
+        // Do not block waiting on one specific worker during a retry.
+        match ask(std::slice::from_ref(&chosen), cores, false).await? {
             Some(response)
                 if response.worker.is_some() || selection_cancelled_before_start(&response) =>
             {
@@ -1994,6 +2044,8 @@ async fn try_retry_on_bigger_worker(
             Some(response) => {
                 if response.reason == SelectionReason::AllWorkersBusy {
                     busy_workers.push(chosen.clone());
+                    // As for a pinned job (bd-8csrs), wait for the largest.
+                    busy_cores = busy_cores.max(queued_cores);
                 }
                 reporter.verbose(&format!(
                     "[RCH] retry: worker {chosen} is not currently admissible; trying the next"
@@ -2011,46 +2063,22 @@ async fn try_retry_on_bigger_worker(
     // If a prelaunch RCH-E330 admission refusal found no immediately idle
     // worker, but other untried healthy workers are temporarily busy and the
     // caller permitted queueing, wait once on that non-excluded subset rather
-    // than failing immediately with exit 120.
-    if !busy_workers.is_empty() && fault.allows_queued_retry_on_busy() {
-        let wrapper_id = durable_lease.wrapper_id();
-        if let Some(response) =
-            dispatch_retry_selection(durable_lease, release_acknowledged, async || {
-                query_daemon(
-                    socket_path,
-                    project,
-                    estimated_cores,
-                    disk_headroom_gib,
-                    remote_command,
-                    toolchain,
-                    required_runtime,
-                    command_priority,
-                    None,
-                    Some(std::process::id()),
-                    Some(&wrapper_id),
-                    true,
-                    &busy_workers,
-                    job_mode,
-                    required_tools,
-                    Some(source_topology),
-                    isolated_source,
-                )
-                .await
-            })
-            .await?
-            && (response.worker.is_some() || selection_cancelled_before_start(&response))
-        {
-            let worker_id = response
-                .worker
-                .as_ref()
-                .map(|w| w.id.clone())
-                .unwrap_or_else(|| busy_workers[0].clone());
-            budget.attempt = next_attempt;
-            return Ok(RetryWorkerSelection::Selected {
-                response: Box::new(response),
-                worker_id,
-            });
-        }
+    // than failing immediately with exit 120. So does a source refusal.
+    if !busy_workers.is_empty()
+        && fault.allows_queued_retry_on_busy()
+        && let Some(response) = ask(&busy_workers, busy_cores, true).await?
+        && (response.worker.is_some() || selection_cancelled_before_start(&response))
+    {
+        let worker_id = response
+            .worker
+            .as_ref()
+            .map(|w| w.id.clone())
+            .unwrap_or_else(|| busy_workers[0].clone());
+        budget.attempt = next_attempt;
+        return Ok(RetryWorkerSelection::Selected {
+            response: Box::new(response),
+            worker_id,
+        });
     }
     Ok(if busy_workers.is_empty() {
         RetryWorkerSelection::Exhausted
@@ -6798,6 +6826,7 @@ pub async fn run_exec(
                             is_admission_contention,
                             allow_queue_on_busy: wait_for_worker,
                         }),
+                        placement_refusal: None,
                     }
                 } else if let Some(stall) = crate::transfer::find_source_sync_stall(&e) {
                     warn!(
@@ -6833,14 +6862,17 @@ pub async fn run_exec(
                         "Remote execution failed on {}: {:#}; will retry on another worker if available",
                         worker.id, e
                     );
-                    RetryableRemoteFault::new(
-                        "remote execution failed".to_string(),
-                        worker.id.clone(),
-                        RemoteFaultExhaustAction::GatedLocalFallback {
-                            reason: "remote execution failed".to_string(),
-                            error: Some(format!("{}: {e:#}", worker.id)),
-                        },
-                    )
+                    RetryableRemoteFault {
+                        placement_refusal: PlacementRefusal::from_error(&e, wait_for_worker),
+                        ..RetryableRemoteFault::new(
+                            "remote execution failed".to_string(),
+                            worker.id.clone(),
+                            RemoteFaultExhaustAction::GatedLocalFallback {
+                                reason: "remote execution failed".to_string(),
+                                error: Some(format!("{}: {e:#}", worker.id)),
+                            },
+                        )
+                    }
                 }
             }
         };
@@ -6908,7 +6940,7 @@ pub async fn run_exec(
                     ));
                 } else {
                     warn!(
-                        "Remote build {} on {}; retrying on higher-capacity worker {} (attempt {}/{})",
+                        "Remote build {} on {}; retrying on worker {} (attempt {}/{})",
                         fault.log_reason,
                         fault.failed_worker,
                         next_worker,
@@ -6916,7 +6948,7 @@ pub async fn run_exec(
                         retry_budget.max_attempts
                     );
                     reporter.summary(&format!(
-                        "[RCH] retry on bigger worker {} (attempt {}/{}) after {} on {}",
+                        "[RCH] retry on worker {} (attempt {}/{}) after {} on {}",
                         next_worker,
                         retry_budget.attempt,
                         retry_budget.max_attempts,
@@ -6996,7 +7028,7 @@ pub async fn run_exec(
                 error_code,
             } => {
                 warn!(
-                    "Remote build failed and no higher-capacity worker was available after {} attempt(s); surfacing exit {}",
+                    "Remote build failed and no other worker was available after {} attempt(s); surfacing exit {}",
                     retry_budget.attempt, code
                 );
                 // Terminal non-zero exit: the line explaining it must reach the

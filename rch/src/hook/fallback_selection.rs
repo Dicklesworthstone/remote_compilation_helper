@@ -95,6 +95,20 @@ impl WorkerCapacitySnapshot {
         }
     }
 
+    /// Cores to request when the client, not the caller, names this worker.
+    /// rchd refuses a named worker smaller than the request, so ask a smaller
+    /// one for what rchd's capacity-degraded policy would reserve there: its
+    /// free slots, or all of them once its current builds finish.
+    pub(super) fn fitted_cores(&self, requested: u32) -> u32 {
+        if self.total_slots >= requested {
+            requested
+        } else if self.free_slots > 0 {
+            self.free_slots
+        } else {
+            self.total_slots
+        }
+    }
+
     /// RAM headroom proxy (higher is better). Unknown pressure is treated as a
     /// neutral midpoint so a worker with no telemetry neither dominates nor is
     /// unfairly penalized versus workers with known-good headroom.
@@ -186,15 +200,16 @@ pub(super) fn pick_bigger_worker(
     allowed: &[WorkerId],
 ) -> Option<WorkerId> {
     pick_retry_worker(snapshots, tried, allowed, RetrySelectionStrategy::Capacity)
+        .map(|snapshot| snapshot.id.clone())
 }
 
 /// Pick the best *untried* eligible worker according to `strategy`.
-pub(super) fn pick_retry_worker(
-    snapshots: &[WorkerCapacitySnapshot],
+pub(super) fn pick_retry_worker<'a>(
+    snapshots: &'a [WorkerCapacitySnapshot],
     tried: &[WorkerId],
     allowed: &[WorkerId],
     strategy: RetrySelectionStrategy,
-) -> Option<WorkerId> {
+) -> Option<&'a WorkerCapacitySnapshot> {
     let mut best: Option<&WorkerCapacitySnapshot> = None;
     for candidate in snapshots {
         if !candidate.healthy || candidate.pressure_critical || candidate.total_slots == 0 {
@@ -228,7 +243,7 @@ pub(super) fn pick_retry_worker(
             }
         };
     }
-    best.map(|snapshot| snapshot.id.clone())
+    best
 }
 
 #[cfg(test)]
@@ -497,8 +512,9 @@ mod tests {
                 &[WorkerId::new("refused")],
                 &[],
                 RetrySelectionStrategy::DiskHeadroom,
-            ),
-            Some(WorkerId::new("smaller-high-disk"))
+            )
+            .map(|snapshot| snapshot.id.as_str()),
+            Some("smaller-high-disk")
         );
         // Once idle workers are exhausted, still falls back to full high-disk worker
         // so the daemon can re-check current slot availability or queue.
@@ -512,8 +528,9 @@ mod tests {
                 ],
                 &[],
                 RetrySelectionStrategy::DiskHeadroom,
-            ),
-            Some(WorkerId::new("full-huge-disk"))
+            )
+            .map(|snapshot| snapshot.id.as_str()),
+            Some("full-huge-disk")
         );
     }
 }
