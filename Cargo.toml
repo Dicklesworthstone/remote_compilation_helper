@@ -185,23 +185,19 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
-# A021 — tiny-wrapper profile (rch hook CLI, rabs-wrap): startup
+# A021 — tiny-wrapper profile (rch hook CLI, rch-hook, rabs-wrap): startup
 # latency + footprint first. panic=unwind is NON-NEGOTIABLE here
 # (I49 containment: no guard process wraps these, so an abort would
-# take the shell down with it); LTO is deliberately ABSENT until the
-# profile_benchmark.sh startup evidence justifies enabling it. LTO
-# revisit (bd-7f81c): fat-LTO proxy on rabs-wrap showed -15.6% size
-# with no detectable CPU-time penalty, but the decisive rch-specific
-# sample was blocked by a broken main; see benchmarks/baselines/
-# profile_split_lto_revisit.ndjson ("rabs.lto-revisit" record) for the
-# one-command re-check before flipping lto on.
+# take the shell down with it). Fat LTO (bd-7f81c / bd-ejgqv) cuts
+# rch-hook by -21.7% (1,792,600 B -> 1,404,216 B, meeting the <1.5 MB gate),
+# cuts rabs-wrap by -15.6%, and cuts rch by ~26% without startup penalty.
 [profile.wrapper-release]
 inherits = "release"
 opt-level = "z"
 strip = true
 panic = "unwind"
 codegen-units = 1
-lto = false
+lto = true
 
 # The rch-hook frontend's release-archive profile: exactly wrapper-release,
 # under its own name. DSR's generated Cargo build runs ONE invocation per

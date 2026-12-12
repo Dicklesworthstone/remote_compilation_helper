@@ -6,7 +6,7 @@
 # explicit clean 40-hex Git commit in `RCH_BUILD_SOURCE`.
 #
 # Invariant A021 (Cargo.toml):
-#   - `wrapper-release`: opt-level="z", strip=true,  panic="unwind", lto=false
+#   - `wrapper-release`: opt-level="z", strip=true,  panic="unwind", lto=true
 #     (I49 containment: wrappers never abort the caller's shell)
 #   - `daemon-release`:  opt-level=3,   strip=false, panic="unwind", lto="thin"
 #     (sustained throughput + retained symbols for crashpack triage)
@@ -21,7 +21,7 @@ cargo_profile = "wrapper-release"
 panic = "unwind"
 opt_level = "z"
 strip = true
-lto = false
+lto = true
 binaries = [
     "cargo-rabs",
     "rabs-wrap",

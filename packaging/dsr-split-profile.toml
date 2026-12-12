@@ -12,7 +12,7 @@ cargo_profile = "wrapper-release"
 panic = "unwind"
 opt_level = "z"
 strip = true
-lto = false
+lto = true
 binaries = ["rch", "rch-hook"]
 build_command = """
 set -eu
