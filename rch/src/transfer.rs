@@ -2615,6 +2615,15 @@ fn add_portable_rsync_archive_args(cmd: &mut Command) {
     cmd.arg("--no-owner").arg("--no-group");
 }
 
+/// Retrieval also leaves out the devices, sockets and FIFOs `-a` would
+/// recreate. They hold no output bytes, and the staged inventory refuses
+/// them, so one socket left by a test kept a whole result directory
+/// undeliverable on every retry. Rsync names each one it skips.
+fn add_retrieval_rsync_archive_args(cmd: &mut Command) {
+    add_portable_rsync_archive_args(cmd);
+    cmd.arg("--no-devices").arg("--no-specials");
+}
+
 /// Source uploads (and their size estimate) preserve hard links. Without
 /// `--hard-links`, every link of a hard-linked source file lands on the
 /// worker as a separate full copy. music_theory_data_tool's model staging
@@ -9815,7 +9824,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         // before reusing it; metadata equality is not completed delivery.
         cmd.arg("-az")
             .arg(Self::artifact_integrity_arg(self.resolved_rsync().flavor));
-        add_portable_rsync_archive_args(&mut cmd);
+        add_retrieval_rsync_archive_args(&mut cmd);
         cmd.arg("--stats")
             .arg("--timeout=30")
             .args(capabilities.name_listing_args())
@@ -9921,7 +9930,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         // Match the integrity policy of the non-streaming planner/collector.
         cmd.arg("-az")
             .arg(Self::artifact_integrity_arg(self.resolved_rsync().flavor));
-        add_portable_rsync_archive_args(&mut cmd);
+        add_retrieval_rsync_archive_args(&mut cmd);
         // Flavour-specific spellings of progress / stats / per-file listing
         // (issue #66); see RsyncCapabilities for the mapping.
         cmd.args(capabilities.progress_args())
@@ -10307,7 +10316,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         // including the forced-refresh fallback for non-upstream rsync.
         cmd.arg("-az")
             .arg(Self::artifact_integrity_arg(self.resolved_rsync().flavor));
-        add_portable_rsync_archive_args(&mut cmd);
+        add_retrieval_rsync_archive_args(&mut cmd);
         cmd.arg("--stats")
             // Match ordinary artifact retrieval: a dead receiver must not
             // leave this remote sender holding source activity indefinitely.
@@ -18054,6 +18063,80 @@ Number of files transferred: 42
         ] {
             assert!(!has_flag(&other), "{:?}", other.as_std());
         }
+    }
+
+    /// A socket or FIFO left beside the outputs must not reach the stage,
+    /// where the publication inventory would refuse the whole delivery.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn retrieval_leaves_sockets_and_fifos_behind_and_delivers_the_files() {
+        use std::os::unix::fs::FileTypeExt;
+        let _guard = test_guard!();
+        let _transport = RealTransport::pin();
+        // A socket path has about 100 bytes; TMPDIR on a worker can use them all.
+        let root = tempfile::Builder::new()
+            .prefix("rch-specials-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let source = root.path().join("source");
+        std::fs::create_dir_all(source.join("out")).unwrap();
+        std::fs::write(source.join("out/report.txt"), b"real output").unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(source.join("out/mux.sock")).unwrap();
+        assert!(
+            Command::new("mkfifo")
+                .arg(source.join("out/pipe"))
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
+        let remote = source.to_str().unwrap();
+        let worker = worker_with_os(None);
+        let patterns = ["out/**".to_string()];
+        for builder in ["artifacts", "streaming", "result-dir"] {
+            let stage = root.path().join(builder);
+            std::fs::create_dir_all(&stage).unwrap();
+            let pipeline = TransferPipeline::new(
+                stage.clone(),
+                "specials".into(),
+                "abcdef".into(),
+                TransferConfig::default(),
+            );
+            let mut command = match builder {
+                "artifacts" => pipeline.build_retrieve_command(&worker, remote, &patterns),
+                "streaming" => {
+                    pipeline.build_retrieve_streaming_command(&worker, remote, &patterns)
+                }
+                _ => pipeline.build_result_dir_retrieve_command(&worker, remote, Path::new("out")),
+            };
+            command.args([
+                "-e",
+                r#"sh -c 'if [ "$1" = -l ]; then shift 2; fi; shift; exec "$@"' rch-local-peer"#,
+            ]);
+            let output = execute_rsync_attempt(command).await.unwrap();
+            assert!(
+                output.status.success(),
+                "{builder}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let delivered: Vec<_> = std::fs::read_dir(stage.join("out"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert_eq!(delivered, ["report.txt"], "{builder}");
+            assert_eq!(
+                std::fs::read(stage.join("out/report.txt")).unwrap(),
+                b"real output"
+            );
+        }
+        // The worker's own tree is untouched.
+        let kind = |name: &str| {
+            std::fs::symlink_metadata(source.join(name))
+                .unwrap()
+                .file_type()
+        };
+        assert!(kind("out/mux.sock").is_socket());
+        assert!(kind("out/pipe").is_fifo());
     }
 
     #[test]
