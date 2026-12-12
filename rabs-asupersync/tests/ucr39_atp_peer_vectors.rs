@@ -14,8 +14,8 @@ use asupersync::net::atp::protocol::frames::{Frame, FrameType, ProtocolVersion};
 use rabs_asupersync::worker_transport::{ATP_WIRE_VERSION, MAX_WIRE_FRAME};
 use rabs_protocol::action_contract::{
     ActionAdmissionAdapter, AtpTransportProvider, ContractError, ContractPeerHello,
-    InMemoryStorageProvider, ProviderError, PublicationDecision, ReplicaRole, RouteConstraints,
-    StorageProvider, WorkerRouteCandidate, default_contract_range, wire_ext,
+    DecodedControlFrame, InMemoryStorageProvider, ProviderError, PublicationDecision, ReplicaRole,
+    RouteConstraints, StorageProvider, WorkerRouteCandidate, default_contract_range, wire_ext,
 };
 use rabs_protocol::authority::{ClusterId, CoordinatorAuthority, CoordinatorIncarnationId};
 use rabs_protocol::authority_matrix::{IsolationProfile, ServingScope};
@@ -86,9 +86,7 @@ impl AtpTransportProvider for RealAtpCodecProvider {
         Ok(raw)
     }
 
-    fn recv_control_frame(
-        &mut self,
-    ) -> Result<Option<(u16, Vec<(u32, Vec<u8>)>, Vec<u8>)>, ProviderError> {
+    fn recv_control_frame(&mut self) -> Result<Option<DecodedControlFrame>, ProviderError> {
         if self.wire_frames.is_empty() {
             return Ok(None);
         }
@@ -137,7 +135,11 @@ impl AtpTransportProvider for RealAtpCodecProvider {
         }
         let wire_tag =
             tag.ok_or_else(|| ProviderError::TransportError("missing FRAME_TAG extension".into()))?;
-        Ok(Some((wire_tag, rest, payload[ext_end..].to_vec())))
+        Ok(Some(DecodedControlFrame {
+            wire_tag,
+            extensions: rest,
+            payload: payload[ext_end..].to_vec(),
+        }))
     }
 }
 
@@ -458,11 +460,11 @@ fn ucr39_real_atp_codec_peer_vectors_and_delayed_ack_reconnect() {
     let mut verifier = RealAtpCodecProvider::new(hello);
     verifier.wire_frames = raw_frames;
     for expected in expected_tags {
-        let (tag, _exts, _body) = verifier
+        let frame = verifier
             .recv_control_frame()
             .expect("decode ATP wire frame")
             .expect("frame present");
-        assert_eq!(tag, expected);
+        assert_eq!(frame.wire_tag, expected);
     }
     assert!(verifier.recv_control_frame().unwrap().is_none());
 }

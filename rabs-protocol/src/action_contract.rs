@@ -328,7 +328,7 @@ pub enum PublicationDecision {
     /// First valid offer committed as the sole winning publication.
     Committed {
         /// The durable winning publication record.
-        publication: WinningPublication,
+        publication: Box<WinningPublication>,
         /// Coordinator notification carrying [`AuthorityProof`].
         notification: CoordinatorPublicationMessage,
     },
@@ -415,7 +415,7 @@ pub enum PublicationCommitResult {
     /// Inserted as the sole winning publication for this action key.
     Committed,
     /// Another winning publication already existed; storage left it unchanged.
-    AlreadyCommitted(WinningPublication),
+    AlreadyCommitted(Box<WinningPublication>),
 }
 
 /// Dependency-clean storage provider hook for FrankenOS / RABS hosts.
@@ -523,6 +523,17 @@ impl IdentityProvider for IdentityStore {
     }
 }
 
+/// Decoded control frame returned by [`AtpTransportProvider::recv_control_frame`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedControlFrame {
+    /// Role-scoped wire tag (`WorkerFrame` or `CoordinatorFrame`).
+    pub wire_tag: u16,
+    /// Canonical sorted extension entries excluding `wire_ext::FRAME_TAG`.
+    pub extensions: Vec<(u32, Vec<u8>)>,
+    /// Bounded payload bytes.
+    pub payload: Vec<u8>,
+}
+
 /// Dependency-clean ATP control-frame provider hook for FrankenOS / RABS hosts.
 pub trait AtpTransportProvider {
     /// Concrete transport + application version ranges supported by this host.
@@ -540,13 +551,11 @@ pub trait AtpTransportProvider {
         payload: &[u8],
     ) -> Result<Vec<u8>, ProviderError>;
 
-    /// Decode the next queued control frame, returning `(wire_tag, extensions, payload)`.
+    /// Decode the next queued control frame.
     ///
     /// # Errors
     /// [`ProviderError`] when wire decoding fails.
-    fn recv_control_frame(
-        &mut self,
-    ) -> Result<Option<(u16, Vec<(u32, Vec<u8>)>, Vec<u8>)>, ProviderError>;
+    fn recv_control_frame(&mut self) -> Result<Option<DecodedControlFrame>, ProviderError>;
 }
 
 /// Typed refusals emitted by the versioned action/admission/recovery boundary.
@@ -663,7 +672,9 @@ impl StorageProvider for InMemoryStorageProvider {
         publication: WinningPublication,
     ) -> Result<PublicationCommitResult, ProviderError> {
         if let Some(existing) = self.publications.get(&publication.action_key.bytes) {
-            return Ok(PublicationCommitResult::AlreadyCommitted(existing.clone()));
+            return Ok(PublicationCommitResult::AlreadyCommitted(Box::new(
+                existing.clone(),
+            )));
         }
         self.publications
             .insert(publication.action_key.bytes, publication);
@@ -775,9 +786,7 @@ impl AtpTransportProvider for FramedAtpPeer {
         Ok(framed)
     }
 
-    fn recv_control_frame(
-        &mut self,
-    ) -> Result<Option<(u16, Vec<(u32, Vec<u8>)>, Vec<u8>)>, ProviderError> {
+    fn recv_control_frame(&mut self) -> Result<Option<DecodedControlFrame>, ProviderError> {
         if self.wire_queue.is_empty() {
             return Ok(None);
         }
@@ -820,7 +829,11 @@ impl AtpTransportProvider for FramedAtpPeer {
         }
         let tag = wire_tag
             .ok_or_else(|| ProviderError::TransportError("missing wire_tag extension".into()))?;
-        Ok(Some((tag, rest_exts, payload[ext_end..].to_vec())))
+        Ok(Some(DecodedControlFrame {
+            wire_tag: tag,
+            extensions: rest_exts,
+            payload: payload[ext_end..].to_vec(),
+        }))
     }
 }
 
@@ -1366,7 +1379,7 @@ impl<S: StorageProvider, I: IdentityProvider, T: AtpTransportProvider>
                     winner_attempt: identity.attempt.0,
                 };
                 Ok(PublicationDecision::Committed {
-                    publication: candidate,
+                    publication: Box::new(candidate),
                     notification,
                 })
             }
@@ -2270,20 +2283,20 @@ mod tests {
             )
             .expect("send frame");
         assert!(!raw.is_empty());
-        let (tag, exts, body) = peer
+        let frame = peer
             .recv_control_frame()
             .expect("recv frame")
             .expect("queued frame");
-        assert_eq!(tag, WorkerFrame::PreparedOffer.wire_tag());
+        assert_eq!(frame.wire_tag, WorkerFrame::PreparedOffer.wire_tag());
         assert_eq!(
-            FramedAtpPeer::validate_worker_wire_tag(tag).expect("valid worker tag"),
+            FramedAtpPeer::validate_worker_wire_tag(frame.wire_tag).expect("valid worker tag"),
             WorkerFrame::PreparedOffer
         );
         assert_eq!(
-            exts,
+            frame.extensions,
             vec![(wire_ext::CONTRACT_VERSION, 1u32.to_le_bytes().to_vec())]
         );
-        assert_eq!(body, b"offer-body");
+        assert_eq!(frame.payload, b"offer-body");
         assert!(matches!(
             FramedAtpPeer::validate_worker_wire_tag(CoordinatorFrame::Commit.wire_tag()),
             Err(ContractError::RoleProtocolRefused(

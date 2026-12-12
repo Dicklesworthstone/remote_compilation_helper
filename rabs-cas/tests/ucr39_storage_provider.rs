@@ -166,7 +166,9 @@ impl StorageProvider for CasSqliteStorageProvider {
                     .ok_or_else(|| {
                         ProviderError::CorruptRecord("publication row existed without cache".into())
                     })?;
-                Ok(PublicationCommitResult::AlreadyCommitted(existing))
+                Ok(PublicationCommitResult::AlreadyCommitted(Box::new(
+                    existing,
+                )))
             }
         }
     }
