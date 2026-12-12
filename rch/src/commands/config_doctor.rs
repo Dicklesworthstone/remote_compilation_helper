@@ -466,8 +466,9 @@ fn check_remote_paths_with_workers(
     for worker in workers {
         if let Some(remote_base) = worker.remote_base.as_deref() {
             let field = format!("workers[{}].remote_base", worker.id.as_str());
+            let declared_os = rch_common::types::declared_os(&worker.tags);
             if let Err(reason) =
-                rch_common::types::validate_worker_remote_base(remote_base, worker.declared_os())
+                rch_common::types::validate_worker_remote_base(remote_base, declared_os.as_deref())
             {
                 diagnostics.push(DoctorDiagnostic {
                     severity: DoctorSeverity::Error,
