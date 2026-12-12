@@ -1786,6 +1786,20 @@ async fn async_main() -> Result<()> {
     let health_handle = health_monitor.start();
     info!("Health monitor started with alerting enabled");
 
+    // Re-probe a worker's build disk right after a positive disk budget is
+    // released there, so selections usually find a fresh sample instead of
+    // probing it inline (bd-yeb9u). Like the inline refresh, only with a pool.
+    if health_ssh_pool.is_some() {
+        let (releases, release_receiver) = tokio::sync::mpsc::unbounded_channel();
+        context.history.set_disk_release_notifier(releases);
+        tokio::spawn(health::run_disk_release_refresher(
+            release_receiver,
+            worker_pool.clone(),
+            context.history.clone(),
+            health_ssh_pool.clone(),
+        ));
+    }
+
     // Start telemetry poller
     let telemetry_poller = TelemetryPoller::new(
         worker_pool.clone(),
