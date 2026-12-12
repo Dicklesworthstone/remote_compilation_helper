@@ -5248,17 +5248,28 @@ printf 'legacy identity escaped its fence\n' > "$marker"
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn durable_source_registry_does_not_bless_unrelated_corrupt_cancellation() {
-        let directory = tempfile::tempdir().unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // Owner-only like production (umask 077): the reserve refuses a
+        // group-writable registry, and records refuse group write, which
+        // plain creation gives under umask 002 (bd-t19ig). Only the bytes
+        // are damaged here.
+        let directory = private_tempdir();
         let registry = directory.path().join("registry");
         std::fs::create_dir_all(registry.join("quarantine")).unwrap();
+        for path in [registry.clone(), registry.join("quarantine")] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         let roots = vec![directory.path().join("source").display().to_string()];
         let (_, digest) = source_claim_roots(&roots).unwrap();
         let quarantined = registry
             .join("quarantine")
             .join(format!("ad01.{digest}.pending"));
         let cancelling = registry.join(format!("ad01.{digest}.cancelling"));
-        std::fs::write(&quarantined, b"/truncated").unwrap();
-        std::fs::write(&cancelling, b"/truncated").unwrap();
+        for record in [&quarantined, &cancelling] {
+            std::fs::write(record, b"/truncated").unwrap();
+            std::fs::set_permissions(record, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         let output = test_source_intent(&registry, &roots, "ad01", "cancel").await;
         assert_eq!(output.status.code(), Some(73));
         assert!(
@@ -5335,9 +5346,15 @@ printf 'legacy identity escaped its fence\n' > "$marker"
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn durable_source_registry_keeps_empty_cancellation_beside_a_claim() {
-        let directory = tempfile::tempdir().unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // Owner-only like production (umask 077), as in the legacy repair
+        // test above: under umask 002 plain creation is group-writable, which
+        // the reserve and record checks refuse for another reason (bd-t19ig).
+        let directory = private_tempdir();
         let registry = directory.path().join("registry");
         std::fs::create_dir_all(&registry).unwrap();
+        std::fs::set_permissions(&registry, std::fs::Permissions::from_mode(0o700)).unwrap();
         let roots = vec![directory.path().join("source").display().to_string()];
         let (content, digest) = source_claim_roots(&roots).unwrap();
         // An active grant means ownership is real: the empty record is not
@@ -5346,6 +5363,9 @@ printf 'legacy identity escaped its fence\n' > "$marker"
         let cancelling = registry.join(format!("ad03.{digest}.cancelling"));
         std::fs::write(&active, content.as_bytes()).unwrap();
         std::fs::write(&cancelling, b"").unwrap();
+        for record in [&active, &cancelling] {
+            std::fs::set_permissions(record, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         let output = test_source_intent(&registry, &roots, "ad03", "cancel").await;
         assert_eq!(output.status.code(), Some(73));
         assert_eq!(std::fs::read(&cancelling).unwrap(), b"");
@@ -5650,13 +5670,16 @@ printf 'legacy identity escaped its fence\n' > "$marker"
     #[tokio::test]
     async fn durable_source_registry_flushes_only_named_objects_and_fails_closed() {
         use std::os::unix::fs::PermissionsExt;
-        let retained = tempfile::tempdir().unwrap().keep();
+        // The reserve refuses a group-writable registry ancestor, which a
+        // plain tempdir and create_dir_all give under umask 002 (bd-t19ig).
+        let retained = private_tempdir().keep();
         for mode in ["ok", "registry", "pending"] {
             let root = retained.join(mode);
             let bin = root.join("bin");
             let source = root.join("source with ' quotes");
             let registry = root.join("registry");
             std::fs::create_dir_all(&bin).unwrap();
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
             std::fs::create_dir(&source).unwrap();
             // Utility sync must never be invoked: uutils may flush the whole
             // machine even with a file operand. The wrapper otherwise delegates
@@ -8629,7 +8652,9 @@ exec /bin/ln \"$@\"\n",
             (true, 128 * 1024),
             (false, 128 * 1024),
         ] {
-            let directory = tempfile::tempdir().unwrap().keep();
+            // Owner-only like production: the reserve refuses a
+            // group-writable registry parent (0775 under umask 002, bd-t19ig).
+            let directory = private_tempdir().keep();
             let registry = directory.join("registry");
             let root = directory.join("source");
             std::fs::create_dir(&root).unwrap();

@@ -4276,6 +4276,15 @@ fn exec_result_destination_never_falls_back_to_an_unmapped_local_job() {
         .prefix("rch-result-dest-")
         .tempdir_in("/tmp")
         .unwrap();
+    // Owner-only like a `mkdir -m 700` result root. Under the fleet's umask
+    // 002 a plain tempdir is 0775, which result-root verification refuses
+    // first (collection_error), masking the policy refusal checked here
+    // (bd-t19ig).
+    std::fs::set_permissions(
+        destination.path(),
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+    )
+    .unwrap();
     for policy in ["force_local = true\n", "enabled = false\n", ""] {
         let run = run_isolated_exec(
             policy,

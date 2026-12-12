@@ -12699,12 +12699,18 @@ func TestValue(t *testing.T) {{
         tempfile::TempDir,
         RecoverySession,
     ) {
+        use std::os::unix::fs::PermissionsExt as _;
         let (source, stage, mut session) = publication_fixture();
         let output = tempfile::Builder::new()
             .prefix("mapped-result-")
             .disable_cleanup(true)
             .tempdir()
             .unwrap();
+        // A result root must not be writable by other users; the README
+        // creates one with `mkdir -m 700`. A plain tempdir follows the
+        // caller's umask (0775 under the fleet's 002) and is refused
+        // (bd-t19ig).
+        std::fs::set_permissions(output.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         session.recipe.prepared = true;
         session.recipe.kind = Some(CompilationKind::Job);
         let phase = &mut session.recipe.phases[0];
@@ -12726,6 +12732,9 @@ func TestValue(t *testing.T) {{
             .unwrap();
         let root = directory.path().join("outputs");
         std::fs::create_dir(&root).unwrap();
+        // Owner-only like a `mkdir -m 700` result root, whatever the umask
+        // (bd-t19ig); the unsafe 0777 case below stays explicit.
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
         let alias = directory.path().join("outputs-alias");
         symlink(&root, &alias).unwrap();
         let selected = JobResultDestination::resolve(&alias).unwrap();
@@ -12765,7 +12774,10 @@ func TestValue(t *testing.T) {{
         let workspace = root.join("projects/owner");
         let metadata = workspace.join(".cargo");
         let output = root.join("outputs");
-        for path in [&invocation, &workspace, &metadata, &output] {
+        // The tempdir root is itself resolved as a destination below, so it
+        // needs an explicit owner-only mode too (0775 under umask 002,
+        // bd-t19ig).
+        for path in [&root, &invocation, &workspace, &metadata, &output] {
             std::fs::create_dir_all(path).unwrap();
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
@@ -12876,6 +12888,13 @@ func TestValue(t *testing.T) {{
         let retained = original.with_extension("original");
         std::fs::rename(&original, &retained).unwrap();
         std::fs::create_dir(&original).unwrap();
+        // Same safe mode as the original, so only its identity differs under
+        // any umask (bd-t19ig).
+        std::fs::set_permissions(
+            &original,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+        )
+        .unwrap();
         let before = std::fs::read(&session.writer.path).unwrap();
         assert!(session.starting_execution().is_err());
         assert!(session.verify_publication_suitability().await.is_err());

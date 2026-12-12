@@ -16,6 +16,11 @@ fn hash(bytes: &str) -> String {
 impl Fixture {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
+        // Journals live in the job-lease directory, which `acquire_gate`
+        // leaves 0755 under any umask. A plain tempdir follows the caller's
+        // umask (0775 under the fleet's 002), and journals refuse a directory
+        // that group or others can write (bd-t19ig).
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
         let directory = File::open(root.path()).unwrap();
         Self {
             root,
