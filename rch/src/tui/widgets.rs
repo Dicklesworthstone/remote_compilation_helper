@@ -13,11 +13,11 @@ use ftui_layout::{Constraint, Flex};
 use ftui_render::cell::PackedRgba;
 use ftui_style::Style;
 use ftui_text::{Line, Span, WrapMode};
+use ftui_widgets::Widget;
 use ftui_widgets::block::{Alignment, Block};
 use ftui_widgets::borders::Borders;
 use ftui_widgets::list::{List, ListItem};
 use ftui_widgets::paragraph::Paragraph;
-use ftui_widgets::Widget;
 
 // ANSI 16 color palette as PackedRgba constants
 const C_WHITE: PackedRgba = PackedRgba::rgb(255, 255, 255);

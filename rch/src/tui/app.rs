@@ -897,6 +897,15 @@ fn update_state_from_daemon(state: &mut TuiState, response: DaemonFullStatusResp
     state.clamp_selection();
 }
 
+#[cfg(unix)]
+struct ActiveLogStream {
+    build_id: String,
+    socket_path: PathBuf,
+    rx: mpsc::UnboundedReceiver<LogStreamUpdate>,
+    handle: tokio::task::JoinHandle<()>,
+    started_at: Instant,
+}
+
 /// Main application loop.
 #[cfg(unix)]
 async fn run_app(backend: &mut TtyBackend, state: &mut TuiState, config: &TuiConfig) -> Result<()> {
@@ -904,13 +913,7 @@ async fn run_app(backend: &mut TtyBackend, state: &mut TuiState, config: &TuiCon
     let refresh_interval = Duration::from_millis(config.refresh_interval_ms * 5); // Refresh every 5 ticks
     let mut pool = GraphemePool::new();
     let mut prev_buf: Option<Buffer> = None;
-    let mut active_log_stream: Option<(
-        String,
-        PathBuf,
-        mpsc::UnboundedReceiver<LogStreamUpdate>,
-        tokio::task::JoinHandle<()>,
-        Instant,
-    )> = None;
+    let mut active_log_stream: Option<ActiveLogStream> = None;
     const LOG_STREAM_RECONNECT_BACKOFF: Duration = Duration::from_secs(2);
 
     loop {
@@ -921,14 +924,14 @@ async fn run_app(backend: &mut TtyBackend, state: &mut TuiState, config: &TuiCon
         let desired_build_id = state.log_view.as_ref().map(|lv| lv.build_id.clone());
         let current_socket = state.daemon.socket_path.clone();
         match (&active_log_stream, desired_build_id) {
-            (Some((running_id, running_sock, _, handle, started_at)), Some(ref desired))
-                if running_id == desired
-                    && (!handle.is_finished()
-                        || (running_sock == &current_socket
-                            && started_at.elapsed() < LOG_STREAM_RECONNECT_BACKOFF)) => {}
+            (Some(stream), Some(ref desired))
+                if &stream.build_id == desired
+                    && (!stream.handle.is_finished()
+                        || (stream.socket_path == current_socket
+                            && stream.started_at.elapsed() < LOG_STREAM_RECONNECT_BACKOFF)) => {}
             (_, Some(desired)) => {
-                if let Some((_, _, _, handle, _)) = active_log_stream.take() {
-                    handle.abort();
+                if let Some(stream) = active_log_stream.take() {
+                    stream.handle.abort();
                 }
                 if !config.mock_data {
                     let (tx, rx) = mpsc::unbounded_channel();
@@ -937,21 +940,25 @@ async fn run_app(backend: &mut TtyBackend, state: &mut TuiState, config: &TuiCon
                     let handle = tokio::spawn(async move {
                         stream_build_events_from_socket(socket_path, build_id_clone, tx).await;
                     });
-                    active_log_stream = Some((desired, current_socket, rx, handle, Instant::now()));
+                    active_log_stream = Some(ActiveLogStream {
+                        build_id: desired,
+                        socket_path: current_socket,
+                        rx,
+                        handle,
+                        started_at: Instant::now(),
+                    });
                 }
             }
             (_, None) => {
-                if let Some((_, _, _, handle, _)) = active_log_stream.take() {
-                    handle.abort();
+                if let Some(stream) = active_log_stream.take() {
+                    stream.handle.abort();
                 }
             }
         }
 
         // Drain any live log lines or status updates received from daemon /events.
-        if let (Some((_, _, rx, _, _)), Some(log_view)) =
-            (&mut active_log_stream, &mut state.log_view)
-        {
-            while let Ok(update) = rx.try_recv() {
+        if let (Some(stream), Some(log_view)) = (&mut active_log_stream, &mut state.log_view) {
+            while let Ok(update) = stream.rx.try_recv() {
                 match update {
                     LogStreamUpdate::Line(line) => {
                         if let Some(sig) = canonical_heartbeat_signature(&line) {
@@ -1338,8 +1345,8 @@ async fn run_app(backend: &mut TtyBackend, state: &mut TuiState, config: &TuiCon
         }
 
         if state.should_quit {
-            if let Some((_, _, _, handle, _)) = active_log_stream.take() {
-                handle.abort();
+            if let Some(stream) = active_log_stream.take() {
+                stream.handle.abort();
             }
             break;
         }
