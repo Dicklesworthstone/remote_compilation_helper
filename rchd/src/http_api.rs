@@ -684,8 +684,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_metrics_endpoint() {
-        // Register metrics first
+        // Register metrics AND initialize the daemon's real tracing Prometheus collector
+        // (then touch CLI-only metrics on the handle) so `/metrics` would immediately fail
+        // if `tracing.rs` ever regressed from `register_daemon_metrics` to `register`.
         let _ = metrics::register_metrics();
+        let telemetry = metrics::tracing::prometheus_metrics_for_test();
+        telemetry.record_doctor_verdict("pass", "full");
+        telemetry.record_hook_invocation("pass_through");
+        telemetry.observe_request_duration("rchd_api", 0.01);
 
         let state = make_test_state();
         let router = create_router(state);
@@ -707,8 +713,13 @@ mod tests {
             .unwrap();
         let text = String::from_utf8(body.to_vec()).unwrap();
 
-        // Should contain Prometheus format markers and zero CLI-only doctor/hook families.
-        assert!(text.contains("# HELP") || text.is_empty());
+        // Should contain Prometheus format markers, live daemon request duration,
+        // and zero CLI-only doctor/hook families.
+        assert!(text.contains("# HELP"));
+        assert!(
+            text.contains("rch_request_duration_seconds"),
+            "/metrics must export rch_request_duration_seconds:\n{text}"
+        );
         assert!(
             !text.contains("rch_doctor_"),
             "/metrics must not emit CLI-only rch_doctor_* families:\n{text}"

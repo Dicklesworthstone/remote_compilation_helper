@@ -33,10 +33,10 @@ export PROJECT_ROOT
 LIB_PATH="$SCRIPT_DIR/lib/e2e_common.sh"
 LEGACY_SCRIPT="$SCRIPT_DIR/e2e_pipeline.sh"
 
-# Structured JSONL logging
+# Structured JSONL logging (initialized after any delegation `exec` so delegated
+# runs do not orphan an unclosed `e2e_test.jsonl` entry).
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/test_lib.sh"
-init_test_log "$(basename "${BASH_SOURCE[0]}" .sh)"
 
 fail_with_code() {
     local exit_code="$1"
@@ -78,6 +78,9 @@ legacy_args_detected() {
 }
 
 suite_only_args_detected() {
+    if [[ -n "${E2E_FILTER:-}" || -n "${E2E_JUNIT_FILE:-}" || -n "${E2E_LOG_DIR:-}" || -n "${E2E_PARALLELISM:-}" ]]; then
+        return 0
+    fi
     for arg in "$@"; do
         case "$arg" in
             --filter|--list|--junit|--log-dir|--parallel|--serial|--help|-h)
@@ -112,6 +115,8 @@ if mock_ssh_env_enabled && ! suite_only_args_detected "$@"; then
     fi
     exec "$LEGACY_SCRIPT" --mock "$@"
 fi
+
+init_test_log "$(basename "${BASH_SOURCE[0]}" .sh)"
 
 parse_args() {
     while [[ $# -gt 0 ]]; do

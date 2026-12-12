@@ -675,32 +675,53 @@ async fn test_worker_disk_space_check() {
         }
     };
 
-    // Get disk space info
-    let df_result = client.execute("df -h /tmp | tail -1").await;
-
-    if let Ok(result) = &df_result {
-        let parts: Vec<&str> = result.stdout.split_whitespace().collect();
-        if parts.len() >= 4 {
-            let available = parts.get(3).unwrap_or(&"unknown");
-            let use_percent = parts.get(4).unwrap_or(&"unknown");
-
-            logger.log_with_context(
-                LogLevel::Info,
-                LogSource::Custom("health".to_string()),
-                "Disk space info",
-                vec![
-                    ("phase".to_string(), "check_disk".to_string()),
-                    ("path".to_string(), "/tmp".to_string()),
-                    ("available".to_string(), available.to_string()),
-                    ("use_percent".to_string(), use_percent.to_string()),
-                ],
-            );
+    // Get disk space info using POSIX single-line format (-P) without a pipe masking df's exit code.
+    let df_result = client.execute("LC_ALL=C df -P -h /tmp").await;
+    let df_out = match df_result {
+        Ok(r) => r,
+        Err(e) => {
+            client.disconnect().await.ok();
+            panic!("Worker df -P -h /tmp command failed: {e}");
         }
+    };
+    if df_out.exit_code != 0 {
+        client.disconnect().await.ok();
+        panic!(
+            "Worker df -P -h /tmp should exit 0, got {} (stderr: {})",
+            df_out.exit_code, df_out.stderr
+        );
     }
+    let data_line = df_out
+        .stdout
+        .lines()
+        .rfind(|line| !line.trim().is_empty())
+        .unwrap_or("");
+    let parts: Vec<&str> = data_line.split_whitespace().collect();
+    if parts.len() < 5 {
+        client.disconnect().await.ok();
+        panic!(
+            "df -P -h /tmp output should have at least 5 POSIX fields, got: {:?}",
+            df_out.stdout
+        );
+    }
+    let available = parts[3];
+    let use_percent = parts[4];
 
-    // Check if /tmp is writable
+    logger.log_with_context(
+        LogLevel::Info,
+        LogSource::Custom("health".to_string()),
+        "Disk space info",
+        vec![
+            ("phase".to_string(), "check_disk".to_string()),
+            ("path".to_string(), "/tmp".to_string()),
+            ("available".to_string(), available.to_string()),
+            ("use_percent".to_string(), use_percent.to_string()),
+        ],
+    );
+
+    // Check if /tmp is writable using a unique PID-scoped temp file to avoid parallel races.
     let write_test = client
-        .execute("touch /tmp/rch_disk_test && rm /tmp/rch_disk_test && echo 'writable'")
+        .execute("f=\"/tmp/rch_disk_test_$$\" && touch \"$f\" && rm -f \"$f\" && echo 'writable'")
         .await;
     let is_writable = write_test
         .as_ref()
@@ -788,8 +809,8 @@ async fn test_worker_memory_check() {
         }
     };
 
-    // Capture memory, load average, and CPU count before disconnecting so cleanup always runs.
-    let mem_result = client.execute("free -h | grep Mem").await;
+    // Capture memory (with LC_ALL=C for locale-independent `Mem:` label), load average, and CPU count.
+    let mem_result = client.execute("LC_ALL=C free -m | grep '^Mem:'").await;
     let load_result = client.execute("cat /proc/loadavg").await;
     let cpu_result = client
         .execute("nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1")
@@ -821,12 +842,16 @@ async fn test_worker_memory_check() {
     let total = mem_parts[1];
     let used = mem_parts[2];
     let available = mem_parts.get(6).copied().unwrap_or(mem_parts[3]);
-    assert!(!total.is_empty(), "Memory total field should be non-empty");
-    assert!(!used.is_empty(), "Memory used field should be non-empty");
-    assert!(
-        !available.is_empty(),
-        "Memory available field should be non-empty"
-    );
+    let total_mb: u64 = total
+        .parse()
+        .unwrap_or_else(|e| panic!("Total memory `{total}` should parse as MiB integer: {e}"));
+    let _used_mb: u64 = used
+        .parse()
+        .unwrap_or_else(|e| panic!("Used memory `{used}` should parse as MiB integer: {e}"));
+    let _avail_mb: u64 = available.parse().unwrap_or_else(|e| {
+        panic!("Available memory `{available}` should parse as MiB integer: {e}")
+    });
+    assert!(total_mb > 0, "Worker total memory must be > 0 MiB");
 
     logger.log_with_context(
         LogLevel::Info,
@@ -1199,6 +1224,11 @@ async fn test_disconnect_reconnect() {
             ("phase".to_string(), "disconnect".to_string()),
             ("clean_disconnect".to_string(), disconnected.to_string()),
         ],
+    );
+    assert!(
+        disconnected,
+        "Clean disconnect before reconnect must succeed: {:?}",
+        disconnect_result.err()
     );
 
     // Phase 3: Reconnect

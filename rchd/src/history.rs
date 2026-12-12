@@ -328,6 +328,11 @@ pub struct ActiveBuildState {
     pub started_at: String,
     #[serde(skip, default = "Instant::now")]
     pub started_at_mono: Instant,
+    /// Persisted age exceeding host monotonic uptime when recovered after a
+    /// reboot or on a freshly booted host, so multi-week orphans never reset to
+    /// 0s of silence on restart (bd-0grcc).
+    #[serde(skip)]
+    pub recovered_started_age_floor: Duration,
     pub hook_pid: u32,
     #[serde(default)]
     pub hook_process_identity: Option<String>,
@@ -374,9 +379,13 @@ pub struct ActiveBuildState {
     pub last_heartbeat_at: String,
     #[serde(skip, default = "Instant::now")]
     pub last_heartbeat_mono: Instant,
+    #[serde(skip)]
+    pub recovered_heartbeat_age_floor: Duration,
     pub last_progress_at: String,
     #[serde(skip, default = "Instant::now")]
     pub last_progress_mono: Instant,
+    #[serde(skip)]
+    pub recovered_progress_age_floor: Duration,
     pub detector_hook_alive: bool,
     pub detector_heartbeat_stale: bool,
     pub detector_progress_stale: bool,
@@ -398,6 +407,37 @@ impl ActiveBuildState {
     pub fn remote_command_started(&self) -> bool {
         self.location == BuildLocation::Remote
             && !matches!(self.heartbeat_phase, BuildHeartbeatPhase::SyncUp)
+    }
+
+    /// Monotonic age since build start, preserving any persisted pre-boot age
+    /// recovered across a host reboot (bd-0grcc).
+    pub fn started_age_at(&self, now: Instant) -> Duration {
+        self.recovered_started_age_floor
+            .saturating_add(now.saturating_duration_since(self.started_at_mono))
+    }
+
+    /// Monotonic age since the last heartbeat, preserving pre-boot silence.
+    pub fn heartbeat_age_at(&self, now: Instant) -> Duration {
+        self.recovered_heartbeat_age_floor
+            .saturating_add(now.saturating_duration_since(self.last_heartbeat_mono))
+    }
+
+    /// Monotonic age since the last observed progress, preserving pre-boot age.
+    pub fn progress_age_at(&self, now: Instant) -> Duration {
+        self.recovered_progress_age_floor
+            .saturating_add(now.saturating_duration_since(self.last_progress_mono))
+    }
+
+    pub fn started_age(&self) -> Duration {
+        self.started_age_at(Instant::now())
+    }
+
+    pub fn heartbeat_age(&self) -> Duration {
+        self.heartbeat_age_at(Instant::now())
+    }
+
+    pub fn progress_age(&self) -> Duration {
+        self.progress_age_at(Instant::now())
     }
 }
 
@@ -734,6 +774,7 @@ impl BuildHistory {
             started_at: started_at.clone(),
             hook_process_identity: process_identity(hook_pid),
             started_at_mono,
+            recovered_started_age_floor: Duration::ZERO,
             hook_pid,
             local_wrapper_id,
             remote_pgid_file: None,
@@ -754,8 +795,10 @@ impl BuildHistory {
             heartbeat_count: 0,
             last_heartbeat_at: started_at.clone(),
             last_heartbeat_mono: started_at_mono,
+            recovered_heartbeat_age_floor: Duration::ZERO,
             last_progress_at: started_at,
             last_progress_mono: started_at_mono,
+            recovered_progress_age_floor: Duration::ZERO,
             detector_hook_alive: true,
             detector_heartbeat_stale: false,
             detector_progress_stale: false,
@@ -925,6 +968,7 @@ impl BuildHistory {
             source_topology_mismatch: None,
             hook_process_identity: process_identity(hook_pid),
             started_at_mono,
+            recovered_started_age_floor: Duration::ZERO,
             hook_pid,
             local_wrapper_id,
             remote_pgid_file: None,
@@ -945,8 +989,10 @@ impl BuildHistory {
             heartbeat_count: 0,
             last_heartbeat_at: started_at.clone(),
             last_heartbeat_mono: started_at_mono,
+            recovered_heartbeat_age_floor: Duration::ZERO,
             last_progress_at: started_at,
             last_progress_mono: started_at_mono,
+            recovered_progress_age_floor: Duration::ZERO,
             detector_hook_alive: true,
             detector_heartbeat_stale: false,
             detector_progress_stale: false,
@@ -1671,6 +1717,7 @@ impl BuildHistory {
         state.heartbeat_count = state.heartbeat_count.saturating_add(1);
         state.last_heartbeat_at = now_rfc3339.clone();
         state.last_heartbeat_mono = now;
+        state.recovered_heartbeat_age_floor = Duration::ZERO;
 
         // Progress evidence can come from phase transitions, increasing counters,
         // percent improvements, or detail updates.
@@ -1686,6 +1733,7 @@ impl BuildHistory {
         if counter_progressed || percent_progressed || detail_changed || phase_changed {
             state.last_progress_at = now_rfc3339;
             state.last_progress_mono = now;
+            state.recovered_progress_age_floor = Duration::ZERO;
         }
 
         let updated = state.clone();
@@ -3027,19 +3075,46 @@ impl BuildHistory {
                             "invalid or duplicate active ownership",
                         ));
                     }
-                    for (wall, mono) in [
-                        (&state.started_at, &mut state.started_at_mono),
-                        (&state.last_heartbeat_at, &mut state.last_heartbeat_mono),
-                        (&state.last_progress_at, &mut state.last_progress_mono),
+                    let now_mono = Instant::now();
+                    let now_utc = Utc::now();
+                    for (wall, mono, floor) in [
+                        (
+                            &state.started_at,
+                            &mut state.started_at_mono,
+                            &mut state.recovered_started_age_floor,
+                        ),
+                        (
+                            &state.last_heartbeat_at,
+                            &mut state.last_heartbeat_mono,
+                            &mut state.recovered_heartbeat_age_floor,
+                        ),
+                        (
+                            &state.last_progress_at,
+                            &mut state.last_progress_mono,
+                            &mut state.recovered_progress_age_floor,
+                        ),
                     ] {
                         let timestamp = DateTime::parse_from_rfc3339(wall).map_err(|error| {
                             std::io::Error::new(std::io::ErrorKind::InvalidData, error)
                         })?;
-                        let age = Utc::now()
+                        let age = now_utc
                             .signed_duration_since(timestamp)
                             .to_std()
                             .unwrap_or_default();
-                        *mono = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
+                        match now_mono.checked_sub(age) {
+                            Some(past) => {
+                                *mono = past;
+                                *floor = Duration::ZERO;
+                            }
+                            None => {
+                                // Persisted timestamp predates this host boot:
+                                // anchor monotonic progression at recovery time
+                                // while preserving the observed pre-boot age
+                                // instead of resetting a multi-week ghost to 0s.
+                                *mono = now_mono;
+                                *floor = age;
+                            }
+                        }
                     }
                     state.recovered = true;
                     max_id = max_id.max(state.id);
@@ -3635,8 +3710,7 @@ impl BuildHistory {
             worker_id: Some(state.worker_id.clone()),
             command: state.command.clone(),
             exit_code,
-            duration_ms: duration_ms
-                .unwrap_or_else(|| state.started_at_mono.elapsed().as_millis() as u64),
+            duration_ms: duration_ms.unwrap_or_else(|| state.started_age().as_millis() as u64),
             location: state.location,
             bytes_transferred,
             timing,

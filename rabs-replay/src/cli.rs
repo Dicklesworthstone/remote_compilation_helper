@@ -1067,6 +1067,7 @@ fn collect_descendant_pids(root_pid: u32) -> Vec<u32> {
     let mut queue = vec![root_pid];
     let mut result = Vec::new();
     let mut proc_children_supported = false;
+    let mut saw_root_task_dir = false;
 
     while let Some(pid) = queue.pop() {
         if !visited.insert(pid) || result.len() >= MAX_TREE_PIDS {
@@ -1077,6 +1078,9 @@ fn collect_descendant_pids(root_pid: u32) -> Vec<u32> {
         let Ok(tasks) = fs::read_dir(&task_dir) else {
             continue;
         };
+        if pid == root_pid {
+            saw_root_task_dir = true;
+        }
         for task in tasks.flatten() {
             let children_path = task.path().join("children");
             if let Ok(text) = fs::read_to_string(&children_path) {
@@ -1092,7 +1096,10 @@ fn collect_descendant_pids(root_pid: u32) -> Vec<u32> {
         }
     }
 
-    if !proc_children_supported && result.len() == 1 {
+    // Only scan `/proc/*/status` when `/proc/{root_pid}/task` was live yet
+    // lacked `children` (kernel without CONFIG_PROC_CHILDREN). An exited child
+    // (`!saw_root_task_dir`) must never trigger a full host `/proc` scan.
+    if saw_root_task_dir && !proc_children_supported && result.len() == 1 {
         // Fallback when kernel lacks CONFIG_PROC_CHILDREN: build PPid adjacency from /proc.
         let mut by_ppid: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
         if let Ok(proc_entries) = fs::read_dir("/proc") {
@@ -1545,7 +1552,7 @@ fn run_one_arm(
             let stop_cv_ref = &stop_cv;
             let preexisting_ref = &preexisting_rmeta;
             let watcher_handle = scope.spawn(move || {
-                let mut peak_rss = read_process_tree_rss_kib(child_pid);
+                let mut peak_rss: Option<u64> = None;
                 let mut first_meta_ms: Option<u64> = None;
                 let mut daemon_sample = initial_daemon_status;
                 let mut ticks = 0_u64;
@@ -2517,8 +2524,12 @@ mod tests {
     #[test]
     fn diagnostic_detector_and_tool_label_ignore_noise() {
         assert!(!line_looks_like_diagnostic("   Compiling thiserror v2.0.0"));
-        assert!(!line_looks_like_diagnostic("    Finished `dev` profile [unoptimized]"));
-        assert!(!line_looks_like_diagnostic("test errors::parse_error ... ok"));
+        assert!(!line_looks_like_diagnostic(
+            "    Finished `dev` profile [unoptimized]"
+        ));
+        assert!(!line_looks_like_diagnostic(
+            "test errors::parse_error ... ok"
+        ));
         assert!(!line_looks_like_diagnostic(
             r#"{"reason":"compiler-artifact","package_id":"thiserror 2.0.0"}"#
         ));
@@ -2605,7 +2616,8 @@ mod tests {
             writer.flush().unwrap();
         });
 
-        let sample = probe_daemon_status(&sock_path).expect("rabsd newline protocol probe succeeds");
+        let sample =
+            probe_daemon_status(&sock_path).expect("rabsd newline protocol probe succeeds");
         server.join().unwrap();
         assert!(sample.available);
         assert_eq!(sample.open_flights, 3);

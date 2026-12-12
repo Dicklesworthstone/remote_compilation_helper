@@ -36,47 +36,79 @@ fn project_root() -> PathBuf {
         .unwrap_or_else(|| manifest_dir.clone())
 }
 
-/// Get the path to the rch binary
-fn rch_binary_path() -> PathBuf {
-    if let Some(bin) = option_env!("CARGO_BIN_EXE_rch") {
+/// Resolve a sibling binary (`rch` or `rchd`) matching the active test executable's
+/// Cargo profile/target-dir (`debug`, `release`, or custom `--profile` / `--target-dir`).
+fn sibling_binary_path(name: &str, cargo_bin_exe: Option<&str>) -> PathBuf {
+    if let Some(bin) = cargo_bin_exe {
         let path = PathBuf::from(bin);
         if path.exists() {
             return path;
         }
     }
-    // Respect CARGO_TARGET_DIR if set, otherwise use default target/debug
+    let bin_name = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(profile_dir) = exe
+            .ancestors()
+            .skip(1)
+            .take(5)
+            .find(|dir| {
+                matches!(
+                    dir.file_name().and_then(|n| n.to_str()),
+                    Some("deps" | "build")
+                )
+            })
+            .and_then(std::path::Path::parent)
+    {
+        let candidate = profile_dir.join(&bin_name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
     let target_dir = if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
         PathBuf::from(target_dir)
     } else {
         project_root().join("target")
     };
-    target_dir.join("debug").join("rch")
+    target_dir.join("debug").join(bin_name)
+}
+
+/// Get the path to the rch binary
+fn rch_binary_path() -> PathBuf {
+    sibling_binary_path("rch", option_env!("CARGO_BIN_EXE_rch"))
 }
 
 /// Get the path to the rchd binary
 fn rchd_binary_path() -> PathBuf {
-    // Respect CARGO_TARGET_DIR if set, otherwise use default target/debug
-    let target_dir = if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
-        PathBuf::from(target_dir)
-    } else {
-        project_root().join("target")
-    };
-    target_dir.join("debug").join("rchd")
+    sibling_binary_path("rchd", option_env!("CARGO_BIN_EXE_rchd"))
 }
 
 /// Invoke the real `rch` binary in Claude Code PreToolUse hook mode with JSON on stdin,
-/// pointing at `socket_path` with daemon auto-start disabled so fail-open behavior is exercised.
+/// pointing at `socket_path` with daemon auto-start disabled and full config/state/cache
+/// isolation so operator config or macOS ProjectDirs can never leak into the test.
 fn run_rch_hook(
     socket_path: &std::path::Path,
-    config_home: &std::path::Path,
+    isolated_root: &std::path::Path,
     stdin_payload: &str,
 ) -> std::io::Result<std::process::Output> {
+    let config_dir = isolated_root.join("rch");
+    let state_dir = isolated_root.join("state");
+    let cache_dir = isolated_root.join("cache");
+    std::fs::create_dir_all(&config_dir)?;
+    std::fs::create_dir_all(&state_dir)?;
+    std::fs::create_dir_all(&cache_dir)?;
+
     let mut child = Command::new(rch_binary_path())
+        .current_dir(isolated_root)
         .env("RCH_SOCKET_PATH", socket_path)
         .env("RCH_NO_SELF_HEALING", "1")
         .env("RCH_HOOK_STARTS_DAEMON", "0")
         .env("RCH_REQUIRE_REMOTE", "0")
-        .env("XDG_CONFIG_HOME", config_home)
+        .env("RCH_DISABLE_CONFIG_CACHE", "1")
+        .env("RCH_CONFIG_DIR", &config_dir)
+        .env("XDG_CONFIG_HOME", isolated_root)
+        .env("XDG_STATE_HOME", &state_dir)
+        .env("RCH_STATE_HOME", &state_dir)
+        .env("XDG_CACHE_HOME", &cache_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -188,7 +220,7 @@ fn test_failopen_daemon_not_running() -> HarnessResult<()> {
         .build()?;
 
     // Create a socket path that doesn't exist (no daemon started)
-    let socket_path = harness.test_dir().join("nonexistent.sock");
+    let socket_path = harness.socket_path("nonexistent.sock");
 
     logger.log_with_context(
         LogLevel::Info,
@@ -406,7 +438,7 @@ total_slots = 4
     harness.create_workers_config(workers_config)?;
 
     // Create socket path
-    let socket_path = harness.test_dir().join("rchd.sock");
+    let socket_path = harness.socket_path("rchd.sock");
     let socket_arg = socket_path.to_string_lossy().to_string();
 
     // Start the daemon
@@ -530,7 +562,7 @@ total_slots = 8
     harness.create_workers_config(workers_config)?;
 
     // Create socket path
-    let socket_path = harness.test_dir().join("rchd.sock");
+    let socket_path = harness.socket_path("rchd.sock");
     let socket_arg = socket_path.to_string_lossy().to_string();
 
     // Start the daemon
@@ -633,7 +665,7 @@ fn test_failopen_no_workers_configured() -> HarnessResult<()> {
     harness.create_workers_config(workers_config)?;
 
     // Create socket path
-    let socket_path = harness.test_dir().join("rchd.sock");
+    let socket_path = harness.socket_path("rchd.sock");
     let socket_arg = socket_path.to_string_lossy().to_string();
 
     // Start the daemon with empty config
@@ -734,7 +766,7 @@ total_slots = 1
     harness.create_workers_config(workers_config)?;
 
     // Create socket path
-    let socket_path = harness.test_dir().join("rchd.sock");
+    let socket_path = harness.socket_path("rchd.sock");
     let socket_arg = socket_path.to_string_lossy().to_string();
 
     // Start the daemon
@@ -824,7 +856,7 @@ total_slots = 4
     harness.create_workers_config(workers_config)?;
 
     // Create socket path
-    let socket_path = harness.test_dir().join("rchd.sock");
+    let socket_path = harness.socket_path("rchd.sock");
     let socket_arg = socket_path.to_string_lossy().to_string();
 
     // Start the daemon
@@ -907,7 +939,7 @@ total_slots = 8
     harness.create_workers_config(workers_config)?;
 
     // Create socket path
-    let socket_path = harness.test_dir().join("rchd.sock");
+    let socket_path = harness.socket_path("rchd.sock");
     let socket_arg = socket_path.to_string_lossy().to_string();
 
     // Start the daemon
@@ -994,7 +1026,7 @@ fn test_failopen_hook_graceful_degradation() -> HarnessResult<()> {
     // 1. Compilation command when daemon socket does not exist -> fail-open allow (exit 0)
     // 2. Non-compilation command -> immediate empty passthrough (exit 0)
     // 3. Malformed JSON on stdin -> fail-open allow (exit 0, never crash or deny)
-    let socket_path = harness.test_dir().join("missing_degradation.sock");
+    let socket_path = harness.socket_path("missing_degradation.sock");
     let isolated_config_home = harness.test_dir().join("isolated_xdg_config");
     std::fs::create_dir_all(&isolated_config_home).expect("create isolated XDG_CONFIG_HOME");
 
@@ -1092,7 +1124,7 @@ total_slots = 4
     harness.create_workers_config(workers_config)?;
 
     // Create socket path
-    let socket_path = harness.test_dir().join("rchd.sock");
+    let socket_path = harness.socket_path("rchd.sock");
     let socket_arg = socket_path.to_string_lossy().to_string();
 
     // Phase 1: Start daemon

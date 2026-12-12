@@ -25,25 +25,22 @@
 use rch_common::e2e::{LogLevel, LogSource, TestLoggerBuilder, TestWorkersConfig};
 use rch_common::ssh::{KnownHostsPolicy, SshClient, SshOptions};
 use rch_common::types::WorkerConfig;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// Project root for fixtures
-const FIXTURES_DIR: &str = "tests/true_e2e/fixtures";
-
-/// Get the hello_world fixture directory
-fn hello_world_fixture_dir() -> PathBuf {
-    PathBuf::from(FIXTURES_DIR).join("hello_world")
+/// Get an isolated per-test copy of the hello_world fixture directory
+fn hello_world_fixture_dir() -> crate::IsolatedFixture {
+    crate::isolated_fixture("hello_world")
 }
 
-/// Get the rust_workspace fixture directory
-fn rust_workspace_fixture_dir() -> PathBuf {
-    PathBuf::from(FIXTURES_DIR).join("rust_workspace")
+/// Get an isolated per-test copy of the rust_workspace fixture directory
+fn rust_workspace_fixture_dir() -> crate::IsolatedFixture {
+    crate::isolated_fixture("rust_workspace")
 }
 
-/// Get the with_build_rs fixture directory.
-fn with_build_rs_fixture_dir() -> PathBuf {
-    PathBuf::from(FIXTURES_DIR).join("with_build_rs")
+/// Get an isolated per-test copy of the with_build_rs fixture directory.
+fn with_build_rs_fixture_dir() -> crate::IsolatedFixture {
+    crate::isolated_fixture("with_build_rs")
 }
 
 /// Skip the test if no real workers are available.
@@ -1426,8 +1423,8 @@ async fn test_cargo_build_cleanup() {
 // =============================================================================
 
 /// Get the feature_flags fixture directory
-fn feature_flags_fixture_dir() -> PathBuf {
-    PathBuf::from(FIXTURES_DIR).join("feature_flags")
+fn feature_flags_fixture_dir() -> crate::IsolatedFixture {
+    crate::isolated_fixture("feature_flags")
 }
 
 /// Test 8: Feature flags build

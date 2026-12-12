@@ -78,3 +78,74 @@ pub use output::{
     NormalizationTransform, OutputComparison, OutputNormalizer,
 };
 pub use rch_common::e2e::{ENV_REQUIRE_WORKERS, load_workers_or_skip, should_require_workers};
+
+/// Resolve the workspace's `tests/true_e2e/fixtures` directory regardless of
+/// whether Cargo runs `true_e2e` with `cwd = rch/` (`CARGO_MANIFEST_DIR`) or
+/// workspace root.
+pub fn fixtures_dir() -> std::path::PathBuf {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    if let Some(workspace_root) = manifest_dir.parent() {
+        let candidate = workspace_root.join("tests/true_e2e/fixtures");
+        if candidate.is_dir() {
+            return candidate;
+        }
+    }
+    manifest_dir.join("tests/true_e2e/fixtures")
+}
+
+/// Per-test isolated copy of a workspace fixture (excluding any local `target/`
+/// directory) so parallel `true_e2e` tests never collide on `fixtures/*/target`.
+pub struct IsolatedFixture {
+    dir: tempfile::TempDir,
+}
+
+impl std::ops::Deref for IsolatedFixture {
+    type Target = std::path::Path;
+
+    fn deref(&self) -> &Self::Target {
+        self.dir.path()
+    }
+}
+
+impl AsRef<std::path::Path> for IsolatedFixture {
+    fn as_ref(&self) -> &std::path::Path {
+        self.dir.path()
+    }
+}
+
+fn copy_fixture_tree_skip_target(
+    src: &std::path::Path,
+    dst: &std::path::Path,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == std::ffi::OsStr::new("target") || name == std::ffi::OsStr::new("build") {
+            continue;
+        }
+        let src_path = entry.path();
+        let dst_path = dst.join(&name);
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            copy_fixture_tree_skip_target(&src_path, &dst_path)?;
+        } else if file_type.is_file() {
+            std::fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Copy `tests/true_e2e/fixtures/<name>` into a fresh temporary directory.
+pub fn isolated_fixture(name: &str) -> IsolatedFixture {
+    let src = fixtures_dir().join(name);
+    assert!(
+        src.is_dir(),
+        "true_e2e fixture directory does not exist: {}",
+        src.display()
+    );
+    let dir = tempfile::tempdir().expect("create isolated fixture tempdir");
+    copy_fixture_tree_skip_target(&src, dir.path())
+        .unwrap_or_else(|e| panic!("failed to copy fixture {} into tempdir: {e}", src.display()));
+    IsolatedFixture { dir }
+}

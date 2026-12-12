@@ -2085,7 +2085,11 @@ async fn execute_remote_compilation_inner(
         && reporter.visibility != OutputVisibility::None
         && !worker_is_windows
         && !reporter.cargo_json_stdout;
+    // Windows workers run commands directly without POSIX process groups or a
+    // `.pgid` file (`TransferPipeline::execute_remote_command`). Never report a
+    // phantom record path that no Windows worker will ever create (bd-0grcc).
     let remote_pgid_file = build_id
+        .filter(|_| !worker_is_windows)
         .map(|id| TransferPipeline::remote_pgid_file_path_for_root(&remote_invocation_root, id));
     if let Some(loop_ref) = heartbeat_loop.as_ref() {
         loop_ref.set_remote_pgid_file(remote_pgid_file);

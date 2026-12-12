@@ -476,18 +476,9 @@ fn build_stuck_evidence(build: &crate::history::ActiveBuildState, now: Instant) 
     // retains the build under the existing live-hook observation thresholds.
     let hook_alive = build.hook_pid == 0
         || owner_presence(build.hook_pid, expected.as_ref()) != OwnerPresence::Absent;
-    let heartbeat_age_secs = now
-        .checked_duration_since(build.last_heartbeat_mono)
-        .unwrap_or_default()
-        .as_secs();
-    let progress_age_secs = now
-        .checked_duration_since(build.last_progress_mono)
-        .unwrap_or_default()
-        .as_secs();
-    let build_age_secs = now
-        .checked_duration_since(build.started_at_mono)
-        .unwrap_or_default()
-        .as_secs();
+    let heartbeat_age_secs = build.heartbeat_age_at(now).as_secs();
+    let progress_age_secs = build.progress_age_at(now).as_secs();
+    let build_age_secs = build.started_age_at(now).as_secs();
     let slots_owned = build.slots;
     let has_worker_binding = !build.worker_id.is_empty();
     score_stuck_evidence_with(

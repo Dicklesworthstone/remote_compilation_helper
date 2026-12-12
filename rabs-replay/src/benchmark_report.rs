@@ -348,13 +348,15 @@ impl BenchmarkReport {
     /// (up to 4 core session groups + up to 8 instrumented stage/resource groups).
     #[must_use]
     pub const fn instrumented_group_count(&self) -> usize {
-        let mut count = if self.baseline_latency.is_some() { 1 } else { 0 }
-            + if self.candidate_latency.is_some() {
-                1
-            } else {
-                0
-            }
-            + if self.divergence.rows > 0 { 2 } else { 0 };
+        let mut count = if self.baseline_latency.is_some() {
+            1
+        } else {
+            0
+        } + if self.candidate_latency.is_some() {
+            1
+        } else {
+            0
+        } + if self.divergence.rows > 0 { 2 } else { 0 };
         if matches!(self.first_diagnostic_latency, MetricGroup::Measured(_)) {
             count += 1;
         }

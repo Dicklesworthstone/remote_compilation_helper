@@ -7,10 +7,35 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::OnceLock;
 
 use sha2::{Digest as _, Sha256};
+
+/// RAII child-process guard so assertion panics never leak background transaction processes.
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn wait_with_output(mut self) -> std::io::Result<Output> {
+        self.0
+            .take()
+            .expect("child already reaped")
+            .wait_with_output()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
 
 fn worker_binary() -> PathBuf {
     static WORKER: OnceLock<PathBuf> = OnceLock::new();
@@ -18,7 +43,7 @@ fn worker_binary() -> PathBuf {
         .get_or_init(|| {
             if std::env::var_os("RCH_WKR_BIN").is_none() {
                 let exe = std::env::current_exe().expect("locate current test executable");
-                if let Some(profile) = exe
+                if let Some(profile_dir) = exe
                     .ancestors()
                     .skip(1)
                     .take(5)
@@ -30,16 +55,43 @@ fn worker_binary() -> PathBuf {
                     })
                     .and_then(Path::parent)
                 {
-                    let expected = profile.join(format!("rch-wkr{}", std::env::consts::EXE_SUFFIX));
+                    let expected =
+                        profile_dir.join(format!("rch-wkr{}", std::env::consts::EXE_SUFFIX));
                     if !expected.is_file() {
                         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
                             .parent()
                             .expect("workspace root");
-                        let status = Command::new("cargo")
-                            .args(["build", "--locked", "-p", "rch-wkr", "--bin", "rch-wkr"])
-                            .current_dir(root)
-                            .status()
-                            .expect("build rch-wkr for inventory tests");
+                        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+                        let mut cmd = Command::new(cargo);
+                        cmd.args(["build", "--locked", "-p", "rch-wkr", "--bin", "rch-wkr"])
+                            .current_dir(root);
+                        if let Some(profile_name) = profile_dir.file_name().and_then(|n| n.to_str())
+                        {
+                            match profile_name {
+                                "debug" => {}
+                                "release" => {
+                                    cmd.arg("--release");
+                                }
+                                other => {
+                                    cmd.args(["--profile", other]);
+                                }
+                            }
+                        }
+                        if let Some(parent) = profile_dir.parent() {
+                            if parent.join("CACHEDIR.TAG").is_file() {
+                                cmd.arg("--target-dir").arg(parent);
+                            } else if let Some(grandparent) = parent.parent()
+                                && grandparent.join("CACHEDIR.TAG").is_file()
+                                && let Some(triple) = parent.file_name().and_then(|n| n.to_str())
+                            {
+                                cmd.arg("--target-dir")
+                                    .arg(grandparent)
+                                    .args(["--target", triple]);
+                            } else {
+                                cmd.arg("--target-dir").arg(parent);
+                            }
+                        }
+                        let status = cmd.status().expect("build rch-wkr for inventory tests");
                         assert!(status.success(), "cargo build -p rch-wkr failed: {status}");
                     }
                 }
@@ -704,9 +756,9 @@ fn concurrent_overlapping_transactions_have_one_grant() {
             );
         }
         let roots = vec![f.p("wanted")];
-        let children: Vec<_> = ["aa", "bb", "cc", "dd"]
+        let children: Vec<ChildGuard> = ["aa", "bb", "cc", "dd"]
             .into_iter()
-            .map(|token| f.spawn_transact(token, &roots, "try-acquire", &[]))
+            .map(|token| ChildGuard::new(f.spawn_transact(token, &roots, "try-acquire", &[])))
             .collect();
         let mut codes: Vec<i32> = children
             .into_iter()

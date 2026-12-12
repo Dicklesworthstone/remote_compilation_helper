@@ -38,42 +38,39 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tempfile::TempDir;
 
-/// Project root for fixtures
-const FIXTURES_DIR: &str = "tests/true_e2e/fixtures";
-
-/// Get the hello_world fixture directory (valid Rust project)
-fn hello_world_fixture_dir() -> PathBuf {
-    PathBuf::from(FIXTURES_DIR).join("hello_world")
+/// Get an isolated per-test copy of the hello_world fixture directory (valid Rust project)
+fn hello_world_fixture_dir() -> crate::IsolatedFixture {
+    crate::isolated_fixture("hello_world")
 }
 
-/// Get the broken_project fixture directory (Rust compilation errors)
-fn broken_project_fixture_dir() -> PathBuf {
-    PathBuf::from(FIXTURES_DIR).join("broken_project")
+/// Get an isolated per-test copy of the broken_project fixture directory (Rust compilation errors)
+fn broken_project_fixture_dir() -> crate::IsolatedFixture {
+    crate::isolated_fixture("broken_project")
 }
 
-/// Get the failing_tests fixture directory (Rust test failures)
-fn failing_tests_fixture_dir() -> PathBuf {
-    PathBuf::from(FIXTURES_DIR).join("failing_tests")
+/// Get an isolated per-test copy of the failing_tests fixture directory (Rust test failures)
+fn failing_tests_fixture_dir() -> crate::IsolatedFixture {
+    crate::isolated_fixture("failing_tests")
 }
 
-/// Get the hello_c fixture directory (valid C project)
-fn hello_c_fixture_dir() -> PathBuf {
-    PathBuf::from(FIXTURES_DIR).join("hello_c")
+/// Get an isolated per-test copy of the hello_c fixture directory (valid C project)
+fn hello_c_fixture_dir() -> crate::IsolatedFixture {
+    crate::isolated_fixture("hello_c")
 }
 
-/// Get the broken_c fixture directory (C compilation errors)
-fn broken_c_fixture_dir() -> PathBuf {
-    PathBuf::from(FIXTURES_DIR).join("broken_c")
+/// Get an isolated per-test copy of the broken_c fixture directory (C compilation errors)
+fn broken_c_fixture_dir() -> crate::IsolatedFixture {
+    crate::isolated_fixture("broken_c")
 }
 
-/// Get the broken_make fixture directory (Makefile errors)
-fn broken_make_fixture_dir() -> PathBuf {
-    PathBuf::from(FIXTURES_DIR).join("broken_make")
+/// Get an isolated per-test copy of the broken_make fixture directory (Makefile errors)
+fn broken_make_fixture_dir() -> crate::IsolatedFixture {
+    crate::isolated_fixture("broken_make")
 }
 
 /// Get the broken_rustc fixture directory (direct rustc files)
 fn broken_rustc_fixture_dir() -> PathBuf {
-    PathBuf::from(FIXTURES_DIR).join("broken_rustc")
+    crate::fixtures_dir().join("broken_rustc")
 }
 
 /// Skip the test if no real workers are available.
@@ -423,11 +420,8 @@ async fn test_exit_code_cargo_build_success() {
         panic!("Failed to sync fixture to remote: {e}");
     }
 
-    // Phase: Remote execution
-    let build_cmd = format!(
-        "cd {} && cargo build 2>&1; echo \"EXIT_CODE:$?\"",
-        remote_path
-    );
+    // Phase: Remote execution (do not append `; echo ...`, which would mask cargo's exit status)
+    let build_cmd = format!("cd {} && cargo build 2>&1", remote_path);
     let remote_result = client.execute(&build_cmd).await;
 
     let remote_exit_code = match &remote_result {

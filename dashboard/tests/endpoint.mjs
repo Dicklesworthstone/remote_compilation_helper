@@ -17,122 +17,151 @@ import { snapshotPlaintext } from "../tools/scaling.mjs";
 import { encrypt } from "../tools/snapshot.mjs";
 
 const tmpRoots = [];
-const cleanUpTmp = async () => {
+const activeServers = [];
+const cleanUpAll = async () => {
+  for (const s of activeServers) {
+    try {
+      s.close();
+    } catch {}
+  }
   for (const dir of tmpRoots) {
     await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 };
 
-// Always verify the clean-checkout empty-snapshot bundle contract: `?view=help`
-// still answers 200 without a key, while an authenticated bundled lookup returns
-// `500 no snapshot bundled with this deployment` instead of crashing at import.
-{
-  const emptyDir = await mkdtemp(join(tmpdir(), "rch-endpoint-empty-"));
-  tmpRoots.push(emptyDir);
-  const emptyBundle = join(emptyDir, "index.mjs");
-  await build({
-    entryPoints: ["api/fleet.mjs"],
-    outfile: emptyBundle,
-    bundle: true,
-    format: "esm",
-    platform: "node",
-    target: "node20",
-    logLevel: "silent",
-    loader: { ".json": "json" },
-    plugins: [
-      {
-        name: "empty-envelope",
-        setup(b) {
-          b.onResolve({ filter: /public\/data\/fleet\.enc\.json$/ }, () => ({
-            path: "virtual:empty-fleet-envelope",
-            namespace: "rch-empty-envelope",
-          }));
-          b.onLoad({ filter: /.*/, namespace: "rch-empty-envelope" }, () => ({
-            contents: "{}",
-            loader: "json",
-          }));
-        },
-      },
-    ],
-  });
-  const savedLiveUrl = process.env.RCH_DASH_DATA_URL;
-  delete process.env.RCH_DASH_DATA_URL;
-  const { default: emptyHandler } = await import(pathToFileURL(emptyBundle).href);
-  const emptySrv = http.createServer((req, res) => emptyHandler(req, res));
-  await new Promise((r) => emptySrv.listen(0, "127.0.0.1", r));
-  const emptyPort = emptySrv.address().port;
-  const emptyHelp = await fetch(`http://127.0.0.1:${emptyPort}/api/fleet?view=help&format=json`);
-  const emptyAuthed = await fetch(`http://127.0.0.1:${emptyPort}/api/fleet`, {
-    headers: { authorization: "Bearer any-key" },
-  });
-  const emptyAuthedBody = await emptyAuthed.text();
-  emptySrv.close();
-  if (savedLiveUrl !== undefined) process.env.RCH_DASH_DATA_URL = savedLiveUrl;
-  if (emptyHelp.status !== 200 || emptyAuthed.status !== 500 || !/no snapshot bundled/.test(emptyAuthedBody)) {
-    console.error(
-      `  FAIL  empty-snapshot clean-checkout bundle contract (help=${emptyHelp.status}, authed=${emptyAuthed.status} ${emptyAuthedBody.trim()})`,
-    );
-    await cleanUpTmp();
-    process.exit(1);
-  }
-  console.log("  PASS  clean-checkout empty-snapshot bundle answers 200 on help and 500 when no snapshot is bundled");
-}
+const listenEphemeral = async (server) => {
+  activeServers.push(server);
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  return server.address().port;
+};
 
-const defaultSnapshotPath = resolve("public/data/fleet.enc.json");
-const usingOperatorSnapshot = Boolean(process.env.RCH_DASH_PASSPHRASE) && existsSync(defaultSnapshotPath);
-
-let PW = process.env.RCH_DASH_PASSPHRASE;
-let activeBundlePath = resolve(process.env.API_BUNDLE ?? ".vercel-fn/index.mjs");
-let activeEnvelopePath = defaultSnapshotPath;
-
-if (!usingOperatorSnapshot) {
-  // Clean-checkout / secret-free mode: synthesize a realistic encrypted fixture
-  // using the real scaling + gzip + AES-256-GCM pipeline so every positive,
-  // KDF-cache, live-blob, fallback, and version-skew test executes for real.
-  PW = "synthetic-clean-checkout-test-passphrase-256bit";
-  const synthDir = await mkdtemp(join(tmpdir(), "rch-endpoint-synth-"));
-  tmpRoots.push(synthDir);
-  const json = snapshotPlaintext(10);
-  const synthEnvelope = await encrypt(json, PW);
-  activeEnvelopePath = join(synthDir, "fleet.enc.json");
-  await writeFile(activeEnvelopePath, JSON.stringify(synthEnvelope));
-  activeBundlePath = join(synthDir, "index.mjs");
-  await build({
-    entryPoints: ["api/fleet.mjs"],
-    outfile: activeBundlePath,
-    bundle: true,
-    format: "esm",
-    platform: "node",
-    target: "node20",
-    logLevel: "silent",
-    loader: { ".json": "json" },
-    plugins: [
-      {
-        name: "synthetic-envelope",
-        setup(b) {
-          b.onResolve({ filter: /public\/data\/fleet\.enc\.json$/ }, () => ({
-            path: activeEnvelopePath,
-          }));
-        },
-      },
-    ],
-  });
-  console.log("  INFO  running full endpoint suite against synthetic encrypted fixture (no production secrets required)");
-}
-
-const { default: handler } = await import(pathToFileURL(activeBundlePath).href);
-
-const srv = http.createServer((req, res) => handler(req, res));
-await new Promise((r) => srv.listen(0, "127.0.0.1", r));
-const PORT = srv.address().port;
-
-const call = async (path, headers = {}) => {
-  const r = await fetch(`http://127.0.0.1:${PORT}${path}`, { headers });
-  return { status: r.status, ct: r.headers.get("content-type") ?? "", body: await r.text() };
+const findUnusedPort = async () => {
+  const probe = http.createServer();
+  await new Promise((r) => probe.listen(0, "127.0.0.1", r));
+  const port = probe.address().port;
+  await new Promise((r) => probe.close(r));
+  return port;
 };
 
 let fails = 0;
-const chk = (name, ok, note = "") => {
+try {
+  const defaultSnapshotPath = resolve(
+    process.env.RCH_DASH_BUNDLED_SNAPSHOT?.trim() || "public/data/fleet.enc.json",
+  );
+  const builtBundlePath = resolve(process.env.API_BUNDLE?.trim() || ".vercel-fn/index.mjs");
+  const hasRealSnapshot = existsSync(defaultSnapshotPath);
+  const hasExplicitBundleAndPassphrase =
+    Boolean(process.env.RCH_DASH_PASSPHRASE) && hasRealSnapshot && existsSync(builtBundlePath);
+
+  // Always verify the clean-checkout empty-snapshot bundle contract. On clean checkouts
+  // (no local snapshot and no custom API_BUNDLE), verify the ACTUAL `.vercel-fn/index.mjs`
+  // produced by `tools/build-api.mjs`!
+  {
+    let emptyBundle = builtBundlePath;
+    if (hasRealSnapshot || Boolean(process.env.API_BUNDLE?.trim()) || !existsSync(builtBundlePath)) {
+      const emptyDir = await mkdtemp(join(tmpdir(), "rch-endpoint-empty-"));
+      tmpRoots.push(emptyDir);
+      emptyBundle = join(emptyDir, "index.mjs");
+      await build({
+        entryPoints: ["api/fleet.mjs"],
+        outfile: emptyBundle,
+        bundle: true,
+        format: "esm",
+        platform: "node",
+        target: "node20",
+        logLevel: "silent",
+        loader: { ".json": "json" },
+        plugins: [
+          {
+            name: "empty-envelope",
+            setup(b) {
+              b.onResolve({ filter: /public\/data\/fleet\.enc\.json$/ }, () => ({
+                path: "virtual:empty-fleet-envelope",
+                namespace: "rch-empty-envelope",
+              }));
+              b.onLoad({ filter: /.*/, namespace: "rch-empty-envelope" }, () => ({
+                contents: "{}",
+                loader: "json",
+              }));
+            },
+          },
+        ],
+      });
+    }
+    const savedLiveUrl = process.env.RCH_DASH_DATA_URL;
+    delete process.env.RCH_DASH_DATA_URL;
+    const { default: emptyHandler } = await import(pathToFileURL(emptyBundle).href);
+    const emptySrv = http.createServer((req, res) => emptyHandler(req, res));
+    const emptyPort = await listenEphemeral(emptySrv);
+    const emptyHelp = await fetch(`http://127.0.0.1:${emptyPort}/api/fleet?view=help&format=json`);
+    const emptyAuthed = await fetch(`http://127.0.0.1:${emptyPort}/api/fleet`, {
+      headers: { authorization: "Bearer any-key" },
+    });
+    const emptyAuthedBody = await emptyAuthed.text();
+    emptySrv.close();
+    if (savedLiveUrl !== undefined) process.env.RCH_DASH_DATA_URL = savedLiveUrl;
+    if (emptyHelp.status !== 200 || emptyAuthed.status !== 500 || !/no snapshot bundled/.test(emptyAuthedBody)) {
+      console.error(
+        `  FAIL  empty-snapshot clean-checkout bundle contract (help=${emptyHelp.status}, authed=${emptyAuthed.status} ${emptyAuthedBody.trim()})`,
+      );
+      process.exitCode = 1;
+      throw new Error("empty-snapshot clean-checkout bundle contract failed");
+    }
+    console.log(
+      `  PASS  clean-checkout empty-snapshot bundle (${emptyBundle === builtBundlePath ? ".vercel-fn/index.mjs" : "synthetic empty"}) answers 200 on help and 500 when no snapshot is bundled`,
+    );
+  }
+
+  let PW = process.env.RCH_DASH_PASSPHRASE;
+  let activeBundlePath = builtBundlePath;
+  let activeEnvelopePath = defaultSnapshotPath;
+
+  if (!hasExplicitBundleAndPassphrase) {
+    // Clean-checkout / secret-free mode: synthesize a realistic encrypted fixture
+    // using the real scaling + gzip + AES-256-GCM pipeline so every positive,
+    // KDF-cache, live-blob, fallback, and version-skew test executes for real.
+    PW = "synthetic-clean-checkout-test-passphrase-256bit";
+    const synthDir = await mkdtemp(join(tmpdir(), "rch-endpoint-synth-"));
+    tmpRoots.push(synthDir);
+    const json = snapshotPlaintext(10);
+    const synthEnvelope = await encrypt(json, PW);
+    activeEnvelopePath = join(synthDir, "fleet.enc.json");
+    await writeFile(activeEnvelopePath, JSON.stringify(synthEnvelope));
+    activeBundlePath = join(synthDir, "index.mjs");
+    await build({
+      entryPoints: ["api/fleet.mjs"],
+      outfile: activeBundlePath,
+      bundle: true,
+      format: "esm",
+      platform: "node",
+      target: "node20",
+      logLevel: "silent",
+      loader: { ".json": "json" },
+      plugins: [
+        {
+          name: "synthetic-envelope",
+          setup(b) {
+            b.onResolve({ filter: /public\/data\/fleet\.enc\.json$/ }, () => ({
+              path: activeEnvelopePath,
+            }));
+          },
+        },
+      ],
+    });
+    console.log("  INFO  running full endpoint suite against synthetic encrypted fixture (no production secrets required)");
+  }
+
+  const { default: handler } = await import(pathToFileURL(activeBundlePath).href);
+
+  const srv = http.createServer((req, res) => handler(req, res));
+  const PORT = await listenEphemeral(srv);
+
+  const call = async (path, headers = {}) => {
+    const r = await fetch(`http://127.0.0.1:${PORT}${path}`, { headers });
+    return { status: r.status, ct: r.headers.get("content-type") ?? "", body: await r.text() };
+  };
+
+  const chk = (name, ok, note = "") => {
   console.log(`  ${ok ? "PASS" : "FAIL"}  ${name}${note ? " — " + note : ""}`);
   if (!ok) fails++;
 };
@@ -463,8 +492,8 @@ chk(
       res.setHeader("content-type", "application/json");
       res.end(JSON.stringify(bundled));
     });
-    await new Promise((r) => blobSrv.listen(4182, r));
-    process.env.RCH_DASH_DATA_URL = "http://127.0.0.1:4182/fleet.enc.json";
+    const blobPort = await listenEphemeral(blobSrv);
+    process.env.RCH_DASH_DATA_URL = `http://127.0.0.1:${blobPort}/fleet.enc.json`;
     const r = await call("/api/fleet?view=problems&format=json", { authorization: `Bearer ${PW}` });
     const liveSrc = (
       await fetch(`http://127.0.0.1:${PORT}/api/fleet?view=problems`, {
@@ -478,7 +507,8 @@ chk(
     );
     blobSrv.close();
     // Dead blob: fall back to the bundled copy and name the reason in a header.
-    process.env.RCH_DASH_DATA_URL = "http://127.0.0.1:4183/fleet.enc.json";
+    const deadPort = await findUnusedPort();
+    process.env.RCH_DASH_DATA_URL = `http://127.0.0.1:${deadPort}/fleet.enc.json`;
     await new Promise((res) => setTimeout(res, 50));
     const fb = await fetch(`http://127.0.0.1:${PORT}/api/fleet?view=problems`, {
       headers: { authorization: `Bearer ${PW}` },
@@ -537,8 +567,8 @@ chk(
   });
   const { default: skewHandler } = await import(pathToFileURL(skewBundle).href);
   const skewSrv = http.createServer((req, res) => skewHandler(req, res));
-  await new Promise((r) => skewSrv.listen(4181, r));
-  const skew = await fetch("http://127.0.0.1:4181/api/fleet", {
+  const skewPort = await listenEphemeral(skewSrv);
+  const skew = await fetch(`http://127.0.0.1:${skewPort}/api/fleet`, {
     headers: { authorization: `Bearer ${PW}` },
   });
   const skewBody = await skew.text();
@@ -550,7 +580,7 @@ chk(
   chk("the 500 names the codec", /codec-from-the-future/.test(skewBody), skewBody.trim());
   // And a wrong passphrase against that same payload must still be a 401: the
   // format problem must not swallow the credential check either.
-  const skewWrong = await fetch("http://127.0.0.1:4181/api/fleet", {
+  const skewWrong = await fetch(`http://127.0.0.1:${skewPort}/api/fleet`, {
     headers: { authorization: "Bearer nope" },
   });
   chk(
@@ -561,8 +591,9 @@ chk(
   skewSrv.close();
   if (savedLive !== undefined) process.env.RCH_DASH_DATA_URL = savedLive;
 }
-srv.close();
-await cleanUpTmp();
+} finally {
+  await cleanUpAll();
+}
 
 console.log(fails === 0 ? "\nALL ENDPOINT CHECKS PASSED" : `\n${fails} CHECK(S) FAILED`);
 process.exit(fails ? 1 : 0);

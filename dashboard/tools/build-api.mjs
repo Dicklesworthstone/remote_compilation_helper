@@ -14,20 +14,28 @@
  *   snapshot was generated.
  */
 
-import { existsSync } from "node:fs";
+import { statSync } from "node:fs";
 import { resolve } from "node:path";
 import { build } from "esbuild";
 
 const args = new Set(process.argv.slice(2));
 const requireSnapshot =
   args.has("--require-snapshot") || process.env.RCH_DASH_REQUIRE_SNAPSHOT === "1";
-const snapshotPath = resolve(process.env.RCH_DASH_BUNDLED_SNAPSHOT ?? "public/data/fleet.enc.json");
-const hasSnapshot = existsSync(snapshotPath);
+const rawSnapshot = process.env.RCH_DASH_BUNDLED_SNAPSHOT?.trim() || "public/data/fleet.enc.json";
+const snapshotPath = resolve(rawSnapshot);
+let hasSnapshot = false;
+try {
+  hasSnapshot = statSync(snapshotPath).isFile();
+} catch {
+  hasSnapshot = false;
+}
 
 if (requireSnapshot && !hasSnapshot) {
-  console.error(`build:api: required encrypted snapshot missing at ${snapshotPath}`);
+  console.error(`build:api: required encrypted snapshot file missing at ${snapshotPath}`);
   process.exit(1);
 }
+
+const rawOutfile = process.env.API_BUNDLE?.trim() || ".vercel-fn/index.mjs";
 
 await build({
   entryPoints: ["api/fleet.mjs"],
@@ -36,7 +44,7 @@ await build({
   format: "esm",
   target: "node20",
   loader: { ".json": "json" },
-  outfile: resolve(process.env.API_BUNDLE ?? ".vercel-fn/index.mjs"),
+  outfile: resolve(rawOutfile),
   plugins: [
     {
       name: "optional-bundled-snapshot",

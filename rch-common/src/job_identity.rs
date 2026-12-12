@@ -1211,6 +1211,19 @@ pub mod journal {
         }
     }
 
+    impl Drop for JobJournalGate {
+        fn drop(&mut self) {
+            // flock() locks are associated with the open file description: if
+            // another thread forks a subprocess (e.g., ssh/rsync) before this
+            // handle drops, O_CLOEXEC only closes the child's copy at execve().
+            // Closing our fd alone would leave the lock held until the child
+            // completes execve(), causing immediate try_acquire() callers in
+            // this process to observe spurious EWOULDBLOCK under load. Calling
+            // unlock() (flock LOCK_UN) releases the kernel lock immediately.
+            let _ = self.gate.unlock();
+        }
+    }
+
     fn publish_snapshot_name(
         directory: BorrowedFd<'_>,
         temporary: &CStr,
@@ -1764,6 +1777,33 @@ pub mod journal {
             assert!(retry.candidates.is_empty());
             assert!(retry.errors.is_empty());
             assert_eq!(std::fs::metadata(&gate_path).unwrap().ino(), inode);
+        }
+
+        #[test]
+        fn job_journal_gate_drop_releases_flock_even_with_duplicated_descriptor() {
+            let root = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let (_lease, path) = prunable_history(root.path());
+            let gate = JobJournalGate::try_acquire(&path).unwrap().unwrap();
+            // Simulate a concurrent fork() in another thread that duplicated the
+            // open file description before execve() processed O_CLOEXEC.
+            let inherited_pre_exec = gate.gate.try_clone().unwrap();
+            assert!(
+                JobJournalGate::try_acquire(&path).unwrap().is_none(),
+                "held gate must block competing acquisition"
+            );
+            drop(gate);
+            // Even while the duplicated descriptor is still open, Drop must have
+            // issued flock(LOCK_UN) so immediate re-acquisition succeeds cleanly.
+            let reacquired = JobJournalGate::try_acquire(&path).unwrap();
+            assert!(
+                reacquired.is_some(),
+                "dropping JobJournalGate must release the open-file-description flock immediately"
+            );
+            drop(reacquired);
+            drop(inherited_pre_exec);
         }
 
         #[test]

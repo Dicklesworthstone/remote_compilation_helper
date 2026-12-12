@@ -607,19 +607,20 @@ async fn test_cmd_binary_output() {
         }
     };
 
-    // Generate some binary-like output using printf with hex escapes
+    // Generate binary control bytes using POSIX octal escapes (portable across bash and dash).
+    // Valid UTF-8 control bytes (\0, \x01, \x02, \x7f) must pass through cleanly.
     let expected_bytes = 256;
-    let cmd = format!(
-        "printf '{}' | head -c {}",
-        "\\x00\\x01\\x02\\xff\\xfe\\xfd", expected_bytes
-    );
+    let cmd = format!("printf '\\000\\001\\002\\177' | head -c {}", expected_bytes);
 
     logger.log_with_context(
         LogLevel::Info,
         LogSource::Custom("ssh".to_string()),
         "SSH command execution",
         vec![
-            ("cmd".to_string(), "printf with binary data".to_string()),
+            (
+                "cmd".to_string(),
+                "printf with binary control bytes".to_string(),
+            ),
             ("expected_bytes".to_string(), expected_bytes.to_string()),
         ],
     );
@@ -643,18 +644,32 @@ async fn test_cmd_binary_output() {
                 ],
             );
 
-            // Binary output should be preserved (even if some bytes are lost in string conversion)
-            assert!(!result.stdout.is_empty(), "Should capture some output");
+            assert_eq!(result.exit_code, 0, "printf control bytes should exit 0");
+            assert_eq!(
+                result.stdout.as_bytes(),
+                &[0x00, 0x01, 0x02, 0x7f],
+                "Control bytes must round-trip intact through SshClient::execute"
+            );
         }
         Err(e) => {
             logger.error(format!("Command failed: {e}"));
             client.disconnect().await.ok();
             logger.print_summary();
-            panic!("Binary output test failed: {e}");
+            panic!("Binary control-byte output test failed: {e}");
         }
     }
 
+    // Invalid UTF-8 bytes must be cleanly rejected with a UTF-8 decode error (not hang or crash).
+    let invalid_utf8_cmd = "printf '\\377\\376\\375'";
+    let invalid_res = client.execute(invalid_utf8_cmd).await;
     client.disconnect().await.ok();
+    let err = invalid_res.expect_err("SshClient::execute must reject invalid UTF-8 stdout bytes");
+    let msg = err.to_string().to_ascii_lowercase();
+    assert!(
+        msg.contains("utf-8") || msg.contains("utf8") || msg.contains("invalid"),
+        "Unexpected error for invalid UTF-8 output: {err}"
+    );
+
     logger.info("Binary output test passed");
     logger.print_summary();
 }

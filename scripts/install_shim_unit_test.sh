@@ -41,7 +41,7 @@ export PATH="$original_path"
 doctor_shim_check warning
 configure_dispatcher_shim
 [[ -x "$HOME/.rch/shims/cargo" && -x "$HOME/.rch/shims/cargo-clippy" ]]
-"$rch_test_binary" --json shim status | jq -e '.up_to_date == true'
+"$rch_test_binary" --json shim status | jq -e '(.data // .) | .up_to_date == true'
 doctor_shim_check pass
 [[ "$(PATH="$original_path" bash --noprofile --norc -c '. "$HOME/.bashrc"; command -v cargo')" == "$HOME/.rch/shims/cargo" ]]
 [[ ! -e "$HOME/.bash_profile" ]]
@@ -94,15 +94,15 @@ PATH="$original_path" "$HOME/.rch/shim-watchdog"
 before_rc=$(cat "$HOME/.bashrc")
 printf 'PASS: a watchdog cycle repairs nonexecutable shim and updater PATH drift\n'
 chmod 644 "$HOME/.rch/shims/cargo-clippy"
-"$rch_test_binary" --json shim status | jq -e '.up_to_date == false'
+"$rch_test_binary" --json shim status | jq -e '(.data // .) | .up_to_date == false'
 "$HOME/.rch/shim-watchdog"
 [[ -x "$HOME/.rch/shims/cargo-clippy" ]]
-"$rch_test_binary" --json shim status | jq -e '.up_to_date == true'
+"$rch_test_binary" --json shim status | jq -e '(.data // .) | .up_to_date == true'
 printf 'PASS: watchdog repairs a nonexecutable companion Clippy shim\n'
 printf '#!/bin/sh\n# rch-toolchain-wrap-version: 1\nprintf STALE\\n\n' > "$RUSTUP_HOME/toolchains/fixture/bin/cargo"
-"$rch_test_binary" --json shim status | jq -e '.up_to_date == false'
+"$rch_test_binary" --json shim status | jq -e '(.data // .) | .up_to_date == false'
 env -u RUSTUP_HOME "$HOME/.rch/shim-watchdog"
-"$rch_test_binary" --json shim status | jq -e '.up_to_date == true and .toolchains_wrapped == 1'
+"$rch_test_binary" --json shim status | jq -e '(.data // .) | .up_to_date == true and .toolchains_wrapped == 1'
 printf 'PASS: watchdog refreshes a stale absolute-path toolchain wrapper\n'
 
 if command -v zsh >/dev/null 2>&1; then

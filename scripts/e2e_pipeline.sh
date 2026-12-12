@@ -92,7 +92,7 @@ parse_args() {
         esac
     done
     [[ "${RCH_MOCK_SSH:-}" == "1" ]] && MODE="mock" || true
-    if [[ "$MODE" == "mock" && "$RUN_ALL" == "0" ]]; then
+    if [[ "$MODE" == "mock" && "$RUN_ALL" == "0" && -z "$FAIL_MODE" ]]; then
         RUN_ALL="1"
     fi
 }
