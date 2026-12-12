@@ -1054,8 +1054,17 @@ fn gc_shell(fixture: &Fixture, producers: &str) -> Command {
     command
 }
 
+/// Operator-installed setcap census reader. It is the gate's only handle
+/// source on a host that has it, ahead of every fixture producer.
+const SYSTEM_READER: &str = "/usr/local/libexec/rch/gc-proc-references-v1";
+
+/// The reader path becomes `$TMPDIR/census-reader`, so the host's own reader
+/// never bypasses the fixture producers (bd-2cdie). It is absent unless
+/// `setup` writes it.
 fn gc_gate_script(setup: &str, after_capture: &str) -> String {
     let (gates, _) = rch_common::stale_target_reap::gc_liveness_guard_fragments();
+    assert!(gates.contains(SYSTEM_READER), "reader path moved");
+    let gates = gates.replace(SYSTEM_READER, "\"$TMPDIR/census-reader\"");
     format!(
         "__tmpbase=$TMPDIR; __candidate=${{RCH_TEST_CANDIDATE:-/candidate/pool}}; \
          {setup}\n{gates}\n{after_capture}\n\
@@ -1135,6 +1144,40 @@ fn gc_shell_requires_complete_native_snapshots_before_collection() {
         assert!(
             String::from_utf8_lossy(&output.stdout).ends_with(expected),
             "{producers}, {after_capture}: {output:?}"
+        );
+    }
+}
+
+/// bd-2cdie: an installed census reader decides alone. Both fixture producers
+/// report the candidate as free, so a reader that fails or prints nothing must
+/// leave the gate unknown rather than fall back to them.
+#[cfg(target_os = "linux")]
+#[test]
+fn gc_shell_never_downgrades_a_failed_census_reader() {
+    for (reader, expected) in [
+        (
+            "printf '/unrelated/file\\n'",
+            "handles=free\nprocesses=free\ncollect=yes\n",
+        ),
+        (
+            "printf '/candidate/pool/artifact.o\\n'",
+            "handles=held\nprocesses=free\ncollect=no\n",
+        ),
+        (
+            "printf '/unrelated/file\\n'; exit 1",
+            "handles=unknown\nprocesses=free\ncollect=no\n",
+        ),
+        ("exit 0", "handles=unknown\nprocesses=free\ncollect=no\n"),
+    ] {
+        let setup = format!(
+            "cat > \"$TMPDIR/census-reader\" <<'READER'\n#!/bin/sh\n{reader}\nREADER\n\
+             chmod 755 \"$TMPDIR/census-reader\";"
+        );
+        let output = run_gc_gates("", &setup, "", WORKER);
+        assert!(output.status.success(), "{reader}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).ends_with(expected),
+            "{reader}: {output:?}"
         );
     }
 }
@@ -1326,7 +1369,6 @@ fn gc_abandoned_claims_keep_ownership_after_incomplete_or_unreadable_snapshots()
         )
         .unwrap();
         std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-        const SYSTEM_READER: &str = "/usr/local/libexec/rch/gc-proc-references-v1";
         let script = rch_common::stale_target_reap::abandoned_gc_claims_command_with_registry(
             true,
             registry.to_str().unwrap(),
