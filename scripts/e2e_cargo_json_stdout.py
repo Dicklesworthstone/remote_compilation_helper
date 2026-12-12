@@ -1091,7 +1091,8 @@ def main():
         [str(args.rch), "--json", "jobs", "recover", original_admission["local_wrapper_id"],
          "--timeout-secs", "30"], ordinary_env, timeout_seconds=30)
     require(terminal_readback.returncode == 0, "Actual same-id terminal recovery readback failed")
-    recovered = json.loads(terminal_readback.stdout)
+    parsed_recovered = json.loads(terminal_readback.stdout)
+    recovered = parsed_recovered.get("data", parsed_recovered)
     require(recovered.get("status") == "completed" and recovered.get("exit_code") == 0
             and recovered.get("terminal_acknowledged") is True
             and recovered.get("admission") == original_admission

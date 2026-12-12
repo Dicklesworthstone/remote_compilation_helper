@@ -315,7 +315,32 @@ fn check_shared_identity_file_permissions(
 }
 
 fn check_remote_paths(config: &RchConfig, diagnostics: &mut Vec<DoctorDiagnostic>) {
-    let workers = load_workers_from_config().unwrap_or_default();
+    let workers = match load_workers_from_config() {
+        Ok(w) => w,
+        Err(err) => {
+            if let Some(workers_path) = config_dir().map(|d| d.join("workers.toml"))
+                && workers_path.exists()
+            {
+                diagnostics.push(DoctorDiagnostic {
+                    severity: DoctorSeverity::Error,
+                    code: "DOC-E030".to_string(),
+                    message: format!(
+                        "Failed to validate workers configuration ({}): {err}",
+                        workers_path.display()
+                    ),
+                    detail: Some(
+                        "Invalid worker definitions (such as bad `workers[].remote_base` paths) block remote dispatch."
+                            .to_string(),
+                    ),
+                    remediation: Some(format!(
+                        "Fix the invalid entry in {} and re-run `rch config doctor`.",
+                        workers_path.display()
+                    )),
+                });
+            }
+            Vec::new()
+        }
+    };
     check_remote_paths_with_workers(config, &workers, diagnostics);
 }
 
@@ -323,6 +348,7 @@ fn validate_doctor_remote_path(
     field: &str,
     path: &str,
     require_depth_two: bool,
+    allow_tilde: bool,
     reject_backslash: bool,
     diagnostics: &mut Vec<DoctorDiagnostic>,
 ) {
@@ -330,33 +356,42 @@ fn validate_doctor_remote_path(
         ';', '&', '|', '`', '$', '(', ')', '\'', '"', '\n', '\r', '\0',
     ];
 
-    let trimmed = path.trim();
     let mut issue: Option<String> = None;
 
-    if trimmed.is_empty() {
+    if path.is_empty() || path.trim().is_empty() {
         issue = Some("path is empty".to_string());
-    } else if trimmed
+    } else if path != path.trim() {
+        issue = Some("path must not have leading or trailing whitespace".to_string());
+    } else if path
         .chars()
         .any(|c| c.is_control() || FORBIDDEN_SHELL_CHARS.contains(&c))
     {
         issue = Some("path contains control characters or shell metacharacters".to_string());
-    } else if reject_backslash && trimmed.contains('\\') {
+    } else if reject_backslash && path.contains('\\') {
         issue = Some("POSIX remote path must not contain backslashes".to_string());
-    } else if !trimmed.starts_with('/') {
-        issue = Some("path must be an absolute path starting with '/'".to_string());
-    } else if trimmed.split('/').any(|seg| seg == "..") {
-        issue = Some("path must not contain '..' traversal segments".to_string());
     } else {
-        let normalized = trimmed.trim_end_matches('/');
-        if normalized.is_empty() || normalized == "/" {
-            issue = Some("path cannot be the root directory '/'".to_string());
-        } else if require_depth_two {
-            let depth = normalized.split('/').filter(|seg| !seg.is_empty()).count();
-            if depth < 2 {
-                issue = Some(
-                    "path must be at least 2 directory levels deep (e.g. /data/tmp/rch)"
-                        .to_string(),
-                );
+        let effective = if allow_tilde && (path == "~" || path.starts_with("~/")) {
+            shellexpand::tilde(path).into_owned()
+        } else {
+            path.to_string()
+        };
+
+        if !effective.starts_with('/') {
+            issue = Some("path must be an absolute path starting with '/'".to_string());
+        } else if effective.split('/').any(|seg| seg == "..") {
+            issue = Some("path must not contain '..' traversal segments".to_string());
+        } else {
+            let normalized = effective.trim_end_matches('/');
+            if normalized.is_empty() || normalized == "/" {
+                issue = Some("path cannot be the root directory '/'".to_string());
+            } else if require_depth_two {
+                let depth = normalized.split('/').filter(|seg| !seg.is_empty()).count();
+                if depth < 2 {
+                    issue = Some(
+                        "path must be at least 2 directory levels deep (e.g. /data/tmp/rch)"
+                            .to_string(),
+                    );
+                }
             }
         }
     }
@@ -386,12 +421,14 @@ fn check_remote_paths_with_workers(
         "transfer.remote_base",
         &config.transfer.remote_base,
         true,
+        true,
         false,
         diagnostics,
     );
     validate_doctor_remote_path(
         "remediation.pooled_target.remote_base",
         &config.remediation.pooled_target.remote_base,
+        true,
         true,
         false,
         diagnostics,
@@ -400,6 +437,7 @@ fn check_remote_paths_with_workers(
         validate_doctor_remote_path(
             "remediation.pooled_target.store_base",
             store_base,
+            true,
             true,
             false,
             diagnostics,
@@ -410,6 +448,7 @@ fn check_remote_paths_with_workers(
             "path_topology.canonical_root",
             canonical_root,
             false,
+            true,
             false,
             diagnostics,
         );
@@ -419,6 +458,7 @@ fn check_remote_paths_with_workers(
             "path_topology.alias_root",
             alias_root,
             false,
+            true,
             false,
             diagnostics,
         );
@@ -426,7 +466,24 @@ fn check_remote_paths_with_workers(
     for worker in workers {
         if let Some(remote_base) = worker.remote_base.as_deref() {
             let field = format!("workers[{}].remote_base", worker.id.as_str());
-            validate_doctor_remote_path(&field, remote_base, true, true, diagnostics);
+            if let Err(reason) =
+                rch_common::types::validate_worker_remote_base(remote_base, worker.declared_os())
+            {
+                diagnostics.push(DoctorDiagnostic {
+                    severity: DoctorSeverity::Error,
+                    code: "DOC-E030".to_string(),
+                    message: format!(
+                        "Invalid remote path for `{field}`: `{remote_base}` ({reason})"
+                    ),
+                    detail: Some(
+                        "Worker remote_base overrides must satisfy runtime worker path rules."
+                            .to_string(),
+                    ),
+                    remediation: Some(format!("Fix or remove `{field}` in workers.toml.")),
+                });
+            } else {
+                validate_doctor_remote_path(&field, remote_base, true, false, true, diagnostics);
+            }
         }
     }
 }
@@ -1041,6 +1098,34 @@ mod tests {
             diagnostics.is_empty(),
             "expected valid remote paths to pass cleanly, got: {diagnostics:?}"
         );
+
+        // Regression: tilde-prefixed config paths are accepted by runtime validate_remote_base.
+        let mut tilde_config = RchConfig::default();
+        tilde_config.transfer.remote_base = "~/tmp/rch".to_string();
+        tilde_config.remediation.pooled_target.remote_base = "~/tmp/rch".to_string();
+        let mut tilde_diags = Vec::new();
+        check_remote_paths_with_workers(&tilde_config, &[], &mut tilde_diags);
+        assert!(
+            tilde_diags.is_empty(),
+            "expected tilde config paths to pass doctor cleanly, got: {tilde_diags:?}"
+        );
+    }
+
+    #[test]
+    fn check_remote_paths_rejects_windows_worker_override_and_padded_whitespace() {
+        let mut config = RchConfig::default();
+        config.transfer.remote_base = " /data/tmp/rch ".to_string();
+        let win_worker = WorkerConfig {
+            id: rch_common::WorkerId::new("win1"),
+            tags: vec!["os:windows".to_string()],
+            remote_base: Some("/var/tmp/rch".to_string()),
+            ..Default::default()
+        };
+        let mut diagnostics = Vec::new();
+        check_remote_paths_with_workers(&config, &[win_worker], &mut diagnostics);
+        assert_eq!(diagnostics.len(), 2, "got: {diagnostics:?}");
+        assert!(diagnostics[0].message.contains("transfer.remote_base"));
+        assert!(diagnostics[1].message.contains("workers[win1].remote_base"));
     }
 
     #[test]

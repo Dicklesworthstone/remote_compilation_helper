@@ -1256,6 +1256,11 @@ fn format_shim_version_lines(
 
     if cargo_shim_current {
         lines.push(format!("  version: {SHIM_VERSION} (cargo shim current)"));
+    } else if cargo_version == Some(SHIM_VERSION) {
+        lines.push(format!(
+            "  {} cargo shim version: {SHIM_VERSION} (not executable) — run `rch shim install` to repair permissions",
+            StatusIndicator::Warning.display(style)
+        ));
     } else {
         lines.push(format!(
             "  {} cargo shim version: {} (embedded {SHIM_VERSION}) — run `rch shim install` to refresh",
@@ -1368,10 +1373,11 @@ pub fn shim_status(ctx: &OutputContext) -> Result<()> {
     }
     match &clippy_note {
         Some(note) => println!("  {note}"),
-        None => println!(
+        None if clippy_shim_current => println!(
             "  {} cargo-clippy shim installed — direct clippy calls offload too",
             StatusIndicator::Success.display(style)
         ),
+        None => {}
     }
     match interception {
         Interception::Direct => println!(
