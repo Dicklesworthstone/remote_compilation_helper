@@ -1702,8 +1702,9 @@ async fn probe_capabilities(
 }
 
 /// Probe every installed rustup toolchain and retain toolchain-qualified,
-/// normalized component facts for routing. A failed sub-probe contributes no
-/// facts, which makes component admission fail closed for that toolchain.
+/// normalized component facts for routing. If component manifests are
+/// unavailable, retain only directly verified Rust/Cargo runtime availability;
+/// optional components still require their own inventory evidence.
 async fn probe_rustup_inventory() -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut warnings = Vec::new();
     let Some(rustup) = resolve_tool_binary("rustup") else {
@@ -1849,14 +1850,16 @@ fn inventory_toolchain_fingerprint(toolchain: &std::path::Path) -> Result<String
     let mut digest = blake3::Hasher::new();
     let mut budget = 32 * 1024 * 1024;
     fingerprint_inventory_file(&mut digest, toolchain, false, &mut budget)?;
-    fingerprint_inventory_file(
-        &mut digest,
-        &toolchain
-            .join("bin")
-            .join(format!("rustc{}", std::env::consts::EXE_SUFFIX)),
-        false,
-        &mut budget,
-    )?;
+    for binary in ["rustc", "cargo"] {
+        fingerprint_inventory_file(
+            &mut digest,
+            &toolchain
+                .join("bin")
+                .join(format!("{binary}{}", std::env::consts::EXE_SUFFIX)),
+            false,
+            &mut budget,
+        )?;
+    }
     for metadata in inventory_directory(&toolchain.join("lib/rustlib"))? {
         let name = metadata.file_name().unwrap_or_default().to_string_lossy();
         if name.starts_with("manifest-")
@@ -2012,6 +2015,7 @@ async fn cached_rustup_inventory(
     wait: std::time::Duration,
     scan_budget: std::time::Duration,
 ) -> Result<(Vec<String>, Vec<String>, Vec<String>)> {
+    use anyhow::Context;
     use std::io::Read;
     let mut file = lock_inventory_cache(path, wait).await?;
     let fingerprint = inventory_fingerprint(executable, home, environment)?;
@@ -2082,18 +2086,44 @@ async fn cached_rustup_inventory(
             .await?;
             let host =
                 parse_rustc_host(&output).ok_or_else(|| anyhow::anyhow!("rustc host missing"))?;
-            let output = inventory_command(
+            let inventory = inventory_command(
                 executable,
                 &["component", "list", "--installed", "--toolchain", toolchain],
                 deadline,
                 &output_budget,
             )
-            .await?;
-            Ok::<_, anyhow::Error>(parse_rustup_components(toolchain, Some(&host), &output))
+            .await;
+            let (components, warning) = match inventory {
+                Ok(output) => (parse_rustup_components(toolchain, Some(&host), &output), None),
+                Err(error) => {
+                    // Linked/custom toolchains may have no component manifest.
+                    // Prove Cargo under the same selection as the successful
+                    // rustc probe, including rustup's supported Cargo fallback.
+                    let mut command = executor::managed_command(executable);
+                    command
+                        .args(["run", toolchain, "cargo", "--version"])
+                        .env("RUSTUP_AUTO_INSTALL", "0")
+                        .env("RUSTUP_TOOLCHAIN", toolchain);
+                    bounded_probe_command(command, "toolchain Cargo", deadline, &output_budget)
+                        .await
+                        .with_context(|| {
+                            format!("component inventory unavailable ({error:#}); Cargo probe failed")
+                        })?;
+                    (
+                        vec![format!("{toolchain}:cargo"), format!("{toolchain}:rustc")],
+                        // Keep the short retry interval: optional components
+                        // remain unknown, and fallback Cargo may live elsewhere.
+                        Some(format!(
+                            "{toolchain}: component inventory unavailable ({error:#}); only Rust/Cargo runtime verified"
+                        )),
+                    )
+                }
+            };
+            Ok::<_, anyhow::Error>((components, warning))
         }
         .await;
         let (components, error) = match result {
-            Ok(components) => (components, None),
+            Ok(observed) => observed,
             Err(error) => (Vec::new(), Some(format!("{toolchain}: {error:#}"))),
         };
         cache.entries.insert(
@@ -2525,6 +2555,198 @@ esac
                 .lines()
                 .count()
         }
+    }
+
+    fn custom_toolchain_fixture() -> Fixture {
+        let fixture = Fixture::new();
+        // Rustup can use another installed toolchain's Cargo for a linked
+        // compiler. A missing bin/cargo in the custom tree is not a refusal.
+        rch_common::testing::write_program(
+            &fixture.directory.path().join("cargo-provider"),
+            "#!/bin/sh\nprintf 'cargo 1.99.0 (fixture)\\n'\n",
+            0o700,
+        );
+        rch_common::testing::write_program(
+            &fixture.executable,
+            r#"#!/bin/sh
+root=${0%/*}
+printf '%s\n' "$*" >> "$root/commands"
+case "$1" in
+toolchain) printf 'tc-a\ntc-b\ntc-c\n' ;;
+run)
+    case "$3" in
+    rustc) printf 'rustc 1.99.0\nhost: test-host\n' ;;
+    cargo)
+        test "$2" = tc-a || exit 90
+        test "${RCH_CARGO_WRAPPER_BYPASS-}:${RCH_CARGO_WRAPPER_ORIGIN-}" = 1:rch || exit 91
+        test "${RUSTUP_AUTO_INSTALL-}" = 0 || exit 92
+        test "${RUSTUP_TOOLCHAIN-}" = "$2" || exit 93
+        test "$4" = --version || exit 94
+        if test -x "$root/rustup-home/toolchains/$2/bin/cargo"; then
+            exec "$root/rustup-home/toolchains/$2/bin/cargo" "$4"
+        fi
+        exec "$root/cargo-provider" "$4"
+        ;;
+    *) exit 2 ;;
+    esac
+    ;;
+component)
+    if test "$5" = tc-a; then
+        printf "error: toolchain 'tc-a' does not support components\n" >&2
+        exit 1
+    fi
+    cat "$root/rustup-home/toolchains/$5/lib/rustlib/components"
+    ;;
+*) exit 2 ;;
+esac
+"#,
+            0o700,
+        );
+        fixture
+    }
+
+    #[tokio::test]
+    async fn inventory_custom_toolchain_records_only_verified_runtime_components() {
+        let fixture = custom_toolchain_fixture();
+        assert!(!fixture.home.join("toolchains/tc-a/bin/cargo").exists());
+        let initial = fixture.probe(Duration::from_secs(5)).await.unwrap();
+        assert_eq!(initial.0, ["tc-a", "tc-b", "tc-c"]);
+        assert_eq!(
+            initial.1,
+            [
+                "tc-a:cargo",
+                "tc-a:rustc",
+                "tc-b:clippy",
+                "tc-b:rustfmt",
+                "tc-c:clippy",
+                "tc-c:rustfmt",
+            ],
+            "the custom pin proves its runtime, not its unqueryable components"
+        );
+        assert_eq!(initial.2.len(), 1);
+        assert!(initial.2[0].contains("tc-a"), "{initial:?}");
+        assert!(
+            initial.2[0].contains("does not support components"),
+            "{initial:?}"
+        );
+        assert_eq!(fixture.command_count(), 8);
+        assert_eq!(
+            fixture.probe(Duration::from_secs(5)).await.unwrap(),
+            initial
+        );
+        assert_eq!(
+            fixture.command_count(),
+            8,
+            "fresh fallback evidence is reused"
+        );
+
+        // Successful runtime fallback must not hide the failed component query
+        // behind the ordinary five-minute success TTL.
+        let mut cache: RustupInventoryCache =
+            serde_json::from_slice(&std::fs::read(&fixture.cache).unwrap()).unwrap();
+        let entry = cache.entries.get_mut("tc-a").unwrap();
+        assert!(entry.error.is_some());
+        entry.checked_at = current_unix_ms().saturating_sub(INVENTORY_FAILURE_MS + 1);
+        std::fs::write(&fixture.cache, serde_json::to_vec(&cache).unwrap()).unwrap();
+        assert_eq!(
+            fixture.probe(Duration::from_secs(5)).await.unwrap(),
+            initial
+        );
+        assert_eq!(
+            fixture.command_count(),
+            11,
+            "only the custom toolchain retries after the shorter failure TTL"
+        );
+    }
+
+    #[tokio::test]
+    async fn inventory_custom_toolchain_cargo_change_revokes_cached_runtime() {
+        for mode in ["failed", "timeout"] {
+            let fixture = custom_toolchain_fixture();
+            let initial = fixture.probe(Duration::from_secs(5)).await.unwrap();
+            assert!(initial.1.contains(&"tc-a:cargo".into()));
+            assert!(initial.1.contains(&"tc-a:rustc".into()));
+            let cargo = fixture.home.join("toolchains/tc-a/bin/cargo");
+            let before =
+                inventory_toolchain_fingerprint(&fixture.home.join("toolchains/tc-a")).unwrap();
+            rch_common::testing::write_program(
+                &cargo,
+                if mode == "failed" {
+                    "#!/bin/sh\nprintf 'fixture cargo cannot execute\\n' >&2\nexit 41\n"
+                } else {
+                    "#!/bin/sh\nexec sleep 60\n"
+                },
+                0o700,
+            );
+            assert_ne!(
+                inventory_toolchain_fingerprint(&fixture.home.join("toolchains/tc-a")).unwrap(),
+                before,
+                "bin/cargo identity must invalidate the cached runtime"
+            );
+            let started = std::time::Instant::now();
+            let changed = fixture.probe(PROBE_DEADLINE).await.unwrap();
+            assert!(started.elapsed() < CUT_OFF_EARLY, "{mode}");
+            assert_eq!(
+                changed.1,
+                ["tc-b:clippy", "tc-b:rustfmt", "tc-c:clippy", "tc-c:rustfmt"],
+                "{mode}: stale runtime facts and partial rustc-only evidence must be withdrawn"
+            );
+            assert!(!changed.2.is_empty(), "{mode}");
+            assert_eq!(fixture.command_count(), 11, "{mode}: only tc-a rescans");
+            let cache: RustupInventoryCache =
+                serde_json::from_slice(&std::fs::read(&fixture.cache).unwrap()).unwrap();
+            assert!(cache.entries["tc-a"].components.is_empty(), "{mode}");
+            assert!(cache.entries["tc-a"].error.is_some(), "{mode}");
+
+            rch_common::testing::write_program(
+                &cargo,
+                "#!/bin/sh\nprintf 'cargo 1.99.0 (repaired fixture)\\n'\n",
+                0o700,
+            );
+            let recovered = fixture.probe(Duration::from_secs(5)).await.unwrap();
+            assert_eq!(recovered.1, initial.1, "{mode}");
+            assert_eq!(
+                fixture.command_count(),
+                14,
+                "{mode}: repair invalidates failure"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_custom_toolchain_cargo_fallback_uses_shared_output_budget() {
+        let fixture = custom_toolchain_fixture();
+        std::fs::write(
+            fixture.directory.path().join("cargo-output"),
+            vec![b'x'; INVENTORY_CACHE_LIMIT],
+        )
+        .unwrap();
+        rch_common::testing::write_program(
+            &fixture.directory.path().join("cargo-provider"),
+            "#!/bin/sh\nexec cat \"${0%/*}/cargo-output\"\n",
+            0o700,
+        );
+        let result = fixture.probe(Duration::from_secs(5)).await.unwrap();
+        assert!(result.1.is_empty(), "{result:?}");
+        assert!(
+            result
+                .2
+                .iter()
+                .any(|warning| warning.contains("shared byte limit")),
+            "{result:?}"
+        );
+        assert_eq!(
+            fixture.command_count(),
+            4,
+            "list, rustc and component output leave less than a full budget for Cargo"
+        );
+        assert!(
+            result
+                .2
+                .iter()
+                .any(|warning| warning.contains("tc-b: inventory pending")),
+            "unvisited owners cannot receive facts from the custom pin: {result:?}"
+        );
     }
 
     // Invoked by the test executable itself in separate OS processes. This

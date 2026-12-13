@@ -1511,6 +1511,8 @@ pub struct WorkerCapabilities {
     /// Installed rustup components as `<toolchain>:<component>` facts. Component
     /// names are normalized by removing only the probed host-triple suffix, so
     /// `clippy-preview` can never satisfy a `clippy` requirement.
+    /// For toolchains without component manifests, `rustc` and `cargo` may
+    /// instead record successful execution under that exact toolchain selection.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rustup_components: Vec<String>,
     /// Non-fatal diagnostics gathered while probing (for example a tool binary
