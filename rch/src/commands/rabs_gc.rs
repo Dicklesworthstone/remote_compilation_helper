@@ -1285,6 +1285,7 @@ pub struct CasVerifyReceipt {
 pub struct LocatedReplicaDto {
     pub store_path: String,
     pub encoding_profile: String,
+    /// True only when this observation read and verified raw bytes.
     pub verified_raw: bool,
     pub quarantined: bool,
     pub exists_on_disk: bool,
@@ -1335,6 +1336,15 @@ pub struct QuarantineInspectReceipt {
     pub entry: Option<QuarantineEntryDto>,
 }
 
+/// Successful byte verification leaves the incident on hold.
+#[derive(Debug, Serialize)]
+struct QuarantineVerification {
+    schema: &'static str,
+    scope: &'static str,
+    subject: String,
+    repair_receipt_id: String,
+}
+
 /// Receipt emitted by `rch rabs quarantine release` (R004).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct QuarantineReleaseReceipt {
@@ -1383,7 +1393,7 @@ pub fn locate_object_receipt(
 ) -> anyhow::Result<CasLocateReceipt> {
     let rows = store
         .query(
-            "SELECT store_path, encoding, durable, quarantined \
+            "SELECT store_path, encoding, quarantined \
              FROM object_locations WHERE object_key = ?1 ORDER BY store_path ASC",
             &[SqlValue::Text(object_key.to_owned())],
         )
@@ -1393,7 +1403,6 @@ pub fn locate_object_receipt(
         if let [
             SqlValue::Text(store_path),
             SqlValue::Text(encoding_profile),
-            SqlValue::Int(verified_raw),
             SqlValue::Int(quarantined),
         ] = row.as_slice()
         {
@@ -1408,7 +1417,10 @@ pub fn locate_object_receipt(
             replicas.push(LocatedReplicaDto {
                 store_path: store_path.clone(),
                 encoding_profile: encoding_profile.clone(),
-                verified_raw: *verified_raw != 0,
+                verified_raw: encoding_profile == rabs_cas::blob_store::RAW_PROFILE_V1
+                    && rabs_cas::materialization::verify_file_matches_object_key(
+                        store_path, object_key,
+                    ),
                 quarantined: *quarantined != 0,
                 exists_on_disk,
             });
@@ -1468,10 +1480,24 @@ pub fn quarantine_inspect_receipt(
     })
 }
 
-/// Execute `rch rabs quarantine release` over `store` (R004 / H012).
-///
-/// Requires a durable verified repair receipt (`rabs-quarantine-repair-v1`)
-/// matching `(subject, repair_receipt_id)`.
+fn repair_error(error: StoreError) -> anyhow::Error {
+    if matches!(error, StoreError::QuarantineRequiresRepair) {
+        return ApiError {
+            message: "No verified replacement for this quarantine incident".into(),
+            details: Some("QuarantineRequiresRepair".into()),
+            remediation: vec![
+                "Inspect the exact scope and subject with rch rabs quarantine inspect".into(),
+                "For a checksum failure, restore and verify the location before the logical object. Use the ID from rch rabs quarantine verify".into(),
+                "Byte verification cannot release action, trust or collision holds".into(),
+            ],
+            ..ApiError::from_code(ErrorCode::ConfigValidationError)
+        }
+        .into();
+    }
+    error.into()
+}
+
+/// Execute `rch rabs quarantine release` against the current scoped incident.
 pub fn quarantine_release_receipt(
     store: &mut dyn RabsMetadataStore,
     scope: &str,
@@ -1486,7 +1512,7 @@ pub fn quarantine_release_receipt(
     };
     let released = store
         .release_quarantine_with_receipt(parsed_scope, subject, repair_receipt_id, release_seq)
-        .map_err(|e| anyhow::anyhow!("release quarantine refused: {e:?}"))?;
+        .map_err(repair_error)?;
     Ok(QuarantineReleaseReceipt {
         schema: QUARANTINE_RELEASE_SCHEMA,
         scope: parsed_scope.as_str().to_owned(),
@@ -1581,6 +1607,34 @@ pub async fn run_quarantine(action: QuarantineAction, ctx: &OutputContext) -> an
                 println!(
                     "rabs quarantine inspect: [{}] {} not quarantined",
                     receipt.scope, receipt.subject
+                );
+            }
+            Ok(())
+        }
+        QuarantineAction::Verify {
+            scope,
+            subject,
+            cas_root,
+        } => {
+            let root = resolve_cas_root(cas_root.as_deref())?;
+            let scope = parse_quarantine_scope(&scope)?;
+            let repair_receipt_id = maintain(&root, "quarantine verify", |store| {
+                store
+                    .verify_quarantine_repair(scope, &subject)
+                    .map_err(repair_error)
+            })?;
+            let receipt = QuarantineVerification {
+                schema: "rch.rabs-quarantine-verify.v1",
+                scope: scope.as_str(),
+                subject,
+                repair_receipt_id,
+            };
+            if ctx.is_json() || ctx.is_toon() {
+                ctx.json(&ApiResponse::ok("rabs quarantine verify", &receipt))?;
+            } else {
+                println!(
+                    "Verified [{}] {} (still quarantined) receipt_id={}",
+                    receipt.scope, receipt.subject, receipt.repair_receipt_id
                 );
             }
             Ok(())
@@ -1867,7 +1921,7 @@ pub enum RabsCommand {
         #[arg(long, value_name = "DIR")]
         cas_root: Option<PathBuf>,
     },
-    /// List, inspect, or release CAS quarantines with a verified repair receipt (R004 / H012)
+    /// Inspect quarantines, verify restored bytes or release a verified repair
     Quarantine {
         /// Quarantine operation
         #[command(subcommand)]
@@ -1932,7 +1986,19 @@ pub enum QuarantineAction {
         #[arg(long, value_name = "DIR")]
         cas_root: Option<PathBuf>,
     },
-    /// Release a quarantine using a verified repair receipt ID (`rabs-quarantine-repair-v1`)
+    /// Verify a restored raw or packed replica offline and issue a repair ID without releasing
+    Verify {
+        /// Scrub quarantine scope (`location` or `logical-object`)
+        #[arg(value_name = "SCOPE")]
+        scope: String,
+        /// Exact recorded store path or complete object key
+        #[arg(value_name = "SUBJECT")]
+        subject: String,
+        /// CAS root directory (default: rabsd's state dir)
+        #[arg(long, value_name = "DIR")]
+        cas_root: Option<PathBuf>,
+    },
+    /// Release a quarantine after rechecking the current repair and replica
     Release {
         /// Quarantine scope (`location|logical-object|action-entry`)
         #[arg(value_name = "SCOPE")]
@@ -1940,7 +2006,7 @@ pub enum QuarantineAction {
         /// Quarantine subject (store path, object key, or action key)
         #[arg(value_name = "SUBJECT")]
         subject: String,
-        /// Verified repair receipt ID (`rabs-quarantine-repair-v1`)
+        /// Repair ID from `rch rabs quarantine verify` for this incident
         #[arg(long, value_name = "RECEIPT_ID")]
         receipt_id: String,
         /// Optional decision sequence override
@@ -2696,6 +2762,47 @@ mod tests {
     }
 
     #[test]
+    fn locate_verifies_raw_contents_independently_of_durability() {
+        let mut ts = fresh_store("locate-contents");
+        let bytes = b"same bytes, different metadata";
+        let object = rabs_cas::digest_set::digest_set(
+            bytes,
+            rabs_cas::digest_set::DigestRequest::default(),
+            None,
+        )
+        .unwrap()
+        .atp_content_id;
+        let key = rabs_cas::metadata_store::digest_key(&object);
+        for (name, encoding, durable) in [
+            ("a-missing", "raw-v1", true),
+            ("b-raw", "raw-v1", false),
+            ("c-encoded", "deflate-v1", true),
+        ] {
+            let path = ts._dir.path().join(name);
+            if name != "a-missing" {
+                std::fs::write(&path, bytes).unwrap();
+            }
+            ts.store
+                .record_object_location(
+                    &object,
+                    bytes.len() as u64,
+                    path.to_str().unwrap(),
+                    Some(1),
+                    encoding,
+                    durable,
+                )
+                .unwrap();
+        }
+        let locations = locate_object_receipt(&mut ts.store, &key).unwrap();
+        let observed: Vec<_> = locations
+            .replicas
+            .iter()
+            .map(|r| (r.exists_on_disk, r.verified_raw))
+            .collect();
+        assert_eq!(observed, [(false, false), (true, true), (true, false)]);
+    }
+
+    #[test]
     fn r004_verify_locate_and_quarantine_list_inspect_release_enforce_receipts() {
         let mut ts = fresh_store("r004");
         let root = ts._dir.path().to_path_buf();
@@ -2726,9 +2833,14 @@ mod tests {
         assert_eq!(located.replicas.len(), 1);
         assert!(!located.replicas[0].quarantined);
         assert!(located.replicas[0].exists_on_disk);
+        assert!(located.replicas[0].verified_raw);
 
         // 2. Corrupt the single replica and run `verify` -> escalates to logical-object quarantine
         std::fs::write(&replica_path, b"corrupt-r004-bytes").expect("corrupt replica");
+        let damaged = locate_object_receipt(&mut ts.store, &obj_key).unwrap();
+        assert!(damaged.replicas[0].exists_on_disk);
+        assert!(!damaged.replicas[0].verified_raw);
+        assert!(!damaged.replicas[0].quarantined, "locate is read-only");
         let verify = verify_cas_receipt(&mut ts.store, &root).expect("verify");
         assert_eq!(verify.scanned_locations, 1);
         assert_eq!(verify.healthy_locations, 0);
@@ -2761,40 +2873,35 @@ mod tests {
 
         // 5. Restore bytes, record verified repair receipt, and release both quarantines
         std::fs::write(&replica_path, bytes).expect("restore replica");
-        rabs_cas::materialization::record_verified_repair_receipt(
-            &mut ts.store,
-            &replica_str,
-            "repair-loc-1",
-            "restored-from-source",
-            50,
-        )
-        .expect("loc receipt");
-        rabs_cas::materialization::record_verified_repair_receipt(
-            &mut ts.store,
-            &obj_key,
-            "repair-obj-1",
-            "restored-from-source",
-            51,
-        )
-        .expect("obj receipt");
+        let restored = locate_object_receipt(&mut ts.store, &obj_key).unwrap();
+        assert!(restored.replicas[0].verified_raw);
+        assert!(restored.replicas[0].quarantined);
+        let loc_id = ts
+            .store
+            .verify_quarantine_repair(parse_quarantine_scope("location").unwrap(), &replica_str)
+            .expect("loc receipt");
+        let logical = parse_quarantine_scope("logical-object").unwrap();
+        assert_eq!(
+            ts.store.verify_quarantine_repair(logical, &obj_key),
+            Err(StoreError::QuarantineRequiresRepair)
+        );
 
-        let rel_loc = quarantine_release_receipt(
-            &mut ts.store,
-            "location",
-            &replica_str,
-            "repair-loc-1",
-            None,
-        )
-        .expect("release location");
+        let rel_loc =
+            quarantine_release_receipt(&mut ts.store, "location", &replica_str, &loc_id, None)
+                .expect("release location");
         assert!(rel_loc.released);
-        let rel_obj = quarantine_release_receipt(
-            &mut ts.store,
-            "logical-object",
-            &obj_key,
-            "repair-obj-1",
-            None,
-        )
-        .expect("release logical object");
+        let obj_id = ts
+            .store
+            .verify_quarantine_repair(logical, &obj_key)
+            .expect("obj receipt");
+        assert_ne!(obj_id, loc_id);
+        assert!(
+            quarantine_release_receipt(&mut ts.store, "logical-object", &obj_key, &loc_id, None)
+                .is_err()
+        );
+        let rel_obj =
+            quarantine_release_receipt(&mut ts.store, "logical-object", &obj_key, &obj_id, None)
+                .expect("release logical object");
         assert!(rel_obj.released);
 
         let after_verify = verify_cas_receipt(&mut ts.store, &root).expect("verify after repair");

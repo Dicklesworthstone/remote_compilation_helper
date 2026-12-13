@@ -16,7 +16,7 @@ or a mount lock file. If journal files are incomplete, use the matching
 daemon to recover the store before trying again.
 
 Drain the daemon that owns the CAS before running `gc run`, `worker reconcile`,
-`verify`, `release-verdict record` or `quarantine release`. Verification can
+`verify`, `release-verdict record`, `quarantine verify` or `quarantine release`. Verification can
 repair or quarantine a location. These commands require exclusive ownership
 and the matching `RABS_CLUSTER_ID` (default `local`). Only release recording
 can initialize a missing index. For a schema upgrade, start the matching
@@ -27,6 +27,59 @@ Each successful offline command commits its metadata changes and an
 command, actor, index, cluster, authority term and schema. An offline
 `gc run` retires eligible metadata locations. Physical reclamation uses the
 separate daemon settings below.
+
+## Recover a checksum failure
+
+Use `rch rabs quarantine list --cas-root "$cas"` to identify the exact
+scope and subject. A location subject is the recorded store path, including
+the member offset for a pack. A logical-object subject is a full digest key.
+`rch rabs locate "$object_key" --cas-root "$cas"` shows individual copies.
+It streams each raw file and sets `verified_raw` only when the bytes match
+the requested object key. Missing, unreadable, corrupt, packed and encoded
+copies report `false` in that field. `exists_on_disk` refers to the backing
+file. A restored raw copy can pass the content check while still quarantined.
+`locate` leaves the hold and the store untouched.
+
+At startup the daemon reports a missing replica under a location hold and
+keeps its object key, path and encoding for recovery. The replica stays
+unavailable. If an earlier reconciliation already removed the mapping,
+restore the metadata through verified ingestion before attempting release.
+Copying bytes to an unregistered path cannot prove which object belonged
+there.
+
+Drain the owner before the two offline commands below. Set `cas` to the
+directory containing `meta.sqlite` and `path` to the location subject.
+After restoring the expected bytes from a trusted source, verify the copy
+and release only if verification returned a repair ID.
+
+```bash
+repair_id=$(rch --json rabs quarantine verify location "$path" --cas-root "$cas" |
+  jq -er 'select(.success) | .data.repair_receipt_id') &&
+  rch --json rabs quarantine release location "$path" --cas-root "$cas" \
+    --receipt-id "$repair_id"
+```
+
+If `quarantine list` still shows `scrub-all-replicas-corrupt` for this
+object, use the same pair of commands with `logical-object "$object_key"`
+in place of `location "$path"`. This requires a verified, usable replica.
+The two receipts have different IDs. Inspect the remaining holds before
+restarting service. A release reporting `released: false` found no active
+hold for that scope and subject.
+
+Schema 27 retains earlier evidence. A version 1 repair ID lacks the incident
+binding needed for release. Start the matching daemon to migrate the index,
+then drain it and verify again. Each incident has a sequence per subject,
+independent of the caller's GC or scrub sequence. The repair ID includes
+the recorded cluster, scope, subject, incident, object key, path and encoding.
+The release transaction checks the bytes again, clears the corresponding
+serving blocks and records its decision together. A repeated incident
+invalidates the previous ID even when the expected bytes remain identical.
+
+This repair path supports raw files and verified pack members. A checksum
+of a compressed representation alone cannot prove its decoded contents.
+Ambiguous paths, digest collisions, manifest validity, trust decisions
+and action conflicts require separate investigation. Keep those holds in
+place. Never edit the quarantine flags or remove the mount lock by hand.
 
 ## Explicitly enable physical reclamation
 

@@ -22,6 +22,8 @@ const ACTION_DOMAIN: &str = "rabs.action-key.sha256.v1";
 const MAX_TEXT_BYTES: usize = 4096;
 const LEGACY_SCHEMA_VERSION: u32 = 25;
 const HEADER_SCHEMA_VERSION: u32 = 26;
+// Permit only schemas whose inspection columns have been checked.
+const QUARANTINE_SCHEMA_VERSION: u32 = 27;
 
 /// Maximum number of rows returned in each per-action list.
 pub const INSPECTION_ROW_LIMIT: usize = 64;
@@ -164,7 +166,7 @@ pub struct LabelCount {
 pub struct CasTelemetryInspection {
     pub schema_version: u32,
     pub action_entries: u64,
-    /// Present on schema 26; `None` on schema 25 where `action_key_headers` does not exist.
+    /// Present from schema 26 onward. Schema 25 lacks `action_key_headers`.
     pub action_key_headers: Option<u64>,
     pub actions_with_breakdowns: u64,
     pub publications_total: u64,
@@ -205,11 +207,11 @@ impl fmt::Display for InspectionError {
             Self::UnsupportedSchema { expected, found } => match found {
                 Some(found) => write!(
                     f,
-                    "CAS metadata schema {found} is unsupported; expected {LEGACY_SCHEMA_VERSION} or {expected}; inspection does not run migrations"
+                    "CAS metadata schema {found} is unsupported; expected {LEGACY_SCHEMA_VERSION} through {expected}; inspection does not run migrations"
                 ),
                 None => write!(
                     f,
-                    "CAS metadata has no schema version; expected {LEGACY_SCHEMA_VERSION} or {expected}; inspection does not initialize a store"
+                    "CAS metadata has no schema version; expected {LEGACY_SCHEMA_VERSION} through {expected}; inspection does not initialize a store"
                 ),
             },
             Self::InvalidMetadata(detail) => write!(f, "invalid CAS metadata: {detail}"),
@@ -403,7 +405,7 @@ fn inspect_fragmentation_snapshot(
 
     let mut sampled_actions = Vec::with_capacity(keys.len());
     for action_key in keys {
-        let breakdown_header = if schema_version == HEADER_SCHEMA_VERSION {
+        let breakdown_header = if schema_version >= HEADER_SCHEMA_VERSION {
             optional_row(
                 transaction,
                 "SELECT key_epoch, projection_epoch, action_class_tag FROM action_key_headers \
@@ -461,7 +463,7 @@ fn inspect_telemetry_snapshot(
         "SELECT COUNT(*) FROM action_entries",
         "action entry count",
     )?;
-    let action_key_headers = if schema_version == HEADER_SCHEMA_VERSION {
+    let action_key_headers = if schema_version >= HEADER_SCHEMA_VERSION {
         Some(scalar_u64(
             transaction,
             "SELECT COUNT(*) FROM action_key_headers",
@@ -661,8 +663,11 @@ fn inspect_schema(transaction: &Transaction<'_>) -> Result<u32, InspectionError>
     match found {
         Some(version) if version == i64::from(LEGACY_SCHEMA_VERSION) => Ok(LEGACY_SCHEMA_VERSION),
         Some(version) if version == i64::from(HEADER_SCHEMA_VERSION) => Ok(HEADER_SCHEMA_VERSION),
+        Some(version) if version == i64::from(QUARANTINE_SCHEMA_VERSION) => {
+            Ok(QUARANTINE_SCHEMA_VERSION)
+        }
         _ => Err(InspectionError::UnsupportedSchema {
-            expected: HEADER_SCHEMA_VERSION,
+            expected: QUARANTINE_SCHEMA_VERSION,
             found,
         }),
     }
@@ -688,7 +693,7 @@ fn inspect_snapshot(
             })
         },
     )?;
-    let breakdown_header = if schema_version == HEADER_SCHEMA_VERSION {
+    let breakdown_header = if schema_version >= HEADER_SCHEMA_VERSION {
         optional_row(
             transaction,
             "SELECT key_epoch, projection_epoch, action_class_tag FROM action_key_headers \
@@ -1132,7 +1137,7 @@ mod tests {
         for version in [
             1,
             i64::from(LEGACY_SCHEMA_VERSION) - 1,
-            i64::from(HEADER_SCHEMA_VERSION) + 1,
+            i64::from(SCHEMA_VERSION) + 1,
         ] {
             connection.execute("DELETE FROM schema_epochs", []).unwrap();
             connection
@@ -1157,6 +1162,66 @@ mod tests {
                 .unwrap();
             assert_eq!(tables, 1);
         }
+    }
+
+    #[test]
+    fn schema_26_remains_inspectable_and_legacy_repair_needs_fresh_verification() {
+        use crate::digest_set::{DigestRequest, digest_set};
+        use crate::metadata_store::{
+            QuarantineScope, RabsMetadataStore, RusqliteEngine, SqlMetadataStore, StoreError,
+            digest_key,
+        };
+        let (directory, connection) = database_at_version(HEADER_SCHEMA_VERSION);
+        let bytes = b"restored legacy replica";
+        let object = digest_set(bytes, DigestRequest::default(), None)
+            .unwrap()
+            .atp_content_id;
+        let replica = directory.path().join("replica");
+        std::fs::write(&replica, bytes).unwrap();
+        let path = replica.to_str().unwrap();
+        connection.execute(
+            "INSERT INTO object_locations (object_key, store_path, encoding, quarantined, durable) \
+             VALUES (?1, ?2, 'raw-v1', 1, 1)",
+            params![digest_key(&object), path],
+        ).unwrap();
+        connection
+            .execute(
+                "INSERT INTO quarantines VALUES ('location', ?1, 'scrub-checksum-mismatch')",
+                [path],
+            )
+            .unwrap();
+        connection.execute(
+            "INSERT INTO decision_receipts VALUES ('rabs-quarantine-repair-v1', ?1, 1, 'old', 'legacy')",
+            [path],
+        ).unwrap();
+        assert_eq!(inspect(&directory).schema_version, HEADER_SCHEMA_VERSION);
+        drop(connection);
+        let db = directory.path().join("meta.sqlite");
+        let mut store = SqlMetadataStore::open(RusqliteEngine::open(&db).unwrap()).unwrap();
+        let scope = QuarantineScope::Location;
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+        assert_eq!(
+            store.release_quarantine_with_receipt(scope, path, "old", 2),
+            Err(StoreError::QuarantineRequiresRepair)
+        );
+        assert!(!store.object_located(&object).unwrap());
+        let proof = store.verify_quarantine_repair(scope, path).unwrap();
+        assert!(
+            store
+                .release_quarantine_with_receipt(scope, path, &proof, 2)
+                .unwrap()
+        );
+        assert!(store.object_located(&object).unwrap());
+        let history = store
+            .query(
+                "SELECT decision FROM decision_receipts WHERE kind = 'rabs-quarantine-repair-v1'",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            history,
+            vec![vec![crate::metadata_store::SqlValue::Text("old".into())]]
+        );
     }
 
     #[test]
@@ -1209,7 +1274,7 @@ mod tests {
             )
             .unwrap();
         let inspection = inspect(&directory);
-        assert_eq!(inspection.schema_version, HEADER_SCHEMA_VERSION);
+        assert_eq!(inspection.schema_version, SCHEMA_VERSION);
         assert!(inspection.observed);
         assert!(inspection.entry.is_none());
         assert!(inspection.publication.is_none());
@@ -1380,7 +1445,7 @@ mod tests {
             .unwrap();
         connection
             .execute(
-                "INSERT INTO quarantines VALUES ('action-entry', ?1, 'canonical divergence')",
+                "INSERT INTO quarantines (scope, subject, reason) VALUES ('action-entry', ?1, 'canonical divergence')",
                 [key()],
             )
             .unwrap();
@@ -1713,7 +1778,7 @@ mod tests {
             .unwrap();
         connection
             .execute(
-                "INSERT INTO quarantines VALUES ('action-entry', ?1, 'test quarantine')",
+                "INSERT INTO quarantines (scope, subject, reason) VALUES ('action-entry', ?1, 'test quarantine')",
                 [&k1],
             )
             .unwrap();
@@ -1765,7 +1830,7 @@ mod tests {
 
         let path = directory.path().join("meta.sqlite");
         let window = inspect_fragmentation_window(&path, 2).unwrap();
-        assert_eq!(window.schema_version, HEADER_SCHEMA_VERSION);
+        assert_eq!(window.schema_version, SCHEMA_VERSION);
         assert_eq!(window.total_action_entries, 3);
         assert_eq!(window.total_actions_with_breakdowns, 3);
         assert_eq!(window.sampled_actions.len(), 2);
@@ -1775,7 +1840,7 @@ mod tests {
         assert!(window.sampled_actions[0].breakdown_header.is_some());
 
         let telemetry = inspect_cas_telemetry(&path).unwrap();
-        assert_eq!(telemetry.schema_version, HEADER_SCHEMA_VERSION);
+        assert_eq!(telemetry.schema_version, SCHEMA_VERSION);
         assert_eq!(telemetry.action_entries, 3);
         assert_eq!(telemetry.action_key_headers, Some(3));
         assert_eq!(telemetry.actions_with_breakdowns, 3);

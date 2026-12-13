@@ -1086,7 +1086,7 @@ use crate::metadata_store::QuarantineScope;
 
 /// Decision-receipt kind recorded when a location or logical object is
 /// verified-repaired (required before [`RabsMetadataStore::release_quarantine_with_receipt`]).
-pub const REPAIR_RECEIPT_KIND: &str = "rabs-quarantine-repair-v1";
+pub const REPAIR_RECEIPT_KIND: &str = "rabs-quarantine-repair-v2";
 
 /// Decision-receipt kind recorded when a location or logical object enters
 /// quarantine or escalates during scrub/materialization.
@@ -1215,22 +1215,11 @@ pub fn inspect_quarantine(
     }))
 }
 
-/// Record a verified repair receipt in `decision_receipts` authorizing subsequent
-/// quarantine release via [`RabsMetadataStore::release_quarantine_with_receipt`].
-///
-/// # Errors
-/// Store errors from persisting the receipt.
-pub fn record_verified_repair_receipt(
-    store: &mut dyn RabsMetadataStore,
-    subject: &str,
-    repair_receipt_id: &str,
-    detail: &str,
-    seq: u64,
-) -> Result<(), StoreError> {
-    if repair_receipt_id.trim().is_empty() {
-        return Err(StoreError::QuarantineRequiresRepair);
-    }
-    store.record_decision_receipt(REPAIR_RECEIPT_KIND, subject, seq, repair_receipt_id, detail)
+/// Repair needs a logical content digest. Checking the encoded file's
+/// representation checksum alone cannot establish that identity.
+pub(crate) fn verified_repair_bytes(path: &str, encoding: &str, key: &str) -> bool {
+    matches!(encoding, RAW_PROFILE_V1 | crate::pack::PACK_PROFILE_V1)
+        && verify_location_matches_object_key(path, encoding, key)
 }
 
 /// Verify one recorded location (`raw-v1`, `pack-v1`, or an encoded H030
@@ -1256,7 +1245,7 @@ fn verify_location_matches_object_key(
         else {
             return false;
         };
-        if hex.len() != 64 {
+        if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return false;
         }
         let mut digest_bytes = [0u8; 32];
@@ -1359,8 +1348,9 @@ fn verify_encoded_file_matches_layout(
     actual_hex == expected_encoded_hex
 }
 
-/// Compute the `ATP_OBJECT_CONTENT_DOMAIN` digest key of an on-disk regular file.
-fn verify_file_matches_object_key(path: &str, expected_object_key: &str) -> bool {
+/// Stream a raw replica and compare its ATP content key. Missing, unreadable
+/// and non-regular files fail verification without changing any metadata.
+pub fn verify_file_matches_object_key(path: &str, expected_object_key: &str) -> bool {
     let Ok(mut file) = open_cas_copy(path) else {
         return false;
     };
@@ -1397,8 +1387,23 @@ pub fn quarantine_corrupt_location(
     seq: u64,
 ) -> Result<QuarantineEscalationOutcome, StoreError> {
     let object_key = digest_key(object);
-    store.set_location_quarantined(object, bad_path, true)?;
-    store.add_quarantine(QuarantineScope::Location, bad_path, reason)?;
+    if store
+        .query(
+            "SELECT 1 FROM object_locations WHERE object_key = ?1 AND store_path = ?2",
+            &[
+                SqlValue::Text(object_key.clone()),
+                SqlValue::Text(bad_path.into()),
+            ],
+        )?
+        .is_empty()
+    {
+        return Err(StoreError::Corruption("unknown location".into()));
+    }
+    store.add_quarantine(
+        QuarantineScope::Location,
+        bad_path,
+        "scrub-checksum-mismatch",
+    )?;
     store.record_decision_receipt(
         QUARANTINE_RECEIPT_KIND,
         bad_path,
@@ -1424,7 +1429,11 @@ pub fn quarantine_corrupt_location(
             remaining_healthy_locations: healthy_count,
         })
     } else {
-        store.add_quarantine(QuarantineScope::LogicalObject, &object_key, reason)?;
+        store.add_quarantine(
+            QuarantineScope::LogicalObject,
+            &object_key,
+            "scrub-all-replicas-corrupt",
+        )?;
         store.record_decision_receipt(
             QUARANTINE_RECEIPT_KIND,
             &object_key,
@@ -1494,13 +1503,6 @@ pub fn scrub_and_repair_locations(
         }
 
         for (bad_path, _) in &corrupt_entries {
-            store.query(
-                "UPDATE object_locations SET quarantined = 1 WHERE object_key = ?1 AND store_path = ?2",
-                &[
-                    SqlValue::Text(object_key.clone()),
-                    SqlValue::Text(bad_path.clone()),
-                ],
-            )?;
             store.add_quarantine(
                 QuarantineScope::Location,
                 bad_path,
@@ -1524,6 +1526,16 @@ pub fn scrub_and_repair_locations(
                 if bad_encoding != RAW_PROFILE_V1 {
                     continue;
                 }
+                if store
+                    .query(
+                        "SELECT 1 FROM object_locations WHERE store_path = ?1 LIMIT 2",
+                        &[SqlValue::Text(bad_path.clone())],
+                    )?
+                    .len()
+                    != 1
+                {
+                    continue;
+                }
                 let bad_dest = Path::new(bad_path);
                 let Some(parent) = bad_dest.parent() else {
                     continue;
@@ -1533,23 +1545,17 @@ pub fn scrub_and_repair_locations(
                     && verify_file_matches_object_key(&staging.to_string_lossy(), &object_key)
                     && std::fs::rename(&staging, bad_dest).is_ok()
                 {
-                    let repair_id = format!("scrub-repair-{receipt_seq}");
-                    record_verified_repair_receipt(
-                        store,
-                        bad_path,
-                        &repair_id,
-                        &format!("repaired from verified replica {donor}"),
-                        receipt_seq,
-                    )?;
-                    receipt_seq = receipt_seq.saturating_add(1);
-                    store.release_quarantine_with_receipt(
+                    let repair_id =
+                        store.verify_quarantine_repair(QuarantineScope::Location, bad_path)?;
+                    if store.release_quarantine_with_receipt(
                         QuarantineScope::Location,
                         bad_path,
                         &repair_id,
                         receipt_seq,
-                    )?;
+                    )? {
+                        report.repaired_locations.push(bad_path.clone());
+                    }
                     receipt_seq = receipt_seq.saturating_add(1);
-                    report.repaired_locations.push(bad_path.clone());
                 } else {
                     let _ = std::fs::remove_file(&staging);
                 }
@@ -3267,6 +3273,206 @@ mod tests {
             inspect_quarantine(&mut store, QuarantineScope::LogicalObject, &obj_key)
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn h012_repeated_corruption_invalidates_old_proof_even_at_the_same_scrub_sequence() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"restored content";
+        let (mut store, _, object) = store_with_object(dir.path(), bytes);
+        let path = store.object_locations(&object).unwrap()[0].0.clone();
+        let scope = QuarantineScope::Location;
+        let refused = StoreError::QuarantineRequiresRepair;
+        fs::write(&path, b"bad").unwrap();
+        scrub_and_repair_locations(&mut store, 1).unwrap();
+        assert_eq!(
+            store.verify_quarantine_repair(scope, &path),
+            Err(refused.clone())
+        );
+        assert_eq!(
+            store.set_location_quarantined(&object, &path, false),
+            Err(refused.clone())
+        );
+        fs::write(&path, bytes).unwrap();
+        let first = store.verify_quarantine_repair(scope, &path).unwrap();
+        assert_eq!(store.verify_quarantine_repair(scope, &path).unwrap(), first);
+        assert!(!store.object_located(&object).unwrap());
+        fs::write(&path, b"bad again").unwrap();
+        assert_eq!(
+            store.release_quarantine_with_receipt(scope, &path, &first, 8),
+            Err(refused.clone())
+        );
+        fs::write(&path, bytes).unwrap();
+        assert!(
+            store
+                .release_quarantine_with_receipt(scope, &path, &first, 8)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .release_quarantine_with_receipt(scope, &path, &first, 8)
+                .unwrap()
+        );
+        fs::write(&path, b"new incident").unwrap();
+        scrub_and_repair_locations(&mut store, 1).unwrap();
+        fs::write(&path, bytes).unwrap();
+        let second = store.verify_quarantine_repair(scope, &path).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(
+            store.release_quarantine_with_receipt(scope, &path, &first, 8),
+            Err(refused.clone())
+        );
+        store
+            .add_quarantine(QuarantineScope::ActionEntry, &path, "trust revoked")
+            .unwrap();
+        assert_eq!(
+            store.release_quarantine_with_receipt(QuarantineScope::ActionEntry, &path, &second, 8),
+            Err(refused.clone())
+        );
+        assert_eq!(
+            store.verify_quarantine_repair(QuarantineScope::ActionEntry, &path),
+            Err(refused)
+        );
+        assert!(
+            store
+                .release_quarantine_with_receipt(scope, &path, &second, 8)
+                .unwrap()
+        );
+        assert!(store.object_located(&object).unwrap());
+        assert!(
+            inspect_quarantine(&mut store, QuarantineScope::ActionEntry, &path)
+                .unwrap()
+                .is_some()
+        );
+        let rows = store.query(
+            "SELECT decision FROM decision_receipts WHERE kind = 'rabs-quarantine-release-v2' ORDER BY seq",
+            &[],
+        ).unwrap();
+        assert_eq!(
+            rows,
+            vec![vec![SqlValue::Text(first)], vec![SqlValue::Text(second)]]
+        );
+    }
+
+    #[test]
+    fn h012_repairs_cannot_clear_a_collision_or_an_ambiguous_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, _, object) = store_with_object(dir.path(), b"first");
+        let path = store.object_locations(&object).unwrap()[0].0.clone();
+        let key = digest_key(&object);
+        let logical = QuarantineScope::LogicalObject;
+        store.add_quarantine(logical, &key, "collision").unwrap();
+        assert!(store.verify_quarantine_repair(logical, &key).is_err());
+        assert!(
+            store
+                .add_quarantine(logical, &key, "scrub-all-replicas-corrupt")
+                .is_err()
+        );
+        assert_eq!(
+            inspect_quarantine(&mut store, logical, &key)
+                .unwrap()
+                .unwrap()
+                .reason,
+            "collision"
+        );
+
+        let scope = QuarantineScope::Location;
+        store
+            .add_quarantine(scope, &path, "scrub-checksum-mismatch")
+            .unwrap();
+        let id = store.verify_quarantine_repair(scope, &path).unwrap();
+        let mut other = object.clone();
+        other.bytes[0] ^= 1;
+        store.record_object(&other, 5).unwrap();
+        store
+            .add_location(&other, &path, Some(2), RAW_PROFILE_V1, true)
+            .unwrap();
+        assert!(store.verify_quarantine_repair(scope, &path).is_err());
+        assert!(
+            store
+                .release_quarantine_with_receipt(scope, &path, &id, 3)
+                .is_err()
+        );
+        assert!(!store.object_located(&other).unwrap());
+        assert!(!store.object_located(&object).unwrap());
+    }
+
+    #[test]
+    fn h012_release_rolls_back_as_one_unit_and_only_one_racing_writer_wins() {
+        use crate::metadata_store::{RusqliteEngine, SqlMetadataStore};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("meta.sqlite");
+        let open = || SqlMetadataStore::open(RusqliteEngine::open(&db).unwrap()).unwrap();
+        let (mut store, _, object) = store_with_object(dir.path(), b"good copy");
+        let path = store.object_locations(&object).unwrap()[0].0.clone();
+        let scope = QuarantineScope::Location;
+        store
+            .add_quarantine(scope, &path, "scrub-checksum-mismatch")
+            .unwrap();
+        let id = store.verify_quarantine_repair(scope, &path).unwrap();
+        store.query(
+            "INSERT INTO serving_blocking_quarantines (action_key, scope, subject) VALUES ('dependent', 'location', ?1)",
+            &[SqlValue::Text(path.clone())],
+        ).unwrap();
+        // Abort the last write, after the replica and its serving block moved.
+        store
+            .query(
+                "CREATE TRIGGER interrupt_release BEFORE INSERT ON decision_receipts \
+             WHEN NEW.kind = 'rabs-quarantine-release-v2' AND NEW.reason = 'location seq=99' \
+             BEGIN SELECT RAISE(ABORT, 'interrupted release'); END",
+                &[],
+            )
+            .unwrap();
+        let err = store
+            .release_quarantine_with_receipt(scope, &path, &id, 99)
+            .unwrap_err();
+        assert!(err.to_string().contains("interrupted release"));
+        drop(store);
+        let mut store = open();
+        assert!(!store.object_located(&object).unwrap());
+        assert!(
+            inspect_quarantine(&mut store, scope, &path)
+                .unwrap()
+                .is_some()
+        );
+        let blockers =
+            "SELECT subject FROM serving_blocking_quarantines WHERE action_key = 'dependent'";
+        assert_eq!(store.query(blockers, &[]).unwrap().len(), 1);
+        let mut other = open();
+        let gate = std::sync::Barrier::new(2);
+        let release = |store: &mut SqlMetadataStore<RusqliteEngine>| {
+            gate.wait();
+            match store.release_quarantine_with_receipt(scope, &path, &id, 100) {
+                Ok(won) => won,
+                Err(StoreError::Backend(message)) if message.contains("locked") => false,
+                Err(err) => panic!("unexpected failure: {err}"),
+            }
+        };
+        let winners = std::thread::scope(|threads| {
+            let a = threads.spawn(|| release(&mut store));
+            let b = release(&mut other);
+            usize::from(a.join().unwrap()) + usize::from(b)
+        });
+        assert_eq!(winners, 1);
+        drop((store, other));
+        let mut reopened = open();
+        assert!(reopened.object_located(&object).unwrap());
+        assert!(reopened.query(blockers, &[]).unwrap().is_empty());
+        assert!(
+            !reopened
+                .release_quarantine_with_receipt(scope, &path, &id, 100)
+                .unwrap()
+        );
+        assert_eq!(
+            reopened
+                .query(
+                    "SELECT seq FROM decision_receipts WHERE kind = 'rabs-quarantine-release-v2'",
+                    &[]
+                )
+                .unwrap()
+                .len(),
+            1
         );
     }
 

@@ -1058,6 +1058,30 @@ check and a durable intent before unlink. Even bytes unlinked can remain
 allocated while a reader has a file open. See [CAS maintenance and crash
 recovery](docs/rabs-cas-maintenance.md) for the controls and measurements.
 
+#### Recovering a quarantined replica
+
+A checksum failure can affect one copy while another copy of the object
+still works. `rch rabs verify` scans the store and can repair a bad raw
+copy from a verified raw donor. If no good copy remains, the scrubber can
+also place a hold on the logical object. A hold on an action has a different
+meaning. Restoring a file cannot settle conflicting compiler results.
+
+`rch rabs locate` reads the raw replicas of one object. Its `verified_raw`
+flag answers whether the bytes match the object key at inspection time.
+The separate `quarantined` flag tells you whether a copy remains on hold.
+
+After restoring a replica from a trusted source, use
+`rch rabs quarantine verify` to check **one** replacement against the
+recorded content digest. This offline operation returns a repair ID and
+leaves the hold in place. `quarantine release` checks the incident and
+reads the same replica again. A repair ID from an earlier failure at the
+same path cannot release the current hold.
+
+Release a repaired location first. If the logical object also has a scrub
+hold, verify and release that subject separately using its full object key.
+The [quarantine recovery example](docs/rabs-cas-maintenance.md#recover-a-checksum-failure)
+shows both commands and the limits of byte verification.
+
 ### Named Cargo JSON for installer consumers
 
 An installer can request caller-visible Cargo JSON when building named binaries

@@ -69,8 +69,12 @@ use rabs_protocol::worker_fence::{
 /// (every execution lease links through its attempt); v22 = peer
 /// authority incarnation fencing (legacy rows require a newer term);
 /// v23 = credential-generation fencing (legacy unknown generations fail closed);
-/// v26 = immutable action-key headers for complete key reconstruction.
-pub const SCHEMA_VERSION: u32 = 26;
+/// v26 = immutable action-key headers for complete key reconstruction;
+/// v27 = quarantine incidents bound to a verified replacement.
+pub const SCHEMA_VERSION: u32 = 27;
+
+const INCIDENT_KIND: &str = "rabs-quarantine-incident-v2";
+const RELEASE_KIND: &str = "rabs-quarantine-release-v2";
 
 /// One transactional, versioned migration step.
 pub struct Migration {
@@ -545,6 +549,12 @@ pub const MIGRATIONS: &[Migration] = &[
          key_epoch INTEGER NOT NULL, projection_epoch INTEGER NOT NULL, \
          action_class_tag INTEGER NOT NULL)",
         ],
+    },
+    Migration {
+        // Zero marks an unbound legacy hold. Only a fresh verification can
+        // bind it. Keep all v1 evidence as history, never release authority.
+        version: 27,
+        statements: &["ALTER TABLE quarantines ADD COLUMN incident INTEGER NOT NULL DEFAULT 0"],
     },
 ];
 
@@ -1555,9 +1565,16 @@ pub trait RabsMetadataStore {
         reason: &str,
     ) -> Result<(), StoreError>;
 
-    /// Release a scoped quarantine row iff a verified repair receipt
-    /// (`kind = "rabs-quarantine-repair-v1"`, `subject`, `decision = repair_receipt_id`)
-    /// is recorded in `decision_receipts` (H012; risk R51). Returns `Ok(true)` when
+    /// Verify the replacement for a scrub incident and persist its scoped
+    /// receipt. Byte checks cannot resolve semantic or trust incidents.
+    fn verify_quarantine_repair(
+        &mut self,
+        scope: QuarantineScope,
+        subject: &str,
+    ) -> Result<String, StoreError>;
+
+    /// Release only after rechecking the incident, namespace and exact
+    /// verified replacement in one transaction. Returns `Ok(true)` when
     /// a quarantine row was released, `Ok(false)` when no matching quarantine row
     /// existed, or `Err(StoreError::QuarantineRequiresRepair)` when the repair
     /// receipt is missing.
@@ -2494,6 +2511,11 @@ impl<E: SqlEngine> SqlMetadataStore<E> {
                 0
             }
         };
+        if applied > SCHEMA_VERSION {
+            return Err(StoreError::Corruption(format!(
+                "unsupported future CAS schema {applied}"
+            )));
+        }
         let Some(first_pending) = MIGRATIONS
             .iter()
             .position(|migration| migration.version > applied)
@@ -2602,6 +2624,191 @@ impl<E: SqlEngine> SqlMetadataStore<E> {
         result
     }
 
+    // Keep the high-water mark after release. Receipt sequence numbers in
+    // this namespace are per subject across ALL scopes. Caller-provided
+    // scrub/GC sequences can repeat, so they cannot identify an incident.
+    fn start_quarantine(
+        engine: &mut E,
+        scope: QuarantineScope,
+        subject: &str,
+        reason: &str,
+    ) -> Result<i64, StoreError> {
+        let subject = SqlValue::Text(subject.into());
+        let kind = SqlValue::Text(INCIDENT_KIND.into());
+        let high = engine.query(
+            "SELECT COALESCE(MAX(seq), 0) FROM decision_receipts WHERE kind = ?1 AND subject = ?2",
+            &[kind.clone(), subject.clone()],
+        )?;
+        let incident = match high.first().and_then(|row| row.first()) {
+            Some(SqlValue::Int(last)) if *last >= 0 && *last < i64::MAX => last + 1,
+            _ => {
+                return Err(StoreError::Corruption(
+                    "quarantine incident sequence".into(),
+                ));
+            }
+        };
+        let scope_name = SqlValue::Text(scope.as_str().into());
+        let reason = SqlValue::Text(reason.into());
+        engine.execute(
+            "INSERT INTO decision_receipts (kind, subject, seq, decision, reason) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            &[
+                kind,
+                subject.clone(),
+                SqlValue::Int(incident),
+                scope_name.clone(),
+                reason.clone(),
+            ],
+        )?;
+        if scope == QuarantineScope::Location {
+            engine.execute(
+                "UPDATE object_locations SET quarantined = 1 WHERE store_path = ?1",
+                std::slice::from_ref(&subject),
+            )?;
+        }
+        engine.execute(
+            "INSERT OR REPLACE INTO quarantines (scope, subject, reason, incident) \
+             VALUES (?1, ?2, ?3, ?4)",
+            &[scope_name, subject, reason, SqlValue::Int(incident)],
+        )?;
+        Ok(incident)
+    }
+
+    fn current_quarantine(
+        engine: &mut E,
+        scope: QuarantineScope,
+        subject: &str,
+    ) -> Result<Option<(i64, String)>, StoreError> {
+        let rows = engine.query(
+            "SELECT incident, reason FROM quarantines WHERE scope = ?1 AND subject = ?2",
+            &[
+                SqlValue::Text(scope.as_str().into()),
+                SqlValue::Text(subject.into()),
+            ],
+        )?;
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        let [SqlValue::Int(incident), SqlValue::Text(reason)] = row.as_slice() else {
+            return Err(StoreError::Corruption("quarantine incident".into()));
+        };
+        Ok(Some((*incident, reason.clone())))
+    }
+
+    /// Only a digest mismatch can be resolved by re-reading object bytes.
+    /// A valid file alone cannot resolve a collision, an invalid manifest,
+    /// a trust decision or a divergent action.
+    fn byte_repair_incident(
+        engine: &mut E,
+        scope: QuarantineScope,
+        subject: &str,
+        incident: i64,
+        reason: &str,
+    ) -> Result<i64, StoreError> {
+        if !matches!(
+            (scope, reason),
+            (QuarantineScope::Location, "scrub-checksum-mismatch")
+                | (QuarantineScope::LogicalObject, "scrub-all-replicas-corrupt")
+        ) {
+            return Err(StoreError::QuarantineRequiresRepair);
+        }
+        if incident == 0 {
+            // Legacy rows acquire an identity only if verification commits.
+            return Self::start_quarantine(engine, scope, subject, reason);
+        }
+        let rows = engine.query(
+            "SELECT 1 FROM decision_receipts WHERE kind = ?1 AND subject = ?2 \
+             AND seq = ?3 AND decision = ?4 AND reason = ?5",
+            &[
+                SqlValue::Text(INCIDENT_KIND.into()),
+                SqlValue::Text(subject.into()),
+                SqlValue::Int(incident),
+                SqlValue::Text(scope.as_str().into()),
+                SqlValue::Text(reason.into()),
+            ],
+        )?;
+        if rows.len() != 1 {
+            return Err(StoreError::QuarantineRequiresRepair);
+        }
+        Ok(incident)
+    }
+
+    /// Return the receipt ID and the *specific* verified replica. A logical
+    /// repair requires an independently usable location. Location repairs
+    /// must never clear another object's flag at an ambiguous store path.
+    fn verified_replacement(
+        engine: &mut E,
+        scope: QuarantineScope,
+        subject: &str,
+        incident: i64,
+        required_path: Option<&str>,
+    ) -> Result<(String, String), StoreError> {
+        use sha2::{Digest as _, Sha256};
+        let clusters = engine.query(
+            "SELECT DISTINCT cluster_id FROM coordinator_authorities LIMIT 2",
+            &[],
+        )?;
+        let namespace = match clusters.as_slice() {
+            [] => "unbound".to_owned(),
+            [row] => match row.as_slice() {
+                [SqlValue::Text(name)] if !name.is_empty() => format!("cluster:{name}"),
+                _ => return Err(StoreError::QuarantineRequiresRepair),
+            },
+            _ => return Err(StoreError::QuarantineRequiresRepair),
+        };
+        let sql = match scope {
+            QuarantineScope::Location => {
+                "SELECT object_key, store_path, encoding, quarantined FROM object_locations \
+                 WHERE store_path = ?1 LIMIT 2"
+            }
+            QuarantineScope::LogicalObject => {
+                "SELECT object_key, store_path, encoding, quarantined FROM object_locations \
+                 WHERE object_key = ?1 AND quarantined = 0 ORDER BY store_path"
+            }
+            QuarantineScope::ActionEntry => return Err(StoreError::QuarantineRequiresRepair),
+        };
+        let rows = engine.query(sql, &[SqlValue::Text(subject.into())])?;
+        if scope == QuarantineScope::Location && rows.len() != 1 {
+            return Err(StoreError::QuarantineRequiresRepair);
+        }
+        for row in &rows {
+            let [
+                SqlValue::Text(key),
+                SqlValue::Text(path),
+                SqlValue::Text(encoding),
+                SqlValue::Int(flag),
+            ] = row.as_slice()
+            else {
+                return Err(StoreError::Corruption("quarantine replica".into()));
+            };
+            if required_path.is_some_and(|required| required != path)
+                || *flag != i64::from(scope == QuarantineScope::Location)
+                || (scope == QuarantineScope::LogicalObject
+                    && Self::current_quarantine(engine, QuarantineScope::Location, path)?.is_some())
+                || !crate::materialization::verified_repair_bytes(path, encoding, key)
+            {
+                continue;
+            }
+            let mut hash = Sha256::new();
+            hash.update(b"rabs-quarantine-repair-v2\0");
+            hash.update(incident.to_be_bytes());
+            for field in [
+                namespace.as_str(),
+                scope.as_str(),
+                subject,
+                key,
+                path,
+                encoding,
+            ] {
+                hash.update((field.len() as u64).to_be_bytes());
+                hash.update(field.as_bytes());
+            }
+            let id = format!("repair-v2-{}", hex(&hash.finalize()));
+            return Ok((id, path.clone()));
+        }
+        Err(StoreError::QuarantineRequiresRepair)
+    }
+
     /// Row helpers never open transactions: the public operation owns the
     /// complete commit and rollback boundary, including compound writes.
     fn record_object_row(
@@ -2648,7 +2855,8 @@ impl<E: SqlEngine> SqlMetadataStore<E> {
             };
             expect_u64(value, "quarantined")? != 0
         } else {
-            false
+            // Re-registering a retired replica must not bypass a path hold.
+            Self::current_quarantine(engine, QuarantineScope::Location, store_path)?.is_some()
         };
         engine.execute(
             "INSERT OR REPLACE INTO object_locations \
@@ -3928,10 +4136,11 @@ impl<E: SqlEngine> RabsMetadataStore for SqlMetadataStore<E> {
                 }
                 // Different descriptor for the same key: quarantine, never
                 // overwrite.
-                engine.execute(
-                    "INSERT OR REPLACE INTO quarantines (scope, subject, reason) \
-                     VALUES ('action-entry', ?1, 'publication descriptor conflict')",
-                    &[SqlValue::Text(action)],
+                Self::start_quarantine(
+                    engine,
+                    QuarantineScope::ActionEntry,
+                    &action,
+                    "publication descriptor conflict",
                 )?;
                 require_live_lease()?;
                 return Ok(CommitOutcome::ConflictQuarantined);
@@ -4259,6 +4468,15 @@ impl<E: SqlEngine> RabsMetadataStore for SqlMetadataStore<E> {
         let key = digest_key(object);
         let path = store_path.to_owned();
         self.in_txn(move |engine| {
+            if let Some((_, reason)) =
+                Self::current_quarantine(engine, QuarantineScope::Location, &path)?
+            {
+                if !quarantined {
+                    return Err(StoreError::QuarantineRequiresRepair);
+                }
+                // Another failure at this path invalidates any pending proof.
+                Self::start_quarantine(engine, QuarantineScope::Location, &path, &reason)?;
+            }
             let changed = engine.execute(
                 "UPDATE object_locations SET quarantined = ?1 \
                  WHERE object_key = ?2 AND store_path = ?3",
@@ -4611,19 +4829,69 @@ impl<E: SqlEngine> RabsMetadataStore for SqlMetadataStore<E> {
         subject: &str,
         reason: &str,
     ) -> Result<(), StoreError> {
-        let subject = subject.to_owned();
-        let reason = reason.to_owned();
-        self.in_txn(move |engine| {
-            engine.execute(
-                "INSERT OR REPLACE INTO quarantines (scope, subject, reason) \
-                 VALUES (?1, ?2, ?3)",
+        self.in_txn(|engine| {
+            // A subsequent scrub cannot downgrade a collision or trust hold.
+            if matches!(
+                reason,
+                "scrub-checksum-mismatch" | "scrub-all-replicas-corrupt"
+            ) && let Some((_, prior)) = Self::current_quarantine(engine, scope, subject)?
+                && prior != reason
+            {
+                return Err(StoreError::QuarantineRequiresRepair);
+            }
+            Self::start_quarantine(engine, scope, subject, reason)?;
+            Ok(())
+        })
+    }
+
+    fn verify_quarantine_repair(
+        &mut self,
+        scope: QuarantineScope,
+        subject: &str,
+    ) -> Result<String, StoreError> {
+        self.in_txn(|engine| {
+            let (incident, reason) = Self::current_quarantine(engine, scope, subject)?
+                .ok_or(StoreError::QuarantineRequiresRepair)?;
+            let incident = Self::byte_repair_incident(engine, scope, subject, incident, &reason)?;
+            let (id, path) = Self::verified_replacement(engine, scope, subject, incident, None)?;
+            let kind = SqlValue::Text(crate::materialization::REPAIR_RECEIPT_KIND.into());
+            let existing = engine.query(
+                "SELECT decision, reason FROM decision_receipts \
+                 WHERE kind = ?1 AND subject = ?2 AND seq = ?3",
                 &[
-                    SqlValue::Text(scope.as_str().to_owned()),
-                    SqlValue::Text(subject),
-                    SqlValue::Text(reason),
+                    kind.clone(),
+                    SqlValue::Text(subject.into()),
+                    SqlValue::Int(incident),
                 ],
             )?;
-            Ok(())
+            let mut generation = incident;
+            if let Some(row) = existing.first() {
+                if matches!(row.as_slice(), [SqlValue::Text(old_id), SqlValue::Text(old_path)]
+                    if *old_id == id && *old_path == path)
+                {
+                    return Ok(id);
+                }
+                // A different replacement is a new decision. Never overwrite
+                // the original receipt or let it authorize the new copy.
+                generation = Self::start_quarantine(engine, scope, subject, &reason)?;
+            }
+            let id = if generation == incident {
+                id
+            } else {
+                Self::verified_replacement(engine, scope, subject, generation, Some(&path))?.0
+            };
+            engine.execute(
+                "INSERT INTO decision_receipts (kind, subject, seq, decision, reason) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                &[
+                    kind,
+                    SqlValue::Text(subject.into()),
+                    SqlValue::Int(generation),
+                    SqlValue::Text(id.clone()),
+                    SqlValue::Text(path),
+                ],
+            )?;
+            Ok(id)
         })
     }
 
@@ -4637,40 +4905,44 @@ impl<E: SqlEngine> RabsMetadataStore for SqlMetadataStore<E> {
         if repair_receipt_id.trim().is_empty() {
             return Err(StoreError::QuarantineRequiresRepair);
         }
-        let seq =
-            i64::try_from(seq).map_err(|_| StoreError::Corruption("seq out of range".into()))?;
-        let scope_str = scope.as_str().to_owned();
-        let subject = subject.to_owned();
-        let receipt_id = repair_receipt_id.to_owned();
-        self.in_txn(move |engine| {
-            let existing = engine.query(
-                "SELECT 1 FROM quarantines WHERE scope = ?1 AND subject = ?2 LIMIT 1",
-                &[
-                    SqlValue::Text(scope_str.clone()),
-                    SqlValue::Text(subject.clone()),
-                ],
-            )?;
-            if existing.is_empty() {
+        let seq = to_seq(seq, "release sequence")?;
+        self.in_txn(|engine| {
+            let Some((incident, reason)) = Self::current_quarantine(engine, scope, subject)? else {
                 return Ok(false);
-            }
-            let repair = engine.query(
-                "SELECT 1 FROM decision_receipts \
-                 WHERE kind = 'rabs-quarantine-repair-v1' AND subject = ?1 AND decision = ?2 LIMIT 1",
-                &[
-                    SqlValue::Text(subject.clone()),
-                    SqlValue::Text(receipt_id.clone()),
-                ],
-            )?;
-            if repair.is_empty() {
+            };
+            if incident <= 0 {
                 return Err(StoreError::QuarantineRequiresRepair);
             }
-            engine.execute(
-                "DELETE FROM quarantines WHERE scope = ?1 AND subject = ?2",
+            Self::byte_repair_incident(engine, scope, subject, incident, &reason)?;
+            let scope_str = scope.as_str().to_owned();
+            let repair = engine.query(
+                "SELECT reason FROM decision_receipts WHERE kind = ?1 AND subject = ?2 \
+                 AND seq = ?3 AND decision = ?4",
+                &[
+                    SqlValue::Text(crate::materialization::REPAIR_RECEIPT_KIND.into()),
+                    SqlValue::Text(subject.into()),
+                    SqlValue::Int(incident),
+                    SqlValue::Text(repair_receipt_id.into()),
+                ],
+            )?;
+            let Some(SqlValue::Text(path)) = repair.first().and_then(|row| row.first()) else {
+                return Err(StoreError::QuarantineRequiresRepair);
+            };
+            let (id, _) = Self::verified_replacement(engine, scope, subject, incident, Some(path))?;
+            if id != repair_receipt_id {
+                return Err(StoreError::QuarantineRequiresRepair);
+            }
+            let subject = subject.to_owned();
+            if engine.execute(
+                "DELETE FROM quarantines WHERE scope = ?1 AND subject = ?2 AND incident = ?3",
                 &[
                     SqlValue::Text(scope_str.clone()),
                     SqlValue::Text(subject.clone()),
+                    SqlValue::Int(incident),
                 ],
-            )?;
+            )? != 1 {
+                return Err(StoreError::QuarantineRequiresRepair);
+            }
             engine.execute(
                 "DELETE FROM serving_blocking_quarantines WHERE scope = ?1 AND subject = ?2",
                 &[
@@ -4678,20 +4950,23 @@ impl<E: SqlEngine> RabsMetadataStore for SqlMetadataStore<E> {
                     SqlValue::Text(subject.clone()),
                 ],
             )?;
-            if scope == QuarantineScope::Location {
-                engine.execute(
-                    "UPDATE object_locations SET quarantined = 0 WHERE store_path = ?1",
+            if scope == QuarantineScope::Location
+                && engine.execute(
+                    "UPDATE object_locations SET quarantined = 0 WHERE store_path = ?1 AND quarantined = 1",
                     &[SqlValue::Text(subject.clone())],
-                )?;
+                )? != 1
+            {
+                return Err(StoreError::QuarantineRequiresRepair);
             }
             engine.execute(
-                "INSERT OR REPLACE INTO decision_receipts (kind, subject, seq, decision, reason) \
-                 VALUES ('rabs-quarantine-release-v1', ?1, ?2, ?3, ?4)",
+                "INSERT INTO decision_receipts (kind, subject, seq, decision, reason) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
                 &[
+                    SqlValue::Text(RELEASE_KIND.into()),
                     SqlValue::Text(subject),
-                    SqlValue::Int(seq),
-                    SqlValue::Text(receipt_id),
-                    SqlValue::Text(scope_str),
+                    SqlValue::Int(incident),
+                    SqlValue::Text(id),
+                    SqlValue::Text(format!("{scope_str} seq={seq}")),
                 ],
             )?;
             Ok(true)
@@ -5394,14 +5669,17 @@ impl<E: SqlEngine> RabsMetadataStore for SqlMetadataStore<E> {
                     Some(value) => expect_u64(value, "peer credential generation")?,
                     None => return Err(StoreError::Corruption("peer high-water shape".into())),
                 };
-                if (credential_generation, term) < (stored_generation, stored) {
-                    return Err(StoreError::StalePeerAuthority);
-                }
-                if (credential_generation, term) == (stored_generation, stored) {
-                    if !matches!(row.get(1), Some(SqlValue::Blob(bytes)) if bytes.as_slice() == incarnation.to_be_bytes()) {
-                        return Err(StoreError::StalePeerAuthority);
+                // Terms restart with each credential generation. Only a
+                // strictly newer pair may advance the stored high-water mark.
+                match (credential_generation, term).cmp(&(stored_generation, stored)) {
+                    std::cmp::Ordering::Less => return Err(StoreError::StalePeerAuthority),
+                    std::cmp::Ordering::Equal => {
+                        return match row.get(1) {
+                            Some(SqlValue::Blob(bytes)) if bytes.as_slice() == incarnation.to_be_bytes() => Ok(()),
+                            _ => Err(StoreError::StalePeerAuthority),
+                        };
                     }
-                    return Ok(());
+                    std::cmp::Ordering::Greater => {}
                 }
             }
             engine.execute(
@@ -6261,6 +6539,12 @@ impl<E: SqlEngine> RabsMetadataStore for SqlMetadataStore<E> {
         decision: &str,
         reason: &str,
     ) -> Result<(), StoreError> {
+        if matches!(
+            kind,
+            INCIDENT_KIND | RELEASE_KIND | crate::materialization::REPAIR_RECEIPT_KIND
+        ) {
+            return Err(StoreError::QuarantineRequiresRepair);
+        }
         let kind = kind.to_owned();
         let subject = subject.to_owned();
         let seq = to_seq(seq, "seq")?;
@@ -7440,7 +7724,7 @@ impl<E: SqlEngine> RabsMetadataStore for SqlMetadataStore<E> {
             ),
             (
                 "quarantines",
-                "SELECT scope, subject, reason FROM quarantines ORDER BY scope, subject",
+                "SELECT scope, subject, reason, incident FROM quarantines ORDER BY scope, subject",
             ),
             (
                 "verification_samples",
@@ -11376,7 +11660,7 @@ mod action_key_provenance_tests {
         assert_eq!(store.engine.commits, 1);
         assert_eq!(snapshot(&mut store), before);
         let upgraded = inspect_action(&directory.path().join("meta.sqlite"), &action_key).unwrap();
-        assert_eq!(upgraded.schema_version, 26);
+        assert_eq!(upgraded.schema_version, SCHEMA_VERSION);
         assert!(upgraded.breakdown_header.is_none());
         assert_eq!(upgraded.breakdown, legacy.breakdown);
         assert_eq!(upgraded.runtime_class, legacy.runtime_class);

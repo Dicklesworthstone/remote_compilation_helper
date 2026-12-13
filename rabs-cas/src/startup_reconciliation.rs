@@ -211,6 +211,14 @@ impl FilesystemReality for SetFilesystem {
 /// One observed drift item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Drift {
+    /// A vanished replica is still under a scoped hold. Retain the binding
+    /// needed to verify restored bytes without making the copy selectable.
+    MissingQuarantinedLocation {
+        /// Expected object digest key.
+        object_key: String,
+        /// Subject of the location hold.
+        store_path: String,
+    },
     /// Metadata claimed a location whose path is gone; row removed.
     MissingLocationRepaired {
         /// Object digest key.
@@ -325,11 +333,26 @@ pub fn reconcile_startup(
             Ok((row, physical))
         })
         .collect::<Result<Vec<_>, StoreError>>()?;
-    // 1. Location rows vs reality: vanished copies are repaired away.
+    // 1. Drop vanished copies except for the identity of a replica under
+    // quarantine. Losing its key and encoding would make repair impossible.
     let mut claimed_paths = std::collections::BTreeSet::new();
     for (row, physical) in locations {
         claimed_paths.insert(physical.clone());
         if !filesystem.exists(&physical) {
+            if row.quarantined
+                && crate::materialization::inspect_quarantine(
+                    store,
+                    QuarantineScope::Location,
+                    &row.store_path,
+                )?
+                .is_some()
+            {
+                reported.push(Drift::MissingQuarantinedLocation {
+                    object_key: row.object_key,
+                    store_path: row.store_path,
+                });
+                continue;
+            }
             store.remove_location_by_key(&row.object_key, &row.store_path)?;
             repaired.push(Drift::MissingLocationRepaired {
                 object_key: row.object_key,
@@ -603,6 +626,62 @@ mod tests {
                 .map(|s| (*s).to_owned())
                 .collect(),
         }
+    }
+
+    #[test]
+    fn missing_replica_keeps_its_repair_binding_across_startup() {
+        use crate::digest_set::{DigestRequest, digest_set};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("meta.sqlite");
+        let open = || SqlMetadataStore::open(RusqliteEngine::open(&db).unwrap()).unwrap();
+        let mut store = open();
+        let path = dir.path().join("missing.raw");
+        let path = path.to_str().unwrap();
+        let bytes = b"restored after restart";
+        let object = digest_set(bytes, DigestRequest::default(), None)
+            .unwrap()
+            .atp_content_id;
+        let key = digest_key(&object);
+        store
+            .record_object_location(
+                &object,
+                bytes.len() as u64,
+                path,
+                Some(1),
+                crate::blob_store::RAW_PROFILE_V1,
+                true,
+            )
+            .unwrap();
+        crate::materialization::scrub_and_repair_locations(&mut store, 2).unwrap();
+        drop(store);
+
+        let mut store = open();
+        let report = reconcile_startup(&mut store, &SetFilesystem::default()).unwrap();
+        assert!(report.repaired.is_empty());
+        assert_eq!(
+            report.reported,
+            [Drift::MissingQuarantinedLocation {
+                object_key: key.clone(),
+                store_path: path.into(),
+            }]
+        );
+        assert!(!store.object_located(&object).unwrap());
+        let location = QuarantineScope::Location;
+        assert_eq!(
+            store.verify_quarantine_repair(location, path),
+            Err(StoreError::QuarantineRequiresRepair)
+        );
+        std::fs::write(path, bytes).unwrap();
+        for (scope, subject) in [(location, path), (QuarantineScope::LogicalObject, &key)] {
+            let id = store.verify_quarantine_repair(scope, subject).unwrap();
+            assert!(
+                store
+                    .release_quarantine_with_receipt(scope, subject, &id, 3)
+                    .unwrap()
+            );
+        }
+        assert!(store.object_located(&object).unwrap());
     }
 
     #[test]
