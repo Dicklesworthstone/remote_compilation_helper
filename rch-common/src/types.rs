@@ -1689,9 +1689,9 @@ impl WorkerCapabilities {
         self.rustc_version.is_some()
     }
 
-    /// Whether this snapshot can satisfy a command's required runtime.
-    /// Use the same predicate for selection, affinity fallback and final slot
-    /// admission so historical success cannot override fresh negative evidence.
+    /// Whether this snapshot has the required runtime without selecting a Rust
+    /// toolchain. Rust uses the default Rust/Cargo probe; daemon admission can
+    /// instead use an installed pin's inventory, subject to exact preflight.
     /// `cargo zigbuild` also needs usable Rust/Cargo, not just its two helpers.
     #[must_use]
     pub fn has_runtime(&self, required: RequiredRuntime) -> bool {

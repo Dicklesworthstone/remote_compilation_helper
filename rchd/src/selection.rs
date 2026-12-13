@@ -1956,7 +1956,7 @@ impl WorkerSelector {
                 active_project_exclusion_count += 1;
             }
 
-            let runtime_available = capabilities.has_runtime(requirements.required_runtime());
+            let runtime_available = requirements.runtime_available(&capabilities);
 
             let component_mismatch = requirements.component_mismatch(&capabilities);
             let tool_mismatch = requirements.tool_mismatch(&capabilities);
@@ -2672,7 +2672,8 @@ impl WorkerSelector {
             }
 
             // Filter by required runtime
-            let has_required_runtime = worker.has_runtime(requirements.required_runtime()).await;
+            let capabilities = worker.capabilities().await;
+            let has_required_runtime = requirements.runtime_available(&capabilities);
 
             if excluded_worker_ids.contains(worker_id.as_str()) {
                 debug!(
@@ -2714,7 +2715,6 @@ impl WorkerSelector {
                 }
             }
 
-            let capabilities = worker.capabilities().await;
             if let Some(reason) = requirements.tool_mismatch(&capabilities) {
                 debug!("Worker {} excluded: {}", worker_id, reason);
                 metrics::inc_reliability_error("selection", "required_tool_missing");
@@ -4190,7 +4190,8 @@ pub async fn select_worker_with_config(
         }
 
         // Check required runtime capability
-        let has_required_runtime = worker.has_runtime(requirements.required_runtime()).await;
+        let capabilities = worker.capabilities().await;
+        let has_required_runtime = requirements.runtime_available(&capabilities);
 
         if !has_required_runtime {
             debug!(
@@ -4202,7 +4203,6 @@ pub async fn select_worker_with_config(
 
         any_has_runtime = true;
 
-        let capabilities = worker.capabilities().await;
         if let Some(reason) = requirements.tool_mismatch(&capabilities) {
             debug!("Worker {} excluded: {}", worker_id, reason);
             continue;
@@ -7557,6 +7557,129 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
         assert!(
             required_tool_capability_mismatch(&request, &WorkerCapabilities::default()).is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn pinned_runtime_without_default_is_consistent_across_selection_paths() {
+        let _guard = test_guard!();
+        for warning in [
+            "rustc version probe failed: no default toolchain configured",
+            "rustc version probe failed: rustc is not installed for default stable",
+        ] {
+            for (runtime, command) in [
+                (RequiredRuntime::Rust, "cargo +1.99.0 build"),
+                (RequiredRuntime::Zig, "cargo +1.99.0 zigbuild"),
+            ] {
+                let pool = WorkerPool::new();
+                let worker = make_worker("pinned-runtime", 8, 80.0);
+                worker
+                    .set_capabilities(WorkerCapabilities {
+                        rustup_toolchains: vec![
+                            "1.99.0-x86_64-unknown-linux-gnu".into(),
+                            "stable-x86_64-unknown-linux-gnu".into(),
+                        ],
+                        rustup_components: vec![
+                            "1.99.0-x86_64-unknown-linux-gnu:rustc".into(),
+                            "1.99.0-x86_64-unknown-linux-gnu:cargo".into(),
+                        ],
+                        zig_version: Some("zig fixture".into()),
+                        cargo_zigbuild_version: Some("cargo-zigbuild fixture".into()),
+                        probe_warnings: vec![warning.into()],
+                        ..Default::default()
+                    })
+                    .await;
+                pool.add_worker_state(worker).await;
+                let selector = budgeted_fixture_selector(&pool, WorkerSelector::default()).await;
+                let worker = pool.get(&WorkerId::new("pinned-runtime")).await.unwrap();
+                let mut request = pinned_component_request("pinned-runtime-project", command);
+                request.required_runtime = runtime;
+                request.toolchain = Some(ToolchainInfo::new("1.99.0", None, "1.99.0"));
+                request.preferred_workers = vec![WorkerId::new("pinned-runtime")];
+                // This is an execution-evidence double. Inventory must let
+                // selection reach the real preflight, whose verdict remains
+                // mandatory at reservation; it is not a live-worker proof.
+                worker
+                    .record_toolchain_preflight("1.99.0".into(), true, None)
+                    .await;
+                selector
+                    .record_success("pinned-runtime", &request.project)
+                    .await;
+
+                let selected = selector.select(&pool, &request).await;
+                assert_eq!(
+                    selected.reason,
+                    SelectionReason::Success,
+                    "{runtime:?}: {warning}"
+                );
+                assert!(Arc::ptr_eq(&worker, selected.worker.as_ref().unwrap()));
+                let diagnostics = selector
+                    .build_selection_diagnostics(&pool, &request, &HashSet::new())
+                    .await;
+                assert!(diagnostics.workers[0].runtime_available);
+                assert_eq!(
+                    diagnostics.workers[0].final_decision,
+                    WorkerSelectionDiagnosticDecision::Allow
+                );
+                assert_eq!(
+                    selector
+                        .try_fallback(&pool, &request, &HashSet::new())
+                        .await
+                        .as_deref(),
+                    Some("pinned-runtime")
+                );
+                let legacy = select_worker_with_config(
+                    &pool,
+                    &request,
+                    &SelectionWeights::default(),
+                    &CircuitBreakerConfig::default(),
+                )
+                .await;
+                assert_eq!(legacy.reason, SelectionReason::Success);
+
+                let mut unpinned = request.clone();
+                unpinned.toolchain = None;
+                unpinned.command = Some("cargo build".into());
+                let rejected = selector.select(&pool, &unpinned).await;
+                assert!(rejected.worker.is_none());
+                assert!(matches!(
+                    rejected.reason,
+                    SelectionReason::NoWorkersWithRuntime(_)
+                ));
+                assert!(!rejected.diagnostics.unwrap().workers[0].runtime_available);
+                assert!(
+                    selector
+                        .try_fallback(&pool, &unpinned, &HashSet::new())
+                        .await
+                        .is_none()
+                );
+
+                worker
+                    .record_toolchain_preflight(
+                        "1.99.0".into(),
+                        false,
+                        Some("toolchain_preflight_command_failed:1:selected cargo failed".into()),
+                    )
+                    .await;
+                let rejected = selector.select(&pool, &request).await;
+                assert!(rejected.worker.is_none());
+                assert_eq!(rejected.reason, SelectionReason::AllWorkersFailedPreflight);
+                let diagnostic = &rejected.diagnostics.as_ref().unwrap().workers[0];
+                assert!(diagnostic.runtime_available);
+                assert!(
+                    diagnostic
+                        .reason_codes
+                        .iter()
+                        .any(|code| code == "toolchain.preflight_failed")
+                );
+                assert!(
+                    selector
+                        .try_fallback(&pool, &request, &HashSet::new())
+                        .await
+                        .is_none()
+                );
+                assert_eq!(worker.used_slots(), 0);
+            }
+        }
     }
 
     #[tokio::test]
@@ -14003,8 +14126,8 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
             last_success.set_capabilities(capabilities).await;
             assert_eq!(last_success.status().await, WorkerStatus::Healthy);
             if pinned_toolchain {
-                // Even a new successful toolchain probe published after
-                // the negative capability report cannot authorize this worker.
+                // A new successful preflight cannot replace the missing
+                // rustc/cargo inventory for this pin after the default failed.
                 last_success
                     .record_toolchain_preflight("nightly-2026-07-05".to_string(), true, None)
                     .await;

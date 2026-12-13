@@ -5578,6 +5578,206 @@ mod tests {
         }
     }
 
+    fn pinned_runtime_capabilities_without_default_rustc() -> WorkerCapabilities {
+        WorkerCapabilities {
+            rustup_toolchains: vec![
+                "1.99.0-x86_64-unknown-linux-gnu".into(),
+                "stable-x86_64-unknown-linux-gnu".into(),
+            ],
+            rustup_components: vec![
+                "1.99.0-x86_64-unknown-linux-gnu:cargo".into(),
+                "1.99.0-x86_64-unknown-linux-gnu:rustc".into(),
+                "1.99.0-x86_64-unknown-linux-gnu:rust-std".into(),
+            ],
+            zig_version: Some("zig fixture".into()),
+            cargo_zigbuild_version: Some("cargo-zigbuild fixture".into()),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn endpoint_bound_reservation_uses_pinned_runtime_without_default_rustc() {
+        let _guard = rch_common::test_guard!();
+        for runtime in [RequiredRuntime::Rust, RequiredRuntime::Zig] {
+            let worker = WorkerState::new(recovered_worker_config("pinned-runtime", 8));
+            let capabilities = pinned_runtime_capabilities_without_default_rustc();
+            worker.set_capabilities(capabilities.clone()).await;
+            let selected = worker.endpoint_snapshot().await;
+            let mut request = execution_request(runtime);
+            request.toolchain = Some(rch_common::ToolchainInfo::new("1.99.0", None, "1.99.0"));
+            let requirements = ExecutionRequirements::new(&request);
+            let key = requirements.preflight_cache_key().unwrap();
+            assert!(!worker.has_runtime(runtime).await);
+
+            // An installed alternative does not supply the unspecified default.
+            assert!(
+                worker
+                    .reserve_slots_for_endpoint(
+                        1,
+                        &selected,
+                        &ExecutionRequirements::new(&execution_request(runtime)),
+                    )
+                    .await
+                    .is_none()
+            );
+            worker
+                .record_toolchain_preflight("1.100.0".into(), true, None)
+                .await;
+            for evidence in ["missing", "failed", "expired", "usable"] {
+                if evidence != "missing" {
+                    worker
+                        .record_toolchain_preflight(
+                            key.into(),
+                            evidence != "failed",
+                            (evidence == "failed").then(|| {
+                                "toolchain_preflight_command_failed:1:cargo failed".into()
+                            }),
+                        )
+                        .await;
+                }
+                if evidence == "expired" {
+                    worker
+                        .toolchain_preflight
+                        .write()
+                        .await
+                        .verdicts
+                        .get_mut(key)
+                        .unwrap()
+                        .verdict
+                        .checked_at_unix_ms = current_unix_ms()
+                        .saturating_sub(duration_millis_i64(TOOLCHAIN_PREFLIGHT_TTL) + 1000);
+                }
+                assert_eq!(
+                    worker
+                        .reserve_slots_for_endpoint(2, &selected, &requirements)
+                        .await
+                        .is_some(),
+                    evidence == "usable",
+                    "{runtime:?}: {evidence}"
+                );
+                assert_eq!(
+                    worker.used_slots(),
+                    if evidence == "usable" { 2 } else { 0 }
+                );
+            }
+
+            // Refreshing even the same inventory revokes the execution proof.
+            worker.set_capabilities(capabilities).await;
+            assert!(worker.toolchain_preflight_status(key).await.is_none());
+            assert!(
+                worker
+                    .reserve_slots_for_endpoint(1, &selected, &requirements)
+                    .await
+                    .is_none()
+            );
+            assert_eq!(worker.used_slots(), 2);
+            worker
+                .record_toolchain_preflight(key.into(), true, None)
+                .await;
+            assert!(
+                worker
+                    .reserve_slots_for_endpoint(1, &selected, &requirements)
+                    .await
+                    .is_some()
+            );
+            assert_eq!(worker.used_slots(), 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn endpoint_bound_reservation_rechecks_pinned_runtime_inventory() {
+        let _guard = rch_common::test_guard!();
+        for missing in [
+            "rustc",
+            "cargo",
+            "toolchain",
+            "different-toolchain",
+            "zig",
+            "cargo-zigbuild",
+        ] {
+            let worker = WorkerState::new(recovered_worker_config("pinned-runtime-race", 8));
+            let available = pinned_runtime_capabilities_without_default_rustc();
+            worker.set_capabilities(available.clone()).await;
+            let runtime = if matches!(missing, "zig" | "cargo-zigbuild") {
+                RequiredRuntime::Zig
+            } else {
+                RequiredRuntime::Rust
+            };
+            let mut request = execution_request(runtime);
+            request.toolchain = Some(rch_common::ToolchainInfo::new("1.99.0", None, "1.99.0"));
+            let requirements = ExecutionRequirements::new(&request);
+            let key = requirements.preflight_cache_key().unwrap();
+            worker
+                .record_toolchain_preflight(key.into(), true, None)
+                .await;
+            let selected = worker.endpoint_snapshot().await;
+            assert!(
+                worker
+                    .reserve_slots_for_endpoint(3, &selected, &requirements)
+                    .await
+                    .is_some(),
+                "{missing}: pinned runtime initially admits work"
+            );
+
+            // Hold admission at the capability lock, then change the selected
+            // toolchain inventory while leaving its old positive preflight.
+            let mut publication = worker.capabilities.write().await;
+            let pending = worker.reserve_slots_for_endpoint(1, &selected, &requirements);
+            tokio::pin!(pending);
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(pending.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            match missing {
+                "rustc" | "cargo" => {
+                    publication
+                        .rustup_components
+                        .retain(|fact| !fact.ends_with(&format!(":{missing}")));
+                    publication
+                        .rustup_components
+                        .push(format!("stable-x86_64-unknown-linux-gnu:{missing}"));
+                }
+                "toolchain" => publication.rustup_toolchains.clear(),
+                "different-toolchain" => {
+                    publication.rustup_toolchains = vec!["1.99.01-x86_64-unknown-linux-gnu".into()];
+                }
+                "zig" => publication.zig_version = None,
+                "cargo-zigbuild" => publication.cargo_zigbuild_version = None,
+                _ => unreachable!(),
+            }
+            drop(publication);
+            assert!(
+                pending.await.is_none(),
+                "{missing}: stale selection must fail"
+            );
+            assert_eq!(
+                worker.used_slots(),
+                3,
+                "{missing}: existing owners are retained"
+            );
+
+            worker.set_capabilities(available).await;
+            assert!(
+                worker
+                    .reserve_slots_for_endpoint(1, &selected, &requirements)
+                    .await
+                    .is_none(),
+                "{missing}: restored inventory requires a fresh preflight"
+            );
+            worker
+                .record_toolchain_preflight(key.into(), true, None)
+                .await;
+            assert!(
+                worker
+                    .reserve_slots_for_endpoint(1, &selected, &requirements)
+                    .await
+                    .is_some()
+            );
+            assert_eq!(worker.used_slots(), 4);
+        }
+    }
+
     #[tokio::test]
     async fn endpoint_bound_reservation_retains_runtime_guard_until_accounting() {
         let _guard = rch_common::test_guard!();

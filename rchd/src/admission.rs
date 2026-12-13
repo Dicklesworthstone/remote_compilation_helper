@@ -124,6 +124,43 @@ impl<'a> ExecutionRequirements<'a> {
         self.request.required_runtime
     }
 
+    /// A missing default Rust toolchain does not rule out an installed pin.
+    /// Use the same resolved toolchains as execution preflight, and require
+    /// Cargo and rustc evidence from one installed owner. Inventory only lets
+    /// the worker reach preflight; reservation still needs its fresh verdict.
+    pub(crate) fn runtime_available(&self, capabilities: &WorkerCapabilities) -> bool {
+        let runtime = self.required_runtime();
+        if capabilities.has_runtime(runtime) {
+            return true;
+        }
+        if !runtime.needs_rust_toolchain()
+            || (runtime == RequiredRuntime::Zig && !capabilities.has_zig())
+        {
+            return false;
+        }
+
+        let has_toolchain_runtime = |toolchain: &str| {
+            capabilities.rustup_toolchains.iter().any(|installed| {
+                installed.strip_prefix(toolchain).is_some_and(|suffix| {
+                    (suffix.is_empty() || suffix.starts_with('-'))
+                        && ["rustc", "cargo"].into_iter().all(|component| {
+                            capabilities.rustup_components.iter().any(|fact| {
+                                fact.split_once(':') == Some((installed.as_str(), component))
+                            })
+                        })
+                })
+            })
+        };
+        if self.preflight_targets.is_empty() {
+            self.preflight_toolchain()
+                .is_some_and(has_toolchain_runtime)
+        } else {
+            self.preflight_targets
+                .iter()
+                .all(|requirement| has_toolchain_runtime(&requirement.toolchain))
+        }
+    }
+
     pub(crate) fn preflight_toolchain(&self) -> Option<&str> {
         self.preflight_toolchain.as_deref()
     }
@@ -166,7 +203,7 @@ impl<'a> ExecutionRequirements<'a> {
     /// a fresh successful preflight for the exact requested toolchain; the
     /// worker's default rustc version cannot reject an installed alternative.
     pub(crate) fn capabilities_satisfied(&self, capabilities: &WorkerCapabilities) -> bool {
-        capabilities.has_runtime(self.required_runtime())
+        self.runtime_available(capabilities)
             && self.preflight_requirement_error.is_none()
             && self.tool_mismatch(capabilities).is_none()
             && self.component_mismatch(capabilities).is_none()
@@ -727,6 +764,101 @@ mod tests {
             "toolchain": toolchain.map(|name| ToolchainInfo::new(name, None, "")),
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn pinned_runtime_uses_the_requested_toolchain_without_a_default() {
+        for (pin, installed) in [
+            ("stable", "stable-x86_64-unknown-linux-gnu"),
+            ("beta", "beta-aarch64-apple-darwin"),
+            ("1.99.0", "1.99.0-x86_64-unknown-linux-gnu"),
+            (
+                "nightly-2026-08-31",
+                "nightly-2026-08-31-x86_64-unknown-linux-gnu",
+            ),
+            (
+                "1.99.0-x86_64-unknown-linux-gnu",
+                "1.99.0-x86_64-unknown-linux-gnu",
+            ),
+        ] {
+            let capabilities = WorkerCapabilities {
+                rustup_toolchains: vec![installed.into()],
+                rustup_components: vec![format!("{installed}:rustc"), format!("{installed}:cargo")],
+                ..Default::default()
+            };
+            let mut request = target_request(&format!("cargo +{pin} build"), Some(pin));
+            request.required_runtime = RequiredRuntime::Rust;
+            let requirements = ExecutionRequirements::new(&request);
+            assert!(!capabilities.has_runtime(RequiredRuntime::Rust));
+            assert!(requirements.capabilities_satisfied(&capabilities), "{pin}");
+            assert_eq!(requirements.preflight_cache_key(), Some(pin));
+
+            // Project toolchain files and structured callers have the same
+            // requirement even without an explicit +selector in the command.
+            request.command = Some("cargo build".into());
+            assert!(ExecutionRequirements::new(&request).capabilities_satisfied(&capabilities));
+            request.command = None;
+            assert!(ExecutionRequirements::new(&request).capabilities_satisfied(&capabilities));
+            request.toolchain = None;
+            assert!(!ExecutionRequirements::new(&request).capabilities_satisfied(&capabilities));
+        }
+    }
+
+    #[test]
+    fn pinned_runtime_requires_both_components_on_one_installed_owner() {
+        let mut request = target_request("cargo +1.99.0 build", Some("1.99.0"));
+        request.required_runtime = RequiredRuntime::Rust;
+        let requirements = ExecutionRequirements::new(&request);
+        for (toolchains, components) in [
+            (vec![], vec!["1.99.0:rustc", "1.99.0:cargo"]),
+            (vec!["1.99.0"], vec![]),
+            (vec!["1.99.0"], vec!["1.99.0:rustc"]),
+            (vec!["1.99.0"], vec!["1.99.0:cargo"]),
+            (vec!["1.99.0"], vec!["1.99.0:rustc", "stable:cargo"]),
+            (vec!["1.99.0"], vec!["stable:rustc", "1.99.0:cargo"]),
+            (vec!["1.99.01"], vec!["1.99.01:rustc", "1.99.01:cargo"]),
+            (
+                vec![
+                    "1.99.0-x86_64-unknown-linux-gnu",
+                    "1.99.0-aarch64-unknown-linux-gnu",
+                ],
+                vec![
+                    "1.99.0-x86_64-unknown-linux-gnu:rustc",
+                    "1.99.0-aarch64-unknown-linux-gnu:cargo",
+                ],
+            ),
+        ] {
+            let capabilities = WorkerCapabilities {
+                rustup_toolchains: toolchains.into_iter().map(str::to_owned).collect(),
+                rustup_components: components.into_iter().map(str::to_owned).collect(),
+                ..Default::default()
+            };
+            assert!(
+                !requirements.capabilities_satisfied(&capabilities),
+                "incomplete or unrelated inventory must not supply Rust: {capabilities:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pinned_runtime_requires_every_targeted_toolchain() {
+        let mut request = target_request(
+            "cargo +stable build --target wasm32-wasip1 && cargo +nightly check --target thumbv7em-none-eabi",
+            None,
+        );
+        request.required_runtime = RequiredRuntime::Rust;
+        let requirements = ExecutionRequirements::new(&request);
+        let mut capabilities = WorkerCapabilities {
+            rustup_toolchains: vec!["stable".into(), "nightly".into()],
+            rustup_components: vec!["stable:rustc".into(), "stable:cargo".into()],
+            ..Default::default()
+        };
+        assert!(!requirements.capabilities_satisfied(&capabilities));
+        capabilities
+            .rustup_components
+            .extend(["nightly:rustc".into(), "nightly:cargo".into()]);
+        assert!(requirements.capabilities_satisfied(&capabilities));
+        assert_eq!(requirements.preflight_targets().len(), 2);
     }
 
     #[test]
