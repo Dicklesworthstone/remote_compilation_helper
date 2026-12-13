@@ -8,6 +8,16 @@ pub(super) struct RequestFrame {
     pub(super) live: bool,
 }
 
+/// Bounded safe consult correlation identity (optional, opt-in via `RABS_CONSULT_ID`).
+pub(super) fn is_valid_consult_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && byte != b'"' && byte != b'\\')
+}
+
+#[cfg(test)]
 pub(super) fn prepare<I>(
     kind: InvocationKind,
     args: &[String],
@@ -17,13 +27,27 @@ pub(super) fn prepare<I>(
 where
     I: Iterator<Item = (OsString, OsString)>,
 {
+    prepare_with_consult_id(kind, args, cwd, environment, None)
+}
+
+pub(super) fn prepare_with_consult_id<I>(
+    kind: InvocationKind,
+    args: &[String],
+    cwd: &str,
+    environment: impl Fn() -> I,
+    consult_id: Option<&str>,
+) -> Option<RequestFrame>
+where
+    I: Iterator<Item = (OsString, OsString)>,
+{
+    let consult_id = consult_id.filter(|id| is_valid_consult_id(id));
     for live in [true, false] {
         // Native actions need complete inputs and environment. A names-only
         // rustc observation cannot represent an archive request.
         if !live && kind != InvocationKind::Rustc {
             break;
         }
-        if let Some(text) = encode(kind, args, cwd, &environment, live) {
+        if let Some(text) = encode(kind, args, cwd, &environment, live, consult_id) {
             return Some(RequestFrame { text, live });
         }
     }
@@ -66,6 +90,7 @@ fn encode<I>(
     cwd: &str,
     environment: &impl Fn() -> I,
     live: bool,
+    consult_id: Option<&str>,
 ) -> Option<String>
 where
     I: Iterator<Item = (OsString, OsString)>,
@@ -127,9 +152,9 @@ where
             quoted(&mut frame, name)?;
         }
     }
-    let end = match (kind, live) {
+    let trailer = match (kind, live) {
         (InvocationKind::Rustc, true) => {
-            "],\"wait_for_inflight\":true,\"remote_protocol\":1,\"metadata_protocol\":1}"
+            "],\"wait_for_inflight\":true,\"remote_protocol\":1,\"metadata_protocol\":1"
         }
         (
             InvocationKind::NativeArchive
@@ -137,10 +162,15 @@ where
             | InvocationKind::NativeCxx
             | InvocationKind::NativeLink,
             true,
-        ) => "],\"wait_for_inflight\":true}",
-        (_, false) => "]}",
+        ) => "],\"wait_for_inflight\":true",
+        (_, false) => "]",
     };
-    push(&mut frame, end)?;
+    push(&mut frame, trailer)?;
+    if let Some(id) = consult_id {
+        push(&mut frame, ",\"consult_id\":")?;
+        quoted(&mut frame, id)?;
+    }
+    push(&mut frame, "}")?;
     Some(frame)
 }
 
@@ -325,5 +355,62 @@ mod tests {
                 .and_then(reply_json::Value::as_bool),
             Some(true)
         );
+    }
+
+    #[test]
+    fn consult_id_encodes_in_live_and_shadow_frames_and_rejects_invalid_ids() {
+        let args = [
+            "/tc/rustc".to_owned(),
+            "--crate-name".to_owned(),
+            "fx".to_owned(),
+        ];
+        let env = || [("CARGO_PKG_NAME".into(), "demo".into())].into_iter();
+        let live =
+            prepare_with_consult_id(InvocationKind::Rustc, &args, "/work", env, Some("soak-001"))
+                .unwrap();
+        assert!(live.live);
+        let parsed = reply_json::parse(&live.text).unwrap();
+        assert_eq!(
+            parsed.get("consult_id").and_then(reply_json::Value::as_str),
+            Some("soak-001")
+        );
+
+        // Force names-only shadow fallback via oversized env value.
+        let huge = "x".repeat(MAX_REQUEST_BYTES);
+        let huge_env = || [("OTHER_BIG".into(), OsString::from(huge.clone()))].into_iter();
+        let shadow = prepare_with_consult_id(
+            InvocationKind::Rustc,
+            &args,
+            "/work",
+            huge_env,
+            Some("shadow-42"),
+        )
+        .unwrap();
+        assert!(!shadow.live);
+        let parsed = reply_json::parse(&shadow.text).unwrap();
+        assert_eq!(
+            parsed.get("kind").and_then(reply_json::Value::as_str),
+            Some("consult")
+        );
+        assert_eq!(
+            parsed.get("consult_id").and_then(reply_json::Value::as_str),
+            Some("shadow-42")
+        );
+
+        // Invalid IDs (empty, spaces, quotes, backslashes, >128 bytes) are omitted cleanly.
+        for bad in [
+            "",
+            "has space",
+            "bad\"quote",
+            "bad\\slash",
+            &"a".repeat(129),
+        ] {
+            assert!(!is_valid_consult_id(bad), "must reject {bad:?}");
+            let frame =
+                prepare_with_consult_id(InvocationKind::Rustc, &args, "/work", env, Some(bad))
+                    .unwrap();
+            let parsed = reply_json::parse(&frame.text).unwrap();
+            assert!(parsed.get("consult_id").is_none(), "omitted for {bad:?}");
+        }
     }
 }

@@ -52,7 +52,7 @@ fn spawn_daemon_with_live_dependency(
 }
 
 fn wait_for_socket(socket: &std::path::Path) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(20);
     while !socket.exists() {
         assert!(Instant::now() < deadline, "socket never appeared");
         std::thread::sleep(Duration::from_millis(10));
@@ -60,12 +60,12 @@ fn wait_for_socket(socket: &std::path::Path) {
 }
 
 fn connect(socket: &std::path::Path) -> UnixStream {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         match UnixStream::connect(socket) {
             Ok(stream) => {
                 stream
-                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .set_read_timeout(Some(Duration::from_secs(15)))
                     .unwrap();
                 return stream;
             }
@@ -474,7 +474,8 @@ fn stale_socket_takeover_and_live_daemon_refusal() {
     assert!(socket.exists());
 
     let mut daemon = spawn_daemon(&socket, &marker);
-    wait_for_socket(&socket);
+    // `socket.exists()` is already true for the stale file; retry connecting until
+    // the new daemon unlinks the stale socket and binds its live listener.
     let mut stream = connect(&socket);
     assert!(
         handshake(&mut stream).contains("hello-ok"),

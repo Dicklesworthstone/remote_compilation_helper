@@ -746,8 +746,9 @@ async fn handle_connection(
                     .and_then(|edge| edge.remote_configuration())
                     .cloned();
                 status_on_lane(
-                    &limits.control,
+                    &limits,
                     coord.clone(),
+                    std::sync::Arc::clone(&shadow),
                     live.is_some(),
                     remote,
                     prepared_operations.clone(),
@@ -789,15 +790,21 @@ async fn handle_connection(
                 prepared_on_lane(lane, prepared_operations.clone(), value).await
             }
             Ok(value) if value.get("kind").and_then(|k| k.as_str()) == Some("consult") => {
+                let consult_id = parse_consult_id(&value);
                 match parse_observation(&value) {
                     Some(observation) => {
                         let shadow = std::sync::Arc::clone(&shadow);
                         let coord = coord.clone();
                         let work_trace = trace.clone();
-                        let result = match limits
-                            .shadow
-                            .spawn(move || shadow_reply(&work_trace, observation, shadow, coord))
-                        {
+                        let result = match limits.shadow.spawn(move || {
+                            shadow_reply(
+                                &work_trace,
+                                consult_id.as_deref(),
+                                observation,
+                                shadow,
+                                coord,
+                            )
+                        }) {
                             Ok(mut work) => work.wait().await,
                             Err(error) => Err(error),
                         };
@@ -845,6 +852,7 @@ async fn handle_connection(
                     Some("rustc-request" | "native-request")
                 ) =>
             {
+                let consult_id = parse_consult_id(&value);
                 let may_wait = value
                     .get("wait_for_inflight")
                     .and_then(serde_json::Value::as_bool)
@@ -872,10 +880,15 @@ async fn handle_connection(
                         let shadow = std::sync::Arc::clone(&shadow);
                         let coord = coord.clone();
                         let work_trace = trace.clone();
-                        let result = match limits
-                            .shadow
-                            .spawn(move || shadow_reply(&work_trace, observation, shadow, coord))
-                        {
+                        let result = match limits.shadow.spawn(move || {
+                            shadow_reply(
+                                &work_trace,
+                                consult_id.as_deref(),
+                                observation,
+                                shadow,
+                                coord,
+                            )
+                        }) {
                             Ok(mut work) => work.wait().await,
                             Err(error) => Err(error),
                         };
@@ -1060,8 +1073,19 @@ async fn handle_connection(
     drop(open_flights);
 }
 
+fn parse_consult_id(value: &serde_json::Value) -> Option<String> {
+    let id = value.get("consult_id")?.as_str()?;
+    (!id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && byte != b'"' && byte != b'\\'))
+    .then(|| id.to_owned())
+}
+
 fn shadow_reply(
     trace: &str,
+    consult_id: Option<&str>,
     observation: crate::edge::shadow::ConsultObservation,
     shadow: std::sync::Arc<std::sync::Mutex<crate::edge::shadow::ShadowPlane>>,
     coord: crate::coord::live::EdgeSubscriber,
@@ -1069,7 +1093,7 @@ fn shadow_reply(
     let mut joined: Option<Flight> = None;
     let decision = shadow.lock().map_err(|_| ()).and_then(|mut plane| {
         plane
-            .on_consult(trace, &observation, |key| {
+            .on_consult_with_id(trace, consult_id, &observation, |key| {
                 let role = coord.begin_flight(key);
                 if role != crate::coord::live::FlightRole::Degraded {
                     joined = Some(Flight {
@@ -1084,20 +1108,24 @@ fn shadow_reply(
     });
     let flight_label = joined.as_ref().map_or("degraded", |flight| flight.label);
     let reply = match decision {
-        Ok(decision) => format!(
-            "{{\"kind\":\"decision\",\"decision\":\"pass-through\",\
-             \"mode\":\"{}\",\"key\":\"{}\",\
-             \"hit_upper_bound\":{},\"class\":\"{}\",\
-             \"flight\":\"{flight_label}\"}}",
-            if coord.available() {
-                "shadow"
-            } else {
-                "shadow-coord-degraded"
-            },
-            decision.key_hex,
-            decision.would_have_hit_upper_bound,
-            decision.class,
-        ),
+        Ok(decision) => {
+            let consult_id_json =
+                serde_json::to_string(&decision.consult_id).unwrap_or_else(|_| "\"\"".to_owned());
+            format!(
+                "{{\"kind\":\"decision\",\"decision\":\"pass-through\",\
+                 \"mode\":\"{}\",\"key\":\"{}\",\
+                 \"hit_upper_bound\":{},\"class\":\"{}\",\
+                 \"flight\":\"{flight_label}\",\"consult_id\":{consult_id_json}}}",
+                if coord.available() {
+                    "shadow"
+                } else {
+                    "shadow-coord-degraded"
+                },
+                decision.key_hex,
+                decision.would_have_hit_upper_bound,
+                decision.class,
+            )
+        }
         Err(()) => {
             log_line(
                 "rabsd-edge-shadow-error",
@@ -1111,8 +1139,9 @@ fn shadow_reply(
 }
 
 async fn status_on_lane(
-    lane: &Limit,
+    limits: &EdgeLimits,
     coord: crate::coord::live::EdgeSubscriber,
+    shadow: std::sync::Arc<std::sync::Mutex<crate::edge::shadow::ShadowPlane>>,
     live_dependency: bool,
     remote_dependency: Option<serde_json::Value>,
     prepared_operations: Option<
@@ -1124,7 +1153,9 @@ async fn status_on_lane(
     // Report the attached edge's actual capability, not the configuration a
     // new `rabsd --check-config` process would use. A healthy shadow daemon
     // shares this socket protocol but cannot serve Cargo dependency hits.
-    let result = match lane.spawn(move || {
+    let shadow_limit = limits.shadow.clone();
+    let sessions_limit = limits.sessions.clone();
+    let result = match limits.control.spawn(move || {
         match serde_json::from_str::<serde_json::Value>(&coord.status_json()) {
             Ok(serde_json::Value::Object(mut status)) => {
                 status.insert("live_dependency".to_owned(), live_dependency.into());
@@ -1132,6 +1163,27 @@ async fn status_on_lane(
                     "remote_dependency".to_owned(),
                     remote_dependency.unwrap_or(serde_json::Value::Null),
                 );
+                let shadow_status = match shadow.lock() {
+                    Ok(plane) => {
+                        let snap = plane.status_snapshot();
+                        let in_flight_consults = shadow_limit.active_count();
+                        let active_sessions = sessions_limit.active_count();
+                        serde_json::json!({
+                            "accepted_consults": snap.accepted_consults,
+                            "persisted_receipts": snap.persisted_receipts,
+                            "failed_receipts": snap.failed_receipts,
+                            "accepted_ids_truncated": snap.accepted_ids_truncated,
+                            "accepted_ids": snap.accepted_ids,
+                            "in_flight_consults": in_flight_consults,
+                            "active_sessions": active_sessions,
+                        })
+                    }
+                    Err(_) => serde_json::json!({
+                        "available": false,
+                        "detail": "shadow plane lock poisoned",
+                    }),
+                };
+                status.insert("shadow".to_owned(), shadow_status);
                 status.insert(
                     "prepared_jobs".to_owned(),
                     prepared_operations.map_or(serde_json::Value::Null, |store| {

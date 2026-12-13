@@ -38,6 +38,10 @@ impl Limit {
         }
     }
 
+    pub(super) fn active_count(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
     pub(super) fn acquire(&self) -> Option<Permit> {
         let waiters = self
             .waiters

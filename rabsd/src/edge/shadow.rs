@@ -26,7 +26,7 @@ use rabs_key::invocation::{
 use rabs_key::typed_digest::compute;
 use rabs_protocol::descriptor::{ActionClass, ActionDescriptor};
 use rabs_protocol::redaction::redact_argv;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -51,6 +51,28 @@ pub struct ShadowDecision {
     pub would_have_hit_upper_bound: bool,
     /// Classified action class tag (Debug format).
     pub class: String,
+    /// Daemon-recorded consult identity persisted in the matching receipt.
+    pub consult_id: String,
+}
+
+/// Bounded in-memory retention of accepted consult IDs exposed on daemon status
+/// so long-running production daemons never accumulate unbounded memory while
+/// bounded soak/chaos runs observe exact accepted-ID identity sets.
+pub const MAX_RETAINED_ACCEPTED_IDS: usize = 4096;
+
+/// Snapshot of daemon-side shadow consult acceptance and persistence counters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShadowStatusSnapshot {
+    /// Consults that crossed the daemon's `on_consult` acceptance boundary.
+    pub accepted_consults: u64,
+    /// Receipts confirmed written to `shadow-receipts.ndjson`.
+    pub persisted_receipts: u64,
+    /// Accepted consults whose receipt write returned an I/O error.
+    pub failed_receipts: u64,
+    /// True once accepted consults exceeded `MAX_RETAINED_ACCEPTED_IDS`.
+    pub accepted_ids_truncated: bool,
+    /// Accepted consult identities in acceptance order (bounded by `MAX_RETAINED_ACCEPTED_IDS`).
+    pub accepted_ids: Vec<String>,
 }
 
 /// Classify the invocation (shadow heuristics; F-epic classes).
@@ -408,7 +430,11 @@ pub struct ShadowPlane {
     index: BTreeSet<String>,
     index_path: PathBuf,
     receipts_path: PathBuf,
-    consults: u64,
+    accepted_consults: u64,
+    persisted_receipts: u64,
+    failed_receipts: u64,
+    accepted_ids: VecDeque<String>,
+    accepted_ids_truncated: bool,
 }
 
 impl ShadowPlane {
@@ -432,20 +458,49 @@ impl ShadowPlane {
             index,
             index_path,
             receipts_path,
-            consults: 0,
+            accepted_consults: 0,
+            persisted_receipts: 0,
+            failed_receipts: 0,
+            accepted_ids: VecDeque::new(),
+            accepted_ids_truncated: false,
         })
     }
 
-    /// Process one consult: REAL key computation, upper-bound lookup,
-    /// receipt append, completion recorded (the F discovery cycle in
-    /// shadow form: this consult's key becomes next consult's lookup).
+    /// Process one consult using a daemon-generated unique consult identity.
     pub fn on_consult(
         &mut self,
         trace: &str,
         observation: &ConsultObservation,
         flight_of: impl FnOnce(&str) -> &'static str,
     ) -> std::io::Result<ShadowDecision> {
-        self.consults += 1;
+        self.on_consult_with_id(trace, None, observation, flight_of)
+    }
+
+    /// Process one consult: REAL key computation, upper-bound lookup,
+    /// receipt append, completion recorded (the F discovery cycle in
+    /// shadow form: this consult's key becomes next consult's lookup).
+    ///
+    /// Records acceptance in memory at the `on_consult` boundary before
+    /// persisting the receipt, without adding any extra disk I/O to the
+    /// hot consult path.
+    pub fn on_consult_with_id(
+        &mut self,
+        trace: &str,
+        explicit_consult_id: Option<&str>,
+        observation: &ConsultObservation,
+        flight_of: impl FnOnce(&str) -> &'static str,
+    ) -> std::io::Result<ShadowDecision> {
+        self.accepted_consults += 1;
+        let consult_id = explicit_consult_id
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| next_fallback_consult_id(trace));
+        if self.accepted_ids.len() >= MAX_RETAINED_ACCEPTED_IDS {
+            self.accepted_ids.pop_front();
+            self.accepted_ids_truncated = true;
+        }
+        self.accepted_ids.push_back(consult_id.clone());
+
         let descriptor = shadow_descriptor(observation);
         let breakdown = compute_action_key(&descriptor);
         let key_hex = hex(&breakdown.final_key.bytes);
@@ -455,17 +510,18 @@ impl ShadowPlane {
 
         // Receipt first (a crash between receipt and index loses a
         // completion, never a receipt — receipts are the audit trail).
-        // argv0 is user-controlled, so it MUST be JSON-escaped: a path
-        // carrying a quote/backslash/control byte would otherwise tear
-        // the receipt (the INV-4 fault S8 guards against). `trace`,
-        // `class`, and `key_hex` are structurally safe (conn id, enum
-        // name, hex).
+        // argv0 and consult_id can carry caller input, so both are JSON-escaped
+        // to preserve INV-4 (no torn/malformed JSON lines).
         let argv_redacted = redact_argv(&observation.argv);
         let argv0_json =
             serde_json::to_string(argv_redacted.first().map(String::as_str).unwrap_or(""))
                 .unwrap_or_else(|_| "\"\"".to_string());
+        let trace_json = serde_json::to_string(trace).unwrap_or_else(|_| "\"\"".to_string());
+        let consult_id_json =
+            serde_json::to_string(&consult_id).unwrap_or_else(|_| "\"\"".to_string());
         let receipt = format!(
-            "{{\"v\":1,\"kind\":\"shadow-receipt\",\"trace\":\"{trace}\",\
+            "{{\"v\":1,\"kind\":\"shadow-receipt\",\"trace\":{trace_json},\
+             \"consult_id\":{consult_id_json},\
              \"class\":\"{class}\",\"key\":\"{key_hex}\",\
              \"hit_upper_bound\":{would_have_hit_upper_bound},\
              \"flight\":\"{flight}\",\
@@ -473,7 +529,11 @@ impl ShadowPlane {
              \"argv0\":{argv0_json},\"argc\":{}}}",
             observation.argv.len(),
         );
-        append_line(&self.receipts_path, &receipt)?;
+        if let Err(error) = append_line(&self.receipts_path, &receipt) {
+            self.failed_receipts += 1;
+            return Err(error);
+        }
+        self.persisted_receipts += 1;
 
         // Record the completion (shadow-observed: pass-through always
         // completes locally). Persist the key only on first sight — the
@@ -488,14 +548,37 @@ impl ShadowPlane {
             key_hex,
             would_have_hit_upper_bound,
             class,
+            consult_id,
         })
     }
 
-    /// Receipts written by this instance.
+    /// Consults accepted by this instance at the `on_consult` boundary.
     #[must_use]
     pub fn consults(&self) -> u64 {
-        self.consults
+        self.accepted_consults
     }
+
+    /// Current daemon-side acceptance and receipt-persistence counters + IDs.
+    #[must_use]
+    pub fn status_snapshot(&self) -> ShadowStatusSnapshot {
+        ShadowStatusSnapshot {
+            accepted_consults: self.accepted_consults,
+            persisted_receipts: self.persisted_receipts,
+            failed_receipts: self.failed_receipts,
+            accepted_ids_truncated: self.accepted_ids_truncated,
+            accepted_ids: self.accepted_ids.iter().cloned().collect(),
+        }
+    }
+}
+
+fn next_fallback_consult_id(trace: &str) -> String {
+    static FALLBACK_CONSULT_SEQ: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(1);
+    let seq = FALLBACK_CONSULT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let epoch_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("{trace}#{}-{epoch_ns}-{seq}", std::process::id())
 }
 
 fn append_line(path: &std::path::Path, line: &str) -> std::io::Result<()> {
@@ -503,44 +586,366 @@ fn append_line(path: &std::path::Path, line: &str) -> std::io::Result<()> {
         .create(true)
         .append(true)
         .open(path)?;
-    writeln!(file, "{line}")
+    // Assemble the record + newline into a single buffer so the write executes
+    // in one write(2) call under O_APPEND instead of splitting line and '\n'.
+    let mut payload = Vec::with_capacity(line.len() + 1);
+    payload.extend_from_slice(line.as_bytes());
+    payload.push(b'\n');
+    file.write_all(&payload)
 }
 
-/// The shadow report: per-class consults and hit-upper-bound counts,
-/// straight from the receipt stream (the audit trail is the input —
-/// not in-memory state).
-pub fn shadow_report(state_dir: &std::path::Path) -> std::io::Result<String> {
-    let receipts =
-        std::fs::read_to_string(state_dir.join("shadow-receipts.ndjson")).unwrap_or_default();
+/// Complete audit of `shadow-receipts.ndjson` without silently skipping
+/// malformed, torn, wrong-kind, wrong-grade, or duplicate rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiptStreamAudit {
+    pub file_missing: bool,
+    pub empty_file: bool,
+    pub total_valid_receipts: u64,
+    pub per_class: BTreeMap<String, (u64, u64)>,
+    pub persisted_ids: Vec<String>,
+    pub duplicate_ids: Vec<String>,
+    pub malformed_lines: Vec<usize>,
+    pub wrong_kind_lines: Vec<usize>,
+    pub wrong_grade_lines: Vec<usize>,
+    pub missing_id_lines: Vec<usize>,
+}
+
+impl ReceiptStreamAudit {
+    /// True when no malformed, torn, wrong-kind, wrong-grade, missing-ID, or duplicate
+    /// receipts were observed.
+    #[must_use]
+    pub fn is_clean(&self) -> bool {
+        self.malformed_lines.is_empty()
+            && self.wrong_kind_lines.is_empty()
+            && self.wrong_grade_lines.is_empty()
+            && self.missing_id_lines.is_empty()
+            && self.duplicate_ids.is_empty()
+    }
+
+    /// Human-readable summary of all stream faults (empty when clean).
+    #[must_use]
+    pub fn fault_summary(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.malformed_lines.is_empty() {
+            parts.push(format!("malformed_lines={:?}", self.malformed_lines));
+        }
+        if !self.wrong_kind_lines.is_empty() {
+            parts.push(format!("wrong_kind_lines={:?}", self.wrong_kind_lines));
+        }
+        if !self.wrong_grade_lines.is_empty() {
+            parts.push(format!("wrong_grade_lines={:?}", self.wrong_grade_lines));
+        }
+        if !self.missing_id_lines.is_empty() {
+            parts.push(format!("missing_id_lines={:?}", self.missing_id_lines));
+        }
+        if !self.duplicate_ids.is_empty() {
+            parts.push(format!("duplicate_ids={:?}", self.duplicate_ids));
+        }
+        parts.join(", ")
+    }
+}
+
+/// Read and strictly audit `shadow-receipts.ndjson`.
+///
+/// Only `ErrorKind::NotFound` is treated as an empty stream; any other I/O error
+/// (permission denied, directory at path, invalid UTF-8) is returned as `Err`.
+pub fn audit_receipt_stream(state_dir: &std::path::Path) -> std::io::Result<ReceiptStreamAudit> {
+    let path = state_dir.join("shadow-receipts.ndjson");
+    let receipts = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ReceiptStreamAudit {
+                file_missing: true,
+                empty_file: true,
+                total_valid_receipts: 0,
+                per_class: BTreeMap::new(),
+                persisted_ids: Vec::new(),
+                duplicate_ids: Vec::new(),
+                malformed_lines: Vec::new(),
+                wrong_kind_lines: Vec::new(),
+                wrong_grade_lines: Vec::new(),
+                missing_id_lines: Vec::new(),
+            });
+        }
+        Err(error) => return Err(error),
+    };
+
     let mut per_class: BTreeMap<String, (u64, u64)> = BTreeMap::new();
-    let mut total = 0u64;
-    for line in receipts.lines() {
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        if value.get("kind").and_then(|k| k.as_str()) != Some("shadow-receipt") {
+    let mut persisted_ids = Vec::new();
+    let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+    let mut duplicate_set: BTreeSet<String> = BTreeSet::new();
+    let mut malformed_lines = Vec::new();
+    let mut wrong_kind_lines = Vec::new();
+    let mut wrong_grade_lines = Vec::new();
+    let mut missing_id_lines = Vec::new();
+    let mut total_valid_receipts = 0u64;
+    let mut saw_non_empty = false;
+
+    for (idx, line) in receipts.lines().enumerate() {
+        let line_no = idx + 1;
+        if line.trim().is_empty() {
             continue;
         }
-        total += 1;
-        let class = value
+        saw_non_empty = true;
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            malformed_lines.push(line_no);
+            continue;
+        };
+        if !value.is_object() {
+            malformed_lines.push(line_no);
+            continue;
+        }
+        if value.get("kind").and_then(|k| k.as_str()) != Some("shadow-receipt") {
+            wrong_kind_lines.push(line_no);
+            continue;
+        }
+        if value.get("grade").and_then(|g| g.as_str()) != Some("shadow-upper-bound") {
+            wrong_grade_lines.push(line_no);
+            continue;
+        }
+        let id = value
+            .get("consult_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                value
+                    .get("trace")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+            });
+        let Some(id) = id else {
+            missing_id_lines.push(line_no);
+            continue;
+        };
+        let Some(class) = value
             .get("class")
             .and_then(|c| c.as_str())
-            .unwrap_or("?")
-            .to_string();
-        let hit = value
+            .filter(|s| !s.is_empty())
+        else {
+            malformed_lines.push(line_no);
+            continue;
+        };
+        let Some(hit) = value
             .get("hit_upper_bound")
             .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        let entry = per_class.entry(class).or_insert((0, 0));
+        else {
+            malformed_lines.push(line_no);
+            continue;
+        };
+        if !seen_ids.insert(id.to_owned()) {
+            duplicate_set.insert(id.to_owned());
+        }
+        persisted_ids.push(id.to_owned());
+        total_valid_receipts += 1;
+        let entry = per_class.entry(class.to_owned()).or_insert((0, 0));
         entry.0 += 1;
         if hit {
             entry.1 += 1;
         }
     }
+
+    Ok(ReceiptStreamAudit {
+        file_missing: false,
+        empty_file: !saw_non_empty,
+        total_valid_receipts,
+        per_class,
+        persisted_ids,
+        duplicate_ids: duplicate_set.into_iter().collect(),
+        malformed_lines,
+        wrong_kind_lines,
+        wrong_grade_lines,
+        missing_id_lines,
+    })
+}
+
+/// Identity-based reconciliation across attempted, daemon-accepted, abandoned,
+/// persisted, missing-after-accept, unexpected-surplus, and crash-unresolved IDs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShadowReconciliation {
+    pub attempted_ids: Vec<String>,
+    pub accepted_ids: Option<Vec<String>>,
+    pub abandoned_before_accept_ids: Vec<String>,
+    pub persisted_ids: Vec<String>,
+    pub missing_after_accept_ids: Vec<String>,
+    pub unexpected_persisted_ids: Vec<String>,
+    pub unresolved_ids: Vec<String>,
+    pub duplicate_ids: Vec<String>,
+    pub malformed_lines: Vec<usize>,
+    pub wrong_kind_lines: Vec<usize>,
+    pub wrong_grade_lines: Vec<usize>,
+    pub missing_id_lines: Vec<usize>,
+    pub read_error: Option<String>,
+}
+
+impl ShadowReconciliation {
+    /// True when the receipt stream is readable and clean with zero INV-4 faults,
+    /// accepted IDs are known and non-empty, and `persisted == accepted` 1:1 by identity.
+    #[must_use]
+    pub fn is_strictly_reconciled_stable(&self) -> bool {
+        self.read_error.is_none()
+            && self.has_zero_stream_faults()
+            && self
+                .accepted_ids
+                .as_ref()
+                .is_some_and(|ids| !ids.is_empty())
+            && self.missing_after_accept_ids.is_empty()
+            && self.unexpected_persisted_ids.is_empty()
+    }
+
+    /// True when the receipt stream is readable and clean with zero INV-4 faults
+    /// under a crash (where `accepted_ids` is `None` and `unresolved_ids` tracks
+    /// attempted IDs whose daemon-side acceptance could not be observed after SIGKILL).
+    #[must_use]
+    pub fn is_crash_clean(&self) -> bool {
+        self.read_error.is_none()
+            && self.has_zero_stream_faults()
+            && self.unexpected_persisted_ids.is_empty()
+    }
+
+    #[must_use]
+    pub fn has_zero_stream_faults(&self) -> bool {
+        self.duplicate_ids.is_empty()
+            && self.malformed_lines.is_empty()
+            && self.wrong_kind_lines.is_empty()
+            && self.wrong_grade_lines.is_empty()
+            && self.missing_id_lines.is_empty()
+    }
+}
+
+/// Reconcile attempted, daemon-accepted (when observable), and persisted shadow consult IDs.
+#[must_use]
+pub fn reconcile_shadow_consults(
+    attempted_ids: &[String],
+    accepted_ids: Option<&[String]>,
+    state_dir: &std::path::Path,
+) -> ShadowReconciliation {
+    let audit = match audit_receipt_stream(state_dir) {
+        Ok(audit) => audit,
+        Err(error) => {
+            return ShadowReconciliation {
+                attempted_ids: attempted_ids.to_vec(),
+                accepted_ids: accepted_ids.map(<[String]>::to_vec),
+                abandoned_before_accept_ids: Vec::new(),
+                persisted_ids: Vec::new(),
+                missing_after_accept_ids: Vec::new(),
+                unexpected_persisted_ids: Vec::new(),
+                unresolved_ids: Vec::new(),
+                duplicate_ids: Vec::new(),
+                malformed_lines: Vec::new(),
+                wrong_kind_lines: Vec::new(),
+                wrong_grade_lines: Vec::new(),
+                missing_id_lines: Vec::new(),
+                read_error: Some(error.to_string()),
+            };
+        }
+    };
+
+    let attempted_set: BTreeSet<&str> = attempted_ids.iter().map(String::as_str).collect();
+    let persisted_set: BTreeSet<&str> = audit.persisted_ids.iter().map(String::as_str).collect();
+
+    let (
+        abandoned_before_accept_ids,
+        missing_after_accept_ids,
+        unexpected_persisted_ids,
+        unresolved_ids,
+    ) = if let Some(accepted) = accepted_ids {
+        let accepted_set: BTreeSet<&str> = accepted.iter().map(String::as_str).collect();
+        let abandoned = attempted_ids
+            .iter()
+            .filter(|id| !accepted_set.contains(id.as_str()))
+            .cloned()
+            .collect();
+        let missing_after_accept = accepted
+            .iter()
+            .filter(|id| !persisted_set.contains(id.as_str()))
+            .cloned()
+            .collect();
+        let unexpected = audit
+            .persisted_ids
+            .iter()
+            .filter(|id| !accepted_set.contains(id.as_str()))
+            .cloned()
+            .collect();
+        (abandoned, missing_after_accept, unexpected, Vec::new())
+    } else {
+        let unexpected = audit
+            .persisted_ids
+            .iter()
+            .filter(|id| !attempted_set.contains(id.as_str()))
+            .cloned()
+            .collect();
+        let unresolved = attempted_ids
+            .iter()
+            .filter(|id| !persisted_set.contains(id.as_str()))
+            .cloned()
+            .collect();
+        (Vec::new(), Vec::new(), unexpected, unresolved)
+    };
+
+    ShadowReconciliation {
+        attempted_ids: attempted_ids.to_vec(),
+        accepted_ids: accepted_ids.map(<[String]>::to_vec),
+        abandoned_before_accept_ids,
+        persisted_ids: audit.persisted_ids,
+        missing_after_accept_ids,
+        unexpected_persisted_ids,
+        unresolved_ids,
+        duplicate_ids: audit.duplicate_ids,
+        malformed_lines: audit.malformed_lines,
+        wrong_kind_lines: audit.wrong_kind_lines,
+        wrong_grade_lines: audit.wrong_grade_lines,
+        missing_id_lines: audit.missing_id_lines,
+        read_error: None,
+    }
+}
+
+/// The shadow report: per-class consults and hit-upper-bound counts,
+/// straight from the receipt stream (the audit trail is the input —
+/// not in-memory state). Fails closed on unreadable files or incomplete/corrupt
+/// receipt rows so broken evidence never masquerades as a clean zero report.
+pub fn shadow_report(state_dir: &std::path::Path) -> std::io::Result<String> {
+    let audit = audit_receipt_stream(state_dir)?;
+    if audit.file_missing {
+        let index_path = state_dir.join("shadow-index.ndjson");
+        match std::fs::read_to_string(&index_path) {
+            Ok(index_text) if index_text.lines().any(|line| !line.trim().is_empty()) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "missing shadow receipt stream ({}) despite persisted shadow index ({})",
+                        state_dir.join("shadow-receipts.ndjson").display(),
+                        index_path.display()
+                    ),
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    } else if audit.empty_file {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "empty shadow receipt stream ({})",
+                state_dir.join("shadow-receipts.ndjson").display()
+            ),
+        ));
+    }
+    if !audit.is_clean() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "incomplete or corrupt shadow receipt stream ({}): {}",
+                state_dir.join("shadow-receipts.ndjson").display(),
+                audit.fault_summary()
+            ),
+        ));
+    }
+    let total = audit.total_valid_receipts;
     let mut lines = vec![format!(
         "{{\"v\":1,\"kind\":\"shadow-report\",\"total_consults\":{total},\"grade\":\"shadow-upper-bound\"}}"
     )];
-    for (class, (consults, hits)) in per_class {
+    for (class, (consults, hits)) in audit.per_class {
         lines.push(format!(
             "{{\"class\":\"{class}\",\"consults\":{consults},\"hit_upper_bound\":{hits}}}"
         ));
@@ -871,5 +1276,142 @@ mod tests {
         diff_src.argv[18] = "src/main.rs".into();
         let d_src = shadow_descriptor(&diff_src);
         assert_ne!(d_base.action_inputs, d_src.action_inputs);
+    }
+
+    #[test]
+    fn shadow_report_fails_closed_on_unreadable_malformed_torn_duplicate_and_wrong_grade() {
+        let dir = tempfile::tempdir().unwrap();
+        // Missing file -> clean zero report.
+        let empty = shadow_report(dir.path()).unwrap();
+        assert!(empty.contains("\"total_consults\":0"), "{empty}");
+
+        // Valid receipts + status snapshot identity tracking.
+        let mut plane = ShadowPlane::open(dir.path()).unwrap();
+        let invocation = observation(&["/tc/rustc", "--crate-name", "fx"]);
+        let d1 = plane
+            .on_consult_with_id("conn-1", Some("cid-1"), &invocation, |_| "leader")
+            .unwrap();
+        let d2 = plane
+            .on_consult_with_id("conn-2", Some("cid-2"), &invocation, |_| "leader")
+            .unwrap();
+        assert_eq!(d1.consult_id, "cid-1");
+        assert_eq!(d2.consult_id, "cid-2");
+        let snap = plane.status_snapshot();
+        assert_eq!(snap.accepted_consults, 2);
+        assert_eq!(snap.persisted_receipts, 2);
+        assert_eq!(snap.failed_receipts, 0);
+        assert!(!snap.accepted_ids_truncated);
+        assert_eq!(snap.accepted_ids, vec!["cid-1", "cid-2"]);
+
+        let receipts_path = dir.path().join("shadow-receipts.ndjson");
+        let valid_text = std::fs::read_to_string(&receipts_path).unwrap();
+
+        // Reordered valid receipts -> still clean and strictly reconciled!
+        let mut reversed_lines: Vec<&str> = valid_text.lines().collect();
+        reversed_lines.reverse();
+        std::fs::write(&receipts_path, format!("{}\n", reversed_lines.join("\n"))).unwrap();
+        let report = shadow_report(dir.path()).unwrap();
+        assert!(report.contains("\"total_consults\":2"), "{report}");
+        let rec = reconcile_shadow_consults(
+            &["cid-1".into(), "cid-2".into(), "cid-abandoned".into()],
+            Some(&snap.accepted_ids),
+            dir.path(),
+        );
+        assert!(rec.is_strictly_reconciled_stable(), "{rec:?}");
+        assert_eq!(rec.abandoned_before_accept_ids, vec!["cid-abandoned"]);
+
+        // Drop-after-accept (missing cid-2) -> reconciliation fails naming cid-2.
+        let first_only = format!("{}\n", valid_text.lines().next().unwrap());
+        std::fs::write(&receipts_path, &first_only).unwrap();
+        let rec = reconcile_shadow_consults(
+            &["cid-1".into(), "cid-2".into()],
+            Some(&snap.accepted_ids),
+            dir.path(),
+        );
+        assert!(!rec.is_strictly_reconciled_stable());
+        assert_eq!(rec.missing_after_accept_ids, vec!["cid-2"]);
+
+        // Empty existing file -> shadow_report errors AND reconciliation fails!
+        std::fs::write(&receipts_path, "").unwrap();
+        assert!(shadow_report(dir.path()).is_err());
+        let rec = reconcile_shadow_consults(
+            &["cid-1".into(), "cid-2".into()],
+            Some(&snap.accepted_ids),
+            dir.path(),
+        );
+        assert!(!rec.is_strictly_reconciled_stable());
+        assert_eq!(rec.missing_after_accept_ids, vec!["cid-1", "cid-2"]);
+
+        // Missing receipts file while shadow-index.ndjson exists -> shadow_report errors!
+        std::fs::remove_file(&receipts_path).unwrap();
+        assert!(shadow_report(dir.path()).is_err());
+        let rec = reconcile_shadow_consults(
+            &["cid-1".into(), "cid-2".into()],
+            Some(&snap.accepted_ids),
+            dir.path(),
+        );
+        assert!(!rec.is_strictly_reconciled_stable());
+        assert_eq!(rec.missing_after_accept_ids, vec!["cid-1", "cid-2"]);
+
+        // Non-object JSON row -> shadow_report errors and flags malformed_lines.
+        std::fs::write(&receipts_path, format!("{valid_text}42\n")).unwrap();
+        assert!(shadow_report(dir.path()).is_err());
+        let non_obj = audit_receipt_stream(dir.path()).unwrap();
+        assert_eq!(non_obj.malformed_lines, vec![3]);
+
+        // Duplicate receipt -> shadow_report errors AND reconciliation flags duplicate.
+        std::fs::write(&receipts_path, format!("{first_only}{first_only}")).unwrap();
+        assert!(shadow_report(dir.path()).is_err());
+        let rec = reconcile_shadow_consults(&["cid-1".into()], Some(&["cid-1".into()]), dir.path());
+        assert!(!rec.is_strictly_reconciled_stable());
+        assert_eq!(rec.duplicate_ids, vec!["cid-1"]);
+
+        // Malformed JSON -> shadow_report errors.
+        std::fs::write(&receipts_path, format!("{valid_text}not-json{{{{\n")).unwrap();
+        assert!(shadow_report(dir.path()).is_err());
+
+        // Torn JSON line -> shadow_report errors.
+        std::fs::write(
+            &receipts_path,
+            format!("{valid_text}{{\"v\":1,\"kind\":\"shadow-receipt\",\"trace\":\"t3\""),
+        )
+        .unwrap();
+        assert!(shadow_report(dir.path()).is_err());
+
+        // Wrong kind -> shadow_report errors.
+        std::fs::write(
+            &receipts_path,
+            format!("{valid_text}{{\"v\":1,\"kind\":\"other\",\"consult_id\":\"x\"}}\n"),
+        )
+        .unwrap();
+        assert!(shadow_report(dir.path()).is_err());
+
+        // Wrong grade -> shadow_report errors.
+        std::fs::write(
+            &receipts_path,
+            valid_text.replace("shadow-upper-bound", "forged-grade"),
+        )
+        .unwrap();
+        assert!(shadow_report(dir.path()).is_err());
+
+        // Crash mode (accepted_ids = None): separates unresolved IDs from faults.
+        std::fs::write(&receipts_path, &first_only).unwrap();
+        let crash = reconcile_shadow_consults(&["cid-1".into(), "cid-2".into()], None, dir.path());
+        assert!(crash.is_crash_clean(), "{crash:?}");
+        assert_eq!(crash.persisted_ids, vec!["cid-1"]);
+        assert_eq!(crash.unresolved_ids, vec!["cid-2"]);
+
+        // Unreadable receipts path (directory at path) -> fails on root and non-root alike.
+        let unreadable_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(unreadable_dir.path().join("shadow-receipts.ndjson")).unwrap();
+        assert!(shadow_report(unreadable_dir.path()).is_err());
+        let unreadable_rec = reconcile_shadow_consults(
+            &["cid-1".into()],
+            Some(&["cid-1".into()]),
+            unreadable_dir.path(),
+        );
+        assert!(unreadable_rec.read_error.is_some());
+        assert!(!unreadable_rec.is_strictly_reconciled_stable());
+        assert!(!unreadable_rec.is_crash_clean());
     }
 }

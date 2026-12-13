@@ -1222,9 +1222,16 @@ fn observe_with_breaker(
     };
     // An invocation too large for even a names-only observation stays local.
     // It supplies no evidence of daemon health and consumes no probe window.
-    let request = std::env::current_dir()
-        .ok()
-        .and_then(|cwd| request_frame::prepare(kind, args, cwd.to_str()?, std::env::vars_os));
+    let consult_id = std::env::var("RABS_CONSULT_ID").ok();
+    let request = std::env::current_dir().ok().and_then(|cwd| {
+        request_frame::prepare_with_consult_id(
+            kind,
+            args,
+            cwd.to_str()?,
+            std::env::vars_os,
+            consult_id.as_deref(),
+        )
+    });
     let Some(request) = request else {
         trace_bypass("request-unrepresentable", args);
         return Live::PassThrough;
