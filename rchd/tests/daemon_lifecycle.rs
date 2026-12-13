@@ -2113,13 +2113,39 @@ mod maintenance_integration {
             command
         }
 
+        /// Lease recovery runs only in a shared pool, so the daemon keeps its
+        /// socket in RCH_SOCKET_PATH. On its configured shared socket a root
+        /// daemon defers to an enabled root system rchd.service (b4cba712):
+        /// it runs `systemctl start rchd` and exits instead of serving the
+        /// fixture. Every root worker has that unit (vmi1227854, 2026-12-13).
+        /// The daemon's PATH therefore starts with a `systemctl` that reports
+        /// no rchd unit, as on a host without one; any other call fails.
+        fn daemon_command(root: &Path, socket: &Path, path: &str) -> Command {
+            use std::os::unix::fs::PermissionsExt;
+            let bin = root.join("no-rchd-unit-bin");
+            let systemctl = bin.join("systemctl");
+            if !systemctl.exists() {
+                std::fs::create_dir_all(&bin).unwrap();
+                std::fs::write(
+                    &systemctl,
+                    "#!/bin/sh\ncase \" $* \" in\n*\" is-enabled rchd \"*) echo not-found; exit 1;;\n*\" show rchd \"*) exit 0;;\nesac\necho \"unexpected systemctl $*\" >&2\nexit 99\n",
+                )
+                .unwrap();
+                std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+            }
+            let mut command = Self::command(root, socket, Path::new(env!("CARGO_BIN_EXE_rchd")));
+            command.env("PATH", format!("{}:{path}", bin.display()));
+            command
+        }
+
         fn spawn_daemon(root: &Path, socket: &Path) -> OwnedChild {
             let log = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(root.join("daemon.log"))
                 .unwrap();
-            let child = Self::command(root, socket, Path::new(env!("CARGO_BIN_EXE_rchd")))
+            let child = Self::daemon_command(root, socket, "/usr/bin:/bin")
                 .args(["--foreground", "--metrics-port", "0", "--no-hot-reload"])
                 .arg("--socket")
                 .arg(socket)
@@ -2701,16 +2727,13 @@ mod maintenance_integration {
                 .append(true)
                 .open(root.join("daemon.log"))
                 .unwrap();
-            let child = Fixture::command(root, socket, Path::new(env!("CARGO_BIN_EXE_rchd")))
+            let path = format!("{}:/usr/bin:/bin", root.join("transport-bin").display());
+            let child = Fixture::daemon_command(root, socket, &path)
                 // This supplies health/capacity only. No live remote worker is
                 // part of this test; worker settlement is injected below.
                 .env("RCH_MOCK_SSH", "1")
                 .env("RCH_MOCK_SSH_STDOUT", "health_check")
                 .env("RUST_LOG", "rchd::lease_recovery=debug")
-                .env(
-                    "PATH",
-                    format!("{}:/usr/bin:/bin", root.join("transport-bin").display()),
-                )
                 .args(["--foreground", "--metrics-port", "0", "--no-hot-reload"])
                 .arg("--socket")
                 .arg(socket)
@@ -2892,16 +2915,13 @@ mod maintenance_integration {
                 .append(true)
                 .open(root.join("daemon.log"))
                 .unwrap();
-            let child = Fixture::command(root, socket, Path::new(env!("CARGO_BIN_EXE_rchd")))
+            let path = format!("{}:/usr/bin:/bin", root.join("transport-bin").display());
+            let child = Fixture::daemon_command(root, socket, &path)
                 .env("RCH_EXIT_WITH_PARENT_PID", std::process::id().to_string())
                 .env("RUST_LOG", "rchd::lease_recovery=debug")
                 .env(
                     "RCH_TEST_TRANSPORT_SENTINEL",
                     root.join("transport-attempted"),
-                )
-                .env(
-                    "PATH",
-                    format!("{}:/usr/bin:/bin", root.join("transport-bin").display()),
                 )
                 .args(["--foreground", "--metrics-port", "0", "--no-hot-reload"])
                 .arg("--socket")
