@@ -34,15 +34,21 @@ impl Fixture {
 
     fn run(&self, input: &[u8], env: &[(&str, &str)]) -> Output {
         self.run_binary(
-            Path::new(env!("CARGO_BIN_EXE_rch-hook")),
+            Command::new(env!("CARGO_BIN_EXE_rch-hook")),
             input,
             env,
             &self.project,
         )
     }
 
-    fn run_binary(&self, binary: &Path, input: &[u8], env: &[(&str, &str)], cwd: &Path) -> Output {
-        let mut child = Command::new(binary)
+    fn run_binary(
+        &self,
+        mut command: Command,
+        input: &[u8],
+        env: &[(&str, &str)],
+        cwd: &Path,
+    ) -> Output {
+        let mut child = command
             .current_dir(cwd)
             .env_clear()
             // No executable can be found through PATH. Hook decisions must
@@ -152,6 +158,19 @@ fn compilation_rewrite_preserves_all_tool_input_fields_and_literal_command() {
     let mut expected = original;
     expected["command"] = json!("rch exec --   cargo test -- --exact 'name with spaces'  ");
     assert_eq!(decision["updatedInput"], expected);
+}
+
+#[test]
+fn discovery_flags_in_cargo_test_arguments_survive_the_hook() {
+    let fixture = Fixture::new();
+    for flag in ["--capabilities", "--help-json"] {
+        let command = format!("cargo test -- {flag}");
+        let decision = response(&fixture.command(&command, &[]));
+        assert_eq!(
+            decision["hookSpecificOutput"]["updatedInput"]["command"],
+            format!("rch exec -- {command}")
+        );
+    }
 }
 
 #[test]
@@ -308,14 +327,14 @@ fn config_cache_observes_new_rules_project_scope_and_runtime_overrides() {
     let project_config = fixture.project.join(".rch/config.toml");
     std::fs::write(&project_config, "[general]\nforce_local=true\n").unwrap();
     assert_plain_allow(fixture.run_binary(
-        Path::new(env!("CARGO_BIN_EXE_rch-hook")),
+        Command::new(env!("CARGO_BIN_EXE_rch-hook")),
         request("cargo build").as_bytes(),
         &[],
         &nested,
     ));
     std::fs::write(&project_config, "[general]\nforce_local=false\n").unwrap();
     let output = fixture.run_binary(
-        Path::new(env!("CARGO_BIN_EXE_rch-hook")),
+        Command::new(env!("CARGO_BIN_EXE_rch-hook")),
         request("cargo build").as_bytes(),
         &[],
         &nested,
@@ -370,11 +389,20 @@ fn dedicated_frontend_rejects_cli_arguments_without_reading_hook_input() {
 #[test]
 #[ignore = "requires RCH_HOOK_REFERENCE_BIN pointing to an immutable incumbent rch binary"]
 fn incumbent_and_frontend_have_identical_wire_decisions() {
+    use std::os::unix::fs::MetadataExt;
+
     let reference = PathBuf::from(
         std::env::var_os("RCH_HOOK_REFERENCE_BIN")
             .expect("set RCH_HOOK_REFERENCE_BIN to the independently built incumbent rch"),
     );
     assert!(reference.is_absolute() && reference.is_file());
+    let original = std::fs::metadata(&reference).unwrap();
+    let candidate = std::fs::metadata(env!("CARGO_BIN_EXE_rch-hook")).unwrap();
+    assert_ne!(
+        (original.dev(), original.ino()),
+        (candidate.dev(), candidate.ino()),
+        "the incumbent must be independent of the frontend under test"
+    );
     let fixture = Fixture::new();
     for config in [
         "",
@@ -402,7 +430,12 @@ fn incumbent_and_frontend_have_identical_wire_decisions() {
             "npm run build",
         ] {
             let input = request(command);
-            let incumbent = fixture.run_binary(&reference, input.as_bytes(), &[], &fixture.project);
+            let incumbent = fixture.run_binary(
+                Command::new(&reference),
+                input.as_bytes(),
+                &[],
+                &fixture.project,
+            );
             let frontend = fixture.run(input.as_bytes(), &[]);
             assert_eq!(
                 frontend.stdout, incumbent.stdout,
@@ -424,7 +457,10 @@ fn subprocess_latency_stays_within_hook_budgets() {
     const WARMUPS: usize = 10;
     const SAMPLES: usize = 101;
     let binary = Path::new(env!("CARGO_BIN_EXE_rch-hook"));
-    let version = Command::new(binary).arg("--version").output().unwrap();
+    let version = Command::new(env!("CARGO_BIN_EXE_rch-hook"))
+        .arg("--version")
+        .output()
+        .unwrap();
     assert!(version.status.success());
     let version = String::from_utf8(version.stdout).unwrap();
     println!(

@@ -40,6 +40,76 @@ fn run_rch(args: &[&str]) -> (bool, String, String) {
     )
 }
 
+#[test]
+fn workload_flags_cannot_turn_a_strict_refusal_into_successful_discovery() {
+    for flag in ["--capabilities", "--help-json"] {
+        for separator in [false, true] {
+            let mut args = vec!["--json", "exec", "--require-remote"];
+            if separator {
+                args.push("--");
+            }
+            args.extend(["printf", "%s", flag]);
+            let (ok, stdout, stderr) = run_rch(&args);
+            assert!(!ok, "unexpected discovery success for {args:?}");
+            assert!(stderr.contains("RCH-E301"), "{args:?} {stderr}");
+            let receipt: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(receipt["outcome"], "refused");
+            assert_eq!(receipt["command"], format!("printf '%s' {flag}"));
+        }
+    }
+}
+
+#[test]
+fn workload_discovery_flags_reach_preview_and_diagnosis_intact() {
+    for subcommand in ["admit", "diagnose"] {
+        for flag in ["--capabilities", "--help-json"] {
+            let args = ["--json", subcommand, "--", "printf", "--", flag];
+            let (ok, stdout, stderr) = run_rch(&args);
+            assert!(ok, "{args:?} {stderr}");
+            assert_eq!(
+                envelope_data(&stdout)["command"],
+                format!("printf -- {flag}")
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn workload_discovery_flags_preserve_a_real_childs_output_and_failure() {
+    // Non-compilation payload. Its output also detects a second execution,
+    // a machine envelope, or an accidental reply from RCH discovery.
+    let output = Command::new(env!("CARGO_BIN_EXE_rch"))
+        .args([
+            "--quiet",
+            "exec",
+            "--",
+            "sh",
+            "-c",
+            r#"printf '%s\n' "$@"; exit 17"#,
+            "sentinel",
+            "--help-json",
+            "--capabilities",
+            "--json",
+            "-j",
+            "--format",
+            "toon",
+        ])
+        .env("RCH_REQUIRE_REMOTE", "0")
+        .env_remove("RCH_FORCE_REMOTE")
+        .env_remove("RCH_HOOK_MODE")
+        .env_remove("RCH_JSON")
+        .env_remove("RCH_OUTPUT_FORMAT")
+        .env_remove("TOON_DEFAULT_FORMAT")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(17), "{output:?}");
+    assert_eq!(
+        output.stdout,
+        b"--help-json\n--capabilities\n--json\n-j\n--format\ntoon\n"
+    );
+}
+
 /// Parse stdout as JSON and return the `data` payload from the standard
 /// ApiResponse envelope.
 fn envelope_data(stdout: &str) -> serde_json::Value {

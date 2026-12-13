@@ -241,7 +241,7 @@ struct Cli {
     ///   - supported runtimes (rust, bun, node)
     ///   - available subcommands with brief descriptions
     ///   - feature flags and their status
-    #[arg(long)]
+    #[arg(long, global = true)]
     capabilities: bool,
 }
 
@@ -2282,10 +2282,18 @@ fn output_delivery_failed(error: &anyhow::Error) -> bool {
 async fn async_main() {
     use std::io::Write;
 
+    CompleteEnv::with_factory(Cli::command).complete();
     let args: Vec<OsString> = env::args_os().collect();
-    let wants_machine_output = top_level_machine_output_requested(&args);
+    let (wants_machine_output, result) = match discovery_request(&args) {
+        Some(Discovery::Help(path)) => (true, handle_help_json_early(&path)),
+        Some(Discovery::Capabilities) => (true, handle_capabilities()),
+        None => {
+            let cli = Cli::parse_from(args);
+            (top_level_machine_output_requested(&cli), run(cli).await)
+        }
+    };
 
-    if let Err(error) = run(args).await {
+    if let Err(error) = result {
         let exit_code = commands::jobs::automatic_recovery_exit_code(&error).unwrap_or(1);
         if let Some(exit) = error.downcast_ref::<doctor::DoctorExit>() {
             std::process::exit(exit.0);
@@ -2349,34 +2357,55 @@ async fn async_main() {
     }
 }
 
-async fn run(args: Vec<OsString>) -> Result<()> {
-    // Handle dynamic shell completions (exits if handling a completion request)
-    CompleteEnv::with_factory(Cli::command).complete();
+#[derive(Debug, PartialEq, Eq)]
+enum Discovery {
+    Help(Vec<String>),
+    Capabilities,
+}
 
-    // Early check for --help-json to handle it before full clap parsing
-    // (which would fail on subcommands that require further arguments)
-    let args: Vec<String> = args
+/// Ask clap who owns the first candidate flag. A trailing command can start
+/// even without an explicit `--`. Only discovery may use an incomplete path
+/// (e.g. `rch exec --help-json` with no command). Never dispatch these partial
+/// matches or reinterpret a workload as RCH options.
+fn discovery_request(args: &[OsString]) -> Option<Discovery> {
+    let (index, flag) = args
         .iter()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
-    if args.iter().any(|a| a == "--help-json") {
-        let subcommand_path: Vec<String> = args
-            .iter()
-            .skip_while(|a| a.as_str() != "--help-json")
-            .skip(1)
-            .filter(|a| !a.starts_with('-'))
-            .cloned()
-            .collect();
-        return handle_help_json_early(&subcommand_path);
+        .enumerate()
+        .skip(1)
+        .take_while(|(_, arg)| *arg != "--")
+        .find(|(_, arg)| *arg == "--help-json" || *arg == "--capabilities")?;
+    let matches = Cli::command()
+        .ignore_errors(true)
+        .try_get_matches_from(&args[..=index])
+        .ok()?;
+    if flag == "--capabilities" {
+        return (matches.get_one::<bool>("capabilities") == Some(&true))
+            .then_some(Discovery::Capabilities);
+    }
+    if matches.get_one::<bool>("help_json") != Some(&true) {
+        return None;
     }
 
-    // Early check for --capabilities (standalone flag, no subcommand context needed)
-    if args.iter().any(|a| a == "--capabilities") {
-        return handle_capabilities();
+    let mut path = Vec::new();
+    let mut current = &matches;
+    while let Some((name, subcommand)) = current.subcommand() {
+        path.push(name.to_owned());
+        current = subcommand;
     }
+    // The remaining path may use slash notation, outside clap's grammar.
+    for arg in &args[index + 1..] {
+        if arg == "--" {
+            break;
+        }
+        let part = arg.to_string_lossy();
+        if !part.starts_with('-') {
+            path.push(part.into_owned());
+        }
+    }
+    Some(Discovery::Help(path))
+}
 
-    let cli = Cli::parse();
-
+async fn run(cli: Cli) -> Result<()> {
     // br-4zf3p: track CLI self-healing overrides in a process-global atomic
     // registry so config-loading sites can observe them without threading a
     // parameter through every command handler. Priority: CLI > env > config.
@@ -2497,9 +2526,6 @@ async fn dispatch_command(cli: Cli, ctx: Arc<OutputContext>) -> Result<()> {
     if cli.schema {
         return handle_schema_request(&cli.command);
     }
-
-    // Note: --help-json and --capabilities are handled early (before Cli::parse)
-    // to avoid clap errors when subcommands require additional arguments
 
     // If no subcommand, we're being invoked as a hook
     match cli.command {
@@ -2799,32 +2825,11 @@ async fn dispatch_command(cli: Cli, ctx: Arc<OutputContext>) -> Result<()> {
     }
 }
 
-fn top_level_machine_output_requested(args: &[OsString]) -> bool {
-    if env::var_os("RCH_JSON").is_some_and(|value| value != "0" && !value.is_empty())
-        || env::var_os("RCH_OUTPUT_FORMAT").is_some_and(|value| !value.is_empty())
+fn top_level_machine_output_requested(cli: &Cli) -> bool {
+    machine_output_requested(cli.format.as_deref(), cli.json)
+        || cli.schema
+        || cli.robot_triage
         || env::var_os("TOON_DEFAULT_FORMAT").is_some_and(|value| !value.is_empty())
-    {
-        return true;
-    }
-
-    for arg in args.iter().skip(1) {
-        let Some(arg) = arg.to_str() else {
-            continue;
-        };
-
-        match arg {
-            "--json" | "-j" | "--help-json" | "--capabilities" | "--schema" | "--robot-triage" => {
-                return true;
-            }
-            "--format" | "-F" => {
-                return true;
-            }
-            _ if arg.starts_with("--format=") => return true,
-            _ => {}
-        }
-    }
-
-    false
 }
 
 /// Build the error for a `--workers` filter naming an id that is not in
@@ -7684,6 +7689,75 @@ mod tests {
         let error = anyhow::Error::new(failure).context("input file context");
         assert!(!output_delivery_failed(&error));
         assert!(!absent.exists());
+    }
+
+    #[test]
+    fn discovery_request_respects_trailing_command_boundaries() {
+        for command in ["exec", "admit", "diagnose"] {
+            for flag in ["--help-json", "--capabilities"] {
+                for separator in [false, true] {
+                    let mut args = vec!["rch", "--color", "auto", command];
+                    if separator {
+                        args.push("--");
+                    }
+                    args.extend(["cargo", "test", "--", flag, "-j", "--format", "toon"]);
+                    let raw: Vec<_> = args.iter().map(OsString::from).collect();
+                    assert_eq!(discovery_request(&raw), None, "{args:?}");
+                    let cli = Cli::try_parse_from(&args).unwrap();
+                    assert!(!cli.json && !cli.capabilities && !cli.help_json);
+                    assert_eq!(cli.format, std::env::var("RCH_OUTPUT_FORMAT").ok());
+                    let payload = match cli.command.unwrap() {
+                        Commands::Exec { command, .. }
+                        | Commands::Admit { command, .. }
+                        | Commands::Diagnose { command, .. } => command,
+                        _ => panic!("unexpected command in {args:?}"),
+                    };
+                    assert_eq!(
+                        payload,
+                        ["cargo", "test", "--", flag, "-j", "--format", "toon"]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn discovery_request_handles_incomplete_and_nested_paths() {
+        let request =
+            |args: &[&str]| discovery_request(&args.iter().map(OsString::from).collect::<Vec<_>>());
+        assert_eq!(
+            request(&["rch", "--color", "auto", "exec", "--help-json"]),
+            Some(Discovery::Help(vec!["exec".into()]))
+        );
+        assert_eq!(
+            request(&["rch", "workers", "list", "--help-json"]),
+            Some(Discovery::Help(vec!["workers".into(), "list".into()]))
+        );
+        assert_eq!(
+            request(&["rch", "--help-json", "workers/list"]),
+            Some(Discovery::Help(vec!["workers/list".into()]))
+        );
+        assert_eq!(
+            request(&["rch", "-q", "--capabilities"]),
+            Some(Discovery::Capabilities)
+        );
+        assert_eq!(request(&["rch", "exec", "--", "--help-json"]), None);
+        assert_eq!(
+            request(&["rch", "exec", "--worker=--capabilities", "cargo", "check"]),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_request_does_not_hide_invalid_workload_bytes() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let mut args =
+            ["rch", "exec", "printf", "placeholder", "--capabilities"].map(OsString::from);
+        args[3] = OsString::from_vec(vec![0xff]);
+        assert_eq!(discovery_request(&args), None);
+        assert!(Cli::try_parse_from(args).is_err());
     }
 
     #[test]

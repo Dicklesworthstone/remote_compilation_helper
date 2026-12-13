@@ -43,11 +43,62 @@ Numbers refer to [native milestones §§150–166](COMPREHENSIVE_MASTER_PLAN_FOR
 | 13 | M16 frontier and warm served fraction >90% | **Unproven.** Serving telemetry remains descriptive pending review. | `bd-qyobv`, .18 and .18.1. Reconcile eligible rustc invocations against actual terminal delivery and compiler starts. Review frontier items independently and retain explicit deferrals. |
 | 14 | W2 end-user gains across the corpus and fleet | **Critical, unproven.** Scheduler simulations, historical single-host results and loopback tests cannot establish distributed throughput. | `bd-3wscg` owns median ≥3× and p90 ≥2× edit/check/test. `bd-hjhe3` owns ≥3× useful throughput for 15 agents. **New .44** owns ≥1.5× cold wide workspaces after .8, .11, S8 and replay repair. |
 
+### Operational requirements for a reversible canary
+
+These are additional gaps for the operator running S7, S8 and W2. Keep this section until an isolated candidate has demonstrated recovery, rollback and trustworthy corpus selection.
+
+| # | Target | What prevents qualification |
+|---|---|---|
+| 15 | B006 storm classification | **Wrong time origin.** [The recorder](rch/src/hook/rabs_recorder.rs#L107) timestamps after completion. [The overlap calculation](rabs-replay/src/scenario_labels.rs#L118) uses that value as a start. Capture launch time and version its meaning before selecting workloads. |
+| 16 | B007 corpus custody | **Partial.** [Size rotation](rch/src/hook/rabs_recorder.rs#L155) cannot apply [age, reference and export policy](docs/rabs-corpus-policy.md#L32) to accepted records. Distinguish the bounded spool from retained evidence. Verify pins, minimization, redaction and approval before any export. |
+| 17 | R009 and R012 compatibility and rollback | **Critical, incomplete.** The release rejects `rch doctor --fleet` and offers no RABS mode command. [Orchestration](rabs-protocol/src/rolling_upgrade.rs#L236) changes model state. Demonstrate compatibility across real versions, then prove a scoped rollout and one-command rollback survive service restart. |
+| 18 | H012 and R004 quarantine recovery | **Critical, partial.** [Release validation](rabs-cas/src/metadata_store.rs#L4605) needs to distinguish a new incident on the same subject. [CLI tests](rch/src/commands/rabs_gc.rs#L2400) seed evidence directly. Produce verified repair evidence through the operator path and reject reuse after recurrence. |
+| 19 | T001 and T053 test evidence | **Partial.** [Coverage collection](rabs-protocol/tests/coverage_ledger.rs#L25) scans source for test markers. Cross-check the full set of compiled suites and distinguish selected, executed, skipped and failed tests. Check causal diagnostics through the real test runner. |
+| 20 | M9 bounded cache activation | **Partial.** [The local profile](rabs-cli/src/cargo_profile.rs#L980) rejects the daemon's documented `whole_command_cache` field. Carry the validated local setting to the service and verify both permitted and excluded work. Keep remote callers outside the policy decision. |
+| 21 | R013 incident response | **Unproven.** [The handbook](docs/rabs-incident-runbooks.md#L365) labels rehearsal steps verified. [Structural checks](rabs-protocol/src/incident_bundle.rs#L660) cannot prove command availability. Rehearse all operations on disposable, isolated test data and mark unavailable actions explicitly. |
+| 22 | R005, R006 and H023 storage maintenance | **Critical, partial.** [Operator planning](rch/src/commands/rabs_gc.rs#L240) builds a partial view and raises a zero budget to one. [Physical reclamation](rabsd/src/janitor/reclaim.rs#L1) requires exclusive ownership, fresh protection checks and durable intent. Reconcile through that owner. Measure physical bytes, metadata changes and bounded detail separately. Exercise scheduled verification with a damaged replica. |
+| 23 | Required policy on warm workers | **Critical, partial.** [Reuse validation](rch-wkr/src/worker_cache/prepare.rs#L628) accepts dependency service and pool evidence without comparing the requested build and authorization to [the actual serving daemon](rabsd/src/coord/live.rs#L5355). Require matching policy for existing sockets as well as fresh startup. |
+
+#### A single canary, from attachment through recovery
+
+Use the same isolated two-generation fixture for the operator running .36.9, .36.12 and .36.13. Start an Advisory daemon, change the requested build and authorization to Required, then attempt a no-start attachment. Demand explicit ineligibility without changing or stopping the original daemon. Next start a matching service, run a verified dependency hit and compare the delivered bytes to stock. Repeat with a deliberately unavailable peer. Verify that rollback restores the previous route after restart without duplicating running work. A profile string claiming containment is a recommendation until an actual transition is observed.
+
+On the same owned fixture, inject a bad replica, detect it through .26.23, inspect it through .36.4 and prove a matching replacement. Repeat the incident on the same subject and reject the first repair receipt under .26.12. Race a fresh pin or an incomplete inventory against .36.5 and .36.6. A displayed list limit of zero must preserve full totals, while a work budget of zero permits zero mutations. Never exercise these mutations on a shared store.
+
+#### Boundaries that must survive restart
+
+| Boundary | Positive case | Negative or recovery case |
+|---|---|---|
+| Recorder → replay | Exact, authorized, reconstructable input and an independent output digest | Unicode, escaping, compound shell input, redaction and unknown legacy timing. [Presentation argv](rabs-replay/src/lib.rs#L71) must never be treated as executable merely because it can be joined into a string. |
+| Local launcher → canonical service | The same bounded read-only profile succeeds through both native local entry points, including a retained launch | A client cannot widen a remote server policy. Reject unsupported wire revisions with the actual compatibility reason. Verify daemon restart and stale service identity. |
+| Delivery → quarantine → operator | Extend [the mixed-replica case](rabsd/tests/delivery_archive.rs#L375) from successful fallback to visible damage, verified repair, release and restored collection eligibility | The location flag set at [restore](rabsd/src/coord/delivery_archive.rs#L258) and the separate quarantine rows must agree. Neither a durable locator nor a supplied string proves verified bytes. A new incident invalidates prior evidence. |
+| Maintenance → storage | One exclusive owner carries a complete inventory and live roots from decision to mutation | Failed directory reads, a truncated listing and mismatched path representations must never imply absence. Check old-schema inspection without migration, journal creation, repair or writes. |
+| Incident → operator guidance | Bind the action actually performed to a revision, subject and observed outcome | [Generated defaults](rabs-protocol/src/incident_bundle.rs#L211) cannot establish successful containment. Mark absent evidence explicitly and rehearse all 13 classes using real or safely isolated adverse controls. |
+
+Treat incomplete evidence as a reason to withhold qualification. Keep healthy fail-open compilation available where the original policy permits it. Avoid changing serving defaults or shared storage to demonstrate a control.
+
+#### How to falsify a W2 result before trusting it
+
+- **Time origin.** Two jobs running over [0, 100) and [100, 110) have peak overlap one. Substituting completion for start yields [100, 200) and [110, 120), an apparent peak of two. Use measured starts, end-before-start ordering at ties and monotonic elapsed times within a host. Never order raw monotonic values from different hosts. With uncertain clock offsets report the minimum and maximum possible concurrency. If those straddle 15, withhold the 15-agent classification.
+- **Reuse.** At the action boundary count a delivered hit only after validated materialization and a proven compiler skip. Count actual starts, refusals and unresolved cases separately. For H hits and U unknowns among N eligible requests, the compatible served fraction spans H/N to (H+U)/N. Zero eligible requests give no estimate. An interval crossing 90% leaves that telemetry claim unresolved.
+- **Divergence.** Run the original eligibility and sampling policy against recorded, stratified, independently checked deliveries. Recheck the promotion decision after restart and duplicate receipts. Keep sampling checkpoints distinct from evidence earned on a specific class and binary. Any observed incorrect serve still blocks promotion, irrespective of throughput.
+- **Speed.** Pair live runs by workload, cache state, toolchain, host cohort and order. Resample whole sessions to preserve correlated edits. Compute p90 from the per-arm distributions within each replicate. Keep the ratio of p90s separate from p90 of pairwise ratios. Publish every excluded, contended and missing arm. Report a loss even when a smaller component improved.
+
+#### Independent checks and their prerequisites
+
+| Consumer | Required checks before drawing the conclusion |
+|---|---|
+| Store operator, .48 | .47 supplies the exclusive owner. .26.12, .26.23 and .36.4–.36.6 cover incident identity, periodic scrub and operator commands. Compare physical files and durable state to the actual operator view. |
+| Replay and release, .49 | .20.6 and .20.7 supply start times, admissible inputs and retained evidence. Verify against independent workload starts before B013 uses the corpus. |
+| Canary operator, .50 | .46 checks attachment, .36.9 checks fleet skew, .36.12 controls scope and rollback, and .36.8 plus .36.13 bind evidence to the runbooks. Test an unavailable peer and a successful recovery. |
+| Test runner, .51 | .38.1 and .38.53 supply compiled inventory and actual suite events. Reconcile omissions, failed and interrupted cases without discarding the original exit code. |
+| Cargo user, .52 | After .11.1, repeat the bounded profile through both installed frontends, including restart, changed source, an excluded operation and a refused remote policy override. |
+
 ### Order of work and stop conditions
 
 1. **Repair measurement in parallel with provisioning.** Start `bd-qj90h`, `bd-qyobv` and .43 now. Pin source, binaries, input, workload strata and clocks. Report missing observations explicitly. Resolve S7 delivery and ownership before any sustained canary.
 2. **Exercise the actual release decision.** B013 consumes measured replay. **New .45** joins B013, .43 and both reopened evidence tasks in an isolated wrapper → daemon → compiler → replay → staging test. Require a passing control and one-fault rejection cases against independently counted processes, verified bytes and declared denominators. A manually supplied healthy count cannot repair a missing observation.
-3. **Make a fleet decision only on equivalent work.** For W2 use randomized pairs in one invocation with stock, live ordinary RCH, candidate and A/A. Include setup, queue, transfer, verification, delivery, release and failed attempts. Report per-project ratios, dispersion, tails, host pressure and retained storage. Stop expansion on divergence, unexplained gaps, lost ownership or a failed target. Preserve the observed loss and use the existing rollback path.
+3. **Make a fleet decision only on equivalent work.** For W2 use randomized pairs in one invocation with stock, live ordinary RCH, candidate and A/A. Include setup, queue, transfer, verification, delivery, release and failed attempts. Report per-project ratios, dispersion, tails, host pressure and retained storage. Stop expansion on divergence, unexplained gaps, lost ownership or a failed target. Preserve losses. Keep manual opt-out available until R012 demonstrates a real rollback.
 
 The [core RCH review](PLAN_TO_MAKE_REMOTE_COMPILATION_HELPER.md) covers a separate false-success path in `rch exec`. For any RCH-backed arm, verify the expected payload actually started or was served under a recorded decision. Exit zero alone cannot qualify it.
 
