@@ -3042,7 +3042,9 @@ mod bounded_ipc_tests {
 
     #[tokio::test]
     async fn report_repo_convergence_observation_frames_post_and_is_fail_open() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        // Workers point TMPDIR deep into the pooled target directory; a socket
+        // there exceeds sun_path (failed on hz4 in the 2.1.44 gate g6).
+        let dir = rch_common::testing::short_socket_dir();
         let missing_sock = dir.path().join("missing.sock");
         let obs = rch_common::RepoConvergenceObservationRequest {
             schema_version: rch_common::REPO_CONVERGENCE_OBSERVATION_SCHEMA_VERSION,
