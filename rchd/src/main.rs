@@ -728,14 +728,72 @@ fn systemctl_user() -> std::process::Command {
     command
 }
 
-/// Is a systemd --user `rchd.service` unit configured (enabled/static) here?
+/// Which systemd manager owns this account's `rchd.service`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RchdUnitScope {
+    /// `systemctl --user` unit of the invoking user.
+    User,
+    /// System unit (`/etc/systemd/system/rchd.service`) running as root.
+    System,
+}
+
+/// Decide which `rchd.service` this process must defer to.
+///
+/// The user unit wins when present. A system unit counts only for root and only
+/// when it runs as root (`User=` empty or `root`), because a non-root caller can
+/// neither start it nor share its socket. The vmi and hz workers run rchd as a
+/// root system unit; before this, an rchd spawned there by `rch update` saw no
+/// user unit, kept the socket, and left the real unit waiting (2026-12-13).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn rchd_unit_scope(
+    user_unit_enabled: bool,
+    is_root: bool,
+    system_unit_enabled: bool,
+    system_unit_user: &str,
+) -> Option<RchdUnitScope> {
+    if user_unit_enabled {
+        return Some(RchdUnitScope::User);
+    }
+    let runs_as_root = matches!(system_unit_user.trim(), "" | "root" | "0");
+    (is_root && system_unit_enabled && runs_as_root).then_some(RchdUnitScope::System)
+}
+
+/// Is an `rchd.service` unit configured (enabled/static) for this account, and in
+/// which manager?
 #[cfg(target_os = "linux")]
-fn rchd_systemd_unit_present() -> bool {
-    systemctl_user()
-        .args(["is-enabled", "rchd"])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+fn rchd_systemd_unit_present() -> Option<RchdUnitScope> {
+    let succeeded = |command: &mut std::process::Command| {
+        command
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    };
+    let user_unit_enabled = succeeded(systemctl_user().args(["is-enabled", "rchd"]));
+    let is_root = nix::unistd::getuid().is_root();
+    let (system_unit_enabled, system_unit_user) = if !user_unit_enabled && is_root {
+        let enabled =
+            succeeded(std::process::Command::new("systemctl").args(["is-enabled", "rchd"]));
+        let user = std::process::Command::new("systemctl")
+            .args(["show", "rchd", "--property=User", "--value"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        // An unreadable User= must not be mistaken for root.
+        match user {
+            Some(user) => (enabled, user),
+            None => (false, String::new()),
+        }
+    } else {
+        (false, String::new())
+    };
+    rchd_unit_scope(
+        user_unit_enabled,
+        is_root,
+        system_unit_enabled,
+        &system_unit_user,
+    )
 }
 
 /// On systemd hosts, enforce exactly one rchd. If `rchd.service` manages the
@@ -758,13 +816,25 @@ fn defer_to_systemd_if_managed(socket: &Path, workers_config: Option<&Path>, sha
         if cgroup_says_rchd_unit() != Some(false) {
             return;
         }
-        if !rchd_systemd_unit_present() {
+        let Some(scope) = rchd_systemd_unit_present() else {
             return;
+        };
+        match scope {
+            RchdUnitScope::User => {
+                info!(
+                    "rchd is managed by the systemd --user rchd.service unit here; starting it and exiting to avoid a duplicate daemon"
+                );
+                let _ = systemctl_user().args(["start", "rchd"]).status();
+            }
+            RchdUnitScope::System => {
+                info!(
+                    "rchd is managed by the system rchd.service unit here; starting it and exiting to avoid a duplicate daemon"
+                );
+                let _ = std::process::Command::new("systemctl")
+                    .args(["start", "rchd"])
+                    .status();
+            }
         }
-        info!(
-            "rchd is managed by the systemd --user rchd.service unit here; starting it and exiting to avoid a duplicate daemon"
-        );
-        let _ = systemctl_user().args(["start", "rchd"]).status();
         std::process::exit(0);
     }
     #[cfg(not(target_os = "linux"))]
@@ -3720,6 +3790,47 @@ mod systemd_singleton_tests {
         );
         // No user manager runtime dir (no lingering/session): leave it unset.
         assert_eq!(missing_user_runtime_dir(None, 1001, exists), None);
+    }
+
+    #[test]
+    fn user_unit_wins_over_system_unit() {
+        assert_eq!(
+            rchd_unit_scope(true, true, true, ""),
+            Some(RchdUnitScope::User)
+        );
+        assert_eq!(
+            rchd_unit_scope(true, false, false, ""),
+            Some(RchdUnitScope::User)
+        );
+    }
+
+    #[test]
+    fn root_defers_to_a_root_system_unit() {
+        // vmi/hz workers: `/etc/systemd/system/rchd.service`, no User=, run as
+        // root. An rchd spawned by `rch update` must defer to it.
+        assert_eq!(
+            rchd_unit_scope(false, true, true, ""),
+            Some(RchdUnitScope::System)
+        );
+        assert_eq!(
+            rchd_unit_scope(false, true, true, "root\n"),
+            Some(RchdUnitScope::System)
+        );
+        assert_eq!(
+            rchd_unit_scope(false, true, true, "0"),
+            Some(RchdUnitScope::System)
+        );
+    }
+
+    #[test]
+    fn system_unit_never_claims_other_accounts() {
+        // Non-root callers cannot start a system unit or share its socket.
+        assert_eq!(rchd_unit_scope(false, false, true, ""), None);
+        // A system unit that runs as another user is not root's daemon.
+        assert_eq!(rchd_unit_scope(false, true, true, "ubuntu"), None);
+        // Disabled or absent unit: manual management, no deferral.
+        assert_eq!(rchd_unit_scope(false, true, false, ""), None);
+        assert_eq!(rchd_unit_scope(false, false, false, ""), None);
     }
 }
 
