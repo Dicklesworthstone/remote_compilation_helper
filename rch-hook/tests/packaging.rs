@@ -895,6 +895,10 @@ fn rch_hook_dep_cone_excludes_heavy_runtime_and_ui_crates() {
         "miette",
         "chrono",
         "rand",
+        "regex",
+        "regex-automata",
+        "regex-syntax",
+        "aho-corasick",
     ];
     let present: Vec<&str> = forbidden
         .into_iter()

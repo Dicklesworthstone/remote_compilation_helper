@@ -38,8 +38,10 @@
 //!   [`REDACTION_SENTINEL`] (or `***`), preserving surrounding structure for
 //!   debugging.
 
+#[cfg(feature = "full")]
 use std::sync::LazyLock;
 
+#[cfg(feature = "full")]
 use regex::Regex;
 #[cfg(feature = "schema")]
 use schemars::JsonSchema;
@@ -229,6 +231,7 @@ impl Default for RedactionPolicy {
 impl RedactionPolicy {
     /// Apply the masking rules to free text. Equivalent to [`redact_secrets`];
     /// provided as a method so callers that hold a policy can express intent.
+    #[cfg(feature = "full")]
     #[must_use]
     pub fn redact(&self, text: &str) -> String {
         redact_secrets(text)
@@ -256,6 +259,7 @@ impl RedactionPolicy {
 }
 
 /// One compiled value-shaped pattern and its replacement.
+#[cfg(feature = "full")]
 struct ShapedPattern {
     re: Regex,
     /// Replacement template; `${1}` style group refs are honored by `replace_all`.
@@ -265,6 +269,7 @@ struct ShapedPattern {
 /// Lazily-compiled redaction engine: value-shaped secret patterns plus the
 /// credential-URL and home-path maskers. Compiled once; redaction is not on the
 /// hook hot path (it guards logging/export surfaces).
+#[cfg(feature = "full")]
 static SHAPED_PATTERNS: LazyLock<Vec<ShapedPattern>> = LazyLock::new(|| {
     let p = |pattern: &str, replacement: &'static str| ShapedPattern {
         re: Regex::new(pattern).expect("redaction regex compiles"),
@@ -323,6 +328,7 @@ static SHAPED_PATTERNS: LazyLock<Vec<ShapedPattern>> = LazyLock::new(|| {
 /// provider-shaped key detection, credential URLs, PEM blocks, and home/user
 /// path segments. Safe (idempotent-ish) to apply more than once. Errs toward
 /// over-masking value-shaped secrets while leaving ordinary text intact.
+#[cfg(feature = "full")]
 #[must_use]
 pub fn redact_secrets(text: &str) -> String {
     // First mask `KEY=value` and `--flag value` forms (handles secrets that are
@@ -364,7 +370,7 @@ pub fn redacted_hash(value: &str) -> String {
     format!("blake3:{}", &hex[..16])
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "full"))]
 mod tests {
     use super::*;
 
