@@ -188,7 +188,8 @@ if [ "$is_master" -eq 1 ]; then
     fi
     if [ "$mode" = "healthy" ]; then
         _tmp="$control.tmp.$$"
-        printf '%s' "$worker" > "$_tmp"
+        # The command process reads a full line under set -e.
+        printf '%s\n' "$worker" > "$_tmp"
         mv -f "$_tmp" "$control"
     fi
     while owner_alive; do
