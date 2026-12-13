@@ -456,9 +456,13 @@ mod tests {
 
         impl Fixture {
             fn new(shell: PathBuf) -> Self {
+                // Place the fixture under canonical /tmp rather than ambient
+                // TMPDIR so non-repo test directories never sit beneath a
+                // remote worker's `.rch-target-*` inside a `.git` checkout.
+                let tmp_base = fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"));
                 let temp = tempfile::Builder::new()
                     .prefix("rch-status-census-")
-                    .tempdir()
+                    .tempdir_in(&tmp_base)
                     .expect("create status probe fixture");
                 let root = temp.path().to_path_buf();
                 let home = root.join("home");

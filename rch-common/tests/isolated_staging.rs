@@ -107,9 +107,14 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        // Place the staging fixture under canonical /tmp rather than ambient
+        // TMPDIR: remote RCH workers point TMPDIR inside the project's pooled
+        // target directory, whose ancestor repository `.git` trips
+        // `rch_stage_base_is_safe`.
+        let tmp_base = fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"));
         let temp = tempfile::Builder::new()
             .prefix("rch-isolated-test-")
-            .tempdir()
+            .tempdir_in(&tmp_base)
             .expect("create isolated staging fixture");
         let root = temp.path().to_path_buf();
         let base = root.join("stage");
