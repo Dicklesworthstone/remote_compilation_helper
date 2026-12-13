@@ -8,8 +8,83 @@ use crate::{
     CompilationKind, HookInput, HookOutput, OutputVisibility, RchConfig, classify_command,
     declined_compilation_due_to_structure,
 };
+use std::borrow::Cow;
 use std::time::Instant;
 use tracing::{debug, info, warn};
+
+/// Validates an optional JSON string field (`session_id`, `description`)
+/// identically to `Option<String>` without allocating, even when escaped.
+#[derive(Debug, Default)]
+struct IgnoredOptionalStr;
+
+impl<'de> serde::Deserialize<'de> for IgnoredOptionalStr {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct OptVisitor;
+        impl<'de> serde::de::Visitor<'de> for OptVisitor {
+            type Value = IgnoredOptionalStr;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an optional string")
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(IgnoredOptionalStr)
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(IgnoredOptionalStr)
+            }
+            fn visit_some<D2: serde::Deserializer<'de>>(
+                self,
+                deserializer: D2,
+            ) -> Result<Self::Value, D2::Error> {
+                struct StrVisitor;
+                impl<'de> serde::de::Visitor<'de> for StrVisitor {
+                    type Value = IgnoredOptionalStr;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("a string")
+                    }
+                    fn visit_borrowed_str<E: serde::de::Error>(
+                        self,
+                        _: &'de str,
+                    ) -> Result<Self::Value, E> {
+                        Ok(IgnoredOptionalStr)
+                    }
+                    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                        Ok(IgnoredOptionalStr)
+                    }
+                    fn visit_string<E: serde::de::Error>(
+                        self,
+                        _: String,
+                    ) -> Result<Self::Value, E> {
+                        Ok(IgnoredOptionalStr)
+                    }
+                }
+                deserializer.deserialize_str(StrVisitor)
+            }
+        }
+        deserializer.deserialize_option(OptVisitor)
+    }
+}
+
+/// Borrowed mirror of [`HookInput`] for zero-allocation JSON decoding on the
+/// hot hook passthrough path. Preserves the exact field types and validation
+/// rules of [`HookInput`] so malformed `session_id`/`description` values fail
+/// open identically.
+#[derive(Debug, serde::Deserialize)]
+struct BorrowedHookInput<'a> {
+    #[serde(borrow)]
+    tool_name: Cow<'a, str>,
+    #[serde(borrow)]
+    tool_input: BorrowedToolInput<'a>,
+    #[serde(default, rename = "session_id")]
+    _session_id: IgnoredOptionalStr,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct BorrowedToolInput<'a> {
+    #[serde(borrow)]
+    command: Cow<'a, str>,
+    #[serde(default, rename = "description")]
+    _description: IgnoredOptionalStr,
+}
 
 /// Maximum stdin bytes consumed by either hook entry point.
 pub const HOOK_INPUT_LIMIT: u64 = 10 * 1024 * 1024;
@@ -149,13 +224,13 @@ pub fn fast_passthrough_allows(
     if input.is_empty() {
         return true;
     }
-    let Ok(hook_input) = serde_json::from_str::<HookInput>(input) else {
+    let Ok(hook_input) = serde_json::from_str::<BorrowedHookInput<'_>>(input) else {
         return false;
     };
     if hook_input.tool_name != "Bash" {
         return true;
     }
-    let command = &hook_input.tool_input.command;
+    let command = hook_input.tool_input.command.as_ref();
     if classify_command(command.trim()).is_compilation
         || declined_compilation_due_to_structure(command).is_some()
         || requires_remote_build(command)
@@ -201,6 +276,25 @@ pub fn process_hook(
     process_hook_with_jobs_hint(input, || true, load_config)
 }
 
+/// Decide a raw JSON hook request using borrowed deserialization so unescaped
+/// non-Bash and ordinary Bash passthrough requests avoid heap string
+/// allocations. Invalid JSON fails open with [`HookOutput::allow`].
+pub fn process_hook_json_with_jobs_hint(
+    input: &str,
+    may_have_job_rules: impl FnOnce() -> bool,
+    load_config: impl FnMut() -> anyhow::Result<RchConfig>,
+) -> HookOutput {
+    let Ok(request) = serde_json::from_str::<BorrowedHookInput<'_>>(input) else {
+        return HookOutput::allow();
+    };
+    process_hook_command_with_jobs_hint(
+        request.tool_name.as_ref(),
+        request.tool_input.command.as_ref(),
+        may_have_job_rules,
+        load_config,
+    )
+}
+
 /// Decide a valid hook request with a fast-path hint indicating whether on-disk
 /// configuration could possibly enable `[jobs]` interception.
 ///
@@ -213,12 +307,26 @@ pub fn process_hook(
 pub fn process_hook_with_jobs_hint(
     input: HookInput,
     may_have_job_rules: impl FnOnce() -> bool,
+    load_config: impl FnMut() -> anyhow::Result<RchConfig>,
+) -> HookOutput {
+    process_hook_command_with_jobs_hint(
+        &input.tool_name,
+        &input.tool_input.command,
+        may_have_job_rules,
+        load_config,
+    )
+}
+
+/// Borrowed-slice core of [`process_hook_with_jobs_hint`].
+pub fn process_hook_command_with_jobs_hint(
+    tool_name: &str,
+    command: &str,
+    may_have_job_rules: impl FnOnce() -> bool,
     mut load_config: impl FnMut() -> anyhow::Result<RchConfig>,
 ) -> HookOutput {
-    if input.tool_name != "Bash" {
+    if tool_name != "Bash" {
         return HookOutput::allow();
     }
-    let command = &input.tool_input.command;
     let trimmed = command.trim();
     let classify_start = Instant::now();
     let classification = classify_command(trimmed);
@@ -542,5 +650,53 @@ mod tests {
         );
         assert!(matches!(declined, HookOutput::Allow(_)));
         assert_eq!(declined_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn borrowed_json_path_matches_owned_hook_input_and_handles_escapes_and_types() {
+        // Unescaped ordinary command borrows directly without touching load_config.
+        let unescaped = r#"{"tool_name":"Bash","tool_input":{"command":"git status --short"},"session_id":"s1"}"#;
+        let parsed: BorrowedHookInput<'_> = serde_json::from_str(unescaped).unwrap();
+        assert!(matches!(parsed.tool_name, Cow::Borrowed("Bash")));
+        assert!(matches!(
+            parsed.tool_input.command,
+            Cow::Borrowed("git status --short")
+        ));
+        assert!(matches!(
+            process_hook_json_with_jobs_hint(unescaped, || false, || panic!("unexpected load")),
+            HookOutput::Allow(_)
+        ));
+        // Null and missing optional fields are accepted without allocation.
+        let with_null = r#"{"tool_name":"Bash","tool_input":{"command":"ls","description":null},"session_id":null}"#;
+        assert!(serde_json::from_str::<BorrowedHookInput<'_>>(with_null).is_ok());
+
+        // Escaped compilation command decodes to Cow::Owned and still rewrites.
+        let escaped = r#"{"tool_name":"Bash","tool_input":{"command":"cargo test -- \"with quotes\"","description":"run \"tests\""},"session_id":"s\"2"}"#;
+        let out = process_hook_json_with_jobs_hint(escaped, || false, || Ok(RchConfig::default()));
+        match out {
+            HookOutput::AllowWithModifiedCommand(modified) => {
+                assert_eq!(
+                    modified.hook_specific_output.updated_input.command,
+                    "rch exec -- cargo test -- \"with quotes\""
+                );
+            }
+            other => panic!("expected AllowWithModifiedCommand, got {other:?}"),
+        }
+
+        // Wrong type on optional session_id or description fails open identically to HookInput.
+        for malformed in [
+            r#"{"tool_name":"Bash","tool_input":{"command":"cargo build"},"session_id":123}"#,
+            r#"{"tool_name":"Bash","tool_input":{"command":"cargo build","description":false}}"#,
+        ] {
+            assert!(serde_json::from_str::<HookInput>(malformed).is_err());
+            assert!(matches!(
+                process_hook_json_with_jobs_hint(
+                    malformed,
+                    || true,
+                    || panic!("malformed JSON must fail open before config")
+                ),
+                HookOutput::Allow(_)
+            ));
+        }
     }
 }

@@ -590,6 +590,56 @@ fn load_config_uncached_from_paths(
     Ok(config)
 }
 
+fn file_may_mention_jobs(mut file: std::fs::File) -> bool {
+    use std::io::Read;
+
+    let mut stack_buf = [0u8; 4096];
+    let mut filled = 0usize;
+    loop {
+        match file.read(&mut stack_buf[filled..]) {
+            Ok(0) => {
+                return filled > 0
+                    && rch_common::job_rules::toml_bytes_may_mention_jobs(&stack_buf[..filled]);
+            }
+            Ok(n) => {
+                filled += n;
+                if filled == stack_buf.len() {
+                    let mut full = Vec::with_capacity(stack_buf.len() * 2);
+                    full.extend_from_slice(&stack_buf);
+                    return match file.read_to_end(&mut full) {
+                        Ok(_) => rch_common::job_rules::toml_bytes_may_mention_jobs(&full),
+                        Err(_) => true,
+                    };
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return true,
+        }
+    }
+}
+
+/// Attempt to open `path` directly for job-rule scanning.
+///
+/// Returns:
+/// - `None` when `path` does not exist (`NotFound` / `NotADirectory`).
+/// - `Some(false)` when `path` was read completely and cannot mention `[jobs]`.
+/// - `Some(true)` when `path` may mention `[jobs]` or hit any unexpected I/O
+///   error (falling back safely to full `load_config()`).
+fn open_file_for_jobs_scan(path: &Path) -> Option<bool> {
+    match std::fs::File::open(path) {
+        Ok(file) => Some(file_may_mention_jobs(file)),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            None
+        }
+        Err(_) => Some(true),
+    }
+}
+
 /// Sound fast-path check for the synchronous hook frontend: return `false` only
 /// when neither the user nor project config file can possibly configure `[jobs]`
 /// interception, allowing ordinary non-compilation commands (`git status`, `ls`,
@@ -604,49 +654,78 @@ pub fn may_have_configured_job_rules() -> bool {
         return true;
     }
 
-    let check_file = |path: &Path| -> bool {
-        use std::io::Read;
-
-        let mut file = match std::fs::File::open(path) {
-            Ok(file) => file,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
-            // Any read/permission error falls back to full `load_config()`.
-            Err(_) => return true,
-        };
-        let mut stack_buf = [0u8; 4096];
-        let mut filled = 0usize;
-        loop {
-            match file.read(&mut stack_buf[filled..]) {
-                Ok(0) => {
-                    return filled > 0
-                        && rch_common::job_rules::toml_bytes_may_mention_jobs(
-                            &stack_buf[..filled],
-                        );
-                }
-                Ok(n) => {
-                    filled += n;
-                    if filled == stack_buf.len() {
-                        let mut full = Vec::with_capacity(stack_buf.len() * 2);
-                        full.extend_from_slice(&stack_buf);
-                        return match file.read_to_end(&mut full) {
-                            Ok(_) => rch_common::job_rules::toml_bytes_may_mention_jobs(&full),
-                            Err(_) => true,
-                        };
-                    }
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => return true,
-            }
+    // 1. User config: open `config.toml` directly to avoid a redundant
+    // `statx` on the parent directory in the common case where it exists.
+    if let Some(dir) = config_dir_from_env_value(std::env::var_os(RCH_CONFIG_DIR_ENV).as_deref()) {
+        if open_file_for_jobs_scan(&dir.join("config.toml")) == Some(true) {
+            return true;
         }
-    };
+    } else if cfg!(test) {
+        if open_file_for_jobs_scan(&unit_test_isolation_dir().join("config").join("config.toml"))
+            == Some(true)
+        {
+            return true;
+        }
+    } else {
+        let xdg_style = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|home| PathBuf::from(home).join(".config"))
+            })
+            .map(|base| base.join("rch"));
 
-    if let Some(dir) = config_dir()
-        && check_file(&dir.join("config.toml"))
-    {
-        return true;
+        let xdg_resolved = if let Some(ref dir) = xdg_style {
+            match open_file_for_jobs_scan(&dir.join("config.toml")) {
+                Some(true) => return true,
+                Some(false) => true,
+                None => dir.is_dir(),
+            }
+        } else {
+            false
+        };
+
+        if !xdg_resolved
+            && let Some(native) =
+                ProjectDirs::from("com", "rch", "rch").map(|dirs| dirs.config_dir().to_path_buf())
+            && xdg_style.as_ref() != Some(&native)
+            && open_file_for_jobs_scan(&native.join("config.toml")) == Some(true)
+        {
+            return true;
+        }
     }
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    find_project_config_from(&cwd).is_some_and(|path| check_file(&path))
+
+    // 2. Project config: inspect `.rch/config.toml` and `.git` via relative
+    // paths first so repo-root invocations avoid `getcwd()` and `PathBuf`
+    // allocations completely.
+    if let Some(may_have_jobs) = open_file_for_jobs_scan(Path::new(".rch/config.toml")) {
+        return may_have_jobs;
+    }
+    if Path::new(".git").exists() {
+        return false;
+    }
+    let Ok(cwd) = std::env::current_dir() else {
+        return false;
+    };
+    let Some(git_root) = cwd
+        .ancestors()
+        .skip(1)
+        .find(|dir| dir.join(".git").exists())
+    else {
+        return false;
+    };
+    for dir in cwd
+        .ancestors()
+        .skip(1)
+        .take_while(|dir| dir.starts_with(git_root))
+    {
+        if let Some(may_have_jobs) = open_file_for_jobs_scan(&dir.join(".rch/config.toml")) {
+            return may_have_jobs;
+        }
+    }
+    false
 }
 
 /// Load configuration from all sources.
@@ -708,6 +787,7 @@ pub fn load_config() -> Result<RchConfig> {
 
     // br-4zf3p: CLI overrides for self-healing have highest priority
     // (CLI > env > config > defaults). Recorded by main.rs at startup.
+    #[cfg(not(rch_hook_frontend))]
     crate::self_healing_overrides::apply_to(&mut config.self_healing);
 
     // The built-in default socket IS the live daemon on a dispatcher. A unit
@@ -1161,6 +1241,7 @@ fn load_config_with_sources_from_paths(
 
     // br-4zf3p: CLI flags are highest priority and apply to every code path
     // that loads a config. Mirror the apply_to call from `load_config()`.
+    #[cfg(not(rch_hook_frontend))]
     crate::self_healing_overrides::apply_to(&mut config.self_healing);
 
     Ok(LoadedConfig { config, sources })

@@ -15,10 +15,6 @@ mod config;
 #[path = "../../rch/src/config_error.rs"]
 mod config_error;
 #[cfg(unix)]
-#[allow(dead_code)]
-#[path = "../../rch/src/self_healing_overrides.rs"]
-mod self_healing_overrides;
-#[cfg(unix)]
 mod error {
     pub use crate::config_error::ConfigError;
 }
@@ -108,16 +104,13 @@ fn run_hook() {
 
 #[cfg(unix)]
 fn write_decision(input: &str) {
-    use rch_common::{HookInput, HookOutput};
+    use rch_common::HookOutput;
 
     if input.is_empty() {
         return;
     }
-    let Ok(request) = serde_json::from_str::<HookInput>(input) else {
-        return;
-    };
-    let output = rch_common::hook_decision::process_hook_with_jobs_hint(
-        request,
+    let output = rch_common::hook_decision::process_hook_json_with_jobs_hint(
+        input,
         config::may_have_configured_job_rules,
         config::load_config,
     );
