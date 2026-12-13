@@ -717,7 +717,7 @@ fn disabled_cold_wait_does_not_disable_keyed_waiting() {
 #[test]
 fn cold_preparation_rolls_over_after_sixty_requests() {
     use std::os::unix::net::UnixListener;
-    let base = tempfile::tempdir().unwrap();
+    let base = crate::socket_test_dir();
     let socket = base.path().join("edge.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let daemon = std::thread::spawn(move || {

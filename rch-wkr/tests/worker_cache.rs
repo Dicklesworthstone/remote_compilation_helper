@@ -64,6 +64,7 @@ impl Fixture {
 printf 'cargo\n' >> "$RCH_TEST_CACHE_ROOT/cargo.calls"
 printf '%s\0' "$@" > "$RCH_TEST_CACHE_ROOT/cargo.argv"
 printf '%s\0' "${RCH_TEST_OPAQUE-unset}" "${RUSTC_WRAPPER-unset}" "${RABS_SOCKET_PATH-unset}" "${RCH_RABS_WORKER_ACTIVE-unset}" "${RABS_REUSE_CARGO_LAYOUT-unset}" "${CARGO_MAKEFLAGS-unset}" > "$RCH_TEST_CACHE_ROOT/cargo.env"
+printf '%s\0' "${RABS_WORKER_ENDPOINT-unset}" >> "$RCH_TEST_CACHE_ROOT/cargo.env"
 /bin/cat > "$RCH_TEST_CACHE_ROOT/cargo.stdin"
 if [ -n "${RCH_TEST_JOB_READ-}" ]; then
     # dash (Ubuntu /bin/sh) accepts only single-digit descriptors in <&N, and the
@@ -364,6 +365,84 @@ fn native_prepare_starts_once_preserves_cargo_and_keeps_shared_daemon() {
         b"daemon\n"
     );
     assert!(!daemon.dead());
+}
+
+#[test]
+fn warm_daemon_rejects_downgrade_and_build_skew_without_restart_or_duplicate_execution() {
+    let fixture = Fixture::new();
+    let args = opaque_arguments();
+    let output = run(&mut fixture.command_with_policy(&args, &["--require-daemon"]));
+    fixture.assert_cargo(&output, &args, 1);
+    let daemon = fixture.daemon();
+    let pin = fixture.fields()[6].clone();
+    assert!(pin.starts_with(b"v1:"));
+    let receipt = fixture.root.join("state/cargo-launcher/daemon-owner.json");
+    let owner = fs::read(&receipt).unwrap();
+    for (name, value, reason) in [
+        ("RABS_RELEASE_AUTHORIZATION", "required", "downgrade"),
+        ("RABS_BUILD_ID", "second", "build identity"),
+    ] {
+        for policy in [
+            &["--require-daemon"][..],
+            &["--no-start", "--require-daemon"],
+        ] {
+            let output = run(fixture.command_with_policy(&args, policy).env(name, value));
+            let diagnostic = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(2), "{output:?}");
+            assert!(diagnostic.contains(reason), "{diagnostic}");
+            assert!(diagnostic.contains("Cargo was not run"), "{diagnostic}");
+            assert!(output.stdout.is_empty());
+            assert_eq!(fs::read(&receipt).unwrap(), owner);
+            assert!(!daemon.dead());
+        }
+    }
+    let output = run(fixture
+        .command(&args)
+        .env("RUSTC_WRAPPER", &fixture.wrapper)
+        .env("RABS_RELEASE_AUTHORIZATION", "required"));
+    fixture.assert_cargo(&output, &args, 2);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("using stock Cargo"));
+    assert_eq!(fixture.fields()[1], fixture.wrapper.as_os_str().as_bytes());
+    assert_eq!(fixture.fields()[3], b"unset");
+    assert_eq!(fixture.fields()[6], b"disabled");
+
+    let output = run(&mut fixture.command_with_policy(&args, &["--no-start", "--require-daemon"]));
+    fixture.assert_cargo(&output, &args, 3);
+    assert_eq!(fixture.fields()[6], pin);
+    assert_eq!(fs::read(&receipt).unwrap(), owner);
+    assert_eq!(
+        fs::read(fixture.root.join("daemon.calls")).unwrap(),
+        b"daemon\n"
+    );
+    assert!(!daemon.dead());
+}
+
+#[test]
+fn fresh_daemon_must_pass_the_same_policy_before_cargo_runs() {
+    for (mode, reason) in [
+        ("wrong-build", "build identity"),
+        ("downgrade", "downgrade"),
+        ("expired", "no current release authorization"),
+    ] {
+        let fixture = Fixture::new();
+        let output = run(fixture
+            .command_with_policy(&opaque_arguments(), &["--require-daemon"])
+            .env("RABS_RELEASE_AUTHORIZATION", "required")
+            .env("RCH_TEST_DAEMON_MODE", mode));
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(reason),
+            "{output:?}"
+        );
+        assert!(!fixture.root.join("cargo.calls").exists());
+        assert!(
+            fixture
+                .root
+                .join("state/cargo-launcher/daemon-owner.json")
+                .is_file()
+        );
+        assert!(!fixture.daemon().dead());
+    }
 }
 
 #[test]
@@ -817,7 +896,10 @@ fn fixture_config(root: &Path) {
         .write(true)
         .open("/proc/self/fd/3")
         .unwrap();
-    let config = json!({"kind":"rabsd-config","live_dependency":true,"socket_path":std::env::var("RABS_SOCKET_PATH").unwrap()});
+    let config = json!({"v":1, "kind":"rabsd-config", "live_dependency":true,
+        "socket_path":std::env::var("RABS_SOCKET_PATH").unwrap(),
+        "build_identity":std::env::var("RABS_BUILD_ID").unwrap_or_else(|_| "first".into()),
+        "release_authorization":std::env::var("RABS_RELEASE_AUTHORIZATION").unwrap_or_else(|_| "advisory".into())});
     output
         .write_all(&serde_json::to_vec(&config).unwrap())
         .unwrap();
@@ -904,7 +986,18 @@ fn serve_fixture(mut stream: UnixStream, root: &Path) {
     }
     let request: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(request["kind"], "status");
-    let _ = stream.write_all(b"{\"kind\":\"coord-status\",\"live_dependency\":true}\n");
+    let mut status = json!({"v":1, "kind":"coord-status", "live_dependency":true,
+        "available":true, "authority_held":true, "cas_mounted":true,
+        "build_identity":std::env::var("RABS_BUILD_ID").unwrap_or_else(|_| "first".into()),
+        "release_mode":std::env::var("RABS_RELEASE_AUTHORIZATION").unwrap_or_else(|_| "advisory".into()),
+        "release_standing":"absent"});
+    match std::env::var("RCH_TEST_DAEMON_MODE").as_deref() {
+        Ok("wrong-build") => status["build_identity"] = json!("other"),
+        Ok("downgrade") => status["release_mode"] = json!("advisory"),
+        Ok("expired") => status["release_standing"] = json!("expired"),
+        _ => (),
+    }
+    let _ = writeln!(stream, "{status}");
 }
 
 #[test]

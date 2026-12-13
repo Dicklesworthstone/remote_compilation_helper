@@ -47,6 +47,19 @@ const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
 pub(super) struct Prepared {
     pub(super) wrapper: PathBuf,
     pub(super) socket: PathBuf,
+    peer: Peer,
+}
+
+impl Prepared {
+    pub(super) fn peer_pin(&self) -> Result<String> {
+        let Peer { pid, identity } = self.peer;
+        ensure!(
+            socket_identity(&self.socket)? == Some(identity),
+            "RABS endpoint changed before Cargo execution"
+        );
+        let SocketIdentity(dev, ino, changed) = identity;
+        Ok(format!("v1:{pid}:{dev}:{ino}:{changed}"))
+    }
 }
 
 type Environment = BTreeMap<OsString, OsString>;
@@ -83,7 +96,7 @@ fn prepare(outer_deadline: u64, no_start: bool) -> Result<Prepared> {
     daemon_env
         .entry("RABS_REUSE_CARGO_LAYOUT".into())
         .or_insert_with(|| "1".into());
-    let socket = checked_config(&daemon, &daemon_env, deadline)?;
+    let checked = checked_config(&daemon, &daemon_env, deadline)?;
     let state = match original.get(OsStr::new("RABS_STATE_DIR")) {
         Some(value) => PathBuf::from(value),
         None => PathBuf::from(
@@ -97,19 +110,14 @@ fn prepare(outer_deadline: u64, no_start: bool) -> Result<Prepared> {
         state.is_absolute(),
         "RABS_STATE_DIR must be an absolute directory"
     );
-    daemon_env.insert("RABS_SOCKET_PATH".into(), socket.as_os_str().into());
+    daemon_env.insert("RABS_SOCKET_PATH".into(), checked.socket.as_os_str().into());
     daemon_env.insert("RABS_STATE_DIR".into(), state.as_os_str().into());
-    let expected_remote = requested_dependency_worker(&original)?;
-    ensure_daemon(
-        &daemon,
-        &socket,
-        &state,
-        &daemon_env,
-        deadline,
-        expected_remote.as_ref(),
-        no_start,
-    )?;
-    Ok(Prepared { wrapper, socket })
+    let peer = ensure_daemon(&daemon, &checked, &state, &daemon_env, deadline, no_start)?;
+    Ok(Prepared {
+        wrapper,
+        socket: checked.socket,
+        peer,
+    })
 }
 
 fn remaining(deadline: u64) -> Result<Duration> {
@@ -230,7 +238,14 @@ impl Drop for ConfigChild {
     }
 }
 
-fn checked_config(daemon: &Path, env: &Environment, deadline: u64) -> Result<PathBuf> {
+struct CheckedDaemon {
+    socket: PathBuf,
+    build: String,
+    require_release: bool,
+    remote: Option<Value>,
+}
+
+fn checked_config(daemon: &Path, env: &Environment, deadline: u64) -> Result<CheckedDaemon> {
     let deadline = subdeadline(deadline, 2_000_000_000)?;
     let mut child = ConfigChild(
         Command::new(daemon)
@@ -279,11 +294,15 @@ fn checked_config(daemon: &Path, env: &Environment, deadline: u64) -> Result<Pat
         }
         pause(deadline)?;
     }
-    let config = decode_object(&data)?;
+    parse_config(&decode_object(&data)?, env)
+}
+
+fn parse_config(config: &Value, env: &Environment) -> Result<CheckedDaemon> {
     ensure!(
-        config.get("kind").and_then(Value::as_str) == Some("rabsd-config")
-            && config.get("live_dependency").and_then(Value::as_bool) == Some(true),
-        "installed rabsd does not acknowledge the opt-in live dependency lane"
+        config["v"].as_u64() == Some(1)
+            && config["kind"] == "rabsd-config"
+            && config["live_dependency"] == true,
+        "installed rabsd does not acknowledge version 1 live dependency configuration"
     );
     let path = config
         .get("socket_path")
@@ -293,7 +312,36 @@ fn checked_config(daemon: &Path, env: &Environment, deadline: u64) -> Result<Pat
         path.starts_with('/') && !path.contains('\0') && path.len() <= 107,
         "rabsd configured an invalid absolute socket path"
     );
-    Ok(PathBuf::from(path))
+    let build = config["build_identity"]
+        .as_str()
+        .filter(|id| !id.is_empty() && id.trim() == *id)
+        .context("rabsd configured an invalid build identity")?;
+    let mode = config["release_authorization"]
+        .as_str()
+        .filter(|mode| matches!(*mode, "advisory" | "required"))
+        .context("rabsd configured an unknown release policy")?;
+    // A mixed-version helper must not silently ignore an explicit override.
+    for (name, value) in [
+        ("RABS_SOCKET_PATH", path),
+        ("RABS_BUILD_ID", build),
+        ("RABS_RELEASE_AUTHORIZATION", mode),
+    ] {
+        if let Some(requested) = env.get(OsStr::new(name)) {
+            let requested = requested.to_str().context("non-UTF-8 RABS setting")?;
+            let requested = if name == "RABS_BUILD_ID" {
+                requested.trim()
+            } else {
+                requested
+            };
+            ensure!(requested == value, "rabsd did not honor {name}");
+        }
+    }
+    Ok(CheckedDaemon {
+        socket: PathBuf::from(path),
+        build: build.to_owned(),
+        require_release: mode == "required",
+        remote: requested_dependency_worker(env)?,
+    })
 }
 
 /// Reject duplicate keys at every level without interpreting an untrusted
@@ -513,9 +561,17 @@ fn socket_identity(path: &Path) -> Result<Option<SocketIdentity>> {
     )))
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct Peer {
+    pid: u32,
+    identity: SocketIdentity,
+}
+
 enum Probe {
     Missing,
-    Ready,
+    // A confirmed daemon we started still owns its lifetime locks and
+    // recovery receipt even when policy prevents using it for this build.
+    Connected(Peer, Result<()>),
     Stale(SocketIdentity),
 }
 
@@ -569,12 +625,8 @@ impl Frames {
     }
 }
 
-fn probe(
-    path: &Path,
-    deadline: u64,
-    expected_pid: Option<u32>,
-    expected_remote: Option<&Value>,
-) -> Result<Probe> {
+fn probe(checked: &CheckedDaemon, deadline: u64, expected_pid: Option<u32>) -> Result<Probe> {
+    let path = &checked.socket;
     remaining(deadline)?;
     let Some(identity) = socket_identity(path)? else {
         return Ok(Probe::Missing);
@@ -604,9 +656,9 @@ fn probe(
         credentials.uid == rustix::process::geteuid() && socket_identity(path)? == Some(identity),
         "RABS endpoint ownership changed during connection"
     );
+    let pid = credentials.pid.as_raw_nonzero().get() as u32;
     ensure!(
-        expected_pid
-            .is_none_or(|expected| credentials.pid.as_raw_nonzero().get() as u32 == expected),
+        expected_pid.is_none_or(|expected| pid == expected),
         "RABS readiness peer is not the daemon this launcher started"
     );
     let mut frames = Frames {
@@ -628,14 +680,54 @@ fn probe(
     frames.send(&json!({"kind":"status"}))?;
     let status = frames.receive(MAX_STATUS_FRAME)?;
     ensure!(
-        status.get("kind").and_then(Value::as_str) == Some("coord-status"),
-        "RABS did not return coordinator status"
+        socket_identity(path)? == Some(identity),
+        "RABS endpoint changed during readiness exchange"
+    );
+    // A new daemon can bind before its coordinator has acquired authority.
+    // Retry that transient state only for our own child, within its deadline.
+    if expected_pid.is_some() && status["kind"] == "coord-status" && status["v"].as_u64() == Some(1)
+    {
+        ensure!(
+            status["available"] != false && status["authority_held"] != false,
+            "RABS coordinator is still starting"
+        );
+    }
+    Ok(Probe::Connected(
+        Peer { pid, identity },
+        admit(checked, &status),
+    ))
+}
+
+fn admit(checked: &CheckedDaemon, status: &Value) -> Result<()> {
+    ensure!(
+        status["kind"] == "coord-status" && status["v"].as_u64() == Some(1),
+        "RABS did not return version 1 coordinator status"
     );
     ensure!(
-        status.get("live_dependency").and_then(Value::as_bool) == Some(true),
-        "connected RABS daemon does not enable live dependency serving"
+        status["live_dependency"] == true
+            && status["available"] == true
+            && status["cas_mounted"] == true
+            && status["authority_held"] == true,
+        "connected RABS daemon cannot serve live dependencies"
     );
-    if let Some(expected) = expected_remote {
+    ensure!(
+        status["build_identity"].as_str() == Some(checked.build.as_str()),
+        "connected RABS daemon has a different or missing build identity"
+    );
+    // As on the canonical service, a stricter resident policy is acceptable.
+    // A readiness observation never replaces the coordinator's serving gate.
+    match status["release_mode"].as_str() {
+        Some("advisory") => ensure!(
+            !checked.require_release,
+            "connected RABS daemon would downgrade required release authorization"
+        ),
+        Some("required") => ensure!(
+            status["release_standing"] == "authorized",
+            "connected RABS daemon has no current release authorization"
+        ),
+        _ => bail!("connected RABS daemon reports an unknown release mode"),
+    }
+    if let Some(expected) = &checked.remote {
         let matches = status
             .get("remote_dependency")
             .and_then(Value::as_object)
@@ -649,11 +741,7 @@ fn probe(
             return Err(RemoteMismatch.into());
         }
     }
-    ensure!(
-        socket_identity(path)? == Some(identity),
-        "RABS endpoint changed during readiness exchange"
-    );
-    Ok(Probe::Ready)
+    Ok(())
 }
 
 fn private_directory(path: &Path) -> Result<File> {
@@ -801,7 +889,7 @@ impl StartupLock {
         Ok(())
     }
 
-    fn acquire(&mut self, socket: &Path, deadline: u64) -> Result<bool> {
+    fn acquire(&mut self, checked: &CheckedDaemon, deadline: u64) -> Result<Option<Peer>> {
         for descriptor in [&self.lock, &self.endpoint_lock] {
             loop {
                 remaining(deadline)?;
@@ -812,11 +900,11 @@ impl StartupLock {
                         break;
                     }
                     Err(Errno::WOULDBLOCK) => {
-                        if matches!(
-                            probe(socket, subdeadline(deadline, 250_000_000)?, None, None),
-                            Ok(Probe::Ready)
-                        ) {
-                            return Ok(false);
+                        if let Ok(Probe::Connected(peer, admission)) =
+                            probe(checked, subdeadline(deadline, 250_000_000)?, None)
+                        {
+                            admission?;
+                            return Ok(Some(peer));
                         }
                         pause(deadline)?;
                     }
@@ -826,7 +914,7 @@ impl StartupLock {
             }
         }
         self.acquired = true;
-        Ok(true)
+        Ok(None)
     }
 
     fn binding(
@@ -1163,20 +1251,15 @@ fn process_exited(pid: u32, recorded: Option<&ProcessIdentity>) -> Result<bool> 
 
 fn ensure_daemon(
     daemon: &Path,
-    socket: &Path,
+    checked: &CheckedDaemon,
     state: &Path,
     env: &Environment,
     deadline: u64,
-    expected_remote: Option<&Value>,
     no_start: bool,
-) -> Result<()> {
-    let stale = match probe(
-        socket,
-        subdeadline(deadline, 1_000_000_000)?,
-        None,
-        expected_remote,
-    )? {
-        Probe::Ready => return Ok(()),
+) -> Result<Peer> {
+    let socket = &checked.socket;
+    let stale = match probe(checked, subdeadline(deadline, 1_000_000_000)?, None)? {
+        Probe::Connected(peer, admission) => return admission.map(|()| peer),
         Probe::Stale(identity) => Some(identity),
         Probe::Missing => None,
     };
@@ -1188,28 +1271,11 @@ fn ensure_daemon(
         "no RABS daemon is listening and --no-start was requested"
     );
     let mut lock = StartupLock::new(state, socket)?;
-    if !lock.acquire(socket, deadline)? {
-        ensure!(
-            matches!(
-                probe(
-                    socket,
-                    subdeadline(deadline, 1_000_000_000)?,
-                    None,
-                    expected_remote
-                )?,
-                Probe::Ready
-            ),
-            "RABS endpoint disappeared after startup handoff"
-        );
-        return Ok(());
+    if let Some(peer) = lock.acquire(checked, deadline)? {
+        return Ok(peer);
     }
-    match probe(
-        socket,
-        subdeadline(deadline, 1_000_000_000)?,
-        None,
-        expected_remote,
-    )? {
-        Probe::Ready => return Ok(()),
+    match probe(checked, subdeadline(deadline, 1_000_000_000)?, None)? {
+        Probe::Connected(peer, admission) => return admission.map(|()| peer),
         Probe::Stale(identity) => {
             ensure!(
                 stale == Some(identity),
@@ -1235,29 +1301,21 @@ fn ensure_daemon(
                 lock.path.join(&log_name).display()
             );
         }
-        let identity = socket_identity(socket)?;
-        match probe(
-            socket,
+        if let Ok(Probe::Connected(peer, admission)) = probe(
+            checked,
             subdeadline(deadline, 250_000_000)?,
             Some(child.id()),
-            expected_remote,
         ) {
-            Ok(Probe::Ready) => {
-                ensure!(
-                    socket_identity(socket)? == identity,
-                    "RABS endpoint changed before recording its owner"
+            ensure!(
+                socket_identity(socket)? == Some(peer.identity),
+                "RABS endpoint changed before recording its owner"
+            );
+            if let Err(error) = lock.record_owner(child.id(), peer.identity) {
+                eprintln!(
+                    "RCH_WORKER_CACHE: daemon started, but crash recovery ownership was not recorded: {error:#}"
                 );
-                if let Some(identity) = identity {
-                    if let Err(error) = lock.record_owner(child.id(), identity) {
-                        eprintln!(
-                            "RCH_WORKER_CACHE: daemon ready, but crash recovery ownership was not recorded: {error:#}"
-                        );
-                    }
-                    return Ok(());
-                }
             }
-            Err(error) if error.is::<RemoteMismatch>() => return Err(error),
-            _ => (),
+            return admission.map(|()| peer);
         }
         pause(deadline).with_context(|| {
             format!(
@@ -1498,28 +1556,140 @@ mod tests {
         assert!(check_wrappers(&env, &current).is_err());
     }
 
+    fn checked(socket: &Path) -> CheckedDaemon {
+        CheckedDaemon {
+            socket: socket.to_owned(),
+            build: "candidate".to_owned(),
+            require_release: false,
+            remote: None,
+        }
+    }
+
+    fn ready_status() -> Value {
+        json!({"v":1, "kind":"coord-status", "live_dependency":true,
+            "available":true, "cas_mounted":true, "authority_held":true,
+            "build_identity":"candidate", "release_mode":"advisory",
+            "release_standing":"absent", "remote_dependency":null})
+    }
+
+    #[test]
+    fn cache_prepare_requires_complete_versioned_config_and_honors_overrides() {
+        let config = json!({"v":1, "kind":"rabsd-config", "live_dependency":true,
+            "socket_path":"/tmp/test.sock", "build_identity":"candidate",
+            "release_authorization":"required"});
+        let mut env = Environment::new();
+        assert!(parse_config(&config, &env).unwrap().require_release);
+        for field in config.as_object().unwrap().keys() {
+            let mut partial = config.clone();
+            partial.as_object_mut().unwrap().remove(field);
+            assert!(parse_config(&partial, &env).is_err(), "{field}");
+        }
+        for (field, invalid) in [
+            ("v", json!(2)),
+            ("build_identity", json!(" ")),
+            ("release_authorization", json!("future")),
+            ("live_dependency", json!("true")),
+        ] {
+            let mut bad = config.clone();
+            bad[field] = invalid;
+            assert!(parse_config(&bad, &env).is_err(), "{field}");
+        }
+        for (name, value) in [
+            ("RABS_BUILD_ID", "other"),
+            ("RABS_RELEASE_AUTHORIZATION", "advisory"),
+            ("RABS_SOCKET_PATH", "/tmp/other.sock"),
+        ] {
+            env.insert(name.into(), value.into());
+            assert!(parse_config(&config, &env).is_err(), "{name}");
+            env.clear();
+        }
+        env.insert("RABS_BUILD_ID".into(), " candidate ".into());
+        assert_eq!(parse_config(&config, &env).unwrap().build, "candidate");
+    }
+
+    #[test]
+    fn cache_prepare_checks_resident_policy_and_current_standing() {
+        let mut request = checked(Path::new("/test.sock"));
+        for (required, resident, standing, allowed) in [
+            (false, "advisory", "absent", true),
+            (false, "advisory", "expired", true),
+            (false, "required", "authorized", true),
+            (false, "required", "expired", false),
+            (true, "advisory", "authorized", false),
+            (true, "required", "authorized", true),
+            (true, "required", "expired", false),
+            (true, "required", "absent", false),
+            (true, "required", "unknown", false),
+            (true, "required", "build-mismatch", false),
+            (true, "required", "no-evidence", false),
+            (true, "future", "authorized", false),
+        ] {
+            request.require_release = required;
+            let mut status = ready_status();
+            status["release_mode"] = json!(resident);
+            status["release_standing"] = json!(standing);
+            assert_eq!(
+                admit(&request, &status).is_ok(),
+                allowed,
+                "required={required}, resident={resident}, standing={standing}"
+            );
+        }
+
+        request.require_release = true;
+        let mut ready = ready_status();
+        ready["release_mode"] = json!("required");
+        ready["release_standing"] = json!("authorized");
+        ready["remote_dependency"] = json!({"workers":[{"worker_id":"a"}]});
+        request.remote = Some(ready["remote_dependency"].clone());
+        admit(&request, &ready).unwrap();
+        for field in ready.as_object().unwrap().keys() {
+            let mut partial = ready.clone();
+            partial.as_object_mut().unwrap().remove(field);
+            assert!(admit(&request, &partial).is_err(), "{field}");
+        }
+        for (field, invalid) in [
+            ("v", json!(2)),
+            ("build_identity", json!("other")),
+            ("authority_held", json!(false)),
+            ("available", json!(false)),
+            ("cas_mounted", json!(false)),
+            ("remote_dependency", json!({"workers":[{"worker_id":"b"}]})),
+        ] {
+            let mut bad = ready.clone();
+            bad[field] = invalid;
+            assert!(admit(&request, &bad).is_err(), "{field}");
+        }
+    }
+
     #[test]
     fn cache_prepare_attaches_only_to_private_authenticated_live_daemon() {
         let directory = rch_common::testing::short_socket_dir();
         let socket = directory.path().join("ready.sock");
         let expected = json!({"listen":"127.0.0.1:1234", "worker_id":"one", "worker_spki_sha256":"a".repeat(64),
             "remote_protocol":1,"dependency_context":"dependency-exec-v8"});
-        let server = reply_server(
-            private_listener(&socket),
-            json!({"kind":"coord-status", "live_dependency":true,
-            "remote_dependency":expected}),
-        );
-        assert!(matches!(
-            probe(
-                &socket,
-                deadline(),
-                Some(std::process::id()),
-                Some(&expected)
-            )
-            .unwrap(),
-            Probe::Ready
-        ));
+        let mut status = ready_status();
+        status["remote_dependency"] = expected.clone();
+        let mut request = checked(&socket);
+        request.remote = Some(expected);
+        let server = reply_server(private_listener(&socket), status);
+        let Probe::Connected(peer, Ok(())) =
+            probe(&request, deadline(), Some(std::process::id())).unwrap()
+        else {
+            panic!("expected an authenticated live peer");
+        };
         server.join().unwrap();
+        let prepared = Prepared {
+            wrapper: directory.path().join("wrap"),
+            socket: socket.clone(),
+            peer,
+        };
+        assert!(prepared.peer_pin().unwrap().starts_with("v1:"));
+        let other = directory.path().join("other.sock");
+        let _other = private_listener(&other);
+        std::fs::rename(&socket, directory.path().join("first.sock")).unwrap();
+        std::fs::rename(&other, &socket).unwrap();
+        assert!(prepared.peer_pin().is_err());
+        assert!(probe(&request, deadline(), Some(0)).is_err());
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o666)).unwrap();
         assert!(socket_identity(&socket).is_err());
         let ordinary = directory.path().join("ordinary");
@@ -1532,26 +1702,22 @@ mod tests {
     fn cache_prepare_remote_mismatch_and_disabled_lane_cannot_attach() {
         let directory = rch_common::testing::short_socket_dir();
         let socket = directory.path().join("mismatch.sock");
-        let server = reply_server(
-            private_listener(&socket),
-            json!({"kind":"coord-status", "live_dependency":true}),
-        );
-        let error = probe(
-            &socket,
-            deadline(),
-            None,
-            Some(&json!({"worker_id":"required"})),
-        )
-        .err()
-        .unwrap();
-        assert!(error.is::<RemoteMismatch>());
+        let server = reply_server(private_listener(&socket), ready_status());
+        let mut request = checked(&socket);
+        request.remote = Some(json!({"worker_id":"required"}));
+        assert!(matches!(
+            probe(&request, deadline(), None).unwrap(),
+            Probe::Connected(_, Err(error)) if error.is::<RemoteMismatch>()
+        ));
         server.join().unwrap();
         let disabled = directory.path().join("disabled.sock");
-        let server = reply_server(
-            private_listener(&disabled),
-            json!({"kind":"coord-status", "live_dependency":false}),
-        );
-        assert!(probe(&disabled, deadline(), None, None).is_err());
+        let mut status = ready_status();
+        status["live_dependency"] = json!(false);
+        let server = reply_server(private_listener(&disabled), status);
+        assert!(matches!(
+            probe(&checked(&disabled), deadline(), None).unwrap(),
+            Probe::Connected(_, Err(_))
+        ));
         server.join().unwrap();
     }
 
@@ -1563,7 +1729,7 @@ mod tests {
         // listener until it execs, and connecting would then still succeed.
         rustix::net::shutdown(private_listener(&stale), rustix::net::Shutdown::Both).unwrap();
         assert!(matches!(
-            probe(&stale, deadline(), None, None).unwrap(),
+            probe(&checked(&stale), deadline(), None).unwrap(),
             Probe::Stale(_)
         ));
         let live = directory.path().join("live.sock");
@@ -1572,7 +1738,7 @@ mod tests {
             let (_stream, _) = listener.accept().unwrap();
             std::thread::sleep(Duration::from_millis(150));
         });
-        assert!(probe(&live, super::super::now_ns() + 50_000_000, None, None).is_err());
+        assert!(probe(&checked(&live), super::super::now_ns() + 50_000_000, None).is_err());
         server.join().unwrap();
         assert!(socket_identity(&live).unwrap().is_some());
     }
@@ -1593,8 +1759,9 @@ mod tests {
         .unwrap();
         assert!(
             owner
-                .acquire(&sockets.join("rabs.sock"), deadline())
+                .acquire(&checked(&sockets.join("rabs.sock")), deadline())
                 .unwrap()
+                .is_none()
         );
         let inherited = owner.endpoint_lock.try_clone().unwrap();
         let contender =
@@ -1662,7 +1829,11 @@ mod tests {
         let directory = rch_common::testing::short_socket_dir();
         let socket = directory.path().join("rabs.sock");
         let mut lock = StartupLock::new(&directory.path().join("state"), &socket).unwrap();
-        assert!(lock.acquire(&socket, deadline()).unwrap());
+        assert!(
+            lock.acquire(&checked(&socket), deadline())
+                .unwrap()
+                .is_none()
+        );
         let _listener = private_listener(&socket);
         let identity = socket_identity(&socket).unwrap().unwrap();
         lock.record_owner(std::process::id(), identity).unwrap();

@@ -127,6 +127,27 @@ disabled wrapper environment settings retain the launcher's stock-Cargo
 fallback. As with direct `cargo rabs`, successful setup explicitly selects
 `rabs-wrap`, overriding Cargo's `build.rustc-wrapper` configuration.
 
+On Linux, startup and reuse both compare `rabsd --check-config` with the
+authenticated socket's version 1 status. The daemon must have the same build
+identity, a live coordinator with mounted storage and authority, and the
+requested dependency pool when one was specified. The default `advisory`
+policy tolerates a missing or expired verdict on an advisory daemon.
+`RABS_RELEASE_AUTHORIZATION=required` rejects an advisory daemon. A daemon
+running in required mode must report a current authorization even if the
+caller uses the default. The coordinator checks authorization again when
+serving. Use separate `RABS_STATE_DIR` and `RABS_SOCKET_PATH` values to run
+different builds or policies concurrently.
+
+Upgrade `rch-wkr`, `rabsd` and `rabs-wrap` together for the connection checks.
+The worker sets the internal `RABS_WORKER_ENDPOINT` value for Cargo. The
+matching wrapper checks the authenticated peer PID and socket identity before
+every consultation, including reconnects. A replacement daemon therefore
+cannot inherit admission from the previous process. Older wrappers ignore this
+value. On setup fallback the worker sets it to `disabled` so an independently
+configured wrapper passes through to the compiler. An attach-only request
+never starts a daemon. A required-daemon request exits 2 on confirmed setup
+failure before Cargo runs.
+
 Missing RABS binaries or a confirmed setup failure uses the original command
 once, with a worker-stderr explanation. A missing or outdated native worker
 refuses the native protocol and needs an installation update. After Cargo

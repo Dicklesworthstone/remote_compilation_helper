@@ -10,22 +10,33 @@ use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+// Keep real Unix sockets below SUN_LEN even under a long worker TMPDIR.
+fn socket_test_dir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap()
+}
+
 fn spawn_daemon(socket: &std::path::Path, marker: &std::path::Path) -> Child {
     spawn_daemon_with_live_dependency(socket, marker, false)
 }
+
+const LIVE_BUILD: &str = "worker-\"quoted\"-\\candidate";
 
 fn spawn_daemon_with_live_dependency(
     socket: &std::path::Path,
     marker: &std::path::Path,
     live_dependency: bool,
 ) -> Child {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(
-        socket.parent().unwrap(),
-        std::fs::Permissions::from_mode(0o700),
-    )
-    .unwrap();
-    Command::new(env!("CARGO_BIN_EXE_rabsd"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rabsd"));
+    if live_dependency {
+        command
+            .env("RABS_BUILD_ID", LIVE_BUILD)
+            .env("RABS_RELEASE_AUTHORIZATION", "advisory");
+    }
+    command
         .env("RABS_SOCKET_PATH", socket)
         .env("RABS_BOOT_MARKER", marker)
         .env("RABS_STATE_DIR", marker.with_extension("state"))
@@ -99,7 +110,7 @@ fn terminate(child: &mut Child) -> (i32, Duration) {
 
 #[test]
 fn handshake_consult_roundtrip_and_socket_permissions() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = socket_test_dir();
     let socket = dir.path().join("rabsd.sock");
     let marker = dir.path().join("rabsd.boot");
     let mut daemon = spawn_daemon(&socket, &marker);
@@ -135,7 +146,7 @@ fn shadow_discovery_cycle_live_and_report() {
     // S4 end to end on the real socket: identical consults collide in
     // the shadow index (miss -> upper-bound hit), receipts land 1:1,
     // and --shadow-report aggregates from the receipt stream.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = socket_test_dir();
     let socket = dir.path().join("rabsd.sock");
     let marker = dir.path().join("rabsd.boot");
     let state = marker.with_extension("state");
@@ -189,7 +200,7 @@ fn coord_singleflight_leader_follower_and_status() {
     // connection is the leader, the second a follower (the shadow-tier
     // flight window is connection-scoped); receipts carry the roles and
     // --coord-status reports the open flight.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = socket_test_dir();
     let socket = dir.path().join("rabsd.sock");
     let marker = dir.path().join("rabsd.boot");
     let state = marker.with_extension("state");
@@ -259,9 +270,22 @@ fn coord_singleflight_leader_follower_and_status() {
 
 #[test]
 fn live_socket_status_advertises_the_actual_dependency_lane() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = socket_test_dir();
     let socket = dir.path().join("rabsd.sock");
     let marker = dir.path().join("rabsd.boot");
+    let checked = Command::new(env!("CARGO_BIN_EXE_rabsd"))
+        .arg("--check-config")
+        .env("RABS_CONFIG", "/nonexistent-rabs-config")
+        .env("RABS_SOCKET_PATH", &socket)
+        .env("RABS_BUILD_ID", LIVE_BUILD)
+        .env("RABS_RELEASE_AUTHORIZATION", "required")
+        .output()
+        .unwrap();
+    assert!(checked.status.success(), "{checked:?}");
+    let config: serde_json::Value = serde_json::from_slice(&checked.stdout).unwrap();
+    assert_eq!(config["v"], 1);
+    assert_eq!(config["build_identity"], LIVE_BUILD);
+    assert_eq!(config["release_authorization"], "required");
     let mut daemon = spawn_daemon_with_live_dependency(&socket, &marker, true);
     wait_for_socket(&socket);
 
@@ -274,6 +298,9 @@ fn live_socket_status_advertises_the_actual_dependency_lane() {
 
     assert_eq!(code, 0);
     assert_eq!(status["kind"], "coord-status");
+    assert_eq!(status["v"], 1);
+    assert_eq!(status["build_identity"], LIVE_BUILD);
+    assert_eq!(status["release_mode"], "advisory");
     assert_eq!(status["live_dependency"], true);
     assert_eq!(status["cas_mounted"], true);
 }
@@ -283,9 +310,7 @@ fn coord_down_leaves_edge_alive_in_typed_degraded_mode() {
     // S6 fault arm: the coord region dies at boot (lab injection); edge
     // consults still answer, loudly degraded; the shutdown receipt
     // names the abandoned coord region (exit code 1 = unclean, honest).
-    let dir = tempfile::tempdir().unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let dir = socket_test_dir();
     let socket = dir.path().join("rabsd.sock");
     let marker = dir.path().join("rabsd.boot");
     let mut daemon = Command::new(env!("CARGO_BIN_EXE_rabsd"))
@@ -337,7 +362,7 @@ fn coord_down_leaves_edge_alive_in_typed_degraded_mode() {
 
 #[test]
 fn sixty_four_way_storm_zero_drops() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = socket_test_dir();
     let socket = dir.path().join("rabsd.sock");
     let marker = dir.path().join("rabsd.boot");
     let mut daemon = spawn_daemon(&socket, &marker);
@@ -366,7 +391,7 @@ fn sixty_four_way_storm_zero_drops() {
 
 #[test]
 fn malformed_frame_fuzz_typed_refusals_daemon_survives() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = socket_test_dir();
     let socket = dir.path().join("rabsd.sock");
     let marker = dir.path().join("rabsd.boot");
     let mut daemon = spawn_daemon(&socket, &marker);
@@ -415,7 +440,7 @@ fn malformed_frame_fuzz_typed_refusals_daemon_survives() {
 
 #[test]
 fn hung_mid_frame_client_cannot_wedge_shutdown() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = socket_test_dir();
     let socket = dir.path().join("rabsd.sock");
     let marker = dir.path().join("rabsd.boot");
     let mut daemon = spawn_daemon(&socket, &marker);
@@ -437,7 +462,7 @@ fn hung_mid_frame_client_cannot_wedge_shutdown() {
 
 #[test]
 fn stale_socket_takeover_and_live_daemon_refusal() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = socket_test_dir();
     let socket = dir.path().join("rabsd.sock");
     let marker = dir.path().join("rabsd.boot");
 

@@ -787,7 +787,13 @@ mod native {
         let _ = result;
     }
 
-    fn exec_command(arguments: &[OsString], prepared: Option<prepare::Prepared>) -> i32 {
+    enum CacheMode {
+        Bypass,
+        Stock,
+        Enabled(prepare::Prepared, String),
+    }
+
+    fn exec_command(arguments: &[OsString], mode: CacheMode) -> i32 {
         let Some(program) = arguments.first() else {
             return 127;
         };
@@ -799,11 +805,20 @@ mod native {
         );
         let mut command = Command::new(program);
         command.args(&arguments[1..]);
-        if let Some(prepared) = prepared {
-            command
-                .env(ACTIVE, "1")
-                .env("RUSTC_WRAPPER", prepared.wrapper)
-                .env("RABS_SOCKET_PATH", prepared.socket);
+        match mode {
+            CacheMode::Bypass => (),
+            CacheMode::Stock => {
+                // Cargo config or the caller may independently select rabs-wrap.
+                // Keep that choice but never reconnect to the rejected daemon.
+                command.env("RABS_WORKER_ENDPOINT", "disabled");
+            }
+            CacheMode::Enabled(prepared, pin) => {
+                command
+                    .env(ACTIVE, "1")
+                    .env("RUSTC_WRAPPER", prepared.wrapper)
+                    .env("RABS_SOCKET_PATH", prepared.socket)
+                    .env("RABS_WORKER_ENDPOINT", pin);
+            }
         }
         let error = command.exec();
         replay_diagnostics(
@@ -825,7 +840,7 @@ mod native {
         if policy.require_daemon {
             2
         } else {
-            exec_command(arguments, None)
+            exec_command(arguments, CacheMode::Stock)
         }
     }
 
@@ -842,7 +857,7 @@ mod native {
                     "preparation is disabled or already active; daemon readiness cannot be verified",
                 );
             }
-            return exec_command(arguments, None);
+            return exec_command(arguments, CacheMode::Bypass);
         }
         let end = now_ns() + budget * MILLISECOND;
         // The watchdog covers a blocked owner, so it must outlast every bounded
@@ -880,10 +895,17 @@ mod native {
                 if number != 0 {
                     return 128 + number as i32;
                 }
-                if prepared.is_none() && policy.require_daemon {
-                    return 2;
-                }
-                exec_command(arguments, prepared)
+                let mode = match prepared {
+                    Some(prepared) => match prepared.peer_pin() {
+                        Ok(pin) => CacheMode::Enabled(prepared, pin),
+                        Err(error) => {
+                            return setup_unavailable(arguments, policy, &error.to_string());
+                        }
+                    },
+                    None if policy.require_daemon => return 2,
+                    None => CacheMode::Stock,
+                };
+                exec_command(arguments, mode)
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {
                 128 + if number == 0 {

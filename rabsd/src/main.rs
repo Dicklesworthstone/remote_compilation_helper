@@ -207,16 +207,22 @@ fn load_config() -> Result<RabsConfig, String> {
         }
         Err(_) => {}
     }
-    if let Ok(build_id) = std::env::var("RABS_BUILD_ID") {
-        let trimmed = build_id.trim();
+    if let Some(build_id) = std::env::var_os("RABS_BUILD_ID") {
+        let trimmed = build_id
+            .to_str()
+            .ok_or("RABS_BUILD_ID must be valid UTF-8")?
+            .trim();
         if trimmed.is_empty() {
             return Err("RABS_BUILD_ID must not be empty".to_string());
         }
         config.build_identity = trimmed.to_string();
     }
-    if let Ok(mode) = std::env::var("RABS_RELEASE_AUTHORIZATION") {
-        config.release_authorization =
-            parse_release_authorization_mode(&mode, "RABS_RELEASE_AUTHORIZATION")?;
+    if let Some(mode) = std::env::var_os("RABS_RELEASE_AUTHORIZATION") {
+        config.release_authorization = parse_release_authorization_mode(
+            mode.to_str()
+                .ok_or("RABS_RELEASE_AUTHORIZATION must be valid UTF-8")?,
+            "RABS_RELEASE_AUTHORIZATION",
+        )?;
     }
     Ok(config)
 }
@@ -1169,13 +1175,17 @@ fn main() {
                     }
                 };
                 println!(
-                    "{{\"v\":1,\"kind\":\"rabsd-config\",\"socket_path\":\"{}\",\"log_level\":\"{}\",\"prepared_concurrency\":{},\"live_dependency\":{},\"build_identity\":\"{}\",\"release_authorization\":\"{}\"}}",
-                    config.socket_path,
-                    config.log_level,
-                    config.prepared_concurrency.get(),
-                    config.live_dependency,
-                    config.build_identity.replace('"', "'"),
-                    release_mode
+                    "{}",
+                    serde_json::json!({
+                        "v": 1,
+                        "kind": "rabsd-config",
+                        "socket_path": config.socket_path,
+                        "log_level": config.log_level,
+                        "prepared_concurrency": config.prepared_concurrency.get(),
+                        "live_dependency": config.live_dependency,
+                        "build_identity": config.build_identity,
+                        "release_authorization": release_mode,
+                    })
                 );
                 return;
             }

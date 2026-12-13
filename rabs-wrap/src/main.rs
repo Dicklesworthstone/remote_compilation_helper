@@ -901,28 +901,62 @@ fn accepted_install_reply(line: &str, install_deadline: Instant) -> Live {
     }
 }
 
+/// A worker-cache readiness decision belongs to one peer and socket generation.
+/// Recheck on *every* connection, before even sending the handshake.
+#[cfg(target_os = "linux")]
+fn require_worker_endpoint(stream: &UnixStream, pid: i32, expected: &OsStr) -> io::Result<()> {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+    let changed = || {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "RABS worker endpoint changed since preparation",
+        )
+    };
+    let address = stream.peer_addr()?;
+    let metadata = std::fs::symlink_metadata(address.as_pathname().ok_or_else(changed)?)?;
+    let ctime = metadata
+        .ctime()
+        .checked_mul(1_000_000_000)
+        .and_then(|seconds| seconds.checked_add(metadata.ctime_nsec()))
+        .ok_or_else(changed)?;
+    let pin = format!("v1:{pid}:{}:{}:{ctime}", metadata.dev(), metadata.ino());
+    if !metadata.file_type().is_socket() || expected != OsStr::new(&pin) {
+        return Err(changed());
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn linux_peer_uid(stream: &UnixStream) -> io::Result<u32> {
+    let peer = nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::PeerCredentials)?;
+    #[cfg(target_os = "linux")]
+    if let Some(pin) = std::env::var_os("RABS_WORKER_ENDPOINT") {
+        require_worker_endpoint(stream, peer.pid(), &pin)?;
+    }
+    Ok(peer.uid())
+}
+
 /// Authenticate the connected descriptor, including on singleflight reconnect.
 /// A path or a handshake field cannot establish who receives the compiler env.
 fn require_edge_owner(stream: &UnixStream, expected_uid: u32) -> io::Result<()> {
     // Keep unsupported platforms warning-free without adding statements to
     // cfg_select's expression arms (whose enclosing braces are stripped).
     let _ = stream;
-    let peer_uid: io::Result<u32> = std::cfg_select! {
-        any(target_os = "linux", target_os = "android") => Ok(
-            nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::PeerCredentials)?.uid(),
-        ),
-        any(
-            target_vendor = "apple",
-            target_os = "dragonfly",
-            target_os = "freebsd",
-            target_os = "netbsd",
-            target_os = "openbsd"
-        ) => Ok(nix::unistd::getpeereid(stream)?.0.as_raw()),
-        _ => Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "no Unix peer credential adapter on this platform",
-        )),
-    };
+    let peer_uid: io::Result<u32> =
+        std::cfg_select! {
+            any(target_os = "linux", target_os = "android") => linux_peer_uid(stream),
+            any(
+                target_vendor = "apple",
+                target_os = "dragonfly",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd"
+            ) => Ok(nix::unistd::getpeereid(stream)?.0.as_raw()),
+            _ => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "no Unix peer credential adapter on this platform",
+            )),
+        };
     if peer_uid? != expected_uid {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -1606,7 +1640,9 @@ fn main() {
 /// accepted operation, lost original caller, or uncertain ownership check
 /// instead exits silently, including when a relay still holds stderr's lock.
 fn run_wrapper(kind: InvocationKind, real_rustc: &OsStr, args: &[OsString]) -> ! {
-    if is_probe(kind, args) {
+    if is_probe(kind, args)
+        || std::env::var_os("RABS_WORKER_ENDPOINT").as_deref() == Some(OsStr::new("disabled"))
+    {
         exec_compiler(real_rustc, real_rustc, args, None);
     }
     let panic_fence = PanicFence::default();
@@ -1759,6 +1795,16 @@ fn run_wrapper_inner(
     exec_compiler(real_rustc, real_rustc, args, Some(owner));
 }
 
+// A worker's per-build TMPDIR alone can exhaust sockaddr_un.sun_path.
+#[cfg(test)]
+fn socket_test_dir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1789,6 +1835,32 @@ mod tests {
             require_edge_owner(&stream, wrong_owner).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_pin_rejects_a_different_peer_and_same_pid_socket_replacement() {
+        use std::os::unix::fs::MetadataExt as _;
+        use std::os::unix::net::UnixListener;
+        let dir = socket_test_dir();
+        let socket = dir.path().join("edge.sock");
+        let _first = UnixListener::bind(&socket).unwrap();
+        let stream = UnixStream::connect(&socket).unwrap();
+        let meta = std::fs::symlink_metadata(&socket).unwrap();
+        let pid = nix::unistd::getpid().as_raw();
+        let pin = OsString::from(format!(
+            "v1:{pid}:{}:{}:{}",
+            meta.dev(),
+            meta.ino(),
+            meta.ctime() * 1_000_000_000 + meta.ctime_nsec()
+        ));
+        require_worker_endpoint(&stream, pid, &pin).unwrap();
+        assert!(require_worker_endpoint(&stream, pid + 1, &pin).is_err());
+        std::fs::rename(&socket, dir.path().join("first.sock")).unwrap();
+        let _second = UnixListener::bind(&socket).unwrap();
+        let replacement = UnixStream::connect(&socket).unwrap();
+        assert!(require_worker_endpoint(&replacement, pid, &pin).is_err());
+        assert!(require_worker_endpoint(&replacement, pid, OsStr::new("v2")).is_err());
     }
 
     fn accepted_install_reply(line: &str) -> Live {
@@ -2704,7 +2776,7 @@ mod tests {
 
     #[test]
     fn a_closed_breaker_consult_leaves_the_lock_to_parallel_wrappers() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = socket_test_dir();
         let path = dir.path().join("breaker");
         let path_text = path.to_str().unwrap().to_owned();
         let socket = dir.path().join("edge.sock");
@@ -2762,7 +2834,7 @@ mod tests {
 
     #[test]
     fn busy_breaker_skips_observation_without_touching_state_or_socket() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = socket_test_dir();
         let path = dir.path().join("breaker");
         let path = path.to_str().unwrap();
         let socket = dir.path().join("edge.sock");
@@ -2817,7 +2889,7 @@ mod tests {
 
     #[test]
     fn abandoned_probe_reservation_prevents_a_second_consult() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = socket_test_dir();
         let path = dir.path().join("breaker");
         let path = path.to_str().unwrap();
         let socket = dir.path().join("edge.sock");
@@ -2858,7 +2930,7 @@ mod tests {
 
     #[test]
     fn unavailable_breaker_lock_is_local_only() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = socket_test_dir();
         let parent = dir.path().join("not-a-directory");
         std::fs::write(&parent, b"preserve me").unwrap();
         let path = parent.join("breaker");
@@ -3035,7 +3107,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::net::UnixListener;
 
-        let root = tempfile::tempdir().unwrap();
+        let root = socket_test_dir();
         let compiler = root.path().join("compiler");
         let marker = root.path().join("compiler-arguments");
         let fault = root.path().join("fault-reached");

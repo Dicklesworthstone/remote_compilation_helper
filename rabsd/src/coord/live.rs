@@ -5356,13 +5356,13 @@ impl CoordLive {
              \"lease_registry_mounted\":{lease_holders},\"destination_arbiter_mounted\":{reservations},\
              \"cas_mounted\":{},\"authority_held\":{},\"authority_term\":{},\
              \"closed_prior_authority_generations\":{},\
-             \"build_identity\":\"{}\",\"release_mode\":\"{}\",\"release_standing\":\"{}\"}}",
+             \"build_identity\":{},\"release_mode\":\"{}\",\"release_standing\":\"{}\"}}",
             self.available(),
             self.cas.is_some(),
             authority.is_some(),
             authority.map_or(0, |a| a.term),
             self.closed_prior_generations(),
-            self.build_identity.replace('"', "'"),
+            serde_json::json!(self.build_identity),
             match self.release_mode {
                 ReleaseAuthorizationMode::Advisory => "advisory",
                 ReleaseAuthorizationMode::Required => "required",
