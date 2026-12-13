@@ -2552,19 +2552,26 @@ async fn execute_remote_compilation_inner(
     .await?;
     // Hold source and output authorities through retrieval, not only execution.
     // Derive the canonical convergence namespace, closure key, and required
-    // repo set from this admitted build's exact sync plan (`bd-vvmd.3.2`).
-    let convergence_namespace = if clean_overlay.is_some() {
-        format!("clean-overlay:{}", transfer_config.remote_base)
-    } else if source_content_receipt {
-        format!("source-content:{}", transfer_config.remote_base)
+    // repo set from this admitted build's exact sync plan (`bd-vvmd.3.2` / `bd-t1jah`).
+    // Use the exact same `convergence_namespace_for_root` helper as `/select-worker`
+    // so canonical and isolated selection scopes align with recorded observations.
+    let is_isolated_convergence =
+        clean_overlay.is_some() || source_content_receipt || topology_policy.is_off_root();
+    let convergence_namespace = if is_isolated_convergence {
+        rch_common::convergence_namespace_for_root(&transfer_config.remote_base, true)
     } else if project_lane > 0 {
         format!(
             "lane:{}:{}",
             project_lane,
-            topology_policy.canonical_root().display()
+            rch_common::normalize_convergence_repo_path(
+                &topology_policy.canonical_root().to_string_lossy()
+            )
         )
     } else {
-        format!("canonical:{}", topology_policy.canonical_root().display())
+        rch_common::convergence_namespace_for_root(
+            &topology_policy.canonical_root().to_string_lossy(),
+            false,
+        )
     };
     let convergence_closure_key =
         rch_common::normalize_convergence_repo_path(&normalized_project_root.to_string_lossy());

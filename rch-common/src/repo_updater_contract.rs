@@ -1525,6 +1525,18 @@ pub fn normalize_convergence_repo_path(raw: &str) -> String {
     }
 }
 
+/// Compute the canonical convergence namespace shared by `/select-worker`
+/// preflight scoping and `POST /repo-convergence/observe` reports (`bd-t1jah`).
+#[must_use]
+pub fn convergence_namespace_for_root(canonical_root: &str, isolated_source: bool) -> String {
+    let root = normalize_convergence_repo_path(canonical_root);
+    if isolated_source {
+        format!("isolated:{root}")
+    } else {
+        format!("canonical:{root}")
+    }
+}
+
 /// Compute a deterministic, order-independent closure version digest over
 /// normalized required repository roots (and optional revision/source basis).
 #[must_use]

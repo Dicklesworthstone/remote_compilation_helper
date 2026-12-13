@@ -1345,30 +1345,66 @@ pub(super) fn derive_selection_convergence_scope(
         norm
     };
 
-    let namespace = if isolated_source {
-        format!("isolated:{canonical_root}")
-    } else {
-        format!("canonical:{canonical_root}")
-    };
+    let namespace = rch_common::convergence_namespace_for_root(&canonical_root, isolated_source);
 
     let project_trimmed = project.trim();
     if project_trimmed.is_empty() {
         return None;
     }
 
+    let matches_project_id = |candidate: &Path, candidate_str: &str| -> bool {
+        candidate
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                if name == project_trimmed {
+                    return true;
+                }
+                if let Some(hex) = project_trimmed
+                    .strip_prefix(name)
+                    .and_then(|rest| rest.strip_prefix('-'))
+                    && hex.len() == 8
+                    && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    let hash = blake3::hash(candidate_str.as_bytes()).to_hex();
+                    return hex.eq_ignore_ascii_case(&hash[..8]);
+                }
+                false
+            })
+    };
+
     let closure_key = if let Some(cwd_path) = cwd {
         let mapped_cwd = map_alias(&cwd_path.to_string_lossy());
         let canonical_prefix = format!("{canonical_root}/");
-        if mapped_cwd.starts_with(&canonical_prefix) {
+        if !isolated_source {
+            if mapped_cwd.starts_with(&canonical_prefix) {
+                let mut candidate = Path::new(&mapped_cwd);
+                let mut matched = None;
+                while candidate.to_string_lossy().starts_with(&canonical_prefix) {
+                    let candidate_str = candidate.to_string_lossy();
+                    if matches_project_id(candidate, &candidate_str) {
+                        matched = Some(candidate_str.into_owned());
+                        break;
+                    }
+                    let Some(parent) = candidate.parent() else {
+                        break;
+                    };
+                    candidate = parent;
+                }
+                matched
+            } else {
+                None
+            }
+        } else {
+            // Isolated builds carry `transfer.remote_base` in `source_topology`,
+            // while local `cwd` still points at the user's source tree. Walk
+            // ancestors of normalized `cwd` looking for an exact project match.
             let mut candidate = Path::new(&mapped_cwd);
             let mut matched = None;
-            while candidate.to_string_lossy().starts_with(&canonical_prefix) {
-                if candidate
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name == project_trimmed)
-                {
-                    matched = Some(candidate.to_string_lossy().into_owned());
+            while candidate.parent().is_some() {
+                let candidate_str = candidate.to_string_lossy();
+                if matches_project_id(candidate, &candidate_str) {
+                    matched = Some(candidate_str.into_owned());
                     break;
                 }
                 let Some(parent) = candidate.parent() else {
@@ -1377,8 +1413,6 @@ pub(super) fn derive_selection_convergence_scope(
                 candidate = parent;
             }
             matched
-        } else {
-            None
         }
     } else {
         None
@@ -3098,7 +3132,36 @@ mod bounded_ipc_tests {
             "identical package names in different projects must stay distinct"
         );
 
-        // Isolated builds get their own namespace so canonical drift never blocks them.
+        // Production project IDs (`<dir>-<8 hex of blake3(canonical_path)>`,
+        // bd-t1jah) resolve cleanly for both canonical and alias cwds and
+        // reject mismatched hashes for same-named directories.
+        let canonical_repo = "/data/projects/remote_compilation_helper";
+        let expected_hash = &blake3::hash(canonical_repo.as_bytes()).to_hex()[..8];
+        let hashed_project = format!("remote_compilation_helper-{expected_hash}");
+        let from_alias = derive_selection_convergence_scope(
+            &hashed_project,
+            Some(&topology),
+            false,
+            Some(Path::new("/dp/remote_compilation_helper/crates/sub")),
+        )
+        .expect("hashed project ID must resolve from alias subdir");
+        assert_eq!(from_alias.namespace, "canonical:/data/projects");
+        assert_eq!(from_alias.closure_key, canonical_repo);
+
+        assert!(
+            derive_selection_convergence_scope(
+                "remote_compilation_helper-00000000",
+                Some(&topology),
+                false,
+                Some(Path::new("/data/projects/remote_compilation_helper")),
+            )
+            .is_none(),
+            "mismatched path hash must not bind to a different directory of the same name"
+        );
+
+        // Isolated builds get their own namespace so canonical drift never blocks them,
+        // and still match hashed local project IDs even when `source_topology` points
+        // at `remote_base`.
         let isolated_topo = rch_common::SourceTopology {
             canonical_root: "/data/tmp/rch".to_string(),
             alias_root: "/data/tmp/rch".to_string(),
@@ -3112,6 +3175,16 @@ mod bounded_ipc_tests {
         .expect("isolated scope");
         assert_eq!(isolated.namespace, "isolated:/data/tmp/rch");
         assert_eq!(isolated.closure_key, "/data/tmp/rch/job-1");
+
+        let isolated_from_local = derive_selection_convergence_scope(
+            &hashed_project,
+            Some(&isolated_topo),
+            true,
+            Some(Path::new("/data/projects/remote_compilation_helper")),
+        )
+        .expect("isolated scope from local cwd + hashed project ID");
+        assert_eq!(isolated_from_local.namespace, "isolated:/data/tmp/rch");
+        assert_eq!(isolated_from_local.closure_key, canonical_repo);
 
         // Unrelated synthetic test project returns None rather than attaching cwd.
         assert!(

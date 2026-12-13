@@ -2969,19 +2969,20 @@ impl WorkerSelector {
 
             let mut passes_preflight = true;
             let mut hard_preflight_block = false;
+            let mut soft_convergence_drift = false;
 
-            // Filter by repo convergence state (bd-vvmd.3.3)
+            // Filter by repo convergence state (bd-vvmd.3.3, bd-t1jah)
             //
             // Pure in-memory evaluation (zero remote calls, zero write locks):
             // - Ready: all required repos for the requested closure are fresh.
             // - Stale: unobserved / cold start / expired / unrelated-closure-only
             //   report — fail-open allows first-use on-demand synchronization.
             // - Drifting: when closure-scoped fresh evidence shows missing or
-            //   failed repos for THIS closure, soft-exclude (`passes_preflight = false`)
-            //   so selection routes around it whenever a Ready/Stale worker is
-            //   available, while preserving bounded fail-open and explicit pin
-            //   fallback when no cleaner candidate exists.
-            // - Converging / Failed (budgets exhausted): hard exclude.
+            //   failed repos for THIS closure, set `soft_convergence_drift` so
+            //   idle selection routes around it whenever a Ready/Stale worker is
+            //   available, WITHOUT dropping the worker from busy/disk-wait
+            //   `queue_candidates` or breaking explicit pins / `--require-remote`.
+            // - Converging / Failed (worker-level budgets exhausted): hard exclude.
             if let Some(ref convergence_svc) = self.repo_convergence {
                 let convergence_start = Instant::now();
                 let wid = rch_common::WorkerId::new(worker_id.as_str());
@@ -3018,7 +3019,7 @@ impl WorkerSelector {
                                 missing_repos = ?evidence.missing_repos,
                                 "Worker soft-deprioritized: requested closure has drifting/missing repos"
                             );
-                            passes_preflight = false;
+                            soft_convergence_drift = true;
                         } else {
                             debug!(
                                 worker = %worker_id,
@@ -3310,6 +3311,18 @@ impl WorkerSelector {
                         eligible_without_health.push((worker.clone(), circuit_state));
                     }
                 }
+                continue;
+            }
+
+            // Closure-scoped convergence drift is a soft idle-routing preference
+            // (`bd-t1jah`): prefer any Ready/Stale idle worker first, while
+            // preserving busy/disk-wait queue eligibility above and fail-open /
+            // explicit-pin fallback here.
+            if soft_convergence_drift && !undersized_capacity {
+                if has_preferred && preferred_set.contains(worker_id.as_str()) {
+                    preferred_without_health.push((worker.clone(), circuit_state));
+                }
+                eligible_without_health.push((worker.clone(), circuit_state));
                 continue;
             }
 
@@ -16274,7 +16287,11 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
                 "cold start must allow first-use sync"
             );
 
-            // 2. Drive w1 to Failed on an UNRELATED closure (/data/projects/other-app).
+            // 2. Failing per-build observations on an UNRELATED closure
+            // (/data/projects/other-app) stay Drifting (never poisoning
+            // worker-wide Failed, bd-t1jah); even if worker-level budgets are
+            // also exhausted to Failed, an unobserved scope for my-app remains
+            // isolated and fail-open.
             for attempt in 1..=3u64 {
                 let obs = make_closure_obs(
                     "w1",
@@ -16294,6 +16311,23 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
                         .unwrap()
                         .accepted
                 );
+            }
+            assert_eq!(
+                convergence.get_drift_state(&WorkerId::new("w1")).await,
+                crate::repo_convergence::ConvergenceDriftState::Drifting
+            );
+            for _ in 0..3 {
+                convergence
+                    .record_convergence_attempt(
+                        &WorkerId::new("w1"),
+                        0,
+                        1,
+                        0,
+                        10,
+                        Some("worker-level auth_failed".to_string()),
+                    )
+                    .await
+                    .unwrap();
             }
             assert_eq!(
                 convergence.get_drift_state(&WorkerId::new("w1")).await,
@@ -16567,27 +16601,22 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
                 .to_string();
             assert_eq!(chosen, "w-pin");
 
-            // 2. Exhaust w-pin's budget -> Failed. Explicit pin conflict MUST refuse
-            // with AllWorkersFailedConvergence instead of violating the pin onto w-ready.
-            for build_id in 3..=4u64 {
-                let obs = make_closure_obs(
-                    "w-pin",
-                    build_id,
-                    "canonical:/data/projects",
-                    "/data/projects/app",
-                    &["/data/projects/app", "/data/projects/dep"],
-                    &["/data/projects/app"],
-                    &["/data/projects/dep"],
-                    Some("repeated failure"),
-                    &inc,
-                );
-                assert!(
-                    convergence
-                        .record_build_observation(&obs)
-                        .await
-                        .unwrap()
-                        .accepted
-                );
+            // 2. Exhaust w-pin's worker-level convergence budget -> Failed.
+            // Explicit pin conflict MUST refuse with AllWorkersFailedConvergence
+            // instead of violating the pin onto w-ready.
+            let pin_wid = WorkerId::new("w-pin");
+            for _ in 0..3 {
+                convergence
+                    .record_convergence_attempt(
+                        &pin_wid,
+                        1,
+                        1,
+                        0,
+                        100,
+                        Some("repeated worker-level failure".to_string()),
+                    )
+                    .await
+                    .unwrap();
             }
             let conflict = selector
                 .select_with_convergence(&pool, &pinned_req, Some(&scope))
@@ -16600,6 +16629,136 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
                 conflict.reason,
                 SelectionReason::AllWorkersFailedConvergence
             );
+        }
+
+        #[tokio::test]
+        async fn test_bd_t1jah_build_sync_failures_never_poison_worker_or_drop_queue_candidates() {
+            let pool = WorkerPool::new();
+            pool.add_worker_state(make_worker("w-x", 4, 95.0)).await;
+            pool.add_worker_state(make_worker("w-y", 4, 70.0)).await;
+            let w_x = pool.get(&WorkerId::new("w-x")).await.unwrap();
+
+            let convergence = make_convergence_svc();
+            let inc = convergence.daemon_incarnation().to_string();
+
+            let mut selector = budgeted_fixture_selector(&pool, WorkerSelector::new()).await;
+            selector.set_repo_convergence(convergence.clone());
+
+            let scope_a = rch_common::SelectionConvergenceScope {
+                namespace: "canonical:/data/projects".to_string(),
+                closure_key: "/data/projects/proj-a".to_string(),
+                closure_version: None,
+            };
+            let scope_b = rch_common::SelectionConvergenceScope {
+                namespace: "canonical:/data/projects".to_string(),
+                closure_key: "/data/projects/proj-b".to_string(),
+                closure_version: None,
+            };
+
+            // 1. Project A fails 5 consecutive build syncs on w-x.
+            for build_id in 1..=5u64 {
+                let obs = make_closure_obs(
+                    "w-x",
+                    build_id,
+                    "canonical:/data/projects",
+                    "/data/projects/proj-a",
+                    &["/data/projects/proj-a", "/data/projects/dep"],
+                    &["/data/projects/proj-a"],
+                    &["/data/projects/dep"],
+                    Some("disk squeeze sync error"),
+                    &inc,
+                );
+                assert!(
+                    convergence
+                        .record_build_observation(&obs)
+                        .await
+                        .unwrap()
+                        .accepted
+                );
+            }
+
+            // 2. Unrelated Project B MUST still pick faster w-x (both scoped AND unscoped!).
+            let req_b = make_selection_request("proj-b");
+            let res_b_scoped = selector
+                .select_with_convergence(&pool, &req_b, Some(&scope_b))
+                .await;
+            assert_eq!(
+                res_b_scoped
+                    .worker
+                    .expect("proj-b scoped must pick w-x")
+                    .config
+                    .read()
+                    .await
+                    .id
+                    .as_str(),
+                "w-x"
+            );
+            let res_b_unscoped = selector.select_with_convergence(&pool, &req_b, None).await;
+            assert_eq!(
+                res_b_unscoped
+                    .worker
+                    .expect("unscoped client must not be hard-blocked by proj-a sync failures")
+                    .config
+                    .read()
+                    .await
+                    .id
+                    .as_str(),
+                "w-x"
+            );
+
+            // 3. Project A routes around drifting w-x to healthy idle w-y.
+            let req_a = make_selection_request("proj-a");
+            let res_a = selector
+                .select_with_convergence(&pool, &req_a, Some(&scope_a))
+                .await;
+            assert_eq!(
+                res_a
+                    .worker
+                    .expect("proj-a should route around drifting w-x to w-y")
+                    .config
+                    .read()
+                    .await
+                    .id
+                    .as_str(),
+                "w-y"
+            );
+
+            // 4. Explicit pin of Project A to w-x still succeeds (not AllWorkersFailedConvergence).
+            let mut req_a_pinned = make_selection_request("proj-a");
+            req_a_pinned.preferred_workers = vec![WorkerId::new("w-x")];
+            let res_a_pin = selector
+                .select_with_convergence(&pool, &req_a_pinned, Some(&scope_a))
+                .await;
+            assert_eq!(
+                res_a_pin
+                    .worker
+                    .expect("pinned proj-a must still be admitted on w-x")
+                    .config
+                    .read()
+                    .await
+                    .id
+                    .as_str(),
+                "w-x"
+            );
+
+            // 5. When drifting w-x is busy (waiting_for_slots), it MUST remain in queue_candidates!
+            assert!(w_x.reserve_slots(4).await);
+            let (res_busy, queue_candidates) = selector
+                .select_with_queue_candidates_and_convergence(
+                    &pool,
+                    &req_a_pinned,
+                    &HashSet::new(),
+                    false,
+                    Some(&scope_a),
+                )
+                .await;
+            assert!(res_busy.worker.is_none());
+            assert_eq!(res_busy.reason, SelectionReason::AllWorkersBusy);
+            assert!(
+                queue_candidates.contains("w-x"),
+                "busy closure-scoped drifting worker must remain a queue candidate: {queue_candidates:?}"
+            );
+            w_x.release_slots(4).await;
         }
 
         #[tokio::test]

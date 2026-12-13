@@ -259,6 +259,7 @@ pub struct ClosureObservation {
     pub observed_repos: BTreeSet<String>,
     pub missing_repos: BTreeSet<String>,
     pub failure: Option<String>,
+    pub consecutive_failures: u32,
     pub build_id: u64,
     pub report_seq: u64,
     pub observed_at_unix_ms: i64,
@@ -972,6 +973,15 @@ impl RepoConvergenceService {
             }
         }
 
+        let has_failure = obs.failure.is_some() || obs.failed_count > 0;
+        let consecutive_failures = if has_failure {
+            worker_obs
+                .get(&key)
+                .map_or(1, |prev| prev.consecutive_failures.saturating_add(1))
+        } else {
+            0
+        };
+
         let record = ClosureObservation {
             namespace,
             closure_key,
@@ -980,6 +990,7 @@ impl RepoConvergenceService {
             observed_repos: observed_set,
             missing_repos: missing_set,
             failure: obs.failure.clone(),
+            consecutive_failures,
             build_id: obs.build_id,
             report_seq: obs.report_seq,
             observed_at_unix_ms: obs.observed_at_unix_ms,
@@ -989,6 +1000,7 @@ impl RepoConvergenceService {
 
         let (hull_required, hull_synced, hull_missing) =
             compute_worker_hull_from_observations(worker_obs);
+        let any_closure_failing = worker_obs.values().any(|o| o.failure.is_some());
 
         let entry = state_guard
             .entry(obs.worker_id.clone())
@@ -1001,30 +1013,22 @@ impl RepoConvergenceService {
         entry.last_status_check_unix_ms = now_ms.max(obs.observed_at_unix_ms);
         entry.last_convergence_attempt_unix_ms = now_ms.max(obs.observed_at_unix_ms);
 
-        let has_failure = obs.failure.is_some() || obs.failed_count > 0;
-        if has_failure {
-            entry.convergence_attempts += 1;
-            entry.attempt_budget_remaining = entry.attempt_budget_remaining.saturating_sub(1);
-            entry.time_budget_remaining_ms = entry
-                .time_budget_remaining_ms
-                .saturating_sub(obs.duration_ms);
-        }
-
+        // Per-build observations are scoped to one project closure (`bd-t1jah`).
+        // A single project's failing sync must NEVER exhaust the worker-wide
+        // convergence budget or hard-exclude the worker (`Failed`) for
+        // unrelated projects or `--require-remote` queue candidates.
+        // Worker-wide `Failed` remains owned by worker-level
+        // `record_convergence_attempt`.
         let (new_state, reason_code) = if entry.required_repos.is_empty() {
             (
                 ConvergenceDriftState::Stale,
                 "no_required_repos".to_string(),
             )
         } else if obs.failure.is_some() {
-            if entry.attempt_budget_remaining == 0 {
+            if entry.current_state == ConvergenceDriftState::Failed {
                 (
                     ConvergenceDriftState::Failed,
-                    "attempt_budget_exhausted".to_string(),
-                )
-            } else if entry.time_budget_remaining_ms == 0 {
-                (
-                    ConvergenceDriftState::Failed,
-                    "time_budget_exhausted".to_string(),
+                    "worker_convergence_failed".to_string(),
                 )
             } else {
                 (
@@ -1033,13 +1037,32 @@ impl RepoConvergenceService {
                 )
             }
         } else if obs.failed_count > 0 || !entry.missing_repos.is_empty() {
-            (
-                ConvergenceDriftState::Drifting,
-                format!(
-                    "missing_{}_repos",
-                    entry.missing_repos.len().max(obs.failed_count as usize)
-                ),
-            )
+            if entry.current_state == ConvergenceDriftState::Failed {
+                (
+                    ConvergenceDriftState::Failed,
+                    "worker_convergence_failed".to_string(),
+                )
+            } else {
+                (
+                    ConvergenceDriftState::Drifting,
+                    format!(
+                        "missing_{}_repos",
+                        entry.missing_repos.len().max(obs.failed_count as usize)
+                    ),
+                )
+            }
+        } else if any_closure_failing {
+            if entry.current_state == ConvergenceDriftState::Failed {
+                (
+                    ConvergenceDriftState::Failed,
+                    "worker_convergence_failed".to_string(),
+                )
+            } else {
+                (
+                    ConvergenceDriftState::Drifting,
+                    "other_closure_failing".to_string(),
+                )
+            }
         } else {
             (
                 ConvergenceDriftState::Ready,
@@ -1098,6 +1121,7 @@ impl RepoConvergenceService {
     /// or worker drain/disable). Transitions tracked workers to `Stale`
     /// immediately (never `Ready`).
     pub async fn invalidate_worker(&self, worker_id: &WorkerId, reason: &str) {
+        let reconciliation = self.reconciliation;
         let now_ms = current_unix_ms();
         let now_inst = Instant::now();
         let mut state_guard = self.state.write().await;
@@ -1108,6 +1132,7 @@ impl RepoConvergenceService {
         if let Some(entry) = state_guard.get_mut(worker_id.as_str()) {
             entry.synced_repos.clear();
             entry.missing_repos = entry.required_repos.clone();
+            entry.reset_budgets(&reconciliation);
             if entry.current_state != ConvergenceDriftState::Stale {
                 let old_state = entry.current_state;
                 self.record_transition_locked(
@@ -1317,10 +1342,12 @@ impl RepoConvergenceService {
             obs_guard.remove(worker_id);
         }
 
+        let reconciliation = self.reconciliation;
         if let Some(entry) = state_guard.get_mut(worker_id) {
             if empty_after {
                 entry.synced_repos.clear();
                 entry.missing_repos = entry.required_repos.clone();
+                entry.reset_budgets(&reconciliation);
                 if entry.current_state != ConvergenceDriftState::Stale {
                     let old_state = entry.current_state;
                     self.record_transition_locked(
@@ -1392,6 +1419,7 @@ impl RepoConvergenceService {
                     now_ms,
                 );
                 entry.current_state = ConvergenceDriftState::Stale;
+                entry.reset_budgets(&reconciliation);
                 entry.last_transition_at = Some(Instant::now());
                 warn!(
                     "Worker {} repo convergence marked stale (last check {}ms ago)",
@@ -4968,14 +4996,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_partial_failure_and_auth_failure_consume_budget_and_recover() {
+    async fn test_partial_failure_and_auth_failure_stay_closure_scoped_and_recover() {
         let events = test_events();
         let svc = RepoConvergenceService::new(events);
         let wid = test_worker_id("w-auth");
         let now = current_unix_ms();
 
-        // Auth failure consumes attempt budget (fail-open retryable until exhausted).
-        for attempt in 1..=3_u64 {
+        // Repeated per-build sync/auth failures for one closure MUST stay
+        // Drifting and MUST NOT exhaust worker-wide budgets into Failed
+        // (`bd-t1jah`), so unrelated projects are never hard-excluded.
+        for attempt in 1..=5_u64 {
             let mut obs = make_observation(
                 "w-auth",
                 400 + attempt,
@@ -4991,15 +5021,26 @@ mod tests {
             obs.failure = Some("auth_credential_expired (AuthFailure)".to_string());
             let res = svc.record_build_observation(&obs).await.unwrap();
             assert!(res.accepted);
-            if attempt < 3 {
-                assert_eq!(res.drift_state, ConvergenceDriftState::Drifting);
-            } else {
-                assert_eq!(res.drift_state, ConvergenceDriftState::Failed);
-            }
+            assert_eq!(res.drift_state, ConvergenceDriftState::Drifting);
         }
-        assert!(!svc.has_budget(&wid).await);
+        assert!(
+            svc.has_budget(&wid).await,
+            "per-build observations must not exhaust worker-wide convergence budget"
+        );
+        let closures = svc.get_worker_closure_observations(&wid).await;
+        assert_eq!(closures.len(), 1);
+        assert_eq!(closures[0].consecutive_failures, 5);
 
-        // Subsequent converged observation restores Ready and resets budgets.
+        // Unrelated project closure on the same worker remains fail-open (Stale).
+        let other_scope = SelectionConvergenceScope {
+            namespace: "canonical:/data/projects".to_string(),
+            closure_key: "/data/projects/unrelated".to_string(),
+            closure_version: None,
+        };
+        let unrelated_evidence = svc.evaluate_for_selection(&wid, Some(&other_scope)).await;
+        assert_eq!(unrelated_evidence.state, ConvergenceDriftState::Stale);
+
+        // Subsequent converged observation restores Ready and resets closure failures.
         let recovered = make_observation(
             "w-auth",
             410,
@@ -5015,6 +5056,60 @@ mod tests {
         let res = svc.record_build_observation(&recovered).await.unwrap();
         assert!(res.accepted);
         assert_eq!(res.drift_state, ConvergenceDriftState::Ready);
+        assert!(svc.has_budget(&wid).await);
+        let closures = svc.get_worker_closure_observations(&wid).await;
+        assert_eq!(closures[0].consecutive_failures, 0);
+    }
+
+    #[tokio::test]
+    async fn test_invalidate_and_staleness_reset_exhausted_worker_budgets() {
+        let events = test_events();
+        let reconciliation = ReconciliationConfig {
+            staleness_threshold_secs: 1,
+            state_hysteresis_ms: 0,
+            ..ReconciliationConfig::default()
+        };
+        let svc = RepoConvergenceService::with_reconciliation(events, reconciliation);
+        let wid = test_worker_id("w-budget");
+
+        // Exhaust worker-level budgets via record_convergence_attempt -> Failed.
+        for _ in 0..3 {
+            svc.record_convergence_attempt(&wid, 0, 1, 0, 100, Some("sync error".to_string()))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            svc.get_drift_state(&wid).await,
+            ConvergenceDriftState::Failed
+        );
+        assert!(!svc.has_budget(&wid).await);
+
+        // invalidate_worker must transition to Stale AND reset budgets (`bd-t1jah`).
+        svc.invalidate_worker(&wid, "ownership_reset").await;
+        assert_eq!(
+            svc.get_drift_state(&wid).await,
+            ConvergenceDriftState::Stale
+        );
+        assert!(svc.has_budget(&wid).await);
+
+        // Exhaust again, backdate status check, and confirm check_staleness resets budgets too.
+        for _ in 0..3 {
+            svc.record_convergence_attempt(&wid, 0, 1, 0, 100, Some("sync error".to_string()))
+                .await
+                .unwrap();
+        }
+        assert!(!svc.has_budget(&wid).await);
+        {
+            let mut state = svc.state.write().await;
+            if let Some(ws) = state.get_mut("w-budget") {
+                ws.last_status_check_unix_ms = current_unix_ms() - 10_000;
+            }
+        }
+        svc.check_staleness().await;
+        assert_eq!(
+            svc.get_drift_state(&wid).await,
+            ConvergenceDriftState::Stale
+        );
         assert!(svc.has_budget(&wid).await);
     }
 }

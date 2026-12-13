@@ -21824,20 +21824,32 @@ mod tests {
                 .accepted
         );
 
-        for seq in 1..=3u64 {
-            let obs_b = RepoConvergenceObservationRequest {
-                worker_id: "worker-b".to_string(),
-                build_id: build_b,
-                local_wrapper_id: "rchw-auth-b".to_string(),
-                observed_repos: vec!["/data/projects/app".to_string()],
-                missing_repos: vec!["/data/projects/sibling-dep".to_string()],
-                synced_count: 1,
-                failed_count: 1,
-                failure: Some("sibling sync failed".to_string()),
-                report_seq: seq,
-                ..obs_a.clone()
-            };
-            assert!(handle_repo_convergence_observe(&ctx, obs_b).await.accepted);
+        let obs_b = RepoConvergenceObservationRequest {
+            worker_id: "worker-b".to_string(),
+            build_id: build_b,
+            local_wrapper_id: "rchw-auth-b".to_string(),
+            observed_repos: vec!["/data/projects/app".to_string()],
+            missing_repos: vec!["/data/projects/sibling-dep".to_string()],
+            synced_count: 1,
+            failed_count: 1,
+            failure: Some("sibling sync failed".to_string()),
+            report_seq: 1,
+            ..obs_a.clone()
+        };
+        assert!(handle_repo_convergence_observe(&ctx, obs_b).await.accepted);
+        let wid_b = WorkerId::new("worker-b");
+        for _ in 0..3 {
+            ctx.repo_convergence
+                .record_convergence_attempt(
+                    &wid_b,
+                    1,
+                    1,
+                    0,
+                    10,
+                    Some("worker-level sibling sync failed".to_string()),
+                )
+                .await
+                .unwrap();
         }
 
         // Complete the seeding builds so project exclusions don't mask slot/convergence checks.
@@ -21923,25 +21935,37 @@ mod tests {
                 BuildLocation::Remote,
             )
             .id;
-        for seq in 1..=3u64 {
-            let obs_fail = RepoConvergenceObservationRequest {
-                worker_id: "worker-a".to_string(),
-                build_id: build_a2,
-                local_wrapper_id: "rchw-auth-a2".to_string(),
-                observed_repos: vec!["/data/projects/app".to_string()],
-                missing_repos: vec!["/data/projects/sibling-dep".to_string()],
-                synced_count: 1,
-                failed_count: 1,
-                failure: Some("checkout corrupted mid-wait".to_string()),
-                observed_at_unix_ms: now_ms + 5_000,
-                report_seq: seq,
-                ..obs_a.clone()
-            };
-            assert!(
-                handle_repo_convergence_observe(&ctx, obs_fail)
-                    .await
-                    .accepted
-            );
+        let obs_fail = RepoConvergenceObservationRequest {
+            worker_id: "worker-a".to_string(),
+            build_id: build_a2,
+            local_wrapper_id: "rchw-auth-a2".to_string(),
+            observed_repos: vec!["/data/projects/app".to_string()],
+            missing_repos: vec!["/data/projects/sibling-dep".to_string()],
+            synced_count: 1,
+            failed_count: 1,
+            failure: Some("checkout corrupted mid-wait".to_string()),
+            observed_at_unix_ms: now_ms + 5_000,
+            report_seq: 1,
+            ..obs_a.clone()
+        };
+        assert!(
+            handle_repo_convergence_observe(&ctx, obs_fail)
+                .await
+                .accepted
+        );
+        let wid_a = WorkerId::new("worker-a");
+        for _ in 0..3 {
+            ctx.repo_convergence
+                .record_convergence_attempt(
+                    &wid_a,
+                    1,
+                    1,
+                    0,
+                    10,
+                    Some("worker-level checkout corrupted mid-wait".to_string()),
+                )
+                .await
+                .unwrap();
         }
         let _ = ctx
             .history
