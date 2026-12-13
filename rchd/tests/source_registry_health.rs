@@ -25,9 +25,15 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        // Canonical /tmp rather than ambient TMPDIR: remote workers point
+        // TMPDIR into the pooled target directory, and uid 65534 need not be
+        // able to reach it (on vmi1149989 /data/tmp is 0700 root). The
+        // unprivileged probe then could not enter its working directory and
+        // spawning it failed with EACCES.
+        let tmp = fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"));
         let temp = tempfile::Builder::new()
             .prefix("rch-registry-health-")
-            .tempdir()
+            .tempdir_in(tmp)
             .expect("create registry health fixture root");
         let root = temp.path().to_path_buf();
         let registry = root.join("authority").join("claims-v1");
