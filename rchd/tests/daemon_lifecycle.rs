@@ -2223,55 +2223,73 @@ mod maintenance_integration {
         }
     }
 
+    #[test]
+    #[ignore = "invoked in an isolated child process by linux_protocol_operator_signals_recover_admission_and_fence_successors"]
+    fn linux_protocol_operator_child() {
+        use nix::sys::signal::{SigSet, SigmaskHow, Signal, sigprocmask};
+
+        let socket = PathBuf::from(std::env::var_os("RCH_TEST_OPERATOR_SOCKET").unwrap());
+        let ready = PathBuf::from(std::env::var_os("RCH_TEST_OPERATOR_READY").unwrap());
+        let lease = std::env::var("RCH_TEST_OPERATOR_LEASE").unwrap();
+        let identity = current_process_identity().unwrap().to_record().unwrap();
+
+        let snapshot: rch_common::RestartAdmissionResponse =
+            serde_json::from_str(&send_request(&socket, "GET /restart-admission").unwrap())
+                .unwrap();
+        let token = uuid::Uuid::new_v4().to_string();
+        let fence = format!(
+            "daemon_incarnation={}&token={token}",
+            snapshot.daemon_incarnation
+        );
+        let acquired: rch_common::RestartAdmissionResponse = serde_json::from_str(
+            &send_request(
+                &socket,
+                &format!(
+                    "POST /restart-admission?{fence}&purpose=protocol_operator&owner_identity={identity}"
+                ),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            acquired.success && acquired.admission_closed,
+            "{acquired:?}"
+        );
+
+        let renewed_raw =
+            send_request(&socket, &format!("POST /restart-admission/renew?{fence}")).unwrap();
+        let renewed: rch_common::RestartAdmissionResponse =
+            serde_json::from_str(&renewed_raw).unwrap();
+        assert!(renewed.success && renewed.admission_closed, "{renewed:?}");
+        assert!(
+            !renewed.restart_permitted && renewed.client_lease_ids.contains(&lease),
+            "{renewed:?}"
+        );
+        let owner = renewed.maintenance_owner.as_ref().unwrap();
+        assert_eq!(owner.pid, std::process::id(), "{renewed:?}");
+        assert_eq!(owner.token, token, "{renewed:?}");
+
+        let pending = ready.with_extension("pending");
+        std::fs::write(&pending, &renewed_raw).unwrap();
+        std::fs::rename(&pending, &ready).unwrap();
+
+        let mut unblock = SigSet::empty();
+        unblock.add(Signal::SIGINT);
+        unblock.add(Signal::SIGTERM);
+        sigprocmask(SigmaskHow::SIG_UNBLOCK, Some(&unblock), None).unwrap();
+
+        loop {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    }
+
     // This is a protocol operator fixture, not an invocation of the rch CLI.
     // It deliberately exits without releasing, requiring the real daemon to
     // recover from process death after successful acquisition and renewal.
     #[test]
     fn linux_protocol_operator_signals_recover_admission_and_fence_successors() {
         use nix::sys::signal::Signal;
-        const OPERATOR: &str = r#"
-import json, os, pathlib, signal, socket, sys, uuid
-# A detached test run (nohup, `&`) inherits SIGINT ignored, and Python then
-# never raises KeyboardInterrupt. Model an interactive operator explicitly.
-signal.signal(signal.SIGINT, signal.default_int_handler)
-signal.signal(signal.SIGTERM, signal.SIG_DFL)
-endpoint, ready_name, lease = sys.argv[1:]
-boot = pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip()
-start = int(pathlib.Path('/proc/self/stat').read_text().rpartition(')')[2].split()[19])
-identity = f'{boot}:{start}'
-def request(line):
-    with socket.socket(socket.AF_UNIX) as stream:
-        stream.settimeout(5)
-        stream.connect(endpoint)
-        stream.sendall((line + '\n').encode())
-        response = bytearray()
-        while True:
-            chunk = stream.recv(65536)
-            if not chunk:
-                break
-            response.extend(chunk)
-            assert len(response) < 1048576
-    return json.loads(bytes(response).split(b'\r\n\r\n', 1)[1])
-incarnation = request('GET /restart-admission')['daemon_incarnation']
-token = str(uuid.uuid4())
-fence = f'daemon_incarnation={incarnation}&token={token}'
-acquired = request(f'POST /restart-admission?{fence}&purpose=protocol_operator&owner_identity={identity}')
-assert acquired['success'] and acquired['admission_closed'], acquired
-renewed = request(f'POST /restart-admission/renew?{fence}')
-assert renewed['success'] and renewed['admission_closed'], renewed
-assert not renewed['restart_permitted'] and lease in renewed['client_lease_ids'], renewed
-assert renewed['maintenance_owner']['pid'] == os.getpid(), renewed
-assert renewed['maintenance_owner']['token'] == token, renewed
-ready = pathlib.Path(ready_name)
-pending = ready.with_suffix('.pending')
-pending.write_text(json.dumps(renewed))
-pending.replace(ready)
-signal.pthread_sigmask(signal.SIG_UNBLOCK, [signal.SIGINT, signal.SIGTERM])
-signal.signal(signal.SIGINT, signal.default_int_handler)
-signal.signal(signal.SIGTERM, signal.SIG_DFL)
-while True:
-    signal.pause()
-"#;
+
         let fixture = Fixture::new();
         let lease = fixture.lease(false);
         fixture.write_lease(&lease);
@@ -2287,6 +2305,7 @@ while True:
             .unwrap();
             response.reason
         };
+        let current_exe = std::env::current_exe().unwrap();
         for (index, signal) in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGKILL]
             .into_iter()
             .enumerate()
@@ -2294,12 +2313,23 @@ while True:
             let ready = fixture.root.path().join(format!("operator-{index}.json"));
             let log_path = fixture.root.path().join(format!("operator-{index}.log"));
             let log = std::fs::File::create(&log_path).unwrap();
+            // A detached test run (nohup, `&`) can inherit SIGINT ignored; reset
+            // SIGINT and SIGTERM to SIG_DFL via `env` before exec so signals stop
+            // the interactive operator fixture directly.
             let operator = OwnedChild(Some(
-                Fixture::command(fixture.root.path(), &fixture.socket, Path::new("python3"))
-                    .args(["-c", OPERATOR])
-                    .arg(&fixture.socket)
-                    .arg(&ready)
-                    .arg(&lease.identity.local_wrapper_id)
+                Fixture::command(fixture.root.path(), &fixture.socket, Path::new("env"))
+                    .args(["--default-signal=INT", "--default-signal=TERM", "--"])
+                    .arg(&current_exe)
+                    .args([
+                        "--exact",
+                        "maintenance_integration::linux_protocol_operator_child",
+                        "--ignored",
+                        "--nocapture",
+                        "--test-threads=1",
+                    ])
+                    .env("RCH_TEST_OPERATOR_SOCKET", &fixture.socket)
+                    .env("RCH_TEST_OPERATOR_READY", &ready)
+                    .env("RCH_TEST_OPERATOR_LEASE", &lease.identity.local_wrapper_id)
                     .stdout(log.try_clone().unwrap())
                     .stderr(log)
                     .spawn()

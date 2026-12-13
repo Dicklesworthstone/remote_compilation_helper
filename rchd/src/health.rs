@@ -657,6 +657,9 @@ impl HealthMonitor {
                 .await?
         };
 
+        // Timestamp completion before waiting for either publication lock.
+        // Discarded results must leave the current endpoint untouched.
+        let finished_ms = chrono::Utc::now().timestamp_millis();
         let worker_id = endpoint.config.id.as_str().to_string();
         let Some(endpoint_guard) = worker.lock_current_endpoint(&endpoint).await else {
             debug!(
@@ -686,15 +689,10 @@ impl HealthMonitor {
             )
             .await?;
 
-        // Record health check latency metric
+        worker.record_probe_time(finished_ms, result.healthy);
         if result.healthy {
             metrics::observe_worker_latency(&worker_id, result.response_time_ms as f64);
-            // Update last seen timestamp
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs_f64())
-                .unwrap_or(0.0);
-            metrics::set_worker_last_seen(&worker_id, now);
+            metrics::set_worker_last_seen(&worker_id, finished_ms as f64 / 1000.0);
         }
 
         // Drive the AUTHORITATIVE circuit on WorkerState — the one the
@@ -1994,6 +1992,8 @@ mod tests {
         .unwrap();
         assert_eq!(worker.status().await, WorkerStatus::Unreachable);
         assert_eq!(worker.circuit_state().await, Some(CircuitState::Open));
+        assert!(worker.probe_times().last_probe_unix_ms.is_some());
+        assert!(worker.probe_times().last_success_unix_ms.is_none());
         assert!(!worker.reserve_slots(1).await);
         let attempts = || {
             mock::global_ssh_invocations_snapshot()
@@ -2024,6 +2024,9 @@ mod tests {
             2,
             "the first successful recovery probe is sufficient"
         );
+        let observed = worker.probe_times();
+        assert!(observed.last_success_unix_ms.is_some());
+        assert_eq!(observed.last_success_unix_ms, observed.last_probe_unix_ms);
         assert_eq!(worker.circuit_state().await, Some(CircuitState::Closed));
         assert!(worker.reserve_slots(1).await);
         worker.release_slots(1).await;

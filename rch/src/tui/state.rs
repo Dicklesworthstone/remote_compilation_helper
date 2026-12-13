@@ -378,14 +378,25 @@ impl TuiState {
                     .map(|ms| format!("{ms}ms"))
                     .unwrap_or_else(|| "n/a".to_string());
                 Some(format!(
-                    "{} | host: {} | status: {:?} | slots: {}/{} | latency: {} | builds: {}",
+                    "{} | host: {} | status: {:?} | slots: {}/{} | latency: {} | {} | recent builds: {} of {} | retained: {} | transfer bytes: {} ({} of {} recent) | refresh: {}",
                     w.id,
                     w.host,
                     w.status,
                     w.used_slots,
                     w.total_slots,
                     latency,
+                    w.probe_summary(),
                     w.builds_completed,
+                    self.daemon.recent_builds,
+                    self.daemon.retained_builds,
+                    self.daemon
+                        .bytes_transferred
+                        .map_or_else(|| "unknown".into(), |n| n.to_string()),
+                    self.daemon.transfer_samples,
+                    self.daemon.recent_builds,
+                    self.daemon
+                        .refreshed_at
+                        .map_or_else(|| "unknown".into(), |t| t.to_rfc3339()),
                 ))
             }
             Panel::ActiveBuilds => {
@@ -662,8 +673,13 @@ pub struct DaemonState {
     pub version: String,
     pub config_path: PathBuf,
     pub socket_path: PathBuf,
-    pub builds_today: u32,
-    pub bytes_transferred: u64,
+    /// Time of the last successful status fetch, separate from worker contact.
+    pub refreshed_at: Option<DateTime<Utc>>,
+    pub retained_builds: usize,
+    pub recent_builds: usize,
+    pub transfer_samples: usize,
+    /// Sum over recent rows reporting bytes. Unknown without samples or on overflow.
+    pub bytes_transferred: Option<u64>,
 }
 
 /// Service status.
@@ -687,8 +703,23 @@ pub struct WorkerState {
     pub used_slots: u32,
     #[serde(default)]
     pub latency_ms: Option<u32>,
-    pub last_seen: DateTime<Utc>,
+    pub last_probe: Option<DateTime<Utc>>,
+    pub last_seen: Option<DateTime<Utc>>,
     pub builds_completed: u32,
+}
+
+impl WorkerState {
+    pub fn probe_summary(&self) -> String {
+        let stamp = |time: Option<DateTime<Utc>>| {
+            time.map(|t| t.format("%Y-%m-%d %H:%M:%SZ").to_string())
+                .unwrap_or_else(|| "unknown".into())
+        };
+        format!(
+            "Probe: {} | Last OK: {}",
+            stamp(self.last_probe),
+            stamp(self.last_seen)
+        )
+    }
 }
 
 /// Worker availability status.
@@ -905,7 +936,8 @@ mod tests {
             total_slots: 8,
             used_slots: 1,
             latency_ms: Some(10),
-            last_seen: Utc::now(),
+            last_probe: None,
+            last_seen: None,
             builds_completed: 0,
         }
     }
@@ -1662,7 +1694,8 @@ mod tests {
             total_slots: 8,
             used_slots: 2,
             latency_ms: Some(10),
-            last_seen: chrono::Utc::now(),
+            last_probe: None,
+            last_seen: None,
             builds_completed: 5,
         });
         state.selected_panel = Panel::Workers;
@@ -1687,7 +1720,8 @@ mod tests {
             total_slots: 8,
             used_slots: 2,
             latency_ms: Some(10),
-            last_seen: chrono::Utc::now(),
+            last_probe: None,
+            last_seen: None,
             builds_completed: 5,
         });
         state.selected_panel = Panel::ActiveBuilds;

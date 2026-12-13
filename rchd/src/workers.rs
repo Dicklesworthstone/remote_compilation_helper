@@ -1019,6 +1019,8 @@ pub struct WorkerState {
     /// **Ordering:** `Relaxed` — advisory diagnostic value with no ordering
     /// dependency. See `speed_score` rationale.
     last_latency_ms: AtomicU64,
+    /// Read together so a poll cannot pair a new success with an older probe.
+    probe_times: std::sync::Mutex<rch_common::readiness::WorkerProbeTimes>,
     /// Projects cached on this worker.
     pub cached_projects: RwLock<Vec<String>>,
     /// Circuit breaker statistics.
@@ -1251,6 +1253,7 @@ impl WorkerState {
             used_slots: Arc::new(AtomicU32::new(0)),
             speed_score: AtomicU64::new(50.0_f64.to_bits()), // Default mid-range score
             last_latency_ms: AtomicU64::new(0),
+            probe_times: std::sync::Mutex::default(),
             cached_projects: RwLock::new(Vec::new()),
             circuit: RwLock::new(CircuitStats::new()),
             last_error_msg: RwLock::new(None),
@@ -1757,6 +1760,7 @@ impl WorkerState {
             *self.last_error_msg.write().await = None;
             *self.registry_storage_pressure.write().await = None;
             self.last_latency_ms.store(0, Ordering::Relaxed);
+            *self.probe_times.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
             self.cached_projects.write().await.clear();
             self.toolchain_preflight.write().await.invalidate();
             let capabilities = Self::unmeasured_capabilities(&new_config);
@@ -2207,6 +2211,20 @@ impl WorkerState {
     /// Get the current speed score.
     pub fn get_speed_score(&self) -> f64 {
         f64::from_bits(self.speed_score.load(Ordering::Relaxed))
+    }
+
+    /// Called only after the health monitor has validated the endpoint and
+    /// publication permits. Build outcomes and status reads are not probes.
+    pub(crate) fn record_probe_time(&self, finished_ms: i64, healthy: bool) {
+        let mut times = self.probe_times.lock().unwrap_or_else(|e| e.into_inner());
+        times.last_probe_unix_ms = Some(finished_ms);
+        if healthy {
+            times.last_success_unix_ms = Some(finished_ms);
+        }
+    }
+
+    pub(crate) fn probe_times(&self) -> rch_common::readiness::WorkerProbeTimes {
+        *self.probe_times.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Update the last observed worker latency (ms).
@@ -12176,6 +12194,11 @@ mod tests {
     async fn endpoint_retarget_resets_observations_but_preserves_ownership_and_admin_intent() {
         for disabled in [false, true] {
             let state = WorkerState::new(test_config("retarget"));
+            assert_eq!(state.probe_times(), Default::default());
+            state.record_probe_time(100, true);
+            state.record_probe_time(250, false);
+            assert_eq!(state.probe_times().last_probe_unix_ms, Some(250));
+            assert_eq!(state.probe_times().last_success_unix_ms, Some(100));
             assert!(state.reserve_slots(2).await);
             state
                 .record_failure(Some("old host authentication stalled".into()))
@@ -12211,6 +12234,7 @@ mod tests {
             assert_eq!(state.circuit_stats().await.consecutive_failures(), 0);
             assert!(state.last_error().await.is_none());
             assert!(state.last_latency_ms().is_none());
+            assert_eq!(state.probe_times(), Default::default());
             assert!(state.cached_projects.read().await.is_empty());
             assert!(
                 state

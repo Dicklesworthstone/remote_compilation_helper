@@ -300,11 +300,19 @@ fn render_header(frame: &mut Frame, area: Rect, state: &TuiState, colors: &Color
     };
     let status_style = Style::new().fg(status_color);
 
-    let transfer_summary = if state.daemon.bytes_transferred > 0 {
-        format!(" | Xfer: {}", format_bytes(state.daemon.bytes_transferred))
-    } else {
-        String::new()
-    };
+    let daemon = &state.daemon;
+    let transfer = daemon
+        .bytes_transferred
+        .map(format_bytes)
+        .unwrap_or_else(|| "unknown".into());
+    let title = format!(
+        "Status | Retained: {} | Recent: {} | Transfer: {transfer} ({}/{})",
+        daemon.retained_builds, daemon.recent_builds, daemon.transfer_samples, daemon.recent_builds
+    );
+    let refreshed = daemon
+        .refreshed_at
+        .map(|t| t.format(" | Refresh %H:%M:%SZ").to_string())
+        .unwrap_or_default();
 
     let header = Paragraph::new(Line::from_spans(vec![
         Span::styled("RCH Dashboard", Style::new().fg(colors.highlight).bold()),
@@ -316,12 +324,12 @@ fn render_header(frame: &mut Frame, area: Rect, state: &TuiState, colors: &Color
                 "Workers: {} | Builds: {}{}",
                 state.workers.len(),
                 state.active_builds.len(),
-                transfer_summary,
+                refreshed,
             ),
             Style::new().fg(colors.fg),
         ),
     ]))
-    .block(Block::new().borders(Borders::ALL).title("Status"));
+    .block(Block::new().borders(Borders::ALL).title(title.as_str()));
 
     header.render(area, frame);
 }
@@ -363,6 +371,7 @@ fn render_workers_panel(frame: &mut Frame, area: Rect, state: &TuiState, colors:
         Style::new()
     };
 
+    let now = chrono::Utc::now();
     let items: Vec<ListItem> = state
         .workers
         .iter()
@@ -416,6 +425,10 @@ fn render_workers_panel(frame: &mut Frame, area: Rect, state: &TuiState, colors:
                     Style::new().fg(colors.muted),
                 ),
                 Span::raw(circuit_icon),
+                Span::styled(
+                    format!(" seen {}", contact_age(now, w.last_seen)),
+                    Style::new().fg(colors.muted),
+                ),
             ]))
             .style(style)
         })
@@ -429,6 +442,22 @@ fn render_workers_panel(frame: &mut Frame, area: Rect, state: &TuiState, colors:
     );
 
     list.render(area, frame);
+}
+
+fn contact_age(
+    now: chrono::DateTime<chrono::Utc>,
+    last_seen: Option<chrono::DateTime<chrono::Utc>>,
+) -> String {
+    let Some(time) = last_seen.filter(|&time| time <= now) else {
+        return "unknown".into();
+    };
+    let secs = (now - time).num_seconds();
+    match secs {
+        0..60 => format!("{secs}s"),
+        60..3600 => format!("{}m", secs / 60),
+        3600..86400 => format!("{}h", secs / 3600),
+        _ => format!("{}d", secs / 86400),
+    }
 }
 
 /// Render active builds panel.
@@ -1001,9 +1030,10 @@ fn render_detail_modal(
                     worker.status, worker.circuit, worker.used_slots, worker.total_slots
                 )));
                 lines.push(Line::from(format!(
-                    "Latency: {latency}  |  Recent builds: {}",
-                    worker.builds_completed
+                    "Latency: {latency}  |  Recent builds: {} of {}",
+                    worker.builds_completed, state.daemon.recent_builds
                 )));
+                lines.push(Line::from(worker.probe_summary()));
 
                 if let Some(detail) = state.worker_details.get(worker_id) {
                     lines.push(Line::from(format!(
@@ -1410,7 +1440,8 @@ mod tests {
             total_slots: 8,
             used_slots: 2,
             latency_ms: Some(10),
-            last_seen: Utc::now(),
+            last_probe: None,
+            last_seen: None,
             builds_completed: 3,
         }
     }
@@ -2268,6 +2299,25 @@ mod tests {
             );
         }
         info!("TEST PASS: test_render_header_all_daemon_statuses");
+    }
+
+    #[test]
+    fn last_contact_age_never_treats_no_observation_as_fresh() {
+        let now = Utc::now();
+        assert_eq!(contact_age(now, None), "unknown");
+        for (seconds, label) in [
+            (-1, "unknown"),
+            (0, "0s"),
+            (59, "59s"),
+            (60, "1m"),
+            (3600, "1h"),
+            (172800, "2d"),
+        ] {
+            assert_eq!(
+                contact_age(now, Some(now - chrono::Duration::seconds(seconds))),
+                label
+            );
+        }
     }
 
     #[test]

@@ -347,6 +347,7 @@ pub struct WorkerStatusInfo {
     /// Last measured health-check latency in milliseconds, if observed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latency_ms: Option<u64>,
+    pub probe_times: rch_common::readiness::WorkerProbeTimes,
     /// Last error message, if any.
     pub last_error: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -6758,12 +6759,13 @@ pub(crate) async fn handle_status(ctx: &DaemonContext) -> Result<DaemonFullStatu
     let mut issues = Vec::new();
 
     for worker in &workers {
-        let (worker_id, host, user) = {
+        let (worker_id, host, user, probe_times) = {
             let config = worker.config.read().await;
             (
                 config.id.to_string(),
                 config.host.clone(),
                 config.user.clone(),
+                worker.probe_times(),
             )
         };
         let WorkerCapacity {
@@ -6832,6 +6834,7 @@ pub(crate) async fn handle_status(ctx: &DaemonContext) -> Result<DaemonFullStatu
             total_slots,
             speed_score: worker.get_speed_score(),
             latency_ms: worker.last_latency_ms(),
+            probe_times,
             last_error: worker.last_error().await,
             source_topology_mismatches: source_topology_mismatches.clone(),
             consecutive_failures: circuit_stats.consecutive_failures(),
@@ -15032,6 +15035,7 @@ mod tests {
             total_slots: 8,
             speed_score: 95.5,
             latency_ms: Some(14),
+            probe_times: Default::default(),
             last_error: None,
             consecutive_failures: 0,
             recovery_in_secs: None,
@@ -20155,6 +20159,24 @@ mod tests {
         assert!(status.queued_builds.is_empty());
         assert_eq!(status.daemon.workers_total, 0);
         assert_eq!(status.daemon.workers_healthy, 0);
+    }
+
+    #[tokio::test]
+    async fn test_handle_status_reuses_only_published_health_times() {
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("probe", 4)).await;
+        let worker = pool.get(&WorkerId::new("probe")).await.unwrap();
+        let ctx = make_test_context(pool);
+        let first = handle_status(&ctx).await.unwrap();
+        assert_eq!(first.workers[0].probe_times, Default::default());
+        worker.record_probe_time(100, true);
+        worker.record_probe_time(250, false);
+        for _ in 0..2 {
+            let full = handle_status(&ctx).await.unwrap();
+            let wire = serde_json::to_value(&full.workers[0]).unwrap();
+            assert_eq!(wire["probe_times"]["last_probe_unix_ms"], 250);
+            assert_eq!(wire["probe_times"]["last_success_unix_ms"], 100);
+        }
     }
 
     #[tokio::test]

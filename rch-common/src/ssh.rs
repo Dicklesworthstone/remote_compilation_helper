@@ -6654,17 +6654,13 @@ exit 37
 
     #[cfg(target_os = "linux")]
     async fn run_blocked_sigchld_fixture(mode: &str) {
-        // Block the signal before exec/runtime/test-thread creation. Only this
+        // Block SIGCHLD before exec/runtime/test-thread creation. Only this
         // disposable process inherits the mask; the shared test runner does not
         // change its signal handlers, mask, or environment.
-        let mut command = tokio::process::Command::new("python3");
+        let mut command = tokio::process::Command::new("env");
         command
-            .args([
-                "-I",
-                "-S",
-                "-c",
-                "import os, signal, sys\nassert signal.getsignal(signal.SIGCHLD) != signal.SIG_IGN\nsignal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGCHLD})\nos.execv(sys.argv[1], sys.argv[1:])\n",
-            ])
+            .arg("--block-signal=CHLD")
+            .arg("--")
             .arg(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -6981,14 +6977,21 @@ exit 37
 
         fn assert_signal_blocked() {
             let status = std::fs::read_to_string("/proc/thread-self/status").unwrap();
-            let mask = status
-                .lines()
-                .find_map(|line| line.strip_prefix("SigBlk:"))
-                .unwrap();
-            let mask = u64::from_str_radix(mask.trim(), 16).unwrap();
             let bit = 1_u64 << (rustix::process::Signal::CHILD.as_raw() - 1);
+            let field_mask = |field: &str| {
+                let raw = status
+                    .lines()
+                    .find_map(|line| line.strip_prefix(field))
+                    .unwrap();
+                u64::from_str_radix(raw.trim(), 16).unwrap()
+            };
+            assert_eq!(
+                field_mask("SigIgn:") & bit,
+                0,
+                "SIGCHLD must not be ignored in the blocked-SIGCHLD fixture"
+            );
             assert_ne!(
-                mask & bit,
+                field_mask("SigBlk:") & bit,
                 0,
                 "the actual runtime thread must block SIGCHLD"
             );

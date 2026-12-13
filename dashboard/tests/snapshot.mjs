@@ -493,15 +493,14 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
     ]),
   );
   chk(
-    "a failed metrics scrape costs only latency and last-seen",
+    "a failed metrics scrape on legacy daemons costs only latency and last-seen",
     metDead.reachable &&
       metDead.workers[0].latency_ms === null &&
       metDead.workers[0].last_seen_unix === null &&
       metDead.workers[0].caps.num_cpus === 64 &&
       metDead.collection_errors[0] === "metrics: exited 7",
   );
-  // A metrics endpoint that answers with nothing but exits 0 must still be
-  // called out — losing it silently disables the gone-dark rule.
+  // An empty metrics response leaves legacy contact times unknown.
   const metEmpty = dispatcherFromProbe(
     "hz3-dev",
     probe([
@@ -1222,6 +1221,26 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
     },
   };
   const viaApi = dispatcherFromProbe("hz3-dev", sectionsFromApi(api, self));
+  const stamp = Date.now() - 3_720_000;
+  for (const [label, times, expected] of [
+    ["success then failure", { last_probe_unix_ms: stamp + 1000, last_success_unix_ms: stamp }, stamp / 1000],
+    ["replaced endpoint", { last_probe_unix_ms: null, last_success_unix_ms: null }, null],
+    ["failure only", { last_probe_unix_ms: stamp, last_success_unix_ms: null }, null],
+    ["torn pair", { last_probe_unix_ms: stamp, last_success_unix_ms: stamp + 1000 }, null],
+    ["clock skew", { last_probe_unix_ms: stamp + 7_200_000, last_success_unix_ms: stamp }, null],
+    ["malformed", null, null],
+  ]) {
+    const full = { ...FULL, workers: [{ ...FULL.workers[0], probe_times: times }] };
+    const withMetrics = dispatcherFromProbe("dev", sectionsFromApi({ ...api, status: ok(full) }, self));
+    const withoutMetrics = dispatcherFromProbe("dev",
+      sectionsFromApi({ ...api, status: ok(full), metrics: null }, self));
+    const ssh = dispatcherFromProbe("dev", { sections: new Map([
+      ["s", { text: JSON.stringify({ success: true, data: { daemon: full } }), rc: 0 }],
+      ["m", { text: api.metrics.text, rc: 0 }],
+    ]) });
+    chk(`${label} uses the current endpoint's successful health probe on both transports`,
+      [withMetrics, withoutMetrics, ssh].every(d => d.workers[0].last_seen_unix === expected));
+  }
   chk("raw legacy counts are distinct from attributed observations",
     viaApi.shim.local_builds_running === null && viaApi.compiler_survey.raw_count === 0 &&
       viaApi.compiler_survey.reason === "unattributed" &&

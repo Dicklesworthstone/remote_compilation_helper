@@ -428,9 +428,13 @@ fix, are served by `?view=help`:
 | `build.hook_dead` / `build.stalled` | critical / warn | an active build whose dispatching hook is gone (slots leak until `rch cancel <id>`), or that has stopped heartbeating and progressing |
 | `snapshot.stale` / `snapshot.timestamp_unreadable` | critical | this feed itself |
 
-Worker "last seen" is judged against **snapshot** time, not the reader's
-clock, so an old snapshot reports itself stale rather than declaring the whole
-fleet offline.
+Worker **last seen** is the most recent successful health probe for that
+endpoint. A failed probe leaves this time unchanged. The daemon clears it
+when a worker ID moves to a different endpoint. An explicit unknown in
+`probe_times` takes precedence over an older metrics gauge for the same ID.
+The collector uses the gauge only for daemons that omit `probe_times`.
+Worker age is relative to **snapshot** time so a delayed snapshot reports
+its own staleness without declaring the whole fleet offline.
 
 The browser's **Problems** panel and both agent paths are fed by one module
 (`src/problems.js`) on top of one distiller (`tools/llm-view.mjs`), so the HTTP
@@ -501,7 +505,7 @@ human-readable output:
 | `rch status --json` | posture, daemon, derated slots, pressure (state, reason, confidence, policy rule), circuit state + recovery countdown, bypass records, recent builds, remote/local counts, remediation hints, **alerts** (with first-seen), **issues** (with the daemon's remediation command), **active builds with stall detectors**, queued builds, repo convergence, test counters |
 | `rch workers capabilities --json` | cores, load average, toolchain versions |
 | `rch workers list --json` | tags, priority (static config) |
-| `:9100/metrics` | probe latency, last-seen timestamps |
+| `:9100/metrics` | probe latency, last-seen timestamps for older daemons |
 | `rch doctor --json` | the dev machine's own self-checks: hook wired, daemon socket up, config valid, SSH keys — only non-passing checks are shipped |
 | `rch shim status --json` | Cargo shim installation, version, PATH order and timestamped dispatcher compiler survey |
 | `rch hook status --json` | PreToolUse hook install state per agent (Claude Code, Codex, Gemini, Continue) |
