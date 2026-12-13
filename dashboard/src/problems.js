@@ -135,6 +135,11 @@ export const PROBLEM_KINDS = {
       "The box answered `rch status` but one of the other probes failed (metrics endpoint, workers list, doctor, shim, hook). Some columns for this machine are UNKNOWN, not fine.",
     fix: "`rch doctor` on the box; the detail names the probe that failed.",
   },
+  "dev.active_incomplete": {
+    severity: "warn",
+    meaning: "The active build list or its worker attribution is incomplete. Build counts are lower bounds.",
+    fix: "Inspect `rch queue --json` on the reporting dev machine.",
+  },
   "worker.offline": {
     severity: "critical",
     meaning:
@@ -187,6 +192,49 @@ export function isStalledBuild(b) {
   if (!b || isHookDead(b)) return false;
   if (b.heartbeat_stale === true && b.progress_stale === true) return true;
   return b.progress_stale === true && (b.build_age_secs ?? 0) > 1800 && (b.confidence ?? 0) >= 0.5;
+}
+
+// Old collectors sent only the first 40 details. Those snapshots cannot
+// establish the health of the missing tail. Never infer a cancellation ID
+// for a counted problem that has no retained detail.
+export function activeCounts(d, worker = null) {
+  const all = d.active_records ?? [];
+  const summary = d.active_summary;
+  const records = worker == null ? all : all.filter((b) => b.worker_id === worker);
+  const count = worker == null ? null : summary?.by_worker?.find(([id]) => id === worker);
+  const observed = worker == null ? summary?.observed : count?.[1];
+  const dead = worker == null ? summary?.hook_dead : count?.[2];
+  const stalled = worker == null ? summary?.stalled : count?.[3];
+  const visibleDead = records.filter(isHookDead).length;
+  const visibleStalled = records.filter(isStalledBuild).length;
+  const complete = summary?.complete ?? ((d.active_builds ?? 0) <= all.length);
+  const unattributed = summary?.unattributed ?? all.filter((b) => !b.worker_id).length;
+  return {
+    observed: Math.max(observed ?? 0, records.length),
+    hook_dead: Math.max(dead ?? 0, visibleDead),
+    stalled: Math.max(stalled ?? 0, visibleStalled),
+    complete: complete && (worker == null || !unattributed),
+    unattributed,
+    hidden_dead: Math.max(0, (dead ?? 0) - visibleDead),
+    hidden_stalled: Math.max(0, (stalled ?? 0) - visibleStalled),
+  };
+}
+
+// Build rows are already scoped by worker or dispatcher before expansion,
+// including problems beyond the detail limit. Snapshot health applies to all.
+function problemTouches(p, id) {
+  if (p.kind.startsWith("build.") || p.kind.startsWith("snapshot.") || p.kind === "dev.active_incomplete") {
+    return true;
+  }
+  const lc = id.toLowerCase();
+  const t = p.target.toLowerCase();
+  if (t === lc || t.startsWith(`${lc}:`) || p.on.toLowerCase() === lc) return true;
+  // Match a whole root-cause worker ID so hz1 does not claim hz10's row.
+  if (p.kind === "fleet.degraded") {
+    const named = (p.detail.split("— fix ")[1] ?? "").split(",").map((x) => x.trim().toLowerCase());
+    return named.includes(lc);
+  }
+  return false;
 }
 
 /** Is anything on this box intercepting cargo without the hook? */
@@ -280,8 +328,10 @@ export function buildProblems({
   snapshotValid = true,
   ageSeconds = 0,
   staleAfter = 3600,
+  target = null,
 }) {
-  const problems = [];
+  let problems = [];
+  let hiddenDead = 0, hiddenStalled = 0;
   const reachable = devs.filter((d) => d.reachable);
   const wReason = (w) => w.reason ?? w.healthReason ?? "";
   const dReason = (d) => d.reason ?? d.levelReason ?? "";
@@ -525,7 +575,23 @@ export function buildProblems({
         ),
       );
     }
+    // Scope first. A worker may have a dead build beyond another worker's
+    // forty retained rows, even when none of its own details fit.
+    const owner = !target || (target.type !== "worker" && d.id === target.id);
+    if (!owner && target.type === "dev_machine") continue;
+    const worker = owner ? null : target.worker_id ?? target.id;
+    const counts = activeCounts(d, worker);
+    hiddenDead += counts.hidden_dead;
+    hiddenStalled += counts.hidden_stalled;
+    if (!counts.complete) {
+      problems.push(row(
+        "warn", "dev.active_incomplete", d.id,
+        "Some active builds could not be inspected or attributed. Check the live queue.",
+        { action: "rch queue --json", on: d.id },
+      ));
+    }
     for (const b of d.active_records ?? []) {
+      if (worker != null && b.worker_id !== worker) continue;
       const id = exactBuildId(b.id, true);
       const who = `${b.project ?? "?"} on ${b.worker_id ?? "?"}`;
       const held = b.slots != null ? `${b.slots} slots held` : "slots held";
@@ -598,12 +664,19 @@ export function buildProblems({
     }
   }
 
+  if (target) problems = problems.filter((p) => problemTouches(p, target.id));
   problems.sort(
     (a, b) =>
       (SEVERITY_RANK[a.severity] ?? 9) - (SEVERITY_RANK[b.severity] ?? 9) ||
       a.kind.localeCompare(b.kind) ||
       a.target.localeCompare(b.target),
   );
+
+  // Cap both consumers and their commands together. The count includes
+  // problems omitted from the wire as well as the final fleet-wide cut.
+  const total = problems.length + hiddenDead + hiddenStalled;
+  const critical = problems.filter((p) => p.severity === "critical").length + hiddenDead;
+  problems = problems.slice(0, 40);
 
   // --- what to run, grouped by where ---------------------------------------
   const byCmd = new Map();
@@ -627,5 +700,8 @@ export function buildProblems({
     )
     .map((a) => ({ ...a, fixes: a.fixes.join("|") }));
 
-  return { problems, next_actions, fleet_version: fv };
+  return {
+    problems, next_actions, fleet_version: fv,
+    problems_total: total, problems_critical: critical, problems_omitted: total - problems.length,
+  };
 }

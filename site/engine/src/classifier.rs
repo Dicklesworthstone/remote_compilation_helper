@@ -18,7 +18,7 @@ struct Answer {
 #[wasm_bindgen]
 pub fn classify(command: &str) -> String {
     let answer = Answer {
-        hook: patterns::classify_command(command),
+        hook: patterns::classify_command(command.trim()),
         details: patterns::classify_command_detailed(command),
     };
     serde_json::to_string(&answer).unwrap_or_else(|_| String::from("null"))

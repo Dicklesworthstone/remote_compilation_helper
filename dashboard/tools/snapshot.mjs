@@ -44,7 +44,7 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 import { compressPlaintext, decompressPlaintext, SNAPSHOT_COMPRESSION } from "./envelope.mjs";
-import { exactBuildId } from "../src/problems.js";
+import { exactBuildId, isHookDead, isStalledBuild } from "../src/problems.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -919,6 +919,81 @@ async function collectDispatcher(spec, opts = {}) {
   return d;
 }
 
+// The daemon enumerates a map, not a severity queue. Count every observation
+// and retain only the worst 40 details. Memory is bounded by the existing
+// worker inventory and the detail limit, even for malformed worker IDs.
+function activeBuilds(daemon, workers) {
+  const rows = Array.isArray(daemon?.active_builds) ? daemon.active_builds : [];
+  const reported = daemon?.active_builds_total;
+  const total = Number.isSafeInteger(reported) ? Math.max(rows.length, reported) : rows.length;
+  const inventory = new Set(workers.map((w) => w.id));
+  const counts = new Map();
+  const details = [];
+  const limit = 40;
+  const compare = (a, b) => a.rank - b.rank || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+  const text = (value, limit) => typeof value === "string" ? value.slice(0, limit) : null;
+  const flag = (value) => typeof value === "boolean" ? value : null;
+  let observed = 0, dead = 0, stalled = 0, unattributed = 0;
+  let complete = Array.isArray(daemon?.active_builds) && daemon.active_builds_truncated !== true;
+  for (const b of rows) {
+    if (!b || typeof b !== "object" || Array.isArray(b)) continue;
+    const detector = {
+      hook_alive: flag(b.detector_hook_alive),
+      heartbeat_stale: flag(b.detector_heartbeat_stale),
+      progress_stale: flag(b.detector_progress_stale),
+      confidence: num(b.detector_confidence),
+      build_age_secs: num(b.detector_build_age_secs),
+    };
+    const rank = isHookDead(detector) ? 0 : isStalledBuild(detector) ? 1 : 2;
+    if (detector.hook_alive === null && detector.heartbeat_stale === null &&
+        detector.progress_stale === null) complete = false;
+    observed++;
+    if (rank === 0) dead++;
+    if (rank === 1) stalled++;
+    // Never truncate an identity to a different valid worker or build ID.
+    const worker = typeof b.worker_id === "string" && b.worker_id.length <= 256 && b.worker_id
+      ? b.worker_id : null;
+    if (worker && inventory.has(worker)) {
+      const count = counts.get(worker) ?? [worker, 0, 0, 0];
+      count[1]++;
+      if (rank < 2) count[rank + 2]++;
+      counts.set(worker, count);
+    } else {
+      unattributed++;
+    }
+
+    // ActiveBuildTuple. Only the displayed sample carries command text.
+    const tuple = [
+      b.id_text != null ? exactBuildId(b.id_text, true) : exactBuildId(b.id),
+      text(b.project_id, 240), worker, text(b.command, 120), text(b.started_at, 64),
+      num(b.heartbeat_age_secs), num(b.progress_age_secs), text(b.heartbeat_phase, 64),
+      detector.hook_alive, detector.heartbeat_stale, detector.progress_stale,
+      detector.confidence, num(b.slots) ?? num(b.detector_slots_owned), detector.build_age_secs,
+    ];
+    const item = { rank, key: JSON.stringify(tuple), tuple };
+    if (details.length < limit) {
+      details.push(item);
+      continue;
+    }
+    // Preserve the wire order for small snapshots. Once over the cap the
+    // selection and tie-break must be independent of the order of arrival.
+    if (observed === limit + 1) details.sort(compare);
+    if (compare(item, details[limit - 1]) < 0) {
+      details.splice(details.findIndex((entry) => compare(item, entry) < 0), 0, item);
+      details.pop();
+    }
+  }
+  return {
+    active_builds: total,
+    active: details.map((item) => item.tuple),
+    active_summary: {
+      observed, hook_dead: dead, stalled, unattributed,
+      complete: complete && observed === total,
+      by_worker: [...counts.values()].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0),
+    },
+  };
+}
+
 /**
  * Build a dispatcher record from an already-collected probe.
  *
@@ -1112,28 +1187,6 @@ export function dispatcherFromProbe(host, probe) {
     issueWorkerId(i),
   ]);
 
-  // Active builds with the daemon's stall detectors. A count alone hid every
-  // hung build. Tuples:
-  //   [id, project, worker, command, started_at, heartbeat_age_secs,
-  //    progress_age_secs, phase, hook_alive, heartbeat_stale, progress_stale,
-  //    confidence, slots, build_age_secs]
-  const active = objs(status?.daemon?.active_builds, 40).map((b) => [
-    b.id_text != null ? exactBuildId(b.id_text, true) : exactBuildId(b.id),
-    b.project_id ?? null,
-    b.worker_id ?? null,
-    str(b.command, 120),
-    b.started_at ?? null,
-    num(b.heartbeat_age_secs),
-    num(b.progress_age_secs),
-    b.heartbeat_phase ?? null,
-    typeof b.detector_hook_alive === "boolean" ? b.detector_hook_alive : null,
-    typeof b.detector_heartbeat_stale === "boolean" ? b.detector_heartbeat_stale : null,
-    typeof b.detector_progress_stale === "boolean" ? b.detector_progress_stale : null,
-    num(b.detector_confidence),
-    num(b.slots) ?? num(b.detector_slots_owned),
-    num(b.detector_build_age_secs),
-  ]);
-
   // Queued builds: [id, project, command, position, slots_needed, wait_time]
   const queued = objs(status?.daemon?.queued_builds, 40).map((q) => [
     // Queue IDs use the upper u64 namespace. Preserve the daemon's decimal
@@ -1276,7 +1329,7 @@ export function dispatcherFromProbe(host, probe) {
         }
       : null,
     saved_time_ms: num(status?.daemon?.saved_time?.time_saved_ms),
-    active_builds: (status?.daemon?.active_builds ?? []).length,
+    ...activeBuilds(status?.daemon, workers),
     queued_builds: (status?.daemon?.queued_builds ?? []).length,
     /**
      * Recent builds as `[project, command, location, worker_id, duration_ms,
@@ -1315,8 +1368,6 @@ export function dispatcherFromProbe(host, probe) {
      */
     alerts,
     issues,
-    /** Active builds WITH stall detectors — see `active` above. `active_builds` stays as the count. */
-    active,
     // Older collectors String()-converted already-rounded JSON numbers.
     // Readers require this marker before making a large active ID actionable.
     active_ids_exact: true,

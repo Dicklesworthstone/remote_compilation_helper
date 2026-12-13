@@ -6,7 +6,7 @@ Every number the site states about RCH is read from the source when the site is 
 
 ## Build and preview
 
-Run these in `site/` with Bun and the repository's Rust toolchain (plus the `wasm32-unknown-unknown` target and `wasm-bindgen` 0.2.128).
+Run these in `site/` with Bun and `wasm-bindgen` 0.2.128. With RCH installed, the engine build uses strict remote execution from the checkout. Select a worker with the repository's Rust toolchain and the `wasm32-unknown-unknown` target using `RCH_WORKER`. Without RCH the build uses local Cargo and installs the target if needed.
 
 ```sh
 bun install --frozen-lockfile
@@ -16,18 +16,19 @@ bun run dev         # build, then preview at http://127.0.0.1:8787
 
 `bun run build` writes the static site to `out/`, indexes the docs with Pagefind, and checks every internal link, anchor, asset and share card. It stops when the engine in `engine/pkg/` was built from older RCH source, or from older engine code (`engine/src/`, `Cargo.toml`, `Cargo.lock`, `build.rs`), than the checkout now holds (run `bun run wasm`); `bun run wasm` itself refuses RCH sources with uncommitted changes unless `ALLOW_DIRTY=1`.
 
-The share cards in `media/share/` are not in git, so on a fresh clone `bun run build` stops at its check until they are photographed. Then, and after changing a card's design, photograph them between two builds:
+Git tracks the share cards in `media/share/` and their design digests in `cards.json`. If the build reports stale cards, photograph the affected pages between builds. For example, a release and an error catalog change can affect the home and troubleshooting pages.
 
 ```sh
-bun src/build.ts && bun run stills cards && bun run build
+bun src/build.ts && bun run stills home docs-troubleshooting && bun run build
 ```
 
-Ask for `cards`: a bare `bun run stills` also re-shoots the hero's posters (`media/hero.webp`, `media/hero-tall.webp`, in git), which come out a little different on every run.
+Use `bun run stills cards` for all pages. A bare `bun run stills` also re-shoots the hero's posters (`media/hero.webp`, `media/hero-tall.webp`, in git), which come out a little different on every run.
 
 ## Tests
 
 - `bun run test` type-checks and runs the unit tests: the selection score against rchd's formula, the transfer rules against `default_excludes()`, the hero's queueing sketch, the real classifier's rewrites, the docs' link resolution, and each engine package's answers (`src/engine.test.ts`).
-- `bun run smoke` drives a running preview in Chrome: every figure mounts, each control changes what its label says, search opens and closes, nothing overflows on a phone, share cards are 1200 × 630 and 1200 × 600, and unknown paths return 404. Pass a URL to check a deployment.
+- The hook tests require both `rch` and `rch-hook` on PATH. They run the installed Unix frontends with isolated settings, compare the default replies with the browser and verify where a configured job or strict command needs installed policy. The build checks both entry points against [the shared hook decision](../rch-common/src/hook_decision.rs).
+- `bun run smoke` drives a running preview in Chrome: every figure mounts, each control changes what its label says, search opens and closes, nothing overflows on a phone, share cards are 1200 × 630 and 1200 × 600, and unknown paths return 404. Set `SMOKE_CHROME_CHANNEL=chromium` to use Playwright's Chromium. Pass a URL to check a deployment.
 
 ## Share cards
 

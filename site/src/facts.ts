@@ -186,15 +186,12 @@ export const exits = {
   signalBase: exit("EXIT_SIGNAL_BASE"),
 };
 
-/* ---------- The engine's `hook` export follows run_hook/process_hook with the default config ---------- */
-// engine/src/hook.rs compiles protocol.rs and patterns.rs unchanged and follows the code between them: in rch/src/hook.rs
-// `fast_passthrough_allows` (the shortcut that must answer as the full path does), `run_hook` and `process_hook`,
-// `hook_local_fallback` and `hook_requires_remote_build` (an inline RCH_REQUIRE_REMOTE turns a local run into a refusal;
-// the export answers "unmodelled" there), and in rch/src/cache.rs `classify_hook_command` and `classify_cached_inner`
-// (the trim the hook classifies after). Any change to those functions stops the build until someone has checked
-// engine/src/hook.rs against them and recorded their new digest here.
-const HOOK_PATH_DIGEST = "8c50ea45322be44c";
-{
+/* ---------- The engine's `hook` export models the shared Unix hook policy with the default config ---------- */
+// The classifier and wire types are compiled unchanged. The browser has no filesystem or operator
+// configuration. Review the policy, fast path and both frontends when updating its default response.
+const HOOK_PATH_DIGEST = "f9d85dd8991a0499";
+const hookPolicy = "rch-common/src/hook_decision.rs";
+export function verifyHookPath(source: (path: string) => string) {
   /** A top-level fn, from its signature to the closing brace at the start of a line. */
   const fn = (text: string, file: string, signature: string) => {
     const at = text.indexOf(`\n${signature}`);
@@ -202,25 +199,35 @@ const HOOK_PATH_DIGEST = "8c50ea45322be44c";
     if (end < 0) fail(`${file} no longer has a top-level "${signature}"`);
     return text.slice(at + 1, end + 2);
   };
-  const cache = read("rch/src/cache.rs");
+  const cli = source("rch/src/hook.rs");
+  const frontend = source("rch-hook/src/main.rs");
+  const shared = source(hookPolicy).split("\n#[cfg(test)]\nmod tests {")[0]!;
+  const route = "rch_common::hook_decision::process_hook_with_jobs_hint(";
+  const process = fn(cli, "rch/src/hook.rs", "async fn process_hook(input: HookInput) -> HookOutput {");
+  const write = fn(frontend, "rch-hook/src/main.rs", "fn write_decision(input: &str) {");
+  if (!process.includes(route) || !write.includes(route) || !shared.includes("pub fn process_hook_with_jobs_hint("))
+    fail("both Unix hook frontends must use the shared process_hook_with_jobs_hint decision");
   const followed = [
-    fn(hook, "rch/src/hook.rs", "fn fast_passthrough_allows(input: &str) -> bool {"),
-    fn(hook, "rch/src/hook.rs", "pub async fn run_hook() -> anyhow::Result<()> {"),
-    fn(hook, "rch/src/hook.rs", "async fn process_hook(input: HookInput) -> HookOutput {"),
-    fn(hook, "rch/src/hook.rs", "fn hook_requires_remote_build(command: &str) -> bool {"),
-    fn(hook, "rch/src/hook.rs", "fn hook_local_fallback(command: &str) -> HookOutput {"),
-    fn(cache, "rch/src/cache.rs", "pub(crate) fn classify_hook_command<F>(command: &str, classify_fn: F) -> Classification"),
-    fn(cache, "rch/src/cache.rs", "fn classify_cached_inner<F>(command: &str, classify_fn: F, hook_mode: bool) -> Classification"),
+    shared,
+    fn(cli, "rch/src/hook.rs", "pub fn try_fast_passthrough() -> bool {"),
+    fn(cli, "rch/src/hook.rs", "fn fast_passthrough_allows(input: &str) -> bool {"),
+    fn(cli, "rch/src/hook.rs", "pub async fn run_hook() -> anyhow::Result<()> {"),
+    process,
+    fn(frontend, "rch-hook/src/main.rs", "fn run_hook() {"),
+    write,
   ].join("\n");
   const digest = new Bun.CryptoHasher("sha256").update(followed).digest("hex").slice(0, 16);
   if (digest !== HOOK_PATH_DIGEST)
     throw new Error(
-      `facts: fast_passthrough_allows, run_hook, process_hook, hook_requires_remote_build or hook_local_fallback (rch/src/hook.rs) or classify_hook_command or classify_cached_inner (rch/src/cache.rs) changed. Check that site/engine/src/hook.rs still follows them (and rebuild it with \`bun run wasm\` if it changes), then set HOOK_PATH_DIGEST in site/src/facts.ts to "${digest}".`,
+      `facts: the shared hook decision or one of its frontends changed. Review site/engine/src/hook.rs against ${hookPolicy}, rch/src/hook.rs and rch-hook/src/main.rs before recording HOOK_PATH_DIGEST "${digest}" and rebuilding the engine.`,
     );
 }
+verifyHookPath(read);
 // The default config the export assumes: enabled, neither force flag, and an allowlist that admits every command base.
 if (!/impl Default for GeneralConfig \{\s*fn default\(\) -> Self \{\s*Self \{\s*enabled: true,[^}]*force_local: false,\s*force_remote: false,/.test(types))
   fail("GeneralConfig's defaults (enabled, force_local, force_remote)");
+if (!/#\[derive\([^)]*\bDefault\b[^)]*\)\]\s*pub struct JobsConfig \{/.test(types) || !block(types, "pub struct JobsConfig {").includes("pub intercept_enabled: bool,"))
+  fail("job interception must be disabled by default");
 {
   const bases = strings(block(types, "pub const BUILTIN_EXECUTION_BASES: &[&str] = &[", "[", "]"));
   const used = [...block(patterns, "pub fn command_base(&self) -> &'static str {").matchAll(/=> "([^"]+)"/g)].map((m) => m[1]!);
@@ -477,10 +484,25 @@ const engineCode = (() => {
   ].sort();
   return sha(files.map((f) => `${sha(readFileSync(join(dir, f)))}  ${f}\n`).join(""));
 })();
+/** A valid Git commit alone cannot identify the engine wrapper or the policy it models. */
+export function verifyEngineSource(name: string, sources: string[], code: string) {
+  if (name === "hook") {
+    for (const required of ["rch-common/src/patterns.rs", "rch-common/src/protocol.rs", hookPolicy])
+      if (!sources.includes(required)) stale(`hook.source.txt omits ${required}`);
+  }
+  if (code !== engineCode) stale(`the ${name} engine is stale: site/engine's own code (src/, Cargo.toml, Cargo.lock, build.rs) changed after it was built`);
+}
+
+/** Both features produce rch_site_engine.wasm. The classifier alone cannot answer a hook event. */
+export function verifyHookModule(module: WebAssembly.Module) {
+  const functions = WebAssembly.Module.exports(module).filter((entry) => entry.kind === "function").map((entry) => entry.name);
+  for (const required of ["classify", "hook"])
+    if (!functions.includes(required)) stale(`hook_bg.wasm does not export ${required}`);
+}
+
 /**
- * A package's provenance (engine/build.sh writes it): the newest commit that touched the RCH sources it compiles and
- * that commit's date, then those sources' paths, then the digest of the engine's own code. It is checked against git
- * and site/engine now, so the page never names a commit whose code the package wasn't built from.
+ * A package's provenance (engine/build.sh writes it): the newest commit that touched the RCH sources it
+ * compiles or models, the commit date, those sources' paths and the digest of the engine's own code.
  */
 function provenance(name: string, file: string, outputs: string[]) {
   if (![file, ...outputs].every((f) => existsSync(join(engineDir, f)))) stale(`the ${name} engine package is not built`);
@@ -489,7 +511,8 @@ function provenance(name: string, file: string, outputs: string[]) {
   const sources = list.split(" ").filter(Boolean);
   if (!/^[0-9a-f]{40}(\+dirty)?$/.test(built) || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !sources.length || !/^[0-9a-f]{64}$/.test(code))
     stale(`engine/pkg/${file} is not "<commit> <date>", a line of source paths and the engine code's digest`);
-  if (code !== engineCode) stale(`the ${name} engine is stale: site/engine's own code (src/, Cargo.toml, Cargo.lock, build.rs) changed after it was built`);
+  verifyEngineSource(name, sources, code);
+  if (name === "hook") verifyHookModule(new WebAssembly.Module(readFileSync(join(engineDir, "hook_bg.wasm"))));
   const commit = built.replace(/\+dirty$/, "");
   const now = git("log", "-1", "--format=%H %cs", "--", ...sources);
   if (!now) {

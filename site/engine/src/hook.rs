@@ -32,9 +32,9 @@ struct HookReply<'a> {
 /// site reads from rch-common/src/types.rs).
 ///
 /// The wire types, their constructors and `to_hook_json` are rch-common/src/protocol.rs; the verdict
-/// is `classify_command`. The steps between them are the default-config path of `run_hook` and
-/// `process_hook` in rch/src/hook.rs, followed line for line (site/src/facts.ts stops the build if
-/// those lines change): empty, unparseable and non-Bash input falls open; a non-compilation command
+/// is `classify_command`. The steps between them follow the Unix default-config path shared by
+/// both frontends in rch-common/src/hook_decision.rs. site/src/facts.ts checks those paths.
+/// With no configured job rules, empty, unparseable and non-Bash input falls open; a non-compilation command
 /// is allowed, with a note when its shell structure declined a build; a confidence below the
 /// threshold stays local; otherwise the build is delegated to `rch exec --`, keeping a compound
 /// command's prefix and leaving that prefix to the user's permission rules.
@@ -57,14 +57,17 @@ pub fn hook(input: &str, confidence_threshold: f64) -> String {
         return reply(input, HookOutput::allow(), stderr, reason, None);
     }
     let command = &parsed.tool_input.command;
-    // The hook classifies the trimmed command (rch/src/cache.rs, classify_hook_command).
-    let classification = patterns::classify_command(command.trim());
+    // Both hook frontends classify the trimmed command and preserve the original for a rewrite.
+    let trimmed = command.trim();
+    let classification = patterns::classify_command(trimmed);
     if let Some(unmodelled) = inline_require_remote(command, &classification) {
         return unmodelled;
     }
 
     if !classification.is_compilation {
-        if let Some(structure_reason) = patterns::declined_compilation_due_to_structure(command) {
+        if let Some(structure_reason) =
+            patterns::declined_compilation_due_to_structure_for_non_compilation(trimmed)
+        {
             stderr.push(format!("[RCH] local ({structure_reason})"));
         }
         let reason = classification.reason.to_string();
@@ -95,11 +98,11 @@ pub fn hook(input: &str, confidence_threshold: f64) -> String {
     reply(input, output, stderr, reason, Some(&classification))
 }
 
-/// The environment variable rch/src/hook.rs reads as `RCH_REQUIRE_REMOTE_ENV`.
+/// The variable rch-common/src/hook_decision.rs reads as `RCH_REQUIRE_REMOTE_ENV`.
 const RCH_REQUIRE_REMOTE: &str = "RCH_REQUIRE_REMOTE";
 
 /// Wherever the default path would let a command (or a compound command's segment) run locally, rch first asks
-/// `hook_requires_remote_build`: a build segment that sets `RCH_REQUIRE_REMOTE` inline gets `hook_local_fallback`'s
+/// `requires_remote_build`: a build segment that sets `RCH_REQUIRE_REMOTE` inline gets `local_fallback`'s
 /// refusal (RCH-E301) instead. That rule parses the command with rch-common/src/toolchain.rs, which needs types.rs and
 /// doesn't build for wasm32, so for any command naming the variable the page doesn't answer rather than guess: the
 /// reply says so, with outcome "unmodelled".
@@ -107,7 +110,7 @@ fn inline_require_remote(command: &str, classification: &patterns::Classificatio
     if !command.contains(RCH_REQUIRE_REMOTE) {
         return None;
     }
-    let reason = format!("sets {RCH_REQUIRE_REMOTE} inline, which rch answers by a rule this page doesn't run");
+    let reason = format!("mentions {RCH_REQUIRE_REMOTE}, which requires the installed hook's strict policy check");
     Some(
         serde_json::to_string(&HookReply {
             stdout: String::new(),

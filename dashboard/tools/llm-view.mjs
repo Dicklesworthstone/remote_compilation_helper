@@ -17,7 +17,7 @@
  */
 
 import { encode as toonEncode } from "@toon-format/toon";
-import { buildProblems, exactBuildId, isHookDead, isStalledBuild, PROBLEM_KINDS } from "../src/problems.js";
+import { activeCounts, buildProblems, exactBuildId, isHookDead, isStalledBuild, PROBLEM_KINDS } from "../src/problems.js";
 
 export const STALE_CRIT_SECONDS = 60 * 60;
 
@@ -385,7 +385,7 @@ export function helpView() {
     schema: SCHEMA,
     what: "rch fleet state for agents: which dev machines are offloading, which workers are healthy, what is broken, and the command that fixes each thing.",
     start_here:
-      "GET ?view=problems — every problem with severity, target, since, action and WHERE to run it (`on`). Empty problems[] with stale:false means the fleet is fine.",
+      "GET ?view=problems — up to 40 problems with severity, target, since, action and WHERE to run it (`on`). Check problems_total and problems_omitted even if problems[] is empty. Inspect rch queue --json for missing build details.",
     auth: "Authorization: Bearer <passphrase> (or X-Fleet-Key header, or ?key=). The passphrase is the AES key; a wrong one is a 401.",
     params: {
       view: "summary (default: overview + problems + per-machine/worker rows) | problems (just problems + next_actions, cheapest poll) | full (+ hints, recent builds, worker detail, history) | diagnose (requires target: everything about ONE machine or worker) | help",
@@ -444,20 +444,6 @@ function resolveTarget(snap, target) {
   });
 }
 
-/** Does a problem row concern this entity? By target, by build owner, or by where its fix runs. */
-function problemTouches(p, id) {
-  const lc = id.toLowerCase();
-  const t = p.target.toLowerCase();
-  if (t === lc || t.startsWith(`${lc}:`) || p.on.toLowerCase() === lc) return true;
-  // The fleet row names its root-cause workers in prose: "fix hz1, hz3". Match
-  // the id as a whole token, so `hz1` does not claim `hz10`'s row.
-  if (p.kind === "fleet.degraded") {
-    const named = (p.detail.split("— fix ")[1] ?? "").split(",").map((x) => x.trim().toLowerCase());
-    return named.includes(lc);
-  }
-  return false;
-}
-
 /**
  * Build the compact view.
  * @param snap  decrypted snapshot (schema rch.dashboard.snapshot.v2)
@@ -510,25 +496,9 @@ export function buildLlmView(snap, opts = {}) {
     snapshotValid: timestampValid,
     ageSeconds,
     staleAfter: STALE_CRIT_SECONDS,
+    target,
   });
-  let problems = derived.problems;
-  let nextActions = derived.next_actions;
-  if (target) {
-    problems = problems.filter(
-      (p) => problemTouches(p, target.id) || p.kind.startsWith("snapshot."),
-    );
-    const keep = new Set(problems.map((p) => `${p.on} ${p.action}`));
-    nextActions = nextActions.filter((a) => keep.has(`${a.on} ${a.run}`));
-  }
-
-  // Bound the list so a large fleet cannot blow an agent's context, but NEVER
-  // drop rows silently — a truncated problem list that looks complete is how a
-  // monitoring tool lies. Severity-sorted, so the cut only ever loses the least
-  // urgent rows, and the count of what was cut is reported.
-  const PROBLEM_CAP = 40;
-  const problemsOmitted = Math.max(0, problems.length - PROBLEM_CAP);
-  const shownProblems = problemsOmitted > 0 ? problems.slice(0, PROBLEM_CAP) : problems;
-  const critical = problems.filter((p) => p.severity === "critical").length;
+  const { problems_total: total, problems_critical: critical } = derived;
 
   const out = {
     schema: SCHEMA,
@@ -541,9 +511,9 @@ export function buildLlmView(snap, opts = {}) {
     // One line an agent can act on without reading further.
     verdict:
       critical > 0
-        ? `${critical} critical problem${critical === 1 ? "" : "s"} — read problems[]`
-        : problems.length > 0
-          ? `${problems.length} warning${problems.length === 1 ? "" : "s"}, nothing critical`
+        ? `${critical} critical problem${critical === 1 ? "" : "s"} — ${derived.problems_omitted ? "some details omitted, inspect rch queue --json" : "read problems[]"}`
+        : total > 0
+          ? `${total} warning${total === 1 ? "" : "s"}, nothing critical observed`
           : "fleet healthy",
     help: "?view=help",
   };
@@ -573,16 +543,16 @@ export function buildLlmView(snap, opts = {}) {
     builds_remote: t.builds_remote ?? 0,
     builds_local: t.builds_local ?? 0,
     offload_pct: buildsCounted > 0 ? r1(((t.builds_remote ?? 0) / buildsCounted) * 100) : null,
-    active_builds: t.active_builds ?? 0,
+    active_builds: t.active_builds ?? devs.reduce((n, d) => n + (d.active_builds ?? 0), 0),
     daemon_version: derived.fleet_version.version ?? "",
     version_skew: derived.fleet_version.off_version.length,
     problems_critical: critical,
-    problems_warn: problems.length - critical,
+    problems_warn: total - critical,
   };
-  out.problems = shownProblems;
-  out.problems_total = problems.length;
-  out.problems_omitted = problemsOmitted;
-  out.next_actions = nextActions;
+  out.problems = derived.problems;
+  out.problems_total = total;
+  out.problems_omitted = derived.problems_omitted;
+  out.next_actions = derived.next_actions;
 
   if (view === "problems") return out;
 
@@ -623,6 +593,9 @@ export function buildLlmView(snap, opts = {}) {
     slots_free: d.daemon?.slots_available ?? null,
     slots_total: d.daemon?.slots_total ?? null,
     active: d.active_builds ?? 0,
+    active_omitted: Math.max(0, (d.active_builds ?? 0) - d.active_records.length),
+    active_complete: d.reachable && activeCounts(d).complete,
+    active_unattributed: activeCounts(d).unattributed,
     queued: d.queued_builds ?? 0,
     version: d.daemon?.version ?? "",
     uptime_h: d.daemon?.uptime_secs != null ? Math.round(d.daemon.uptime_secs / 360) / 10 : null,
@@ -841,6 +814,9 @@ export function buildLlmView(snap, opts = {}) {
             message: a.message ?? "",
           })),
       );
+      const here = devs.map((d) => activeCounts(d, w.id));
+      out.builds_running_here_total = here.reduce((n, c) => n + c.observed, 0);
+      out.builds_running_here_complete = here.every((c, i) => devs[i].reachable && c.complete);
       out.builds_running_here = devs.flatMap((d) =>
         (d.active_records ?? [])
           .filter((b) => b.worker_id === w.id)
@@ -851,7 +827,8 @@ export function buildLlmView(snap, opts = {}) {
             age_s: b.build_age_secs ?? null,
             phase: b.phase ?? "",
           })),
-      );
+      ).slice(0, 40);
+      out.builds_running_here_omitted = out.builds_running_here_total - out.builds_running_here.length;
       out.recent_builds_here = devs.flatMap((d) =>
         expandBuilds(d.builds, snap.strings)
           .filter((b) => b.worker_id === w.id)

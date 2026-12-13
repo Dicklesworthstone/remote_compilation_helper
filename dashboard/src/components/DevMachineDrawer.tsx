@@ -297,11 +297,14 @@ export function DevMachineDrawer({ d, snapshotMs, onClose, onOpenWorker, fleetWo
         </dl>
       </div>
 
-      {(d.active_records.length > 0 || d.queued_records.length > 0) && (
+      {(d.active_builds > 0 || d.active_records.length > 0 || d.queued_records.length > 0) && (
         <div className="kv-group">
           <h4>
-            Builds in flight ({d.active_records.length} active · {d.queued_records.length} queued)
+            Builds in flight ({d.active_builds} active · {d.queued_builds} queued)
           </h4>
+          {d.active_builds > d.active_records.length && (
+            <p>Showing {d.active_records.length} of {d.active_builds} active builds.</p>
+          )}
           <div className="builds inflight">
             {d.active_records.map((b, i) => {
               // Same rules as the problem list and the card — see src/problems.js.

@@ -344,6 +344,15 @@ export interface Dispatcher {
   issues?: IssueTuple[];
   /** Active builds with the daemon's stall detectors — see `ActiveBuildTuple`. */
   active?: ActiveBuildTuple[];
+  /** Counts over the full observation, including builds beyond the 40-row sample. */
+  active_summary?: {
+    observed: number;
+    hook_dead: number;
+    stalled: number;
+    complete: boolean;
+    unattributed: number;
+    by_worker: [worker: string, observed: number, hook_dead: number, stalled: number][];
+  };
   /** The collector preserved u64 text instead of stringifying rounded numbers. */
   active_ids_exact?: boolean;
   /** Queued builds: `[id, project, command, position, slots_needed, wait_time]`. */

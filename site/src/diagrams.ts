@@ -126,7 +126,7 @@ export function exchange() {
 /* ---------- 01 Where each command goes ---------- */
 export function sorter(ask: Ask) {
   const stream = ["cargo test --workspace", "git status", "gcc -O2 -c main.c", "bun install", "go test ./...", "cargo fmt", "tsc --noEmit", "bun dev", "make -j32", "cargo add serde"];
-  const goes = (cmd: string) => rewrite(cmd, ask(cmd).hook, F.confidenceThreshold) !== null;
+  const goes = (cmd: string) => typeof rewrite(cmd, ask(cmd).hook, F.confidenceThreshold) === "string";
   const worker: [string, string[]][] = [
     ["Compile and link", ["cargo build", "rustc main.rs", "gcc -c main.c", "clang++ -c app.cpp", "make -j32", "cmake --build build", "ninja", "meson compile", "go build"]],
     ["Test and bench", ["cargo test", "cargo nextest run", "cargo bench", "go test", "bun test"]],
@@ -148,7 +148,7 @@ export function sorter(ask: Ask) {
   return `<div class="sorter">
 <div class="stream" role="group" aria-label="Commands agents run"><p class="micro">What agents type</p><div>${stream.map((s) => (goes(s) ? `<code class="to-w">${escape(s)}<span class="sr">: sent to a worker</span></code>` : `<code class="to-l">${escape(s)}<span class="sr">: stays local</span></code>`)).join("")}</div></div>
 <div class="hub" aria-hidden="true"><span class="hub-dot">${icon("hook")}</span><span class="hub-label">rch hook</span></div>
-<div class="bin bin-w"><header><span class="dot-w"></span><b>Sent to a worker</b></header>${bin(worker)}</div>
+<div class="bin bin-w"><header><span class="dot-w"></span><b>Eligible for a worker</b></header>${bin(worker)}</div>
 <div class="bin bin-l"><header><span class="dot-l"></span><b>Stays on your machine</b></header>${bin(local)}<p class="bin-note">${copy("`cargo run` goes to the worker: it builds there and runs the program there, output streamed back. Good for tools that print and exit, not for a server you want on localhost.")}</p></div>
 </div>`;
 }

@@ -391,7 +391,7 @@ export default function App() {
   // feed, not about any worker), so this does depend on `now` — at 30s ticks
   // that is a handful of allocations, not a render cost.
   const derived = useMemo(() => {
-    if (!snap) return { problems: [], next_actions: [] };
+    if (!snap) return { problems: [], next_actions: [], problems_total: 0, problems_critical: 0 };
     const snapshotMs = new Date(snap.generated_at).getTime();
     const valid = Number.isFinite(snapshotMs);
     return buildProblems({
@@ -507,6 +507,8 @@ export default function App() {
 
       <Problems
         problems={derived.problems}
+        total={derived.problems_total}
+        critical={derived.problems_critical}
         nextActions={derived.next_actions}
         snapshotMs={snapshotMs}
         devIds={devIds}

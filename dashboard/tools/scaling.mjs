@@ -3,7 +3,7 @@
  * as the FLEET grows, not as the clock ticks.
  *
  *     node tools/scaling.mjs                 # 1, 10, 50, 100, 500 dispatchers
- *     node tools/scaling.mjs --n 1,10,100    # pick the ladder
+ *     node tools/scaling.mjs --n 1,5,10,25,50 # pick the ladder
  *     node tools/scaling.mjs --json out.json # machine-readable, for diffing runs
  *     node tools/scaling.mjs --gzip-levels   # deflate level vs fleet size
  *
@@ -581,15 +581,34 @@ async function runOne(n, reps, browser) {
 /**
  * Least-squares slope of log(y) against log(n) — the exponent k in y ~ n^k.
  *
- * Fitted over the ladder ABOVE the smallest point. n=1 is dominated by
+ * Fitted over distinct sizes above 1. n=1 is dominated by
  * one-off costs (a Map allocation, a first JIT tier-up) that have nothing to do
  * with growth, and including it drags every exponent toward zero.
  */
 function fitExponent(points) {
-  const usable = points.filter((p) => p.n > 1 && p.y > 0.005);
-  if (usable.length < 3) return null;
-  const xs = usable.map((p) => Math.log(p.n));
-  const ys = usable.map((p) => Math.log(p.y));
+  const grouped = new Map();
+  const excluded = [];
+  for (const { n, y } of points) {
+    let reason;
+    if (!Number.isSafeInteger(n) || n < 1) reason = "invalid size";
+    else if (n === 1) reason = "startup";
+    else if (!Number.isFinite(y)) reason = "missing or invalid";
+    else if (y <= 0.005) reason = "below floor";
+    if (reason) {
+      excluded.push({ n, reason });
+      continue;
+    }
+    if (!grouped.has(n)) grouped.set(n, []);
+    grouped.get(n).push(y);
+  }
+  // Each size contributes exactly once even if the caller runs several
+  // ladders in alternating order. Keep the individual observations in runs.
+  const sizes = [...grouped.keys()].sort((a, b) => a - b);
+  const repeats = points.length - excluded.length - sizes.length;
+  const coverage = { sizes, repeats, excluded, fit: null };
+  if (sizes.length < 3) return coverage;
+  const xs = sizes.map((n) => Math.log(n));
+  const ys = sizes.map((n) => Math.log(median(grouped.get(n))));
   const mx = xs.reduce((a, b) => a + b, 0) / xs.length;
   const my = ys.reduce((a, b) => a + b, 0) / ys.length;
   let num = 0,
@@ -598,12 +617,21 @@ function fitExponent(points) {
     num += (xs[i] - mx) * (ys[i] - my);
     den += (xs[i] - mx) ** 2;
   }
-  if (den === 0) return null;
+  if (den === 0) return coverage;
   const k = num / den;
   // R^2, so a nonsense fit over noisy sub-millisecond stages announces itself.
   const ssTot = ys.reduce((a, y) => a + (y - my) ** 2, 0);
   const ssRes = ys.reduce((a, y, i) => a + (y - (my + k * (xs[i] - mx))) ** 2, 0);
-  return { k, r2: ssTot === 0 ? 1 : 1 - ssRes / ssTot };
+  const r2 = ssTot === 0 ? 1 : 1 - ssRes / ssTot;
+  if (Number.isFinite(k) && Number.isFinite(r2)) coverage.fit = { k, r2 };
+  return coverage;
+}
+
+function describeCoverage({ sizes, repeats, excluded }) {
+  const drops = excluded.map(({ n, reason }) => `${n} (${reason})`).join(", ");
+  return `  sizes [${sizes.join(",")}]` +
+    (repeats ? `, ${repeats} repeats pooled` : "") +
+    (drops ? `, excluded ${drops}` : "");
 }
 
 /**
@@ -613,7 +641,8 @@ function fitExponent(points) {
  * there is the expensive mistake.
  */
 function nameCurve(fit) {
-  if (!fit) return "flat/too-fast";
+  if (!fit) return "insufficient data";
+  if (fit.r2 < 0.85) return "inconclusive fit";
   const k = fit.k;
   if (k < 0.2) return "constant";
   if (k < 0.85) return "sub-linear";
@@ -668,7 +697,7 @@ const unitSize = (run, unit) =>
   unit === "cell"
     ? run.observations
     : unit === "byte"
-      ? run.payload.plaintext
+      ? run.payload?.plaintext
       : run.n + run.workers;
 
 const PAYLOAD_LABELS = {
@@ -688,108 +717,124 @@ const PAYLOAD_LABELS = {
   k_hints: "    .hints",
 };
 
-function report(runs) {
+export function reportScaling(runs, log = console.log) {
   const ns = runs.map((r) => r.n);
   const w0 = 36;
   const cw = 11;
+  const cpu = {}, perUnit = {}, payload = {};
 
-  console.log(`\nFLEET SHAPE (workers shared across dispatchers, ${VISIBILITY * 100}% visibility)`);
-  console.log(padr("", w0) + ns.map((n) => pad(`n=${n}`, cw)).join(""));
+  log(`\nFLEET SHAPE (workers shared across dispatchers, ${VISIBILITY * 100}% visibility)`);
+  log(padr("", w0) + ns.map((n) => pad(`n=${n}`, cw)).join(""));
   for (const [label, key] of [
     ["dispatchers", "n"],
     ["distinct workers", "workers"],
     ["worker observations (dxw)", "observations"],
     ["string-table entries", "strings"],
   ]) {
-    console.log(padr(label, w0) + runs.map((r) => pad(r[key], cw)).join(""));
+    log(padr(label, w0) + runs.map((r) => pad(r[key] ?? "—", cw)).join(""));
   }
 
-  console.log(`\nCPU TIME PER STAGE (ms, median of reps, process user+system)`);
-  console.log(padr("stage", w0) + ns.map((n) => pad(`n=${n}`, cw)).join("") + "   exponent  curve");
-  const fits = {};
+  log(`\nCPU TIME PER STAGE (ms, median of reps, process user+system)`);
+  log("  Each fit requires at least three distinct sizes above 1 after exclusions.");
+  log(padr("stage", w0) + ns.map((n) => pad(`n=${n}`, cw)).join("") + "   exponent  curve");
   for (const key of Object.keys(STAGE_LABELS)) {
-    const pts = runs.map((r) => ({ n: r.n, y: r.stages[key].cpuMs }));
-    const fit = fitExponent(pts);
-    fits[key] = fit;
-    console.log(
+    const pts = runs.map((r) => ({ n: r.n, y: r.stages?.[key]?.cpuMs }));
+    cpu[key] = fitExponent(pts);
+    const { fit } = cpu[key];
+    log(
       padr(STAGE_LABELS[key][0], w0) +
-        pts.map((p) => pad(ms(p.y), cw)).join("") +
+        pts.map((p) => pad(Number.isFinite(p.y) ? ms(p.y) : "—", cw)).join("") +
         pad(fit ? fit.k.toFixed(2) : "—", 11) +
         "  " +
         nameCurve(fit) +
-        (fit && fit.r2 < 0.9 ? `  (R²=${fit.r2.toFixed(2)} — noisy)` : ""),
+        (fit && fit.r2 < 0.9 ? `  (R²=${fit.r2.toFixed(2)} — noisy)` : "") +
+        describeCoverage(cpu[key]),
     );
   }
 
-  console.log(`\nCOST PER UNIT OF INPUT (ns per cell / per byte / per row)`);
-  console.log(
+  log(`\nCOST PER UNIT OF INPUT (ns per cell / per byte / per row)`);
+  log(
     `  exponent ~0 = the stage is LINEAR in what it was handed; any growth is its INPUT's`,
   );
-  console.log(
+  log(
     padr("stage", w0) + ns.map((n) => pad(`n=${n}`, cw)).join("") + "   exponent  verdict",
   );
   for (const key of Object.keys(STAGE_LABELS)) {
     const [label, unit] = STAGE_LABELS[key];
-    const pts = runs.map((r) => ({
-      n: r.n,
-      y: (r.stages[key].cpuMs * 1e6) / Math.max(1, unitSize(r, unit)),
-    }));
-    const fit = fitExponent(pts.map((p) => ({ n: p.n, y: p.y / 1000 })));
-    const k = fit?.k ?? 0;
-    console.log(
+    const pts = runs.map((r) => {
+      const size = unitSize(r, unit);
+      const time = r.stages?.[key]?.cpuMs;
+      const valid = Number.isFinite(size) && size > 0 && Number.isFinite(time);
+      return { n: r.n, y: valid ? (time * 1e6) / size : NaN };
+    });
+    perUnit[key] = fitExponent(pts.map((p) => ({ n: p.n, y: p.y / 1000 })));
+    const { fit } = perUnit[key];
+    log(
       padr(`${label} [/${unit}]`, w0) +
-        pts.map((p) => pad(p.y >= 100 ? p.y.toFixed(0) : p.y.toFixed(1), cw)).join("") +
-        pad(fit ? k.toFixed(2) : "—", 11) +
+        pts.map((p) => pad(Number.isFinite(p.y) ? p.y.toFixed(p.y >= 100 ? 0 : 1) : "—", cw)).join("") +
+        pad(fit ? fit.k.toFixed(2) : "—", 11) +
         "  " +
-        (!fit || Math.abs(k) < 0.25
-          ? "linear in its input"
-          : k >= 0.25
-            ? "SUPER-LINEAR IN ITS OWN INPUT"
-            : "amortises (fixed cost fading)"),
+        (!fit ? "insufficient data"
+          : Math.abs(fit.k) < 0.25 ? "linear in its input"
+          : fit.k >= 0.25 ? "SUPER-LINEAR IN ITS OWN INPUT"
+          : "amortises (fixed cost fading)") +
+        (fit && fit.r2 < 0.9 ? `  (R²=${fit.r2.toFixed(2)} — noisy)` : "") +
+        describeCoverage(perUnit[key]),
     );
   }
 
-  console.log(`\nVALIDITY  wall/cpu ratio (1.0 = quiet box)  ·  MAD/median (0.0 = repeatable)`);
-  console.log(padr("stage", w0) + ns.map((n) => pad(`n=${n}`, cw)).join(""));
+  log(`\nVALIDITY  wall/cpu ratio (1.0 = quiet box)  ·  MAD/median (0.0 = repeatable)`);
+  log(padr("stage", w0) + ns.map((n) => pad(`n=${n}`, cw)).join(""));
   for (const key of Object.keys(STAGE_LABELS)) {
-    console.log(
+    log(
       padr(STAGE_LABELS[key][0], w0) +
         runs
           .map((r) => {
-            const s = r.stages[key];
-            const ratio = s.cpuMs > 0 ? s.wallMs / s.cpuMs : 0;
-            const rel = s.cpuMs > 0 ? s.cpuMad / s.cpuMs : 0;
-            return pad(`${ratio.toFixed(1)}/${rel.toFixed(2)}`, cw);
+            const s = r.stages?.[key];
+            if (!Number.isFinite(s?.cpuMs) || s.cpuMs <= 0) return pad("—", cw);
+            const ratio = Number.isFinite(s.wallMs) ? (s.wallMs / s.cpuMs).toFixed(1) : "—";
+            const rel = Number.isFinite(s.cpuMad) ? (s.cpuMad / s.cpuMs).toFixed(2) : "—";
+            return pad(`${ratio}/${rel}`, cw);
           })
           .join(""),
     );
   }
 
-  console.log(`\nPAYLOAD BYTES`);
-  console.log(
+  log(`\nPAYLOAD BYTES`);
+  log(
     padr("component", w0) + ns.map((n) => pad(`n=${n}`, cw)).join("") + "   exponent  curve",
   );
   for (const key of Object.keys(PAYLOAD_LABELS)) {
-    const pts = runs.map((r) => ({ n: r.n, y: r.payload[key] }));
-    const fit = fitExponent(pts);
-    console.log(
+    const pts = runs.map((r) => ({ n: r.n, y: r.payload?.[key] }));
+    payload[key] = fitExponent(pts);
+    const { fit } = payload[key];
+    log(
       padr(PAYLOAD_LABELS[key], w0) +
-        pts.map((p) => pad(kb(p.y), cw)).join("") +
+        pts.map((p) => pad(Number.isFinite(p.y) ? kb(p.y) : "—", cw)).join("") +
         pad(fit ? fit.k.toFixed(2) : "—", 11) +
         "  " +
-        nameCurve(fit),
+        nameCurve(fit) + describeCoverage(payload[key]),
     );
   }
 
-  const worst = Object.entries(fits)
-    .filter(([, f]) => f && f.k >= 1.18 && f.r2 >= 0.85)
-    .sort((a, b) => b[1].k - a[1].k);
-  console.log(`\nSUPER-LINEAR STAGES (exponent >= 1.18, R² >= 0.85)`);
-  if (!worst.length) console.log("  none — every stage fits at or below linear");
-  for (const [key, f] of worst) {
-    console.log(`  ${padr(STAGE_LABELS[key][0], w0)} n^${f.k.toFixed(2)}  (R²=${f.r2.toFixed(3)})`);
+  const keys = Object.keys(cpu);
+  const insufficient = keys.filter((k) => !cpu[k].fit);
+  const noisy = keys.filter((k) => cpu[k].fit && cpu[k].fit.r2 < 0.85);
+  const superlinear = keys
+    .filter((k) => cpu[k].fit && cpu[k].fit.k >= 1.18 && cpu[k].fit.r2 >= 0.85)
+    .sort((a, b) => cpu[b].fit.k - cpu[a].fit.k);
+  log(`\nSUPER-LINEAR CPU STAGES (exponent >= 1.18, R² >= 0.85)`);
+  if (insufficient.length) log(`  insufficient data for ${insufficient.length}/${keys.length} CPU stages: ${insufficient.join(", ")}`);
+  if (noisy.length) log(`  inconclusive fits (R² < 0.85): ${noisy.join(", ")}`);
+  if (!superlinear.length && !insufficient.length && !noisy.length) {
+    log("  no CPU stage crossed both thresholds");
   }
-  console.log();
+  for (const key of superlinear) {
+    const f = cpu[key].fit;
+    log(`  ${padr(STAGE_LABELS[key][0], w0)} n^${f.k.toFixed(2)}  (R²=${f.r2.toFixed(3)})`);
+  }
+  log();
+  return { cpu, perUnit, payload, insufficient, noisy, superlinear };
 }
 
 // -------------------------------------------------------------- gzip levels
@@ -898,6 +943,7 @@ function reportLevels(sweeps) {
 const USAGE = [
   "node tools/scaling.mjs [--n 1,10,50,100,500] [--reps 7] [--json out.json]",
   "node tools/scaling.mjs --gzip-levels [--n 10,25,50,100] [--levels 1,..,9] [--reps 7] [--json out.json]",
+  "Exit 2 if a CPU stage has insufficient data. Exit 0 means the sweep ran. Check the stage verdicts.",
 ].join("\n");
 
 function parseArgs(argv) {
@@ -910,13 +956,16 @@ function parseArgs(argv) {
   };
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
-    if (a === "--n")
-      out.ns = argv[++i]
-        .split(",")
-        .map((s) => Number(s.trim()))
-        .filter((x) => x > 0);
-    else if (a === "--reps") out.reps = Math.max(3, Number(argv[++i]) || 7);
-    else if (a === "--json") out.json = argv[++i];
+    if (a === "--n") {
+      out.ns = (argv[++i] ?? "").split(",").map((s) => Number(s.trim()));
+      if (out.ns.some((n) => !Number.isSafeInteger(n) || n < 1)) {
+        throw new Error("--n requires comma-separated positive integer fleet sizes");
+      }
+    } else if (a === "--reps") {
+      const reps = Number(argv[++i]);
+      if (!Number.isSafeInteger(reps) || reps < 1) throw new Error("--reps requires a positive integer");
+      out.reps = Math.max(3, reps);
+    } else if (a === "--json") out.json = argv[++i];
     else if (a === "--gzip-levels") out.gzipLevels = true;
     else if (a === "--levels") {
       out.levels = argv[++i]
@@ -1003,11 +1052,12 @@ if (RUN_DIRECTLY) {
     runs.push(await runOne(n, args.reps, browser));
     process.stderr.write(` ${((performance.now() - t0) / 1000).toFixed(1)}s\n`);
   }
-  report(runs);
+  const analysis = reportScaling(runs);
+  if (analysis.insufficient.length) process.exitCode = 2;
   if (args.json) {
     await writeFile(
       args.json,
-      JSON.stringify({ generated_at: new Date().toISOString(), runs }, null, 2),
+      JSON.stringify({ generated_at: new Date().toISOString(), reps: args.reps, runs, analysis }, null, 2),
     );
     console.log(`wrote ${args.json}`);
   }

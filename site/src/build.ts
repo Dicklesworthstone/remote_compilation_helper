@@ -17,7 +17,7 @@ const { origin, shell } = await import("./layout");
 const root = resolve(import.meta.dir, "..");
 const out = join(root, "out");
 // Pagefind leaves content-addressed shards from earlier runs in its output directory.
-rmSync(out, { recursive: true, force: true });
+if (existsSync(out)) rmSync(out, { recursive: true, force: true });
 
 function emit(path: string, data: string | Uint8Array) {
   const dest = join(out, path);
@@ -36,9 +36,9 @@ for (const [font, pkg, file] of [
   ["inter-latin", "inter", "inter-latin-opsz-normal"],
   ["mono-latin", "jetbrains-mono", "jetbrains-mono-latin-wght-normal"],
 ] as const) {
-  const dir = join(root, "node_modules/@fontsource-variable", pkg);
-  fonts.set(`/fonts/${font}.woff2`, readFileSync(join(dir, "files", `${file}.woff2`)));
-  licenses.set(`/fonts/${pkg}-license.txt`, readFileSync(join(dir, "LICENSE")));
+  const asset = (path: string) => new URL(import.meta.resolve(`@fontsource-variable/${pkg}/${path}`));
+  fonts.set(`/fonts/${font}.woff2`, readFileSync(asset(`files/${file}.woff2`)));
+  licenses.set(`/fonts/${pkg}-license.txt`, readFileSync(asset("LICENSE")));
 }
 /** Every font address in a stylesheet or page, with its content hash. */
 function versionFonts(text: string) {
@@ -158,8 +158,9 @@ emit("404.html", render({ path: "/404/", share: share("home"), title: "Page not 
 if (unshot.size) console.warn(`build: ${unshot.size} share card${unshot.size === 1 ? "" : "s"} not photographed yet (${[...unshot].join(", ")}); run \`bun run stills cards\`, then \`bun run build\``);
 
 /* ---------- Files ---------- */
-cpSync(join(root, "static"), out, { recursive: true });
-for (const file of readdirSync(join(root, "static"))) if (file.endsWith(".css")) emit(file, served(`/${file}`));
+const staticDir = join(root, "static");
+cpSync(staticDir, out, { recursive: true, filter: (src) => dirname(src) !== staticDir || !src.endsWith(".css") });
+for (const file of readdirSync(staticDir)) if (file.endsWith(".css")) emit(file, served(`/${file}`));
 // stills.ts's record of what each card showed (media/share/cards.json) is for check.ts, not the site.
 if (existsSync(join(root, "media"))) cpSync(join(root, "media"), join(out, "media"), { recursive: true, filter: (src) => !src.endsWith(".json") });
 for (const [path, bytes] of [...fonts, ...licenses]) emit(path, bytes);

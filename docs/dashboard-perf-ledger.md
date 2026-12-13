@@ -121,18 +121,34 @@ Measured on Linux x86_64, Node v26.15.0, Vite 7.3.6, after landing gzip-before-e
 
 ## Pure-stage scaling sweep (`node tools/scaling.mjs --n 1,10,50`)
 
+**Correction for bd-eh0nw.17.** The original sweep labeled these measurements linear and reported no super-linear stages. Those conclusions are withdrawn. The fit excludes the startup point at one dispatcher and requires at least three distinct remaining sizes. The two remaining sizes could establish no exponent. The observed costs and byte counts are preserved below.
+
 | Metric / Stage | n=1 (2w) | n=10 (16w) | n=50 (80w) | Verdict |
 |---|---|---|---|---|
-| Plaintext JSON | 21.0 KB | 53.8 KB | 213.0 KB | linear |
-| Gzip -9 payload | 2.4 KB | 7.3 KB (7.4×) | 30.5 KB (7.0×) | linear |
-| Encrypted envelope on disk | 3.5 KB | 10.0 KB | 41.0 KB | linear |
-| LLM view (TOON) | 2.0 KB | 7.6 KB | 24.6 KB | linear |
-| `internSnapshotStrings` CPU | 0.082 ms | 0.203 ms | 0.948 ms | linear |
-| `gzip -9` CPU | 0.202 ms | 0.731 ms | 6.440 ms | linear |
-| `AES-GCM encrypt` CPU | 0.169 ms | 0.071 ms | 0.263 ms | linear |
-| `gunzip` inflate CPU | 0.074 ms | 0.118 ms | 0.701 ms | linear |
-| `rehydrateStrings` CPU | 0.108 ms | 0.333 ms | 2.760 ms | linear |
-| `classifyAll` CPU | 0.012 ms | 0.036 ms | 0.873 ms | linear |
-| `encodeView toon` CPU | 0.517 ms | 1.755 ms | 2.626 ms | linear |
+| Plaintext JSON | 21.0 KB | 53.8 KB | 213.0 KB | insufficient data |
+| Gzip -9 payload | 2.4 KB | 7.3 KB (7.4×) | 30.5 KB (7.0×) | insufficient data |
+| Encrypted envelope on disk | 3.5 KB | 10.0 KB | 41.0 KB | insufficient data |
+| LLM view (TOON) | 2.0 KB | 7.6 KB | 24.6 KB | insufficient data |
+| `internSnapshotStrings` CPU | 0.082 ms | 0.203 ms | 0.948 ms | insufficient data |
+| `gzip -9` CPU | 0.202 ms | 0.731 ms | 6.440 ms | insufficient data |
+| `AES-GCM encrypt` CPU | 0.169 ms | 0.071 ms | 0.263 ms | insufficient data |
+| `gunzip` inflate CPU | 0.074 ms | 0.118 ms | 0.701 ms | insufficient data |
+| `rehydrateStrings` CPU | 0.108 ms | 0.333 ms | 2.760 ms | insufficient data |
+| `classifyAll` CPU | 0.012 ms | 0.036 ms | 0.873 ms | insufficient data |
+| `encodeView toon` CPU | 0.517 ms | 1.755 ms | 2.626 ms | insufficient data |
 
-**Super-linear stages (`exponent >= 1.18, R² >= 0.85`):** none observed up to `n=50` (80 workers / 3,200 observations). PBKDF2 (`~82 ms` uncached) remains the intentional dominant CPU cost; all collector/deflate/intern/inflate/classify stages stay under `7 ms` even at 5× today's fleet size.
+### Follow-up on December 12, 2026
+
+The original command now reports insufficient data for all 15 CPU stages and exits 2. The longer synthetic sweep used Linux x86_64, AMD EPYC-Genoa, Node v26.15.0 and `node tools/scaling.mjs --n 1,5,10,25,50,100,100,50,25,10,5 --reps 7 --json ladder.json` from `dashboard/` with the bd-eh0nw.15 and .17 edits on `fc6b7795`. Each size contributed its median across the two orders after exclusions. Five CPU stages crossed both original thresholds (exponent ≥1.18 and R² ≥0.85). The last two columns give median CPU time ± median absolute deviation in milliseconds for the two visits to 100 dispatchers.
+
+| CPU stage | Exponent | R² | First visit | Second visit |
+|---|---|---|---|---|
+| mergeWorkers | 1.74 | 0.988 | 4.528 ± 0.408 | 3.819 ± 0.100 |
+| projectDispatchers | 1.46 | 0.923 | 0.442 ± 0.070 | 1.007 ± 0.726 |
+| classifyDispatcher across the fleet | 1.45 | 0.981 | 2.840 ± 1.027 | 0.576 ± 0.162 |
+| gzip -9 | 1.40 | 1.000 | 18.432 ± 0.169 | 18.321 ± 0.147 |
+| buildLlmView full | 1.36 | 0.998 | 7.276 ± 1.200 | 8.758 ± 3.175 |
+
+At 100 dispatchers and 160 workers the 12,800 observations produced 469,526 bytes of plaintext, 71,487 compressed bytes, 95,620 bytes in the envelope and 34,150 bytes of TOON. Four computeTotals samples and one projectDispatchers sample fell below the CPU floor. AES-GCM was inconclusive (R² 0.729). Per-byte fits for stringify, AES-GCM, gunzip and parse had insufficient data.
+
+These are observations of synthetic stage costs on a shared host. For example, the input to mergeWorkers grows with both workers and dispatchers. A high fleet exponent alone cannot establish inefficient processing per observation. There was no paired incumbent in this run. Any speedup claim requires the live incumbent and an A/A control in the same invocation.

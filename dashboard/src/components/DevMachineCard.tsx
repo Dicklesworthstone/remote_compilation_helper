@@ -1,5 +1,5 @@
 import { fmtDuration, fmtUptime } from "../derive";
-import { isHookDead, isStalledBuild } from "../problems";
+import { activeCounts } from "../problems";
 import type { DispatcherView } from "../types";
 
 interface Props {
@@ -14,6 +14,7 @@ interface Props {
  */
 export function DevMachineCard({ d, onOpen }: Props) {
   const s = d.build_stats;
+  const active = activeCounts(d);
   const remotePct = d.remotePct;
   // The bar shows the share over the MEASURED window — recent builds when the
   // machine has any, the lifetime counters otherwise. The R/L label must
@@ -113,7 +114,7 @@ export function DevMachineCard({ d, onOpen }: Props) {
         d.shim?.on_path === false ||
         (d.shim?.local_builds_running ?? 0) > 0 ||
         (d.doctor?.failed ?? 0) > 0 ||
-        d.active_records.some((b) => isHookDead(b) || isStalledBuild(b))) && (
+        active.hook_dead > 0 || active.stalled > 0 || (d.reachable && !active.complete)) && (
         <div className="card-flags">
           {d.hook?.claude_code === false && <span className="pill critical">hook missing</span>}
           {d.shim?.installed === false && <span className="pill warn">shim missing</span>}
@@ -129,11 +130,14 @@ export function DevMachineCard({ d, onOpen }: Props) {
           {(d.doctor?.failed ?? 0) > 0 && (
             <span className="pill critical">doctor: {d.doctor!.failed} failed</span>
           )}
-          {d.active_records.some(isHookDead) && (
-            <span className="pill critical">build hook dead</span>
+          {active.hook_dead > 0 && (
+            <span className="pill critical">{active.hook_dead} with dead hooks</span>
           )}
-          {d.active_records.some(isStalledBuild) && (
-            <span className="pill warn">build stalled</span>
+          {active.stalled > 0 && (
+            <span className="pill warn">{active.stalled} stalled</span>
+          )}
+          {d.reachable && !active.complete && (
+            <span className="pill warn">partial build data</span>
           )}
         </div>
       )}

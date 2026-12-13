@@ -12,11 +12,9 @@
  * Usage: npm run test:llm
  */
 
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { build } from "esbuild";
+import { dispatcherFromProbe } from "../tools/snapshot.mjs";
+import { reportScaling } from "../tools/scaling.mjs";
 import { buildProblems, PROBLEM_KINDS } from "../src/problems.js";
 import {
   buildLlmView,
@@ -32,17 +30,15 @@ import {
   UnknownTarget,
 } from "../tools/llm-view.mjs";
 
-const dir = await mkdtemp(join(tmpdir(), "rch-parity-"));
-const outfile = join(dir, "derive.mjs");
-await build({
+const bundle = await build({
   entryPoints: ["src/derive.ts"],
-  outfile,
+  write: false,
   bundle: true,
   format: "esm",
   platform: "neutral",
   logLevel: "silent",
 });
-const derive = await import(pathToFileURL(outfile).href);
+const derive = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].contents).toString("base64")}`);
 
 let fails = 0;
 const chk = (name, ok, note = "") => {
@@ -1528,6 +1524,144 @@ chk(
   chk("help lists every problem kind", help.kinds.length === Object.keys(PROBLEM_KINDS).length);
 }
 
-await rm(dir, { recursive: true, force: true });
+// Exercise the real collector -> compact wire -> browser/API boundary. The
+// hook that disappeared at position 41 used to turn the verdict healthy.
+{
+  const fleet = [w({ id: "w1" }), w({ id: "w2" })];
+  const snapshot = (rows, extra = {}) => {
+    const daemon = { daemon: d().daemon, workers: fleet, active_builds: rows, ...extra };
+    const sections = new Map(Array.from("scldhkm", (key) => {
+      const data = key === "s" ? { posture: "remote_ready", daemon } : {};
+      return [key, { rc: 0, text: key === "m" ? "# ok" : JSON.stringify({ success: true, data }) }];
+    }));
+    const dev = dispatcherFromProbe("dev", { sections, error: null });
+    return {
+      generated_at: new Date(SNAP_MS).toISOString(),
+      workers: fleet, dispatchers: [dev], totals: { active_builds: dev.active_builds },
+    };
+  };
+  const inspect = (snap, target) => buildLlmView(snap, {
+    view: target ? "diagnose" : "full", target, now: SNAP_MS,
+  });
+  const buildRow = (id, patch = {}) => ({
+    id_text: String(30071436022382747n + BigInt(id)),
+    project_id: "proj", worker_id: "w1", detector_hook_alive: true,
+    detector_heartbeat_stale: false, detector_progress_stale: false, ...patch,
+  });
+  for (const n of [0, 1, 39, 40, 41]) {
+    const rows = Array.from({ length: n }, (_, i) => buildRow(i));
+    const healthy = inspect(snapshot(rows));
+    chk(`healthy pool with ${n} builds retains accurate detail counts`,
+      healthy.problems_total === 0 && healthy.summary.active_builds === n &&
+      healthy.dev_detail[0].active_builds.length === Math.min(40, n) &&
+      healthy.dev_machines[0].active_omitted === Math.max(0, n - 40));
+    if (!n) continue;
+    rows[n - 1].detector_hook_alive = false;
+    const forward = inspect(snapshot(rows));
+    const reverse = inspect(snapshot([...rows].reverse()));
+    chk(`hook death at row ${n} survives permutation with exact ID and one problem`,
+      forward.summary.problems_critical === 1 && forward.problems_total === 1 &&
+      forward.problems[0].action === `rch cancel ${rows[n - 1].id_text}` &&
+      JSON.stringify(forward.problems) === JSON.stringify(reverse.problems));
+  }
+  const many = Array.from({ length: 4096 }, (_, i) => buildRow(i, {
+    detector_hook_alive: i >= 60,
+    detector_progress_stale: i >= 60 && i < 80,
+    detector_heartbeat_stale: true,
+    worker_id: i < 50 ? "w1" : "w2",
+    command: i === 4095 ? "omitted command" : "x".repeat(300),
+  }));
+  const snap = snapshot(many);
+  const large = inspect(snap);
+  const browser = buildProblems({
+    workers: derive.classifyAll(snap), devs: snap.dispatchers.map((x) => derive.classifyDispatcher(x)),
+  });
+  chk("all critical and stalled builds counted before truncating details and actions",
+    large.problems_total === 80 && large.summary.problems_critical === 60 &&
+    large.summary.problems_warn === 20 && large.problems_omitted === 40 &&
+    large.problems.length === 40 && large.next_actions.length === 40 &&
+    large.dev_detail[0].active_builds.every((b) => b.hook_dead && b.command.length === 120) &&
+    !JSON.stringify(snap).includes("omitted command") &&
+    JSON.stringify(large) === JSON.stringify(inspect(snapshot([...many].reverse()))));
+  chk("browser and machine agree on omissions, counts, identity and severity",
+    browser.problems_total === 80 && browser.problems_critical === 60 && browser.problems_omitted === 40 &&
+    JSON.stringify(browser.problems) === JSON.stringify(large.problems) &&
+    JSON.stringify(browser.next_actions) === JSON.stringify(large.next_actions));
+  const w2 = inspect(snap, "worker:w2");
+  chk("a worker with no retained details still shows all its dead and stalled builds",
+    w2.builds_running_here_total === 4046 && w2.builds_running_here_complete &&
+    w2.builds_running_here_omitted === 4046 && w2.builds_running_here.length === 0 &&
+    w2.summary.problems_critical === 10 && w2.summary.problems_warn === 20 &&
+    w2.problems_omitted === 30 && w2.next_actions.length === 0);
+  const partial = snapshot([buildRow(1)], { active_builds_truncated: true, active_builds_total: 12 });
+  const legacy = snapshot([buildRow(1)]);
+  delete legacy.dispatchers[0].active_summary;
+  legacy.dispatchers[0].active_builds = 12;
+  for (const [source, incomplete] of [
+    ["truncated", partial],
+    ["legacy", legacy],
+    ["malformed", snapshot([null, buildRow(1)])],
+    ["missing detectors", snapshot([{ id: 2, worker_id: "w2" }])],
+    ["missing list", snapshot(undefined)],
+  ]) {
+    const result = inspect(incomplete);
+    chk(`incomplete active source (${source}) does not certify a healthy fleet`,
+      result.verdict !== "fleet healthy" && !result.dev_machines[0].active_complete &&
+      result.problems.some((p) => p.kind === "dev.active_incomplete"));
+  }
+  const unknown = snapshot([buildRow(1, { worker_id: null, detector_hook_alive: false })]);
+  chk("unknown worker keeps the alert on the owner and leaves worker coverage unknown",
+    inspect(unknown).summary.problems_critical === 1 &&
+    inspect(unknown).dev_machines[0].active_unattributed === 1 &&
+    !inspect(unknown, "w1").builds_running_here_complete &&
+    inspect(unknown, "w1").problems.some((p) => p.kind === "dev.active_incomplete"));
+}
+// Exact input curves test the reporting decision independently of machine
+// noise. They are numerical controls, never fleet performance evidence.
+{
+  const stages = [
+    "merge", "totals", "project", "intern", "stringify", "gzip", "aes_gcm", "gunzip",
+    "rehydrate", "parse", "classifyAll", "classifyDispatchers", "llm_summary", "llm_full", "toon",
+  ];
+  const point = (n) => ({
+    n, workers: n, observations: n, payload: { plaintext: 100 * n },
+    stages: Object.fromEntries(stages.map((key) => [key, { cpuMs: n, wallMs: n, cpuMad: 0 }])),
+  });
+  const inspect = (runs) => {
+    const lines = [];
+    const analysis = reportScaling(runs, (line) => lines.push(line));
+    return { ...analysis, text: lines.join("\n") };
+  };
+  const short = inspect([1, 10, 50].map(point));
+  chk("the published ladder excludes startup and cannot claim linear scaling",
+    short.insufficient.length === stages.length &&
+    short.cpu.merge.fit === null && short.cpu.merge.excluded[0].reason === "startup" &&
+    short.perUnit.merge.fit === null && short.payload.plaintext.fit === null &&
+    short.text.includes("insufficient data for 15/15 CPU stages") &&
+    !/every stage fits|linear in its input|no CPU stage crossed/.test(short.text));
+  const repeated = inspect([10, 10, 50, 50].map(point));
+  chk("repeating two sizes does not create four independent sizes",
+    repeated.cpu.gzip.fit === null && repeated.cpu.gzip.repeats === 2);
+  const complete = [1, 4, 16, 64].map(point);
+  const linear = inspect(complete);
+  chk("exact linear costs and constant per-unit costs fit with adequate coverage",
+    linear.insufficient.length === 0 && linear.superlinear.length === 0 &&
+    Math.abs(linear.cpu.merge.fit.k - 1) < 1e-10 && linear.cpu.merge.fit.r2 === 1 &&
+    Math.abs(linear.perUnit.merge.fit.k) < 1e-10 &&
+    Math.abs(linear.payload.plaintext.fit.k - 1) < 1e-10);
+  for (const run of complete) run.stages.gzip.cpuMs = run.n ** 2;
+  complete[2].stages.toon = undefined;
+  complete[2].stages.project.cpuMs = Infinity;
+  complete[2].stages.totals.cpuMs = NaN;
+  complete[2].stages.parse.cpuMs = 0.005;
+  complete[2].stages.intern.cpuMs = 150;
+  const partial = inspect([...complete, point(Infinity), point(-5), point(4.5)]);
+  chk("missing, nonfinite and sub-floor stages stay separate from a real quadratic signal",
+    partial.superlinear.join() === "gzip" && Math.abs(partial.cpu.gzip.fit.k - 2) < 1e-10 &&
+    partial.cpu.gzip.sizes.join() === "4,16,64" && partial.noisy.includes("intern") &&
+    partial.insufficient.sort().join() === "parse,project,toon,totals" &&
+    partial.perUnit.toon.fit === null && partial.cpu.parse.excluded[1].reason === "below floor" &&
+    !partial.text.includes("no CPU stage crossed"));
+}
 console.log(fails === 0 ? "\nALL PARITY CHECKS PASSED" : `\n${fails} PARITY CHECK(S) FAILED`);
 process.exit(fails ? 1 : 0);

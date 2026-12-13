@@ -193,7 +193,7 @@ function hook(first: string, ask: D.Ask) {
   // Each preset sits under what the real classifier does with it; the build stops if one changes sides.
   for (const [g, cmds] of PRESETS)
     for (const c of cmds) {
-      const sent = rewrite(c, ask(c).hook, F.confidenceThreshold) !== null;
+      const sent = typeof rewrite(c, ask(c).hook, F.confidenceThreshold) === "string";
       if (sent !== (g === "Builds")) throw new Error(`chapters: the classifier preset "${c}" ${sent ? "now goes to a worker" : "now stays local"}; move it out of "${g}"`);
     }
   const presets = PRESETS.map(
@@ -218,7 +218,7 @@ function hook(first: string, ask: D.Ask) {
         todo: "Type a command an agent might run, or pick one.",
         kinds: ["rch", "live"],
         className: "classifier",
-        note: `Runs \`classify_command\` from [rch-common/src/patterns.rs](${blob("rch-common/src/patterns.rs")}) (commit ${F.engine.commit.slice(0, 8)}, ${F.engine.date}), compiled to WebAssembly. Nothing you type leaves the page. After this check the hook applies your config, such as \`force_local\` and the execution allowlist.`,
+        note: `Runs \`classify_command\` from [rch-common/src/patterns.rs](${blob("rch-common/src/patterns.rs")}) (commit ${F.engine.commit.slice(0, 8)}, ${F.engine.date}), compiled to WebAssembly. Nothing you type leaves the page. This preview uses the defaults. Your installed hook also checks local policy, the execution allowlist and any configured job rules. A rewrite asks \`rch exec\` to find a worker. Actual placement depends on your fleet.`,
         body: `<div class="cls"><label class="prompt-in"><span aria-hidden="true">$</span><span class="sr">Command</span><input type="text" value="${escape(FIRST_COMMAND)}" spellcheck="false" autocomplete="off" autocapitalize="off" disabled></label><div class="cls-out" data-out>${first}</div><div class="cls-presets" data-needs-js>${presets}<a class="cls-to" href="#fig-exchange" data-to-exchange>See the exact reply rch sends Claude Code${icon("down")}</a></div><p class="sr" role="status" data-status></p></div>${strip}`,
       }),
     ) +
@@ -233,7 +233,7 @@ function hook(first: string, ask: D.Ask) {
         kinds: ["rch", "live"],
         className: "exchange",
         body: D.exchange(),
-        note: `Runs \`HookInput\`, \`HookOutput\` and \`to_hook_json\` from [rch-common/src/protocol.rs](${blob("rch-common/src/protocol.rs")}) on the real classifier’s verdict, with RCH’s default settings, compiled to WebAssembly (commit ${F.enginePackages.hook.commit.slice(0, 8)}, ${F.enginePackages.hook.date}). The steps between them follow \`process_hook\` in rch/src/hook.rs, and this site’s build stops if those lines change. rch reads \`tool_name\` and \`tool_input.command\`; the event is shortened to the fields that matter here.`,
+        note: `Runs \`HookInput\`, \`HookOutput\` and \`to_hook_json\` from [rch-common/src/protocol.rs](${blob("rch-common/src/protocol.rs")}) on the classifier’s verdict. The preview follows [the shared hook decision](${blob("rch-common/src/hook_decision.rs")}) with Unix defaults and no custom job rules (commit ${F.enginePackages.hook.commit.slice(0, 8)}, ${F.enginePackages.hook.date}). The build checks both hook entry points for changes. Commands naming \`RCH_REQUIRE_REMOTE\` need the installed hook to determine whether a local step is allowed.`,
       }),
     }) +
     chapterClose

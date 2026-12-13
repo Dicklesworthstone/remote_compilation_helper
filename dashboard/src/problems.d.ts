@@ -68,10 +68,28 @@ export function isStalledBuild(
     | undefined,
 ): boolean;
 
+export function activeCounts(d: ProblemDev, worker?: string): {
+  observed: number;
+  hook_dead: number;
+  stalled: number;
+  complete: boolean;
+  unattributed: number;
+  hidden_dead: number;
+  hidden_stalled: number;
+};
+
 export function buildProblems(input: {
   workers: readonly ProblemWorker[];
   devs: readonly ProblemDev[];
   snapshotValid?: boolean;
   ageSeconds?: number;
   staleAfter?: number;
-}): { problems: Problem[]; next_actions: NextAction[]; fleet_version: FleetVersion };
+  target?: { type: "worker" | "dev_machine" | "both"; id: string; worker_id?: string } | null;
+}): {
+  problems: Problem[];
+  next_actions: NextAction[];
+  fleet_version: FleetVersion;
+  problems_total: number;
+  problems_critical: number;
+  problems_omitted: number;
+};

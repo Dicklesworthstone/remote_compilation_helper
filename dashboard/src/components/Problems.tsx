@@ -4,6 +4,8 @@ import type { NextAction, Problem } from "../problems";
 
 interface Props {
   problems: Problem[];
+  total: number;
+  critical: number;
   nextActions: NextAction[];
   /** When the snapshot was taken — `since` ages are judged against it, never the reader's clock. */
   snapshotMs: number;
@@ -44,6 +46,8 @@ function CopyButton({ text }: { text: string }) {
  */
 export function Problems({
   problems,
+  total,
+  critical,
   nextActions,
   snapshotMs,
   devIds,
@@ -51,8 +55,6 @@ export function Problems({
   onOpenDev,
   onOpenWorker,
 }: Props) {
-  const critical = problems.filter((p) => p.severity === "critical").length;
-
   const targetLink = (target: string) => {
     // Build targets are "<dev>:<build id>"; link the machine half.
     const base = target.includes(":") ? target.slice(0, target.indexOf(":")) : target;
@@ -78,12 +80,12 @@ export function Problems({
       <div className="section-head">
         <h2>Problems</h2>
         <span
-          className={`count-pill ${critical > 0 ? "crit" : problems.length > 0 ? "warn" : "ok"}`}
+          className={`count-pill ${critical > 0 ? "crit" : total > 0 ? "warn" : "ok"}`}
         >
           {critical > 0
-            ? `${critical} critical · ${problems.length - critical} warn`
-            : problems.length > 0
-              ? `${problems.length} warn`
+            ? `${critical} critical · ${total - critical} warn`
+            : total > 0
+              ? `${total} warn`
               : "none"}
         </span>
         <span className="spacer" />
@@ -92,7 +94,10 @@ export function Problems({
         </span>
       </div>
 
-      {problems.length === 0 ? (
+      {total > problems.length && (
+        <p>Showing {problems.length} of {total} problems. Run <code>rch queue --json</code> on the dispatchers for the full active build lists.</p>
+      )}
+      {total === 0 ? (
         <div className="empty ok">
           No problems. Every reachable dev machine is offloading and every worker is admissible.
         </div>

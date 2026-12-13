@@ -14,25 +14,24 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$here/../.."
 toolchain="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$repo/rust-toolchain.toml")"
-target="$here/target"
 dist="$here/pkg"
-rustup target list --installed --toolchain "$toolchain" | grep -qx wasm32-unknown-unknown ||
-  rustup target add wasm32-unknown-unknown --toolchain "$toolchain"
-# engine/build.rs sets `unix` for the classifier and hook packages alone, so the classifier's two `cfg!(unix)` Go
-# checks answer as the hook on a macOS or Linux dispatcher does. rustc denies setting a built-in cfg by default.
-export RUSTFLAGS="${RUSTFLAGS:-} -A explicit_builtin_cfgs_in_flags"
+if ! command -v rch >/dev/null 2>&1; then
+  rustup target list --installed --toolchain "$toolchain" | grep -qx wasm32-unknown-unknown ||
+    rustup target add wasm32-unknown-unknown --toolchain "$toolchain"
+fi
 mkdir -p "$dist"
 
-# The RCH sources each package compiles, for the provenance line the page shows (site/src/facts.ts checks it against
-# git on every site build, and stops when these sources have moved on).
+# The RCH sources each package compiles or models, for the provenance line the page shows (site/src/facts.ts
+# checks it against git on every site build, and stops when these sources have moved on).
 sources() {
   case "$1" in
     classifier) echo rch-common/src/patterns.rs rch-common/src/ssh_utils.rs rch-common/src/cargo_args.rs \
       rch-common/src/config/env.rs rch-common/src/config/source.rs ;;
-    # Not rch/src/hook.rs: the `hook` export follows a few of its functions but doesn't compile it, and site/src/facts.ts
-    # guards those functions by their digest (HOOK_PATH_DIGEST), so the rest of hook.rs can change freely.
+    # The browser models the shared policy with default configuration. HOOK_PATH_DIGEST also checks
+    # each frontend's wiring to it, independently of unrelated changes elsewhere in the CLI.
     hook) echo rch-common/src/patterns.rs rch-common/src/ssh_utils.rs rch-common/src/cargo_args.rs \
-      rch-common/src/config/env.rs rch-common/src/config/source.rs rch-common/src/protocol.rs ;;
+      rch-common/src/config/env.rs rch-common/src/config/source.rs rch-common/src/protocol.rs \
+      rch-common/src/hook_decision.rs ;;
     catalog) echo rch-common/src/errors rch-common/src/incident.rs rch-common/src/schema_versions.rs \
       rch-common/src/redaction.rs rch-common/src/util.rs ;;
     rabs) echo rabs-key rabs-protocol rabs-cas/src/digest_set.rs ;;
@@ -65,8 +64,6 @@ engine_code() (
   # shellcheck disable=SC2046
   sha256 $(echo "$files" | LC_ALL=C sort) | sha256 | cut -d' ' -f1
 )
-code="$(engine_code)"
-
 if ! command -v wasm-opt >/dev/null 2>&1; then
   echo "engine/build.sh: wasm-opt not found; the packages are built without it, so they are larger (install binaryen)" >&2
 fi
@@ -74,20 +71,36 @@ fi
 for name in "${names[@]}"; do
   # shellcheck disable=SC2046
   dirty="$(git -C "$repo" status --porcelain -- $(sources "$name"))"
-  build=(cargo build --manifest-path "$here/Cargo.toml" --target-dir "$target" --release
+  # Every feature emits the same file name. Keep the results separate and run from the project
+  # root so RCH can admit the source and return the actual wasm artifact to this checkout.
+  target="$here/target/browser/$name"
+  build=(cargo build --manifest-path site/engine/Cargo.toml --release
     --target wasm32-unknown-unknown --no-default-features --features "$name")
-  if command -v rch >/dev/null 2>&1; then
-    # The wasm target is installed on this machine, not on the rch workers. rch builds a project
-    # outside its canonical root on the local lane, so the build runs from a neutral directory.
-    (cd "${TMPDIR:-/tmp}" && RUSTUP_TOOLCHAIN="$toolchain" rch exec -- "${build[@]}")
-  else
-    RUSTUP_TOOLCHAIN="$toolchain" "${build[@]}"
+  # engine/build.rs sets unix only on packages that model a Unix hook. Pass the corresponding
+  # compiler option through Cargo so a worker receives it too.
+  if [ "$name" = classifier ] || [ "$name" = hook ]; then
+    build+=(--config 'build.rustflags=["-A","explicit_builtin_cfgs_in_flags"]')
   fi
-  wasm-bindgen --target web --out-dir "$dist" --out-name "$name" \
+  if command -v rch >/dev/null 2>&1; then
+    overlay=(--overlay-path site/engine/src --overlay-path site/engine/Cargo.toml --overlay-path site/engine/build.rs)
+    if [ -f "$here/Cargo.lock" ]; then overlay+=(--overlay-path site/engine/Cargo.lock); fi
+    if [ -n "$dirty" ]; then
+      for path in $(sources "$name"); do overlay+=(--overlay-path "$path"); done
+    fi
+    (cd "$repo" && CARGO_TARGET_DIR="$target" rch exec --require-remote --base HEAD --clean-overlay "${overlay[@]}" -- "${build[@]}")
+  else
+    (cd "$repo" && CARGO_TARGET_DIR="$target" RUSTUP_TOOLCHAIN="$toolchain" "${build[@]}")
+  fi
+  # A first local Cargo invocation can create Cargo.lock, which is part of the engine digest.
+  code="$(engine_code)"
+  wasm-bindgen --target web --out-dir "$target/glue" --out-name "$name" \
     "$target/wasm32-unknown-unknown/release/rch_site_engine.wasm"
+  cp "$target/glue/$name.js" "$target/glue/$name.d.ts" "$target/glue/${name}_bg.wasm.d.ts" "$dist/"
   if command -v wasm-opt >/dev/null 2>&1; then
     wasm-opt -Oz --enable-bulk-memory --enable-sign-ext --enable-nontrapping-float-to-int \
-      --enable-mutable-globals "$dist/${name}_bg.wasm" -o "$dist/${name}_bg.wasm"
+      --enable-mutable-globals "$target/glue/${name}_bg.wasm" -o "$dist/${name}_bg.wasm"
+  else
+    cp "$target/glue/${name}_bg.wasm" "$dist/"
   fi
   # Which source the package was built from, for the page to say: "<commit>[+dirty] <date>", then the source paths,
   # then the engine code's digest. The classifier keeps its original file name.

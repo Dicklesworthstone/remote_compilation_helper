@@ -3,7 +3,9 @@
  * check the boundary and pin a few behaviors the page will state, cross-checked against what facts.ts reads.
  */
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DOCS } from "./docs";
 import * as F from "./facts";
 import type { Answer } from "./figures/classifier";
@@ -16,7 +18,7 @@ const hook = await import("../engine/pkg/hook.js");
 const rabs = await import("../engine/pkg/rabs.js");
 const storm = await import("../engine/pkg/storm.js");
 const EC = await import("./figures/catalog");
-const { rewrite } = await import("./figures/classifier");
+const { rewrite, render: renderClassification } = await import("./figures/classifier");
 const XH = await import("./figures/exchange");
 const { RULES, render: renderPlan } = await import("./figures/rabs-plan");
 const SR = await import("./figures/storm-run");
@@ -28,6 +30,28 @@ hook.initSync({ module: readFileSync(F.enginePackages.hook.wasm) });
 catalog.initSync({ module: readFileSync(F.enginePackages.catalog.wasm) });
 rabs.initSync({ module: readFileSync(F.enginePackages.rabs.wasm) });
 storm.initSync({ module: readFileSync(F.enginePackages.storm.wasm) });
+
+describe("hook source and browser provenance", () => {
+  const source = (path: string) => readFileSync(join(F.repoRoot, path), "utf8");
+  test.each(["rch/src/hook.rs", "rch-hook/src/main.rs"])("rejects a disconnected frontend in %s", (file) => {
+    expect(() => F.verifyHookPath((path) => path === file
+      ? source(path).replace("rch_common::hook_decision::process_hook_with_jobs_hint(", "unshared_decision(")
+      : source(path))).toThrow("both Unix hook frontends");
+  });
+  test("rejects a changed shared decision and an engine that predates its provenance", () => {
+    expect(() => F.verifyHookPath((path) => path.endsWith("/hook_decision.rs")
+      ? source(path).replace("classify_command(trimmed)", "classify_command(command)")
+      : source(path))).toThrow("shared hook decision");
+    const [, paths, code] = readFileSync(join(F.engine.dir, "hook.source.txt"), "utf8").split("\n");
+    const sources = paths!.split(" ");
+    expect(() => F.verifyEngineSource("hook", sources.filter((s) => !s.endsWith("/hook_decision.rs")), code!)).toThrow("hook.source.txt omits");
+    expect(() => F.verifyEngineSource("hook", sources, "0".repeat(64))).toThrow("hook engine is stale");
+  });
+  test("a real classifier binary cannot stand in for the hook package", () => {
+    const classifierOnly = new WebAssembly.Module(readFileSync(join(F.engine.dir, "classifier_bg.wasm")));
+    expect(() => F.verifyHookModule(classifierOnly)).toThrow("hook_bg.wasm does not export hook");
+  });
+});
 
 describe("hook: what Claude Code receives", () => {
   const event = (command: string, extra: object = {}) => JSON.stringify({ tool_name: "Bash", tool_input: { command, ...extra } });
@@ -57,12 +81,15 @@ describe("hook: what Claude Code receives", () => {
     expect(reply(event("cargo build | xargs echo")).stderr).toEqual(["[RCH] local (piped command)"]);
   });
   test("an inline RCH_REQUIRE_REMOTE is answered as outside the page, never as a local run", () => {
-    // rch refuses a local run of such a build (hook_local_fallback, RCH-E301) by a rule the engine can't compile.
+    // The installed hook checks each local segment. A supported rewrite may still proceed.
     for (const command of ["RCH_REQUIRE_REMOTE=1 cargo build | tail", "RCH_REQUIRE_REMOTE=1 cargo test", "cargo fmt && RCH_REQUIRE_REMOTE=1 cargo build"]) {
       const r = reply(event(command));
       expect(r).toMatchObject({ outcome: "unmodelled", stdout: "" });
       expect(XH.verdict(command, r, "")).toContain("Not modelled here");
       expect(XH.verdict(command, r, "")).not.toContain("Runs locally");
+      const answer = JSON.parse(classifier.classify(command)) as Answer;
+      expect(rewrite(command, answer.hook, F.confidenceThreshold)).toBeUndefined();
+      expect(renderClassification(command, answer, F.confidenceThreshold)).toContain("Strict policy needs the installed hook");
     }
   });
   test("the page's rewrite model agrees with the real reply", () => {
@@ -75,6 +102,50 @@ describe("hook: what Claude Code receives", () => {
   });
   test("the hook package classifies exactly as the classifier package", () => {
     for (const cmd of ["cargo test -p api", "cd x && cargo build", "bun test", "make -j8", "ls -la", "go test ./..."]) expect(hook.classify(cmd)).toBe(classifier.classify(cmd));
+  });
+
+  test.each(["rch", "rch-hook"])("%s agrees with the browser under defaults and shows where policy matters", (name) => {
+    const binary = Bun.which(name);
+    if (!binary) throw new Error(`The hook parity test needs ${name} on PATH`);
+    const root = mkdtempSync(join(tmpdir(), "rch-site-hook-"));
+    const installed = (input: string, expectedNotes?: string[]) => {
+      const result = Bun.spawnSync([binary], {
+        cwd: root,
+        env: {
+          HOME: root, RCH_CONFIG_DIR: root, XDG_CACHE_HOME: root, XDG_STATE_HOME: root, XDG_RUNTIME_DIR: root,
+          PATH: join(root, "no-executables"), RCH_VISIBILITY: "summary", RCH_HOOK_MODE: "1",
+        },
+        stdin: new TextEncoder().encode(input), stdout: "pipe", stderr: "pipe",
+      });
+      expect(result.exitCode, result.stderr.toString()).toBe(0);
+      if (expectedNotes) {
+        // The CLI also emits timing traces. Compare the user-facing summary lines the page renders.
+        const notes = result.stderr.toString().split(/\r?\n/).filter((line) => line.startsWith("[RCH]"));
+        expect(notes, result.stderr.toString()).toEqual(expectedNotes);
+      }
+      const stdout = result.stdout.toString();
+      return stdout ? JSON.parse(stdout) : null;
+    };
+    const job = "cargo mutants --workspace";
+    for (const command of ["git status", job, "cargo test", "cargo test 2>&1 | tail -40", 'bash -c "cargo check"', "cargo build | xargs echo", "  cargo fmt && cargo test  "]) {
+      const request = event(command, { timeout: 12345, run_in_background: false });
+      const demo = reply(request);
+      expect(installed(request, demo.stderr), command).toEqual(demo.stdout ? JSON.parse(demo.stdout) : null);
+    }
+    const supported = event("RCH_REQUIRE_REMOTE=1 cargo test");
+    expect(installed(supported).hookSpecificOutput).toMatchObject({
+      permissionDecision: "allow", updatedInput: { command: "rch exec -- RCH_REQUIRE_REMOTE=1 cargo test" },
+    });
+    expect(reply(supported).outcome).toBe("unmodelled");
+    const strict = event("RCH_REQUIRE_REMOTE=1 cargo build | custom-consumer");
+    expect(installed(strict).hookSpecificOutput).toMatchObject({ permissionDecision: "deny", permissionDecisionReason: expect.stringContaining("RCH-E301") });
+    expect(reply(strict).outcome).toBe("unmodelled");
+    // A configured rule requires the user's permission. The browser has no local rule file.
+    writeFileSync(join(root, "config.toml"), '[jobs]\nintercept_enabled = true\n[[jobs.rules]]\nname = "mutants"\nargv_prefix = ["cargo", "mutants"]\nrequired_flags = ["--workspace"]\n', { flag: "wx" });
+    const delegated = installed(event(job)).hookSpecificOutput;
+    expect(delegated.permissionDecision).toBeUndefined();
+    expect(delegated.updatedInput.command).toBe(`rch exec --job -- ${job}`);
+    expect(reply(event(job)).outcome).toBe("allow");
   });
 });
 
@@ -282,7 +353,9 @@ describe("hook: what the hook chapter's exchange claims", () => {
   test.each(XH.PRESETS.map((p) => [p.id, p] as const))("preset: %s", (_, p) => {
     const r = XH.reply(p.command, p.extra, T);
     expect(XH.disagrees(p, r)).toBe("");
-    expect(XH.verdict(p.command, r, p.why)).toContain(p.expect.outcome === "allow" ? "Runs locally" : "Sent to a worker");
+    const verdict = p.expect.outcome === "allow" ? "Runs locally" : "Rewritten for rch exec";
+    expect(XH.verdict(p.command, r, p.why)).toContain(verdict);
+    expect(XH.said(r, p.command)).toContain(verdict);
     if (p.expect.outcome === "allow") {
       expect(r.stdout).toBe("");
       return;
@@ -360,16 +433,29 @@ describe("catalog: what the fail-open chapter's explorer claims", () => {
   const text = (html: string) => html.replace(/<[^>]+>/g, "").replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&quot;", '"').replaceAll("&amp;", "&");
   const count = (xs: string[]) => Object.fromEntries([...new Set(xs)].sort().map((x) => [x, xs.filter((y) => y === x).length]));
 
-  test("179 codes: 103 RCH-E, 58 RCH-R and 18 RCH-I, as the legend and the search box say", () => {
-    expect(all.length).toBe(179);
-    expect(count(all.map((c) => c.namespace))).toEqual({ error: 103, incident: 18, reliability: 58 });
+  test("181 codes: 103 RCH-E, 60 RCH-R and 18 RCH-I, as the legend and the search box say", () => {
+    expect(all.length).toBe(181);
+    expect(count(all.map((c) => c.namespace))).toEqual({ error: 103, incident: 18, reliability: 60 });
     for (const c of all) expect(c.code.startsWith(`RCH-${EC.NS[c.namespace].letter}`)).toBe(true);
-    expect(new Set(all.map((c) => c.code)).size).toBe(179);
+    expect(new Set(all.map((c) => c.code)).size).toBe(181);
+  });
+  test("a root login and a partial scan have distinct explanations alongside the five existing mirror findings", () => {
+    expect(EC.catalog("mirror_ownership").map((c) => [c.code, c.name])).toEqual([
+      ["RCH-R700", "WorkerMirrorOwnershipHealthy"],
+      ["RCH-R701", "WorkerMirrorOwnershipDrift"],
+      ["RCH-R702", "WorkerMirrorOwnershipCheckUnavailable"],
+      ["RCH-R703", "WorkerMirrorOwnershipUnprobeable"],
+      ["RCH-R704", "MirrorOwnershipNoWorkers"],
+      ["RCH-R705", "WorkerMirrorOwnershipSkippedRootUser"],
+      ["RCH-R706", "WorkerMirrorOwnershipPartial"],
+    ]);
+    expect(EC.lookup("RCH-R705").human).toContain("root-owned mirror entries are expected");
+    expect(EC.lookup("RCH-R706").human).toContain("scan hit its entry/time ceiling");
   });
   test("24 categories, with these counts", () => {
     expect(EC.categoryNames()).toEqual([...new Set(all.map((c) => c.category))].sort());
     expect(count(all.map((c) => c.category))).toEqual({
-      admission: 2, build: 28, capability: 1, capacity: 2, config: 22, daemon: 1, disk_pressure: 8, fallback: 1, helper_compatibility: 3, internal: 10, mirror_ownership: 5, network: 10,
+      admission: 2, build: 28, capability: 1, capacity: 2, config: 22, daemon: 1, disk_pressure: 8, fallback: 1, helper_compatibility: 3, internal: 10, mirror_ownership: 7, network: 10,
       path_deps: 1, process_triage: 9, proof: 1, repo_convergence: 6, rollout_posture: 12, schema_compatibility: 2, self_test: 1, telemetry: 1, topology: 15, transfer: 17, worker: 19, worker_binary: 2,
     });
     for (const g of EC.categoryNames()) expect(EC.catalog(g)).toEqual(all.filter((c) => c.category === g));
@@ -401,7 +487,7 @@ describe("catalog: what the fail-open chapter's explorer claims", () => {
   test("the overview draws every code once, in namespace bands, after its category's chip", () => {
     const html = EC.overview(all, EC.FIRST);
     const cells = [...html.matchAll(/data-code="([^"]+)"/g)].map((m) => m[1]);
-    expect(cells.length).toBe(179);
+    expect(cells.length).toBe(181);
     expect(new Set(cells)).toEqual(new Set(all.map((c) => c.code)));
     const groups = EC.groups(all);
     expect(groups.map((g) => g.name)).toEqual([
@@ -411,7 +497,7 @@ describe("catalog: what the fail-open chapter's explorer claims", () => {
     ]);
     for (const g of groups) expect(html).toContain(`<b>${g.name}</b><span class="num">${g.codes.length}</span>`);
     expect([...html.matchAll(/aria-current="true"/g)].length).toBe(1);
-    expect(text(EC.legend(all))).toBe("RCH-Eerror103RCH-Rreliability58RCH-Iincident18no action needed21");
+    expect(text(EC.legend(all))).toBe("RCH-Eerror103RCH-Rreliability60RCH-Iincident18no action needed21");
   });
   test("the card shows the code's own words, its steps in order, and a guide only where this site has one", () => {
     const e104 = EC.lookup("RCH-E104").explanation!;

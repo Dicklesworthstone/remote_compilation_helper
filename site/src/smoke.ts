@@ -11,7 +11,7 @@ import { chromium, type Page } from "playwright-core";
 const base = new URL(process.argv[2] ?? "http://127.0.0.1:8787").origin;
 // SMOKE_CHROME_ARGS, a JSON array, passes flags through: for example a host-resolver rule, to test a deployment
 // before local DNS has caught up: '["--host-resolver-rules=MAP rch-tool.com 104.21.41.176"]'.
-const browser = await chromium.launch({ channel: "chrome", headless: true, args: JSON.parse(process.env.SMOKE_CHROME_ARGS ?? "[]") as string[] });
+const browser = await chromium.launch({ channel: process.env.SMOKE_CHROME_CHANNEL ?? "chrome", headless: true, args: JSON.parse(process.env.SMOKE_CHROME_ARGS ?? "[]") as string[] });
 const errors: string[] = [];
 const watch = (page: Page) => {
   page.on("pageerror", (e) => errors.push(`${page.url()}: ${e.message}`));
@@ -52,6 +52,9 @@ try {
   await input.fill("git status");
   await page.waitForTimeout(200);
   assert.match(await page.locator("#fig-classifier .verdict").innerText(), /Runs locally/);
+  await input.fill("RCH_REQUIRE_REMOTE=1 cargo build | custom-consumer");
+  await page.locator("#fig-classifier .verdict", { hasText: "Strict policy needs the installed hook" }).waitFor();
+  assert.equal(await page.locator("#fig-classifier .ran code").count(), 0, "strict commands cannot be shown as an unconditional local run");
   await page.locator('#fig-classifier [data-cmd="cd crates/api && cargo clippy -- -D warnings"]').click();
   assert.equal(await page.locator("#fig-classifier .ran code").innerText(), "cd crates/api && rch exec -- cargo clippy -- -D warnings");
   assert.match(await page.locator("#fig-classifier .timing").innerText(), /Decided in [\d.]+ µs/);
@@ -70,6 +73,9 @@ try {
   assert.match(await page.locator("#fig-exchange .xh-out").innerText(), /Nothing\./);
   await page.locator('#fig-exchange [data-preset="test"]').click();
   assert.match(await page.locator("#fig-exchange .xh-raw code").innerText(), /"command":"rch exec -- cargo test -p api".*"timeout":600000/);
+  assert.equal(await page.locator("#fig-exchange .xh-word").innerText(), "Rewritten for rch exec");
+  await page.locator('#fig-exchange [data-preset="tail"]').click();
+  assert.equal(await page.locator("#fig-exchange .xh-chip.ask").innerText(), "no permissionDecision");
 
   /* Selection: a cold cache hands the build to atlas; a full bolt is excluded. */
   await into(page, "#fig-selection");

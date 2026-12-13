@@ -2,7 +2,7 @@
  * The exchange with Claude Code: one PreToolUse event on rch's stdin, and the one line (or nothing) rch prints back,
  * from the `hook` export of engine/pkg/hook. That runs rch-common/src/protocol.rs (HookInput, HookOutput and
  * `to_hook_json`, which carries the agent's other tool fields through a rewrite) on the verdict of the real
- * classifier, with RCH's default configuration, following `run_hook` and `process_hook` in rch/src/hook.rs.
+ * classifier, following `process_hook_with_jobs_hint` in rch-common/src/hook_decision.rs with default configuration.
  *
  * Build time renders the first preset with the same functions; src/engine.test.ts pins what each preset shows.
  */
@@ -11,7 +11,7 @@ import init, { hook } from "../../engine/pkg/hook.js";
 export interface Reply {
   /** Exactly what `rch hook` prints: one JSON line, or "" to let the command run as typed. */
   stdout: string;
-  /** "unmodelled": the command sets RCH_REQUIRE_REMOTE inline, which rch decides by a rule the page doesn't run. */
+  /** "unmodelled": the command mentions RCH_REQUIRE_REMOTE and needs the installed policy check. */
   outcome: "allow" | "rewrite" | "rewrite-ask" | "unmodelled";
   stderr: string[];
   reason: string;
@@ -61,7 +61,7 @@ export const PRESETS: Preset[] = [
     label: "Build, then test",
     command: "cargo build && cargo test",
     extra: {},
-    why: "Each build in the chain gets its own rch exec, so both go to the fleet and the && between them stays your shell’s.",
+    why: "Each build in the chain gets its own rch exec. Your shell still decides whether to run the second command after &&.",
     expect: { outcome: "rewrite-ask", runs: "rch exec -- cargo build && rch exec -- cargo test", stderr: [] },
   },
   {
@@ -70,7 +70,7 @@ export const PRESETS: Preset[] = [
     label: "Format, then build",
     command: "cargo fmt && cargo build",
     extra: {},
-    why: "cargo fmt rewrites files in your checkout, so it stays here, and with `RCH_VISIBILITY=summary` rch says so on stderr. The build after it still goes to a worker.",
+    why: "cargo fmt rewrites files in your checkout, so it stays here, and with `RCH_VISIBILITY=summary` rch says so on stderr. The build after it still gets its own rch exec.",
     expect: { outcome: "rewrite-ask", runs: "cargo fmt && rch exec -- cargo build", stderr: ["[RCH] local (compound segment not offloadable: 'cargo fmt')"] },
   },
   {
@@ -79,7 +79,7 @@ export const PRESETS: Preset[] = [
     label: "Output into tail",
     command: "cargo test 2>&1 | tail -40",
     extra: {},
-    why: "Pagers such as tail, head, grep and tee only handle the output. The build goes to a worker and the pipe stays on your side.",
+    why: "Commands such as tail, head, grep and tee only handle the output. The hook delegates the build to rch exec and keeps the pipe on your side.",
     expect: { outcome: "rewrite-ask", runs: "rch exec -- cargo test 2>&1 | tail -40", stderr: [] },
   },
   {
@@ -144,16 +144,16 @@ export function ready() {
 }
 
 /* ---------- Where the rewrite inserted `rch exec -- ` ---------- */
-const TOKEN = "rch exec -- ";
+const EXEC_PREFIX = "rch exec -- ";
 /**
  * The rewritten command cut into [text, inserted] runs, found by removing `rch exec -- ` where the original has none.
  * The hook only ever inserts that token, so some set of its occurrences, removed, gives back the original.
  */
 export function insertions(before: string, after: string): [string, boolean][] {
   if (before === after) return [[after, false]];
-  const k = (after.length - before.length) / TOKEN.length;
+  const k = (after.length - before.length) / EXEC_PREFIX.length;
   const at: number[] = [];
-  for (let i = after.indexOf(TOKEN); i >= 0; i = after.indexOf(TOKEN, i + 1)) at.push(i);
+  for (let i = after.indexOf(EXEC_PREFIX); i >= 0; i = after.indexOf(EXEC_PREFIX, i + 1)) at.push(i);
   if (Number.isInteger(k) && k > 0 && at.length <= 12)
     for (let mask = 1; mask < 1 << at.length; mask++) {
       const picked = at.filter((_, i) => mask & (1 << i));
@@ -162,15 +162,15 @@ export function insertions(before: string, after: string): [string, boolean][] {
       let from = 0;
       for (const p of picked) {
         rest += after.slice(from, p);
-        from = p + TOKEN.length;
+        from = p + EXEC_PREFIX.length;
       }
       if (rest + after.slice(from) !== before) continue;
       const out: [string, boolean][] = [];
       from = 0;
       for (const p of picked) {
         if (p > from) out.push([after.slice(from, p), false]);
-        out.push([TOKEN, true]);
-        from = p + TOKEN.length;
+        out.push([EXEC_PREFIX, true]);
+        from = p + EXEC_PREFIX.length;
       }
       if (from < after.length) out.push([after.slice(from), false]);
       return out;
@@ -282,7 +282,7 @@ export function stdout(command: string, r: Reply) {
     const bytes = new TextEncoder().encode(`${r.stdout}\n`).length;
     body = `<pre class="xj"><code>${draw(ls)}</code></pre><div class="xh-raw"><p class="micro">The line as printed · ${bytes} bytes</p><pre tabindex="0"><code>${esc(r.stdout)}</code></pre></div>`;
   } else if (r.outcome === "unmodelled") {
-    body = `<div class="xh-empty"><p class="xh-nothing">Not shown.</p><p>${esc(`With ${"RCH_REQUIRE_REMOTE"} set in the command, rch answers by a rule this page doesn't run. Remove it to see the default answer.`)}</p></div>`;
+    body = `<div class="xh-empty"><p class="xh-nothing">Not shown.</p><p>The command mentions RCH_REQUIRE_REMOTE. The installed hook checks each local step and may refuse the command.</p></div>`;
   } else {
     body = `<div class="xh-empty"><p class="xh-nothing">Nothing.</p><p>An empty stdout lets the command run exactly as the agent typed it.</p></div>`;
   }
@@ -312,8 +312,8 @@ export function verdict(command: string, r: Reply, why: string) {
         .map(([t, ins]) => (ins ? `<ins>${esc(t)}</ins>` : shell(t)))
         .join("")}</code><span class="sr">after</span></p>`
     : `<p class="xh-same"><code>${shell(command) || "&nbsp;"}</code><span>${unmodelled ? "not shown" : "as typed"}</span></p>`;
-  return `<div class="xh-verdict ${sent ? "is-sent" : "is-local"}"><p class="xh-word">${sent ? "Sent to a worker" : unmodelled ? "Not modelled here" : "Runs locally"}</p><p class="xh-chips">${decision}${kind}<span class="xh-reason">${esc(r.reason)}</span></p>${why ? `<p class="xh-why">${inline(why)}</p>` : ""}</div>
-<div class="xh-runs"><p class="micro">Claude Code runs</p>${diff}</div>`;
+  return `<div class="xh-verdict ${sent ? "is-sent" : "is-local"}"><p class="xh-word">${sent ? "Rewritten for rch exec" : unmodelled ? "Not modelled here" : "Runs locally"}</p><p class="xh-chips">${decision}${kind}<span class="xh-reason">${esc(r.reason)}</span></p>${why ? `<p class="xh-why">${inline(why)}</p>` : ""}</div>
+<div class="xh-runs"><p class="micro">${unmodelled ? "Input command" : "With default settings"}</p>${diff}</div>`;
 }
 
 /** The timing line under the answer; the page is built with it at its widest numbers (diagrams.ts timeLine). */
@@ -328,7 +328,7 @@ export const said = (r: Reply, command: string) =>
     ? `Not modelled here: the command ${r.reason}.`
     : r.outcome === "allow"
       ? `Runs locally as typed: ${r.reason}.`
-      : `Sent to a worker${r.outcome === "rewrite-ask" ? ", your permission rules decide" : ", approved"}: ${runs(command, r)}.`;
+      : `Rewritten for rch exec${r.outcome === "rewrite-ask" ? ", your permission rules decide" : ", approved"}. ${runs(command, r)}.`;
 
 /* ---------- In the page ---------- */
 export default async function mount(root: HTMLElement) {
