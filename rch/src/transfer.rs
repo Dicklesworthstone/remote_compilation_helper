@@ -13786,6 +13786,7 @@ esac
             pipeline.durable_execution_command(pipeline.build_remote_command(&workload, None));
         let script = root.join("command.sh");
         std::fs::write(&script, program).unwrap();
+        let registry = PrivateDiskRegistry::new();
         let output = tokio::time::timeout(
             Duration::from_secs(15),
             Command::new("sh")
@@ -13794,6 +13795,10 @@ esac
                 .env("PATH", "/usr/bin:/bin")
                 .env("HOME", &root)
                 .env("RCH_WKR_BIN", native_control_worker_for_test())
+                .env(
+                    rch_common::testing::injection::RCH_DISK_SUPERVISOR_INJECT_REGISTRY,
+                    registry.path(),
+                )
                 .stdin(Stdio::null())
                 .kill_on_drop(true)
                 .output(),
@@ -13861,6 +13866,7 @@ esac
                 pipeline.durable_execution_command(pipeline.build_remote_command(workload, None));
             let script = directory.join("command.sh");
             std::fs::write(&script, command).unwrap();
+            let registry = PrivateDiskRegistry::new();
             let output = tokio::time::timeout(
                 Duration::from_secs(15),
                 Command::new("sh")
@@ -13869,6 +13875,10 @@ esac
                     .env("PATH", "/usr/bin:/bin")
                     .env("HOME", &directory)
                     .env("RCH_WKR_BIN", native_control_worker_for_test())
+                    .env(
+                        rch_common::testing::injection::RCH_DISK_SUPERVISOR_INJECT_REGISTRY,
+                        registry.path(),
+                    )
                     .stdin(Stdio::null())
                     .kill_on_drop(true)
                     .output(),
@@ -16530,6 +16540,7 @@ Number of files transferred: 42
 
         let _guard = test_guard!();
         let directory = tempfile::tempdir().unwrap().keep();
+        let registry = PrivateDiskRegistry::new();
         let pool = directory.join("retained-target");
         std::fs::create_dir(&pool).unwrap();
         let artifact = pool.join("retained-artifact");
@@ -16544,9 +16555,10 @@ Number of files transferred: 42
                 }))
         };
         let initial = make_pipeline(701, None);
-        let output = run_external_timeout_fixture(
+        let output = run_external_timeout_fixture_with_registry(
             &directory,
             &initial.build_remote_command("printf observed", None),
+            Some(registry.path()),
         )
         .await;
         let result = CommandResult {
@@ -16577,9 +16589,10 @@ Number of files transferred: 42
             ],
         };
         let warm = make_pipeline(702, Some(policy));
-        let output = run_external_timeout_fixture(
+        let output = run_external_timeout_fixture_with_registry(
             &directory,
             &warm.build_remote_command("printf warm-ok", None),
+            Some(registry.path()),
         )
         .await;
         let result = CommandResult {
@@ -16596,9 +16609,10 @@ Number of files transferred: 42
         // invalidates its credit, even without replacing the pool directory.
         std::fs::write(&artifact, vec![2_u8; 16 << 20]).unwrap();
         let changed = make_pipeline(703, Some(policy));
-        let output = run_external_timeout_fixture(
+        let output = run_external_timeout_fixture_with_registry(
             &directory,
             &changed.build_remote_command("printf started > must-not-start", None),
+            Some(registry.path()),
         )
         .await;
         let result = CommandResult {
@@ -16622,9 +16636,10 @@ Number of files transferred: 42
             min_free_bytes: 1 << 20,
             warm_policy: None,
         }));
-        let output = run_external_timeout_fixture(
+        let output = run_external_timeout_fixture_with_registry(
             &directory,
             &cold.build_remote_command("printf cold-ok", None),
+            Some(registry.path()),
         )
         .await;
         let result = CommandResult {
@@ -16817,8 +16832,14 @@ Number of files transferred: 42
                     warm_policy: None,
                 }),
             );
+            let registry = PrivateDiskRegistry::new();
             let command = pipeline.build_remote_command("printf started > workload-started", None);
-            let output = run_external_timeout_fixture(&directory, &command).await;
+            let output = run_external_timeout_fixture_with_registry(
+                &directory,
+                &command,
+                Some(registry.path()),
+            )
+            .await;
             let result = CommandResult {
                 exit_code: output.status.code().unwrap(),
                 stdout: String::from_utf8(output.stdout).unwrap(),
@@ -16832,7 +16853,12 @@ Number of files transferred: 42
             assert!(!failure.started, "{result:?}");
             assert_eq!(failure.reason, "admission");
             assert!(!directory.join("workload-started").exists());
-            let repeated = run_external_timeout_fixture(&directory, &command).await;
+            let repeated = run_external_timeout_fixture_with_registry(
+                &directory,
+                &command,
+                Some(registry.path()),
+            )
+            .await;
             let stderr = String::from_utf8(repeated.stderr).unwrap();
             let failure = stderr
                 .split_inclusive('\n')
@@ -17018,8 +17044,46 @@ Number of files transferred: 42
         assert!(!PathBuf::from(pipeline.remote_pgid_file_path().unwrap()).exists());
     }
 
+    /// Private build-disk/CPU ledger strictly outside any monitored workspace or
+    /// retained target pool directory (bd-7pfvo).
+    ///
+    /// Placing the ledger inside the monitored workspace directory causes
+    /// `rch-wkr disk-supervise`'s own lock/reservation files to perturb workspace
+    /// growth accounting; using the UID-wide `/var/tmp/rch-build-disk-<uid>`
+    /// ledger lets unrelated live builds (including the gate job running these
+    /// tests) refuse the test with exit 120. Release workers ignore this seam.
+    #[cfg(target_os = "linux")]
+    struct PrivateDiskRegistry {
+        _dir: tempfile::TempDir,
+        path: PathBuf,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl PrivateDiskRegistry {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            // Fresh path: the worker creates it 0700 regardless of umask.
+            let path = dir.path().join("registry");
+            Self { _dir: dir, path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
     #[cfg(target_os = "linux")]
     async fn run_external_timeout_fixture(directory: &Path, command: &str) -> std::process::Output {
+        let registry = PrivateDiskRegistry::new();
+        run_external_timeout_fixture_with_registry(directory, command, Some(registry.path())).await
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn run_external_timeout_fixture_with_registry(
+        directory: &Path,
+        command: &str,
+        registry: Option<&Path>,
+    ) -> std::process::Output {
         // These are actual stock shell/timeout processes, never Cargo/compiler
         // invocations. Keep fixtures and the exact generated command for review.
         let script = directory.join("command.sh");
@@ -17041,6 +17105,12 @@ Number of files transferred: 42
             .env("RCH_WKR_BIN", native_control_worker_for_test())
             .stdin(Stdio::null())
             .kill_on_drop(true);
+        if let Some(registry) = registry {
+            child.env(
+                rch_common::testing::injection::RCH_DISK_SUPERVISOR_INJECT_REGISTRY,
+                registry,
+            );
+        }
         let output = tokio::time::timeout(std::time::Duration::from_secs(6), child.output())
             .await
             .expect("finite workload must finish; inherited timer pipes must not hold it open")
@@ -21656,6 +21726,7 @@ cargo --version\n\"$RCH_TEST_TOOLCHAIN_CARGO\" --version\ncargo test --locked\n"
             // never in a single exec argument (Linux MAX_ARG_STRLEN).
             let script = root.path().join(format!("launch-{index}.sh"));
             std::fs::write(&script, pipeline.build_remote_command(&workload, None)).unwrap();
+            let registry = PrivateDiskRegistry::new();
             let output = std::process::Command::new("/bin/sh")
                 .arg(&script)
                 .env_clear()
@@ -21670,6 +21741,10 @@ cargo --version\n\"$RCH_TEST_TOOLCHAIN_CARGO\" --version\ncargo test --locked\n"
                 .env("RCH_CARGO_WRAPPER_BYPASS", "1")
                 .env("RCH_CARGO_WRAPPER_ORIGIN", "caller")
                 .env("RCH_WKR_BIN", native_control_worker_for_test())
+                .env(
+                    rch_common::testing::injection::RCH_DISK_SUPERVISOR_INJECT_REGISTRY,
+                    registry.path(),
+                )
                 .output()
                 .unwrap();
             assert_eq!(
