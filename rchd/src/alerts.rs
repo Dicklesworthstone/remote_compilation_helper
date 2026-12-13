@@ -91,6 +91,8 @@ pub enum AlertKind {
     WorkerDegraded,
     CircuitOpen,
     AllWorkersOffline,
+    RepoConvergenceDrift,
+    RepoConvergenceFailed,
 }
 
 impl AlertKind {
@@ -100,6 +102,8 @@ impl AlertKind {
             AlertKind::WorkerDegraded => "worker_degraded",
             AlertKind::CircuitOpen => "circuit_open",
             AlertKind::AllWorkersOffline => "all_workers_offline",
+            AlertKind::RepoConvergenceDrift => "repo_convergence_drift",
+            AlertKind::RepoConvergenceFailed => "repo_convergence_failed",
         }
     }
 }
@@ -111,6 +115,8 @@ enum AlertKey {
     WorkerDegraded(String),
     CircuitOpen(String),
     AllWorkersOffline,
+    RepoConvergenceDrift(String),
+    RepoConvergenceFailed(String),
 }
 
 /// Lifecycle state for an alert (bd-3ogaz).
@@ -388,6 +394,86 @@ impl AlertManager {
         } else {
             self.clear_alert(&key);
         }
+    }
+
+    /// Handle sustained repository convergence drift on a worker (`bd-vvmd.3.4`).
+    pub fn handle_repo_convergence_drift(
+        &self,
+        worker_id: &str,
+        missing_repos: &[String],
+        remediation: &[String],
+    ) {
+        if !self.config.enabled {
+            return;
+        }
+        let drift_key = AlertKey::RepoConvergenceDrift(worker_id.to_string());
+        let failed_key = AlertKey::RepoConvergenceFailed(worker_id.to_string());
+        self.clear_alert(&failed_key);
+
+        let mut message = if missing_repos.is_empty() {
+            format!("Worker '{}' repo convergence is drifting", worker_id)
+        } else {
+            format!(
+                "Worker '{}' repo convergence drift: missing {}",
+                worker_id,
+                missing_repos.join(", ")
+            )
+        };
+        if let Some(hint) = remediation.first() {
+            message.push_str(&format!(" ({hint})"));
+        }
+        let alert = Alert::new(
+            AlertKind::RepoConvergenceDrift,
+            AlertSeverity::Warning,
+            message,
+            Some(worker_id.to_string()),
+        );
+        self.upsert_alert(drift_key, alert);
+    }
+
+    /// Handle sustained repository convergence failure on a worker (`bd-vvmd.3.4`).
+    pub fn handle_repo_convergence_failed(
+        &self,
+        worker_id: &str,
+        missing_repos: &[String],
+        remediation: &[String],
+    ) {
+        if !self.config.enabled {
+            return;
+        }
+        let drift_key = AlertKey::RepoConvergenceDrift(worker_id.to_string());
+        let failed_key = AlertKey::RepoConvergenceFailed(worker_id.to_string());
+        self.clear_alert(&drift_key);
+
+        let mut message = if missing_repos.is_empty() {
+            format!("Worker '{}' repo convergence failed", worker_id)
+        } else {
+            format!(
+                "Worker '{}' repo convergence failed: missing {}",
+                worker_id,
+                missing_repos.join(", ")
+            )
+        };
+        if let Some(hint) = remediation.first() {
+            message.push_str(&format!(" ({hint})"));
+        }
+        let alert = Alert::new(
+            AlertKind::RepoConvergenceFailed,
+            AlertSeverity::Error,
+            message,
+            Some(worker_id.to_string()),
+        );
+        self.upsert_alert(failed_key, alert);
+    }
+
+    /// Clear any active repository convergence alerts once a worker recovers
+    /// to `Ready` (`bd-vvmd.3.4`).
+    pub fn handle_repo_convergence_recovered(&self, worker_id: &str) {
+        if !self.config.enabled {
+            return;
+        }
+        self.clear_alert(&AlertKey::RepoConvergenceDrift(worker_id.to_string()));
+        self.clear_alert(&AlertKey::RepoConvergenceFailed(worker_id.to_string()));
     }
 
     fn upsert_alert(&self, key: AlertKey, mut alert: Alert) {
@@ -953,6 +1039,49 @@ mod tests {
         assert_eq!(AlertKind::WorkerDegraded.as_str(), "worker_degraded");
         assert_eq!(AlertKind::CircuitOpen.as_str(), "circuit_open");
         assert_eq!(AlertKind::AllWorkersOffline.as_str(), "all_workers_offline");
+        assert_eq!(
+            AlertKind::RepoConvergenceDrift.as_str(),
+            "repo_convergence_drift"
+        );
+        assert_eq!(
+            AlertKind::RepoConvergenceFailed.as_str(),
+            "repo_convergence_failed"
+        );
+    }
+
+    #[test]
+    fn test_repo_convergence_alert_lifecycle_and_recovery() {
+        let _guard = test_guard!();
+        let manager = AlertManager::new(AlertConfig::default());
+
+        manager.handle_repo_convergence_drift(
+            "w1",
+            &["/data/projects/dep".to_string()],
+            &["Run rch convergence repair w1".to_string()],
+        );
+        let active = manager.active_alerts();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].kind, "repo_convergence_drift");
+        assert_eq!(active[0].state, "active");
+        assert!(active[0].message.contains("/data/projects/dep"));
+
+        // Duplicate drift preserves single incident id (no flapping spam).
+        let first_id = active[0].id.clone();
+        manager.handle_repo_convergence_drift(
+            "w1",
+            &["/data/projects/dep".to_string()],
+            &["Run rch convergence repair w1".to_string()],
+        );
+        let deduped = manager.active_alerts();
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].id, first_id);
+
+        // Recovery clears the alert cleanly to cleared_pending_clean.
+        manager.handle_repo_convergence_recovered("w1");
+        let after = manager.active_alerts();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].state, "cleared_pending_clean");
+        assert!(after[0].cleared_at.is_some());
     }
 
     // ============== Alert Tests ==============

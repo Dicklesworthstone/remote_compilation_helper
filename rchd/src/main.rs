@@ -1947,12 +1947,35 @@ async fn async_main() -> Result<()> {
     let _disk_pressure_handle = disk_pressure_monitor.start();
     info!("Disk pressure monitor started");
 
-    // Note (bd-vkjgg, bd-vvmd.3.2): Per-build repository sync is performed on
-    // demand by `rch` (`rch/src/hook/repo_updater.rs` +
-    // `rch/src/hook/transfer_orchestration.rs`), which feeds authenticated
-    // closure observations into `context.repo_convergence` via
-    // `POST /repo-convergence/observe`. We intentionally do not start a
-    // background polling timer over an empty map.
+    // Start background periodic repo convergence refresh and drift alerting
+    // loop (`bd-vvmd.3.4`). Refreshes ONLY active canonical bound closures on
+    // idle workers using strictly read-only POSIX sh probes within the
+    // configured canonical_root allowlist, skips busy workers, and emits
+    // debounced alerts + recovery clears to EventBus and AlertManager.
+    let (convergence_shutdown_tx, convergence_shutdown_rx) = tokio::sync::watch::channel(false);
+    let convergence_allowed_root = rch_config
+        .path_topology
+        .to_policy()
+        .canonical_root()
+        .to_string_lossy()
+        .into_owned();
+    let convergence_loop = repo_convergence::ConvergenceLoop::new(
+        context.repo_convergence.clone(),
+        worker_pool.clone(),
+        event_bus.clone(),
+        repo_convergence::ConvergenceLoopConfig::default(),
+    )
+    .with_alert_manager(alert_manager.clone())
+    .with_prober(Arc::new(
+        repo_convergence::SshConvergenceClosureProber::new(ssh_pool.clone()),
+    ))
+    .with_refresh_config(repo_convergence::ConvergenceRefreshConfig {
+        allowed_roots: vec![convergence_allowed_root],
+        ..repo_convergence::ConvergenceRefreshConfig::default()
+    })
+    .with_shutdown(convergence_shutdown_rx);
+    let convergence_handle = convergence_loop.start();
+    info!("Background repo convergence loop started");
 
     // Nontransport quarantines retain their richer diagnostic/canary policy;
     // ordinary offline transport is owned by the bounded health probe above.
@@ -2373,6 +2396,9 @@ async fn async_main() -> Result<()> {
     // Stop cancellation before awaiting health probes: a slow probe must not
     // turn a still-running client's quiet build into a false stuck-job signal.
     cleanup::stop_before_shutdown(&mut active_cleanup_handle, async {
+        info!("Stopping background repo convergence loop...");
+        let _ = convergence_shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(3), convergence_handle).await;
         info!("Stopping health monitor...");
         health_monitor.stop().await;
         let _ = health_handle.await;

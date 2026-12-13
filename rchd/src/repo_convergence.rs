@@ -16,7 +16,11 @@
 //!
 //! Actual repository synchronization remains on demand per build inside `rch`
 //! (`rch/src/hook/repo_updater.rs` + `rch/src/hook/transfer_orchestration.rs`).
-//! The hollow background `ConvergenceLoop` remains gated to `#[cfg(test)]`.
+//! The production background [`ConvergenceLoop`] (`bd-vvmd.3.4`) runs bounded,
+//! read-only presence/revision probes on recently active canonical bound
+//! closures only (skipping busy workers and never authorizing repair or mutating
+//! sources), emitting debounced drift alerts and recovery clears to both
+//! [`EventBus`] and [`crate::alerts::AlertManager`].
 
 use rch_common::WorkerId;
 use rch_common::remediation_config::ReconciliationConfig;
@@ -24,14 +28,16 @@ use rch_common::repo_updater_contract::{
     RepoConvergenceObservationRequest, SelectionConvergenceScope, normalize_convergence_repo_path,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, VecDeque};
-#[cfg(test)]
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+use crate::alerts::AlertManager;
 use crate::events::EventBus;
 
 // ── Constants ──────────────────────────────────────────────────────────────
@@ -348,7 +354,7 @@ fn compute_worker_hull_from_observations(
 /// events for observability.
 ///
 /// Lock acquisition order (strictly preserved across every method to avoid
-/// deadlock): `state` -> `observations` -> `transitions` -> `outcomes`.
+/// deadlock): `state` -> `observations` -> `bound_closures` -> `transitions` -> `outcomes`.
 pub struct RepoConvergenceService {
     events: EventBus,
     /// Reconciliation windows/bounds sourced from the central remediation config
@@ -361,6 +367,10 @@ pub struct RepoConvergenceService {
     state: RwLock<HashMap<String, WorkerConvergenceState>>,
     /// Per-worker keyed closure observations from authenticated builds.
     observations: RwLock<HashMap<String, HashMap<ClosureObservationKey, ClosureObservation>>>,
+    /// Recently active canonical closures bound to each worker by real builds
+    /// (`bd-vvmd.3.4`). Background refresh inspects ONLY active entries here
+    /// and never polls inactive closures or an empty map.
+    bound_closures: RwLock<HashMap<String, HashMap<ClosureObservationKey, BoundClosure>>>,
     /// Global convergence outcome log (bounded).
     outcomes: RwLock<VecDeque<ConvergenceOutcome>>,
     /// Per-worker transition history (bounded per worker).
@@ -397,6 +407,7 @@ impl RepoConvergenceService {
             daemon_incarnation: daemon_incarnation.into(),
             state: RwLock::new(HashMap::new()),
             observations: RwLock::new(HashMap::new()),
+            bound_closures: RwLock::new(HashMap::new()),
             outcomes: RwLock::new(VecDeque::new()),
             transitions: RwLock::new(HashMap::new()),
         }
@@ -937,6 +948,7 @@ impl RepoConvergenceService {
 
         let mut state_guard = self.state.write().await;
         let mut obs_guard = self.observations.write().await;
+        let mut bound_guard = self.bound_closures.write().await;
         let mut trans_guard = self.transitions.write().await;
 
         // First lazily drop any expired observations for this worker so stale
@@ -982,9 +994,10 @@ impl RepoConvergenceService {
             0
         };
 
+        let bound_required_repos: Vec<String> = required_set.iter().cloned().collect();
         let record = ClosureObservation {
-            namespace,
-            closure_key,
+            namespace: namespace.clone(),
+            closure_key: closure_key.clone(),
             closure_version: obs.closure_version.trim().to_string(),
             required_repos: required_set,
             observed_repos: observed_set,
@@ -996,7 +1009,39 @@ impl RepoConvergenceService {
             observed_at_unix_ms: obs.observed_at_unix_ms,
             observed_at: now_inst,
         };
-        worker_obs.insert(key, record);
+        let is_clean_observation =
+            record.missing_repos.is_empty() && record.failure.is_none() && obs.failed_count == 0;
+        worker_obs.insert(key.clone(), record);
+
+        // Register canonical closures as active background-refresh targets
+        // (`bd-vvmd.3.4`). Isolated and private-lane builds are ephemeral and
+        // intentionally excluded from periodic canonical hull polling.
+        if namespace.starts_with("canonical:") {
+            let worker_bound = bound_guard.entry(obs.worker_id.clone()).or_default();
+            let active_ts = now_ms.max(obs.observed_at_unix_ms);
+            let bound = worker_bound.entry(key).or_insert_with(|| BoundClosure {
+                worker_id: obs.worker_id.clone(),
+                namespace: namespace.clone(),
+                closure_key: closure_key.clone(),
+                closure_version: obs.closure_version.trim().to_string(),
+                required_repos: bound_required_repos.clone(),
+                last_active_unix_ms: active_ts,
+                last_probed_unix_ms: 0,
+                consecutive_probe_failures: 0,
+                next_probe_after_unix_ms: 0,
+                observed_revisions: BTreeMap::new(),
+            });
+            bound.closure_version = obs.closure_version.trim().to_string();
+            bound.required_repos = bound_required_repos;
+            bound.last_active_unix_ms = bound.last_active_unix_ms.max(active_ts);
+            bound.consecutive_probe_failures = 0;
+            bound.next_probe_after_unix_ms = 0;
+            if is_clean_observation {
+                // Fresh build established a new source baseline; capture new
+                // revision baselines on the next read-only refresh.
+                bound.observed_revisions.clear();
+            }
+        }
 
         let (hull_required, hull_synced, hull_missing) =
             compute_worker_hull_from_observations(worker_obs);
@@ -1126,9 +1171,17 @@ impl RepoConvergenceService {
         let now_inst = Instant::now();
         let mut state_guard = self.state.write().await;
         let mut obs_guard = self.observations.write().await;
+        let mut bound_guard = self.bound_closures.write().await;
         let mut trans_guard = self.transitions.write().await;
 
         obs_guard.remove(worker_id.as_str());
+        if let Some(worker_bound) = bound_guard.get_mut(worker_id.as_str()) {
+            for bound in worker_bound.values_mut() {
+                bound.observed_revisions.clear();
+                bound.consecutive_probe_failures = 0;
+                bound.next_probe_after_unix_ms = 0;
+            }
+        }
         if let Some(entry) = state_guard.get_mut(worker_id.as_str()) {
             entry.synced_repos.clear();
             entry.missing_repos = entry.required_repos.clone();
@@ -1439,12 +1492,21 @@ impl RepoConvergenceService {
         let reconciliation = self.reconciliation;
         let mut state = self.state.write().await;
         let mut observations = self.observations.write().await;
+        let mut bound_closures = self.bound_closures.write().await;
         let entry = state.get_mut(worker_id.as_str())?;
 
         let old_state = entry.current_state;
 
-        // Invalidate cached closure observations and reset budgets.
+        // Invalidate cached closure observations, clear revision baselines/backoff
+        // so the next background refresh probes freshly, and reset budgets.
         observations.remove(worker_id.as_str());
+        if let Some(worker_bound) = bound_closures.get_mut(worker_id.as_str()) {
+            for bound in worker_bound.values_mut() {
+                bound.consecutive_probe_failures = 0;
+                bound.next_probe_after_unix_ms = 0;
+                bound.observed_revisions.clear();
+            }
+        }
         entry.synced_repos.clear();
         entry.missing_repos = entry.required_repos.clone();
         entry.reset_budgets(&reconciliation);
@@ -1481,6 +1543,324 @@ impl RepoConvergenceService {
             .get(worker_id.as_str())
             .map(|s| s.attempt_budget_remaining > 0 && s.time_budget_remaining_ms > 0)
             .unwrap_or(true) // No state yet = budgets not consumed
+    }
+
+    // ── Background Refresh Support (bd-vvmd.3.4) ──────────────────────
+
+    /// Return active canonical bound closures for `worker_id` that are due for
+    /// read-only background refresh at `now_unix_ms`, ordered most-recently
+    /// active first. Closures inactive past `inactive_ttl_ms` are pruned and
+    /// never polled; closures in probe-failure backoff are skipped until their
+    /// backoff window expires.
+    pub async fn active_bound_closures(
+        &self,
+        worker_id: &WorkerId,
+        now_unix_ms: i64,
+        inactive_ttl_ms: i64,
+    ) -> Vec<BoundClosure> {
+        let mut bound_guard = self.bound_closures.write().await;
+        let Some(worker_bound) = bound_guard.get_mut(worker_id.as_str()) else {
+            return Vec::new();
+        };
+        worker_bound
+            .retain(|_, c| now_unix_ms.saturating_sub(c.last_active_unix_ms) <= inactive_ttl_ms);
+        if worker_bound.is_empty() {
+            bound_guard.remove(worker_id.as_str());
+            return Vec::new();
+        }
+        let mut due: Vec<BoundClosure> = worker_bound
+            .values()
+            .filter(|c| c.next_probe_after_unix_ms <= now_unix_ms)
+            .cloned()
+            .collect();
+        due.sort_by(|a, b| {
+            b.last_active_unix_ms
+                .cmp(&a.last_active_unix_ms)
+                .then_with(|| a.closure_key.cmp(&b.closure_key))
+        });
+        due
+    }
+
+    /// Record the result of a strictly read-only background probe for a bound
+    /// canonical closure (`bd-vvmd.3.4`).
+    ///
+    /// Never authorizes repair, never mutates worker sources, and never
+    /// consumes worker-wide `Failed` budgets (`bd-t1jah`). Detects both missing
+    /// directories and unexpected Git HEAD revision drift relative to the
+    /// baseline recorded for this bound closure.
+    pub async fn record_background_refresh_observation(
+        &self,
+        worker_id: &WorkerId,
+        closure: &BoundClosure,
+        outcome: &ClosureProbeOutcome,
+        now_unix_ms: i64,
+    ) -> ConvergenceDriftState {
+        let reconciliation = self.reconciliation;
+        let now_inst = Instant::now();
+        let key = ClosureObservationKey {
+            namespace: closure.namespace.clone(),
+            closure_key: closure.closure_key.clone(),
+        };
+
+        let mut state_guard = self.state.write().await;
+        let mut obs_guard = self.observations.write().await;
+        let mut bound_guard = self.bound_closures.write().await;
+        let mut trans_guard = self.transitions.write().await;
+
+        let required_set: BTreeSet<String> = closure.required_repos.iter().cloned().collect();
+        let present_set: BTreeSet<String> = outcome
+            .present_repos
+            .iter()
+            .map(|p| normalize_convergence_repo_path(p))
+            .filter(|p| required_set.contains(p))
+            .collect();
+        let mut missing_set: BTreeSet<String> =
+            required_set.difference(&present_set).cloned().collect();
+        for missing in &outcome.missing_repos {
+            let norm = normalize_convergence_repo_path(missing);
+            if required_set.contains(&norm) {
+                missing_set.insert(norm);
+            }
+        }
+
+        // Check revision drift against previously recorded baseline revisions
+        // on this bound closure. First healthy observation captures baselines;
+        // subsequent divergence without an intervening build marks drift.
+        let mut drifted_revisions = Vec::new();
+        if let Some(bound) = bound_guard
+            .get_mut(worker_id.as_str())
+            .and_then(|map| map.get_mut(&key))
+        {
+            bound.last_probed_unix_ms = now_unix_ms;
+            bound.consecutive_probe_failures = 0;
+            bound.next_probe_after_unix_ms = 0;
+            for repo in &present_set {
+                if let Some(current_rev) = outcome
+                    .revisions
+                    .get(repo)
+                    .map(String::as_str)
+                    .filter(|rev| !rev.is_empty() && *rev != "-")
+                {
+                    if let Some(baseline_rev) = bound.observed_revisions.get(repo) {
+                        if baseline_rev != current_rev {
+                            drifted_revisions.push(repo.clone());
+                            missing_set.insert(repo.clone());
+                        }
+                    } else if missing_set.is_empty() {
+                        bound
+                            .observed_revisions
+                            .insert(repo.clone(), current_rev.to_string());
+                    }
+                }
+            }
+        }
+
+        let observed_set: BTreeSet<String> =
+            present_set.difference(&missing_set).cloned().collect();
+        let failure_detail = if !drifted_revisions.is_empty() {
+            Some(format!(
+                "background probe detected revision drift in {}",
+                drifted_revisions.join(", ")
+            ))
+        } else {
+            None
+        };
+
+        let worker_obs = obs_guard.entry(worker_id.as_str().to_string()).or_default();
+        let (prev_build_id, prev_seq, prev_failures) = worker_obs
+            .get(&key)
+            .map(|o| (o.build_id, o.report_seq, o.consecutive_failures))
+            .unwrap_or((0, 0, 0));
+        let consecutive_failures = if missing_set.is_empty() && failure_detail.is_none() {
+            0
+        } else {
+            prev_failures.saturating_add(1)
+        };
+        let record = ClosureObservation {
+            namespace: closure.namespace.clone(),
+            closure_key: closure.closure_key.clone(),
+            closure_version: closure.closure_version.clone(),
+            required_repos: required_set,
+            observed_repos: observed_set,
+            missing_repos: missing_set,
+            failure: failure_detail.clone(),
+            consecutive_failures,
+            build_id: prev_build_id,
+            report_seq: prev_seq.saturating_add(1),
+            observed_at_unix_ms: now_unix_ms,
+            observed_at: now_inst,
+        };
+        worker_obs.insert(key, record);
+
+        let (hull_required, hull_synced, hull_missing) =
+            compute_worker_hull_from_observations(worker_obs);
+        let any_closure_failing = worker_obs.values().any(|o| o.failure.is_some());
+
+        let entry = state_guard
+            .entry(worker_id.as_str().to_string())
+            .or_insert_with(|| WorkerConvergenceState::new(worker_id.as_str(), &reconciliation));
+        let drift_state_before = entry.current_state;
+        entry.required_repos = hull_required;
+        entry.synced_repos = hull_synced;
+        entry.missing_repos = hull_missing;
+        entry.last_status_check_unix_ms = now_unix_ms;
+
+        let (new_state, reason_code) = if entry.required_repos.is_empty() {
+            (
+                ConvergenceDriftState::Stale,
+                "no_required_repos".to_string(),
+            )
+        } else if !entry.missing_repos.is_empty() || any_closure_failing {
+            if entry.current_state == ConvergenceDriftState::Failed {
+                (
+                    ConvergenceDriftState::Failed,
+                    "worker_convergence_failed".to_string(),
+                )
+            } else if !drifted_revisions.is_empty() {
+                (
+                    ConvergenceDriftState::Drifting,
+                    format!(
+                        "background_revision_drift_{}_repos",
+                        drifted_revisions.len()
+                    ),
+                )
+            } else {
+                (
+                    ConvergenceDriftState::Drifting,
+                    format!("background_missing_{}_repos", entry.missing_repos.len()),
+                )
+            }
+        } else {
+            (
+                ConvergenceDriftState::Ready,
+                "background_refresh_converged".to_string(),
+            )
+        };
+
+        if new_state != entry.current_state {
+            self.record_transition_locked(
+                &mut trans_guard,
+                worker_id.as_str(),
+                entry.current_state,
+                new_state,
+                &reason_code,
+                now_unix_ms,
+            );
+            entry.current_state = new_state;
+            entry.last_transition_at = Some(now_inst);
+            if new_state == ConvergenceDriftState::Ready {
+                entry.reset_budgets(&reconciliation);
+            }
+            let outcome_evt = ConvergenceOutcome {
+                worker_id: worker_id.as_str().to_string(),
+                drift_state_before,
+                drift_state_after: new_state,
+                synced_count: entry.synced_repos.len() as u32,
+                failed_count: entry.missing_repos.len() as u32,
+                skipped_count: 0,
+                duration_ms: outcome.duration_ms,
+                reason_code,
+                failure: failure_detail,
+                emitted_at_unix_ms: now_unix_ms,
+            };
+            self.events.emit("repo_convergence.outcome", &outcome_evt);
+            let mut outcomes = self.outcomes.write().await;
+            if outcomes.len() >= reconciliation.max_outcome_history {
+                outcomes.pop_front();
+            }
+            outcomes.push_back(outcome_evt);
+        }
+
+        entry.current_state
+    }
+
+    /// Record a read-only background probe failure (timeout, transport error,
+    /// missing adapter, or allowlist violation) (`bd-vvmd.3.4`).
+    ///
+    /// Applies exponential backoff to the bound closure and transitions to an
+    /// explicit `Stale` state on loss of evidence — never `Ready`, never
+    /// authorizing repair, and never marking worker-wide `Failed`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_background_probe_failure(
+        &self,
+        worker_id: &WorkerId,
+        closure: &BoundClosure,
+        error: &str,
+        now_unix_ms: i64,
+        base_backoff_ms: u64,
+        max_backoff_ms: u64,
+    ) -> ConvergenceDriftState {
+        let reconciliation = self.reconciliation;
+        let now_inst = Instant::now();
+        let key = ClosureObservationKey {
+            namespace: closure.namespace.clone(),
+            closure_key: closure.closure_key.clone(),
+        };
+
+        let mut state_guard = self.state.write().await;
+        let mut obs_guard = self.observations.write().await;
+        let mut bound_guard = self.bound_closures.write().await;
+        let mut trans_guard = self.transitions.write().await;
+
+        if let Some(bound) = bound_guard
+            .get_mut(worker_id.as_str())
+            .and_then(|map| map.get_mut(&key))
+        {
+            bound.last_probed_unix_ms = now_unix_ms;
+            bound.consecutive_probe_failures = bound.consecutive_probe_failures.saturating_add(1);
+            let shift = bound.consecutive_probe_failures.saturating_sub(1).min(10);
+            let backoff_ms = base_backoff_ms
+                .saturating_mul(1u64 << shift)
+                .min(max_backoff_ms.max(base_backoff_ms));
+            bound.next_probe_after_unix_ms = now_unix_ms.saturating_add(backoff_ms as i64);
+        }
+
+        // Loss of evidence drops the stale cached observation for this closure.
+        let mut empty_after = true;
+        let mut remaining_hull = (Vec::new(), Vec::new(), Vec::new());
+        if let Some(worker_obs) = obs_guard.get_mut(worker_id.as_str()) {
+            worker_obs.remove(&key);
+            empty_after = worker_obs.is_empty();
+            if empty_after {
+                obs_guard.remove(worker_id.as_str());
+            } else {
+                remaining_hull = compute_worker_hull_from_observations(worker_obs);
+            }
+        }
+
+        let entry = state_guard
+            .entry(worker_id.as_str().to_string())
+            .or_insert_with(|| WorkerConvergenceState::new(worker_id.as_str(), &reconciliation));
+        if empty_after {
+            entry.synced_repos.clear();
+            entry.missing_repos = entry.required_repos.clone();
+            entry.reset_budgets(&reconciliation);
+            if entry.current_state != ConvergenceDriftState::Stale {
+                let old_state = entry.current_state;
+                self.record_transition_locked(
+                    &mut trans_guard,
+                    worker_id.as_str(),
+                    old_state,
+                    ConvergenceDriftState::Stale,
+                    "background_probe_failed",
+                    now_unix_ms,
+                );
+                entry.current_state = ConvergenceDriftState::Stale;
+                entry.last_transition_at = Some(now_inst);
+            }
+        } else {
+            entry.required_repos = remaining_hull.0;
+            entry.synced_repos = remaining_hull.1;
+            entry.missing_repos = remaining_hull.2;
+        }
+        warn!(
+            worker = %worker_id,
+            closure = %closure.closure_key,
+            error = %error,
+            state = %entry.current_state,
+            "Background repo convergence probe failed; evidence marked stale with backoff"
+        );
+        entry.current_state
     }
 
     // ── Test Helpers ──────────────────────────────────────────────────
@@ -1553,29 +1933,285 @@ impl RepoConvergenceService {
     }
 }
 
-// ── Background Convergence Loop (bd-vvmd.3.4; unwired in production, bd-vkjgg) ──
+// ── Background Convergence Refresh & Alerting (bd-vvmd.3.4) ────────────────
 
 /// Default interval between convergence loop ticks.
-#[cfg(test)]
 const CONVERGENCE_LOOP_INTERVAL_SECS: u64 = 30;
 
 /// Sustained drift alert threshold: alert if a worker stays Drifting for this
 /// many consecutive ticks without improvement.
-#[cfg(test)]
 const SUSTAINED_DRIFT_ALERT_TICKS: u32 = 6;
 
 /// Sustained failure alert threshold: alert if a worker stays Failed for this
 /// many consecutive ticks.
-#[cfg(test)]
 const SUSTAINED_FAILURE_ALERT_TICKS: u32 = 2;
 
 /// Alert debounce window: suppress repeat alerts for the same worker within
 /// this many ticks after an alert fires.
-#[cfg(test)]
 const ALERT_DEBOUNCE_TICKS: u32 = 10;
 
+/// Active canonical closure bound to a worker by a real admitted build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundClosure {
+    pub worker_id: String,
+    pub namespace: String,
+    pub closure_key: String,
+    pub closure_version: String,
+    pub required_repos: Vec<String>,
+    pub last_active_unix_ms: i64,
+    pub last_probed_unix_ms: i64,
+    pub consecutive_probe_failures: u32,
+    pub next_probe_after_unix_ms: i64,
+    pub observed_revisions: BTreeMap<String, String>,
+}
+
+/// Strictly read-only observation returned by a [`ConvergenceClosureProber`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClosureProbeOutcome {
+    pub present_repos: Vec<String>,
+    pub missing_repos: Vec<String>,
+    /// Optional Git HEAD revision per canonical repo path (for drift detection).
+    pub revisions: BTreeMap<String, String>,
+    pub duration_ms: u64,
+}
+
+/// Injectable clock for deterministic testing of staleness, backoff, and
+/// inactive-closure pruning (`bd-vvmd.3.4`).
+pub trait ConvergenceClock: Send + Sync {
+    fn now_unix_ms(&self) -> i64;
+}
+
+/// Production wall-clock implementation of [`ConvergenceClock`].
+#[derive(Debug, Default)]
+pub struct SystemConvergenceClock;
+
+impl ConvergenceClock for SystemConvergenceClock {
+    fn now_unix_ms(&self) -> i64 {
+        current_unix_ms()
+    }
+}
+
+/// Boxed future alias for read-only background closure probes.
+pub type ClosureProbeFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<ClosureProbeOutcome, String>> + Send + 'a>>;
+
+/// Strictly read-only probe abstraction for checking bound canonical closures
+/// on idle workers without mutating sources or authorizing repair.
+pub trait ConvergenceClosureProber: Send + Sync {
+    fn probe_closure<'a>(
+        &'a self,
+        worker: &'a rch_common::WorkerConfig,
+        closure: &'a BoundClosure,
+        validated_paths: &'a [String],
+        timeout: Duration,
+    ) -> ClosureProbeFuture<'a>;
+}
+
+/// Validate every path in `required_repos` against `allowed_roots` BEFORE any
+/// remote read-only probe runs (`bd-vvmd.3.4`). Rejects relative paths, `..`
+/// traversal, control characters, root `/`, and any path outside `allowed_roots`.
+pub fn validate_probe_paths_against_allowlist(
+    required_repos: &[String],
+    allowed_roots: &[String],
+) -> Result<Vec<String>, String> {
+    if required_repos.is_empty() {
+        return Err("closure has no required repositories".to_string());
+    }
+    let normalized_roots: Vec<String> = allowed_roots
+        .iter()
+        .map(|root| normalize_convergence_repo_path(root))
+        .filter(|root| root.starts_with('/') && root != "/")
+        .collect();
+    if normalized_roots.is_empty() {
+        return Err("convergence probe allowlist contains no valid roots".to_string());
+    }
+
+    let mut validated = Vec::with_capacity(required_repos.len());
+    for raw in required_repos {
+        if raw.contains('\0') || raw.contains('\n') || raw.contains('\r') {
+            return Err(format!(
+                "repo path contains forbidden control character: {raw:?}"
+            ));
+        }
+        if std::path::Path::new(raw)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(format!("repo path contains parent traversal: {raw}"));
+        }
+        let norm = normalize_convergence_repo_path(raw);
+        if !norm.starts_with('/') || norm == "/" {
+            return Err(format!(
+                "repo path must be an absolute non-root path: {raw}"
+            ));
+        }
+        let allowed = normalized_roots
+            .iter()
+            .any(|root| norm == *root || norm.starts_with(&format!("{root}/")));
+        if !allowed {
+            return Err(format!(
+                "repo path '{norm}' is outside allowed roots {normalized_roots:?}"
+            ));
+        }
+        validated.push(norm);
+    }
+    validated.sort();
+    validated.dedup();
+    Ok(validated)
+}
+
+/// Build a strictly read-only, pure POSIX sh probe command (RULE 0.75)
+/// checking directory presence and optional Git HEAD revision for each allowlisted
+/// path in a single SSH roundtrip.
+pub fn build_readonly_closure_probe_command(validated_paths: &[String]) -> Result<String, String> {
+    let mut quoted = Vec::with_capacity(validated_paths.len());
+    for path in validated_paths {
+        let escaped = rch_common::shell_escape_value(path).ok_or_else(|| {
+            format!("repo path '{path}' cannot be safely shell-escaped for read-only probe")
+        })?;
+        quoted.push(escaped);
+    }
+    Ok(format!(
+        "for p in {}; do \
+            if [ -d \"$p\" ]; then \
+                rev=$(git -C \"$p\" rev-parse --verify HEAD 2>/dev/null || printf '-'); \
+                printf 'PRESENT\\t%s\\t%s\\n' \"$rev\" \"$p\"; \
+            else \
+                printf 'MISSING\\t-\\t%s\\n' \"$p\"; \
+            fi; \
+         done",
+        quoted.join(" ")
+    ))
+}
+
+/// Parse stdout emitted by [`build_readonly_closure_probe_command`] into a
+/// [`ClosureProbeOutcome`]. Fails closed if stdout contains no valid markers.
+pub fn parse_readonly_closure_probe_output(
+    stdout: &str,
+    validated_paths: &[String],
+    duration_ms: u64,
+) -> Result<ClosureProbeOutcome, String> {
+    let requested: BTreeSet<String> = validated_paths.iter().cloned().collect();
+    let mut present = BTreeSet::new();
+    let mut missing = BTreeSet::new();
+    let mut revisions = BTreeMap::new();
+    let mut parsed_lines = 0usize;
+
+    for line in stdout.lines() {
+        let mut parts = line.splitn(3, '\t');
+        let Some(status) = parts.next() else {
+            continue;
+        };
+        let Some(rev) = parts.next() else {
+            continue;
+        };
+        let Some(path) = parts.next() else {
+            continue;
+        };
+        let norm = normalize_convergence_repo_path(path);
+        if !requested.contains(&norm) {
+            continue;
+        }
+        parsed_lines += 1;
+        match status {
+            "PRESENT" => {
+                present.insert(norm.clone());
+                let rev_trimmed = rev.trim();
+                if !rev_trimmed.is_empty() && rev_trimmed != "-" {
+                    revisions.insert(norm, rev_trimmed.to_string());
+                }
+            }
+            "MISSING" => {
+                missing.insert(norm);
+            }
+            _ => {}
+        }
+    }
+
+    if parsed_lines == 0 && !requested.is_empty() {
+        return Err("read-only closure probe returned no valid status lines".to_string());
+    }
+    for path in &requested {
+        if !present.contains(path) {
+            missing.insert(path.clone());
+        }
+    }
+
+    Ok(ClosureProbeOutcome {
+        present_repos: present.into_iter().collect(),
+        missing_repos: missing.into_iter().collect(),
+        revisions,
+        duration_ms,
+    })
+}
+
+/// Production SSH implementation of [`ConvergenceClosureProber`] using pure
+/// read-only POSIX sh over `SshPool` (or one-shot `SshClient`).
+pub struct SshConvergenceClosureProber {
+    ssh_pool: Option<Arc<rch_common::SshPool>>,
+}
+
+impl SshConvergenceClosureProber {
+    pub fn new(ssh_pool: Option<Arc<rch_common::SshPool>>) -> Self {
+        Self { ssh_pool }
+    }
+}
+
+impl ConvergenceClosureProber for SshConvergenceClosureProber {
+    fn probe_closure<'a>(
+        &'a self,
+        worker: &'a rch_common::WorkerConfig,
+        _closure: &'a BoundClosure,
+        validated_paths: &'a [String],
+        timeout: Duration,
+    ) -> ClosureProbeFuture<'a> {
+        Box::pin(async move {
+            if rch_common::mock::is_mock_enabled() {
+                return Err("mock ssh mode skips live background probe".to_string());
+            }
+            if validated_paths.is_empty() {
+                return Err("no allowlisted paths to probe".to_string());
+            }
+            let cmd = build_readonly_closure_probe_command(validated_paths)?;
+            let started = Instant::now();
+            let deadline = tokio::time::Instant::now() + timeout;
+            let result = if let Some(pool) = self.ssh_pool.as_ref() {
+                pool.run_with_timeout_until(worker, &cmd, timeout, deadline)
+                    .await
+                    .map_err(|e| format!("ssh pool probe failed: {e}"))?
+            } else {
+                let ssh_options = rch_common::SshOptions {
+                    connect_timeout: timeout,
+                    command_timeout: timeout,
+                    control_master: false,
+                    ..Default::default()
+                };
+                let mut client = rch_common::SshClient::new(worker.clone(), ssh_options);
+                tokio::time::timeout(timeout, client.connect())
+                    .await
+                    .map_err(|_| "ssh connect timed out".to_string())?
+                    .map_err(|e| format!("ssh connect failed: {e}"))?;
+                let exec = tokio::time::timeout(timeout, client.execute(&cmd))
+                    .await
+                    .map_err(|_| "ssh probe timed out".to_string())?
+                    .map_err(|e| format!("ssh execute failed: {e}"));
+                let _ = client.disconnect().await;
+                exec?
+            };
+            let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            if !result.success() {
+                return Err(format!(
+                    "read-only probe exited {}: {}",
+                    result.exit_code,
+                    result.stderr.trim()
+                ));
+            }
+            parse_readonly_closure_probe_output(&result.stdout, validated_paths, duration_ms)
+        })
+    }
+}
+
 /// Per-worker tracking for the convergence loop.
-#[cfg(test)]
 #[derive(Debug, Clone)]
 struct LoopWorkerState {
     /// Consecutive ticks in Drifting state.
@@ -1584,24 +2220,25 @@ struct LoopWorkerState {
     failure_ticks: u32,
     /// Ticks remaining in alert suppression window.
     alert_cooldown: u32,
+    /// Whether an alert is currently raised for this worker (cleared on recovery).
+    alert_active: bool,
     /// Last drift state observed.
     last_state: ConvergenceDriftState,
 }
 
-#[cfg(test)]
 impl LoopWorkerState {
     fn new() -> Self {
         Self {
             drift_ticks: 0,
             failure_ticks: 0,
             alert_cooldown: 0,
+            alert_active: false,
             last_state: ConvergenceDriftState::Stale,
         }
     }
 }
 
 /// Configuration for the background convergence loop.
-#[cfg(test)]
 #[derive(Debug, Clone)]
 pub struct ConvergenceLoopConfig {
     /// Interval between convergence ticks.
@@ -1614,7 +2251,6 @@ pub struct ConvergenceLoopConfig {
     pub alert_debounce_ticks: u32,
 }
 
-#[cfg(test)]
 impl Default for ConvergenceLoopConfig {
     fn default() -> Self {
         Self {
@@ -1626,8 +2262,48 @@ impl Default for ConvergenceLoopConfig {
     }
 }
 
+/// Bounded-traffic, jitter, backoff, and allowlist configuration for periodic
+/// background refresh of bound closures (`bd-vvmd.3.4`).
+#[derive(Debug, Clone)]
+pub struct ConvergenceRefreshConfig {
+    /// Maximum concurrent read-only closure probes per tick.
+    pub max_concurrent_probes: usize,
+    /// Maximum total closure probes issued in a single tick across the fleet.
+    pub max_probes_per_tick: usize,
+    /// Maximum closure probes issued for any single worker in one tick.
+    pub max_probes_per_worker_per_tick: usize,
+    /// Per-probe wall-clock timeout.
+    pub probe_timeout: Duration,
+    /// Closures with no build activity older than this TTL stop being polled.
+    pub closure_inactive_ttl_secs: u64,
+    /// Initial exponential backoff after a probe failure (ms).
+    pub backoff_base_ms: u64,
+    /// Maximum exponential backoff after repeated probe failures (ms).
+    pub backoff_max_ms: u64,
+    /// Maximum deterministic tick jitter added between ticks (ms).
+    pub jitter_max_ms: u64,
+    /// Explicit root path allowlist for background probes. When non-empty,
+    /// every probed repository path must reside under one of these roots.
+    pub allowed_roots: Vec<String>,
+}
+
+impl Default for ConvergenceRefreshConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent_probes: 2,
+            max_probes_per_tick: 8,
+            max_probes_per_worker_per_tick: 2,
+            probe_timeout: Duration::from_secs(5),
+            closure_inactive_ttl_secs: 1_800,
+            backoff_base_ms: 30_000,
+            backoff_max_ms: 600_000,
+            jitter_max_ms: 3_000,
+            allowed_roots: Vec::new(),
+        }
+    }
+}
+
 /// Alert emitted by the convergence loop for sustained drift or failure.
-#[cfg(test)]
 #[derive(Debug, Clone, Serialize)]
 pub struct ConvergenceAlert {
     pub worker_id: String,
@@ -1639,34 +2315,50 @@ pub struct ConvergenceAlert {
     pub emitted_at_unix_ms: i64,
 }
 
+/// Recovery event emitted when a previously alerting worker returns to `Ready`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ConvergenceRecoveryEvent {
+    pub worker_id: String,
+    pub recovered_at_unix_ms: i64,
+}
+
 /// Summary of a single convergence loop tick.
-#[cfg(test)]
 #[derive(Debug, Clone, Serialize)]
 pub struct ConvergenceLoopTickSummary {
     pub tick_number: u64,
     pub workers_checked: usize,
     pub workers_skipped_busy: usize,
     pub staleness_checks: usize,
+    pub closures_probed: usize,
+    pub probe_failures: usize,
+    pub allowlist_rejections: usize,
     pub alerts_emitted: usize,
+    pub recoveries_emitted: usize,
     pub duration_ms: u64,
 }
 
-/// Background convergence loop that periodically checks worker drift states,
-/// runs staleness checks, and emits alerts for sustained drift or failure.
+/// Background convergence loop that periodically refreshes active canonical
+/// bound closures on idle workers, runs staleness checks, and emits debounced
+/// alerts and recovery events for sustained drift or failure (`bd-vvmd.3.4`).
 ///
-/// Follows workload-aware throttling: workers with active builds (used_slots > 0)
-/// are skipped to avoid interfering with in-flight compilations.
-#[cfg(test)]
+/// Follows workload-aware throttling: workers with active builds (`used_slots > 0`)
+/// or non-assignable status are skipped so in-flight compilations are never
+/// disturbed. Never polls inactive closures or an empty map, never accesses
+/// paths outside the allowlist, and never authorizes repair.
 pub struct ConvergenceLoop {
     convergence: Arc<RepoConvergenceService>,
     pool: crate::workers::WorkerPool,
     events: EventBus,
+    alert_manager: Option<Arc<AlertManager>>,
+    prober: Option<Arc<dyn ConvergenceClosureProber>>,
+    clock: Arc<dyn ConvergenceClock>,
     config: ConvergenceLoopConfig,
+    refresh_config: ConvergenceRefreshConfig,
+    shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
     tick_number: u64,
     tracker: HashMap<String, LoopWorkerState>,
 }
 
-#[cfg(test)]
 impl ConvergenceLoop {
     /// Create a new convergence loop.
     pub fn new(
@@ -1679,61 +2371,332 @@ impl ConvergenceLoop {
             convergence,
             pool,
             events,
+            alert_manager: None,
+            prober: None,
+            clock: Arc::new(SystemConvergenceClock),
             config,
+            refresh_config: ConvergenceRefreshConfig::default(),
+            shutdown_rx: None,
             tick_number: 0,
             tracker: HashMap::new(),
         }
     }
 
-    /// Start the background convergence loop. Returns a JoinHandle.
-    #[allow(dead_code)]
+    /// Wire the daemon [`AlertManager`] so sustained drift/failure alerts and
+    /// recoveries surface in `/status` and webhooks.
+    #[must_use]
+    pub fn with_alert_manager(mut self, alert_manager: Arc<AlertManager>) -> Self {
+        self.alert_manager = Some(alert_manager);
+        self
+    }
+
+    /// Attach a read-only [`ConvergenceClosureProber`] for refreshing active
+    /// bound canonical closures on idle workers.
+    #[must_use]
+    pub fn with_prober(mut self, prober: Arc<dyn ConvergenceClosureProber>) -> Self {
+        self.prober = Some(prober);
+        self
+    }
+
+    /// Inject a deterministic [`ConvergenceClock`] (used by unit/integration tests).
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn ConvergenceClock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Configure bounded concurrency, budgets, jitter, backoff, and allowlist.
+    #[must_use]
+    pub fn with_refresh_config(mut self, refresh_config: ConvergenceRefreshConfig) -> Self {
+        self.refresh_config = refresh_config;
+        self
+    }
+
+    /// Attach a shutdown watch channel for clean cancellation on daemon exit.
+    #[must_use]
+    pub fn with_shutdown(mut self, shutdown_rx: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.shutdown_rx = Some(shutdown_rx);
+        self
+    }
+
+    fn is_shutdown(&self) -> bool {
+        self.shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow())
+    }
+
+    fn deterministic_jitter_ms(&self) -> u64 {
+        let max_ms = self.refresh_config.jitter_max_ms;
+        if max_ms == 0 {
+            return 0;
+        }
+        // Simple deterministic splitmix64 step over tick_number so ticks
+        // spread out without requiring a CSPRNG dependency.
+        let mut x = self
+            .tick_number
+            .wrapping_add(1)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^= x >> 31;
+        x % (max_ms + 1)
+    }
+
+    /// Start the background convergence loop with bounded jitter and clean
+    /// shutdown cancellation. Returns a `JoinHandle`.
     pub fn start(mut self) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
-            use tokio::time::interval;
-
-            let mut ticker = interval(self.config.interval);
-
             info!(
                 interval_secs = self.config.interval.as_secs(),
-                "Convergence loop started"
+                max_concurrent_probes = self.refresh_config.max_concurrent_probes,
+                max_probes_per_tick = self.refresh_config.max_probes_per_tick,
+                "Background repo convergence loop started"
             );
 
+            let mut shutdown_rx = self.shutdown_rx.clone();
             loop {
-                ticker.tick().await;
+                if shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                    info!("Background repo convergence loop shutting down");
+                    break;
+                }
+                let sleep_dur =
+                    self.config.interval + Duration::from_millis(self.deterministic_jitter_ms());
+                if let Some(ref mut rx) = shutdown_rx {
+                    tokio::select! {
+                        _ = tokio::time::sleep(sleep_dur) => {}
+                        changed = rx.changed() => {
+                            if changed.is_err() || *rx.borrow() {
+                                info!("Background repo convergence loop cancelled for shutdown");
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    tokio::time::sleep(sleep_dur).await;
+                }
+                if shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                    info!("Background repo convergence loop shutting down");
+                    break;
+                }
                 self.tick().await;
             }
         })
     }
 
-    /// Execute a single convergence tick. Public for testability.
+    fn effective_allowed_roots(&self, closure: &BoundClosure) -> Vec<String> {
+        if !self.refresh_config.allowed_roots.is_empty() {
+            return self.refresh_config.allowed_roots.clone();
+        }
+        closure
+            .namespace
+            .strip_prefix("canonical:")
+            .map(|root| vec![root.to_string()])
+            .unwrap_or_default()
+    }
+
+    /// Execute a single convergence tick. Public for deterministic testing.
     pub async fn tick(&mut self) -> ConvergenceLoopTickSummary {
         self.tick_number += 1;
 
         let tick_start = Instant::now();
+        let now_ms = self.clock.now_unix_ms();
         let mut workers_checked: usize = 0;
         let mut workers_skipped_busy: usize = 0;
+        let mut closures_probed: usize = 0;
+        let mut probe_failures: usize = 0;
+        let mut allowlist_rejections: usize = 0;
         let mut alerts_emitted: usize = 0;
+        let mut recoveries_emitted: usize = 0;
 
         // 1. Run staleness checks for all tracked workers.
         self.convergence.check_staleness().await;
 
-        // 2. Iterate over all pool workers and check convergence state.
+        // 2. Snapshot pool workers and separate idle assignable workers from
+        // busy or offline workers (workload-aware throttling).
         let pool_workers = self.pool.all_workers().await;
-
+        let mut idle_workers: Vec<(WorkerId, rch_common::WorkerConfig)> = Vec::new();
         for worker in &pool_workers {
-            let worker_id = {
-                let cfg = worker.config.read().await;
-                cfg.id.clone()
-            };
-
-            // Workload-aware throttling: skip workers with active builds.
+            let cfg = worker.config.read().await.clone();
             if worker.used_slots() > 0 {
                 workers_skipped_busy += 1;
                 continue;
             }
+            let status = worker.status().await;
+            if matches!(
+                status,
+                rch_common::WorkerStatus::Disabled
+                    | rch_common::WorkerStatus::Drained
+                    | rch_common::WorkerStatus::Draining
+                    | rch_common::WorkerStatus::Unreachable
+            ) {
+                continue;
+            }
+            idle_workers.push((cfg.id.clone(), cfg));
+        }
 
+        // 3. Bounded, allowlist-checked read-only refresh of active bound
+        // closures only (recently active projects first; 0 traffic when empty).
+        if let Some(prober) = self.prober.as_ref().cloned()
+            && !self.is_shutdown()
+            && self.refresh_config.max_probes_per_tick > 0
+            && self.refresh_config.max_probes_per_worker_per_tick > 0
+        {
+            let inactive_ttl_ms = i64::try_from(
+                self.refresh_config
+                    .closure_inactive_ttl_secs
+                    .saturating_mul(1_000),
+            )
+            .unwrap_or(i64::MAX);
+            let mut scheduled: Vec<(rch_common::WorkerConfig, BoundClosure)> = Vec::new();
+            for (wid, cfg) in &idle_workers {
+                let active = self
+                    .convergence
+                    .active_bound_closures(wid, now_ms, inactive_ttl_ms)
+                    .await;
+                for closure in active
+                    .into_iter()
+                    .take(self.refresh_config.max_probes_per_worker_per_tick)
+                {
+                    scheduled.push((cfg.clone(), closure));
+                }
+            }
+            // Reconcile recently active projects first across the fleet.
+            scheduled.sort_by(|a, b| {
+                b.1.last_active_unix_ms
+                    .cmp(&a.1.last_active_unix_ms)
+                    .then_with(|| a.1.worker_id.cmp(&b.1.worker_id))
+                    .then_with(|| a.1.closure_key.cmp(&b.1.closure_key))
+            });
+            scheduled.truncate(self.refresh_config.max_probes_per_tick);
+
+            let semaphore = Arc::new(tokio::sync::Semaphore::new(
+                self.refresh_config.max_concurrent_probes.max(1),
+            ));
+            let mut join_set: tokio::task::JoinSet<(
+                WorkerId,
+                BoundClosure,
+                Result<ClosureProbeOutcome, String>,
+            )> = tokio::task::JoinSet::new();
+
+            for (cfg, closure) in scheduled {
+                if self.is_shutdown() {
+                    break;
+                }
+                let allowed_roots = self.effective_allowed_roots(&closure);
+                let validated_paths = match validate_probe_paths_against_allowlist(
+                    &closure.required_repos,
+                    &allowed_roots,
+                ) {
+                    Ok(paths) => paths,
+                    Err(err) => {
+                        allowlist_rejections += 1;
+                        probe_failures += 1;
+                        let wid = cfg.id.clone();
+                        self.convergence
+                            .record_background_probe_failure(
+                                &wid,
+                                &closure,
+                                &format!("allowlist_violation: {err}"),
+                                now_ms,
+                                self.refresh_config.backoff_base_ms,
+                                self.refresh_config.backoff_max_ms,
+                            )
+                            .await;
+                        continue;
+                    }
+                };
+
+                let sem = Arc::clone(&semaphore);
+                let prober_clone = Arc::clone(&prober);
+                let timeout = self.refresh_config.probe_timeout;
+                let mut shutdown_rx = self.shutdown_rx.clone();
+                join_set.spawn(async move {
+                    let wid = cfg.id.clone();
+                    let Ok(_permit) = sem.acquire_owned().await else {
+                        return (wid, closure, Err("probe semaphore closed".to_string()));
+                    };
+                    let result = if shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                        Err("cancelled for daemon shutdown".to_string())
+                    } else {
+                        let probe_fut = prober_clone.probe_closure(
+                            &cfg,
+                            &closure,
+                            &validated_paths,
+                            timeout,
+                        );
+                        if let Some(ref mut rx) = shutdown_rx {
+                            tokio::select! {
+                                res = tokio::time::timeout(timeout, probe_fut) => {
+                                    match res {
+                                        Ok(inner) => inner,
+                                        Err(_) => Err(format!(
+                                            "probe timed out after {}ms",
+                                            timeout.as_millis()
+                                        )),
+                                    }
+                                }
+                                _ = rx.changed() => Err("cancelled for daemon shutdown".to_string()),
+                            }
+                        } else {
+                            match tokio::time::timeout(timeout, probe_fut).await {
+                                Ok(inner) => inner,
+                                Err(_) => Err(format!(
+                                    "probe timed out after {}ms",
+                                    timeout.as_millis()
+                                )),
+                            }
+                        }
+                    };
+                    (wid, closure, result)
+                });
+            }
+
+            while let Some(joined) = join_set.join_next().await {
+                let Ok((wid, closure, outcome)) = joined else {
+                    probe_failures += 1;
+                    continue;
+                };
+                closures_probed += 1;
+                match outcome {
+                    Ok(probe_outcome) => {
+                        debug!(
+                            worker = %wid,
+                            closure = %closure.closure_key,
+                            present = probe_outcome.present_repos.len(),
+                            missing = probe_outcome.missing_repos.len(),
+                            "Background repo convergence probe completed"
+                        );
+                        self.convergence
+                            .record_background_refresh_observation(
+                                &wid,
+                                &closure,
+                                &probe_outcome,
+                                now_ms,
+                            )
+                            .await;
+                    }
+                    Err(err) => {
+                        probe_failures += 1;
+                        if !self.is_shutdown() {
+                            self.convergence
+                                .record_background_probe_failure(
+                                    &wid,
+                                    &closure,
+                                    &err,
+                                    now_ms,
+                                    self.refresh_config.backoff_base_ms,
+                                    self.refresh_config.backoff_max_ms,
+                                )
+                                .await;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Evaluate sustained drift/failure alerts and recoveries per idle worker.
+        for (worker_id, _cfg) in &idle_workers {
             workers_checked += 1;
-            let drift_state = self.convergence.get_drift_state(&worker_id).await;
+            let drift_state = self.convergence.get_drift_state(worker_id).await;
 
             let entry = self
                 .tracker
@@ -1745,7 +2708,7 @@ impl ConvergenceLoop {
                 entry.alert_cooldown -= 1;
             }
 
-            // Track consecutive drift/failure ticks.
+            let mut recovered_from_alert = false;
             match drift_state {
                 ConvergenceDriftState::Drifting => {
                     entry.drift_ticks += 1;
@@ -1755,13 +2718,39 @@ impl ConvergenceLoop {
                     entry.failure_ticks += 1;
                     entry.drift_ticks = 0;
                 }
+                ConvergenceDriftState::Ready => {
+                    entry.drift_ticks = 0;
+                    entry.failure_ticks = 0;
+                    if entry.alert_active {
+                        entry.alert_active = false;
+                        entry.alert_cooldown = 0;
+                        recovered_from_alert = true;
+                    }
+                }
                 _ => {
-                    // Ready, Converging, or Stale: reset counters.
+                    // Converging or Stale: reset consecutive drift/failure ticks.
                     entry.drift_ticks = 0;
                     entry.failure_ticks = 0;
                 }
             }
             entry.last_state = drift_state;
+
+            if recovered_from_alert {
+                let recovery = ConvergenceRecoveryEvent {
+                    worker_id: worker_id.as_str().to_string(),
+                    recovered_at_unix_ms: now_ms,
+                };
+                info!(
+                    worker_id = %worker_id,
+                    "Repo convergence recovered to Ready; clearing active drift alert"
+                );
+                self.events.emit("repo_convergence.recovered", &recovery);
+                if let Some(ref mgr) = self.alert_manager {
+                    mgr.handle_repo_convergence_recovered(worker_id.as_str());
+                }
+                recoveries_emitted += 1;
+                continue;
+            }
 
             // Determine if alert should fire. Capture needed data before borrowing self.
             let alert_info = if entry.alert_cooldown == 0 {
@@ -1777,9 +2766,14 @@ impl ConvergenceLoop {
             };
 
             if let Some((alert_type, ticks, _state)) = alert_info {
-                let alert =
-                    Self::build_alert_static(&self.convergence, &worker_id, alert_type, ticks)
-                        .await;
+                let alert = Self::build_alert_static(
+                    &self.convergence,
+                    worker_id,
+                    alert_type,
+                    ticks,
+                    now_ms,
+                )
+                .await;
                 warn!(
                     worker_id = %alert.worker_id,
                     alert_type = %alert.alert_type,
@@ -1788,9 +2782,24 @@ impl ConvergenceLoop {
                     alert.alert_type
                 );
                 self.events.emit("repo_convergence.alert", &alert);
-                // Re-borrow entry to set cooldown.
+                if let Some(ref mgr) = self.alert_manager {
+                    if alert_type == "convergence_failure" {
+                        mgr.handle_repo_convergence_failed(
+                            worker_id.as_str(),
+                            &alert.missing_repos,
+                            &alert.remediation,
+                        );
+                    } else {
+                        mgr.handle_repo_convergence_drift(
+                            worker_id.as_str(),
+                            &alert.missing_repos,
+                            &alert.remediation,
+                        );
+                    }
+                }
                 if let Some(entry) = self.tracker.get_mut(worker_id.as_str()) {
                     entry.alert_cooldown = self.config.alert_debounce_ticks;
+                    entry.alert_active = true;
                 }
                 alerts_emitted += 1;
             }
@@ -1807,25 +2816,36 @@ impl ConvergenceLoop {
         };
         self.tracker.retain(|k, _| pool_ids.contains(k));
 
-        let duration_ms = tick_start.elapsed().as_millis() as u64;
+        let duration_ms = u64::try_from(tick_start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
         let summary = ConvergenceLoopTickSummary {
             tick_number: self.tick_number,
             workers_checked,
             workers_skipped_busy,
             staleness_checks: pool_workers.len(),
+            closures_probed,
+            probe_failures,
+            allowlist_rejections,
             alerts_emitted,
+            recoveries_emitted,
             duration_ms,
         };
 
         self.events.emit("repo_convergence.loop_tick", &summary);
 
-        if alerts_emitted > 0 || self.tick_number <= 1 {
+        if alerts_emitted > 0
+            || recoveries_emitted > 0
+            || closures_probed > 0
+            || self.tick_number <= 1
+        {
             info!(
                 tick = self.tick_number,
                 checked = workers_checked,
                 skipped_busy = workers_skipped_busy,
+                probed = closures_probed,
+                probe_failures = probe_failures,
                 alerts = alerts_emitted,
+                recoveries = recoveries_emitted,
                 duration_ms = duration_ms,
                 "Convergence loop tick"
             );
@@ -1839,37 +2859,40 @@ impl ConvergenceLoop {
         worker_id: &WorkerId,
         alert_type: &str,
         ticks: u32,
+        now_ms: i64,
     ) -> ConvergenceAlert {
-        let (missing_repos, remediation) =
-            if let Some(ws) = convergence.get_worker_state(worker_id).await {
-                let missing = ws.missing_repos.clone();
-                let mut hints = Vec::new();
-                match ws.current_state {
-                    ConvergenceDriftState::Drifting => {
-                        if !missing.is_empty() {
-                            hints.push(format!(
-                                "Missing {} repo(s): {}",
-                                missing.len(),
-                                missing.join(", ")
-                            ));
-                        }
-                        hints.push("Run convergence repair to sync missing repos.".into());
+        let (missing_repos, remediation) = if let Some(ws) =
+            convergence.get_worker_state(worker_id).await
+        {
+            let missing = ws.missing_repos.clone();
+            let mut hints = Vec::new();
+            match ws.current_state {
+                ConvergenceDriftState::Drifting => {
+                    if !missing.is_empty() {
+                        hints.push(format!(
+                            "Missing {} repo(s): {}",
+                            missing.len(),
+                            missing.join(", ")
+                        ));
                     }
-                    ConvergenceDriftState::Failed => {
-                        hints.push("Convergence budgets exhausted.".into());
-                        hints.push("Run repair to reset budgets and retry convergence.".into());
-                    }
-                    _ => {}
+                    hints.push(format!(
+                            "Preview with `rch convergence dry-run {}` and repair with `rch convergence repair {}`.",
+                            worker_id, worker_id
+                        ));
                 }
-                (missing, hints)
-            } else {
-                (vec![], vec!["No convergence data available.".into()])
-            };
-
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as i64;
+                ConvergenceDriftState::Failed => {
+                    hints.push("Convergence budgets exhausted.".into());
+                    hints.push(format!(
+                        "Run `rch convergence repair {}` to reset budgets and retry convergence.",
+                        worker_id
+                    ));
+                }
+                _ => {}
+            }
+            (missing, hints)
+        } else {
+            (vec![], vec!["No convergence data available.".into()])
+        };
 
         ConvergenceAlert {
             worker_id: worker_id.as_str().to_string(),
@@ -5111,5 +6134,489 @@ mod tests {
             ConvergenceDriftState::Stale
         );
         assert!(svc.has_budget(&wid).await);
+    }
+
+    // =========================================================================
+    // Production Background Refresh, Clock/Failure Injection & Real Fixture
+    // Drift Tests (bd-vvmd.3.4)
+    // =========================================================================
+
+    struct ManualClock(std::sync::atomic::AtomicI64);
+
+    impl ManualClock {
+        fn new(now_ms: i64) -> Self {
+            Self(std::sync::atomic::AtomicI64::new(now_ms))
+        }
+
+        fn advance_ms(&self, delta_ms: i64) {
+            self.0
+                .fetch_add(delta_ms, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl ConvergenceClock for ManualClock {
+        fn now_unix_ms(&self) -> i64 {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    struct LocalFixtureProber {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl LocalFixtureProber {
+        fn new() -> Self {
+            Self {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl ConvergenceClosureProber for LocalFixtureProber {
+        fn probe_closure<'a>(
+            &'a self,
+            _worker: &'a rch_common::WorkerConfig,
+            _closure: &'a BoundClosure,
+            validated_paths: &'a [String],
+            _timeout: Duration,
+        ) -> ClosureProbeFuture<'a> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut present = Vec::new();
+                let mut missing = Vec::new();
+                let mut revisions = BTreeMap::new();
+                for path in validated_paths {
+                    let p = std::path::Path::new(path);
+                    if p.is_dir() {
+                        present.push(path.clone());
+                        if let Ok(rev) = std::fs::read_to_string(p.join(".rev")) {
+                            revisions.insert(path.clone(), rev.trim().to_string());
+                        }
+                    } else {
+                        missing.push(path.clone());
+                    }
+                }
+                Ok(ClosureProbeOutcome {
+                    present_repos: present,
+                    missing_repos: missing,
+                    revisions,
+                    duration_ms: 1,
+                })
+            })
+        }
+    }
+
+    struct RecordingScriptedProber {
+        fail: std::sync::atomic::AtomicBool,
+        probed_closures: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl RecordingScriptedProber {
+        fn new(fail: bool) -> Self {
+            Self {
+                fail: std::sync::atomic::AtomicBool::new(fail),
+                probed_closures: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn probed(&self) -> Vec<String> {
+            self.probed_closures
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl ConvergenceClosureProber for RecordingScriptedProber {
+        fn probe_closure<'a>(
+            &'a self,
+            _worker: &'a rch_common::WorkerConfig,
+            closure: &'a BoundClosure,
+            validated_paths: &'a [String],
+            _timeout: Duration,
+        ) -> ClosureProbeFuture<'a> {
+            Box::pin(async move {
+                self.probed_closures
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(closure.closure_key.clone());
+                if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err("simulated adapter failure".to_string());
+                }
+                Ok(ClosureProbeOutcome {
+                    present_repos: validated_paths.to_vec(),
+                    missing_repos: Vec::new(),
+                    revisions: BTreeMap::new(),
+                    duration_ms: 1,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_bd_vvmd_3_4_real_private_fixture_drift_alert_recovery_and_shutdown() {
+        let _guard = test_guard!();
+        let fixture_dir = tempfile::tempdir().expect("private fixture tempdir");
+        let root_str = normalize_convergence_repo_path(&fixture_dir.path().to_string_lossy());
+        let app_dir = fixture_dir.path().join("app");
+        let dep_dir = fixture_dir.path().join("sibling-dep");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::create_dir_all(&dep_dir).unwrap();
+        std::fs::write(app_dir.join(".rev"), "rev-a1").unwrap();
+        std::fs::write(dep_dir.join(".rev"), "rev-d1").unwrap();
+        let app_path = format!("{root_str}/app");
+        let dep_path = format!("{root_str}/sibling-dep");
+
+        let events = EventBus::new(128);
+        let mut rx = events.subscribe();
+        let svc = Arc::new(RepoConvergenceService::new(events.clone()));
+        let pool = crate::workers::WorkerPool::new();
+        add_test_worker(&pool, "w-fix").await;
+        let wid = WorkerId::new("w-fix");
+
+        let start_ms = current_unix_ms();
+        let clock = Arc::new(ManualClock::new(start_ms));
+        let prober = Arc::new(LocalFixtureProber::new());
+        let alerts = Arc::new(AlertManager::new(crate::alerts::AlertConfig::default()));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+        let mut cloop = ConvergenceLoop::new(
+            svc.clone(),
+            pool.clone(),
+            events.clone(),
+            ConvergenceLoopConfig {
+                interval: Duration::from_millis(20),
+                sustained_drift_ticks: 2,
+                sustained_failure_ticks: 2,
+                alert_debounce_ticks: 10,
+            },
+        )
+        .with_alert_manager(alerts.clone())
+        .with_prober(prober.clone())
+        .with_clock(clock.clone())
+        .with_refresh_config(ConvergenceRefreshConfig {
+            allowed_roots: vec![root_str.clone()],
+            jitter_max_ms: 0,
+            ..ConvergenceRefreshConfig::default()
+        })
+        .with_shutdown(shutdown_rx.clone());
+
+        // 0. Before any build binds a closure, background loop performs ZERO probes.
+        let s0 = cloop.tick().await;
+        assert_eq!(s0.closures_probed, 0);
+        assert_eq!(prober.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 1. Bind a canonical closure from one authenticated build (no further builds!).
+        let obs = make_observation(
+            "w-fix",
+            1,
+            &format!("canonical:{root_str}"),
+            &app_path,
+            &[app_path.as_str(), dep_path.as_str()],
+            &[app_path.as_str(), dep_path.as_str()],
+            &[],
+            start_ms,
+            1,
+            Some(svc.daemon_incarnation()),
+        );
+        assert!(svc.record_build_observation(&obs).await.unwrap().accepted);
+
+        // First tick captures baseline revisions -> Ready, 0 alerts.
+        clock.advance_ms(1_000);
+        let s1 = cloop.tick().await;
+        assert_eq!(s1.closures_probed, 1);
+        assert_eq!(s1.alerts_emitted, 0);
+        assert_eq!(
+            svc.get_drift_state(&wid).await,
+            ConvergenceDriftState::Ready
+        );
+
+        // 2. Mutate private fixture on disk (remove sibling-dep) with NO further builds.
+        std::fs::remove_dir_all(&dep_dir).unwrap();
+        clock.advance_ms(1_000);
+        let s2 = cloop.tick().await;
+        assert_eq!(s2.closures_probed, 1);
+        assert_eq!(s2.alerts_emitted, 0, "hysteresis waits for sustained drift");
+        assert_eq!(
+            svc.get_drift_state(&wid).await,
+            ConvergenceDriftState::Drifting
+        );
+
+        // Second sustained drift tick -> emits EXACTLY ONE alert to EventBus + AlertManager.
+        clock.advance_ms(1_000);
+        let s3 = cloop.tick().await;
+        assert_eq!(s3.alerts_emitted, 1);
+        let active_alerts = alerts.active_alerts();
+        assert_eq!(active_alerts.len(), 1);
+        assert_eq!(active_alerts[0].kind, "repo_convergence_drift");
+        assert_eq!(active_alerts[0].state, "active");
+
+        // Additional ticks within debounce window emit ZERO extra alerts.
+        clock.advance_ms(1_000);
+        let s4 = cloop.tick().await;
+        assert_eq!(s4.alerts_emitted, 0);
+
+        // 3. Restore sibling-dep at original revision -> detects recovery and clears alert.
+        std::fs::create_dir_all(&dep_dir).unwrap();
+        std::fs::write(dep_dir.join(".rev"), "rev-d1").unwrap();
+        clock.advance_ms(1_000);
+        let s5 = cloop.tick().await;
+        assert_eq!(s5.recoveries_emitted, 1);
+        assert_eq!(
+            svc.get_drift_state(&wid).await,
+            ConvergenceDriftState::Ready
+        );
+        let cleared_alerts = alerts.active_alerts();
+        assert_eq!(cleared_alerts.len(), 1);
+        assert_eq!(cleared_alerts[0].state, "cleared_pending_clean");
+
+        // Also detect revision-only drift without directory deletion!
+        std::fs::write(dep_dir.join(".rev"), "rev-d2-drifted").unwrap();
+        clock.advance_ms(1_000);
+        let _ = cloop.tick().await;
+        assert_eq!(
+            svc.get_drift_state(&wid).await,
+            ConvergenceDriftState::Drifting,
+            "revision drift in bound repo must be detected without a new build"
+        );
+
+        // Verify EventBus saw exactly 1 alert and 1 recovery for the first drift episode.
+        let mut bus_alerts = 0usize;
+        let mut bus_recoveries = 0usize;
+        while let Ok(Ok(msg)) = tokio::time::timeout(Duration::from_millis(5), rx.recv()).await {
+            let parsed: serde_json::Value = serde_json::from_str(&msg).unwrap();
+            match parsed["event"].as_str() {
+                Some("repo_convergence.alert") => bus_alerts += 1,
+                Some("repo_convergence.recovered") => bus_recoveries += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(bus_alerts, 1);
+        assert_eq!(bus_recoveries, 1);
+
+        // 4. Verify clean shutdown via watch channel finishes promptly.
+        let handle = cloop.start();
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("convergence loop must exit cleanly on shutdown signal")
+            .expect("convergence loop task join ok");
+    }
+
+    #[tokio::test]
+    async fn test_bd_vvmd_3_4_clock_and_adapter_failures_backoff_explicit_stale_and_no_inactive_polling()
+     {
+        let _guard = test_guard!();
+        let events = EventBus::new(64);
+        let svc = Arc::new(RepoConvergenceService::new(events.clone()));
+        let pool = crate::workers::WorkerPool::new();
+        add_test_worker(&pool, "w-fail").await;
+        let wid = WorkerId::new("w-fail");
+
+        let t0 = current_unix_ms();
+        let clock = Arc::new(ManualClock::new(t0));
+        let prober = Arc::new(RecordingScriptedProber::new(true));
+
+        // Seed two bound closures: older-app (earlier) and recent-app (more recent).
+        let old_obs = make_observation(
+            "w-fail",
+            1,
+            "canonical:/data/projects",
+            "/data/projects/older-app",
+            &["/data/projects/older-app"],
+            &["/data/projects/older-app"],
+            &[],
+            t0 - 10_000,
+            1,
+            Some(svc.daemon_incarnation()),
+        );
+        let recent_obs = make_observation(
+            "w-fail",
+            2,
+            "canonical:/data/projects",
+            "/data/projects/recent-app",
+            &["/data/projects/recent-app"],
+            &["/data/projects/recent-app"],
+            &[],
+            t0,
+            1,
+            Some(svc.daemon_incarnation()),
+        );
+        assert!(
+            svc.record_build_observation(&old_obs)
+                .await
+                .unwrap()
+                .accepted
+        );
+        assert!(
+            svc.record_build_observation(&recent_obs)
+                .await
+                .unwrap()
+                .accepted
+        );
+
+        // Patch last_active_unix_ms deterministically so older-app is strictly older than recent-app.
+        {
+            let mut bound = svc.bound_closures.write().await;
+            let map = bound.get_mut("w-fail").unwrap();
+            map.get_mut(&ClosureObservationKey {
+                namespace: "canonical:/data/projects".to_string(),
+                closure_key: "/data/projects/older-app".to_string(),
+            })
+            .unwrap()
+            .last_active_unix_ms = t0 - 10_000;
+            map.get_mut(&ClosureObservationKey {
+                namespace: "canonical:/data/projects".to_string(),
+                closure_key: "/data/projects/recent-app".to_string(),
+            })
+            .unwrap()
+            .last_active_unix_ms = t0;
+        }
+
+        let mut cloop = ConvergenceLoop::new(
+            svc.clone(),
+            pool.clone(),
+            events,
+            ConvergenceLoopConfig::default(),
+        )
+        .with_prober(prober.clone())
+        .with_clock(clock.clone())
+        .with_refresh_config(ConvergenceRefreshConfig {
+            max_probes_per_worker_per_tick: 1,
+            max_probes_per_tick: 1,
+            closure_inactive_ttl_secs: 60,
+            backoff_base_ms: 10_000,
+            backoff_max_ms: 40_000,
+            allowed_roots: vec!["/data/projects".to_string()],
+            ..ConvergenceRefreshConfig::default()
+        });
+
+        // Tick 1: per-worker budget=1 MUST reconcile recent-app FIRST; failure applies backoff.
+        let s1 = cloop.tick().await;
+        assert_eq!(s1.closures_probed, 1);
+        assert_eq!(s1.probe_failures, 1);
+        assert_eq!(
+            prober.probed(),
+            vec!["/data/projects/recent-app".to_string()]
+        );
+
+        // Tick 2 (1s later): recent-app is in 10s backoff, so older-app gets probed and fails too;
+        // once all observations lose evidence, worker transitions explicitly to Stale (never Failed).
+        clock.advance_ms(1_000);
+        let s2 = cloop.tick().await;
+        assert_eq!(s2.closures_probed, 1);
+        assert_eq!(s2.probe_failures, 1);
+        assert_eq!(
+            svc.get_drift_state(&wid).await,
+            ConvergenceDriftState::Stale,
+            "probe failure must mark Stale explicitly and never Failed or Ready"
+        );
+        assert!(svc.has_budget(&wid).await);
+
+        // Tick 3 (1s later): both closures are in backoff -> 0 traffic!
+        clock.advance_ms(1_000);
+        let s3 = cloop.tick().await;
+        assert_eq!(s3.closures_probed, 0, "backoff must bound probe traffic");
+
+        // Advance clock past closure_inactive_ttl_secs (60s) -> inactive closures are pruned and NEVER polled!
+        clock.advance_ms(120_000);
+        prober
+            .fail
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let s4 = cloop.tick().await;
+        assert_eq!(
+            s4.closures_probed, 0,
+            "inactive closures past TTL must never be polled"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_bd_vvmd_3_4_allowlist_blocks_paths_outside_allowed_roots_before_probing() {
+        let _guard = test_guard!();
+        let events = EventBus::new(64);
+        let svc = Arc::new(RepoConvergenceService::new(events.clone()));
+        let pool = crate::workers::WorkerPool::new();
+        add_test_worker(&pool, "w-allow").await;
+        let wid = WorkerId::new("w-allow");
+
+        let t0 = current_unix_ms();
+        let clock = Arc::new(ManualClock::new(t0));
+        let prober = Arc::new(RecordingScriptedProber::new(false));
+
+        // Seed an observation whose required repo includes a path outside /data/projects.
+        let obs = make_observation(
+            "w-allow",
+            1,
+            "canonical:/data/projects",
+            "/data/projects/app",
+            &["/data/projects/app", "/etc/secret"],
+            &["/data/projects/app", "/etc/secret"],
+            &[],
+            t0,
+            1,
+            Some(svc.daemon_incarnation()),
+        );
+        assert!(svc.record_build_observation(&obs).await.unwrap().accepted);
+
+        let mut cloop = ConvergenceLoop::new(
+            svc.clone(),
+            pool.clone(),
+            events,
+            ConvergenceLoopConfig::default(),
+        )
+        .with_prober(prober.clone())
+        .with_clock(clock)
+        .with_refresh_config(ConvergenceRefreshConfig {
+            allowed_roots: vec!["/data/projects".to_string()],
+            ..ConvergenceRefreshConfig::default()
+        });
+
+        let summary = cloop.tick().await;
+        assert_eq!(summary.allowlist_rejections, 1);
+        assert_eq!(summary.closures_probed, 0);
+        assert!(
+            prober.probed().is_empty(),
+            "prober must NEVER be called for paths outside allowlist"
+        );
+        assert_eq!(
+            svc.get_drift_state(&wid).await,
+            ConvergenceDriftState::Stale
+        );
+
+        // Parent traversal is also rejected locally.
+        assert!(
+            validate_probe_paths_against_allowlist(
+                &["/data/projects/../etc/passwd".to_string()],
+                &["/data/projects".to_string()],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_bd_vvmd_3_4_posix_probe_command_is_readonly_and_parses_revisions() {
+        let paths = vec![
+            "/data/projects/app".to_string(),
+            "/data/projects/dep one".to_string(),
+        ];
+        let cmd = build_readonly_closure_probe_command(&paths).unwrap();
+        assert!(cmd.starts_with("for p in "), "must be pure POSIX sh loop");
+        assert!(cmd.contains("git -C"), "must probe revision read-only");
+        assert!(!cmd.contains("git pull") && !cmd.contains("rm -"));
+
+        let stdout = "PRESENT\tdeadbeef\t/data/projects/app\nMISSING\t-\t/data/projects/dep one\n";
+        let outcome = parse_readonly_closure_probe_output(stdout, &paths, 12).unwrap();
+        assert_eq!(outcome.present_repos, vec!["/data/projects/app"]);
+        assert_eq!(outcome.missing_repos, vec!["/data/projects/dep one"]);
+        assert_eq!(
+            outcome
+                .revisions
+                .get("/data/projects/app")
+                .map(String::as_str),
+            Some("deadbeef")
+        );
+
+        // Empty/truncated output fails closed instead of reporting Ready.
+        assert!(parse_readonly_closure_probe_output("", &paths, 5).is_err());
     }
 }
