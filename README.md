@@ -36,7 +36,39 @@ curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/remote_compilati
 
 **Solution**: RCH runs as a Claude Code PreToolUse hook, classifies build-like commands in milliseconds, executes them on remote workers, and returns artifacts/output as if they ran locally.
 
+The default below applies to ordinary hook traffic while the command is still
+safe to start locally. A request can also require remote execution, and a
+command that may already have started needs a different recovery path.
+
 **Design constraint**: RCH is fail-open. If remote execution is not safe/possible, commands run locally.
+
+### Try the decision before running a build
+
+From a Cargo workspace, start with two read-only questions. The first asks
+how RCH understands the command. The second asks how the fleet would handle
+it right now. Neither reserves a worker or starts the build.
+
+```bash
+rch diagnose "cargo check --workspace"
+rch --json admit -- cargo check --workspace
+```
+
+Look at `data.recommendation` in the second response. An `offload` recommendation
+can become a queue wait if another agent takes the last slot. To run the check
+only where it can be offloaded, use a separate invocation.
+
+```bash
+rch exec --require-remote -- cargo check --workspace
+```
+
+| What you want to understand | Where to start |
+|---|---|
+| Why a command stays on your machine | [How RCH reads a shell command](#how-rch-reads-a-shell-command) |
+| Why two builds land on different workers | [How the daemon chooses a worker](#how-the-daemon-chooses-a-worker) |
+| What survives a disconnected terminal | [Same-identity job recovery](#same-identity-job-recovery) |
+| When a warm worker can skip a compiler invocation | [Worker-local Rust dependency caching](#worker-local-rust-dependency-caching) |
+| What a cache cleanup would actually touch | [Inspecting a RABS store](#inspecting-a-rabs-store) |
+| How to test a small edit in a busy checkout | [Clean Git overlays for shared working trees](#clean-git-overlays-for-shared-working-trees) |
 
 ---
 
@@ -161,6 +193,33 @@ RCH explicitly does **not** intercept local-mutating or interactive patterns (ex
   `nix profile`, `nix flake update`, `nix store gc`, `nix-env`, `nix-shell`
 - Watch/background/piped/redirected commands where deterministic offload is unsafe
 
+### How RCH reads a shell command
+
+Most commands passing through an agent hook have nothing to do with a build.
+The [classifier](rch-common/src/patterns.rs) rejects empty input early, checks
+shell structure, then looks at the normalized command word. A fast keyword
+filter and exclusions such as `cargo clean` come before the detailed rules
+for each tool. Those rules produce a command kind, a confidence score and a
+reason. The hook can make this decision without probing every worker.
+
+| Shell input | What matters |
+|---|---|
+| `printf '%s' 'cargo check'` | The executable is `printf`. Quoted build text is data. |
+| `RUST_BACKTRACE=1 cargo test --lib` | The leading assignment leaves `cargo test` as the command to classify. |
+| `cargo clean` | The caller wants to modify the local target directory. |
+| `cargo check --lib 2>&1 \| head -n 20` | The hook can keep this output filter on the caller and offload the build. |
+| `cat input \| cargo test` | Moving just the test would separate it from its input stream. |
+
+This distinction matters when diagnosing a surprising decision. For example,
+the following prints the classifier's answer alongside the hook's decision.
+The confidence score describes the command match. It says nothing about spare
+capacity or the chance of a cache hit.
+
+```bash
+rch --json diagnose "cargo test --lib" |
+  jq '.data | {classification, threshold, decision, required_runtime}'
+```
+
 ### Yarn Berry / Plug'n'Play preparation
 
 Linux workers can prepare Yarn Berry projects using the standard project-local
@@ -244,6 +303,81 @@ Workspace crates:
 - `rch-wkr/`: Worker execution/caching agent
 - `rch-common/`: Shared protocol/types/patterns/UI foundations
 - `rch-telemetry/`: Telemetry collection/storage integration
+- [`rch-hook/`](rch-hook/src/main.rs) reads the hook event and hands an eligible command back to the agent as a rewrite.
+- [`rabs-wrap/`](rabs-wrap/src/main.rs) and [`rabsd/`](rabsd/src/coord/live.rs) handle optional compiler-level reuse on a Linux worker.
+- [`rabs-cas/`](rabs-cas/src/metadata_store.rs) maintains the content-addressed store, including object locations, pins and publication records.
+
+### Following one Cargo command
+
+Suppose two agents run `cargo test --lib` in the same project a minute apart.
+Several different mechanisms can save work on the second invocation.
+
+1. **The shell keeps its job.** For a supported Bash hook event the frontend
+   returns a rewritten command using `rch exec`. It copies the other tool input
+   fields, including the caller's timeout. The shell still owns the supported
+   output redirection and the caller sees the command's exit status.
+2. **The daemon places the work.** `rchd` can prefer the worker that just ran
+   the first test. If its slots are occupied, the second build can queue or
+   use another eligible worker according to the request.
+3. **The transfer reuses files.** On the ordinary Unix path, rsync updates a
+   worker mirror. A sibling crate referenced by a path dependency may be part
+   of the upload even though the command started in just one repository.
+4. **Cargo decides what is fresh.** A reusable worker target directory lets
+   Cargo check its existing fingerprints. If Cargo does invoke `rustc`, an
+   opt-in RABS wrapper can separately check for an eligible dependency result.
+5. **The caller gets the result for this invocation.** The command's artifact
+   policy determines what comes back. The test process can still fail after
+   every dependency was reused. An old binary on the caller cannot prove
+   that a requested output arrived.
+
+These decisions have different scopes. A warm source mirror saves transfer
+work. A warm Cargo target can avoid invoking a compiler. A served RABS result
+can save a compiler invocation even with a fresh target. None of those
+observations establishes that a test passed.
+
+### How the daemon chooses a worker
+
+The [selector](rchd/src/selection.rs) checks eligibility before it scores
+workers. For example, a worker outside a requested set, one lacking a
+required tool, or one without the necessary slots cannot win by having a
+fast CPU. An eligible project affinity pin can settle the choice before the
+general ranking step.
+
+The default `balanced` strategy combines speed, available slots, health,
+estimated cache warmth, network quality and configured priority. For a
+worker with nonzero effective capacity, the slot component before weighting is
+
+```text
+u = min(used slots / effective total slots, 1)
+slot contribution = (1 - u) × (1 - u / 2)
+```
+
+An idle eight-slot worker contributes `1` on this dimension. With four slots
+busy it contributes `0.375`. With six busy it contributes `0.15625`. A
+four-slot request would already have excluded that last worker. The score
+helps distribute smaller requests among the remaining choices. The selector
+also applies penalties for conditions such as a recovering circuit or
+admission pressure, then adds a weighted disk-headroom term.
+
+Cache warmth is an estimate based on recent activity for a **worker and
+project pair**. A build gets full recency credit for the first hour. Credit
+falls linearly to 0.5 at six hours and 0.2 at 24 hours, then decays
+exponentially. For tests, the tracker takes the larger of recent test
+warmth and 40% of build warmth. Balanced scoring multiplies that estimate by
+1.5 and caps it at 1. This gives a worker that has already compiled the test
+harness an advantage over one that has only built the library.
+
+To investigate a particular choice, inspect the simulated candidates. Start
+with exclusions before adjusting the ranking weights.
+
+```bash
+rch --json diagnose "cargo test --lib" |
+  jq '.data.worker_selection.inventory[]? | {worker_id, outcome, reason_codes, reason}'
+```
+
+Use the [placement controls](#placement-controls) to repeat a measurement on
+the same worker. A worker selection preview cannot reserve capacity for a
+later command.
 
 ---
 
@@ -258,6 +392,50 @@ RCH now includes a deterministic reliability stack for multi-repo and multi-work
 - **Process triage/remediation**: bounded TERM/KILL escalation with audit trail.
 - **Cancellation orchestration**: deterministic cancellation metadata and worker health integration.
 - **Unified posture/reporting**: status output includes posture, convergence state, pressure, and actionable remediation hints.
+
+### Why a worker with free space can decline a build
+
+The daemon chooses a worker using the information available at selection
+time. On a supervised build the worker also checks resources just before
+launch. Two dispatchers can see the same free space. If both spent it,
+one build could fill the disk while the other was linking.
+
+The [worker reservation ledger](rch-wkr/src/disk_supervisor/ledger.rs)
+serializes admission. For each filesystem involved, the worker adds the
+requested growth budget to the budgets already reserved on that device.
+It then adds the largest applicable free-space floor once. Every device
+must have at least that much available, and CPU admission must pass too.
+
+For example, suppose a worker has 54 GiB free on one filesystem. A running
+build has reserved 22 GiB there, the next request needs 25 GiB and the
+larger of their two floors is 8 GiB. The worker needs 55 GiB available to
+admit both. A different filesystem with room to spare cannot cover the
+shortfall. Waiting for the first reservation to end can be enough.
+
+`RCH-E330` can describe either an admission refusal or a limit reached
+during execution. To consider another worker after a disk refusal, RCH
+requires evidence that the command never started and that disk growth was
+zero. It also checks ownership and release of the first attempt. The error
+number alone is insufficient grounds to resubmit.
+
+### When a retry is safe
+
+The important question after an interruption is whether the original command
+could have started. Consider a test that writes a report or updates a fixture.
+Losing the connection after launch tells you nothing about those side effects.
+
+| What the caller observes | What to do |
+|---|---|
+| An ordinary best-effort hook cannot offload before launch | Allow the local command when policy permits it. |
+| A strict request reports a retryable prelaunch refusal (exit `103`) | Back off and retry the request when capacity returns. |
+| RCH rejects the command form (`RCH-E301`) | Check the original arguments with `rch diagnose`. Use direct Cargo arguments for a build. |
+| Cargo ran and returned `101` | Inspect the compilation or test diagnostics. The remote failure is the command's result. |
+| Required outputs could not be collected (exit `102`) | Check the delivery error and the recorded job. A successful compiler exit alone cannot establish delivery. |
+| A durable job loses contact after launch | Use `rch jobs` and the original wrapper ID to [attach or recover](#same-identity-job-recovery) before considering a new submission. |
+
+For automation, read the accompanying outcome and error details as well as
+the exit code. An arbitrary job can itself return the same numeric status as
+an RCH diagnostic.
 
 ---
 
@@ -275,7 +453,73 @@ reports that it manages an installed `rch` skill, or when you pass
 `--skip-skill` (or set `RCH_SKIP_SKILL=1`, which suits unattended updaters).
 Skipping the skill never affects the binaries, the hook or the daemon.
 
+Choose the installation by the job each host performs.
+
+| Host | Installer option | What to check |
+|---|---|---|
+| Dispatcher | `--local` (default) | `rch` and `rchd` are on the intended path. The hook prefers an executable sibling `rch-hook`. |
+| SSH worker | `--worker` | The SSH account can find `rch-wkr`, the selected toolchain and rsync in its non-interactive environment. |
+| Host using the optional RABS tools | `--with-rabs` alongside the appropriate mode | The complete matching toolset is available for that Linux GNU target. Installing it alone leaves cache use opt-in. |
+
+Use `bash install.sh --help` from a checkout to see the modes supported by
+that installer. `--require-signature` requires Minisign verification for
+downloaded release archives. See the [security model](#security-model) for
+the distinction between the installer script and the packages it downloads.
+
+#### Check what the shell and hook will run
+
+On the dispatcher, compare the version and build identity of the installed
+programs. A shell may find an executable in a different directory from the
+one configured in an agent's hook.
+
+```bash
+command -v rch rch-hook rchd
+rch --version
+rch-hook --version
+rchd --version
+```
+
+On the worker, check `command -v rch-wkr` and `rch-wkr --version` from the
+SSH account. A dispatcher install normally includes `rch-wkr` for fleet
+deployment too. That copy tells you what the dispatcher can deploy. The
+worker's version tells you what it can execute.
+
+The installer checks the selected core files before replacing binaries.
+Each must be a nonempty, readable, executable regular file. An archive
+without `rch-hook` cannot leave an installed frontend paired with a
+different CLI. A worker-only install checks `rch-wkr` independently.
+The optional Linux GNU toolset uses `rabs-install` to probe a staged
+generation before activating it. `RCH_RABS_INSTALL_DIR` lets the worker
+account keep that generation in a separate bin directory.
+
 ### From Source
+
+For a dispatcher and its workers, build from the workspace root with the
+toolchain in [`rust-toolchain.toml`](rust-toolchain.toml). The three commands
+below mirror the profile split in the [core packaging recipe](packaging/dsr-split-profile.toml).
+Run the worker build on a host targeting the worker's OS and architecture.
+
+```bash
+cargo build --locked --profile wrapper-release -p rch --bin rch
+cargo build --locked --profile wrapper-release -p rch-hook --bin rch-hook
+cargo build --locked --profile daemon-release -p rchd -p rch-wkr --bin rchd --bin rch-wkr
+```
+
+With Cargo's default target directory, look for `rch` and `rch-hook` under
+`target/wrapper-release/` and the daemon and worker under
+`target/daemon-release/`. Put the dispatcher frontends side by side. Separate
+Cargo invocations keep the full CLI's UI dependencies out of the synchronous
+frontend. The wrapper profile favors small binaries and allows panic
+unwinding for containment. The daemon profile favors sustained throughput
+and retains symbols for diagnosing failures.
+
+<details>
+<summary>Ordinary Cargo release layout for a two-binary build</summary>
+
+The generic release profile aborts on panic and this example omits the
+dedicated hook and worker. Use the split profiles above for deployment.
+The copy commands assume an existing `~/.local/bin` and will replace
+same-named executables there.
 
 ```bash
 git clone https://github.com/Dicklesworthstone/remote_compilation_helper.git
@@ -285,7 +529,18 @@ cp target/release/rch ~/.local/bin/
 cp target/release/rchd ~/.local/bin/
 ```
 
+</details>
+
 ### Source Build Note
+
+**Workspace sources.** Cargo needs registry access and the pinned Git
+revision of Asupersync unless those inputs are already cached. The
+`[patch.crates-io]` entries in [`Cargo.toml`](Cargo.toml) keep the runtime,
+kernel, evidence and decision crates on one source identity. `--locked`
+checks the dependency resolution against `Cargo.lock`. It still permits
+Cargo to fetch missing sources.
+
+**Terminal UI and output libraries.**
 
 All dependencies — including the FrankenTUI (`ftui-*`), `rich_rust`, and TOON
 (`tru`) crates — resolve from crates.io, so a clean `git clone && cargo build`
@@ -423,6 +678,11 @@ rch rabs worker|doctor|inventory
 rch rabs worker reconcile <WORKER>
 ```
 
+For `rch rabs gc`, `--mode` applies to `plan` and `run`. Use `history --limit N`
+to read the latest N receipts across both modes (default 50, maximum 1,000).
+The [store inspection guide](#inspecting-a-rabs-store) shows how to select
+the right store and interpret the counts.
+
 On macOS, daemon autostarts defer to a registered `com.rch.daemon` launchd
 service without restarting its running process. The managed daemon waits if
 another daemon still owns its socket. A private daemon bypasses this service
@@ -500,6 +760,12 @@ recovery through the existing native owners. See the [native Cargo subcommand
 installation and usage](docs/rabs-canonical-cargo.md#native-cargo-subcommand);
 the legacy bundle installer still selects the script launcher.
 
+The `cargo rabs` examples below assume that Cargo finds the **native**
+`cargo-rabs` on `PATH`, as installed by `install.sh --with-rabs`.
+Check `command -v cargo-rabs` on the submitting
+machine when a flag is missing. The worker has its own executable search
+path and does not inherit the dispatcher's installation.
+
 The native Rust `rabs-cargo` entry point accepts local and shared-coordinator
 profiles, including `run` and executing `bench` with closed or captured file
 input. For example:
@@ -512,6 +778,285 @@ rabs-cargo --remote PROFILE.json --rabsd /absolute/path/to/rabsd \
 It uses an explicit captured toolchain, retains one private operation profile,
 and hands off once to the native driver. See the [native command's build and
 usage instructions](docs/rabs-canonical-cargo.md#native-canonical-cargo-entry-point).
+
+### Worker-local Rust dependency caching
+
+RABS is the optional Asupersync-native Accelerated Build Sidecar. It is
+useful when several builds reach the same Linux worker but use separate Cargo
+target directories. For example, two branches may use identical versions of
+a dependency with the same compiler flags. Sharing an eligible dependency
+result can avoid repeating that work while each build keeps its own target
+directory, project sources and final outputs.
+
+#### Pick where Cargo should run
+
+| Invocation | Where Cargo runs | What it requests |
+|---|---|---|
+| `rch exec --require-remote -- cargo check` | An admitted RCH worker | Ordinary remote execution with the caller's configured cache settings |
+| `RCH_RABS_WORKER_CACHE=1 rch exec --require-remote -- cargo check` | An admitted RCH worker | Add dependency-cache preparation for a literal Cargo command on Linux |
+| `cargo rabs --rabs-remote check` or `rabs-cargo --rch check` | An admitted RCH worker | Require remote placement, request a source-content receipt and enable worker-local preparation |
+| `cargo rabs --rabs-no-start --rabs-require-daemon check` | The local Linux machine | Attach to a suitable running daemon or refuse before Cargo starts |
+| `cargo rabs --rabs-canonical-remote PROFILE.json -- check` | The coordinator in the profile | Submit captured inputs and collect verified outputs over the canonical transport |
+
+The local daemon controls go before the Cargo arguments. The native frontend
+rejects them in combination with `--rabs-remote`. On the RCH path, the
+dispatcher reads `RCH_RABS_WORKER_CACHE`. Only the exact value `1` enables
+the adapter. The worker resolves its own daemon, wrapper, configuration and
+state paths. Pointing a dispatcher variable at a local executable cannot
+install that executable on a worker.
+
+Use matching builds of `rch-wkr`, `rabsd` and `rabs-wrap` on the worker.
+The [worker setup guide](docs/rabs-rch-worker-cache.md) covers executable
+discovery, toolchain selection, opt-outs and preparation timeouts. Separate
+workers keep separate stores. Choosing a different worker can turn a likely
+hit into a cold build.
+
+#### What the worker checks before starting Cargo
+
+The [native preparer](rch-wkr/src/worker_cache/prepare.rs) asks the selected
+`rabsd` binary what it would start. It then checks the process actually
+listening at the configured Unix socket. These are separate observations.
+An executable on disk can have the right build identity while a process
+started from a different build still owns the socket.
+
+Run these checks **as the worker account**, with the same configuration and
+environment as the build. The first command reads configuration. The second
+contacts an existing daemon and will fail if none is listening.
+
+```bash
+RABS_LIVE_DEPENDENCY=1 rabsd --check-config |
+  jq '{v, socket_path, build_identity, live_dependency, release_authorization}'
+rabsd --coord-status |
+  jq '{v, build_identity, live_dependency, available, authority_held,
+       authority_term, cas_mounted, release_mode, release_standing}'
+```
+
+For startup and reuse, the worker checks the socket owner and peer
+credentials, negotiates version 1 for both transport and application, and
+compares the build identity exactly. The coordinator must be available,
+serve live dependencies, hold authority and have its store mounted. A
+requested dependency pool must also match. If these conditions hold, the
+release policy determines whether preparation can continue.
+
+| Requested policy | Running daemon | Admission condition |
+|---|---|---|
+| `advisory` (default) | `advisory` | The verdict is reported. An absent or expired verdict alone does not block preparation. |
+| `advisory` | `required` | The running daemon must report `authorized`. |
+| `required` | `advisory` | Refused even when the daemon has a positive verdict. It would enforce the wrong policy on later requests. |
+| `required` | `required` | The running daemon must report `authorized`. |
+
+Set `RABS_RELEASE_AUTHORIZATION` in the worker environment to select the
+policy. A required verdict covers a particular build, needs a nonzero replay
+count and must still satisfy its validity and clock checks. The coordinator
+checks authorization again when serving. Give concurrently running builds
+with different daemon policies separate `RABS_STATE_DIR` and
+`RABS_SOCKET_PATH` values.
+
+**A socket pathname can outlive a process.** After setup the worker checks
+the socket again and passes the peer PID, device, inode and change time to
+the wrapper in the internal `RABS_WORKER_ENDPOINT` variable. The Linux
+wrapper checks every connection, including a reconnect after waiting for
+another compiler. A daemon restarted at the same path must earn its own
+admission. Wrappers without this check cannot enforce the handoff.
+
+**Remote placement and cache setup have separate failure policies.** A
+confirmed preparation failure can run the original Cargo command once on
+the selected worker with cache consultation disabled. The dispatcher has
+still satisfied a remote-only request. Requiring a daemon through the
+local controls instead gives exit `2` on confirmed setup failure. If the
+worker cannot confirm cleanup of its preparation processes, it returns
+`255` without starting Cargo. Once Cargo starts, the preparer has no retry
+loop that could launch a second copy.
+
+#### What makes two compiler actions equivalent
+
+The [action key](rabs-key/src/action_key.rs) covers more than a crate name
+and version. RABS encodes the key epoch, path-projection epoch, action class
+and twelve typed component digests in a fixed order, then hashes that
+encoding with SHA-256 in the action-key domain. Each digest includes a
+domain so that, for example, an environment digest cannot stand in for
+an input-manifest digest with the same bytes.
+
+| Inputs in the [action descriptor](rabs-protocol/src/descriptor.rs) | Why they affect reuse |
+|---|---|
+| Normalized invocation and virtual working directory | Flags and relative path resolution can change the compiler's result. |
+| Action inputs, negative dependencies and dependency inputs | A recorded lookup that found no file can matter. Adding the missing file may change what the compiler reads. |
+| Toolchain, output platform and environment | The same sources can produce different code under a different compiler, target or environment. |
+| Sandbox policy, build-path policy and execution semantics | Reuse requires compatible assumptions about what the compiler can observe. |
+| Output declarations | A metadata-only result cannot satisfy a request for a linked artifact. |
+
+When two callers request the same eligible action, the coordinator can ask
+one wrapper to wait for the other. The [singleflight protocol](rabs-wrap/src/singleflight.rs)
+bounds that wait and tracks who owns execution. Even for a matching key,
+serving still depends on publication, trust, verification and the ability
+to install the requested outputs. A verification sample deliberately runs
+the compiler. Once a wrapper accepts an installation, a broken connection
+cannot safely grant it permission to compile the same action again.
+
+To investigate a miss, use `rch why miss --prior-key KEY_A --current-key KEY_B`
+with two recorded action keys and the matching `--cas-root`. The comparison
+identifies which input components differ. If the key matched but serving
+was refused, use the recorded outcome instead, for example
+`rch why refusal --outcome trust-refused`.
+
+### Inspecting a RABS store
+
+Start by identifying the storage you care about. `rch cache status` and
+`rch gc` inspect worker directories across the fleet. `rch rabs` opens a
+content-addressed store (CAS) **on the machine running the command**. For a
+worker-local cache, log in to that worker as the account running `rabsd` and
+use a matching `rch` CLI there. The CAS root is the directory containing
+`meta.sqlite`. An explicit `--cas-root` wins over `$RABS_STATE_DIR/cas`,
+which in turn takes precedence over `$HOME/.cache/rch/rabs-state/cas`.
+
+The following session inspects an existing store. The `jq` examples select
+fields from JSON so you can see the totals without a long list of paths.
+
+```bash
+cas="${RABS_STATE_DIR:-$HOME/.cache/rch/rabs-state}/cas"
+rch --json rabs inventory --cas-root "$cas"
+rch --json rabs doctor --cas-root "$cas"
+rch --json rabs telemetry --cas-root "$cas"
+rch --json rabs quarantine list --cas-root "$cas"
+rch --json rabs gc plan --cas-root "$cas" --budget 32 --max-listed 0 |
+  jq '.data | {seq, budget, reclaim_total, protected_total, truncated, reason_counts}'
+rch --json rabs gc history --cas-root "$cas" --limit 5 |
+  jq '.data.entries[] | {seq, planned, reclaimed, skipped, unaccounted}'
+```
+
+`inventory` combines store metadata with a saved in-memory cache summary
+and a directory scan. Project namespaces outside the viewer's allowlist
+appear as a count. `doctor` proposes resolutions for stale operations and
+pins. `telemetry` reports durable state. For a particular object, use
+`rch rabs locate DOMAIN:HEX` with its complete object key. If a location
+is quarantined, `rch rabs quarantine inspect location STORE_PATH` explains
+that copy's status. Pass the same `--cas-root` to both commands.
+
+For a release decision, compare the live coordinator's standing with the
+verdict for **that coordinator's build**. Without `--build` the inspection
+defaults to the identity derived by the inspecting CLI. Use the same
+worker environment and `cas` variable as above.
+
+```bash
+build=$(rabsd --coord-status | jq -er '.build_identity') &&
+  rch --json rabs release-verdict show --cas-root "$cas" --build "$build"
+```
+
+If the coordinator uses a nonzero clock epoch, supply it with `--clock-epoch`.
+The stored verdict is evidence for one build. The running process also
+needs authority, an available store and the requested release policy.
+
+#### Why a preview stays a preview
+
+Each inspection pins a read-only SQLite snapshot. If another client commits
+a pin while you are reading, your current plan remains internally consistent.
+The next command sees the new pin. Filesystem samples in an inventory can
+have different observation times from the database snapshot.
+
+* **Live store.** A reader uses the existing write-ahead log (`-wal`) and
+  shared-memory index (`-shm`) so it can see committed changes that have
+  yet to reach the main database file.
+* **Closed Unix store with no journals.** The reader holds a shared lock
+  and opens the database in immutable mode. It can inspect a read-only file
+  without creating sidecars or a mount lock file.
+* **Missing or incomplete store.** Inspection cannot initialize an index,
+  migrate an unsupported schema or recover a partial journal. Check the
+  selected root first. If recovery is needed, let the matching daemon open
+  the store. Keep the database, journals and `.mount.lock` together.
+
+#### How garbage collection chooses locations
+
+A logical object can have several physical copies. Each `(object key, store
+path)` pair counts as one location. The [GC planner](rabs-cas/src/gc.rs)
+begins with unreleased pins and follows their dependency edges. It also
+carries protection from a stored member to the backing representation that
+contains it. A visited set bounds this walk even if the storage relationships
+contain a cycle.
+
+For example, suppose a pinned result refers to object A, and A lives inside
+pack B. Removing B would break the result even if B had no pin of its own.
+The walk protects both. If a build also needs object C, pass its complete
+key with `--protect`. Repeat that option for every additional hold on both
+the preview and the eventual run. A preview creates no durable reservation.
+
+To see the full keys of the first ten candidates, request detail rows.
+
+```bash
+rch --json rabs gc plan --cas-root "$cas" --max-listed 10 |
+  jq -r '.data.reclaim[] | [.object_key, .store_path] | @tsv'
+```
+
+Copy the entire `object_key` column, including the digest domain. Several
+paths can have the same key. A single `--protect` holds them all. Both
+`plan` and `run` refuse the request if even one key is unknown to the
+selected index. On `RCH-E004`, check the selected root and the exact key
+before retrying. Dropping the hold would change the scope of the run.
+The hold covers that object and its backing storage.
+Use a durable pin for a dependency graph that must survive future runs.
+
+The engine sorts eligible locations by retention class, last-use sequence,
+then location for a reproducible tie-break. The offline CLI supplies explicit
+build holds and leaves the per-object policy map empty. This gives every
+unclassified object the committed-result default with a last-use sequence
+of zero. It cannot infer every active reader or reconstruct a full runtime
+retention policy from the directory contents.
+
+Normal mode retains hot dependencies and toolchains when the engine has
+those classifications. Emergency mode admits them as candidates. Pins and
+explicit holds still take precedence. `--reconciled` asserts that recovery
+has finished for provisional state. The flag performs no recovery itself.
+
+| Control or receipt field | Meaning |
+|---|---|
+| `--budget N` | At most N locations enter the reclaim plan. The default is 256. Zero selects none. |
+| `--max-listed N` | Display up to N entries per detail list. The default is 200. Zero still reports totals. |
+| `truncated` | The work budget deferred candidates. Look for `STORAGE_GC_BUDGET_TRUNCATED` in the plan's reason counts. |
+| `reclaim_truncated` and `protected_truncated` | The preview omitted detail rows to honor the display limit. |
+| `reclaimed_total` and `skipped_total` | Full execution counts in `rch.rabs-gc-run.v2`. The `reclaimed` and `skipped` arrays are bounded independently. |
+| `reclaimed_truncated` and `skipped_truncated` | The run omitted rows from the respective detail list. A new pin or a missing location can turn planned work into a skip. |
+| `unaccounted` in history | `planned - reclaimed - skipped`. Investigate any nonzero value before relying on that run. |
+
+With three eligible locations, `--budget 2 --max-listed 1` selects two,
+lists one and defers one. Both `truncated` and `reclaim_truncated` are true.
+Raise only the display limit to two and `reclaim_truncated` becomes false.
+The deferred location still counts toward `protected_total` with the budget
+reason. Use `gc plan` for a dry run. Even a `gc run` with a zero budget is
+a maintenance operation that records a receipt.
+
+#### Which operations need exclusive access
+
+Drain work and stop the owning **`rabsd`** before offline maintenance.
+Stopping the dispatcher's `rchd` does not release a worker's store. Use
+the store owner's account and matching `RABS_CLUSTER_ID` (default `local`).
+
+| Read-only question | Corresponding maintenance operation |
+|---|---|
+| `gc plan` or `gc history` | `gc run` computes a fresh plan, rechecks durable pin protection and retires eligible metadata locations. |
+| `doctor` | `worker reconcile` can end sessions and repair recorded state for a departed worker. |
+| `locate` | `verify` can repair a bad copy from a healthy replica or quarantine it. |
+| `quarantine list` or `quarantine inspect` | `quarantine release` requires the matching repair evidence. |
+| `release-verdict show` | `release-verdict record` persists evidence from an actual corpus replay. It alone can initialize a missing index among these commands. |
+
+The daemon and offline writer share a [mount lock](rabs-cas/src/startup_reconciliation.rs).
+The writer starts an immediate SQLite transaction, checks the store identity
+and cluster, and holds the lock through database close. Individual operations
+use savepoints. Before commit the writer rechecks the index and lock identities,
+the authority term and schema. A successful transaction commits its metadata
+and an `offline-maintenance` decision naming the actor, command and generation
+together. If the mount is busy, find the owner. Never remove the lock file to
+force access.
+
+For machine-readable errors, read `error.details` alongside `error.code`.
+For example, `RCH-E504` with `CAS already mounted or lock unavailable`
+means the command could not acquire exclusive access. An inspection can
+still succeed while a daemon is serving builds. If you only need usage
+counts, run `inventory` or `telemetry` and leave the daemon running.
+
+**A retired location is a metadata count.** Physical file reclamation is a
+separate opt-in daemon operation with a grace period, a final protection
+check and a durable intent before unlink. Even bytes unlinked can remain
+allocated while a reader has a file open. See [CAS maintenance and crash
+recovery](docs/rabs-cas-maintenance.md) for the controls and measurements.
 
 ### Named Cargo JSON for installer consumers
 
@@ -1761,6 +2306,28 @@ the execution allowlist), as `--worker` does. A non-compilation command is
 refused with `RCH-E301` instead of running locally; to run one on a worker, use
 `rch exec --job -- <cmd>`.
 
+### Measuring the cost of a repeat build
+
+Time the whole request from submission until the caller can use its outputs.
+Include the queue wait, source transfer, worker setup, Cargo, verification
+and artifact retrieval. These stages can overlap. Adding up compiler times
+can overstate what optimizing any one of them will save.
+
+To isolate dependency reuse, run ordinary RCH and the worker-cache path on
+the same worker with the same source, toolchain, flags and job count. Give
+each run a fresh Cargo target so that Cargo's own fingerprints cannot explain
+a skipped compiler. Record population and verification runs separately, then
+alternate the two paths. Compare exit status and returned bytes before
+comparing elapsed time.
+
+The [worker-cache experiment](docs/rabs-rch-worker-cache.md) illustrates why
+both checks matter. On the documented Linux build, eight registry metadata
+outputs matched the ordinary build byte for byte. The warm cache run of
+`cargo check --locked -j1 -p rabs-key` took 27.98 seconds. Ordinary RCH took
+22.75 and 22.80 seconds. Reusing the dependencies worked, but the request
+took longer. A larger project, a different worker or an already warm Cargo
+target needs its own comparison.
+
 ### Parallel dependency uploads
 
 Ordinary Cargo builds on Unix workers can upload up to eight independent
@@ -2065,6 +2632,13 @@ commands may still run locally. For several focused checks, run separate direct
 
 ## Security Model
 
+The first two points describe ordinary RCH build dispatch. Explicit
+`rch exec --job` and configured [job rules](#opt-in-job-interception)
+can authorize workloads outside the build classifier. Treat worker access
+as permission to run project code, including build scripts and tests.
+The optional shared canonical coordinator uses its own pinned mutual TLS
+connection.
+
 - Transport uses SSH.
 - Worker commands are constrained to classified execution paths.
 - Sensitive field masking and structured error taxonomy are built in.
@@ -2074,8 +2648,23 @@ commands may still run locally. For several focused checks, run separate direct
   used `1BBD79B28BF718D0`); a bad signature
   aborts the update. A Sigstore bundle is also verified when the release ships
   one and `cosign` is installed. `--skip-verify` bypasses signature checks only.
+  When optional signature verification lacks Minisign or a downloadable signature,
   `install.sh` still verifies checksums only.
 - Hook path remains fail-open to avoid deadlocks/stalls.
+
+For downloaded archives, [`install.sh`](install.sh) checks SHA-256 and
+verifies an available Minisign signature against the pinned release key
+when Minisign is installed. A bad signature fails verification. Set
+`RCH_REQUIRE_SIGNATURE=true` or pass `--require-signature` to reject missing
+verification as well. This check covers the archive. Review the installer
+itself before executing it. Source builds use the checkout and Cargo's
+dependency resolution.
+
+The installer can build from the selected source tag if no suitable core
+archive is available. A checksum mismatch or a failed signature check stops
+the download path. With `--offline`, authenticate the local archive and any
+companion RABS archive before handing them to the installer. The offline
+path checks the extracted executables and does not fetch signatures.
 
 Operational recommendations:
 
@@ -2100,6 +2689,27 @@ Operational recommendations:
 
 ### Does RCH block my command if the daemon/workers fail?
 No. It fails open and allows local execution.
+
+That is the ordinary best-effort case before launch. `--require-remote`,
+required tools and requests for exact source receipts can require refusal.
+If a durable command may already be running, consult the
+[retry guidance](#when-a-retry-is-safe) before submitting it again.
+
+### Why did a warm worker still run rustc?
+
+The scheduler estimates locality from prior work. Cargo then checks its
+own target fingerprints. RABS only sees compiler actions that reach its
+wrapper, and it can require a verification execution for a matching key.
+Check the daemon's build and policy, then the action key and serving
+decision. A fast build alone cannot distinguish these paths.
+
+### Why did a dry run and a later collection disagree?
+
+A plan describes one snapshot. A pin acquired after the preview can protect
+an entire dependency chain by the time the owner runs collection. Compare
+the same store, mode, budget and explicit holds, then inspect the executed
+sequence in `rch rabs gc history`. The number of rows printed is a separate
+display limit.
 
 ### Can I force local or force remote per project?
 Yes, via `.rch/config.toml` (`general.force_local` / `general.force_remote`).
