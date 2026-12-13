@@ -33,7 +33,7 @@ pub mod ui;
 mod update;
 
 use anyhow::Result;
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use clap_complete::CompleteEnv;
 use rch_common::{ApiError, ApiResponse, ErrorCode, LogConfig, init_logging};
 use schemars::generate::SchemaSettings;
@@ -634,6 +634,12 @@ wiped. Without --force (or with --dry-run) it only previews the plan."#)]
     /// offload/local/queue/defer recommendation. Use `--json` for the
     /// machine-readable envelope.
     Admit {
+        /// Preview the same exact worker constraint as `exec --worker`.
+        #[arg(long, value_name = "ID", value_parser = parse_exec_worker)]
+        worker: Option<rch_common::WorkerId>,
+        /// Forbid local fallback even when the configuration prefers it.
+        #[arg(long)]
+        require_remote: bool,
         /// Preflight as a job-mode admission (`rch exec --job`) instead of a
         /// compilation: the classifier is bypassed, so a non-compilation
         /// workload preflights as offload-eligible rather than `local`.
@@ -1779,7 +1785,7 @@ The wizard helps you configure:
     Reset { key: String },
     /// Export configuration as shell script (for sourcing)
     Export {
-        /// Output format: shell (default) or env
+        /// Export as shell (default), env, json or toon
         #[arg(long, default_value = "shell")]
         format: String,
     },
@@ -2279,21 +2285,97 @@ fn output_delivery_failed(error: &anyhow::Error) -> bool {
         })
 }
 
+fn parsed_command(matches: &clap::ArgMatches) -> (String, &clap::ArgMatches) {
+    let mut leaf = matches;
+    let mut path = Vec::new();
+    while let Some((name, subcommand)) = leaf.subcommand() {
+        path.push(name);
+        leaf = subcommand;
+    }
+    let label = if path.is_empty() {
+        "rch".to_owned()
+    } else {
+        path.join(" ")
+    };
+    (label, leaf)
+}
+
+fn exit_with_usage(error: clap::Error, args: &[OsString]) -> ! {
+    // Let clap own help, version, diagnostics and the process status. Only
+    // consult partial matches for presentation. Never scan workload argv
+    // for output switches or dispatch an incomplete command.
+    if error.use_stderr()
+        && let Ok(matches) = Cli::command()
+            .ignore_errors(true)
+            .try_get_matches_from(args)
+    {
+        let json = matches.get_flag("json");
+        let format = matches.get_one::<String>("format").map(String::as_str);
+        if machine_output_requested(format, json) {
+            let (label, _) = parsed_command(&matches);
+            let ctx = OutputContext::new(OutputConfig {
+                json: true,
+                format: resolve_output_format(format, json),
+                ..Default::default()
+            });
+            let api_error = ApiError::new(
+                ErrorCode::ConfigValidationError,
+                "Invalid command arguments",
+            )
+            .with_remediation(["See the usage diagnostic on stderr or run rch --help."]);
+            if let Err(failure) = ctx.json(&ApiResponse::<()>::err(label, api_error)) {
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr().lock(), "{failure}");
+            }
+        }
+    }
+    error.exit()
+}
+
 async fn async_main() {
     use std::io::Write;
 
     CompleteEnv::with_factory(Cli::command).complete();
     let args: Vec<OsString> = env::args_os().collect();
-    let (wants_machine_output, result) = match discovery_request(&args) {
-        Some(Discovery::Help(path)) => (true, handle_help_json_early(&path)),
-        Some(Discovery::Capabilities) => (true, handle_capabilities()),
+    let (format, label, result) = match discovery_request(&args) {
+        Some(Discovery::Help(path)) => (
+            Some(OutputFormat::Json),
+            "help".to_owned(),
+            handle_help_json_early(&path),
+        ),
+        Some(Discovery::Capabilities) => (
+            Some(OutputFormat::Json),
+            "capabilities".to_owned(),
+            handle_capabilities(),
+        ),
         None => {
-            let cli = Cli::parse_from(args);
-            (top_level_machine_output_requested(&cli), run(cli).await)
+            let mut matches = Cli::command()
+                .try_get_matches_from(&args)
+                .unwrap_or_else(|error| exit_with_usage(error, &args));
+            let (label, leaf) = parsed_command(&matches);
+            let default_export = label == "config export"
+                && leaf.value_source("format") == Some(clap::parser::ValueSource::DefaultValue);
+            let mut cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|e| e.exit());
+            // The export subcommand shares --format with the global option.
+            // Its implicit shell default must not mask --json or RCH_JSON.
+            if default_export {
+                cli.format = None;
+                if machine_output_requested(None, cli.json)
+                    && let Some(Commands::Config {
+                        action: ConfigAction::Export { format },
+                    }) = &mut cli.command
+                {
+                    *format = resolve_output_format(None, cli.json).to_string();
+                }
+            }
+            let format = top_level_machine_output_requested(&cli)
+                .then(|| resolve_output_format(cli.format.as_deref(), cli.json));
+            (format, label, run(cli).await)
         }
     };
 
     if let Err(error) = result {
+        let wants_machine_output = format.is_some();
         let exit_code = commands::jobs::automatic_recovery_exit_code(&error).unwrap_or(1);
         if let Some(exit) = error.downcast_ref::<doctor::DoctorExit>() {
             std::process::exit(exit.0);
@@ -2323,32 +2405,19 @@ async fn async_main() {
             } else {
                 let _ = writeln!(std::io::stderr().lock(), "Error: {failure}");
             }
-        } else if wants_machine_output {
-            let response: ApiResponse<()> =
-                ApiResponse::err(top_level_command_label(), top_level_api_error(&error));
-            match serde_json::to_string_pretty(&response) {
-                Ok(json) => {
-                    // This error envelope may be only partly delivered. A
-                    // closed pipe must preserve exit 1 without panicking or
-                    // attempting another stdout document.
-                    let rendered = {
-                        let mut output = std::io::stdout().lock();
-                        writeln!(output, "{json}").and_then(|_| output.flush())
-                    };
-                    if let Err(render_error) = rendered {
-                        let _ = writeln!(
-                            std::io::stderr().lock(),
-                            "Failed to write JSON error response: {render_error}"
-                        );
-                    }
-                }
-                Err(serialize_error) => {
-                    let _ = writeln!(std::io::stderr().lock(), "Error: {error:#}");
-                    let _ = writeln!(
-                        std::io::stderr().lock(),
-                        "Failed to serialize JSON error response: {serialize_error}"
-                    );
-                }
+        } else if let Some(format) = format {
+            let response: ApiResponse<()> = ApiResponse::err(label, top_level_api_error(&error));
+            let ctx = OutputContext::new(OutputConfig {
+                json: true,
+                format,
+                ..Default::default()
+            });
+            if let Err(render_error) = ctx.json(&response) {
+                let _ = writeln!(std::io::stderr().lock(), "Error: {error:#}");
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "Error output failed: {render_error}"
+                );
             }
         } else {
             let _ = writeln!(std::io::stderr().lock(), "Error: {error:#}");
@@ -2393,12 +2462,29 @@ fn discovery_request(args: &[OsString]) -> Option<Discovery> {
         current = subcommand;
     }
     // The remaining path may use slash notation, outside clap's grammar.
+    // Skip separate option values (e.g. --color auto) using clap's declarations.
+    let root = Cli::command();
+    let mut option_value = false;
     for arg in &args[index + 1..] {
         if arg == "--" {
             break;
         }
+        if option_value {
+            option_value = false;
+            continue;
+        }
         let part = arg.to_string_lossy();
-        if !part.starts_with('-') {
+        if part.starts_with('-') {
+            option_value = root.get_arguments().any(|option| {
+                option.get_action().takes_values()
+                    && (option
+                        .get_long()
+                        .is_some_and(|name| part.strip_prefix("--") == Some(name))
+                        || option
+                            .get_short()
+                            .is_some_and(|short| part == format!("-{short}")))
+            });
+        } else {
             path.push(part.into_owned());
         }
     }
@@ -2506,11 +2592,18 @@ async fn run(cli: Cli) -> Result<()> {
         tracing::debug!(target: "rch::verbose", mode = ?ctx.mode(), format = %ctx.format(), "verbose output enabled");
     }
 
-    let result = dispatch_command(cli, ctx).await;
+    let result = dispatch_command(cli, Arc::clone(&ctx)).await;
     if let Some(exporter) = otel
         && let Err(error) = tokio::task::spawn_blocking(move || exporter.shutdown()).await
     {
         eprintln!("rch: OTLP metrics shutdown task failed ({error})");
+    }
+    // Older handlers may discard a writer result. Never append a second
+    // document to a partial one or report success after losing stdout.
+    if let Some(error) = ctx.delivery_failure()
+        && !result.as_ref().is_err_and(output_delivery_failed)
+    {
+        return Err(error.into());
     }
     result
 }
@@ -2662,8 +2755,10 @@ async fn dispatch_command(cli: Cli, ctx: Arc<OutputContext>) -> Result<()> {
             Commands::Admit {
                 job,
                 require_tool,
+                worker,
+                require_remote,
                 command,
-            } => handle_admit(job, require_tool, command, &ctx).await,
+            } => handle_admit(job, require_tool, worker, require_remote, command, &ctx).await,
             Commands::Exec {
                 base,
                 dependency_base,
@@ -2856,6 +2951,18 @@ fn top_level_api_error(error: &anyhow::Error) -> ApiError {
     {
         return api_error.clone();
     }
+    if let Some(invalid @ config_error::ConfigError::InvalidValue { suggestion, .. }) =
+        error.downcast_ref::<config_error::ConfigError>()
+    {
+        // ApiError::new puts its argument in details and retains the
+        // catalog's generic validation advice. Give the caller the actual
+        // field and the remedy supplied by the configuration parser.
+        return ApiError {
+            message: invalid.to_string(),
+            remediation: vec![suggestion.clone()],
+            ..ApiError::from_code(ErrorCode::ConfigValidationError)
+        };
+    }
     let details = format!("{error:#}");
     let code = if details.contains("TOML parse error")
         || details.contains("Invalid TOML syntax")
@@ -2871,10 +2978,6 @@ fn top_level_api_error(error: &anyhow::Error) -> ApiError {
     };
 
     ApiError::from_code(code).with_details(details)
-}
-
-fn top_level_command_label() -> &'static str {
-    "rch"
 }
 
 /// Handle 'rch schema' subcommands.
@@ -4509,11 +4612,13 @@ async fn handle_diagnose(command: Vec<String>, dry_run: bool, ctx: &OutputContex
 async fn handle_admit(
     job: bool,
     require_tool: Vec<String>,
+    worker: Option<rch_common::WorkerId>,
+    require_remote: bool,
     command: Vec<String>,
     ctx: &OutputContext,
 ) -> Result<()> {
     let joined = hook::join_exec_command(&command);
-    commands::admit(&joined, job, require_tool, ctx).await
+    commands::admit(&joined, job, require_tool, worker, require_remote, ctx).await
 }
 
 /// `rch cache warm` per-worker result (br-4zm6u). Emitted in the JSON

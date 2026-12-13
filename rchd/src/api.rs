@@ -141,6 +141,7 @@ enum ApiRequest {
         default_job_cores: bool,
     },
     ReleaseWorker(Box<ReleaseRequest>),
+    ReleaseBeforeLaunch(Box<ReleaseRequest>),
     RecordBuild {
         worker_id: WorkerId,
         project: String,
@@ -934,6 +935,11 @@ async fn handle_connection_with_metrics(
             };
             (selection_response_json(&response)?, "application/json")
         }
+        Ok(ApiRequest::ReleaseBeforeLaunch(request)) => {
+            metrics::inc_requests("release-worker");
+            handle_release_worker_from(&ctx, *request, maintenance_peer.as_ref(), true).await?;
+            ("{}".to_string(), "application/json")
+        }
         Ok(ApiRequest::ReleaseWorker(request)) => {
             let mut request = *request;
             metrics::inc_requests("release-worker");
@@ -954,7 +960,7 @@ async fn handle_connection_with_metrics(
                     request.timing = Some(timing);
                 }
             }
-            handle_release_worker_from(&ctx, request, maintenance_peer.as_ref()).await?;
+            handle_release_worker_from(&ctx, request, maintenance_peer.as_ref(), false).await?;
             ("{}".to_string(), "application/json")
         }
         Ok(ApiRequest::RecordBuild {
@@ -1280,8 +1286,19 @@ async fn handle_connection_with_metrics(
                 } else {
                     serde_json::json!({"status":"identity_mismatch"})
                 }
-            } else if let Some(record) = ctx.history.terminal_build(build_id, &local_wrapper_id) {
-                serde_json::json!({"status":"completed","record":record,"local_wrapper_id":local_wrapper_id})
+            } else if let Some((record, preparation_only)) =
+                ctx.history.terminal_operation(build_id, &local_wrapper_id)
+            {
+                // "completed" acknowledges ownership release. Preserve the
+                // legacy status for recovery clients, and only assert no
+                // launch when the durable receipt actually establishes it.
+                let mut reply = serde_json::json!({
+                    "status":"completed","record":record,"local_wrapper_id":local_wrapper_id
+                });
+                if preparation_only {
+                    reply["command_started"] = false.into();
+                }
+                reply
             } else if ctx.history.has_terminal_build(build_id) {
                 serde_json::json!({"status":"identity_mismatch"})
             } else {
@@ -1987,6 +2004,7 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
         let mut worker_live_checkout_refused = false;
         let mut worker_source_busy = false;
         let mut worker_source_topology_mismatch = None;
+        let mut prelaunch_refused = false;
 
         for param in query.split('&') {
             if param.is_empty() {
@@ -2053,6 +2071,13 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
                 }
                 "local_wrapper_id" => local_wrapper_id = Some(percent_unescape_query_value(value)),
                 "worker_fault" => worker_fault = matches!(value, "1" | "true"),
+                "prelaunch_refused_v1" => {
+                    anyhow::ensure!(
+                        !prelaunch_refused && value == "1",
+                        "invalid prelaunch evidence"
+                    );
+                    prelaunch_refused = true;
+                }
                 "worker_disk_full" => worker_disk_full = matches!(value, "1" | "true"),
                 "worker_live_checkout_refused" => {
                     worker_live_checkout_refused = matches!(value, "1" | "true")
@@ -2113,6 +2138,19 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
             worker_source_topology_mismatch,
         };
         validate_failed_disk_growth(&request)?;
+        if prelaunch_refused {
+            anyhow::ensure!(
+                request.build_id.is_some()
+                    && request.local_wrapper_id.is_some()
+                    && request.exit_code.is_some_and(|code| code != 0)
+                    && request.disk_peak_output_bytes.is_none()
+                    && request.disk_peak_growth_bytes.is_none()
+                    && request.transfer.is_none()
+                    && request.worker_source_topology_mismatch.is_none(),
+                "prelaunch refusal needs an owned nonzero release without execution measurements"
+            );
+            return Ok(ApiRequest::ReleaseBeforeLaunch(Box::new(request)));
+        }
         return Ok(ApiRequest::ReleaseWorker(Box::new(request)));
     }
 
@@ -5545,7 +5583,7 @@ pub(crate) async fn handle_release_worker(
     ctx: &DaemonContext,
     request: ReleaseRequest,
 ) -> Result<()> {
-    handle_release_worker_from(ctx, request, None).await
+    handle_release_worker_from(ctx, request, None, false).await
 }
 
 /// Handle a release-worker request.
@@ -5557,6 +5595,7 @@ async fn handle_release_worker_from(
     ctx: &DaemonContext,
     mut request: ReleaseRequest,
     peer: Option<&MaintenancePeer>,
+    prelaunch_refused: bool,
 ) -> Result<()> {
     validate_failed_disk_growth(&request)?;
     anyhow::ensure!(
@@ -5634,6 +5673,7 @@ async fn handle_release_worker_from(
                     cancellation: None,
                 },
                 worker_disk_full.then_some(request.worker_disk_roots),
+                prelaunch_refused,
             )
             .inspect_err(|error| {
                 if error.kind() == std::io::ErrorKind::PermissionDenied {
@@ -5664,7 +5704,7 @@ async fn handle_release_worker_from(
             }
             return Ok(());
         };
-        let remote_command_started = state.remote_command_started();
+        let remote_command_started = !prelaunch_refused && state.remote_command_started();
         let released_disk_budget = state.has_disk_budget_reservation();
         (
             WorkerId::new(state.worker_id),
@@ -7333,6 +7373,7 @@ async fn handle_self_test_load_canary(
             worker_source_topology_mismatch: None,
         },
         None,
+        false,
     )
     .await
     {
@@ -18328,6 +18369,7 @@ mod tests {
                         cancellation: None,
                     },
                     Some(vec!["/build-volume/rch".into()]),
+                    false,
                 )
                 .unwrap()
                 .unwrap();
@@ -18563,6 +18605,7 @@ mod tests {
                                 cancellation: None,
                             },
                             Some(vec!["/build-volume/rch".into()]),
+                            false,
                         )
                         .unwrap()
                         .unwrap();
@@ -18867,7 +18910,7 @@ mod tests {
             ),
         ] {
             assert!(
-                handle_release_worker_from(&ctx, request, peer)
+                handle_release_worker_from(&ctx, request, peer, false)
                     .await
                     .is_err(),
                 "{case}: release must be refused"
@@ -18877,9 +18920,14 @@ mod tests {
         }
 
         // The current protocol is unchanged: the owner's wrapper releases it.
-        handle_release_worker_from(&ctx, release("legacy", Some(&wrapper)), Some(&recycled))
-            .await
-            .unwrap();
+        handle_release_worker_from(
+            &ctx,
+            release("legacy", Some(&wrapper)),
+            Some(&recycled),
+            false,
+        )
+        .await
+        .unwrap();
         assert_eq!(worker.used_slots(), 0);
         assert!(ctx.history.active_build(build_id).is_none());
     }
@@ -21545,6 +21593,30 @@ mod tests {
                 > base_waiting_streamed
         );
         assert!(metrics.queue_wait_sample_count() > base_wait_samples);
+    }
+
+    #[test]
+    fn prelaunch_release_requires_explicit_consistent_evidence() {
+        let owned = "POST /release-worker?worker=wk&build_id=9&local_wrapper_id=wrap";
+        let ordinary = format!("{owned}&exit_code=120");
+        assert!(matches!(
+            parse_request(&ordinary),
+            Ok(ApiRequest::ReleaseWorker(_))
+        ));
+        let tagged = format!("{ordinary}&prelaunch_refused_v1=1");
+        assert!(matches!(
+            parse_request(&tagged),
+            Ok(ApiRequest::ReleaseBeforeLaunch(_))
+        ));
+        for line in [
+            format!("{owned}&exit_code=0&prelaunch_refused_v1=1"),
+            format!("{tagged}&disk_peak_output_bytes=1"),
+            format!("{tagged}&prelaunch_refused_v1=1"),
+            format!("{ordinary}&prelaunch_refused_v1=yes"),
+            "POST /release-worker?worker=wk&exit_code=120&prelaunch_refused_v1=1".into(),
+        ] {
+            assert!(parse_request(&line).is_err(), "{line}");
+        }
     }
 
     #[tokio::test]

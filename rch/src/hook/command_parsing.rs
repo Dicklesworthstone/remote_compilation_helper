@@ -20,10 +20,53 @@
 
 use rch_common::CompilationKind;
 use rch_common::WorkerId;
+use rch_common::hook_decision::{ConfigLocalPolicy, RCH_REQUIRE_REMOTE_ENV, env_flag_enabled};
 use rch_common::normalize_project_path_with_policy;
 use rch_common::path_topology::PathTopologyPolicy;
 use std::path::{Path, PathBuf};
 use tracing::{debug, warn};
+
+pub(crate) fn exec_requires_remote() -> bool {
+    std::env::var(RCH_REQUIRE_REMOTE_ENV).is_ok_and(|value| env_flag_enabled(&value))
+}
+
+/// Dispatchers require remote builds by default. An explicit environment
+/// setting, including a false value, overrides the role default.
+pub(crate) fn role_requires_remote(role: rch_common::BoxRole) -> bool {
+    role == rch_common::BoxRole::Dispatcher
+        && std::env::var(RCH_REQUIRE_REMOTE_ENV).is_err()
+        && std::env::var("RCH_FORCE_REMOTE").is_err()
+}
+
+/// Explicit guarantees cannot be met locally. An administrator may override
+/// the shim or dispatcher default, but an allowlist miss alone cannot do so.
+pub(crate) fn local_fallback_forbidden(
+    policy: Option<ConfigLocalPolicy>,
+    caller_requires_remote: bool,
+    inherited_requires_remote: bool,
+) -> bool {
+    caller_requires_remote
+        || (inherited_requires_remote
+            && !policy.is_some_and(ConfigLocalPolicy::overrides_require_remote))
+}
+
+/// Explain when the worker mirror cannot place this project. The execution
+/// path and both preview commands use the same configured root.
+pub(crate) fn project_topology_local_reason(
+    policy: &PathTopologyPolicy,
+    cwd: &Path,
+) -> Option<String> {
+    normalize_project_path_with_policy(cwd, policy)
+        .err()
+        .map(|error| {
+            format!(
+                "project {} is outside canonical root {} ({error}); set [path_topology] \
+                 canonical_root or RCH_CANONICAL_PROJECT_ROOT to offload it",
+                cwd.display(),
+                policy.canonical_root().display()
+            )
+        })
+}
 
 fn parse_u32(value: &str) -> Option<u32> {
     value

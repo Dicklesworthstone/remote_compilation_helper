@@ -116,13 +116,6 @@ pub(super) fn transfer_counts(
     }
 }
 
-/// Machine-readable execution envelope emitted on stdout when the exec
-/// invocation requested machine output (`--json` / `--format`) — bd-uoh4x.
-///
-/// `outcome` describes delivery and launcher termination: `completed` means the
-/// remote command ran and its outputs were handled (whatever the exit code),
-/// `deadline_exceeded` means the launcher enforced its deadline (exit 137),
-/// `transport_error` / `collection_error` mean RCH itself failed to deliver.
 /// Observed admission/journal reference, not a source, SDK or slot attestation.
 /// Decimal build IDs preserve the daemon's complete u64 identity in JS clients.
 /// Journal acknowledgement is not an acknowledgement of this stdout delivery.
@@ -137,6 +130,12 @@ pub(crate) struct ExecAdmissionReference {
     pub caller_command_fingerprint: String,
 }
 
+/// Machine-readable result of `exec` (`--json` / `--format`).
+/// `completed` means the remote command ran and its outputs were handled
+/// (whatever the exit code). `refused` has no payload exit, even if a worker
+/// supervisor returned 120. `deadline_exceeded` means the launcher enforced
+/// its deadline (exit 137). Transport and collection errors denote failure
+/// to deliver the result.
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct ExecResultEnvelope<'a> {
     pub api_version: &'static str,
@@ -170,53 +169,57 @@ struct SourceSyncResultEnvelope<'a> {
     source_sync: &'a SourceSyncReport,
 }
 
-/// Whether THIS invocation requested machine output on stdout (bd-uoh4x).
-/// Set once by `run_exec` from its OutputContext; the PreToolUse hook path
-/// never sets it, so hook protocol stdout stays pristine.
-static MACHINE_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// One exec per CLI process. Keep its actual encoder and checked stdout
+/// writer for terminal paths deep in the pipeline. Hooks never install one.
+static MACHINE_OUTPUT: std::sync::OnceLock<std::sync::Arc<crate::ui::context::OutputContext>> =
+    std::sync::OnceLock::new();
 
-pub(super) fn set_machine_output(on: bool) {
-    MACHINE_OUTPUT.store(on, std::sync::atomic::Ordering::Relaxed);
+pub(super) fn set_machine_output(ctx: &std::sync::Arc<crate::ui::context::OutputContext>) {
+    if ctx.is_json() {
+        MACHINE_OUTPUT.get_or_init(|| std::sync::Arc::clone(ctx));
+    }
 }
 
 pub(super) fn machine_output() -> bool {
-    MACHINE_OUTPUT.load(std::sync::atomic::Ordering::Relaxed)
+    MACHINE_OUTPUT.get().is_some()
 }
 
 /// Print the execution envelope to stdout when machine output is active.
 /// Never prints otherwise; delivery failures use stderr and a nonzero exit.
 pub(super) fn emit_exec_envelope(env: &ExecResultEnvelope<'_>) {
-    emit_serialized_envelope(env);
+    emit_serialized_envelope(env, env.remote_exit_code);
 }
 
 pub(super) fn emit_source_sync_envelope(
     env: &ExecResultEnvelope<'_>,
     source_sync: &SourceSyncReport,
 ) {
-    emit_serialized_envelope(&SourceSyncResultEnvelope {
-        execution: env,
-        source_sync,
-    });
+    emit_serialized_envelope(
+        &SourceSyncResultEnvelope {
+            execution: env,
+            source_sync,
+        },
+        None,
+    );
 }
 
-fn emit_serialized_envelope(env: &impl serde::Serialize) {
-    if !machine_output() {
+fn emit_serialized_envelope(env: &impl serde::Serialize, payload_exit: Option<i32>) {
+    let Some(ctx) = MACHINE_OUTPUT.get() else {
         return;
-    }
+    };
     use std::io::Write;
-    let delivered = serde_json::to_string(env)
-        .map_err(|error| error.to_string())
-        .and_then(|line| {
-            writeln!(std::io::stdout().lock(), "{line}").map_err(|error| error.to_string())
-        });
-    if let Err(error) = delivered {
+    if let Err(error) = ctx.json_compact(env) {
         // A lost result is failure even if compilation succeeded. Avoid a
         // panic or a second stdout document when either stream is closed.
         let _ = writeln!(
             std::io::stderr().lock(),
             "[RCH] execution result output failed: {error}"
         );
-        std::process::exit(super::EXIT_BUILD_ERROR);
+        std::process::exit(
+            payload_exit
+                .filter(|code| *code != 0)
+                .unwrap_or(super::EXIT_BUILD_ERROR),
+        );
     }
 }
 

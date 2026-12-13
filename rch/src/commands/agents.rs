@@ -51,14 +51,14 @@ pub fn agents_list(all: bool, ctx: &OutputContext) -> Result<()> {
     }
 
     if ctx.is_json() {
-        let _ = ctx.json(&ApiResponse::ok(
+        ctx.json(&ApiResponse::ok(
             "agents list",
             serde_json::json!({
                 "agents": agent_infos,
                 "total": agent_infos.len(),
                 "detected": detected.len(),
             }),
-        ));
+        ))?;
         return Ok(());
     }
 
@@ -163,7 +163,7 @@ pub fn agents_status(agent: Option<String>, ctx: &OutputContext) -> Result<()> {
         });
 
         if ctx.is_json() {
-            let _ = ctx.json(&ApiResponse::ok("agents status", info));
+            ctx.json(&ApiResponse::ok("agents status", info))?;
             return Ok(());
         }
 

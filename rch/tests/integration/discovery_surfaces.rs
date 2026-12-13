@@ -40,6 +40,271 @@ fn run_rch(args: &[&str]) -> (bool, String, String) {
     )
 }
 
+#[cfg(unix)]
+fn inventory_command(home: &std::path::Path, format: &str, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rch"));
+    command
+        .current_dir(home)
+        .env_clear()
+        .env("HOME", home)
+        .env("RCH_CONFIG_DIR", home)
+        .env("XDG_RUNTIME_DIR", home)
+        .env("PATH", home.join("no-executables"))
+        .env("RCH_LOG_LEVEL", "error")
+        .args(["--no-self-healing", "--format", format])
+        .args(args);
+    command
+}
+
+#[cfg(unix)]
+fn inventory_document(output: &std::process::Output, format: &str) -> serde_json::Value {
+    let stdout = std::str::from_utf8(&output.stdout).unwrap();
+    let document = if format == "toon" {
+        assert_eq!(stdout.matches("api_version:").count(), 1, "{stdout}");
+        toon_rust::toon_to_json(stdout).unwrap()
+    } else {
+        stdout.to_owned()
+    };
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("api_version"));
+    serde_json::from_str(&document).unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn exec_machine_output_preserves_strict_refusal_and_local_exit() {
+    let home = tempfile::tempdir().unwrap().keep();
+    for format in ["json", "toon"] {
+        let run = |args: &[&str]| {
+            let mut command = inventory_command(&home, format, &["exec"]);
+            command
+                .env("PATH", "/usr/bin:/bin")
+                .env(
+                    "RCH_OUTPUT_FORMAT",
+                    if format == "json" { "toon" } else { "json" },
+                )
+                .args(args);
+            command
+        };
+        let refusal = run(&["--require-remote", "--", "printf", "ordinary"])
+            .output()
+            .unwrap();
+        assert_eq!(refusal.status.code(), Some(1), "{refusal:?}");
+        let doc = inventory_document(&refusal, format);
+        assert_eq!(doc["outcome"], "refused");
+        assert_eq!(doc["command"], "printf ordinary");
+        assert!(doc.get("remote_exit_code").is_none());
+        assert!(String::from_utf8_lossy(&refusal.stderr).contains("RCH-E301"));
+
+        let child = ["--", "sh", "-c", "echo child-marker; exit 17"];
+        let output = run(&child).output().unwrap();
+        assert_eq!(output.status.code(), Some(17), "{output:?}");
+        let doc = inventory_document(&output, format);
+        assert_eq!(doc["outcome"], "completed");
+        assert_eq!(doc["location"], "local");
+        if format == "toon" {
+            // tru decodes numeric primitives through f64. Also check the
+            // bytes so a quoted value or a rounded fraction cannot pass.
+            assert_eq!(doc["remote_exit_code"].as_f64(), Some(17.0));
+            assert!(
+                std::str::from_utf8(&output.stdout)
+                    .unwrap()
+                    .lines()
+                    .any(|line| line == "remote_exit_code: 17")
+            );
+        } else {
+            assert_eq!(doc["remote_exit_code"].as_i64(), Some(17));
+        }
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr)
+                .lines()
+                .filter(|line| *line == "child-marker")
+                .count(),
+            1
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            let full = std::fs::File::options()
+                .write(true)
+                .open("/dev/full")
+                .unwrap();
+            let failed = run(&child).stdout(full).output().unwrap();
+            assert_eq!(failed.status.code(), Some(17));
+            assert!(
+                String::from_utf8_lossy(&failed.stderr).contains("execution result output failed")
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn config_machine_output_preserves_command_format_and_caller_errors() {
+    let home = tempfile::tempdir().unwrap().keep();
+    let malformed = tempfile::tempdir().unwrap().keep();
+    std::fs::write(malformed.join("config.toml"), "[general\nenabled = true\n").unwrap();
+    for format in ["json", "toon"] {
+        let invalid = inventory_command(&malformed, format, &["config", "get", "general.enabled"])
+            .output()
+            .unwrap();
+        assert_eq!(invalid.status.code(), Some(1));
+        let syntax = inventory_document(&invalid, format);
+        assert_eq!(syntax["command"], "config get");
+        assert_eq!(syntax["error"]["code"], "RCH-E003");
+        let run = |args: &[&str]| inventory_command(&home, format, args).output().unwrap();
+        let missing = run(&["config", "get"]);
+        assert_eq!(missing.status.code(), Some(2), "{missing:?}");
+        let usage = inventory_document(&missing, format);
+        assert_eq!(usage["command"], "config get");
+        assert_eq!(usage["error"]["code"], "RCH-E004");
+        assert!(String::from_utf8_lossy(&missing.stderr).contains("Usage:"));
+        let good = run(&["config", "get", "general.enabled"]);
+        assert!(good.status.success(), "{good:?}");
+        let known = inventory_document(&good, format);
+        assert_eq!(known["command"], "config get");
+        assert_eq!(known["success"], true);
+        let bad = run(&["config", "get", "imaginary.unknown"]);
+        assert_eq!(bad.status.code(), Some(1));
+        let unknown = inventory_document(&bad, format);
+        assert_eq!(unknown["command"], "config get");
+        assert_eq!(unknown["success"], false);
+        assert_eq!(unknown["error"]["code"], "RCH-E004");
+        assert!(
+            unknown["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("imaginary.unknown")
+        );
+        let export = run(&["config", "export"]);
+        assert!(export.status.success(), "{export:?}");
+        let doc = inventory_document(&export, format);
+        assert_eq!(doc["command"], "config export");
+        assert!(doc["data"]["general"]["enabled"].is_boolean());
+    }
+
+    let export = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_rch"))
+            .env_clear()
+            .env("HOME", &home)
+            .current_dir(&home)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let machine = export(&["--json", "config", "export"]);
+    assert!(machine.status.success());
+    assert_eq!(
+        inventory_document(&machine, "json")["command"],
+        "config export"
+    );
+    for args in [
+        &["config", "export"][..],
+        &["config", "export", "--format", "shell"],
+    ] {
+        let shell = export(args);
+        assert!(shell.status.success(), "{shell:?}");
+        assert!(shell.stdout.starts_with(b"# RCH configuration export"));
+    }
+}
+
+#[test]
+fn discovery_does_not_interpret_option_values_as_a_command_path() {
+    for args in [
+        ["--help-json", "--color", "auto", "workers"],
+        ["--help-json", "--format", "json", "workers"],
+        ["--help-json", "-F", "toon", "workers"],
+    ] {
+        let (ok, stdout, stderr) = run_rch(&args);
+        assert!(ok, "{args:?} {stderr}");
+        let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(doc["name"], "workers");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_inventory_distinguishes_invalid_selection_from_valid_survey() {
+    let empty = tempfile::tempdir().unwrap().keep();
+    let mixed = tempfile::tempdir().unwrap().keep();
+    std::fs::write(
+        mixed.join("workers.toml"),
+        "[[workers]]\nid='paused'\nenabled=false\n[[workers]]\nid='active'\nhost='active.invalid'\n",
+    )
+    .unwrap();
+    for format in ["json", "toon"] {
+        for (root, selectors, code) in [
+            (&empty, &["missing"][..], "RCH-E008"),
+            (&mixed, &["missing"][..], "RCH-E008"),
+            (&mixed, &["paused"][..], "RCH-E008"),
+            (&empty, &[][..], "RCH-E004"),
+            (&empty, &["missing", "--all"][..], "RCH-E004"),
+        ] {
+            let output = inventory_command(root, format, &["workers", "probe"])
+                .args(selectors)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            let response = inventory_document(&output, format);
+            assert_eq!(response["command"], "workers probe");
+            assert_eq!(response["success"], false);
+            assert_eq!(response["error"]["code"], code);
+            assert!(response["data"].is_null());
+        }
+
+        let output = inventory_command(&empty, format, &["workers", "probe", "--all"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let response = inventory_document(&output, format);
+        assert_eq!(response["success"], true);
+        assert_eq!(response["data"]["summary"]["total"].as_f64(), Some(0.0));
+
+        let output = inventory_command(&mixed, format, &["workers", "list"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let response = inventory_document(&output, format);
+        assert_eq!(response["success"], true);
+        assert_eq!(response["data"]["count"].as_f64(), Some(1.0));
+        assert_eq!(response["data"]["workers"][0]["id"], "active");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn inventory_delivery_failure_reaches_process_status() {
+    let home = tempfile::tempdir().unwrap().keep();
+    for format in ["json", "toon"] {
+        for args in [
+            &["workers", "list"][..],
+            &["workers", "probe", "--all"],
+            &["agents", "list"],
+            &["agents", "status", "claude-code"],
+            &["agents", "install-hook", "claude-code", "--dry-run"],
+        ] {
+            let output = inventory_command(&home, format, args).output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let response = inventory_document(&output, format);
+            assert_eq!(response["command"], args[..2].join(" "));
+            assert_eq!(response["success"], true);
+
+            let full = std::fs::File::options()
+                .write(true)
+                .open("/dev/full")
+                .unwrap();
+            let output = inventory_command(&home, format, args)
+                .stdout(full)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1), "{args:?} {output:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let failure = "structured output could not be delivered";
+            assert_eq!(stderr.matches(failure).count(), 1, "{stderr}");
+            assert!(!stderr.contains("panicked"), "{stderr}");
+        }
+    }
+}
+
 #[test]
 fn workload_flags_cannot_turn_a_strict_refusal_into_successful_discovery() {
     for flag in ["--capabilities", "--help-json"] {

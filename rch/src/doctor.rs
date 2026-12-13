@@ -2223,7 +2223,7 @@ async fn run_reliability_watch_loop(ctx: &OutputContext, options: &DoctorOptions
                             &schema_version,
                             state.sweep_count,
                             state.started_at,
-                        );
+                        )?;
                     } else {
                         emit_watch_sweep_human(
                             ctx,
@@ -2417,7 +2417,7 @@ fn emit_watch_sweep_machine_line(
     schema_version: &str,
     sweep: u64,
     started_at: Instant,
-) {
+) -> Result<()> {
     let payload = WatchSweepMachineLine {
         command: "doctor.reliability.watch",
         schema_version,
@@ -2435,7 +2435,8 @@ fn emit_watch_sweep_machine_line(
     };
     // `json_compact` honors the configured machine format and writes one
     // record per line, preserving parseable stdout for watch consumers.
-    let _ = ctx.json_compact(&payload);
+    ctx.json_compact(&payload)?;
+    Ok(())
 }
 
 /// Short single-letter severity glyph used in the human watch output.

@@ -257,6 +257,8 @@ pub struct OutputContext {
     stdout: OutputWriter,
     /// Thread-safe stderr writer.
     stderr: OutputWriter,
+    /// Once a partial machine document escapes, no later write can repair it.
+    delivery_failure: std::sync::OnceLock<std::io::ErrorKind>,
 }
 
 impl OutputContext {
@@ -304,6 +306,7 @@ impl OutputContext {
             format,
             stdout,
             stderr,
+            delivery_failure: std::sync::OnceLock::new(),
         }
     }
 
@@ -624,17 +627,13 @@ impl OutputContext {
             return Ok(());
         }
         let output = self.encode_machine(value, true)?;
-        self.stdout
-            .write_line_checked(&output)
-            .map_err(OutputError::Delivery)
+        self.write_document(&output)
     }
 
     /// Output JSON regardless of current mode.
     pub fn json_force<T: Serialize>(&self, value: &T) -> Result<(), OutputError> {
         let json = serde_json::to_string_pretty(value)?;
-        self.stdout
-            .write_line_checked(&json)
-            .map_err(OutputError::Delivery)
+        self.write_document(&json)
     }
 
     /// Output compact machine format (JSON or TOON) in JSON mode.
@@ -643,9 +642,23 @@ impl OutputContext {
             return Ok(());
         }
         let output = self.encode_machine(value, false)?;
-        self.stdout
-            .write_line_checked(&output)
-            .map_err(OutputError::Delivery)
+        self.write_document(&output)
+    }
+
+    pub(crate) fn delivery_failure(&self) -> Option<OutputError> {
+        self.delivery_failure
+            .get()
+            .map(|kind| OutputError::Delivery((*kind).into()))
+    }
+
+    fn write_document(&self, output: &str) -> Result<(), OutputError> {
+        if let Some(error) = self.delivery_failure() {
+            return Err(error);
+        }
+        self.stdout.write_line_checked(output).map_err(|error| {
+            let _ = self.delivery_failure.set(error.kind());
+            OutputError::Delivery(error)
+        })
     }
 
     fn encode_machine<T: Serialize>(&self, value: &T, pretty: bool) -> serde_json::Result<String> {
@@ -849,6 +862,35 @@ mod tests {
                     };
                     assert_eq!(cause.kind(), std::io::ErrorKind::BrokenPipe);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn structured_output_rejects_a_partial_document() {
+        for format in [OutputFormat::Json, OutputFormat::Toon] {
+            // A fixed-capacity cursor accepts the first seven bytes of the
+            // document and then returns a short write of zero bytes.
+            let stdout = std::io::Cursor::new([0_u8; 7]);
+            let ctx = OutputContext::with_writers(
+                OutputConfig {
+                    json: true,
+                    format,
+                    ..Default::default()
+                },
+                OutputWriter::new(stdout, false),
+                OutputWriter::stderr(),
+            );
+            let error = ctx.json(&serde_json::json!({"status": "ok"})).unwrap_err();
+            for failure in [
+                error,
+                ctx.delivery_failure().unwrap(),
+                ctx.json_compact(&true).unwrap_err(),
+            ] {
+                assert!(
+                    matches!(&failure, OutputError::Delivery(e) if e.kind() == std::io::ErrorKind::WriteZero),
+                    "{failure:?}"
+                );
             }
         }
     }

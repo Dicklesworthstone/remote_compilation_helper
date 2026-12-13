@@ -2203,9 +2203,8 @@ pub fn config_export(format: &str, ctx: &OutputContext) -> Result<()> {
                 config.environment.forward_cargo_profile_settings
             );
         }
-        "json" => {
-            // JSON format (ignore ctx.is_json() since user explicitly requested JSON)
-            ctx.json_force(&ApiResponse::ok(
+        "json" | "toon" => {
+            let response = ApiResponse::ok(
                 "config export",
                 serde_json::json!({
                     "timeouts": config.timeouts,
@@ -2246,13 +2245,18 @@ pub fn config_export(format: &str, ctx: &OutputContext) -> Result<()> {
                     "remediation": serde_json::to_value(config.remediation.redacted())
                         .unwrap_or(serde_json::Value::Null),
                 }),
-            ))?;
+            );
+            if format == "json" {
+                ctx.json_force(&response)?;
+            } else {
+                ctx.json(&response)?;
+            }
         }
         _ => {
             return Err(ConfigError::InvalidValue {
                 field: "format".to_string(),
                 reason: format!("unknown export format '{}'", format),
-                suggestion: "Supported formats: shell, env, json".to_string(),
+                suggestion: "Supported formats: shell, env, json, toon".to_string(),
             }
             .into());
         }

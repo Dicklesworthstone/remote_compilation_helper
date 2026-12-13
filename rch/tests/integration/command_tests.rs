@@ -2,6 +2,89 @@ use std::process::Command;
 
 use super::common::{assert_contains, init_test_logging};
 
+#[cfg(unix)]
+#[test]
+fn admit_local_policy_and_strict_refusals_do_not_contact_the_dispatcher() {
+    use std::os::unix::net::UnixListener;
+
+    let home = tempfile::Builder::new()
+        .prefix("rch-admit-")
+        .disable_cleanup(true)
+        .tempdir_in("/tmp")
+        .unwrap();
+    let socket = home.path().join("daemon.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let run = |args: &[&str], enabled: bool, require: bool| {
+        let output = Command::new(env!("CARGO_BIN_EXE_rch"))
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", "/usr/bin:/bin")
+            .env("RCH_SOCKET_PATH", &socket)
+            .env("RCH_ENABLED", if enabled { "1" } else { "0" })
+            .env("RCH_REQUIRE_REMOTE", if require { "1" } else { "0" })
+            .env("RCH_FORCE_REMOTE", "1")
+            .current_dir(home.path())
+            .args(["--no-self-healing", "--json"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(doc["success"], true, "{doc}");
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        doc["data"].clone()
+    };
+    for (args, enabled, inherited, expected) in [
+        ("admit -- cargo check", false, true, "local"),
+        ("admit -- printf ok", true, false, "local"),
+        ("admit -- printf ok", true, true, "defer"),
+        (
+            "admit --require-tool clang -- printf ok",
+            true,
+            false,
+            "defer",
+        ),
+        (
+            "admit --require-remote -- cargo check",
+            false,
+            false,
+            "defer",
+        ),
+        (
+            "admit --worker pinned -- cargo check",
+            false,
+            false,
+            "defer",
+        ),
+        ("admit --job -- printf ok", false, true, "local"),
+        (
+            "admit --job --require-tool cpp -- echo",
+            false,
+            true,
+            "defer",
+        ),
+    ] {
+        let data = run(
+            &args.split_whitespace().collect::<Vec<_>>(),
+            enabled,
+            inherited,
+        );
+        assert_eq!(data["recommendation"], expected, "{data}");
+        assert_eq!(data["proof_policy"], expected == "defer", "{data}");
+        assert_eq!(data["observation"], "not_needed");
+        assert!(data.get("selection").is_none());
+    }
+    let diagnosis = run(&["diagnose", "--dry-run", "--", "printf", "ok"], true, true);
+    assert_eq!(diagnosis["decision"]["would_intercept"], false);
+    let reason = diagnosis["dry_run"]["reason"].as_str().unwrap();
+    assert!(reason.contains("RCH-E301"), "{diagnosis}");
+    assert_eq!(diagnosis["dry_run"]["pipeline_steps"][0]["skipped"], true);
+}
+
 /// Exercise the real CLI and Unix-socket requests against a refusing protocol
 /// fixture. No worker is admitted and the compiler sentinel never builds.
 #[cfg(unix)]

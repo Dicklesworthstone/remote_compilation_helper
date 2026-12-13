@@ -1036,7 +1036,7 @@ pub async fn workers_list(show_speedscore: bool, ctx: &OutputContext) -> Result<
             count: workers.len(),
             workers: worker_infos,
         };
-        let _ = ctx.json(&ApiResponse::ok("workers list", response));
+        ctx.json(&ApiResponse::ok("workers list", response))?;
         return Ok(());
     }
 
@@ -1218,7 +1218,7 @@ pub async fn workers_capabilities(
             required_runtime,
             warnings,
         };
-        let _ = ctx.json(&ApiResponse::ok("workers capabilities", report));
+        ctx.json(&ApiResponse::ok("workers capabilities", report))?;
         return Ok(());
     }
 
@@ -1352,6 +1352,52 @@ pub async fn workers_probe(
     validate_disable_review(verify_disabled, min_free_gib)?;
     let workers = load_workers_from_config()?;
     let style = ctx.theme();
+
+    // Validate the request even for an empty fleet. A valid survey can
+    // report zero workers or unhealthy workers without failing the request.
+    let selection_error = |code, message: String| -> Result<()> {
+        if ctx.is_json() {
+            ctx.json(&ApiResponse::<()>::err(
+                "workers probe",
+                ApiError::new(code, message),
+            ))?;
+        } else {
+            ctx.error(&message);
+        }
+        Err(crate::doctor::DoctorExit(1).into())
+    };
+    let targets: Vec<_> = match (worker_id.as_deref(), all) {
+        (None, true) => workers.iter().collect(),
+        (Some(id), false) => {
+            let selected: Vec<_> = workers.iter().filter(|w| w.id.as_str() == id).collect();
+            if selected.is_empty() {
+                return selection_error(
+                    ErrorCode::ConfigInvalidWorker,
+                    format!("Worker '{id}' not found among enabled workers"),
+                );
+            }
+            selected
+        }
+        _ => {
+            return selection_error(
+                ErrorCode::ConfigValidationError,
+                "Specify a worker ID or use --all, but not both".into(),
+            );
+        }
+    };
+    if targets.is_empty() {
+        if ctx.is_json() {
+            ctx.json(&ApiResponse::<WorkersProbeResponse>::ok(
+                "workers probe",
+                WorkersProbeResponse {
+                    results: vec![],
+                    summary: WorkerProbeSummary::default(),
+                },
+            ))?;
+        }
+        return Ok(());
+    }
+
     let project_root = std::env::current_dir().ok();
     let declared_components = project_root
         .as_deref()
@@ -1361,64 +1407,6 @@ pub async fn workers_probe(
         .as_deref()
         .and_then(|root| detect_toolchain(root).ok())
         .map(|toolchain| toolchain.rustup_toolchain());
-
-    if workers.is_empty() {
-        if ctx.is_json() {
-            let _ = ctx.json(&ApiResponse::<WorkersProbeResponse>::ok(
-                "workers probe",
-                WorkersProbeResponse {
-                    results: vec![],
-                    summary: WorkerProbeSummary::default(),
-                },
-            ));
-        }
-        return Ok(());
-    }
-
-    let targets: Vec<&WorkerConfig> = if all {
-        workers.iter().collect()
-    } else if let Some(id) = &worker_id {
-        workers.iter().filter(|w| w.id.as_str() == id).collect()
-    } else {
-        if ctx.is_json() {
-            let _ = ctx.json(&ApiResponse::<()>::err(
-                "workers probe",
-                ApiError::new(
-                    ErrorCode::ConfigValidationError,
-                    "Specify a worker ID or use --all",
-                ),
-            ));
-        } else {
-            println!(
-                "{} Specify a worker ID or use {} to probe all workers.",
-                StatusIndicator::Info.display(style),
-                style.highlight("--all")
-            );
-        }
-        return Ok(());
-    };
-
-    if targets.is_empty() {
-        if let Some(id) = worker_id {
-            if ctx.is_json() {
-                let _ = ctx.json(&ApiResponse::<()>::err(
-                    "workers probe",
-                    ApiError::new(
-                        ErrorCode::ConfigInvalidWorker,
-                        format!("Worker '{}' not found", id),
-                    ),
-                ));
-            } else {
-                println!(
-                    "{} Worker '{}' not found in configuration.",
-                    StatusIndicator::Warning.display(style),
-                    style.highlight(&id)
-                );
-            }
-        }
-        return Ok(());
-    }
-
     let daemon_status = query_worker_disk_status().await;
     let requested_topology = source_topology_probe::load_requested_topology();
     let mut results = Vec::new();
@@ -1732,10 +1720,10 @@ pub async fn workers_probe(
     let summary = summarize_probe_results(&results);
 
     if ctx.is_json() {
-        let _ = ctx.json(&ApiResponse::ok(
+        ctx.json(&ApiResponse::ok(
             "workers probe",
             WorkersProbeResponse { results, summary },
-        ));
+        ))?;
     } else {
         println!("\n{}", format_probe_summary_line(&summary, style));
     }
@@ -2276,10 +2264,10 @@ pub async fn workers_drain(worker_id: &str, skip_confirm: bool, ctx: &OutputCont
     let socket_path_str = configured_socket_path()?;
     if !Path::new(&socket_path_str).exists() {
         if ctx.is_json() {
-            let _ = ctx.json(&ApiResponse::<()>::err(
+            ctx.json(&ApiResponse::<()>::err(
                 "workers drain",
                 ApiError::new(ErrorCode::InternalDaemonNotRunning, "Daemon is not running"),
-            ));
+            ))?;
         } else {
             println!(
                 "{} Daemon is not running. Start it with {}",
@@ -2324,7 +2312,7 @@ pub async fn workers_drain(worker_id: &str, skip_confirm: bool, ctx: &OutputCont
             if let Some(failure) = worker_action_failure(&response) {
                 failed = true;
                 if ctx.is_json() {
-                    let _ = ctx.json(&ApiResponse::ok(
+                    ctx.json(&ApiResponse::ok(
                         "workers drain",
                         WorkerActionResponse {
                             worker_id: worker_id.to_string(),
@@ -2333,7 +2321,7 @@ pub async fn workers_drain(worker_id: &str, skip_confirm: bool, ctx: &OutputCont
                             message: Some(failure),
                             expires_unix_ms: None,
                         },
-                    ));
+                    ))?;
                 } else {
                     println!(
                         "{} Failed to drain worker: {}",
@@ -2342,7 +2330,7 @@ pub async fn workers_drain(worker_id: &str, skip_confirm: bool, ctx: &OutputCont
                     );
                 }
             } else if ctx.is_json() {
-                let _ = ctx.json(&ApiResponse::ok(
+                ctx.json(&ApiResponse::ok(
                     "workers drain",
                     WorkerActionResponse {
                         worker_id: worker_id.to_string(),
@@ -2351,7 +2339,7 @@ pub async fn workers_drain(worker_id: &str, skip_confirm: bool, ctx: &OutputCont
                         expires_unix_ms: None,
                         message: Some("Worker is now draining".to_string()),
                     },
-                ));
+                ))?;
             } else {
                 println!(
                     "{} Worker {} is now draining.",
@@ -2367,10 +2355,10 @@ pub async fn workers_drain(worker_id: &str, skip_confirm: bool, ctx: &OutputCont
         Err(e) => {
             failed = true;
             if ctx.is_json() {
-                let _ = ctx.json(&ApiResponse::<()>::err(
+                ctx.json(&ApiResponse::<()>::err(
                     "workers drain",
                     ApiError::new(ErrorCode::InternalStateError, e.to_string()),
-                ));
+                ))?;
             } else {
                 println!(
                     "{} Failed to communicate with daemon: {}",
@@ -2492,10 +2480,10 @@ pub async fn workers_enable(worker_id: &str, ctx: &OutputContext) -> Result<()> 
     let socket_path_str = configured_socket_path()?;
     if !Path::new(&socket_path_str).exists() {
         if ctx.is_json() {
-            let _ = ctx.json(&ApiResponse::<()>::err(
+            ctx.json(&ApiResponse::<()>::err(
                 "workers enable",
                 ApiError::new(ErrorCode::InternalDaemonNotRunning, "Daemon is not running"),
-            ));
+            ))?;
         } else {
             println!(
                 "{} Daemon is not running. Start it with {}",
@@ -2518,7 +2506,7 @@ pub async fn workers_enable(worker_id: &str, ctx: &OutputContext) -> Result<()> 
             if let Some(failure) = worker_action_failure(&response) {
                 failed = true;
                 if ctx.is_json() {
-                    let _ = ctx.json(&ApiResponse::ok(
+                    ctx.json(&ApiResponse::ok(
                         "workers enable",
                         WorkerActionResponse {
                             worker_id: worker_id.to_string(),
@@ -2527,7 +2515,7 @@ pub async fn workers_enable(worker_id: &str, ctx: &OutputContext) -> Result<()> 
                             message: Some(failure),
                             expires_unix_ms: None,
                         },
-                    ));
+                    ))?;
                 } else {
                     println!(
                         "{} Failed to enable worker: {}",
@@ -2536,7 +2524,7 @@ pub async fn workers_enable(worker_id: &str, ctx: &OutputContext) -> Result<()> 
                     );
                 }
             } else if ctx.is_json() {
-                let _ = ctx.json(&ApiResponse::ok(
+                ctx.json(&ApiResponse::ok(
                     "workers enable",
                     WorkerActionResponse {
                         worker_id: worker_id.to_string(),
@@ -2545,7 +2533,7 @@ pub async fn workers_enable(worker_id: &str, ctx: &OutputContext) -> Result<()> 
                         message: Some("Worker is now enabled".to_string()),
                         expires_unix_ms: None,
                     },
-                ));
+                ))?;
             } else {
                 println!(
                     "{} Worker {} is now enabled.",
@@ -2557,10 +2545,10 @@ pub async fn workers_enable(worker_id: &str, ctx: &OutputContext) -> Result<()> 
         Err(e) => {
             failed = true;
             if ctx.is_json() {
-                let _ = ctx.json(&ApiResponse::<()>::err(
+                ctx.json(&ApiResponse::<()>::err(
                     "workers enable",
                     ApiError::new(ErrorCode::InternalStateError, e.to_string()),
-                ));
+                ))?;
             } else {
                 println!(
                     "{} Failed to communicate with daemon: {}",
@@ -2594,10 +2582,10 @@ pub async fn workers_disable(
     let socket_path_str = configured_socket_path()?;
     if !Path::new(&socket_path_str).exists() {
         if ctx.is_json() {
-            let _ = ctx.json(&ApiResponse::<()>::err(
+            ctx.json(&ApiResponse::<()>::err(
                 "workers disable",
                 ApiError::new(ErrorCode::InternalDaemonNotRunning, "Daemon is not running"),
-            ));
+            ))?;
         } else {
             println!(
                 "{} Daemon is not running. Start it with {}",
@@ -2646,7 +2634,7 @@ pub async fn workers_disable(
             let response = worker_disable_response(worker_id, for_secs.is_some(), &response);
             failed = !response.success;
             if ctx.is_json() {
-                let _ = ctx.json(&ApiResponse::ok("workers disable", response));
+                ctx.json(&ApiResponse::ok("workers disable", response))?;
             } else if failed {
                 println!(
                     "{} Failed to disable worker: {}",
@@ -2711,10 +2699,10 @@ pub async fn workers_disable(
         Err(e) => {
             failed = true;
             if ctx.is_json() {
-                let _ = ctx.json(&ApiResponse::<()>::err(
+                ctx.json(&ApiResponse::<()>::err(
                     "workers disable",
                     ApiError::new(ErrorCode::InternalStateError, e.to_string()),
-                ));
+                ))?;
             } else {
                 println!(
                     "{} Failed to communicate with daemon: {}",

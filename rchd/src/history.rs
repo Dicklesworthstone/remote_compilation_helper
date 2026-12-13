@@ -3454,12 +3454,21 @@ impl BuildHistory {
     }
 
     pub fn terminal_build(&self, build_id: u64, wrapper: &str) -> Option<BuildRecord> {
+        self.terminal_operation(build_id, wrapper)
+            .map(|(record, _)| record)
+    }
+
+    pub(crate) fn terminal_operation(
+        &self,
+        build_id: u64,
+        wrapper: &str,
+    ) -> Option<(BuildRecord, bool)> {
         self.terminal
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(&build_id)
             .filter(|receipt| receipt.local_wrapper_id.as_deref() == Some(wrapper))
-            .map(|receipt| receipt.record.clone())
+            .map(|receipt| (receipt.record.clone(), receipt.preparation_only))
     }
     pub fn has_terminal_build(&self, build_id: u64) -> bool {
         self.terminal
@@ -3631,7 +3640,7 @@ impl BuildHistory {
         wrapper: Option<&str>,
         completion: BuildCompletion,
     ) -> std::io::Result<Option<(ActiveBuildState, BuildRecord)>> {
-        self.complete_durable_with_disk_fault(build_id, worker_id, wrapper, completion, None)
+        self.complete_durable_with_disk_fault(build_id, worker_id, wrapper, completion, None, false)
     }
 
     /// Commit a fault with its exact owner's terminal receipt. Repeated
@@ -3643,6 +3652,7 @@ impl BuildHistory {
         wrapper: Option<&str>,
         completion: BuildCompletion,
         disk_roots: Option<Vec<String>>,
+        prelaunch_refused: bool,
     ) -> std::io::Result<Option<(ActiveBuildState, BuildRecord)>> {
         let BuildCompletion {
             exit_code,
@@ -3672,6 +3682,20 @@ impl BuildHistory {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "build ownership mismatch",
+            ));
+        }
+        if prelaunch_refused
+            && (state.location != BuildLocation::Remote
+                || wrapper.is_none()
+                || exit_code == 0
+                || disk_peak_output_bytes.is_some()
+                || disk_peak_growth_bytes.is_some()
+                || disk_observation.is_some()
+                || cancellation.is_some())
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "prelaunch refusal conflicts with release evidence",
             ));
         }
         if let Some(growth) = disk_peak_growth_bytes {
@@ -3763,7 +3787,7 @@ impl BuildHistory {
             record: record.clone(),
             local_wrapper_id: state.local_wrapper_id.clone(),
             preparation_only: state.location == BuildLocation::Remote
-                && !state.remote_command_started(),
+                && (prelaunch_refused || !state.remote_command_started()),
             source_topology_mismatch: state.source_topology_mismatch.clone(),
             pending_disk_fault,
             unapplied_disk_fault,
@@ -3802,14 +3826,16 @@ impl BuildHistory {
             fences.push(fence);
         }
         let state = active.remove(&build_id).expect("locked ownership exists");
-        self.learn_footprint(
-            &state,
-            exit_code,
-            disk_peak_output_bytes.filter(|_| record.cancellation.is_none()),
-            disk_peak_growth_bytes,
-            disk_observation,
-            record.cancellation.is_some(),
-        );
+        if !prelaunch_refused {
+            self.learn_footprint(
+                &state,
+                exit_code,
+                disk_peak_output_bytes.filter(|_| record.cancellation.is_none()),
+                disk_peak_growth_bytes,
+                disk_observation,
+                record.cancellation.is_some(),
+            );
+        }
         // Failed preparation remains useful diagnostic history. A successful
         // upload is an operation result retained by its ownership receipt,
         // not a completed build for duration, saved-time or success statistics.
@@ -6704,6 +6730,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prelaunch_refusal_survives_execute_heartbeat_duplicate_release_and_restart() {
+        for refused in [false, true] {
+            let directory = TempDir::new().unwrap();
+            let path = directory.path().join("history.jsonl");
+            let history = BuildHistory::new(10).with_persistence(path.clone());
+            let state = disk_budget_admit(&history, "sources", "worker", 0, 100.0).unwrap();
+            let wrapper = state.local_wrapper_id.as_deref().unwrap();
+            history.record_test_remote_execution(&state);
+            assert!(
+                history
+                    .active_build(state.id)
+                    .unwrap()
+                    .remote_command_started()
+            );
+            let release = |owner: &str, code, no_start| {
+                history.complete_durable_with_disk_fault(
+                    state.id,
+                    "worker",
+                    Some(owner),
+                    disk_budget_completion(code),
+                    None,
+                    no_start,
+                )
+            };
+            assert!(release("foreign", 120, true).is_err());
+            assert!(release(wrapper, 0, true).is_err());
+            assert!(history.active_build(state.id).is_some());
+            assert!(release(wrapper, 120, refused).unwrap().is_some());
+            assert!(release(wrapper, 120, !refused).unwrap().is_none());
+            assert!(history.active_build(state.id).is_none());
+            let restored = BuildHistory::load_from_file(&path, 10).unwrap();
+            for source in [&history, &restored] {
+                let (record, preparation) = source.terminal_operation(state.id, wrapper).unwrap();
+                assert_eq!(record.exit_code, 120);
+                assert_eq!(preparation, refused);
+                assert!(source.terminal_operation(state.id, "foreign").is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn preparation_receipts_do_not_train_build_history_or_disk_budgets() {
         for exit_code in [0, 101] {
             let directory = TempDir::new().unwrap();
@@ -8197,6 +8264,7 @@ mod tests {
                 Some("disk-owner"),
                 disk_budget_completion(101),
                 Some(vec!["/admitted-volume/rch".into()]),
+                false,
             )
             .unwrap()
             .unwrap();
@@ -8349,6 +8417,7 @@ mod tests {
                     Some("disk-owner"),
                     disk_budget_completion(101),
                     Some(vec!["/admitted-volume/rch".into()]),
+                    false,
                 )
                 .unwrap()
                 .unwrap();
@@ -9162,6 +9231,7 @@ mod tests {
                         Some(wrapper),
                         completion(),
                         Some(roots),
+                        false,
                     )
                     .is_err()
             );
@@ -9175,6 +9245,7 @@ mod tests {
                 Some("owner"),
                 completion(),
                 Some(vec!["/build-volume/rch".into(), "/build-volume/rch".into()]),
+                false,
             )
             .unwrap()
             .unwrap();
@@ -9191,6 +9262,7 @@ mod tests {
                     Some("owner"),
                     completion(),
                     Some(vec!["../untrusted-retry".into()]),
+                    false,
                 )
                 .unwrap()
                 .is_none()
@@ -9242,6 +9314,7 @@ mod tests {
                     cancellation: None,
                 },
                 Some(vec!["/build-volume/rch".into()]),
+                false,
             )
             .unwrap();
         // A fault that was never delivered cannot expire as routine history.
@@ -9312,6 +9385,7 @@ mod tests {
                     cancellation: None,
                 },
                 Some(vec!["/build-volume/rch".into()]),
+                false,
             )
             .unwrap()
             .unwrap();

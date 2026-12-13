@@ -18,9 +18,7 @@ use crate::ui::console::RchConsole;
 use anyhow::Context;
 use rch_common::errors::catalog::ErrorCode;
 pub(crate) use rch_common::hook_decision::{ConfigLocalPolicy, config_local_policy};
-use rch_common::hook_decision::{
-    HOOK_INPUT_LIMIT, RCH_REQUIRE_REMOTE_ENV, env_flag_enabled, inline_remote_program,
-};
+use rch_common::hook_decision::{HOOK_INPUT_LIMIT, env_flag_enabled, inline_remote_program};
 #[cfg(test)]
 use rch_common::hook_decision::{
     configured_job_command, requires_remote_build as hook_requires_remote_build,
@@ -459,12 +457,59 @@ fn classify_remote_pipeline_failure(error: &anyhow::Error) -> RemotePipelineFail
         || (is_ssh_command_timeout_error(error) && !error.is::<SourceNamespacePreflightFailure>())
         || error.is::<crate::transfer::RemoteBuildCancelled>()
         || error
+            .downcast_ref::<crate::transfer::RemoteBuildCpuBudgetExceeded>()
+            .is_some_and(|failure| failure.started)
+        || error
             .downcast_ref::<crate::transfer::RemoteBuildDiskBudgetExceeded>()
             .is_some_and(|failure| failure.started || failure.growth_bytes > 0)
     {
         RemotePipelineFailurePolicy::FailClosedNoLocalFallback
     } else {
         RemotePipelineFailurePolicy::AllowLocalFallback
+    }
+}
+
+/// Supervisor refusals share a wrapper exit with legitimate payloads. Only
+/// the selected worker's verified, non-mutating refusal establishes no start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResourceRefusal {
+    Disk,
+    Cpu,
+}
+
+impl ResourceRefusal {
+    fn observed(error: &anyhow::Error, worker: &WorkerId) -> Option<Self> {
+        if classify_remote_pipeline_failure(error)
+            != RemotePipelineFailurePolicy::AllowLocalFallback
+        {
+            return None;
+        }
+        if let Some(disk) = error.downcast_ref::<crate::transfer::RemoteBuildDiskBudgetExceeded>() {
+            return (disk.worker_id == worker.as_str()).then_some(Self::Disk);
+        }
+        error
+            .downcast_ref::<crate::transfer::RemoteBuildCpuBudgetExceeded>()
+            .filter(|cpu| cpu.worker_id == worker.as_str())
+            .map(|_| Self::Cpu)
+    }
+
+    // The existing journal phase is attempt-scoped. A pending selection
+    // replaces it, and only a proven non-admission restores that attempt.
+    fn phase(self) -> &'static str {
+        match self {
+            Self::Disk => "disk_admission_refused",
+            Self::Cpu => "cpu_admission_refused",
+        }
+    }
+
+    fn from_phase(phase: &str) -> Option<Self> {
+        [Self::Disk, Self::Cpu]
+            .into_iter()
+            .find(|r| r.phase() == phase)
+    }
+
+    fn error_code(self) -> Option<&'static str> {
+        (self == Self::Disk).then_some("RCH-E330")
     }
 }
 
@@ -577,6 +622,7 @@ fn remote_release_faults<'a>(
 ) -> daemon_ipc::ReleaseFaults<'a> {
     match result {
         Ok(result) => daemon_ipc::ReleaseFaults {
+            prelaunch_refused: false,
             worker_fault: remote_failure_is_worker_fault(&result.stderr, result.exit_code),
             worker_disk_full: remote_failure_is_disk_full(&result.stderr, result.exit_code),
             worker_disk_roots: &result.disk_roots,
@@ -605,6 +651,7 @@ fn remote_release_faults<'a>(
                     // Another dispatcher's live reservation is normal load,
                     // not a broken worker or evidence of disk pressure.
                     worker_fault: failure.reason != "capacity_busy",
+                    prelaunch_refused: ResourceRefusal::observed(error, worker_id).is_some(),
                     ..Default::default()
                 };
             }
@@ -614,6 +661,7 @@ fn remote_release_faults<'a>(
             {
                 return daemon_ipc::ReleaseFaults {
                     worker_fault: failure.reason != "cold_required",
+                    prelaunch_refused: ResourceRefusal::observed(error, worker_id).is_some(),
                     worker_disk_full: failure.reason == "free_floor",
                     worker_disk_roots: &failure.roots,
                     // A refusal before launch only inspected retained output;
@@ -630,6 +678,7 @@ fn remote_release_faults<'a>(
                 .filter(|fault| fault.worker_id == worker_id.as_str())
             {
                 Some(fault) => daemon_ipc::ReleaseFaults {
+                    prelaunch_refused: false,
                     worker_fault: true,
                     worker_disk_full: true,
                     worker_disk_roots: &fault.roots,
@@ -1102,20 +1151,6 @@ async fn await_restart_admission(
         durable_lease.heartbeat("admission")?;
     }
     Ok(outcome)
-}
-
-fn exec_requires_remote() -> bool {
-    std::env::var(RCH_REQUIRE_REMOTE_ENV).is_ok_and(|value| env_flag_enabled(&value))
-}
-
-/// Box-role default for strict-remote (bd-wywsj): on a DISPATCHER box,
-/// offloadable builds are fail-closed by default — env stays the
-/// per-call override (presence of RCH_REQUIRE_REMOTE or
-/// RCH_FORCE_REMOTE, even falsy, is an explicit decision that wins).
-fn role_requires_remote(role: rch_common::BoxRole) -> bool {
-    role == rch_common::BoxRole::Dispatcher
-        && std::env::var(RCH_REQUIRE_REMOTE_ENV).is_err()
-        && std::env::var("RCH_FORCE_REMOTE").is_err()
 }
 
 fn requested_worker_outcome(
@@ -1591,6 +1626,10 @@ fn exit_with_local_run(
         }
     };
 
+    if remote_result::machine_output() {
+        // Keep stdout exclusive to the receipt, as for a remote payload.
+        child.stdout(std::io::stderr());
+    }
     let started = std::time::Instant::now();
     let status = child.status();
     let duration_ms = timing
@@ -2493,13 +2532,22 @@ impl DurableLeaseWriter {
             (None, None) => None,
             _ => anyhow::bail!("terminal job has an incomplete admission identity"),
         };
-        let report = serde_json::json!({
+        let mut report = serde_json::json!({
             "status": status,
             "identity": lease.identity.clone(),
             "exit_code": exit,
             "terminal_acknowledged": true,
             "admission": admission,
         });
+        if let Some(refusal) = ResourceRefusal::from_phase(&lease.phase) {
+            anyhow::ensure!(admission.is_some(), "resource refusal without admission");
+            report["status"] = "refused".into();
+            report["fallback_reason"] = refusal.phase().into();
+            report["command_started"] = false.into();
+            if let Some(code) = refusal.error_code() {
+                report["error_code"] = code.into();
+            }
+        }
         #[cfg(unix)]
         if let Some(ownership) = &self.recovery_ownership {
             ownership.verify()?;
@@ -2534,6 +2582,14 @@ impl DurableLeaseWriter {
     /// Record the wrapper's outcome, including a failed delivery after compiler
     /// success. Once acknowledged, that value is immutable; repeats are read-only.
     pub(crate) fn record_exit(&self, exit_code: i32) -> anyhow::Result<()> {
+        self.record_attempt_exit(exit_code, None)
+    }
+
+    fn record_attempt_exit(
+        &self,
+        exit_code: i32,
+        refusal: Option<ResourceRefusal>,
+    ) -> anyhow::Result<()> {
         let mut lease = self.lease.lock().unwrap_or_else(|p| p.into_inner());
         anyhow::ensure!(
             !selection_is_pending(&lease),
@@ -2547,6 +2603,13 @@ impl DurableLeaseWriter {
             return Ok(());
         }
         let mut next = lease.clone();
+        if let Some(refusal) = refusal {
+            anyhow::ensure!(
+                lease.identity.remote_build_id.is_some() && lease.worker_id.is_some(),
+                "worker refusal requires an admission"
+            );
+            next.phase = refusal.phase().to_owned();
+        }
         next.exit_code = Some(exit_code);
         self.publish_transition(&mut lease, next)
     }
@@ -2989,7 +3052,13 @@ impl DurableLeaseWriter {
             "selection is pending; stale heartbeat refused"
         );
         let mut next = lease.clone();
-        next.heartbeat(phase, now_unix_ms());
+        // A late heartbeat or lost release reply must not erase the only
+        // local proof that the supervisor refused this particular attempt.
+        if ResourceRefusal::from_phase(&lease.phase).is_some() && lease.exit_code.is_some() {
+            next.heartbeat_unix_ms = now_unix_ms();
+        } else {
+            next.heartbeat(phase, now_unix_ms());
+        }
         self.publish_transition(&mut lease, next)
     }
 
@@ -3022,6 +3091,9 @@ impl DurableLeaseWriter {
         // exact finite exit and acknowledgement in the same transition.
         next.exit_code = Some(exit_code);
         next.acknowledge_terminal(now_unix_ms());
+        if ResourceRefusal::from_phase(&lease.phase).is_some() {
+            next.phase.clone_from(&lease.phase);
+        }
         self.publish_transition(&mut lease, next)
     }
 
@@ -3056,6 +3128,10 @@ impl DurableLeaseWriter {
         let mut next = lease.clone();
         next.exit_code = Some(exit_code);
         next.acknowledge_terminal(now_unix_ms());
+        if ResourceRefusal::from_phase(&lease.phase).is_some() && lease.exit_code == Some(exit_code)
+        {
+            next.phase.clone_from(&lease.phase);
+        }
         self.publish_transition(&mut lease, next)
     }
 
@@ -5117,13 +5193,13 @@ pub async fn run_exec(
     exact_worker: Option<WorkerId>,
     caller_requires_remote: bool,
     command_parts: Vec<String>,
-    out_ctx: &crate::ui::context::OutputContext,
+    out_ctx: &std::sync::Arc<crate::ui::context::OutputContext>,
 ) -> anyhow::Result<()> {
     let exec_start = std::time::Instant::now();
     // bd-uoh4x: machine consumers (`--json` / `--format`) get a result
     // envelope on stdout at every terminal path. Remote command output keeps
     // streaming to stderr, so stdout stays envelope-only.
-    set_machine_output(out_ctx.is_json());
+    set_machine_output(out_ctx);
     let command = join_exec_command(&command_parts);
     if command.is_empty() {
         anyhow::bail!("No command provided to exec");
@@ -5189,8 +5265,7 @@ pub async fn run_exec(
     // policy below, as `--worker` does.
     let caller_requires_remote =
         caller_requires_remote || inline_remote_program(&command).is_some();
-    let require_remote = exec_requires_remote()
-        || caller_requires_remote
+    let caller_requires_remote = caller_requires_remote
         || clean_overlay
         || source_content_receipt
         || sync_only
@@ -5199,6 +5274,7 @@ pub async fn run_exec(
         || result_dest.is_some()
         || fresh_result_dirs
         || !required_tools.is_empty();
+    let require_remote = exec_requires_remote() || caller_requires_remote;
 
     // Job admission (`rch exec --job`, bd-bu3fb) bypasses the compilation
     // classifier. The hook can delegate this mode only through an explicitly
@@ -5324,19 +5400,11 @@ pub async fn run_exec(
     if let Some(policy) = config_local_policy(&config, classification.kind) {
         let reporter = HookReporter::new(config.output.visibility);
         let reason = policy.reason();
-        let refuse_local = if policy.overrides_require_remote() {
-            clean_overlay
-                || source_content_receipt
-                || sync_only
-                || cargo_json_stdout
-                || exact_worker_requested
-                || result_destination.is_some()
-                || fresh_result_dirs
-                || caller_requires_remote
-                || required_tools_requested
-        } else {
-            require_remote || role_requires_remote(config.general.role)
-        };
+        let refuse_local = local_fallback_forbidden(
+            Some(policy),
+            caller_requires_remote || required_tools_requested,
+            require_remote || role_requires_remote(config.general.role),
+        );
         if policy.overrides_require_remote() && require_remote && !refuse_local {
             warn!("RCH_REQUIRE_REMOTE is set but config says {reason}; running locally per config");
         }
@@ -6066,6 +6134,15 @@ pub async fn run_exec(
             .as_ref()
             .map(|ok| ok.exit_code)
             .unwrap_or_else(remote_failure_exit_code);
+        let resource_refusal = result
+            .as_ref()
+            .err()
+            .and_then(|error| ResourceRefusal::observed(error, &worker.id));
+        // A daemon can commit a release even if the reply is lost. Persist
+        // no-start evidence first, but still free the worker if the local
+        // journal write fails. Surface that failure before considering retry.
+        let refusal_record = resource_refusal
+            .map(|refusal| durable_lease.record_attempt_exit(release_exit_code, Some(refusal)));
         let release_timing = result
             .as_ref()
             .ok()
@@ -6148,7 +6225,9 @@ pub async fn run_exec(
                 }
             }
         };
-        if let Ok(result) = result.as_ref() {
+        if let Some(record) = refusal_record {
+            record?;
+        } else if let Ok(result) = result.as_ref() {
             // Persist the observed command result even when the daemon's release
             // acknowledgement is lost. Recovery then knows the command outcome
             // without pretending its reservation/ownership was retired.
@@ -6716,6 +6795,9 @@ pub async fn run_exec(
 
                 if classify_remote_pipeline_failure(&e)
                     == RemotePipelineFailurePolicy::FailClosedNoLocalFallback
+                    || (resource_refusal.is_none()
+                        && (e.is::<crate::transfer::RemoteBuildCpuBudgetExceeded>()
+                            || e.is::<crate::transfer::RemoteBuildDiskBudgetExceeded>()))
                 {
                     warn!(
                         "Remote execution failed on {}; refusing local fallback: {:#}",
@@ -7046,7 +7128,7 @@ pub async fn run_exec(
                 error_code,
             } => {
                 warn!(
-                    "Remote build failed and no other worker was available after {} attempt(s); surfacing exit {}",
+                    "No other worker was available after {} attempt(s); surfacing exit {}",
                     retry_budget.attempt, code
                 );
                 // Terminal non-zero exit: the line explaining it must reach the
@@ -7061,11 +7143,15 @@ pub async fn run_exec(
                 emit_exec_envelope(&ExecResultEnvelope {
                     api_version: "1.0",
                     command: &remote_command,
-                    outcome: "completed",
+                    outcome: if resource_refusal.is_some() {
+                        "refused"
+                    } else {
+                        "completed"
+                    },
                     location: "remote",
-                    fallback_reason: None,
+                    fallback_reason: resource_refusal.map(ResourceRefusal::phase),
                     worker_id: Some(fault.failed_worker.as_str()),
-                    remote_exit_code: Some(code),
+                    remote_exit_code: resource_refusal.is_none().then_some(code),
                     duration_ms: Some(exec_start.elapsed().as_millis() as u64),
                     timing: exec_timing.as_ref(),
                     result_dirs: exec_dir_stats.as_deref(),
@@ -7447,8 +7533,10 @@ use daemon_ipc::{
 // the test suite, and the numeric `parse_*` helpers stay module-private.
 mod command_parsing;
 pub(crate) use command_parsing::{
-    cargo_job_count_for_command, estimate_cores_for_command, extract_project_name,
-    extract_project_name_with_policy, job_estimate_is_default, preferred_workers,
+    cargo_job_count_for_command, estimate_cores_for_command, exec_requires_remote,
+    extract_project_name, extract_project_name_with_policy, job_estimate_is_default,
+    local_fallback_forbidden, preferred_workers, project_topology_local_reason,
+    role_requires_remote,
 };
 
 // Human-facing job-output rendering (compile-summary panel, job banner, and the
@@ -8156,26 +8244,6 @@ fn command_uses_cargo_dependency_graph(kind: Option<CompilationKind>) -> bool {
                 | CompilationKind::CargoZigbuild
         )
     )
-}
-
-/// bd-raobv: why a build started in `cwd` must run locally because the project
-/// lies outside the configured canonical root (the worker mirror cannot place
-/// it), or `None` when topology admits it. The execution path and
-/// `rch diagnose` both call this so their verdicts cannot disagree.
-pub(crate) fn project_topology_local_reason(
-    policy: &PathTopologyPolicy,
-    cwd: &Path,
-) -> Option<String> {
-    normalize_project_path_with_policy(cwd, policy)
-        .err()
-        .map(|error| {
-            format!(
-                "project {} is outside canonical root {} ({error}); set [path_topology] \
-                 canonical_root or RCH_CANONICAL_PROJECT_ROOT to offload it",
-                cwd.display(),
-                policy.canonical_root().display()
-            )
-        })
 }
 
 fn normalize_dependency_root_for_runtime(

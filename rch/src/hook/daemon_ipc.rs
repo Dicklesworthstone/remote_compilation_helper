@@ -923,6 +923,8 @@ pub(crate) async fn release_worker(
 /// What a failed remote attempt says about its worker, for the release.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ReleaseFaults<'a> {
+    /// Attempt-bound supervisor evidence, independent of worker health.
+    pub(crate) prelaunch_refused: bool,
     /// The failure blamed the worker (`remote_failure_is_worker_fault`).
     pub(crate) worker_fault: bool,
     /// Confirmed disk exhaustion on `worker_disk_roots`.
@@ -1042,6 +1044,9 @@ pub(crate) async fn release_worker_with_fault(
             "&disk_observation={}",
             urlencoding_encode(&serde_json::to_string(&observation)?)
         ));
+    }
+    if faults.prelaunch_refused && build_id.is_some() && local_wrapper_id.is_some() {
+        request.push_str("&prelaunch_refused_v1=1");
     }
     if faults.worker_fault {
         request.push_str("&worker_fault=1");
@@ -2048,6 +2053,56 @@ mod bounded_ipc_tests {
     }
 
     #[tokio::test]
+    async fn release_carries_prelaunch_evidence_only_for_the_owned_refusal() {
+        for (refused, owner) in [(false, Some("wrap")), (true, Some("wrap")), (true, None)] {
+            let root = rch_common::testing::short_socket_dir();
+            let path = root.path().join("ipc.sock");
+            let listener = tokio::net::UnixListener::bind(&path).unwrap();
+            let server = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (reader, mut writer) = stream.into_split();
+                let mut request = String::new();
+                BufReader::new(reader)
+                    .read_line(&mut request)
+                    .await
+                    .unwrap();
+                writer.write_all(b"HTTP/1.1 200 OK\r\n").await.unwrap();
+                request
+            };
+            let worker = WorkerId::new("ipc-test");
+            let client = release_worker_with_fault(
+                path.to_str().unwrap(),
+                &worker,
+                1,
+                Some(42),
+                Some(120),
+                None,
+                None,
+                None,
+                owner,
+                ReleaseFaults {
+                    prelaunch_refused: refused,
+                    ..Default::default()
+                },
+            );
+            let (result, request) = timeout(Duration::from_secs(2), async {
+                tokio::join!(client, server)
+            })
+            .await
+            .unwrap();
+            result.unwrap();
+            assert!(request.contains("&build_id=42"), "{request}");
+            assert!(request.contains("&exit_code=120"), "{request}");
+            assert_eq!(request.contains("&local_wrapper_id=wrap"), owner.is_some());
+            assert_eq!(
+                request.contains("&prelaunch_refused_v1=1"),
+                refused && owner.is_some(),
+                "{request}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn release_carries_the_worker_fault_flag_only_when_set() {
         // Review of GH #81: the daemon withholds cache warmth for a failure
         // the hook blamed on the worker, so the flag must reach the wire.
@@ -2085,6 +2140,7 @@ mod bounded_ipc_tests {
                 None,
                 None,
                 ReleaseFaults {
+                    prelaunch_refused: false,
                     worker_fault,
                     worker_disk_full,
                     worker_disk_roots: &[],

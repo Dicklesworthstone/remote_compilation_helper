@@ -6,6 +6,7 @@
 //! policy and silently start a local build.
 
 use crate::error::PlatformError;
+pub(crate) use rch_common::hook_decision::{ConfigLocalPolicy, config_local_policy};
 use rch_common::{
     CommandPriority, CommandTimingBreakdown, CompilationKind, RequiredRuntime, SelectionResponse,
     ToolchainInfo, WorkerId,
@@ -20,8 +21,10 @@ use std::path::PathBuf;
 mod command_parsing;
 
 pub(crate) use command_parsing::{
-    cargo_job_count_for_command, estimate_cores_for_command, extract_project_name,
-    extract_project_name_with_policy, job_estimate_is_default, preferred_workers,
+    cargo_job_count_for_command, estimate_cores_for_command, exec_requires_remote,
+    extract_project_name, extract_project_name_with_policy, job_estimate_is_default,
+    local_fallback_forbidden, preferred_workers, project_topology_local_reason,
+    role_requires_remote,
 };
 
 /// Install the fail-open hook-mode panic handler.

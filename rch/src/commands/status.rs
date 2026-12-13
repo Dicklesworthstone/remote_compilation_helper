@@ -733,7 +733,26 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
         .unwrap_or_else(|| "default".to_string());
 
     let mut decision = build_diagnose_decision_with_config(&details.classification, &config);
-    let mut configured_job_refused = false;
+    let strict = crate::hook::exec_requires_remote()
+        || (details.classification.is_compilation
+            && crate::hook::role_requires_remote(config.general.role));
+    let inline_strict = rch_common::hook_decision::inline_remote_program(command).is_some();
+    let local_policy = crate::hook::config_local_policy(&config, details.classification.kind);
+    let mut refused = !decision.would_intercept
+        && (inline_strict
+            || (job_rule.is_none()
+                && (!details.classification.is_compilation || local_policy.is_some())
+                && crate::hook::local_fallback_forbidden(
+                    local_policy.filter(|_| details.classification.is_compilation),
+                    false,
+                    strict,
+                )));
+    if refused {
+        let reason = local_policy
+            .filter(|_| details.classification.is_compilation)
+            .map_or_else(|| details.classification.reason.to_string(), |p| p.reason());
+        decision.reason = format!("Would refuse before admission: {reason} [RCH-E301]");
+    }
     // Source topology is checked before any worker selection. Configured jobs
     // take the exec job rail, which refuses local execution under strict policy.
     if decision.would_intercept
@@ -745,9 +764,11 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
                 configured_job_topology_decision(rule, config.general.role, &reason, |key| {
                     std::env::var(key).ok()
                 });
-            configured_job_refused =
-                recommendation == rch_common::admit_preflight::AdmitRecommendation::Defer;
+            refused = recommendation == rch_common::admit_preflight::AdmitRecommendation::Defer;
             detail
+        } else if strict || inline_strict {
+            refused = true;
+            format!("Would refuse before admission: {reason} [RCH-E301]")
         } else {
             format!("Would run locally: {reason}")
         };
@@ -788,7 +809,7 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
     // Run capabilities probe and daemon health check in parallel
     let capabilities_future = probe_local_capabilities();
     let daemon_health_future = async {
-        if socket_exists {
+        if socket_exists && would_intercept {
             query_daemon_health(&socket_path).await.ok()
         } else {
             None
@@ -822,6 +843,8 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
             daemon_status.version.as_deref().unwrap_or("unknown"),
             daemon_status.uptime_seconds.unwrap_or(0)
         );
+    } else if !would_intercept {
+        daemon_status.error = Some("not queried: decision made before admission".to_string());
     } else if socket_exists {
         daemon_status.error = Some("health check failed".to_string());
         debug!("Daemon health check failed");
@@ -980,7 +1003,7 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
 
     // Build dry-run summary if requested
     let dry_run_summary = if dry_run {
-        let mut summary = if configured_job_refused {
+        let mut summary = if refused {
             configured_job_refusal_summary(&decision.reason)
         } else {
             build_dry_run_summary(
@@ -1708,128 +1731,134 @@ fn prepare_admit_preflight(
     Ok((preflight, job_rule))
 }
 
+/// A preflight starts with the caller's own guarantees. Apply inherited
+/// strictness only where exec would honor it, before observing capacity.
+fn apply_admit_policy(
+    pf: &mut rch_common::admit_preflight::AdmitPreflight,
+    policy: Option<crate::hook::ConfigLocalPolicy>,
+    inherited: bool,
+    topology_reason: Option<String>,
+) -> rch_common::admit_preflight::AdmitRecommendation {
+    use rch_common::admit_preflight::AdmitRecommendation;
+
+    pf.proof_policy = crate::hook::local_fallback_forbidden(policy, pf.proof_policy, inherited);
+    let reason = if !pf.job_mode && !pf.is_compilation {
+        "non-compilation command".to_owned()
+    } else if let Some(policy) = policy {
+        policy.reason()
+    } else if let Some(reason) = topology_reason {
+        reason
+    } else {
+        return pf.base_recommendation;
+    };
+    if pf.proof_policy {
+        pf.detail = format!(
+            "Would refuse before admission: {reason}; local fallback is forbidden [RCH-E301]"
+        );
+        AdmitRecommendation::Defer
+    } else {
+        pf.detail = format!("Would run locally: {reason}");
+        AdmitRecommendation::Local
+    }
+}
+
 pub async fn admit(
     command: &str,
     job: bool,
     require_tool: Vec<String>,
+    worker: Option<rch_common::WorkerId>,
+    require_remote: bool,
     ctx: &OutputContext,
 ) -> Result<()> {
-    let config = crate::config::load_config().ok();
-
-    // Proof/strict-remote policy mirrors the ControlState surface
-    // (RCH_REQUIRE_REMOTE / RCH_FORCE_REMOTE); tool requirements add strictness.
-    let proof_policy = ["RCH_REQUIRE_REMOTE", "RCH_FORCE_REMOTE"]
-        .iter()
-        .any(|key| {
-            std::env::var(key).is_ok_and(|v| {
-                matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "1" | "true" | "yes" | "on"
-                )
-            })
-        });
+    let config = crate::config::load_config()?;
+    let caller_strict = require_remote
+        || worker.is_some()
+        || !require_tool.is_empty()
+        || rch_common::hook_decision::inline_remote_program(command).is_some();
     let (mut pf, job_rule) =
-        prepare_admit_preflight(command, job, require_tool, config.as_ref(), proof_policy)?;
+        prepare_admit_preflight(command, job, require_tool, Some(&config), caller_strict)?;
     let job = pf.job_mode;
-    if let Some(rule) = job_rule.as_ref()
-        && let Some(config) = config.as_ref()
-    {
-        pf.proof_policy = configured_job_requires_remote(rule, config.general.role, |key| {
-            std::env::var(key).ok()
-        });
-        // A config-local rule is never delegated by the hook, so its existing
-        // local decision takes precedence over the exec topology check.
-        if pf.base_recommendation == rch_common::admit_preflight::AdmitRecommendation::Offload
-            && let Ok(cwd) = std::env::current_dir()
-            && let Some(reason) =
-                crate::hook::project_topology_local_reason(&config.path_topology.to_policy(), &cwd)
-        {
-            let (recommendation, detail) =
-                configured_job_topology_decision(rule, config.general.role, &reason, |key| {
-                    std::env::var(key).ok()
-                });
-            pf.base_recommendation = recommendation;
-            pf.detail = detail;
-        }
+    let kind = if job {
+        Some(rch_common::CompilationKind::Job)
+    } else {
+        rch_common::classify_command_detailed(command)
+            .classification
+            .kind
+    };
+    // Non-compilations exit before exec reads box policy. A disabled automatic
+    // rule never delegates, so its own tool/result requirements do not apply.
+    let eligible = job || pf.is_compilation;
+    let policy = if eligible {
+        crate::hook::config_local_policy(&config, kind)
+    } else {
+        None
+    };
+    if job_rule.is_some() && policy.is_some() {
+        pf.proof_policy = caller_strict;
     }
+    let topology_policy = config.path_topology.to_policy();
+    let project_root = std::env::current_dir()?;
+    // Keep base_recommendation as the classifier's answer. The effective
+    // decision also considers local policy, topology and live observations.
+    let effective = apply_admit_policy(
+        &mut pf,
+        policy,
+        crate::hook::exec_requires_remote()
+            || (eligible && crate::hook::role_requires_remote(config.general.role)),
+        crate::hook::project_topology_local_reason(&topology_policy, &project_root),
+    );
 
     let mut live_selection = None;
     let mut observation_error = None;
-    let mut recommendation = Some(pf.base_recommendation);
+    let mut recommendation = Some(effective);
     let mut observation = "not_needed";
-    if pf.base_recommendation == rch_common::admit_preflight::AdmitRecommendation::Offload {
+    if effective == rch_common::admit_preflight::AdmitRecommendation::Offload {
         observation = "unknown";
-        if let Some(config) = config.as_ref() {
-            let details = rch_common::classify_command_detailed(command);
-            let kind = if job {
-                Some(rch_common::CompilationKind::Job)
-            } else {
-                details.classification.kind
-            };
-            let topology_policy = config.path_topology.to_policy();
-            let project = extract_project_name_with_policy(&topology_policy);
-            let estimated_cores = estimate_cores_for_command(kind, command, &config.compilation);
-            let project_root = std::env::current_dir().ok();
-            let normalized_project_root = project_root.as_ref().and_then(|path| {
-                normalize_project_path_with_policy(path, &topology_policy)
-                    .map(|normalized| normalized.canonical_path().to_path_buf())
-                    .ok()
-            });
-            let required_runtime = if job {
-                required_runtime_for_job(command)
-            } else {
-                required_runtime_for_kind(kind)
-            };
-            let toolchain = resolve_command_toolchain(
-                command,
-                required_runtime,
-                project_root
-                    .as_deref()
-                    .or(normalized_project_root.as_deref()),
-                None,
-            )
-            .await?;
-            let request = rch_common::admission_preview::PreviewRequest {
-                protocol_version: rch_common::admission_preview::PROTOCOL_VERSION,
-                project,
-                command: command.to_string(),
-                estimated_cores,
-                disk_headroom_gib: config.compilation.disk_headroom_gib,
-                preferred_workers: preferred_workers(),
-                toolchain,
-                required_runtime,
-                job_mode: job,
-                default_job_cores: job && job_estimate_is_default(command),
-                required_tools: pf.required.needs_tools.clone(),
-                source_topology: Some(
-                    rch_common::SourceTopology::for_worker_namespace(
-                        &topology_policy,
-                        false,
-                        &config.transfer.remote_base,
-                    )
-                    .map_err(anyhow::Error::msg)?,
-                ),
-                isolated_source: topology_policy.is_off_root(),
-            };
-            match query_admission_preview(&config.general.socket_path, &request).await {
-                Ok(preview) => {
-                    recommendation =
-                        refine_admit_from_selection(pf.base_recommendation, &preview.selection);
-                    observation = if recommendation.is_some() {
-                        "observed"
-                    } else {
-                        "unknown"
-                    };
-                    live_selection = Some(preview.selection);
-                }
-                Err(error) => {
-                    recommendation = None;
-                    observation_error = Some(error.to_string());
-                }
-            }
+        let project = extract_project_name_with_policy(&topology_policy);
+        let estimated_cores = estimate_cores_for_command(kind, command, &config.compilation);
+        let required_runtime = if job {
+            required_runtime_for_job(command)
         } else {
-            recommendation = None;
-            observation_error = Some("configuration unavailable".to_string());
+            required_runtime_for_kind(kind)
+        };
+        let toolchain =
+            resolve_command_toolchain(command, required_runtime, Some(&project_root), None).await?;
+        let request = rch_common::admission_preview::PreviewRequest {
+            protocol_version: rch_common::admission_preview::PROTOCOL_VERSION,
+            project,
+            command: command.to_string(),
+            estimated_cores,
+            disk_headroom_gib: config.compilation.disk_headroom_gib,
+            preferred_workers: worker.map_or_else(preferred_workers, |id| vec![id]),
+            toolchain,
+            required_runtime,
+            job_mode: job,
+            default_job_cores: job && job_estimate_is_default(command),
+            required_tools: pf.required.needs_tools.clone(),
+            source_topology: Some(
+                rch_common::SourceTopology::for_worker_namespace(
+                    &topology_policy,
+                    topology_policy.is_off_root(),
+                    &config.transfer.remote_base,
+                )
+                .map_err(anyhow::Error::msg)?,
+            ),
+            isolated_source: topology_policy.is_off_root(),
+        };
+        match query_admission_preview(&config.general.socket_path, &request).await {
+            Ok(preview) => {
+                recommendation = refine_admit_from_selection(effective, &preview.selection);
+                observation = if recommendation.is_some() {
+                    "observed"
+                } else {
+                    "unknown"
+                };
+                live_selection = Some(preview.selection);
+            }
+            Err(error) => {
+                recommendation = None;
+                observation_error = Some(error.to_string());
+            }
         }
     }
 
@@ -4274,7 +4303,15 @@ mod tests {
                     OutputWriter::stderr(),
                 );
                 // Read-only preview may contact rchd; no compiler, reservation, or worker is run.
-                let result = admit("cargo build --release", false, Vec::new(), &ctx).await;
+                let result = admit(
+                    "cargo build --release",
+                    false,
+                    Vec::new(),
+                    None,
+                    false,
+                    &ctx,
+                )
+                .await;
                 if closed {
                     let error = result.unwrap_err();
                     assert!(matches!(
@@ -5878,6 +5915,41 @@ output_flag = "--output"
                 None,
                 "{summary}"
             );
+        }
+    }
+
+    #[test]
+    fn admit_resolves_local_and_strict_policy_before_capacity() {
+        use crate::hook::ConfigLocalPolicy::{Disabled, ForceLocal, NotAllowlisted};
+        use rch_common::admit_preflight::{AdmitRecommendation::*, preflight};
+
+        for (gate, caller, inherited, verdict) in [
+            (None, false, false, Offload),
+            (None, false, true, Offload),
+            (Some(Disabled), false, true, Local),
+            (Some(ForceLocal), false, true, Local),
+            (Some(Disabled), true, false, Defer),
+            (Some(ForceLocal), true, true, Defer),
+            (Some(NotAllowlisted("cargo")), false, false, Local),
+            (Some(NotAllowlisted("cargo")), false, true, Defer),
+        ] {
+            let mut pf = preflight("cargo check", caller);
+            let effective = apply_admit_policy(&mut pf, gate, inherited, None);
+            assert_eq!(effective, verdict, "{gate:?}");
+            assert_eq!(pf.base_recommendation, Offload);
+            assert!(pf.is_compilation);
+            assert_eq!(pf.detail.contains("E301"), verdict == Defer);
+            assert_eq!(
+                pf.proof_policy,
+                verdict == Defer || (gate.is_none() && inherited)
+            );
+        }
+        for strict in [false, true] {
+            let mut pf = preflight("cargo check", false);
+            let effective = apply_admit_policy(&mut pf, None, strict, Some("outside root".into()));
+            assert_eq!(effective, if strict { Defer } else { Local });
+            assert_eq!(pf.base_recommendation, Offload);
+            assert!(pf.detail.contains("outside root"));
         }
     }
 

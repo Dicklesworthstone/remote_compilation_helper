@@ -5303,6 +5303,7 @@ mod tests {
                     cancellation: None,
                 },
                 Some(vec!["/build-volume/rch".to_string()]),
+                false,
             )
             .unwrap();
         let fault = history.pending_disk_fault(build.id).unwrap();
@@ -5393,6 +5394,7 @@ mod tests {
                     cancellation: None,
                 },
                 Some(vec!["/admitted-volume/rch".into()]),
+                false,
             )
             .unwrap()
             .unwrap();

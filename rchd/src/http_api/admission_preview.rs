@@ -707,6 +707,7 @@ mod tests {
                     cancellation: None,
                 },
                 None,
+                false,
             )
             .unwrap()
             .expect("only the fixture's exact owner may complete its lane");

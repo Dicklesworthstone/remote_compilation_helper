@@ -5498,6 +5498,54 @@ fn recovery_journal_reader_keeps_large_receipts_and_rejects_redirected_entries()
 }
 
 #[test]
+fn terminal_job_report_retains_only_the_current_attempts_refusal() {
+    let _guard = test_guard!();
+    let retained = tempfile::tempdir().unwrap().keep();
+    for refusal in [ResourceRefusal::Disk, ResourceRefusal::Cpu] {
+        for relocated in [false, true] {
+            let path = retained.join(format!("{refusal:?}-{relocated}.json"));
+            let writer = queued_selection_test_lease(path);
+            let wrapper = writer.wrapper_id();
+            writer.admit(41, &WorkerId::new("first")).unwrap();
+            writer.record_attempt_exit(120, Some(refusal)).unwrap();
+            writer.heartbeat("release_unconfirmed").unwrap();
+            assert_eq!(read_retry_lease(&writer).phase, refusal.phase());
+            assert!(writer.begin_retry_selection(false).is_err());
+            let intent = writer.begin_retry_selection(true).unwrap();
+            let pending = read_retry_lease(&writer);
+            assert_eq!(pending.exit_code, None);
+            assert_eq!(ResourceRefusal::from_phase(&pending.phase), None);
+            if relocated {
+                writer.admit(42, &WorkerId::new("second")).unwrap();
+                writer.record_exit(120).unwrap();
+            } else {
+                writer.restore_after_unadmitted_retry(intent).unwrap();
+            }
+            writer.acknowledge_terminal().unwrap();
+            let disk = read_retry_lease(&writer);
+            assert_eq!(disk.exit_code, Some(120));
+            let report = writer
+                .terminal_job_report(&wrapper, "completed", Some(120))
+                .unwrap();
+            assert_eq!(report["admission"]["terminal_acknowledged"], true);
+            if relocated {
+                assert_eq!(report["admission"]["remote_build_id"], "42");
+                assert_eq!(report["status"], "completed");
+                assert!(report.get("fallback_reason").is_none());
+                assert_eq!(disk.phase, "finished");
+            } else {
+                assert_eq!(report["admission"]["remote_build_id"], "41");
+                assert_eq!(report["status"], "refused");
+                assert_eq!(report["command_started"], false);
+                assert_eq!(report["fallback_reason"], refusal.phase());
+                assert_eq!(report["error_code"].as_str(), refusal.error_code());
+                assert_eq!(disk.phase, refusal.phase());
+            }
+        }
+    }
+}
+
+#[test]
 fn terminal_job_report_uses_one_current_admission_and_observed_exit() {
     let _guard = test_guard!();
     let retained = tempfile::tempdir().unwrap().keep();
@@ -10066,8 +10114,17 @@ fn disk_budget_failures_preserve_owner_peak_and_never_replay_started_work() {
                 if started { 137 } else { 120 }
             );
             assert!(remote_pipeline_failure_summary(&worker, &error).contains("RCH-E330"));
+            assert_eq!(
+                ResourceRefusal::observed(&error, &worker),
+                (!started).then_some(ResourceRefusal::Disk)
+            );
+            assert_eq!(
+                ResourceRefusal::observed(&error, &WorkerId::new("foreign")),
+                None
+            );
             let result = Err(error);
             let faults = remote_release_faults(&result, &worker);
+            assert_eq!(faults.prelaunch_refused, !started);
             assert!(faults.worker_fault);
             assert_eq!(faults.worker_disk_full, reason == "free_floor");
             assert_eq!(
@@ -10807,8 +10864,13 @@ fn cpu_admission_busy_is_not_worker_or_disk_failure_and_needs_confirmed_ownershi
             RemotePipelineFailurePolicy::AllowLocalFallback
         );
         assert!(remote_pipeline_failure_summary(&worker, &error).contains("did not start"));
+        assert_eq!(
+            ResourceRefusal::observed(&error, &worker),
+            Some(ResourceRefusal::Cpu)
+        );
         let result = Err(error);
         let faults = remote_release_faults(&result, &worker);
+        assert!(faults.prelaunch_refused);
         assert_eq!(faults.worker_fault, reason == "monitor_unavailable");
         assert!(!faults.worker_disk_full);
         assert!(faults.worker_disk_roots.is_empty());
@@ -10822,6 +10884,7 @@ fn cpu_admission_busy_is_not_worker_or_disk_failure_and_needs_confirmed_ownershi
 
         let unconfirmed =
             anyhow::Error::new(failure).context(crate::transfer::RemoteExecutionUnconfirmed);
+        assert_eq!(ResourceRefusal::observed(&unconfirmed, &worker), None);
         assert!(requires_recovery_before_release(&unconfirmed));
         assert_eq!(remote_failure_exit_code(&unconfirmed), EXIT_BUILD_ERROR);
         assert_eq!(
