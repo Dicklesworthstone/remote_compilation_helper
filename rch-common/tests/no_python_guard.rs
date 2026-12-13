@@ -40,7 +40,6 @@ const EXTENSIONLESS_PY_DEBT: &[&str] = &[];
 
 /// Sources that still run Python. Shrink only; never add or raise an entry.
 const PORT_DEBT: &[(&str, usize)] = &[
-    ("rch-common/src/ssh.rs", 1),
     ("rch-common/tests/control_deadlines.rs", 2),
     ("rch-common/tests/isolated_staging.rs", 2),
     ("rch-common/tests/process_identity_threads.rs", 3),
@@ -59,7 +58,6 @@ const PORT_DEBT: &[(&str, usize)] = &[
     ("rch/src/transfer/node_prepare_tests.rs", 2),
     ("rch/tests/integration/command_tests.rs", 1),
     ("rch/tests/node_prepare_paths.rs", 1),
-    ("rchd/tests/source_registry_health.rs", 2),
     ("scripts/ci_validation_gate.sh", 6),
     ("scripts/e2e_bun_prepare.sh", 5),
     ("scripts/e2e_config_rollout_logs.sh", 5),
