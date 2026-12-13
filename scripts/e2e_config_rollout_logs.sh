@@ -20,7 +20,7 @@
 # Exit codes (consumed by scripts/run_all_e2e.sh):
 #   0  all scenarios pass (skips allowed)
 #   1  a scenario failed or the JSONL schema is malformed
-#   4  skipped (rch binary or python3 unavailable)
+#   4  skipped (rch binary or jq unavailable)
 
 set -euo pipefail
 
@@ -55,14 +55,17 @@ SKIP=0
 emit() {
     local scenario="$1" event="$2" status="$3" reason="$4" config_source="$5" path="$6" detail="$7"
     local line
-    line=$(python3 - "$RUN_ID" "$BEAD_ID" "$scenario" "$event" "$status" "$reason" \
-        "$config_source" "$path" "$detail" <<'PY'
-import json, sys
-keys = ["run_id","bead_id","scenario","event","status","reason_code",
-        "config_source","path","detail"]
-print(json.dumps(dict(zip(keys, sys.argv[1:10])), separators=(",", ":")))
-PY
-)
+    line=$(jq -cn \
+        --arg run_id "$RUN_ID" \
+        --arg bead_id "$BEAD_ID" \
+        --arg scenario "$scenario" \
+        --arg event "$event" \
+        --arg status "$status" \
+        --arg reason_code "$reason" \
+        --arg config_source "$config_source" \
+        --arg path "$path" \
+        --arg detail "$detail" \
+        '{run_id:$run_id,bead_id:$bead_id,scenario:$scenario,event:$event,status:$status,reason_code:$reason_code,config_source:$config_source,path:$path,detail:$detail}')
     printf '%s\n' "$line" >>"$SUITE_LOG"
     case "$status" in
         pass) PASS=$((PASS + 1)); printf '  [PASS] %-16s %s\n' "$scenario" "$detail" >&2 ;;
@@ -71,7 +74,7 @@ PY
     esac
 }
 
-command -v python3 >/dev/null 2>&1 || { echo "python3 unavailable; skipping" >&2; exit "$E2E_SKIP_EXIT"; }
+command -v jq >/dev/null 2>&1 || { echo "jq unavailable; skipping" >&2; exit "$E2E_SKIP_EXIT"; }
 
 RCH_BIN=""
 for cand in "$PROJECT_ROOT/target/release/rch" "$PROJECT_ROOT/target/debug/rch"; do
@@ -98,14 +101,9 @@ fi
 PO="$BASE/project_override"; mkdir -p "$PO/.rch"
 printf '[general]\nforce_remote = true\n' >"$PO/.rch/config.toml"
 PU="$BASE/project_override_user"; mkdir -p "$PU"
-src="$(cd "$PO" && env -u RCH_OUTPUT_FORMAT NO_COLOR=1 RCH_CONFIG_DIR="$PU" "$RCH_BIN" config show --sources --json 2>/dev/null | python3 -c 'import json,sys
-try:
-    d=json.load(sys.stdin)
-    vs=(d.get("data") or {}).get("value_sources") or []
-    m={e.get("key"):e.get("source") for e in vs}
-    print(m.get("general.force_remote",""))
-except Exception:
-    print("")' 2>/dev/null || echo "")"
+src="$(cd "$PO" && env -u RCH_OUTPUT_FORMAT NO_COLOR=1 RCH_CONFIG_DIR="$PU" "$RCH_BIN" config show --sources --json 2>/dev/null | jq -r '
+    ((.data.value_sources // []) | map(select(.key == "general.force_remote")) | .[0].source // "")
+' 2>/dev/null || echo "")"
 if [[ "$src" == project:* ]]; then
     emit "project_override" "show_sources" "pass" "" "$src" "general.force_remote" "override attributed to project file"
 else
@@ -134,29 +132,36 @@ else
 fi
 
 # --- self-validate the emitted JSONL schema --------------------------------
-schema_ok="$(python3 - "$SUITE_LOG" "$BEAD_ID" <<'PY'
-import json, sys
-path, bead = sys.argv[1], sys.argv[2]
-required = ["run_id","bead_id","scenario","event","status","reason_code","config_source","path","detail"]
-n = 0
-with open(path) as f:
-    for ln, line in enumerate(f, 1):
-        line = line.strip()
-        if not line:
-            continue
-        n += 1
-        try:
-            rec = json.loads(line)
-        except json.JSONDecodeError:
-            print(f"bad_json_line_{ln}"); sys.exit(0)
-        miss = [k for k in required if k not in rec]
-        if miss:
-            print("missing:" + ",".join(miss)); sys.exit(0)
-        if rec["bead_id"] != bead:
-            print("wrong_bead"); sys.exit(0)
-print("ok" if n > 0 else "empty")
-PY
-)"
+validate_jsonl_schema() {
+    local path="$1" bead="$2"
+    local ln=0 n=0 line check
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        ln=$((ln + 1))
+        [[ -z "${line//[[:space:]]/}" ]] && continue
+        n=$((n + 1))
+        if ! check="$(printf '%s' "$line" | jq -r --arg bead "$bead" '
+            . as $rec
+            | ["run_id","bead_id","scenario","event","status","reason_code","config_source","path","detail"]
+            | map(select(. as $k | ($rec | has($k)) | not)) as $miss
+            | if ($miss | length) > 0 then "missing:" + ($miss | join(","))
+              elif $rec.bead_id != $bead then "wrong_bead"
+              else "ok" end
+        ' 2>/dev/null)"; then
+            printf 'bad_json_line_%d\n' "$ln"
+            return 0
+        fi
+        if [[ "$check" != "ok" ]]; then
+            printf '%s\n' "$check"
+            return 0
+        fi
+    done <"$path"
+    if [[ "$n" -gt 0 ]]; then
+        printf 'ok\n'
+    else
+        printf 'empty\n'
+    fi
+}
+schema_ok="$(validate_jsonl_schema "$SUITE_LOG" "$BEAD_ID")"
 if [[ "$schema_ok" == "ok" ]]; then
     emit "_suite" "schema_validate" "pass" "" "n/a" "$SUITE_LOG" "JSONL schema valid (all required fields present)"
 else

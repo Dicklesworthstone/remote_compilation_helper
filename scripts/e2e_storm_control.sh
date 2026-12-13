@@ -28,7 +28,7 @@
 # Exit codes (consumed by scripts/run_all_e2e.sh):
 #   0  all invariants held, schema valid
 #   1  an invariant failed, or the JSONL schema was invalid
-#   4  skipped (cargo or python3 unavailable — capability not present)
+#   4  skipped (cargo or jq unavailable — capability not present)
 #   2  setup error
 #
 # Usage:
@@ -81,9 +81,9 @@ if ! command -v cargo >/dev/null 2>&1; then
     emit_suite "suite.skip" "skipped" "cargo unavailable"
     exit "$E2E_SKIP_EXIT"
 fi
-if ! command -v python3 >/dev/null 2>&1; then
-    echo "  ⊘ SKIP: python3 unavailable; cannot validate JSONL schema" >&2
-    emit_suite "suite.skip" "skipped" "python3 unavailable"
+if ! command -v jq >/dev/null 2>&1; then
+    echo "  ⊘ SKIP: jq unavailable; cannot validate JSONL schema" >&2
+    emit_suite "suite.skip" "skipped" "jq unavailable"
     exit "$E2E_SKIP_EXIT"
 fi
 
@@ -113,99 +113,88 @@ fi
 
 # --- validate the emitted JSONL -----------------------------------------------
 echo "▶ validating storm JSONL schema: $TEST_JSONL"
+validate_storm_jsonl() {
+    local test_jsonl="$1" suite_log="$2" run_id="$3" bead_id="$4"
+    local ln=0 line
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        ln=$((ln + 1))
+        [[ -z "${line//[[:space:]]/}" ]] && continue
+        if ! printf '%s\n' "$line" | jq -e . >/dev/null 2>&1; then
+            printf '  ✗ line %d is not valid JSON\n' "$ln" >&2
+            return 1
+        fi
+    done <"$test_jsonl"
+
+    local report problems event_count summary_json
+    report="$(jq -s --arg run_id "$run_id" --arg bead_id "$bead_id" '
+        (["run_id","bead_id","scenario","event","status","duration_ms"]) as $BASE
+        | (["local_job_id","remote_job_id","queue_depth","selected_worker","fallback_decision","detail"]) as $LOAD
+        | (["total_jobs","remote_successes","local_fallbacks","proof_refusals","queue_timeouts","cancellations","p95_queue_wait_ms","p95_end_to_end_ms"]) as $SUMMARY
+        | (map(select(.scenario != "_summary"))) as $events
+        | (map(select(.scenario == "_summary")) | last // null) as $summary
+        | if ($events | length) == 0 then
+            {errors: ["  ✗ no storm events emitted"], event_count: 0, summary: null, fatal: true}
+          else
+            (
+                [range($events | length) as $i
+                 | $events[$i] as $rec
+                 | ($BASE | map(select(. as $k | ($rec | has($k)) | not))) as $miss
+                 | (if ($miss | length) > 0 then "  ✗ event \($i + 1) (\($rec.event // "?")): missing base fields \($miss)" else empty end),
+                   (if $rec.scenario != "load_storm_control" then "  ✗ event \($i + 1): unexpected scenario \($rec.scenario | tojson)" else empty end)
+                ]
+                + (($LOAD | map(select(. as $k | ($events | any(has($k))) | not))) as $ml
+                   | if ($ml | length) > 0 then ["  ✗ load fields never appeared in the trace: \($ml)"] else [] end)
+                + (if $summary == null then ["  ✗ no _summary record emitted"]
+                   else
+                     ($SUMMARY | map(select(. as $k | ($summary | has($k)) | not))) as $sm
+                     | if ($sm | length) > 0 then ["  ✗ _summary missing statistics: \($sm)"]
+                       else
+                         (($summary.remote_successes + $summary.local_fallbacks + $summary.proof_refusals + $summary.cancellations) as $resolved
+                          | if $resolved != $summary.total_jobs then
+                              ["  ✗ summary inconsistent: \($resolved) resolved != \($summary.total_jobs) total"]
+                            else [] end)
+                       end
+                   end)
+            ) as $errors
+            | {errors: $errors, event_count: ($events | length), summary: $summary, fatal: false}
+          end
+    ' "$test_jsonl")"
+
+    while IFS= read -r err; do
+        [[ -n "$err" ]] && printf '%s\n' "$err" >&2
+    done < <(printf '%s' "$report" | jq -r '.errors[]')
+
+    if [[ "$(printf '%s' "$report" | jq -r '.fatal')" == "true" ]]; then
+        return 1
+    fi
+
+    problems="$(printf '%s' "$report" | jq -r '.errors | length')"
+    event_count="$(printf '%s' "$report" | jq -r '.event_count')"
+    summary_json="$(printf '%s' "$report" | jq -c '.summary // {}')"
+    local status="ok"
+    [[ "$problems" -gt 0 ]] && status="fail"
+
+    jq -cn \
+        --arg run_id "$run_id" \
+        --arg bead_id "$bead_id" \
+        --arg status "$status" \
+        --argjson event_lines "$event_count" \
+        --argjson summary "$summary_json" \
+        '{run_id:$run_id,bead_id:$bead_id,scenario:"_validate",event:"schema.validate",status:$status,event_lines:$event_lines,summary:$summary}' \
+        >>"$suite_log"
+
+    if [[ "$problems" -gt 0 ]]; then
+        printf '  ✗ %d schema problem(s)\n' "$problems" >&2
+        return 1
+    fi
+
+    printf '%s' "$report" | jq -r '
+        .summary as $s
+        | "  ✓ \(.event_count) storm events, schema valid; total=\($s.total_jobs) remote=\($s.remote_successes) local_fallback=\($s.local_fallbacks) proof_refused=\($s.proof_refusals) cancelled=\($s.cancellations) p95_e2e=\($s.p95_end_to_end_ms)ms"
+    '
+}
 VALIDATE_RC=0
-python3 - "$TEST_JSONL" "$SUITE_LOG" "$RUN_ID" "$BEAD_ID" <<'PY' || VALIDATE_RC=$?
-import json
-import sys
-
-test_jsonl, suite_log, run_id, bead_id = sys.argv[1:5]
-
-# Every event line carries these.
-BASE = ["run_id", "bead_id", "scenario", "event", "status", "duration_ms"]
-# These load fields must appear somewhere across the trace.
-LOAD = ["local_job_id", "remote_job_id", "queue_depth", "selected_worker",
-        "fallback_decision", "detail"]
-# The summary record carries these statistics.
-SUMMARY = ["total_jobs", "remote_successes", "local_fallbacks", "proof_refusals",
-           "queue_timeouts", "cancellations", "p95_queue_wait_ms",
-           "p95_end_to_end_ms"]
-
-events = []
-summary = None
-with open(test_jsonl) as f:
-    for ln, line in enumerate(f, 1):
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            rec = json.loads(line)
-        except json.JSONDecodeError as e:
-            print(f"  ✗ line {ln} is not valid JSON: {e}", file=sys.stderr)
-            sys.exit(1)
-        if rec.get("scenario") == "_summary":
-            summary = rec
-        else:
-            events.append((ln, rec))
-
-if not events:
-    print("  ✗ no storm events emitted", file=sys.stderr)
-    sys.exit(1)
-
-problems = 0
-seen_load = set()
-for ln, rec in events:
-    missing = [k for k in BASE if k not in rec]
-    if missing:
-        print(f"  ✗ line {ln} ({rec.get('event','?')}): missing base fields {missing}",
-              file=sys.stderr)
-        problems += 1
-    if rec.get("scenario") != "load_storm_control":
-        print(f"  ✗ line {ln}: unexpected scenario {rec.get('scenario')!r}", file=sys.stderr)
-        problems += 1
-    for k in LOAD:
-        if k in rec:
-            seen_load.add(k)
-
-missing_load = [k for k in LOAD if k not in seen_load]
-if missing_load:
-    print(f"  ✗ load fields never appeared in the trace: {missing_load}", file=sys.stderr)
-    problems += 1
-
-if summary is None:
-    print("  ✗ no _summary record emitted", file=sys.stderr)
-    problems += 1
-else:
-    miss = [k for k in SUMMARY if k not in summary]
-    if miss:
-        print(f"  ✗ _summary missing statistics: {miss}", file=sys.stderr)
-        problems += 1
-    else:
-        resolved = (summary["remote_successes"] + summary["local_fallbacks"]
-                    + summary["proof_refusals"] + summary["cancellations"])
-        if resolved != summary["total_jobs"]:
-            print(f"  ✗ summary inconsistent: {resolved} resolved != "
-                  f"{summary['total_jobs']} total", file=sys.stderr)
-            problems += 1
-
-with open(suite_log, "a") as out:
-    status = "ok" if problems == 0 else "fail"
-    out.write(json.dumps({
-        "run_id": run_id, "bead_id": bead_id, "scenario": "_validate",
-        "event": "schema.validate", "status": status,
-        "event_lines": len(events),
-        "summary": summary if summary else {},
-    }) + "\n")
-
-if problems:
-    print(f"  ✗ {problems} schema problem(s)", file=sys.stderr)
-    sys.exit(1)
-
-s = summary or {}
-print(f"  ✓ {len(events)} storm events, schema valid; "
-      f"total={s.get('total_jobs')} remote={s.get('remote_successes')} "
-      f"local_fallback={s.get('local_fallbacks')} proof_refused={s.get('proof_refusals')} "
-      f"cancelled={s.get('cancellations')} p95_e2e={s.get('p95_end_to_end_ms')}ms")
-PY
+validate_storm_jsonl "$TEST_JSONL" "$SUITE_LOG" "$RUN_ID" "$BEAD_ID" || VALIDATE_RC=$?
 
 # Mirror artifacts so run_all_e2e.sh collects them regardless of target dir.
 if [[ "$LOG_DIR" != "$MIRROR_DIR" ]]; then

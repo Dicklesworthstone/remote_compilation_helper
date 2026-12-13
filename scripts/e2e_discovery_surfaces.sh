@@ -20,7 +20,7 @@
 # Exit codes (consumed by scripts/run_all_e2e.sh):
 #   0  all scenarios pass (skips allowed)
 #   1  a scenario failed
-#   4  skipped (rch binary or python3 unavailable)
+#   4  skipped (rch binary or jq unavailable)
 #
 # Usage:
 #   ./scripts/e2e_discovery_surfaces.sh [--run-id=ID]
@@ -59,17 +59,16 @@ SKIP=0
 emit() {
     local command_path="$1" surface="$2" status="$3" reason="$4" dur="$5" detail="$6"
     local line
-    line=$(python3 - "$RUN_ID" "$BEAD_ID" "$command_path" "$surface" "$status" "$reason" \
-        "$dur" "$detail" <<'PY'
-import json, sys
-keys = ["run_id","bead_id","command_path","surface","status","reason_code",
-        "duration_ms","detail"]
-vals = sys.argv[1:9]
-rec = dict(zip(keys, vals))
-rec["duration_ms"] = int(rec["duration_ms"]) if str(rec["duration_ms"]).isdigit() else 0
-print(json.dumps(rec, separators=(",", ":")))
-PY
-)
+    line=$(jq -cn \
+        --arg run_id "$RUN_ID" \
+        --arg bead_id "$BEAD_ID" \
+        --arg command_path "$command_path" \
+        --arg surface "$surface" \
+        --arg status "$status" \
+        --arg reason_code "$reason" \
+        --arg dur "$dur" \
+        --arg detail "$detail" \
+        '{run_id:$run_id,bead_id:$bead_id,command_path:$command_path,surface:$surface,status:$status,reason_code:$reason_code,duration_ms:(if ($dur | test("^[0-9]+$")) then ($dur | tonumber) else 0 end),detail:$detail}')
     printf '%s\n' "$line" >>"$SUITE_LOG"
     case "$status" in
         pass) PASS=$((PASS + 1)); printf '  [PASS] %-26s %s\n' "$surface" "$detail" >&2 ;;
@@ -80,8 +79,8 @@ PY
 
 now_ms() { date +%s%3N 2>/dev/null || echo 0; }
 
-command -v python3 >/dev/null 2>&1 || {
-    echo "python3 unavailable; skipping" >&2
+command -v jq >/dev/null 2>&1 || {
+    echo "jq unavailable; skipping" >&2
     exit "$E2E_SKIP_EXIT"
 }
 
@@ -105,14 +104,15 @@ t0=$(now_ms)
 json="$(env -u RCH_OUTPUT_FORMAT -u TOON_DEFAULT_FORMAT NO_COLOR=1 "$RCH_BIN" capabilities --json 2>/dev/null || true)"
 dur=$(($(now_ms) - t0))
 if [[ -n "$json" ]]; then
-    verdict="$(printf '%s' "$json" | python3 -c 'import json,sys
-d=json.load(sys.stdin); data=d.get("data") or {}
-fams=[f.get("family") for f in (data.get("reason_code_families") or [])]
-pols=[p.get("id") for p in (data.get("policies") or [])]
-ok = all(x in fams for x in ("RCH-E","RCH-R","RCH-I")) and \
-     all(x in pols for x in ("fail_open","force_remote","require_remote"))
-print("pass" if ok else "fail")
-print("families="+",".join(filter(None,fams))+" policies="+",".join(filter(None,pols)))' 2>/dev/null || printf 'fail\nparse_error')"
+    verdict="$(printf '%s' "$json" | jq -r '
+        (.data // {}) as $data
+        | (($data.reason_code_families // []) | map(.family // empty)) as $fams
+        | (($data.policies // []) | map(.id // empty)) as $pols
+        | ((["RCH-E","RCH-R","RCH-I"] | all(. as $x | ($fams | index($x)) != null))
+           and (["fail_open","force_remote","require_remote"] | all(. as $x | ($pols | index($x)) != null))) as $ok
+        | (if $ok then "pass" else "fail" end),
+          ("families=" + ($fams | join(",")) + " policies=" + ($pols | join(",")))
+    ' 2>/dev/null || printf 'fail\nparse_error')"
     status="$(printf '%s' "$verdict" | sed -n '1p')"
     detail="$(printf '%s' "$verdict" | sed -n '2p')"
     [[ "$status" == "pass" ]] \
@@ -127,14 +127,15 @@ t0=$(now_ms)
 json="$(env -u RCH_OUTPUT_FORMAT -u TOON_DEFAULT_FORMAT NO_COLOR=1 "$RCH_BIN" robot-docs guide --json 2>/dev/null || true)"
 dur=$(($(now_ms) - t0))
 if [[ -n "$json" ]]; then
-    verdict="$(printf '%s' "$json" | python3 -c 'import json,sys
-d=json.load(sys.stdin); data=d.get("data") or {}
-ids=[w.get("id") for w in (data.get("remediation_workflows") or [])]
-need=["admit_before_proof","proof_mode","worker_bypass_rejoin","fleet_status",
-      "force_resync","queue_attach_cancel","real_fleet_smoke"]
-missing=[x for x in need if x not in ids]
-print("pass" if not missing else "fail")
-print("workflows="+",".join(filter(None,ids)) if not missing else "missing="+",".join(missing))' 2>/dev/null || printf 'fail\nparse_error')"
+    verdict="$(printf '%s' "$json" | jq -r '
+        ((.data.remediation_workflows // []) | map(.id // empty)) as $ids
+        | (["admit_before_proof","proof_mode","worker_bypass_rejoin","fleet_status",
+            "force_resync","queue_attach_cancel","real_fleet_smoke"]
+           | map(select(. as $x | ($ids | index($x)) == null))) as $missing
+        | (if ($missing | length) == 0 then "pass" else "fail" end),
+          (if ($missing | length) == 0 then "workflows=" + ($ids | join(","))
+           else "missing=" + ($missing | join(",")) end)
+    ' 2>/dev/null || printf 'fail\nparse_error')"
     status="$(printf '%s' "$verdict" | sed -n '1p')"
     detail="$(printf '%s' "$verdict" | sed -n '2p')"
     [[ "$status" == "pass" ]] \
@@ -157,12 +158,7 @@ check_help_json() {
         emit "$path_label" "help-json" "skip" "no_output" "$dur" "no help-json output"
         return
     fi
-    got="$(printf '%s' "$json" | python3 -c 'import json,sys
-try:
-    d=json.load(sys.stdin)
-    print(d.get("name",""))
-except Exception:
-    print("")' 2>/dev/null || echo "")"
+    got="$(printf '%s' "$json" | jq -r '.name // ""' 2>/dev/null || echo "")"
     if [[ "$got" == "$leaf" ]]; then
         emit "$path_label" "help-json" "pass" "" "$dur" "resolved leaf=$got"
     else
@@ -180,7 +176,7 @@ check_help_json "self-test" "self-test"
 t0=$(now_ms)
 json="$(env -u RCH_OUTPUT_FORMAT -u TOON_DEFAULT_FORMAT NO_COLOR=1 "$RCH_BIN" check --json 2>/dev/null || true)"
 dur=$(($(now_ms) - t0))
-if [[ -n "$json" ]] && printf '%s' "$json" | python3 -c 'import json,sys; json.load(sys.stdin)' 2>/dev/null; then
+if [[ -n "$json" ]] && printf '%s' "$json" | jq -e . >/dev/null 2>&1; then
     emit "check" "check" "pass" "" "$dur" "check --json is a parseable envelope"
 else
     emit "check" "check" "skip" "no_output" "$dur" "no parseable check output"

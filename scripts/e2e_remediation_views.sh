@@ -23,7 +23,7 @@
 # (never a false FAIL). Exit codes (consumed by scripts/run_all_e2e.sh):
 #   0  all scenarios pass (skips allowed)
 #   1  a scenario failed
-#   4  skipped (rch binary or python3 unavailable — capability not present)
+#   4  skipped (rch binary or jq unavailable — capability not present)
 #   2  setup error
 #
 # Usage:
@@ -64,15 +64,17 @@ SKIP=0
 emit() {
     local scenario="$1" event="$2" status="$3" route="$4" reason="$5" dur="$6" detail="$7"
     local line
-    line=$(python3 - "$RUN_ID" "$BEAD_ID" "$scenario" "$event" "$status" "$route" "$reason" "$dur" "$detail" <<'PY'
-import json, sys
-keys = ["run_id","bead_id","scenario","event","status","route_or_view","reason_code","duration_ms","detail"]
-vals = sys.argv[1:10]
-rec = dict(zip(keys, vals))
-rec["duration_ms"] = int(rec["duration_ms"]) if str(rec["duration_ms"]).isdigit() else 0
-print(json.dumps(rec, separators=(",", ":")))
-PY
-)
+    line=$(jq -cn \
+        --arg run_id "$RUN_ID" \
+        --arg bead_id "$BEAD_ID" \
+        --arg scenario "$scenario" \
+        --arg event "$event" \
+        --arg status "$status" \
+        --arg route_or_view "$route" \
+        --arg reason_code "$reason" \
+        --arg dur "$dur" \
+        --arg detail "$detail" \
+        '{run_id:$run_id,bead_id:$bead_id,scenario:$scenario,event:$event,status:$status,route_or_view:$route_or_view,reason_code:$reason_code,duration_ms:(if ($dur | test("^[0-9]+$")) then ($dur | tonumber) else 0 end),detail:$detail}')
     printf '%s\n' "$line" >>"$SUITE_LOG"
     case "$status" in
         pass) PASS=$((PASS + 1)); printf '  [PASS] %-18s %s\n' "$scenario" "$detail" >&2 ;;
@@ -83,8 +85,8 @@ PY
 
 now_ms() { date +%s%3N 2>/dev/null || echo 0; }
 
-command -v python3 >/dev/null 2>&1 || {
-    echo "python3 unavailable; skipping" >&2
+command -v jq >/dev/null 2>&1 || {
+    echo "jq unavailable; skipping" >&2
     exit "$E2E_SKIP_EXIT"
 }
 
@@ -105,8 +107,8 @@ if [[ -n "$RCH_BIN" ]]; then
     t0=$(now_ms)
     if DUMP="$("$RCH_BIN" dashboard --mock-data --dump-state 2>/dev/null)"; then
         dur=$(($(now_ms) - t0))
-        bands=$(printf '%s' "$DUMP" | python3 -c 'import json,sys; d=json.load(sys.stdin); r=d.get("remediation") or {}; print(len(r.get("bands",[])))' 2>/dev/null || echo 0)
-        overall=$(printf '%s' "$DUMP" | python3 -c 'import json,sys; d=json.load(sys.stdin); r=d.get("remediation") or {}; print(r.get("overall",""))' 2>/dev/null || echo "")
+        bands=$(printf '%s' "$DUMP" | jq -r '(.remediation.bands // []) | length' 2>/dev/null || echo 0)
+        overall=$(printf '%s' "$DUMP" | jq -r '.remediation.overall // ""' 2>/dev/null || echo "")
         if [[ "$bands" == "8" && -n "$overall" ]]; then
             emit "tui_dump_state" "render" "pass" "tui:dashboard" "" "$dur" "8 bands; overall=$overall"
         else
@@ -122,7 +124,7 @@ fi
 if [[ -n "$DUMP" ]]; then
     # The view carries only worker-id aliases, counts, reason codes, and
     # pre-redacted text — never hostnames, SSH users, paths, or secrets.
-    rem_json=$(printf '%s' "$DUMP" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps(d.get("remediation") or {}))' 2>/dev/null || echo '{}')
+    rem_json=$(printf '%s' "$DUMP" | jq -c '.remediation // {}' 2>/dev/null || echo '{}')
     leak=""
     printf '%s' "$rem_json" | grep -Eq 'AKIA[0-9A-Z]{16}' && leak="aws_key"
     printf '%s' "$rem_json" | grep -q 'BEGIN RSA PRIVATE KEY' && leak="pem"

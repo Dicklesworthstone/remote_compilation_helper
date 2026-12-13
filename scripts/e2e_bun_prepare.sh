@@ -57,23 +57,19 @@ trap 'rm -rf "$TMP"' EXIT
 PASS=0
 FAIL=0
 
-# Emit a JSONL event. Vars are passed via env to python so a `'` or
-# newline in $detail can't corrupt the python source (no string interpolation).
+# Emit a JSONL event. Vars are passed via --arg to jq so a `'` or
+# newline in $detail can't corrupt the JSON output (no string interpolation).
 emit() {
     local phase="$1" event="$2" status="$3" detail="${4:-}"
-    EMIT_RUN_ID="$RUN_ID" EMIT_PHASE="$phase" EMIT_EVENT="$event" \
-    EMIT_STATUS="$status" EMIT_DETAIL="$detail" \
-    python3 -c '
-import json, os, time
-print(json.dumps({
-  "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-  "run_id": os.environ.get("EMIT_RUN_ID", ""),
-  "test": "e2e_bun_prepare",
-  "phase": os.environ.get("EMIT_PHASE", ""),
-  "event": os.environ.get("EMIT_EVENT", ""),
-  "status": os.environ.get("EMIT_STATUS", ""),
-  "detail": os.environ.get("EMIT_DETAIL", ""),
-}))' >>"$LOG_FILE"
+    jq -cn \
+        --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        --arg run_id "$RUN_ID" \
+        --arg phase "$phase" \
+        --arg event "$event" \
+        --arg status "$status" \
+        --arg detail "$detail" \
+        '{ts:$ts,run_id:$run_id,test:"e2e_bun_prepare",phase:$phase,event:$event,status:$status,detail:$detail}' \
+        >>"$LOG_FILE"
     echo "[$(date +%H:%M:%S)] [$status] $phase: $event ${detail:+- $detail}"
 }
 
@@ -186,15 +182,8 @@ fi
 # Change a field that doesn't affect dependency resolution (description),
 # so the lockfile stays consistent. Fingerprint should still change.
 emit s3 begin INFO "manifest_change"
-# Pass $PROJ via env (not string interpolation) so a path with a `'` or
-# `"` can't corrupt the python source.
-PROJ_PATH="$PROJ" python3 -c '
-import json, os
-p = os.path.join(os.environ["PROJ_PATH"], "package.json")
-with open(p) as f: d = json.load(f)
-d["description"] = "Updated via e2e test"
-with open(p, "w") as f: json.dump(d, f, indent=2)
-'
+jq '.description = "Updated via e2e test"' "$PROJ/package.json" >"$PROJ/package.json.tmp"
+mv "$PROJ/package.json.tmp" "$PROJ/package.json"
 "$RCHWKR" prepare --project "$PROJ" --runtime bun >"$TMP/prep3.json" 2>>"$BUILD_LOG"
 ACTION3=$(jq -r '.action' "$TMP/prep3.json")
 PREV_HASH=$(jq -r '.fingerprint_changed_from' "$TMP/prep3.json")

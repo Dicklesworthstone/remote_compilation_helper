@@ -119,6 +119,10 @@ path = "../tests/true_e2e/mod.rs"
 required-features = ["true-e2e"]
 
 [[test]]
+name = "node_prepare_paths"
+harness = false
+
+[[test]]
 name = "true_e2e_ssh"
 path = "../tests/true_e2e/ssh_tests.rs"
 required-features = ["true-e2e"]

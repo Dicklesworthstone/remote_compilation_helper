@@ -62,7 +62,7 @@ fn sample_process_descriptors() -> Vec<ProcessDescriptor> {
             pid: 2004,
             ppid: Some(1),
             owner: "ubuntu".to_string(),
-            command: "python3 run_benchmarks.py".to_string(),
+            command: "java -jar run_benchmarks.jar".to_string(),
             classification: ProcessClassification::Unknown,
             cpu_percent_milli: 40_000,
             rss_mb: 512,
@@ -391,11 +391,11 @@ fn e2e_policy_blocks_protected_process() {
 #[test]
 fn e2e_policy_blocks_out_of_scope_process() {
     let contract = ProcessTriageContract::default();
-    // python3 process is not in managed_process_patterns [cargo, rustc, clang]
+    // java process is not in managed_process_patterns [cargo, rustc, clang]
     let request = ProcessTriageRequest {
         requested_actions: vec![ProcessTriageActionRequest {
             action_class: ProcessTriageActionClass::SoftTerminate,
-            pid: 2004, // python3
+            pid: 2004, // java
             reason_code: "unknown_hog".to_string(),
             signal: Some("TERM".to_string()),
         }],
@@ -846,7 +846,7 @@ fn e2e_reliability_harness_triage_policy_boundary_scenario() {
             },
         ),
         (
-            "out_of_scope_python",
+            "out_of_scope_java",
             ProcessTriageActionRequest {
                 action_class: ProcessTriageActionClass::SoftTerminate,
                 pid: 2004,

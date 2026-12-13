@@ -125,14 +125,871 @@ fn dependency_runtime_comes_from_the_kind_not_words_in_the_payload() {
 #[test]
 #[cfg(unix)]
 fn dependency_preparation_shell_protocol() {
-    let status = std::process::Command::new("python3")
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/node_prepare.py"
-        ))
-        .status()
-        .expect("run preparation shell regressions (requires python3)");
-    assert!(status.success(), "preparation shell regression failed");
+    shell_protocol_tests::run_all();
+}
+
+#[cfg(unix)]
+mod shell_protocol_tests {
+    use std::collections::BTreeMap;
+    use std::fs::{self, Permissions};
+    use std::io::{Read, Write};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output, Stdio};
+    use std::time::{Duration, Instant};
+
+    const SCRIPT: &str = include_str!("node_prepare.sh");
+    const SHELL_TIMEOUT: Duration = Duration::from_secs(30);
+
+    const WORKER: &str = r#"#!/bin/sh
+set -eu
+[ "$1" = prepare ] && [ "$2" = --project ] && [ "$3" = . ] &&
+[ "$4" = --runtime ] && [ "$5" = "$RUNTIME" ] &&
+[ "$6" = --execution-layout ] && [ "$7" = --workspace-root ] && [ "$#" = 7 ] || exit 91
+printf 'prepare:%s\n' "$5" >> "$ROOT/events"
+if IFS= read -r ignored; then exit 92; fi
+printf '%s:0\n' "$LAYOUT_TOKEN"
+exit "$PREPARE_STATUS"
+"#;
+
+    const COMPILER: &str = r#"#!/bin/sh
+set -eu
+printf 'compiler\n' >> "$ROOT/events"
+printf '%s\n' "$@"
+exit "$COMPILER_STATUS"
+"#;
+
+    const PROOF_WORKER: &str = r#"#!/bin/sh
+set -eu
+[ "$#" = 11 ] && [ "$1" = prepare-proof ] && [ "$2" = --mode ] &&
+[ "$3" = verify ] && [ "$4" = --project ] && [ "$5" = . ] &&
+[ "$6" = --runtime ] && [ "$7" = "$RUNTIME" ] &&
+[ "$8" = --expected-request-digest ] && [ "$9" = request-digest ] &&
+[ "${10}" = --expected-attestation-digest ] &&
+[ "${11}" = attestation-digest ] || exit 91
+printf 'verify:%s\n' "$7" >> "$ROOT/events"
+if IFS= read -r ignored; then exit 92; fi
+printf 'verified preparation metadata\n' >&2
+printf '%s\n' "$PROOF_LAYOUT_TOKEN"
+exit "$PREPARE_STATUS"
+"#;
+
+    const ANCESTOR_PROOF_WORKER: &str = r#"#!/bin/sh
+set -eu
+[ "$#" = 13 ] && [ "$1" = prepare-proof ] && [ "$2" = --mode ] &&
+[ "$3" = verify ] && [ "$4" = --project ] && [ "$5" = "$PREPARATION_ROOT" ] &&
+[ "$6" = --runtime ] && [ "$7" = "$RUNTIME" ] &&
+[ "$8" = --expected-request-digest ] && [ "$9" = request-digest ] &&
+[ "${10}" = --expected-attestation-digest ] && [ "${11}" = attestation-digest ] &&
+[ "${12}" = --invocation-project ] && [ "${13}" = . ] &&
+[ "$PWD" = "$INVOCATION_DIR" ] || exit 91
+printf 'verify:%s\n' "$7" >> "$ROOT/events"
+printf '%s\n' "$PROOF_LAYOUT_TOKEN"
+exit "$PREPARE_STATUS"
+"#;
+
+    const YARN: &str = r#"#!/bin/sh
+set -eu
+[ "$1" = run ] && [ "$2" = --binaries-only ] && [ "$3" = tsc ] || exit 93
+shift 3
+printf 'yarn:%s\n' "$PWD" >> "$ROOT/events"
+exec compiler "$@"
+"#;
+
+    fn find_in_path(name: &str) -> Option<PathBuf> {
+        let path = std::env::var_os("PATH")?;
+        for dir in std::env::split_paths(&path) {
+            let candidate = dir.join(name);
+            if let Ok(meta) = fs::metadata(&candidate)
+                && meta.is_file()
+                && (meta.permissions().mode() & 0o111) != 0
+            {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    fn write_executable(path: &Path, body: &str) {
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, Permissions::from_mode(0o700)).unwrap();
+    }
+
+    fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
+        !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    struct Fixture {
+        _temp: tempfile::TempDir,
+        root: PathBuf,
+        project: PathBuf,
+        tools: PathBuf,
+        shell_name: &'static str,
+        shell_bin: PathBuf,
+        runtime: &'static str,
+        env: BTreeMap<String, String>,
+    }
+
+    impl Fixture {
+        fn new(shell_name: &'static str, runtime: &'static str, package: bool) -> Self {
+            let temp = tempfile::Builder::new()
+                .prefix("rch-node-prepare-")
+                .tempdir()
+                .expect("create node_prepare fixture");
+            let root = temp.path().to_path_buf();
+            let project = root.join("project");
+            let tools = root.join("tools");
+            fs::create_dir(&project).unwrap();
+            fs::create_dir(&tools).unwrap();
+
+            for name in ["sh", "bash", "head", "od", "cat"] {
+                if let Some(found) = find_in_path(name) {
+                    symlink(found, tools.join(name)).unwrap();
+                }
+            }
+            write_executable(&tools.join("rch-wkr"), WORKER);
+            write_executable(&tools.join("compiler"), COMPILER);
+            if package {
+                fs::write(project.join("package.json"), "{}\n").unwrap();
+            }
+
+            let mut env = BTreeMap::new();
+            env.insert("PATH".to_owned(), tools.to_string_lossy().into_owned());
+            env.insert("HOME".to_owned(), root.to_string_lossy().into_owned());
+            env.insert("LC_ALL".to_owned(), "C".to_owned());
+            env.insert("ROOT".to_owned(), root.to_string_lossy().into_owned());
+            env.insert("RUNTIME".to_owned(), runtime.to_owned());
+            env.insert("PREPARE_STATUS".to_owned(), "0".to_owned());
+            env.insert("COMPILER_STATUS".to_owned(), "0".to_owned());
+            env.insert(
+                "LAYOUT_TOKEN".to_owned(),
+                "RCH_PREPARED_NODE_MODULES".to_owned(),
+            );
+            env.insert(
+                "PROOF_LAYOUT_TOKEN".to_owned(),
+                "RCH_PREPARED_DEPENDENCIES_VERIFIED".to_owned(),
+            );
+
+            let shell_bin = tools.join(shell_name);
+            Self {
+                _temp: temp,
+                root,
+                project,
+                tools,
+                shell_name,
+                shell_bin,
+                runtime,
+                env,
+            }
+        }
+
+        fn run(
+            &self,
+            case: &str,
+            args: Option<&[&str]>,
+            input: Option<&[u8]>,
+            cwd: Option<&Path>,
+        ) -> Output {
+            let default_args = ["compiler", "--noEmit", "quoted argument"];
+            let args = args.unwrap_or(&default_args);
+            let workdir = cwd.unwrap_or(&self.project);
+
+            let mut cmd = Command::new(&self.shell_bin);
+            cmd.args(["-c", SCRIPT, "rch-prepare", self.runtime])
+                .args(args)
+                .current_dir(workdir)
+                .env_clear()
+                .envs(&self.env)
+                .stdin(if input.is_some() {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                })
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+
+            let mut child = cmd
+                .spawn()
+                .unwrap_or_else(|err| panic!("spawn {case} ({}): {err}", self.shell_name));
+            let writer = input.map(|bytes| {
+                let mut stdin = child.stdin.take().expect("piped stdin");
+                let data = bytes.to_vec();
+                std::thread::spawn(move || {
+                    let _ = stdin.write_all(&data);
+                })
+            });
+            let mut stdout = child.stdout.take().expect("piped stdout");
+            let mut stderr = child.stderr.take().expect("piped stderr");
+            let out_reader = std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = stdout.read_to_end(&mut buf);
+                buf
+            });
+            let err_reader = std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = stderr.read_to_end(&mut buf);
+                buf
+            });
+
+            let deadline = Instant::now() + SHELL_TIMEOUT;
+            let status = loop {
+                match child
+                    .try_wait()
+                    .unwrap_or_else(|err| panic!("wait {case} ({}): {err}", self.shell_name))
+                {
+                    Some(status) => break status,
+                    None if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    None => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        if let Some(handle) = writer {
+                            let _ = handle.join();
+                        }
+                        let out = out_reader.join().unwrap_or_default();
+                        let err = err_reader.join().unwrap_or_default();
+                        panic!(
+                            "node_prepare shell timed out after {SHELL_TIMEOUT:?} \
+                             (case={case}, shell={}, runtime={}, cwd={}, args={args:?})\n\
+                             stdout={}\nstderr={}",
+                            self.shell_name,
+                            self.runtime,
+                            workdir.display(),
+                            String::from_utf8_lossy(&out),
+                            String::from_utf8_lossy(&err),
+                        );
+                    }
+                }
+            };
+            if let Some(handle) = writer {
+                let _ = handle.join();
+            }
+            let stdout = out_reader.join().expect("stdout reader");
+            let stderr = err_reader.join().expect("stderr reader");
+            Output {
+                status,
+                stdout,
+                stderr,
+            }
+        }
+
+        fn events(&self) -> Vec<String> {
+            let path = self.root.join("events");
+            fs::read_to_string(path).map_or_else(
+                |_| Vec::new(),
+                |text| text.lines().map(str::to_owned).collect(),
+            )
+        }
+    }
+
+    fn shells() -> Vec<&'static str> {
+        let mut available = vec!["sh"];
+        if find_in_path("bash").is_some() {
+            available.push("bash");
+        }
+        available
+    }
+
+    fn run_subdirectory_tests(shells: &[&'static str]) {
+        // 1. subdirectory_uses_nearest_prepared_tools_without_changing_cwd
+        for &shell in shells {
+            for runtime in ["node", "bun"] {
+                for member_tool in [false, true] {
+                    let mut f = Fixture::new(shell, runtime, true);
+                    let member = f.project.join("packages/member");
+                    let invocation = member.join("src/deep");
+                    fs::create_dir_all(&invocation).unwrap();
+                    fs::write(member.join("package.json"), "{\"name\":\"member\"}\n").unwrap();
+                    for (package, label) in [(&f.project, "root"), (&member, "member")] {
+                        if label == "member" && !member_tool {
+                            continue;
+                        }
+                        let bin_dir = package.join("node_modules/.bin");
+                        fs::create_dir_all(&bin_dir).unwrap();
+                        write_executable(
+                            &bin_dir.join("compiler"),
+                            &format!(
+                                "#!/bin/sh\nprintf '{label}\\n' >> \"$ROOT/events\"\n\
+                                 printf '[%s]\\n' \"$PWD\" \"$@\"\ncat\nexit 23\n"
+                            ),
+                        );
+                    }
+                    write_executable(&f.tools.join("rch-wkr"), ANCESTOR_PROOF_WORKER);
+                    let prep_root = f.project.to_string_lossy().into_owned();
+                    let inv_dir = invocation.to_string_lossy().into_owned();
+                    f.env
+                        .insert("PREPARATION_ROOT".to_owned(), prep_root.clone());
+                    f.env.insert("INVOCATION_DIR".to_owned(), inv_dir.clone());
+                    let args = [
+                        "--source-proof",
+                        "request-digest",
+                        "attestation-digest",
+                        "--preparation-root",
+                        &prep_root,
+                        "compiler",
+                        "literal $value; argument",
+                    ];
+                    let data = b"binary\x00stdin\xff\n";
+                    let result = f.run(
+                        "subdirectory_uses_nearest_prepared_tools_without_changing_cwd",
+                        Some(&args),
+                        Some(data),
+                        Some(&invocation),
+                    );
+                    assert_eq!(
+                        result.status.code(),
+                        Some(23),
+                        "{}",
+                        String::from_utf8_lossy(&result.stderr)
+                    );
+                    assert_eq!(
+                        f.events(),
+                        vec![
+                            format!("verify:{runtime}"),
+                            if member_tool { "member" } else { "root" }.to_owned(),
+                        ]
+                    );
+                    let mut expected =
+                        format!("[{inv_dir}]\n[literal $value; argument]\n").into_bytes();
+                    expected.extend_from_slice(data);
+                    assert_eq!(result.stdout, expected);
+                }
+            }
+        }
+
+        // 2. subdirectory_search_stops_at_the_verified_preparation_root
+        for &shell in shells {
+            let mut f = Fixture::new(shell, "node", true);
+            let invocation = f.project.join("src");
+            fs::create_dir(&invocation).unwrap();
+            let outside = f.root.join("node_modules/.bin");
+            fs::create_dir_all(&outside).unwrap();
+            write_executable(&outside.join("outside-only"), COMPILER);
+            write_executable(&f.tools.join("rch-wkr"), ANCESTOR_PROOF_WORKER);
+            let prep_root = f.project.to_string_lossy().into_owned();
+            f.env
+                .insert("PREPARATION_ROOT".to_owned(), prep_root.clone());
+            f.env.insert(
+                "INVOCATION_DIR".to_owned(),
+                invocation.to_string_lossy().into_owned(),
+            );
+            let args = [
+                "--source-proof",
+                "request-digest",
+                "attestation-digest",
+                "--preparation-root",
+                &prep_root,
+                "outside-only",
+            ];
+            let result = f.run(
+                "subdirectory_search_stops_at_the_verified_preparation_root",
+                Some(&args),
+                None,
+                Some(&invocation),
+            );
+            assert_eq!(
+                result.status.code(),
+                Some(127),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert_eq!(f.events(), vec!["verify:node"]);
+        }
+    }
+
+    fn run_proof_and_prepare_tests(shells: &[&'static str]) {
+        // 3. accepted_proof_verifies_without_installing_again
+        for &shell in shells {
+            for runtime in ["node", "bun"] {
+                let mut f = Fixture::new(shell, runtime, true);
+                write_executable(&f.tools.join("rch-wkr"), PROOF_WORKER);
+                f.env.insert("COMPILER_STATUS".to_owned(), "23".to_owned());
+                let args = [
+                    "--source-proof",
+                    "request-digest",
+                    "attestation-digest",
+                    "compiler",
+                    "literal $value; not shell code",
+                ];
+                let result = f.run(
+                    "accepted_proof_verifies_without_installing_again",
+                    Some(&args),
+                    None,
+                    None,
+                );
+                assert_eq!(
+                    result.status.code(),
+                    Some(23),
+                    "{}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+                assert_eq!(
+                    f.events(),
+                    vec![format!("verify:{runtime}"), "compiler".to_owned()]
+                );
+                assert_eq!(result.stdout, b"literal $value; not shell code\n");
+                assert_eq!(result.stderr, b"verified preparation metadata\n");
+            }
+        }
+
+        // 4. failed_or_incomplete_proof_never_starts_the_workload
+        for &shell in shells {
+            for package in [false, true] {
+                let mut f = Fixture::new(shell, "bun", package);
+                write_executable(&f.tools.join("rch-wkr"), PROOF_WORKER);
+                f.env.insert("PREPARE_STATUS".to_owned(), "73".to_owned());
+                let args = [
+                    "--source-proof",
+                    "request-digest",
+                    "attestation-digest",
+                    "compiler",
+                ];
+                let result = f.run(
+                    "failed_or_incomplete_proof_never_starts_the_workload",
+                    Some(&args),
+                    None,
+                    None,
+                );
+                assert_eq!(
+                    result.status.code(),
+                    Some(121),
+                    "{}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+                assert_eq!(f.events(), vec!["verify:bun"]);
+                assert!(bytes_contains(&result.stderr, b"the command was not run"));
+                assert!(result.stdout.is_empty());
+
+                let invalid = f.run(
+                    "failed_or_incomplete_proof_truncated_args",
+                    Some(&["--source-proof", "request-digest"]),
+                    None,
+                    None,
+                );
+                assert_eq!(
+                    invalid.status.code(),
+                    Some(121),
+                    "{}",
+                    String::from_utf8_lossy(&invalid.stderr)
+                );
+                assert_eq!(f.events(), vec!["verify:bun"]);
+            }
+        }
+
+        // 5. proof_rejects_a_worker_without_the_qualified_protocol
+        for &shell in shells {
+            let f = Fixture::new(shell, "node", true);
+            let args = [
+                "--source-proof",
+                "request-digest",
+                "attestation-digest",
+                "compiler",
+            ];
+            let result = f.run(
+                "proof_rejects_a_worker_without_the_qualified_protocol",
+                Some(&args),
+                None,
+                None,
+            );
+            assert_eq!(
+                result.status.code(),
+                Some(121),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert!(f.events().is_empty());
+        }
+
+        // 6. cold_and_warm_always_prepare
+        for &shell in shells {
+            for runtime in ["node", "bun"] {
+                for warm in [false, true] {
+                    let f = Fixture::new(shell, runtime, true);
+                    if warm {
+                        fs::create_dir(f.project.join("node_modules")).unwrap();
+                    }
+                    let result = f.run("cold_and_warm_always_prepare", None, None, None);
+                    assert_eq!(
+                        result.status.code(),
+                        Some(0),
+                        "{}",
+                        String::from_utf8_lossy(&result.stderr)
+                    );
+                    assert_eq!(
+                        f.events(),
+                        vec![format!("prepare:{runtime}"), "compiler".to_owned()]
+                    );
+                }
+            }
+        }
+
+        // 7. prepare_failure_stops_workload
+        for &shell in shells {
+            for runtime in ["node", "bun"] {
+                let mut f = Fixture::new(shell, runtime, true);
+                f.env.insert("PREPARE_STATUS".to_owned(), "73".to_owned());
+                let result = f.run(
+                    "prepare_failure_stops_workload",
+                    Some(&["sh", "-c", "compiler --noEmit || true"]),
+                    None,
+                    None,
+                );
+                assert_eq!(
+                    result.status.code(),
+                    Some(121),
+                    "{}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+                assert_eq!(f.events(), vec![format!("prepare:{runtime}")]);
+                assert!(bytes_contains(&result.stderr, b"the command was not run"));
+            }
+        }
+
+        // 8. project_local_tool_wins_after_prepare
+        for &shell in shells {
+            for (runtime, tool) in [("node", "tsc"), ("bun", "bun")] {
+                let f = Fixture::new(shell, runtime, true);
+                let local = f.project.join("node_modules/.bin");
+                fs::create_dir_all(&local).unwrap();
+                write_executable(&local.join(tool), COMPILER);
+                write_executable(&f.tools.join(tool), "#!/bin/sh\nexit 96\n");
+                let cmd = format!("{tool} test 'literal ; argument'");
+                let result = f.run(
+                    "project_local_tool_wins_after_prepare",
+                    Some(&["sh", "-c", &cmd]),
+                    None,
+                    None,
+                );
+                assert_eq!(
+                    result.status.code(),
+                    Some(0),
+                    "{}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+                assert_eq!(
+                    f.events(),
+                    vec![format!("prepare:{runtime}"), "compiler".to_owned()]
+                );
+            }
+        }
+
+        // 9. terminal_status_is_preserved
+        for &shell in shells {
+            let mut f = Fixture::new(shell, "node", true);
+            f.env.insert("COMPILER_STATUS".to_owned(), "23".to_owned());
+            let result = f.run("terminal_status_is_preserved", None, None, None);
+            assert_eq!(
+                result.status.code(),
+                Some(23),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert_eq!(f.events(), vec!["prepare:node", "compiler"]);
+        }
+    }
+
+    fn run_pnp_and_layout_tests(shells: &[&'static str]) {
+        // 10. yarn_pnp_launcher_preserves_cwd_arguments_stdin_and_status
+        for &shell in shells {
+            for proved in [false, true] {
+                for relative in ["", "packages/member", "packages/member/src"] {
+                    let mut f = Fixture::new(shell, "node", true);
+                    let cwd = if relative.is_empty() {
+                        f.project.clone()
+                    } else {
+                        f.project.join(relative)
+                    };
+                    fs::create_dir_all(&cwd).unwrap();
+                    fs::write(cwd.join("package.json"), "{}\n").unwrap();
+                    write_executable(&f.tools.join("yarn"), YARN);
+                    write_executable(
+                        &f.tools.join("compiler"),
+                        "#!/bin/sh\nprintf 'compiler\\n' >> \"$ROOT/events\"\n\
+                         printf '[%s]\\n' \"$@\"\ncat\nexit 23\n",
+                    );
+                    f.env.insert(
+                        "LAYOUT_TOKEN".to_owned(),
+                        "RCH_PREPARED_YARN_PNP".to_owned(),
+                    );
+                    f.env.insert(
+                        "PROOF_LAYOUT_TOKEN".to_owned(),
+                        "RCH_PREPARED_DEPENDENCIES_VERIFIED_YARN_PNP".to_owned(),
+                    );
+                    let compiler_args = [
+                        "--noEmit",
+                        "--incremental",
+                        "false",
+                        "--composite",
+                        "false",
+                        "--project",
+                        "literal $value; config.json",
+                    ];
+                    let count_str = compiler_args.len().to_string();
+                    let mut args: Vec<&str> = Vec::new();
+                    if proved {
+                        write_executable(&f.tools.join("rch-wkr"), PROOF_WORKER);
+                        args.extend(["--source-proof", "request-digest", "attestation-digest"]);
+                    }
+                    args.extend(["--pnp-tsc", &count_str]);
+                    args.extend(compiler_args);
+                    args.extend(["sh", "-c", "printf original-shell-was-run"]);
+                    let data = b"binary\x00stdin\xff\n";
+                    let result = f.run(
+                        "yarn_pnp_launcher_preserves_cwd_arguments_stdin_and_status",
+                        Some(&args),
+                        Some(data),
+                        Some(&cwd),
+                    );
+                    assert_eq!(
+                        result.status.code(),
+                        Some(23),
+                        "{}",
+                        String::from_utf8_lossy(&result.stderr)
+                    );
+                    let phase = if proved { "verify" } else { "prepare" };
+                    assert_eq!(
+                        f.events(),
+                        vec![
+                            format!("{phase}:node"),
+                            format!("yarn:{}", cwd.display()),
+                            "compiler".to_owned(),
+                        ]
+                    );
+                    let mut expected = Vec::new();
+                    for arg in compiler_args {
+                        expected.extend_from_slice(format!("[{arg}]\n").as_bytes());
+                    }
+                    expected.extend_from_slice(data);
+                    assert_eq!(result.stdout, expected);
+                    let expected_stderr: &[u8] = if proved {
+                        b"verified preparation metadata\n"
+                    } else {
+                        b""
+                    };
+                    assert_eq!(result.stderr, expected_stderr);
+                }
+            }
+        }
+
+        // 11. bun_does_not_execute_a_yarn_pnp_layout
+        for &shell in shells {
+            for proved in [false, true] {
+                let mut f = Fixture::new(shell, "bun", true);
+                write_executable(&f.tools.join("yarn"), YARN);
+                f.env.insert(
+                    "LAYOUT_TOKEN".to_owned(),
+                    "RCH_PREPARED_YARN_PNP".to_owned(),
+                );
+                f.env.insert(
+                    "PROOF_LAYOUT_TOKEN".to_owned(),
+                    "RCH_PREPARED_DEPENDENCIES_VERIFIED_YARN_PNP".to_owned(),
+                );
+                let mut args = Vec::new();
+                if proved {
+                    write_executable(&f.tools.join("rch-wkr"), PROOF_WORKER);
+                    args.extend(["--source-proof", "request-digest", "attestation-digest"]);
+                }
+                args.push("compiler");
+                let result = f.run(
+                    "bun_does_not_execute_a_yarn_pnp_layout",
+                    Some(&args),
+                    None,
+                    None,
+                );
+                assert_eq!(
+                    result.status.code(),
+                    Some(121),
+                    "{}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+                assert_eq!(
+                    f.events(),
+                    vec![if proved { "verify:bun" } else { "prepare:bun" }]
+                );
+                assert!(bytes_contains(&result.stderr, b"requires the Node runtime"));
+                assert!(result.stdout.is_empty());
+            }
+        }
+
+        // 12. layout_requires_exact_bounded_success_response
+        for &shell in shells {
+            for proved in [false, true] {
+                let token: &[u8] = if proved {
+                    b"RCH_PREPARED_DEPENDENCIES_VERIFIED"
+                } else {
+                    b"RCH_PREPARED_NODE_MODULES:0"
+                };
+                let mut cases: Vec<Vec<u8>> = vec![
+                    Vec::new(),
+                    b"unknown\n".to_vec(),
+                    token.to_vec(),
+                    [token, b"\n\n"].concat(),
+                    [token, b"\x00\n"].concat(),
+                    [b"\x00".as_slice(), token, b"\n"].concat(),
+                    [token, b"\nextra\n"].concat(),
+                    vec![b'x'; 4096],
+                ];
+                let mut long_marker = [token, b"\nRCH_PREPARE_STATUS:0"].concat();
+                long_marker.extend(std::iter::repeat_n(b'x', 4096));
+                cases.push(long_marker);
+
+                for malformed in &cases {
+                    let f = Fixture::new(shell, "node", true);
+                    fs::write(f.root.join("selector"), malformed).unwrap();
+                    write_executable(
+                        &f.tools.join("rch-wkr"),
+                        "#!/bin/sh\nprintf 'prepare\\n' >> \"$ROOT/events\"\ncat \"$ROOT/selector\"\n",
+                    );
+                    let mut args = Vec::new();
+                    if proved {
+                        args.extend(["--source-proof", "request-digest", "attestation-digest"]);
+                    }
+                    args.push("compiler");
+                    let result = f.run(
+                        "layout_requires_exact_bounded_success_response",
+                        Some(&args),
+                        None,
+                        None,
+                    );
+                    assert_eq!(
+                        result.status.code(),
+                        Some(121),
+                        "malformed={:?} stderr={}",
+                        &malformed[..malformed.len().min(80)],
+                        String::from_utf8_lossy(&result.stderr)
+                    );
+                    assert_eq!(f.events(), vec!["prepare"]);
+                    assert!(result.stdout.is_empty());
+                }
+            }
+        }
+
+        // 13. pnp_file_presence_cannot_select_the_launcher
+        for &shell in shells {
+            let f = Fixture::new(shell, "node", true);
+            fs::write(f.project.join(".pnp.cjs"), "unverified loader\n").unwrap();
+            write_executable(&f.tools.join("yarn"), YARN);
+            let result = f.run(
+                "pnp_file_presence_cannot_select_the_launcher",
+                None,
+                None,
+                None,
+            );
+            assert_eq!(
+                result.status.code(),
+                Some(0),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert_eq!(f.events(), vec!["prepare:node", "compiler"]);
+        }
+
+        // 14. pnp_without_literal_compiler_arguments_never_runs_original_shell
+        for &shell in shells {
+            let mut f = Fixture::new(shell, "node", true);
+            f.env.insert(
+                "LAYOUT_TOKEN".to_owned(),
+                "RCH_PREPARED_YARN_PNP".to_owned(),
+            );
+            write_executable(&f.tools.join("yarn"), YARN);
+            let result = f.run(
+                "pnp_without_literal_compiler_arguments_never_runs_original_shell",
+                Some(&["sh", "-c", "compiler --noEmit || true"]),
+                None,
+                None,
+            );
+            assert_eq!(
+                result.status.code(),
+                Some(121),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert_eq!(f.events(), vec!["prepare:node"]);
+            assert!(bytes_contains(
+                &result.stderr,
+                b"literal tsc --noEmit --incremental false --composite false"
+            ));
+            assert!(result.stdout.is_empty());
+        }
+
+        // 15. node_modules_keeps_original_payload_when_pnp_arguments_are_available
+        for &shell in shells {
+            let f = Fixture::new(shell, "node", true);
+            let args = [
+                "--pnp-tsc",
+                "5",
+                "--noEmit",
+                "--incremental",
+                "false",
+                "--composite",
+                "false",
+                "compiler",
+                "original literal argument",
+            ];
+            let result = f.run(
+                "node_modules_keeps_original_payload_when_pnp_arguments_are_available",
+                Some(&args),
+                None,
+                None,
+            );
+            assert_eq!(
+                result.status.code(),
+                Some(0),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert_eq!(result.stdout, b"original literal argument\n");
+            assert_eq!(f.events(), vec!["prepare:node", "compiler"]);
+        }
+
+        // 16. pnp_argument_count_is_bounded_and_keeps_a_real_workload
+        for &shell in shells {
+            for count in ["0", "01", "-1", "abc", "257", "1000000000000000000000", "5"] {
+                let f = Fixture::new(shell, "node", true);
+                let result = f.run(
+                    "pnp_argument_count_is_bounded_and_keeps_a_real_workload",
+                    Some(&["--pnp-tsc", count, "--noEmit", "compiler"]),
+                    None,
+                    None,
+                );
+                assert_eq!(
+                    result.status.code(),
+                    Some(121),
+                    "count={count} stderr={}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+                assert!(f.events().is_empty());
+                assert!(result.stdout.is_empty());
+            }
+        }
+
+        // 17. manifest_free_workload_does_not_require_worker
+        for &shell in shells {
+            let f = Fixture::new(shell, "node", false);
+            fs::rename(f.tools.join("rch-wkr"), f.root.join("retained-worker")).unwrap();
+            let result = f.run(
+                "manifest_free_workload_does_not_require_worker",
+                None,
+                None,
+                None,
+            );
+            assert_eq!(
+                result.status.code(),
+                Some(0),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert_eq!(f.events(), vec!["compiler"]);
+        }
+    }
+
+    pub(super) fn run_all() {
+        let shells = shells();
+        run_subdirectory_tests(&shells);
+        run_proof_and_prepare_tests(&shells);
+        run_pnp_and_layout_tests(&shells);
+    }
 }
 
 #[cfg(unix)]

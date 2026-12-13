@@ -17,7 +17,7 @@
 # Exit codes (consumed by scripts/run_all_e2e.sh):
 #   0  all scenarios within budget, schema valid
 #   1  a scenario regressed past budget, or the JSONL schema was invalid
-#   4  skipped (cargo or python3 unavailable — capability not present)
+#   4  skipped (cargo or jq unavailable — capability not present)
 #   2  setup error
 #
 # Usage:
@@ -71,9 +71,9 @@ if ! command -v cargo >/dev/null 2>&1; then
     emit_suite "suite.skip" "skipped" "cargo unavailable"
     exit "$E2E_SKIP_EXIT"
 fi
-if ! command -v python3 >/dev/null 2>&1; then
-    echo "  ⊘ SKIP: python3 unavailable; cannot validate JSONL schema" >&2
-    emit_suite "suite.skip" "skipped" "python3 unavailable"
+if ! command -v jq >/dev/null 2>&1; then
+    echo "  ⊘ SKIP: jq unavailable; cannot validate JSONL schema" >&2
+    emit_suite "suite.skip" "skipped" "jq unavailable"
     exit "$E2E_SKIP_EXIT"
 fi
 
@@ -99,84 +99,82 @@ fi
 # to the suite log. Prints a per-scenario summary and exits nonzero on any
 # missing field or any scenario whose recorded status is "fail".
 echo "▶ validating timing JSONL schema: $TEST_JSONL"
+validate_timing_jsonl() {
+    local test_jsonl="$1" suite_log="$2" bead_id="$3"
+    local ln=0 records=0 problems=0 regressions=0 passes=0 line res kind msg norm
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        ln=$((ln + 1))
+        [[ -z "${line//[[:space:]]/}" ]] && continue
+        records=$((records + 1))
+        if ! res="$(printf '%s\n' "$line" | jq -c --arg bead "$bead_id" '
+            ["run_id","bead_id","scenario","event","status","command_fingerprint","duration_ms","budget_ms","p95_ms","p99_ms","detail"] as $REQ
+            | ["duration_ms","budget_ms","p95_ms","p99_ms"] as $NUM
+            | . as $rec
+            | ($REQ | map(select(. as $k | ($rec | has($k)) | not))) as $miss
+            | if ($miss | length) > 0 then
+                {kind:"problem", msg:"  ✗ \($rec.scenario // "?"): missing fields \($miss)"}
+              else
+                ($NUM | map(select(. as $k | ($rec[$k] | type) != "number"))) as $bad_num
+                | if ($bad_num | length) > 0 then
+                    {kind:"problem", msg:"  ✗ \($rec.scenario): non-numeric \($bad_num)"}
+                  elif $rec.bead_id != $bead then
+                    {kind:"problem", msg:"  ✗ \($rec.scenario): bead_id \($rec.bead_id) != \($bead)"}
+                  elif ($rec.status != "pass" and $rec.status != "fail") then
+                    {kind:"problem", msg:"  ✗ \($rec.scenario): bad status \u0027\($rec.status)\u0027"}
+                  else
+                    {
+                      kind: (if $rec.status == "fail" then "regression" else "pass" end),
+                      norm: {
+                        run_id:$rec.run_id, bead_id:$rec.bead_id, scenario:$rec.scenario,
+                        event:$rec.event, status:$rec.status,
+                        command_fingerprint:$rec.command_fingerprint,
+                        duration_ms:$rec.duration_ms, budget_ms:$rec.budget_ms,
+                        p95_ms:$rec.p95_ms, p99_ms:$rec.p99_ms, detail:$rec.detail
+                      },
+                      msg: (if $rec.status == "fail" then
+                              "  ✗ REGRESSION \($rec.scenario): p95=\($rec.p95_ms)ms budget=\($rec.budget_ms)ms"
+                            else
+                              "  ✓ \($rec.scenario): p50=\($rec.duration_ms)ms p95=\($rec.p95_ms)ms (budget \($rec.budget_ms)ms, \($rec.cache_mode // "n/a"), records=\($rec.record_count // 0))"
+                            end)
+                    }
+                  end
+              end
+        ' 2>/dev/null)"; then
+            printf '  ✗ line %d is not valid JSON\n' "$ln" >&2
+            return 1
+        fi
+        kind="$(printf '%s' "$res" | jq -r '.kind')"
+        msg="$(printf '%s' "$res" | jq -r '.msg')"
+        case "$kind" in
+            problem)
+                problems=$((problems + 1))
+                printf '%s\n' "$msg" >&2
+                ;;
+            regression)
+                regressions=$((regressions + 1))
+                norm="$(printf '%s' "$res" | jq -c '.norm')"
+                printf '%s\n' "$norm" >>"$suite_log"
+                printf '%s\n' "$msg" >&2
+                ;;
+            pass)
+                passes=$((passes + 1))
+                norm="$(printf '%s' "$res" | jq -c '.norm')"
+                printf '%s\n' "$norm" >>"$suite_log"
+                printf '%s\n' "$msg"
+                ;;
+        esac
+    done <"$test_jsonl"
+
+    if [[ "$records" -eq 0 ]]; then
+        echo "  ✗ no timing records emitted" >&2
+        return 1
+    fi
+    printf '\nschema: %d records, %d malformed; budgets: %d pass, %d regressed\n' \
+        "$records" "$problems" "$passes" "$regressions" >&2
+    [[ "$problems" -eq 0 && "$regressions" -eq 0 ]]
+}
 VALIDATE_RC=0
-python3 - "$TEST_JSONL" "$SUITE_LOG" "$RUN_ID" "$BEAD_ID" <<'PY' || VALIDATE_RC=$?
-import json
-import sys
-
-test_jsonl, suite_log, run_id, bead_id = sys.argv[1:5]
-
-REQUIRED = [
-    "run_id", "bead_id", "scenario", "event", "status",
-    "command_fingerprint", "duration_ms", "budget_ms", "p95_ms", "p99_ms",
-    "detail",
-]
-NUMERIC = ["duration_ms", "budget_ms", "p95_ms", "p99_ms"]
-
-records = []
-with open(test_jsonl) as f:
-    for ln, line in enumerate(f, 1):
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            records.append((ln, json.loads(line)))
-        except json.JSONDecodeError as e:
-            print(f"  ✗ line {ln} is not valid JSON: {e}", file=sys.stderr)
-            sys.exit(1)
-
-if not records:
-    print("  ✗ no timing records emitted", file=sys.stderr)
-    sys.exit(1)
-
-problems = 0
-regressions = 0
-passes = 0
-out = open(suite_log, "a")
-for ln, rec in records:
-    missing = [k for k in REQUIRED if k not in rec]
-    if missing:
-        print(f"  ✗ {rec.get('scenario','?')}: missing fields {missing}", file=sys.stderr)
-        problems += 1
-        continue
-    bad_num = [k for k in NUMERIC if not isinstance(rec[k], (int, float))]
-    if bad_num:
-        print(f"  ✗ {rec['scenario']}: non-numeric {bad_num}", file=sys.stderr)
-        problems += 1
-        continue
-    if rec["bead_id"] != bead_id:
-        print(f"  ✗ {rec['scenario']}: bead_id {rec['bead_id']} != {bead_id}", file=sys.stderr)
-        problems += 1
-        continue
-    status = rec["status"]
-    if status not in ("pass", "fail"):
-        print(f"  ✗ {rec['scenario']}: bad status '{status}'", file=sys.stderr)
-        problems += 1
-        continue
-
-    # Canonical, ordered re-emit into the suite log.
-    norm = {k: rec[k] for k in ("run_id", "bead_id", "scenario", "event", "status",
-                                "command_fingerprint", "duration_ms", "budget_ms",
-                                "p95_ms", "p99_ms", "detail")}
-    out.write(json.dumps(norm) + "\n")
-
-    if status == "fail":
-        regressions += 1
-        print(f"  ✗ REGRESSION {rec['scenario']}: p95={rec['p95_ms']}ms budget={rec['budget_ms']}ms",
-              file=sys.stderr)
-    else:
-        passes += 1
-        print(f"  ✓ {rec['scenario']}: p50={rec['duration_ms']}ms p95={rec['p95_ms']}ms "
-              f"(budget {rec['budget_ms']}ms, {rec.get('cache_mode','n/a')}, "
-              f"records={rec.get('record_count',0)})")
-out.close()
-
-print(f"\nschema: {len(records)} records, {problems} malformed; "
-      f"budgets: {passes} pass, {regressions} regressed", file=sys.stderr)
-if problems or regressions:
-    sys.exit(1)
-sys.exit(0)
-PY
+validate_timing_jsonl "$TEST_JSONL" "$SUITE_LOG" "$BEAD_ID" || VALIDATE_RC=$?
 
 # --- summary ------------------------------------------------------------------
 # Mirror the suite log to the workspace target/test-logs so run_all_e2e.sh and CI

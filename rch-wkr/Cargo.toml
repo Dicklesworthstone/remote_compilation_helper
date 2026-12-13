@@ -25,6 +25,10 @@ name = "rch-gc-proc-references"
 path = "src/gc_proc_references.rs"
 required-features = ["gc-census-helper"]
 
+[[test]]
+name = "output_completion"
+harness = false
+
 [dependencies]
 rch-common = { workspace = true, features = ["full"] }
 serde = { workspace = true }

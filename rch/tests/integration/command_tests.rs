@@ -1056,111 +1056,255 @@ mod source_topology_cli {
         fixture.assert_no_local();
     }
 
-    const SSH_FIXTURE: &str = r#"#!/usr/bin/env python3
-import hashlib, json, os, pathlib, shlex, subprocess, sys
-base = pathlib.Path(os.environ['RCH_TOPOLOGY_FIXTURE'])
-destination = next((arg for arg in sys.argv[1:] if arg.startswith('fixture@fixture-')), None)
-if destination not in ('fixture@fixture-bad.invalid', 'fixture@fixture-good.invalid'):
-    sys.exit('unexpected fixture SSH destination')
-worker = 'bad' if destination.endswith('-bad.invalid') else 'good'
-root = base / worker
-canonical, alias = root / 'canonical', root / 'alias'
-def event(phase, status):
-    with (base / 'ssh-events.jsonl').open('a') as stream:
-        stream.write(json.dumps(dict(worker=worker, phase=phase, status=status)) + '\n')
-first = sys.stdin.buffer.readline()
-timing_prefix = b''
-if first.startswith(b'export RCH_TIMING_SCALE='):
-    assert first.endswith(b';\n'), 'invalid transported timing header'
-    value = first[len(b'export RCH_TIMING_SCALE='):-2].decode('ascii')
-    assert 1.0 <= float(value) <= 10.0, 'invalid transported timing scale'
-    os.environ['RCH_TIMING_SCALE'] = value
-    timing_prefix = first
-    first = sys.stdin.buffer.readline()
-if first == b'{\n':
-    second = sys.stdin.buffer.readline()
-    if second != b'(\n':
-        # A source holder keeps stdin open for heartbeat/release frames. Identify
-        # its actual transport header without waiting for EOF or issuing a grant.
-        header = (second, sys.stdin.buffer.readline())
-        assert header == (b'set -eu\n', b"exec 3<<'RCH_SOURCE_LOCK_SESSION_PROGRAM'\n"), header
-        event('source_admission_boundary', 73)
-        print('RCH fixture stopped after namespace: source admission intentionally unavailable', file=sys.stderr)
-        sys.exit(73)
-    # The namespace RPC batches its live-checkout guard into one compound.
-    first += second
-payload = timing_prefix.decode() + first.decode() + sys.stdin.buffer.read().decode()
-batched = first == b'{\n(\n'
-if batched:
-    assert payload.count('RCH_SYNC_LIVE_CHECKOUT_REFUSED:') == 1, 'namespace RPC lost its guard'
-if payload.startswith('(set -eu\nrch_destination='):
-    # Execute the production read-only guard against the worker's mapped
-    # fixture root and host marker, rather than accepting every control RPC.
-    assert 'RCH_SYNC_LIVE_CHECKOUT_REFUSED:' in payload
-    assert payload.count('/etc/rch/live-checkouts') == 1
-    lines = payload.splitlines(keepends=True)
-    destination = pathlib.Path(shlex.split(lines[1].split('=', 1)[1])[0])
-    relative = destination.relative_to(base / 'projects')
-    lines[1] = 'rch_destination=' + shlex.quote(str(canonical / relative)) + '\n'
-    guard = ''.join(lines).replace('/etc/rch/live-checkouts', shlex.quote(str(root / 'live-checkouts')))
-    result = subprocess.run(['sh', '-s'], input=guard.encode(), capture_output=True, timeout=5)
-    event('live_checkout_guard', result.returncode)
-    sys.stdout.buffer.write(result.stdout)
-    sys.stderr.buffer.write(result.stderr)
-    sys.exit(result.returncode)
-if 'RCH_TOPOLOGY_INITIALIZATION_REQUIRED' in payload:
-    present = all(os.path.lexists(path) for path in (canonical, alias))
-    print('RCH_TOPOLOGY_PATHS_PRESENT' if present else 'RCH_TOPOLOGY_INITIALIZATION_REQUIRED',
-          file=sys.stderr if batched else sys.stdout)
-    event('probe', 0)
-    # Batched, the observation is a diagnostic: the initializer still runs.
-    if not batched:
-        sys.exit(0)
-if 'RCH_NAMESPACE_SCOPE' not in payload:
-    event('unexpected_control_command', 73)
-    sys.exit('unexpected fixture SSH control command')
-paths = (base / 'paths.sh').read_text()
-assert 'source-namespace-paths probe' in payload, 'missing native namespace capability check'
-registry = root / 'registry'
-for name in ('', 'released', 'cancelled', 'quarantine'):
-    (registry / name).mkdir(parents=True, exist_ok=True)
-lock = registry / 'metadata.lock'
-lock.touch(exist_ok=True)
-roots = ('\n'.join(sorted(set(map(str, (canonical, alias))))) + '\n').encode()
-digest = hashlib.sha256(roots).hexdigest()
-program = (base / 'registry.sh').read_text()
-def command(operation, identity, *extra):
-    return ['flock', '-x', str(lock), 'sh', '-c', program, 'rch-fixture-registry',
-            str(registry), identity, digest, operation, *extra]
-if (root / 'hold-source').exists() and not (root / 'seeded').exists():
-    seeded = subprocess.run(command('acquire', 'a1'), input=roots, capture_output=True, timeout=5)
-    if seeded.returncode:
-        sys.stderr.buffer.write(seeded.stderr)
-        sys.exit(seeded.returncode)
-    (root / 'seeded').touch()
-arguments = ' '.join(shlex.quote(str(path)) for path in (canonical, alias))
-check = 'set -- check ' + arguments + '\n' + paths
-create = 'set -- create ' + arguments + '\n' + paths
-attempt = command('topology', 'b1', check, create)
-script = ('rch_source_attempt() { (\nset -eu\nprintf "attempt\\n" >> '
-          + shlex.quote(str(root / 'attempts')) + '\nexec ' + shlex.join(attempt)
-          + " <<'RCH_FIXTURE_ROOTS'\n" + roots.decode() + 'RCH_FIXTURE_ROOTS\n); }\n'
-          + 'rch_admission_retry_seconds=5\n' + (base / 'admission.sh').read_text())
-result = subprocess.run(['sh', '-c', script], capture_output=True, timeout=10)
-event('namespace', result.returncode)
-sys.stdout.buffer.write(result.stdout)
+    const SSH_FIXTURE: &str = r#"#!/bin/sh
+set -eu
+base=$RCH_TOPOLOGY_FIXTURE
+destination=
+for arg in "$@"; do
+    case "$arg" in
+        fixture@fixture-*)
+            destination=$arg
+            break
+            ;;
+    esac
+done
+case "$destination" in
+    fixture@fixture-bad.invalid) worker=bad ;;
+    fixture@fixture-good.invalid) worker=good ;;
+    *)
+        printf '%s\n' 'unexpected fixture SSH destination' >&2
+        exit 1
+        ;;
+esac
+root="$base/$worker"
+canonical="$root/canonical"
+alias_path="$root/alias"
+
+event() {
+    printf '{"worker":"%s","phase":"%s","status":%s}\n' "$worker" "$1" "$2" >> "$base/ssh-events.jsonl"
+}
+
+posix_quote() {
+    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+first=
+if IFS= read -r first; then
+    first_eof=0
+else
+    first_eof=1
+fi
+
+timing_prefix=
+case "$first" in
+    'export RCH_TIMING_SCALE='*)
+        case "$first" in
+            *';') ;;
+            *)
+                printf '%s\n' 'invalid transported timing header' >&2
+                exit 1
+                ;;
+        esac
+        val=${first#'export RCH_TIMING_SCALE='}
+        val=${val%';'}
+        awk -v v="$val" 'BEGIN { if (v !~ /^[0-9]+(\.[0-9]+)?$/ || v + 0 < 1.0 || v + 0 > 10.0) exit 1 }' || {
+            printf '%s\n' 'invalid transported timing scale' >&2
+            exit 1
+        }
+        RCH_TIMING_SCALE=$val
+        export RCH_TIMING_SCALE
+        timing_prefix=$first
+        if IFS= read -r first; then
+            first_eof=0
+        else
+            first_eof=1
+        fi
+        ;;
+esac
+
+batched=0
+second=
+if [ "$first_eof" = 0 ] && [ "$first" = '{' ]; then
+    if ! IFS= read -r second; then
+        second=
+    fi
+    if [ "$second" != '(' ]; then
+        if ! IFS= read -r third; then
+            third=
+        fi
+        if [ "$second" != 'set -eu' ] || [ "$third" != "exec 3<<'RCH_SOURCE_LOCK_SESSION_PROGRAM'" ]; then
+            printf 'unexpected source admission header: %s | %s\n' "$second" "$third" >&2
+            exit 1
+        fi
+        event source_admission_boundary 73
+        printf '%s\n' 'RCH fixture stopped after namespace: source admission intentionally unavailable' >&2
+        exit 73
+    fi
+    batched=1
+fi
+
+payload_file=$(mktemp "$root/ssh-payload.XXXXXX")
+if [ -n "$timing_prefix" ]; then
+    printf '%s\n' "$timing_prefix" >> "$payload_file"
+fi
+if [ "$first_eof" = 0 ]; then
+    printf '%s\n' "$first" >> "$payload_file"
+elif [ -n "$first" ]; then
+    printf '%s' "$first" >> "$payload_file"
+fi
+if [ "$batched" = 1 ]; then
+    printf '%s\n' "$second" >> "$payload_file"
+fi
+cat >> "$payload_file"
+
+if [ "$batched" = 1 ]; then
+    guard_count=$(grep -o 'RCH_SYNC_LIVE_CHECKOUT_REFUSED:' "$payload_file" | wc -l | tr -d ' ')
+    if [ "$guard_count" != 1 ]; then
+        printf '%s\n' 'namespace RPC lost its guard' >&2
+        exit 1
+    fi
+fi
+
+line1=$(sed -n '1p' "$payload_file")
+line2=$(sed -n '2p' "$payload_file")
+case "$line1|$line2" in
+    '(set -eu|rch_destination='*)
+        grep -q 'RCH_SYNC_LIVE_CHECKOUT_REFUSED:' "$payload_file" || exit 1
+        marker_count=$(grep -o '/etc/rch/live-checkouts' "$payload_file" | wc -l | tr -d ' ')
+        [ "$marker_count" = 1 ] || exit 1
+        raw_dest=${line2#'rch_destination='}
+        raw_dest=${raw_dest#\'}
+        raw_dest=${raw_dest%\'}
+        projects_root="$base/projects"
+        case "$raw_dest" in
+            "$projects_root") mapped_dest=$canonical ;;
+            "$projects_root/"*) mapped_dest="$canonical/${raw_dest#"$projects_root/"}" ;;
+            *)
+                printf 'destination outside fixture projects root: %s\n' "$raw_dest" >&2
+                exit 1
+                ;;
+        esac
+        guard_file=$(mktemp "$root/ssh-guard.XXXXXX")
+        quoted_mapped=$(posix_quote "$mapped_dest")
+        quoted_live=$(posix_quote "$root/live-checkouts")
+        awk -v dest_line="rch_destination=$quoted_mapped" -v live_repl="$quoted_live" '
+            NR == 2 { print dest_line; next }
+            {
+                idx = index($0, "/etc/rch/live-checkouts")
+                if (idx > 0) {
+                    $0 = substr($0, 1, idx - 1) live_repl substr($0, idx + length("/etc/rch/live-checkouts"))
+                }
+                print
+            }
+        ' "$payload_file" > "$guard_file"
+        guard_out=$(mktemp "$root/ssh-out.XXXXXX")
+        guard_err=$(mktemp "$root/ssh-err.XXXXXX")
+        set +e
+        sh -s < "$guard_file" > "$guard_out" 2> "$guard_err"
+        rc=$?
+        set -e
+        event live_checkout_guard "$rc"
+        cat "$guard_out"
+        cat "$guard_err" >&2
+        exit "$rc"
+        ;;
+esac
+
+if grep -q 'RCH_TOPOLOGY_INITIALIZATION_REQUIRED' "$payload_file"; then
+    if { [ -e "$canonical" ] || [ -L "$canonical" ]; } && { [ -e "$alias_path" ] || [ -L "$alias_path" ]; }; then
+        probe_msg='RCH_TOPOLOGY_PATHS_PRESENT'
+    else
+        probe_msg='RCH_TOPOLOGY_INITIALIZATION_REQUIRED'
+    fi
+    if [ "$batched" = 1 ]; then
+        printf '%s\n' "$probe_msg" >&2
+    else
+        printf '%s\n' "$probe_msg"
+    fi
+    event probe 0
+    if [ "$batched" != 1 ]; then
+        exit 0
+    fi
+fi
+
+if ! grep -q 'RCH_NAMESPACE_SCOPE' "$payload_file"; then
+    event unexpected_control_command 73
+    printf '%s\n' 'unexpected fixture SSH control command' >&2
+    exit 1
+fi
+
+if ! grep -q 'source-namespace-paths probe' "$payload_file"; then
+    printf '%s\n' 'missing native namespace capability check' >&2
+    exit 1
+fi
+
+registry="$root/registry"
+mkdir -p "$registry" "$registry/released" "$registry/cancelled" "$registry/quarantine"
+lock="$registry/metadata.lock"
+: >> "$lock"
+roots_file=$(mktemp "$root/ssh-roots.XXXXXX")
+printf '%s\n%s\n' "$canonical" "$alias_path" | LC_ALL=C sort -u > "$roots_file"
+digest=$(sha256sum "$roots_file" | awk '{print $1}')
+program=$(cat "$base/registry.sh")
+
+if [ -e "$root/hold-source" ] && [ ! -e "$root/seeded" ]; then
+    flock -x "$lock" sh -c "$program" rch-fixture-registry "$registry" a1 "$digest" acquire < "$roots_file"
+    : > "$root/seeded"
+fi
+
+paths=$(cat "$base/paths.sh")
+q_canonical=$(posix_quote "$canonical")
+q_alias=$(posix_quote "$alias_path")
+check="set -- check $q_canonical $q_alias
+$paths"
+create="set -- create $q_canonical $q_alias
+$paths"
+
+q_attempts=$(posix_quote "$root/attempts")
+q_lock=$(posix_quote "$lock")
+q_program=$(posix_quote "$program")
+q_registry=$(posix_quote "$registry")
+q_digest=$(posix_quote "$digest")
+q_check=$(posix_quote "$check")
+q_create=$(posix_quote "$create")
+q_roots=$(posix_quote "$roots_file")
+
+adm_script=$(mktemp "$root/ssh-adm.XXXXXX")
+{
+    printf 'rch_source_attempt() { (\nset -eu\nprintf "attempt\\n" >> %s\nexec flock -x %s sh -c %s rch-fixture-registry %s b1 %s topology %s %s < %s\n); }\n' \
+        "$q_attempts" "$q_lock" "$q_program" "$q_registry" "$q_digest" "$q_check" "$q_create" "$q_roots"
+    printf 'rch_admission_retry_seconds=5\n'
+    cat "$base/admission.sh"
+} > "$adm_script"
+
+ns_out=$(mktemp "$root/ssh-ns-out.XXXXXX")
+ns_err=$(mktemp "$root/ssh-ns-err.XXXXXX")
+set +e
+sh "$adm_script" > "$ns_out" 2> "$ns_err"
+rc=$?
+set -e
+event namespace "$rc"
+cat "$ns_out"
 # The adapter maps one logical remote pathname namespace onto each local
 # worker directory. Translate only the validated logical labels in its real
 # path diagnostic; preserve the actual observed physical roots and verdict.
-for line in result.stderr.decode().splitlines():
-    if line.startswith('RCH_SOURCE_TOPOLOGY_PATHS '):
-        mapping = json.loads(line.removeprefix('RCH_SOURCE_TOPOLOGY_PATHS '))
-        assert mapping['canonical'] == str(canonical) and mapping['alias'] == str(alias)
-        mapping['canonical'] = str(base / 'projects')
-        mapping['alias'] = str(base / 'alias')
-        line = 'RCH_SOURCE_TOPOLOGY_PATHS ' + json.dumps(mapping, ensure_ascii=True)
-    print(line, file=sys.stderr)
-sys.exit(result.returncode)
+awk -v can="$canonical" -v ali="$alias_path" -v proj="$base/projects" -v alog="$base/alias" '
+    function replace_exact(str, needle, repl,    idx) {
+        idx = index(str, needle)
+        if (idx == 0) return ""
+        return substr(str, 1, idx - 1) repl substr(str, idx + length(needle))
+    }
+    index($0, "RCH_SOURCE_TOPOLOGY_PATHS ") == 1 {
+        updated = replace_exact($0, "\"canonical\":\"" can "\"", "\"canonical\":\"" proj "\"")
+        if (updated == "") exit 97
+        updated = replace_exact(updated, "\"alias\":\"" ali "\"", "\"alias\":\"" alog "\"")
+        if (updated == "") exit 98
+        print updated
+        next
+    }
+    { print }
+' "$ns_err" >&2
+exit "$rc"
 "#;
 }
 

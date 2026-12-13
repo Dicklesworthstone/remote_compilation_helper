@@ -24,7 +24,7 @@
 # Exit codes (consumed by scripts/run_all_e2e.sh):
 #   0  all scenarios pass (skips allowed)
 #   1  a scenario failed
-#   4  skipped (rch binary or python3 unavailable)
+#   4  skipped (rch binary or jq unavailable)
 #
 # Usage:
 #   ./scripts/e2e_placement_controls.sh [--run-id=ID]
@@ -64,21 +64,20 @@ emit() {
     local command="$1" requested="$2" effective="$3" strict="$4" queue="$5" vis="$6" \
         status="$7" reason="$8" dur="$9" detail="${10}"
     local line
-    line=$(python3 - "$RUN_ID" "$BEAD_ID" "$command" "$requested" "$effective" "$strict" \
-        "$queue" "$vis" "$status" "$reason" "$dur" "$detail" <<'PY'
-import json, sys
-keys = ["run_id","bead_id","command","requested_worker","effective_worker",
-        "strict_remote_policy","queue_policy","visibility_mode","status",
-        "reason_code","duration_ms","detail"]
-vals = sys.argv[1:13]
-rec = dict(zip(keys, vals))
-# local/remote job ids are runtime-only; diagnose is a simulation. Present but empty.
-rec["local_job_id"] = ""
-rec["remote_job_id"] = ""
-rec["duration_ms"] = int(rec["duration_ms"]) if str(rec["duration_ms"]).isdigit() else 0
-print(json.dumps(rec, separators=(",", ":")))
-PY
-)
+    line=$(jq -cn \
+        --arg run_id "$RUN_ID" \
+        --arg bead_id "$BEAD_ID" \
+        --arg command "$command" \
+        --arg requested_worker "$requested" \
+        --arg effective_worker "$effective" \
+        --arg strict_remote_policy "$strict" \
+        --arg queue_policy "$queue" \
+        --arg visibility_mode "$vis" \
+        --arg status "$status" \
+        --arg reason_code "$reason" \
+        --arg dur "$dur" \
+        --arg detail "$detail" \
+        '{run_id:$run_id,bead_id:$bead_id,command:$command,requested_worker:$requested_worker,effective_worker:$effective_worker,strict_remote_policy:$strict_remote_policy,queue_policy:$queue_policy,visibility_mode:$visibility_mode,status:$status,reason_code:$reason_code,duration_ms:(if ($dur | test("^[0-9]+$")) then ($dur | tonumber) else 0 end),detail:$detail,local_job_id:"",remote_job_id:""}')
     printf '%s\n' "$line" >>"$SUITE_LOG"
     case "$status" in
         pass) PASS=$((PASS + 1)); printf '  [PASS] %-20s %s\n' "$1" "$detail" >&2 ;;
@@ -89,8 +88,8 @@ PY
 
 now_ms() { date +%s%3N 2>/dev/null || echo 0; }
 
-command -v python3 >/dev/null 2>&1 || {
-    echo "python3 unavailable; skipping" >&2
+command -v jq >/dev/null 2>&1 || {
+    echo "jq unavailable; skipping" >&2
     exit "$E2E_SKIP_EXIT"
 }
 
@@ -113,14 +112,9 @@ DIAG_CMD="cargo build --release"
 
 # Extract a placement field (.data.placement.<field>) from a diagnose JSON blob.
 placement_field() {
-    python3 -c 'import json,sys
-d=json.load(sys.stdin)
-p=(d.get("data") or {}).get("placement") or {}
-key=sys.argv[1]
-cur=p
-for part in key.split("."):
-    cur=(cur or {}).get(part) if isinstance(cur,dict) else None
-print("" if cur is None else cur)' "$1" 2>/dev/null || echo ""
+    jq -r --arg key "$1" '
+        (.data.placement // {}) | (getpath($key | split(".")) // "") | tostring
+    ' 2>/dev/null || echo ""
 }
 
 # Run `rch diagnose` with the given inline env and return JSON on stdout.
@@ -168,11 +162,10 @@ json="$(run_diag RCH_REQUIRE_REMOTE=1 RCH_FORCE_REMOTE=1)"
 dur=$(($(now_ms) - t0))
 if [[ -n "$json" ]]; then
     strict="$(printf '%s' "$json" | placement_field "strict_remote_policy")"
-    has_diag="$(printf '%s' "$json" | python3 -c 'import json,sys
-d=json.load(sys.stdin)
-p=(d.get("data") or {}).get("placement") or {}
-ds=p.get("diagnostics") or []
-print("yes" if any(x.get("control")=="RCH_REQUIRE_REMOTE" for x in ds) else "no")' 2>/dev/null || echo "no")"
+    has_diag="$(printf '%s' "$json" | jq -r '
+        if ((.data.placement.diagnostics // []) | any(.control == "RCH_REQUIRE_REMOTE"))
+        then "yes" else "no" end
+    ' 2>/dev/null || echo "no")"
     if [[ "$strict" == "require_remote" && "$has_diag" == "yes" ]]; then
         emit "$DIAG_CMD" "" "" "$strict" "" "" "pass" "" "$dur" "require_supersedes: require_remote + precedence diagnostic"
     else

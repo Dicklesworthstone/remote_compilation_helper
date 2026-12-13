@@ -14,7 +14,7 @@
 # Exit codes (consumed by scripts/run_all_e2e.sh):
 #   0  all scenarios pass (skips allowed)
 #   1  a scenario failed
-#   4  skipped (rch binary or python3 unavailable)
+#   4  skipped (rch binary or jq unavailable)
 #
 # Usage:
 #   ./scripts/e2e_config_rollout.sh [--run-id=ID]
@@ -52,17 +52,16 @@ SKIP=0
 emit() {
     local surface="$1" command="$2" status="$3" reason="$4" dur="$5" detail="$6"
     local line
-    line=$(python3 - "$RUN_ID" "$BEAD_ID" "$surface" "$command" "$status" "$reason" \
-        "$dur" "$detail" <<'PY'
-import json, sys
-keys = ["run_id","bead_id","surface","command","status","reason_code",
-        "duration_ms","detail"]
-vals = sys.argv[1:9]
-rec = dict(zip(keys, vals))
-rec["duration_ms"] = int(rec["duration_ms"]) if str(rec["duration_ms"]).isdigit() else 0
-print(json.dumps(rec, separators=(",", ":")))
-PY
-)
+    line=$(jq -cn \
+        --arg run_id "$RUN_ID" \
+        --arg bead_id "$BEAD_ID" \
+        --arg surface "$surface" \
+        --arg command "$command" \
+        --arg status "$status" \
+        --arg reason_code "$reason" \
+        --arg dur "$dur" \
+        --arg detail "$detail" \
+        '{run_id:$run_id,bead_id:$bead_id,surface:$surface,command:$command,status:$status,reason_code:$reason_code,duration_ms:(if ($dur | test("^[0-9]+$")) then ($dur | tonumber) else 0 end),detail:$detail}')
     printf '%s\n' "$line" >>"$SUITE_LOG"
     case "$status" in
         pass) PASS=$((PASS + 1)); printf '  [PASS] %-16s %s\n' "$surface" "$detail" >&2 ;;
@@ -73,8 +72,8 @@ PY
 
 now_ms() { date +%s%3N 2>/dev/null || echo 0; }
 
-command -v python3 >/dev/null 2>&1 || {
-    echo "python3 unavailable; skipping" >&2
+command -v jq >/dev/null 2>&1 || {
+    echo "jq unavailable; skipping" >&2
     exit "$E2E_SKIP_EXIT"
 }
 
@@ -153,13 +152,11 @@ fi
 
 # export: includes redacted remediation section
 t0=$(now_ms); out="$(run_rch config export --format json)"; dur=$(($(now_ms) - t0))
-redacted_ok="$(printf '%s' "$out" | python3 -c 'import json,sys
-try:
-    d=json.load(sys.stdin)
-    p=(d.get("data") or {}).get("remediation",{}).get("incident_ledger",{}).get("path","")
-    print("yes" if "/home/<redacted>/" in p and "/home/alice/" not in p else "no")
-except Exception:
-    print("err")' 2>/dev/null || echo "err")"
+redacted_ok="$(printf '%s' "$out" | jq -r '
+    (.data.remediation.incident_ledger.path // "") as $p
+    | if ($p | contains("/home/<redacted>/")) and (($p | contains("/home/alice/")) | not)
+      then "yes" else "no" end
+' 2>/dev/null || echo "err")"
 if [[ "$redacted_ok" == "yes" ]]; then
     emit "config-export" "config export --format json" "pass" "" "$dur" "export includes redacted remediation section"
 else

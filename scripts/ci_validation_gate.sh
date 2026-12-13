@@ -60,10 +60,10 @@ while [[ $# -gt 0 ]]; do
     shift
 done
 
-# python3 backs every stage record + the summary; fail fast with a clear message
-# rather than silently writing nothing.
-if ! command -v python3 >/dev/null 2>&1; then
-    echo "ci_validation_gate: python3 is required" >&2
+# jq backs every stage record, the closed-bead audit, and the summary; fail fast
+# with a clear message rather than silently writing nothing.
+if ! command -v jq >/dev/null 2>&1; then
+    echo "ci_validation_gate: jq is required" >&2
     exit 2
 fi
 
@@ -77,13 +77,15 @@ GATE_FAIL=0
 
 # record_stage <name> <status> <exit_code> <reason_code> <remediation_bead> <detail>
 record_stage() {
-    python3 - "$1" "$2" "$3" "$4" "$5" "$6" >>"$STAGES_LOG" <<'PY'
-import json, sys
-n, s, ec, rc, rem, det = sys.argv[1:7]
-print(json.dumps({"stage": n, "status": s, "exit_code": int(ec),
-                  "reason_code": (rc or None), "remediation_bead": (rem or None),
-                  "detail": det}))
-PY
+    jq -cn \
+        --arg stage "$1" \
+        --arg status "$2" \
+        --argjson exit_code "$3" \
+        --arg reason_code "$4" \
+        --arg remediation_bead "$5" \
+        --arg detail "$6" \
+        '{stage:$stage,status:$status,exit_code:$exit_code,reason_code:(if $reason_code == "" then null else $reason_code end),remediation_bead:(if $remediation_bead == "" then null else $remediation_bead end),detail:$detail}' \
+        >>"$STAGES_LOG"
     [[ "$2" == "fail" ]] && GATE_FAIL=1
     printf '  [%-4s] %-22s %s\n' "$2" "$1" "$6" >&2
     return 0
@@ -134,10 +136,78 @@ else
 fi
 
 # --- 2. closed-bead close-reason evidence audit -------------------------------
-AUDIT_ARGS=(--beads "$PROJECT_ROOT/.beads/issues.jsonl" --out-json "$AUDIT_JSON")
-[[ $STRICT -eq 1 ]] && AUDIT_ARGS+=(--strict)
+audit_closed_beads_jq() {
+    local beads_file="$1" out_json="$2" strict_flag="$3"
+    jq -R 'fromjson? // empty' "$beads_file" | jq -s \
+        --arg prefix "bd-session-history-remediation-ocv9i" \
+        --arg rem_bead "bd-session-history-remediation-ocv9i.16.5" \
+        --arg reason_code "RCH-GATE-EVIDENCE-MISSING" \
+        --argjson strict "$strict_flag" '
+        def strong_hits($r):
+            [
+                "\\bcargo\\s+(test|build|check|clippy|bench|nextest|fmt)\\b",
+                "\\brch\\s+[a-z][\\w-]*",
+                "\\b\\d+\\s+(unit\\s+|mock-?ssh\\s+|integration\\s+|e2e\\s+)?tests?\\b",
+                "\\bREQ-[A-Z]+-\\d+\\b",
+                "\\b[\\w/-]+\\.(rs|sh|py|jsonl|md|json)\\b",
+                "docs/evidence/\\S+",
+                "\\bscripts/[\\w./-]+",
+                "\\b(schema|golden|matrix|FLEET_DEPLOY_AUDIT|SchemaComponent)\\b"
+            ] | map(. as $p | ($r | capture("(?<hit>" + $p + ")"; "i")? // empty) | .hit | gsub("^\\s+|\\s+$"; ""));
+        def commit_hits($r):
+            [
+                "\\bcommit(?:s|ted)?\\s+[0-9a-f]{7,40}\\b",
+                "\\b[0-9a-f]{7,12}\\b"
+            ] | map(. as $p | ($r | capture("(?<hit>" + $p + ")"; "i")? // empty) | .hit | gsub("^\\s+|\\s+$"; ""));
+        reduce .[] as $o ({seen: {}, items: []};
+            ($o.id // "") as $bid
+            | if (($bid | startswith($prefix))
+                  and ($o.status == "closed")
+                  and ($o.issue_type != "epic" and $o.issue_type != "docs")
+                  and (.seen[$bid] | not))
+              then
+                (($o.close_reason // "") | gsub("^\\s+|\\s+$"; "")) as $r
+                | (if ($r | length) < 40 then {st:"FAIL", strong:[], commit:[]}
+                   else
+                     (strong_hits($r)) as $sh
+                     | (commit_hits($r)) as $ch
+                     | if ($sh | length) > 0 then {st:"PASS", strong:$sh, commit:$ch}
+                       elif ($ch | length) > 0 then {st:(if $strict then "FAIL" else "WARN" end), strong:$sh, commit:$ch}
+                       else {st:"FAIL", strong:$sh, commit:$ch} end
+                   end) as $cls
+                | .seen[$bid] = true
+                | .items += [{
+                    id: $bid,
+                    type: $o.issue_type,
+                    status: $cls.st,
+                    reason_len: ($r | length),
+                    evidence_citations: ($cls.strong[0:6]),
+                    commit_citations: ($cls.commit[0:6])
+                  }]
+              else . end
+        )
+        | (.items | sort_by([(if .status == "FAIL" then 0 elif .status == "WARN" then 1 else 2 end), .id])) as $beads
+        | ([ $beads[] | select(.status == "FAIL") ] | length) as $fails
+        | ([ $beads[] | select(.status == "WARN") ] | length) as $warns
+        | ([ $beads[] | select(.status == "PASS") ] | length) as $passes
+        | {
+            audit: "closed_bead_evidence",
+            remediation_bead: $rem_bead,
+            reason_code: $reason_code,
+            strict: $strict,
+            scope_prefix: $prefix,
+            totals: {audited: ($beads | length), pass: $passes, warn: $warns, fail: $fails},
+            ok: ($fails == 0),
+            beads: $beads
+          }
+    ' >"$out_json"
+    jq -e '.ok == true' "$out_json" >/dev/null
+}
+
+STRICT_JSON="false"
+[[ $STRICT -eq 1 ]] && STRICT_JSON="true"
 if [[ -f "$PROJECT_ROOT/.beads/issues.jsonl" ]]; then
-    if python3 "$PROJECT_ROOT/scripts/lib/audit_closed_beads.py" "${AUDIT_ARGS[@]}" >/dev/null 2>"$OUT_DIR/closed_bead_evidence.err"; then
+    if audit_closed_beads_jq "$PROJECT_ROOT/.beads/issues.jsonl" "$AUDIT_JSON" "$STRICT_JSON" 2>"$OUT_DIR/closed_bead_evidence.err"; then
         record_stage "closed_bead_evidence" "pass" 0 "" \
             "bd-session-history-remediation-ocv9i.16.5" "all closed program beads cite evidence"
     else
@@ -193,82 +263,64 @@ else
 fi
 
 # --- summary (Markdown + JSON, per-stage + per-bead) --------------------------
-RUN_ID="$RUN_ID" OUT_DIR="$OUT_DIR" STAGES_LOG="$STAGES_LOG" AUDIT_JSON="$AUDIT_JSON" \
-SUMMARY_JSON="$SUMMARY_JSON" SUMMARY_MD="$SUMMARY_MD" python3 <<'PY'
-import json, os
+AUDIT_INPUT="{}"
+[[ -f "$AUDIT_JSON" ]] && AUDIT_INPUT="$(cat "$AUDIT_JSON")"
+jq -s --arg run_id "$RUN_ID" --argjson audit "$AUDIT_INPUT" '
+    ([ .[] | select(.status == "pass") ]) as $passed
+    | ([ .[] | select(.status == "fail") ]) as $failed
+    | ([ .[] | select(.status == "skip") ]) as $skipped
+    | {
+        gate: "ci_validation_gate",
+        remediation_bead: "bd-session-history-remediation-ocv9i.16.5",
+        run_id: $run_id,
+        ok: (($failed | length) == 0),
+        totals: {stages: length, pass: ($passed | length), fail: ($failed | length), skip: ($skipped | length)},
+        stages: .,
+        closed_bead_evidence: ($audit.totals // {}),
+        beads: ($audit.beads // [])
+      }
+' "$STAGES_LOG" >"$SUMMARY_JSON"
 
-stages = []
-with open(os.environ["STAGES_LOG"]) as f:
-    for line in f:
-        line = line.strip()
-        if line:
-            stages.append(json.loads(line))
-
-audit = {}
-ap = os.environ["AUDIT_JSON"]
-if os.path.exists(ap):
-    with open(ap) as f:
-        audit = json.load(f)
-
-passed = [s for s in stages if s["status"] == "pass"]
-failed = [s for s in stages if s["status"] == "fail"]
-skipped = [s for s in stages if s["status"] == "skip"]
-
-summary = {
-    "gate": "ci_validation_gate",
-    "remediation_bead": "bd-session-history-remediation-ocv9i.16.5",
-    "run_id": os.environ["RUN_ID"],
-    "ok": len(failed) == 0,
-    "totals": {"stages": len(stages), "pass": len(passed), "fail": len(failed), "skip": len(skipped)},
-    "stages": stages,
-    "closed_bead_evidence": audit.get("totals", {}),
-    "beads": audit.get("beads", []),
-}
-with open(os.environ["SUMMARY_JSON"], "w") as f:
-    json.dump(summary, f, indent=2)
-
-def row(cells):
-    return "| " + " | ".join(cells) + " |"
-
-md = []
-verdict = "PASS ✅" if summary["ok"] else "FAIL ❌"
-md.append(f"# RCH validation gate — {verdict}")
-md.append("")
-md.append(f"- Run: `{summary['run_id']}`  Remediation bead: `{summary['remediation_bead']}`")
-t = summary["totals"]
-md.append(f"- Stages: {t['pass']} pass / {t['fail']} fail / {t['skip']} skip")
-ce = summary["closed_bead_evidence"]
-if ce:
-    md.append(f"- Closed-bead evidence: {ce.get('pass',0)} pass / {ce.get('warn',0)} warn / {ce.get('fail',0)} fail "
-              f"(of {ce.get('audited',0)} program beads)")
-md.append("")
-md.append("## Stages")
-md.append(row(["Stage", "Status", "Reason code", "Remediation bead", "Detail"]))
-md.append(row(["---"] * 5))
-for s in stages:
-    md.append(row([s["stage"], s["status"], s.get("reason_code") or "—",
-                   (s.get("remediation_bead") or "—").replace("bd-session-history-remediation-", "…"),
-                   s["detail"]]))
-if failed:
-    md.append("")
-    md.append("## Failed stages (action required)")
-    for s in failed:
-        md.append(f"- **{s['stage']}** — `{s.get('reason_code')}` → remediation `{s.get('remediation_bead')}` — {s['detail']}")
-warns = [b for b in summary["beads"] if b["status"] == "WARN"]
-efails = [b for b in summary["beads"] if b["status"] == "FAIL"]
-if efails or warns:
-    md.append("")
-    md.append("## Closed-bead evidence flags")
-    for b in efails:
-        md.append(f"- ❌ `{b['id']}` — no close-reason evidence (len {b['reason_len']})")
-    for b in warns:
-        md.append(f"- ⚠️ `{b['id']}` — commit-only thin close (no test/command/artifact cited); review")
-md.append("")
-with open(os.environ["SUMMARY_MD"], "w") as f:
-    f.write("\n".join(md) + "\n")
-
-print("\n".join(md))
-PY
+jq -r '
+    def row: "| " + (join(" | ")) + " |";
+    (if .ok then "PASS ✅" else "FAIL ❌" end) as $verdict
+    | ([
+        "# RCH validation gate — " + $verdict,
+        "",
+        "- Run: `\(.run_id)`  Remediation bead: `\(.remediation_bead)`",
+        "- Stages: \(.totals.pass) pass / \(.totals.fail) fail / \(.totals.skip) skip"
+      ]
+      + (if (.closed_bead_evidence | length) > 0 then
+           ["- Closed-bead evidence: \(.closed_bead_evidence.pass // 0) pass / \(.closed_bead_evidence.warn // 0) warn / \(.closed_bead_evidence.fail // 0) fail (of \(.closed_bead_evidence.audited // 0) program beads)"]
+         else [] end)
+      + [
+        "",
+        "## Stages",
+        (["Stage", "Status", "Reason code", "Remediation bead", "Detail"] | row),
+        (["---", "---", "---", "---", "---"] | row)
+      ]
+      + (.stages | map([
+          .stage,
+          .status,
+          (.reason_code // "—"),
+          ((.remediation_bead // "—") | gsub("bd-session-history-remediation-"; "…")),
+          .detail
+        ] | row))
+      + ([.stages[] | select(.status == "fail")] as $failed
+         | if ($failed | length) > 0 then
+             ["", "## Failed stages (action required)"]
+             + ($failed | map("- **\(.stage)** — `\(.reason_code)` → remediation `\(.remediation_bead)` — \(.detail)"))
+           else [] end)
+      + ([.beads[] | select(.status == "FAIL")] as $efails
+         | [.beads[] | select(.status == "WARN")] as $warns
+         | if (($efails | length) + ($warns | length)) > 0 then
+             ["", "## Closed-bead evidence flags"]
+             + ($efails | map("- ❌ `\(.id)` — no close-reason evidence (len \(.reason_len))"))
+             + ($warns | map("- ⚠️ `\(.id)` — commit-only thin close (no test/command/artifact cited); review"))
+           else [] end)
+      + [""]
+    ) | join("\n")
+' "$SUMMARY_JSON" | tee "$SUMMARY_MD"
 
 echo "" >&2
 echo "summary: $SUMMARY_MD  |  $SUMMARY_JSON" >&2

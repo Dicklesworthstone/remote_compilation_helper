@@ -1,15 +1,55 @@
 //! Native regression for the Rust ownership observer, not the shell protocol.
-//! Reuse the existing bounded pthread fixture: its leader exits while a second
-//! thread continues writing. Requires Linux, Python 3 and a C compiler.
+//! Compiles the bounded pthread fixture directly with `cc`: its leader exits
+//! while a second thread continues writing. Requires Linux and a C compiler.
 #![cfg(target_os = "linux")]
+#![forbid(unsafe_code)]
 
 use rch_common::process_identity::{
     OwnerPresence, ProcessIdentity, ProcessObservation, ProcessStart, current_process_identity,
     observe_process, owner_presence,
 };
-use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+
+const ZOMBIE_THREADS_C: &str = r#"
+#define _GNU_SOURCE
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+
+static void *survivor(void *arg) {
+    const char *root = arg;
+    char name[4096];
+    if (snprintf(name, sizeof name, "%s/ready", root) >= (int)sizeof name) _exit(91);
+    FILE *ready = fopen(name, "w");
+    if (!ready) _exit(92);
+    fprintf(ready, "%ld %ld\n", (long)getpid(), (long)syscall(SYS_gettid));
+    if (fclose(ready)) _exit(93);
+    if (snprintf(name, sizeof name, "%s/writes", root) >= (int)sizeof name) _exit(94);
+    FILE *writes = fopen(name, "a");
+    if (!writes) _exit(95);
+    for (int i = 0; i < 2000; ++i) {
+        fputc('x', writes);
+        fflush(writes);
+        struct timespec delay = {0, 10000000};
+        nanosleep(&delay, NULL);
+    }
+    fclose(writes);
+    return NULL;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 2) return 90;
+    if (signal(SIGTERM, SIG_IGN) == SIG_ERR) return 96;
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, survivor, argv[1])) return 97;
+    pthread_exit(NULL);
+}
+"#;
 
 struct OwnedChild(Child);
 
@@ -44,22 +84,24 @@ fn stat_fields(pid: u32) -> Option<Vec<String>> {
 #[test]
 fn dead_main_thread_does_not_release_a_live_process_lease() {
     let directory = tempfile::tempdir().expect("native process fixture");
-    let factory =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/remote_process_threads.py");
-    let compiled = Command::new("python3")
-        .args([
-            "-I",
-            "-c",
-            "import runpy,sys; from pathlib import Path; runpy.run_path(sys.argv[1])['build_fixture'](Path(sys.argv[2]))",
-        ])
-        .arg(factory)
-        .arg(directory.path())
+    let source = directory.path().join("zombie_threads.c");
+    let binary = directory.path().join("zombie_threads");
+    std::fs::write(&source, ZOMBIE_THREADS_C).expect("write pthread fixture source");
+    let compiled = Command::new("cc")
+        .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread"])
+        .arg(&source)
+        .arg("-o")
+        .arg(&binary)
         .stdin(Stdio::null())
         .output()
-        .expect("compile existing pthread fixture (requires python3 and cc)");
-    assert!(compiled.status.success(), "{compiled:?}");
+        .expect("compile pthread fixture (requires cc)");
+    assert!(
+        compiled.status.success(),
+        "cc failed: {}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
     let mut child = OwnedChild(
-        Command::new(directory.path().join("zombie_threads"))
+        Command::new(&binary)
             .arg(directory.path())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
