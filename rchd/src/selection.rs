@@ -7601,10 +7601,9 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
                 worker
                     .record_toolchain_preflight("1.99.0".into(), true, None)
                     .await;
-                selector
-                    .record_success("pinned-runtime", &request.project)
-                    .await;
 
+                // A toolchain pin alone creates no project affinity. Exercise
+                // ordinary selection before recording the project's first win.
                 let selected = selector.select(&pool, &request).await;
                 assert_eq!(
                     selected.reason,
@@ -7612,6 +7611,18 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
                     "{runtime:?}: {warning}"
                 );
                 assert!(Arc::ptr_eq(&worker, selected.worker.as_ref().unwrap()));
+                drop(selected);
+                selector
+                    .record_success("pinned-runtime", &request.project)
+                    .await;
+                let pinned = selector.select(&pool, &request).await;
+                assert_eq!(
+                    pinned.reason,
+                    SelectionReason::AffinityPinned,
+                    "{runtime:?}: {warning}"
+                );
+                assert!(Arc::ptr_eq(&worker, pinned.worker.as_ref().unwrap()));
+                drop(pinned);
                 let diagnostics = selector
                     .build_selection_diagnostics(&pool, &request, &HashSet::new())
                     .await;
