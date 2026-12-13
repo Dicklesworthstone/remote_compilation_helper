@@ -91,7 +91,12 @@ if grep -Eq "SSH Key|Live status" "$JSON_OUT"; then
   exit 1
 fi
 
-jq -e '.success == true and .data.count == 1 and .data.workers[0].id == "builder-1"' "$JSON_OUT" >/dev/null
+command -v jq >/dev/null 2>&1 || { echo "jq is required by $0" >&2; exit 2; }
+jq -e '.success == true and .data.count == 1 and .data.workers[0].id == "builder-1"' "$JSON_OUT" >/dev/null || {
+  echo "verbose JSON contract check failed:" >&2
+  cat "$JSON_OUT" >&2
+  exit 1
+}
 
 echo "verbose flag checks passed"
 echo "artifacts: $CONFIG_HOME"

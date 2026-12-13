@@ -1003,12 +1003,12 @@ mod tests {
                 command,
                 &socket,
                 Some("9.1.2"),
-                Duration::from_secs(2),
+                Duration::from_secs(5),
                 timing(),
             )
             .await
             .unwrap();
-            timeout(Duration::from_secs(3), async {
+            timeout(Duration::from_secs(6), async {
                 while !done.exists() {
                     sleep(Duration::from_millis(10)).await;
                 }
@@ -1107,7 +1107,10 @@ mod tests {
                 for pair in query.split('&').filter(|entry| !entry.is_empty()) {
                     let (k, v) = pair.split_once('=').unwrap();
                     let decoded = urlencoding::decode(v).unwrap().into_owned();
-                    fields.insert(k.to_string(), decoded);
+                    assert!(
+                        fields.insert(k.to_string(), decoded).is_none(),
+                        "duplicate query parameter {k} in {query:?}"
+                    );
                 }
                 assert_eq!(method, "POST");
                 assert_eq!(

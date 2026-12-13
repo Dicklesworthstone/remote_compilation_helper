@@ -2481,8 +2481,7 @@ while [ "$#" -gt 0 ]; do
     fi
 done
 [ "$found" -eq 1 ] || exit 99
-IFS=' '
-raw_cmd="$*"
+raw_cmd=$(IFS=' '; printf '%s' "$*")
 orig="/var/tmp/rch-source-authority-locks/claims-v1"
 reg="$RCH_SOURCE_PROOF_REGISTRY"
 replace_literal() {
@@ -2506,7 +2505,7 @@ case "$cmd" in
     *"sh -s"*)
         tmp_in="$RCH_SOURCE_PROOF_ROOT/stdin.$$"
         replace_literal > "$tmp_in"
-        if grep -Fq "verify-source-content verify" "$tmp_in"; then
+        if LC_ALL=C grep -aFq -- "verify-source-content verify" "$tmp_in"; then
             verifying=1
         fi
         exec 0<"$tmp_in"

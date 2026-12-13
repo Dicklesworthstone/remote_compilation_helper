@@ -46,6 +46,8 @@ PROJECT_ROOT=$(git rev-parse --show-toplevel)
 PASS=0
 FAIL=0
 
+command -v jq >/dev/null 2>&1 || { echo "jq is required by $0" >&2; exit 2; }
+
 emit() {
     local phase="$1" event="$2" status="$3" detail="${4:-}"
     jq -cn \
@@ -69,12 +71,28 @@ if (
     set -euo pipefail
     pub_file="$PROJECT_ROOT/.github/rch-minisign.pub"
     verify_file="$PROJECT_ROOT/rch/src/update/verify.rs"
-    mapfile -t doc < "$pub_file"
+    # Portable bash 3.2+ line reading (macOS lacks mapfile).
+    doc=()
+    while IFS= read -r line || [ -n "$line" ]; do
+        doc+=("${line%$'\r'}")
+    done < "$pub_file"
     [ "${#doc[@]}" -eq 2 ] || { echo "published key must contain one comment and one key" >&2; exit 1; }
-    mapfile -t keys < <(tr '\r\n' '  ' < "$verify_file" | grep -oE 'const[[:space:]]+RELEASE_MINISIGN_PUBLIC_KEY[[:space:]]*:[[:space:]]*&str[[:space:]]*=[[:space:]]*"[A-Za-z0-9+/=]+"[[:space:]]*;' | sed -nE 's/.*"([A-Za-z0-9+\/=]+)".*/\1/p')
+    keys=()
+    while IFS= read -r key; do
+        [ -n "$key" ] && keys+=("$key")
+    done < <(tr '\r\n' '  ' < "$verify_file" | grep -oE 'const[[:space:]]+RELEASE_MINISIGN_PUBLIC_KEY[[:space:]]*:[[:space:]]*&str[[:space:]]*=[[:space:]]*"[A-Za-z0-9+/=]+"[[:space:]]*;' | sed -nE 's/.*"([A-Za-z0-9+\/=]+)".*/\1/p')
     [ "${#keys[@]}" -eq 1 ] || { echo "updater must pin one unambiguous release key" >&2; exit 1; }
-    pub_hex=$(printf '%s' "${doc[1]}" | base64 -d | od -An -tx1 -v | tr -d ' \n')
-    pin_hex=$(printf '%s' "${keys[0]}" | base64 -d | od -An -tx1 -v | tr -d ' \n')
+    # Strict base64 validation (matching Python base64.b64decode(..., validate=True)).
+    b64_re='^[A-Za-z0-9+/]+={0,2}$'
+    [[ "${doc[1]}" =~ $b64_re ]] && [ $(( ${#doc[1]} % 4 )) -eq 0 ] || { echo "published key is not valid strict base64" >&2; exit 1; }
+    [[ "${keys[0]}" =~ $b64_re ]] && [ $(( ${#keys[0]} % 4 )) -eq 0 ] || { echo "pinned key is not valid strict base64" >&2; exit 1; }
+    if printf 'QQ==' | base64 -d >/dev/null 2>&1; then
+        b64_flag="-d"
+    else
+        b64_flag="-D"
+    fi
+    pub_hex=$(printf '%s' "${doc[1]}" | base64 "$b64_flag" | od -An -tx1 -v | tr -d '[:space:]')
+    pin_hex=$(printf '%s' "${keys[0]}" | base64 "$b64_flag" | od -An -tx1 -v | tr -d '[:space:]')
     # 42 bytes = 84 hex chars; prefix "Ed" = 4564
     [ "${#pub_hex}" -eq 84 ] && [ "${pub_hex#4564}" != "$pub_hex" ] || { echo "invalid minisign public key" >&2; exit 1; }
     [ "$pub_hex" = "$pin_hex" ] || { echo "published minisign key differs from updater trust root" >&2; exit 1; }

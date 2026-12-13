@@ -6583,8 +6583,7 @@ while [ "$#" -gt 0 ]; do
     fi
 done
 [ "$found" -eq 1 ] || exit 99
-IFS=' '
-raw_cmd="$*"
+raw_cmd=$(IFS=' '; printf '%s' "$*")
 orig="/var/tmp/rch-source-authority-locks/claims-v1"
 reg="$RCH_CUSTOM_TARGET_REGISTRY"
 replace_literal() {
@@ -6607,7 +6606,7 @@ esac
 if [ "$cmd" = "sh -s" ]; then
     tmp_in="$(dirname "$RCH_CUSTOM_TARGET_REGISTRY")/stdin.$$"
     replace_literal > "$tmp_in"
-    if grep -Fq "$RCH_CUSTOM_TARGET_IDENTITY" "$tmp_in"; then
+    if LC_ALL=C grep -aFq -- "$RCH_CUSTOM_TARGET_IDENTITY" "$tmp_in"; then
         id_found=1
     fi
     exec 0<"$tmp_in"
@@ -7942,8 +7941,7 @@ while [ "$#" -gt 0 ]; do
     fi
 done
 [ "$found" -eq 1 ] || exit 99
-IFS=' '
-raw_cmd="$*"
+raw_cmd=$(IFS=' '; printf '%s' "$*")
 cmd=$(printf '%s\n' "$raw_cmd" | RCH_OLD="/var/tmp/rch-source-authority-locks/claims-v1" RCH_NEW="$RCH_UPLOAD_FIXTURE/registry" awk '
     BEGIN { old = ENVIRON["RCH_OLD"]; new = ENVIRON["RCH_NEW"]; olen = length(old) }
     {
@@ -7963,7 +7961,7 @@ last=""
 for arg in "$@"; do
     last="$arg"
 done
-norm=$(printf '%s' "$last" | sed 's://*:/:g; s:/$::')
+norm=$(printf '%s' "$last" | LC_ALL=C sed 's://*:/:g; s:/$::')
 tab=$(printf '\t')
 found=0
 while IFS="$tab" read -r r_root r_dir r_label r_fail; do
@@ -7989,15 +7987,23 @@ record() {
     fi
 }
 
+recorded_exit=0
+finish() {
+    if [ "$recorded_exit" -eq 0 ]; then
+        recorded_exit=1
+        record exit
+        : > "$r_dir/$r_label.exited"
+    fi
+}
+
 record enter
+trap finish EXIT
 : > "$r_dir/$r_label.entered"
 status=99
 i=0
 while [ ! -e "$r_dir/$r_label.release" ]; do
     if [ "$i" -ge 1500 ]; then
         printf 'fixture did not release receiver %s\n' "$r_label" >&2
-        record exit
-        : > "$r_dir/$r_label.exited"
         exit 97
     fi
     sleep 0.01
@@ -8010,8 +8016,6 @@ else
     status=0
     "$RCH_UPLOAD_REAL_RSYNC" "$@" || status=$?
 fi
-record exit
-: > "$r_dir/$r_label.exited"
 exit "$status"
 "#;
 }

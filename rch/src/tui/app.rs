@@ -940,6 +940,13 @@ struct ActiveLogStream {
     started_at: Instant,
 }
 
+#[cfg(unix)]
+impl Drop for ActiveLogStream {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
 /// Main application loop.
 #[cfg(unix)]
 async fn run_app(backend: &mut TtyBackend, state: &mut TuiState, config: &TuiConfig) -> Result<()> {

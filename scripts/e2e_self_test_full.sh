@@ -43,6 +43,8 @@ PASS=0
 FAIL=0
 SKIPPED=0
 
+command -v jq >/dev/null 2>&1 || { echo "jq is required by $0" >&2; exit 2; }
+
 emit() {
     local phase="$1" event="$2" status="$3" detail="${4:-}"
     jq -cn \

@@ -26,6 +26,7 @@ SAMPLES=${2:-3}
 mkdir -p "$OUT"
 
 log() { printf '%s\n' "$*" >&2; }
+command -v jq >/dev/null 2>&1 || { log "jq is required by $0"; exit 2; }
 
 # ---------------------------------------------------------------- host facts
 {

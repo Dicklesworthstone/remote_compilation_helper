@@ -16,6 +16,7 @@ set -euo pipefail
 OUT=${1:-zbtgb-proof}
 mkdir -p "$OUT"
 log() { printf '%s\n' "$*" >&2; }
+command -v jq >/dev/null 2>&1 || { log "jq is required by $0"; exit 2; }
 
 cargo build -q -p rch --bin rch
 RCH=$(cargo metadata --no-deps --format-version 1 | jq -r '.target_directory')/debug/rch
@@ -44,7 +45,11 @@ jq -e '
   and .data.is_compilation == false
   and .data.base_recommendation == "local"
   and ((.data.job_mode // false) == false)
-' "$OUT/compile-view.json" >/dev/null
+' "$OUT/compile-view.json" >/dev/null || {
+  log "FAIL: compile-view contract violated:"
+  cat "$OUT/compile-view.json" >&2
+  exit 4
+}
 printf 'non-job view: recommendation=%s\n' "$(jq -r '.data.base_recommendation' "$OUT/compile-view.json")"
 
 jq -e '
@@ -52,13 +57,21 @@ jq -e '
   and .data.job_mode == true
   and .data.base_recommendation == "offload"
   and .data.is_compilation == false
-' "$OUT/job-view.json" >/dev/null
+' "$OUT/job-view.json" >/dev/null || {
+  log "FAIL: job-view contract violated:"
+  cat "$OUT/job-view.json" >&2
+  exit 4
+}
 printf 'job view: recommendation=%s (classifier bypassed)\n' "$(jq -r '.data.base_recommendation' "$OUT/job-view.json")"
 
 jq -e '
   .success == true
   and .data.required.needs_tools == ["clang", "ld.lld"]
-' "$OUT/job-tools.json" >/dev/null
+' "$OUT/job-tools.json" >/dev/null || {
+  log "FAIL: job-tools contract violated:"
+  cat "$OUT/job-tools.json" >&2
+  exit 4
+}
 printf 'required tools reached the preflight: %s\n' "$(jq -c '.data.required.needs_tools' "$OUT/job-tools.json")"
 
 jq -e '
@@ -66,7 +79,11 @@ jq -e '
   and .data.is_compilation == true
   and .data.family == "cargo_test"
   and .data.base_recommendation == "offload"
-' "$OUT/job-compile.json" >/dev/null
+' "$OUT/job-compile.json" >/dev/null || {
+  log "FAIL: job-compile contract violated:"
+  cat "$OUT/job-compile.json" >&2
+  exit 4
+}
 echo "a compilation passed to --job keeps its family visible"
 
 log "PASS: rch admit --job is wired to the job-mode preflight"

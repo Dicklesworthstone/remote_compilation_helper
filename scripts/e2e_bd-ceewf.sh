@@ -22,6 +22,7 @@ set -euo pipefail
 OUT=${1:-ceewf-proof}
 mkdir -p "$OUT"
 log() { printf '%s\n' "$*" >&2; }
+command -v jq >/dev/null 2>&1 || { log "jq is required by $0"; exit 2; }
 
 cargo build -q -p rch-wkr --bin rch-wkr
 WKR=$(cargo metadata --no-deps --format-version 1 | jq -r '.target_directory')/debug/rch-wkr
@@ -33,8 +34,12 @@ log "worker binary: $WKR"
 jq -e '
   (has("tools_present") | not)
   and (has("tools_absent") | not)
-  and ((.rustc_version // "") | length > 0)
-' "$OUT/caps-bare.json" >/dev/null
+  and ((.rustc_version | type == "string") and (.rustc_version | length > 0))
+' "$OUT/caps-bare.json" >/dev/null || {
+  log "FAIL: bare capabilities contract violated:"
+  cat "$OUT/caps-bare.json" >&2
+  exit 4
+}
 echo "bare capabilities unchanged (no tool facts, ordinary facts intact)"
 
 # ---- 2. declarations: exit status decides ---------------------------------
@@ -48,8 +53,12 @@ echo "bare capabilities unchanged (no tool facts, ordinary facts intact)"
 jq -e '
   ((.tools_present // []) == ["present"])
   and ((.tools_absent // []) == ["failing", "missing"])
-  and ((.rustc_version // "") | length > 0)
-' "$OUT/caps-tools.json" >/dev/null
+  and ((.rustc_version | type == "string") and (.rustc_version | length > 0))
+' "$OUT/caps-tools.json" >/dev/null || {
+  log "FAIL: declared tool probes contract violated:"
+  cat "$OUT/caps-tools.json" >&2
+  exit 4
+}
 printf 'verified=%s failed=%s\n' \
   "$(jq -c '.tools_present // []' "$OUT/caps-tools.json")" \
   "$(jq -c '.tools_absent // []' "$OUT/caps-tools.json")"
@@ -58,9 +67,13 @@ printf 'verified=%s failed=%s\n' \
 "$WKR" capabilities --tool-probe '[{"name":"bad name","command":["true"]}]' \
   >"$OUT/caps-bad.json" 2>"$OUT/caps-bad.stderr"
 jq -e '
-  ((.tools_present // []) | length == 0)
-  and (((.probe_warnings // []) | map(select(contains("ignored tool declaration"))) | length) > 0)
-' "$OUT/caps-bad.json" >/dev/null
+  (.tools_present == null or .tools_present == [])
+  and (((.probe_warnings // []) | map(select(type == "string" and contains("ignored tool declaration"))) | length) > 0)
+' "$OUT/caps-bad.json" >/dev/null || {
+  log "FAIL: malformed declaration contract violated:"
+  cat "$OUT/caps-bad.json" >&2
+  exit 4
+}
 printf 'malformed declaration warned: %s\n' \
   "$(jq -c '[(.probe_warnings // [])[] | select(contains("ignored"))]' "$OUT/caps-bad.json")"
 
