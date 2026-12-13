@@ -512,6 +512,17 @@ impl PrepareFixture {
             ("RCH_PREPARE_EXPECT_MANAGER".into(), opts.manager.into()),
             ("RCH_PREPARE_EXPECT_PLAN".into(), opts.plan.into()),
             ("RCH_PREPARE_TEST_NEW_LOCK".into(), opts.new_lock.into()),
+            // A private disk and CPU ledger (honoured by debug builds). The
+            // UID-wide one holds a shared worker's real build reservations;
+            // on hz3 they refused this fixture's 8 MiB execute at admission
+            // with 47.5 GB free.
+            (
+                rch_common::testing::injection::RCH_DISK_SUPERVISOR_INJECT_REGISTRY.into(),
+                self.root
+                    .join("disk-registry")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
         ]);
         for (k, v) in opts.extra_env {
             env.insert(k.to_owned(), v);
