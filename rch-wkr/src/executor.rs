@@ -933,16 +933,23 @@ mod tests {
 
     /// The budget also covers `CARGO_TARGET_DIR`. Inherited from an outer
     /// `cargo test`, that is the directory every other test is writing to, so
-    /// their output would be charged here. Returns whether the caller may run:
-    /// if the variable is set, runs `test` in a child without it instead.
+    /// their output would be charged here. Admission also charges every live
+    /// reservation in the UID-wide ledger, and on a shared worker those are
+    /// real builds' reservations: on ovh-a they refused admission with 67 GB
+    /// free. Returns whether the caller may run: unless this process already
+    /// runs without the variable and with its own ledger, runs `test` in a
+    /// child that does instead.
     #[cfg(target_os = "linux")]
     fn owns_every_budgeted_directory(test: &str) -> bool {
-        if std::env::var_os("CARGO_TARGET_DIR").is_none() {
+        use rch_common::testing::injection::RCH_DISK_SUPERVISOR_INJECT_REGISTRY as REGISTRY;
+        if std::env::var_os("CARGO_TARGET_DIR").is_none() && std::env::var_os(REGISTRY).is_some() {
             return true;
         }
+        let ledger = tempfile::tempdir().unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", test])
             .env_remove("CARGO_TARGET_DIR")
+            .env(REGISTRY, ledger.path().join("registry"))
             .output()
             .unwrap();
         let report = String::from_utf8_lossy(&output.stdout);
