@@ -144,16 +144,50 @@ rch workers probe --all
 
 ### After RCH Upgrade
 
+Compare `rch --version` and `rchd --version` with the process answering on
+the configured socket. This also distinguishes a stale daemon from a shell
+that found a different installation.
+
+```bash
+rch status --json | jq -e 'select(.success) | .data.daemon |
+  {version: .daemon.version, pid: .daemon.pid, admission_closed: .admission.admission_closed}'
+```
+
+If the client reports a legacy admission protocol, keep the matching
+client available. A 2.1.34 daemon lacks the incarnation identifier that a
+current client uses to ensure a maintenance request reaches the same
+process. A missing admission field in status leaves the answer unknown.
+
+For a user-managed local dispatcher, `install.sh --easy-mode` installs
+the incoming `rchd` first. The installed client runs
+`rch daemon restart --drain --drain-timeout 300` while it still speaks
+the running daemon's protocol. During the drain, a new selection can
+return `restart_admission_barrier_active`. Existing builds can finish.
+If the drain fails, the installer keeps the existing client and stops.
+Check `rch queue`, let outstanding work finish, and retry the installer.
+If the matching client is already gone, recover it from the signed
+release for the running version before retrying this sequence.
+
+The installer runs the drain command again with the incoming client.
+Confirm the serving version and check `rch daemon admission status --json`
+for `data.admission_closed == false`. A running daemon can still have
+admission closed. System-level services use their own maintenance procedure.
+
+For a current client and daemon that share the maintenance protocol,
+check the serving version after the update. If a restart is still needed,
+let the active work drain.
+
 ```bash
 # Update RCH
 rch update
 
-# Restart daemon with new binary
-rch daemon restart
+# If the running daemon still needs a restart
+rch daemon restart --drain --drain-timeout 300
 
 # Verify version
 rch --version
-rch daemon status
+rch status --json | jq -e 'select(.success) | .data.daemon.daemon.version'
+rch daemon admission status --json
 ```
 
 ### Memory Issues
