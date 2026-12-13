@@ -271,6 +271,51 @@ fn worker_inventory_distinguishes_invalid_selection_from_valid_survey() {
 }
 
 #[cfg(target_os = "linux")]
+fn assert_delivery_failure(home: &std::path::Path, format: &str, args: &[&str]) {
+    let full = std::fs::File::options()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let output = inventory_command(home, format, args)
+        .stdout(full)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{args:?} {output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let failure = "structured output could not be delivered";
+    assert_eq!(stderr.matches(failure).count(), 1, "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn raw_discovery_preserves_json_and_reports_delivery_failure() {
+    let home = tempfile::tempdir().unwrap().keep();
+    for (args, field) in [
+        (&["--help-json"][..], "subcommands"),
+        (&["doctor", "--help-json"][..], "arguments"),
+        (&["--capabilities"][..], "exit_codes"),
+        (&["--schema", "workers", "list"][..], "$schema"),
+    ] {
+        let [json, toon] = ["json", "toon"].map(|format| {
+            let output = inventory_command(&home, format, args).output().unwrap();
+            assert!(output.status.success(), "{args:?} {output:?}");
+            let raw: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert!(raw.get(field).is_some(), "{args:?} missing {field}");
+            assert!(raw.get("success").is_none());
+            assert_eq!(output.stdout.last(), Some(&b'\n'));
+            #[cfg(target_os = "linux")]
+            assert_delivery_failure(&home, format, args);
+            output.stdout
+        });
+        assert!(
+            json == toon,
+            "{args:?} changed raw JSON under --format toon"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn inventory_delivery_failure_reaches_process_status() {
     let home = tempfile::tempdir().unwrap().keep();
@@ -288,19 +333,7 @@ fn inventory_delivery_failure_reaches_process_status() {
             assert_eq!(response["command"], args[..2].join(" "));
             assert_eq!(response["success"], true);
 
-            let full = std::fs::File::options()
-                .write(true)
-                .open("/dev/full")
-                .unwrap();
-            let output = inventory_command(&home, format, args)
-                .stdout(full)
-                .output()
-                .unwrap();
-            assert_eq!(output.status.code(), Some(1), "{args:?} {output:?}");
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let failure = "structured output could not be delivered";
-            assert_eq!(stderr.matches(failure).count(), 1, "{stderr}");
-            assert!(!stderr.contains("panicked"), "{stderr}");
+            assert_delivery_failure(&home, format, args);
         }
     }
 }

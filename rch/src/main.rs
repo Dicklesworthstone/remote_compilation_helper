@@ -3062,10 +3062,18 @@ fn handle_schema_command(action: SchemaAction, ctx: &OutputContext) -> Result<()
     }
 }
 
-/// Handle --schema flag: output JSON Schema for the specified command's JSON output format.
-fn handle_schema_request(command: &Option<Commands>) -> Result<()> {
-    println!("{}", schema_json_for_command(command)?);
+/// These discovery flags always emit a raw JSON document. Two of them run
+/// before CLI initialization, so there's no shared output context yet.
+fn write_discovery_json(json: &str) -> Result<()> {
+    ui::OutputWriter::stdout()
+        .write_line_checked(json)
+        .map_err(ui::context::OutputError::Delivery)?;
     Ok(())
+}
+
+/// Handle --schema for the requested command's JSON output format.
+fn handle_schema_request(command: &Option<Commands>) -> Result<()> {
+    write_discovery_json(&schema_json_for_command(command)?)
 }
 
 fn schema_json_for_command(command: &Option<Commands>) -> Result<String> {
@@ -3332,9 +3340,7 @@ fn handle_help_json_early(subcommand_path: &[String]) -> Result<()> {
         build_help_json(current_cmd)
     };
 
-    let json = serde_json::to_string_pretty(&output)?;
-    println!("{json}");
-    Ok(())
+    write_discovery_json(&serde_json::to_string_pretty(&output)?)
 }
 
 fn build_help_json(cmd: &clap::Command) -> HelpJsonOutput {
@@ -3686,9 +3692,7 @@ fn build_capabilities_output() -> CapabilitiesOutput {
 fn handle_capabilities() -> Result<()> {
     let output = build_capabilities_output();
 
-    let json = serde_json::to_string_pretty(&output)?;
-    println!("{json}");
-    Ok(())
+    write_discovery_json(&serde_json::to_string_pretty(&output)?)
 }
 
 fn handle_capabilities_command(ctx: &OutputContext) -> Result<()> {
