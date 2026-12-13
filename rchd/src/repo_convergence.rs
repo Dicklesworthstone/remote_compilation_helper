@@ -1,30 +1,36 @@
-//! Daemon-side RepoConvergence state tracker (currently unwired in production).
+//! Daemon-side RepoConvergence state tracker (`bd-vvmd.3.2`).
 //!
-//! # Production Status (`bd-vkjgg`)
+//! Tracks per-worker repository convergence from authenticated per-build
+//! observations (`POST /repo-convergence/observe`), keyed by `(worker,
+//! namespace, closure_key)` with order-independent closure version digests.
 //!
-//! Actual repository synchronization runs on demand per build inside `rch`
-//! (`rch/src/hook/repo_updater.rs` + `rch/src/transfer.rs`). No daemon-side
-//! `repo_updater` adapter currently populates `RepoConvergenceService`
-//! (`update_required_repos`, `record_convergence_attempt`, `mark_converging`
-//! have zero production callers), and `WorkerSelector::set_repo_convergence` is
-//! not called in `rchd/src/main.rs`.
+//! - Derives each worker's required repo convex hull from actual admitted
+//!   project closures without colliding identical package names across projects.
+//! - Rejects stale/reordered replies and cross-incarnation (pre-restart)
+//!   reports.
+//! - Lazily expires observations past `staleness_threshold_secs` on read/write
+//!   without spawning a background timer over an empty map, and never promotes
+//!   an unknown or expired worker to `Ready`.
+//! - Invalidates worker/namespace observations on drift, ownership/topology
+//!   changes, worker faults, or operator repair.
 //!
-//! This module remains in place so the `/repo-convergence/{status,dry-run,repair}`
-//! API endpoints keep a stable wire schema for `rch status` / `rch doctor` /
-//! `rch sync --force`, while the hollow background `ConvergenceLoop` is gated
-//! to `#[cfg(test)]` rather than polling an empty map every 30s in production.
+//! Actual repository synchronization remains on demand per build inside `rch`
+//! (`rch/src/hook/repo_updater.rs` + `rch/src/hook/transfer_orchestration.rs`).
+//! The hollow background `ConvergenceLoop` remains gated to `#[cfg(test)]`.
 
 use rch_common::WorkerId;
 use rch_common::remediation_config::ReconciliationConfig;
+use rch_common::repo_updater_contract::{
+    RepoConvergenceObservationRequest, normalize_convergence_repo_path,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 #[cfg(test)]
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
-use tracing::info;
-#[cfg(test)]
-use tracing::warn;
+use tracing::{info, warn};
+use uuid::Uuid;
 
 use crate::events::EventBus;
 
@@ -232,6 +238,95 @@ impl std::fmt::Display for ConvergenceError {
     }
 }
 
+// ── Keyed Closure Observations (bd-vvmd.3.2) ───────────────────────────────
+
+/// Unique per-worker observation slot keyed by source namespace and canonical
+/// primary project root (`closure_key`). Distinct namespaces and distinct
+/// projects sharing a package directory name stay isolated.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ClosureObservationKey {
+    pub namespace: String,
+    pub closure_key: String,
+}
+
+/// Authenticated per-closure observation recorded from a real build on a worker.
+#[derive(Debug, Clone)]
+pub struct ClosureObservation {
+    pub namespace: String,
+    pub closure_key: String,
+    pub closure_version: String,
+    pub required_repos: BTreeSet<String>,
+    pub observed_repos: BTreeSet<String>,
+    pub missing_repos: BTreeSet<String>,
+    pub build_id: u64,
+    pub report_seq: u64,
+    pub observed_at_unix_ms: i64,
+    pub observed_at: Instant,
+}
+
+impl ClosureObservation {
+    fn freshness_tuple(&self) -> (i64, u64, u64) {
+        (self.observed_at_unix_ms, self.build_id, self.report_seq)
+    }
+}
+
+/// Result returned when ingesting an authenticated build convergence observation.
+#[derive(Debug, Clone)]
+pub struct ObservationRecordResult {
+    pub accepted: bool,
+    pub drift_state: ConvergenceDriftState,
+    pub reason: String,
+    pub outcome: Option<ConvergenceOutcome>,
+}
+
+fn current_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or_default()
+}
+
+fn compute_worker_hull_from_observations(
+    closures: &HashMap<ClosureObservationKey, ClosureObservation>,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    // Map each required canonical repo path to its freshest observation:
+    // (freshness_tuple, is_missing). Ties are broken conservatively (missing wins).
+    let mut per_repo: HashMap<String, ((i64, u64, u64), bool)> = HashMap::new();
+    for obs in closures.values() {
+        let freshness = obs.freshness_tuple();
+        for repo in &obs.required_repos {
+            let is_missing = obs.missing_repos.contains(repo) || !obs.observed_repos.contains(repo);
+            per_repo
+                .entry(repo.clone())
+                .and_modify(|(prev_freshness, prev_missing)| {
+                    if freshness > *prev_freshness {
+                        *prev_freshness = freshness;
+                        *prev_missing = is_missing;
+                    } else if freshness == *prev_freshness {
+                        *prev_missing |= is_missing;
+                    }
+                })
+                .or_insert((freshness, is_missing));
+        }
+    }
+
+    let mut required: Vec<String> = per_repo.keys().cloned().collect();
+    required.sort();
+    let mut synced = Vec::new();
+    let mut missing = Vec::new();
+    for repo in &required {
+        if per_repo
+            .get(repo)
+            .is_some_and(|(_, is_missing)| *is_missing)
+        {
+            missing.push(repo.clone());
+        } else {
+            synced.push(repo.clone());
+        }
+    }
+    (required, synced, missing)
+}
+
 // ── Service ────────────────────────────────────────────────────────────────
 
 /// Core daemon service for tracking and driving repo convergence.
@@ -239,13 +334,21 @@ impl std::fmt::Display for ConvergenceError {
 /// Maintains per-worker convergence state with deterministic transitions,
 /// computes required repo hulls from active builds, and emits structured
 /// events for observability.
+///
+/// Lock acquisition order (strictly preserved across every method to avoid
+/// deadlock): `state` -> `observations` -> `transitions` -> `outcomes`.
 pub struct RepoConvergenceService {
     events: EventBus,
     /// Reconciliation windows/bounds sourced from the central remediation config
     /// (`remediation.reconciliation`, bd-28xs5). `Copy`, so methods snapshot it.
     reconciliation: ReconciliationConfig,
+    /// Incarnation identifier of the daemon owning this service. Reports from a
+    /// previous daemon incarnation are rejected after restart.
+    daemon_incarnation: String,
     /// Per-worker convergence tracking.
     state: RwLock<HashMap<String, WorkerConvergenceState>>,
+    /// Per-worker keyed closure observations from authenticated builds.
+    observations: RwLock<HashMap<String, HashMap<ClosureObservationKey, ClosureObservation>>>,
     /// Global convergence outcome log (bounded).
     outcomes: RwLock<VecDeque<ConvergenceOutcome>>,
     /// Per-worker transition history (bounded per worker).
@@ -262,13 +365,35 @@ impl RepoConvergenceService {
     /// Create a service whose reconciliation windows/bounds come from the central
     /// remediation config (`remediation.reconciliation`, bd-28xs5).
     pub fn with_reconciliation(events: EventBus, reconciliation: ReconciliationConfig) -> Self {
+        Self::with_reconciliation_and_incarnation(
+            events,
+            reconciliation,
+            Uuid::new_v4().to_string(),
+        )
+    }
+
+    /// Create a service bound to an explicit daemon incarnation so reports from
+    /// prior incarnations are rejected after restart.
+    pub fn with_reconciliation_and_incarnation(
+        events: EventBus,
+        reconciliation: ReconciliationConfig,
+        daemon_incarnation: impl Into<String>,
+    ) -> Self {
         Self {
             events,
             reconciliation,
+            daemon_incarnation: daemon_incarnation.into(),
             state: RwLock::new(HashMap::new()),
+            observations: RwLock::new(HashMap::new()),
             outcomes: RwLock::new(VecDeque::new()),
             transitions: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Return the daemon incarnation bound to this service.
+    #[must_use]
+    pub fn daemon_incarnation(&self) -> &str {
+        &self.daemon_incarnation
     }
 
     // ── Hull Computation ───────────────────────────────────────────────
@@ -298,8 +423,10 @@ impl RepoConvergenceService {
 
     // ── State Queries ──────────────────────────────────────────────────
 
-    /// Get the current drift state for a worker.
+    /// Get the current drift state for a worker (lazily expiring stale closure
+    /// observations without spawning a background timer).
     pub async fn get_drift_state(&self, worker_id: &WorkerId) -> ConvergenceDriftState {
+        self.expire_stale_for_worker(worker_id.as_str()).await;
         let state = self.state.read().await;
         state
             .get(worker_id.as_str())
@@ -307,16 +434,41 @@ impl RepoConvergenceService {
             .unwrap_or(ConvergenceDriftState::Stale)
     }
 
-    /// Get full convergence state for a worker.
+    /// Get full convergence state for a worker (lazily expiring stale closure
+    /// observations).
     pub async fn get_worker_state(&self, worker_id: &WorkerId) -> Option<WorkerConvergenceState> {
+        self.expire_stale_for_worker(worker_id.as_str()).await;
         let state = self.state.read().await;
         state.get(worker_id.as_str()).cloned()
     }
 
-    /// Get convergence state for all tracked workers.
+    /// Get convergence state for all tracked workers (lazily expiring stale
+    /// closure observations across tracked workers).
     pub async fn get_all_worker_states(&self) -> Vec<WorkerConvergenceState> {
+        self.expire_stale_observations().await;
         let state = self.state.read().await;
-        state.values().cloned().collect()
+        let mut states: Vec<WorkerConvergenceState> = state.values().cloned().collect();
+        states.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
+        states
+    }
+
+    /// Get all fresh (non-expired) keyed closure observations for a worker.
+    pub async fn get_worker_closure_observations(
+        &self,
+        worker_id: &WorkerId,
+    ) -> Vec<ClosureObservation> {
+        self.expire_stale_for_worker(worker_id.as_str()).await;
+        let observations = self.observations.read().await;
+        let mut list: Vec<ClosureObservation> = observations
+            .get(worker_id.as_str())
+            .map(|map| map.values().cloned().collect())
+            .unwrap_or_default();
+        list.sort_by(|a, b| {
+            a.namespace
+                .cmp(&b.namespace)
+                .then_with(|| a.closure_key.cmp(&b.closure_key))
+        });
+        list
     }
 
     /// Get recent convergence outcomes (most recent first).
@@ -371,8 +523,11 @@ impl RepoConvergenceService {
             .unwrap_or_default();
         entry.last_status_check_unix_ms = now_ms;
 
-        // Determine new drift state.
-        let new_state = if entry.missing_repos.is_empty() {
+        // Determine new drift state. Unknown (no required repos) can never
+        // become Ready.
+        let new_state = if entry.required_repos.is_empty() {
+            ConvergenceDriftState::Stale
+        } else if entry.missing_repos.is_empty() {
             ConvergenceDriftState::Ready
         } else {
             ConvergenceDriftState::Drifting
@@ -383,10 +538,10 @@ impl RepoConvergenceService {
             && entry.can_transition(reconciliation.state_hysteresis_ms)
         {
             let old_state = entry.current_state;
-            let reason = if new_state == ConvergenceDriftState::Ready {
-                "all_repos_present".to_string()
-            } else {
-                format!("missing_{}_repos", entry.missing_repos.len())
+            let reason = match new_state {
+                ConvergenceDriftState::Ready => "all_repos_present".to_string(),
+                ConvergenceDriftState::Stale => "no_required_repos".to_string(),
+                _ => format!("missing_{}_repos", entry.missing_repos.len()),
             };
             {
                 let mut trans_guard = self.transitions.write().await;
@@ -546,14 +701,520 @@ impl RepoConvergenceService {
         }
     }
 
-    /// Check and mark workers as Stale if their last status check is too old.
-    #[cfg(test)]
-    pub async fn check_staleness(&self) {
+    /// Ingest an authenticated per-build convergence observation keyed by
+    /// `(worker_id, namespace, closure_key)` with order-independent
+    /// `closure_version`.
+    ///
+    /// - Rejects cross-incarnation reports (e.g. from before daemon restart).
+    /// - Ignores stale/reordered observations for the same `(namespace, closure_key)`.
+    /// - Preserves disjoint closures and namespaces on the same worker and
+    ///   projects their fresh convex hull into `WorkerConvergenceState`.
+    /// - Never promotes unknown/empty observations to `Ready`.
+    pub async fn record_build_observation(
+        &self,
+        obs: &RepoConvergenceObservationRequest,
+    ) -> Result<ObservationRecordResult, String> {
+        obs.validate()?;
+        if let Some(incarnation) = obs.daemon_incarnation.as_deref()
+            && incarnation != self.daemon_incarnation
+        {
+            let current = self.get_drift_state(&WorkerId::new(&obs.worker_id)).await;
+            return Ok(ObservationRecordResult {
+                accepted: false,
+                drift_state: current,
+                reason: "daemon_incarnation_mismatch".to_string(),
+                outcome: None,
+            });
+        }
+
+        let namespace = obs.namespace.trim().to_string();
+        let closure_key = normalize_convergence_repo_path(&obs.closure_key);
+        if closure_key.is_empty() {
+            return Err("normalized closure_key cannot be empty".to_string());
+        }
+
+        let required_set: BTreeSet<String> = obs
+            .required_repos
+            .iter()
+            .map(|r| normalize_convergence_repo_path(r))
+            .filter(|r| !r.is_empty())
+            .collect();
+        if required_set.is_empty() {
+            return Err("normalized required_repos cannot be empty".to_string());
+        }
+
+        let explicit_missing: BTreeSet<String> = obs
+            .missing_repos
+            .iter()
+            .map(|r| normalize_convergence_repo_path(r))
+            .filter(|r| required_set.contains(r))
+            .collect();
+        let observed_set: BTreeSet<String> = obs
+            .observed_repos
+            .iter()
+            .map(|r| normalize_convergence_repo_path(r))
+            .filter(|r| required_set.contains(r) && !explicit_missing.contains(r))
+            .collect();
+        let mut missing_set: BTreeSet<String> =
+            required_set.difference(&observed_set).cloned().collect();
+        missing_set.extend(explicit_missing);
+
+        let key = ClosureObservationKey {
+            namespace: namespace.clone(),
+            closure_key: closure_key.clone(),
+        };
+        let incoming_freshness = (obs.observed_at_unix_ms, obs.build_id, obs.report_seq);
+
         let reconciliation = self.reconciliation;
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or_default();
+        let now_ms = current_unix_ms();
+        let now_inst = Instant::now();
+        let threshold_ms = reconciliation.staleness_threshold_secs.saturating_mul(1000) as i64;
+        if now_ms.saturating_sub(obs.observed_at_unix_ms) > threshold_ms {
+            let current = self.get_drift_state(&WorkerId::new(&obs.worker_id)).await;
+            return Ok(ObservationRecordResult {
+                accepted: false,
+                drift_state: current,
+                reason: "observation_already_expired".to_string(),
+                outcome: None,
+            });
+        }
+
+        let mut state_guard = self.state.write().await;
+        let mut obs_guard = self.observations.write().await;
+        let mut trans_guard = self.transitions.write().await;
+
+        // First lazily drop any expired observations for this worker so stale
+        // data never leaks into the convex hull.
+        self.expire_stale_worker_locked(
+            &obs.worker_id,
+            now_ms,
+            now_inst,
+            &mut state_guard,
+            &mut obs_guard,
+            &mut trans_guard,
+        );
+
+        let worker_obs = obs_guard.entry(obs.worker_id.clone()).or_default();
+
+        // Guard against reordered/stale replies for the same (namespace, closure_key).
+        if let Some(existing) = worker_obs.get(&key) {
+            let is_stale_reorder = if existing.build_id == obs.build_id {
+                obs.report_seq < existing.report_seq
+            } else {
+                incoming_freshness < existing.freshness_tuple()
+            };
+            if is_stale_reorder {
+                let current_state = state_guard
+                    .get(&obs.worker_id)
+                    .map(|s| s.current_state)
+                    .unwrap_or(ConvergenceDriftState::Stale);
+                return Ok(ObservationRecordResult {
+                    accepted: false,
+                    drift_state: current_state,
+                    reason: "stale_reordered_observation".to_string(),
+                    outcome: None,
+                });
+            }
+        }
+
+        let record = ClosureObservation {
+            namespace,
+            closure_key,
+            closure_version: obs.closure_version.trim().to_string(),
+            required_repos: required_set,
+            observed_repos: observed_set,
+            missing_repos: missing_set,
+            build_id: obs.build_id,
+            report_seq: obs.report_seq,
+            observed_at_unix_ms: obs.observed_at_unix_ms,
+            observed_at: now_inst,
+        };
+        worker_obs.insert(key, record);
+
+        let (hull_required, hull_synced, hull_missing) =
+            compute_worker_hull_from_observations(worker_obs);
+
+        let entry = state_guard
+            .entry(obs.worker_id.clone())
+            .or_insert_with(|| WorkerConvergenceState::new(&obs.worker_id, &reconciliation));
+        let drift_state_before = entry.current_state;
+
+        entry.required_repos = hull_required;
+        entry.synced_repos = hull_synced;
+        entry.missing_repos = hull_missing;
+        entry.last_status_check_unix_ms = now_ms.max(obs.observed_at_unix_ms);
+        entry.last_convergence_attempt_unix_ms = now_ms.max(obs.observed_at_unix_ms);
+
+        let has_failure = obs.failure.is_some() || obs.failed_count > 0;
+        if has_failure {
+            entry.convergence_attempts += 1;
+            entry.attempt_budget_remaining = entry.attempt_budget_remaining.saturating_sub(1);
+            entry.time_budget_remaining_ms = entry
+                .time_budget_remaining_ms
+                .saturating_sub(obs.duration_ms);
+        }
+
+        let (new_state, reason_code) = if entry.required_repos.is_empty() {
+            (
+                ConvergenceDriftState::Stale,
+                "no_required_repos".to_string(),
+            )
+        } else if obs.failure.is_some() {
+            if entry.attempt_budget_remaining == 0 {
+                (
+                    ConvergenceDriftState::Failed,
+                    "attempt_budget_exhausted".to_string(),
+                )
+            } else if entry.time_budget_remaining_ms == 0 {
+                (
+                    ConvergenceDriftState::Failed,
+                    "time_budget_exhausted".to_string(),
+                )
+            } else {
+                (
+                    ConvergenceDriftState::Drifting,
+                    "build_observation_failed_retryable".to_string(),
+                )
+            }
+        } else if obs.failed_count > 0 || !entry.missing_repos.is_empty() {
+            (
+                ConvergenceDriftState::Drifting,
+                format!(
+                    "missing_{}_repos",
+                    entry.missing_repos.len().max(obs.failed_count as usize)
+                ),
+            )
+        } else {
+            (
+                ConvergenceDriftState::Ready,
+                "build_observation_converged".to_string(),
+            )
+        };
+
+        if new_state != entry.current_state {
+            self.record_transition_locked(
+                &mut trans_guard,
+                &obs.worker_id,
+                entry.current_state,
+                new_state,
+                &reason_code,
+                now_ms,
+            );
+            entry.current_state = new_state;
+            entry.last_transition_at = Some(now_inst);
+            if new_state == ConvergenceDriftState::Ready {
+                entry.reset_budgets(&reconciliation);
+            }
+        }
+
+        let drift_state_after = entry.current_state;
+        let outcome = ConvergenceOutcome {
+            worker_id: obs.worker_id.clone(),
+            drift_state_before,
+            drift_state_after,
+            synced_count: obs.synced_count,
+            failed_count: obs.failed_count,
+            skipped_count: obs.skipped_count,
+            duration_ms: obs.duration_ms,
+            reason_code: reason_code.clone(),
+            failure: obs.failure.clone(),
+            emitted_at_unix_ms: now_ms,
+        };
+
+        self.events.emit("repo_convergence.outcome", &outcome);
+
+        let mut outcomes = self.outcomes.write().await;
+        if outcomes.len() >= reconciliation.max_outcome_history {
+            outcomes.pop_front();
+        }
+        outcomes.push_back(outcome.clone());
+
+        Ok(ObservationRecordResult {
+            accepted: true,
+            drift_state: drift_state_after,
+            reason: reason_code,
+            outcome: Some(outcome),
+        })
+    }
+
+    /// Expire/invalidate all cached convergence observations for a worker
+    /// (for example after ownership change, topology conflict, worker fault,
+    /// or worker drain/disable). Transitions tracked workers to `Stale`
+    /// immediately (never `Ready`).
+    pub async fn invalidate_worker(&self, worker_id: &WorkerId, reason: &str) {
+        let now_ms = current_unix_ms();
+        let now_inst = Instant::now();
+        let mut state_guard = self.state.write().await;
+        let mut obs_guard = self.observations.write().await;
+        let mut trans_guard = self.transitions.write().await;
+
+        obs_guard.remove(worker_id.as_str());
+        if let Some(entry) = state_guard.get_mut(worker_id.as_str()) {
+            entry.synced_repos.clear();
+            entry.missing_repos = entry.required_repos.clone();
+            if entry.current_state != ConvergenceDriftState::Stale {
+                let old_state = entry.current_state;
+                self.record_transition_locked(
+                    &mut trans_guard,
+                    worker_id.as_str(),
+                    old_state,
+                    ConvergenceDriftState::Stale,
+                    reason,
+                    now_ms,
+                );
+                entry.current_state = ConvergenceDriftState::Stale;
+                entry.last_transition_at = Some(now_inst);
+            }
+        }
+    }
+
+    /// Expire/invalidate cached convergence observations for a specific
+    /// `(worker_id, namespace)` pair (for example after a conflicting checkout
+    /// ownership change in that namespace). Recomputes the worker's remaining
+    /// convex hull, or marks it `Stale` if no fresh observations remain.
+    pub async fn invalidate_namespace(&self, worker_id: &WorkerId, namespace: &str, reason: &str) {
+        let now_ms = current_unix_ms();
+        let now_inst = Instant::now();
+        let mut state_guard = self.state.write().await;
+        let mut obs_guard = self.observations.write().await;
+        let mut trans_guard = self.transitions.write().await;
+
+        let Some(worker_obs) = obs_guard.get_mut(worker_id.as_str()) else {
+            return;
+        };
+        let before = worker_obs.len();
+        worker_obs.retain(|k, _| k.namespace != namespace);
+        if worker_obs.len() == before {
+            return;
+        }
+        let empty_after = worker_obs.is_empty();
+        let (hull_required, hull_synced, hull_missing) = if empty_after {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else {
+            compute_worker_hull_from_observations(worker_obs)
+        };
+        if empty_after {
+            obs_guard.remove(worker_id.as_str());
+        }
+
+        if let Some(entry) = state_guard.get_mut(worker_id.as_str()) {
+            if empty_after {
+                entry.synced_repos.clear();
+                entry.missing_repos = entry.required_repos.clone();
+                if entry.current_state != ConvergenceDriftState::Stale {
+                    let old_state = entry.current_state;
+                    self.record_transition_locked(
+                        &mut trans_guard,
+                        worker_id.as_str(),
+                        old_state,
+                        ConvergenceDriftState::Stale,
+                        reason,
+                        now_ms,
+                    );
+                    entry.current_state = ConvergenceDriftState::Stale;
+                    entry.last_transition_at = Some(now_inst);
+                }
+            } else {
+                entry.required_repos = hull_required;
+                entry.synced_repos = hull_synced;
+                entry.missing_repos = hull_missing;
+                let new_state = if entry.required_repos.is_empty() {
+                    ConvergenceDriftState::Stale
+                } else if entry.missing_repos.is_empty() {
+                    ConvergenceDriftState::Ready
+                } else {
+                    ConvergenceDriftState::Drifting
+                };
+                if new_state != entry.current_state {
+                    let old_state = entry.current_state;
+                    self.record_transition_locked(
+                        &mut trans_guard,
+                        worker_id.as_str(),
+                        old_state,
+                        new_state,
+                        reason,
+                        now_ms,
+                    );
+                    entry.current_state = new_state;
+                    entry.last_transition_at = Some(now_inst);
+                }
+            }
+        }
+    }
+
+    /// Lazily expire stale keyed observations for one worker without needing a
+    /// background timer. Fast-path returns immediately when the worker has no
+    /// observations.
+    async fn expire_stale_for_worker(&self, worker_id: &str) {
+        let threshold = Duration::from_secs(self.reconciliation.staleness_threshold_secs);
+        let threshold_ms = self
+            .reconciliation
+            .staleness_threshold_secs
+            .saturating_mul(1000) as i64;
+        let now_ms = current_unix_ms();
+        let now_inst = Instant::now();
+        {
+            let obs_read = self.observations.read().await;
+            let Some(worker_obs) = obs_read.get(worker_id) else {
+                return;
+            };
+            let any_expired = worker_obs.values().any(|o| {
+                now_inst.saturating_duration_since(o.observed_at) >= threshold
+                    || (o.observed_at_unix_ms > 0
+                        && now_ms.saturating_sub(o.observed_at_unix_ms) > threshold_ms)
+            });
+            if !any_expired {
+                return;
+            }
+        }
+        let mut state_guard = self.state.write().await;
+        let mut obs_guard = self.observations.write().await;
+        let mut trans_guard = self.transitions.write().await;
+        self.expire_stale_worker_locked(
+            worker_id,
+            now_ms,
+            now_inst,
+            &mut state_guard,
+            &mut obs_guard,
+            &mut trans_guard,
+        );
+    }
+
+    /// Lazily expire stale keyed observations across all tracked workers.
+    /// Fast-path returns immediately when no observations exist or none expired.
+    pub async fn expire_stale_observations(&self) {
+        let threshold = Duration::from_secs(self.reconciliation.staleness_threshold_secs);
+        let threshold_ms = self
+            .reconciliation
+            .staleness_threshold_secs
+            .saturating_mul(1000) as i64;
+        let now_ms = current_unix_ms();
+        let now_inst = Instant::now();
+        let expired_workers: Vec<String> = {
+            let obs_read = self.observations.read().await;
+            if obs_read.is_empty() {
+                return;
+            }
+            obs_read
+                .iter()
+                .filter(|(_, map)| {
+                    map.values().any(|o| {
+                        now_inst.saturating_duration_since(o.observed_at) >= threshold
+                            || (o.observed_at_unix_ms > 0
+                                && now_ms.saturating_sub(o.observed_at_unix_ms) > threshold_ms)
+                    })
+                })
+                .map(|(w, _)| w.clone())
+                .collect()
+        };
+        if expired_workers.is_empty() {
+            return;
+        }
+        let mut state_guard = self.state.write().await;
+        let mut obs_guard = self.observations.write().await;
+        let mut trans_guard = self.transitions.write().await;
+        for worker_id in expired_workers {
+            self.expire_stale_worker_locked(
+                &worker_id,
+                now_ms,
+                now_inst,
+                &mut state_guard,
+                &mut obs_guard,
+                &mut trans_guard,
+            );
+        }
+    }
+
+    fn expire_stale_worker_locked(
+        &self,
+        worker_id: &str,
+        now_ms: i64,
+        now_inst: Instant,
+        state_guard: &mut HashMap<String, WorkerConvergenceState>,
+        obs_guard: &mut HashMap<String, HashMap<ClosureObservationKey, ClosureObservation>>,
+        trans_guard: &mut HashMap<String, VecDeque<DriftStateTransition>>,
+    ) {
+        let threshold = Duration::from_secs(self.reconciliation.staleness_threshold_secs);
+        let threshold_ms = self
+            .reconciliation
+            .staleness_threshold_secs
+            .saturating_mul(1000) as i64;
+        let Some(worker_obs) = obs_guard.get_mut(worker_id) else {
+            return;
+        };
+        let before = worker_obs.len();
+        worker_obs.retain(|_, o| {
+            now_inst.saturating_duration_since(o.observed_at) < threshold
+                && (o.observed_at_unix_ms <= 0
+                    || now_ms.saturating_sub(o.observed_at_unix_ms) <= threshold_ms)
+        });
+        if worker_obs.len() == before {
+            return;
+        }
+        let empty_after = worker_obs.is_empty();
+        let (hull_required, hull_synced, hull_missing) = if empty_after {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else {
+            compute_worker_hull_from_observations(worker_obs)
+        };
+        if empty_after {
+            obs_guard.remove(worker_id);
+        }
+
+        if let Some(entry) = state_guard.get_mut(worker_id) {
+            if empty_after {
+                entry.synced_repos.clear();
+                entry.missing_repos = entry.required_repos.clone();
+                if entry.current_state != ConvergenceDriftState::Stale {
+                    let old_state = entry.current_state;
+                    self.record_transition_locked(
+                        trans_guard,
+                        worker_id,
+                        old_state,
+                        ConvergenceDriftState::Stale,
+                        "observation_expired",
+                        now_ms,
+                    );
+                    entry.current_state = ConvergenceDriftState::Stale;
+                    entry.last_transition_at = Some(now_inst);
+                    warn!(
+                        "Worker {} repo convergence observations expired -> stale",
+                        worker_id
+                    );
+                }
+            } else {
+                entry.required_repos = hull_required;
+                entry.synced_repos = hull_synced;
+                entry.missing_repos = hull_missing;
+                let new_state = if entry.required_repos.is_empty() {
+                    ConvergenceDriftState::Stale
+                } else if entry.missing_repos.is_empty() {
+                    ConvergenceDriftState::Ready
+                } else {
+                    ConvergenceDriftState::Drifting
+                };
+                if new_state != entry.current_state {
+                    let old_state = entry.current_state;
+                    self.record_transition_locked(
+                        trans_guard,
+                        worker_id,
+                        old_state,
+                        new_state,
+                        "observation_expired",
+                        now_ms,
+                    );
+                    entry.current_state = new_state;
+                    entry.last_transition_at = Some(now_inst);
+                }
+            }
+        }
+    }
+
+    /// Check and mark workers as Stale if their last status check is too old.
+    pub async fn check_staleness(&self) {
+        self.expire_stale_observations().await;
+        let reconciliation = self.reconciliation;
+        let now_ms = current_unix_ms();
         let threshold_ms = reconciliation.staleness_threshold_secs.saturating_mul(1000) as i64;
 
         let mut state = self.state.write().await;
@@ -586,32 +1247,32 @@ impl RepoConvergenceService {
     }
 
     /// Operator repair: force-reset a worker's convergence state to Drifting
-    /// with fresh budgets. Bypasses hysteresis since this is a deliberate action.
+    /// (or Stale if no required repos are known — never Ready) with fresh
+    /// budgets. Bypasses hysteresis since this is a deliberate action.
     ///
     /// Returns the previous drift state, or `None` if the worker is not tracked.
     pub async fn repair_worker(&self, worker_id: &WorkerId) -> Option<ConvergenceDriftState> {
         let reconciliation = self.reconciliation;
         let mut state = self.state.write().await;
+        let mut observations = self.observations.write().await;
         let entry = state.get_mut(worker_id.as_str())?;
 
         let old_state = entry.current_state;
 
-        // Reset synced repos to force Drifting, reset budgets.
+        // Invalidate cached closure observations and reset budgets.
+        observations.remove(worker_id.as_str());
         entry.synced_repos.clear();
         entry.missing_repos = entry.required_repos.clone();
         entry.reset_budgets(&reconciliation);
 
         let new_state = if entry.required_repos.is_empty() {
-            ConvergenceDriftState::Ready
+            ConvergenceDriftState::Stale
         } else {
             ConvergenceDriftState::Drifting
         };
 
         if new_state != old_state {
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or_default();
+            let now_ms = current_unix_ms();
 
             let mut transitions = self.transitions.write().await;
             self.record_transition_locked(
@@ -623,7 +1284,7 @@ impl RepoConvergenceService {
                 now_ms,
             );
             entry.current_state = new_state;
-            entry.last_transition_at = Some(std::time::Instant::now());
+            entry.last_transition_at = Some(Instant::now());
         }
 
         Some(old_state)
@@ -655,6 +1316,22 @@ impl RepoConvergenceService {
         let mut state = self.state.write().await;
         if let Some(entry) = state.get_mut(worker_id) {
             entry.last_transition_at = instant;
+        }
+    }
+
+    /// Allows tests to backdate keyed observations to simulate deterministic expiry
+    /// without wall-clock sleeps.
+    #[cfg(test)]
+    pub(crate) async fn backdate_observations(&self, worker_id: &str, age: Duration) {
+        let mut obs = self.observations.write().await;
+        if let Some(worker_obs) = obs.get_mut(worker_id) {
+            let age_ms = age.as_millis() as i64;
+            for record in worker_obs.values_mut() {
+                record.observed_at_unix_ms = record.observed_at_unix_ms.saturating_sub(age_ms);
+                if let Some(earlier) = record.observed_at.checked_sub(age) {
+                    record.observed_at = earlier;
+                }
+            }
         }
     }
 
@@ -3774,5 +4451,414 @@ mod tests {
         // Tick 2 in Failed: alert fires.
         let s = cloop.tick().await;
         assert_eq!(s.alerts_emitted, 1);
+    }
+
+    // ── bd-vvmd.3.2: Authenticated keyed closure observations ────────────
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_observation(
+        worker_id: &str,
+        build_id: u64,
+        namespace: &str,
+        closure_key: &str,
+        required: &[&str],
+        observed: &[&str],
+        missing: &[&str],
+        observed_at_unix_ms: i64,
+        report_seq: u64,
+        daemon_incarnation: Option<&str>,
+    ) -> RepoConvergenceObservationRequest {
+        let required_repos: Vec<String> = required.iter().map(|s| (*s).to_string()).collect();
+        let observed_repos: Vec<String> = observed.iter().map(|s| (*s).to_string()).collect();
+        let missing_repos: Vec<String> = missing.iter().map(|s| (*s).to_string()).collect();
+        let closure_version =
+            rch_common::compute_convergence_closure_version(&required_repos, None);
+        RepoConvergenceObservationRequest {
+            schema_version: rch_common::REPO_CONVERGENCE_OBSERVATION_SCHEMA_VERSION,
+            worker_id: worker_id.to_string(),
+            build_id,
+            local_wrapper_id: format!("rchw-test-{build_id}"),
+            daemon_incarnation: daemon_incarnation.map(ToOwned::to_owned),
+            namespace: namespace.to_string(),
+            closure_key: closure_key.to_string(),
+            closure_version,
+            synced_count: observed_repos.len() as u32,
+            failed_count: missing_repos.len() as u32,
+            skipped_count: 0,
+            duration_ms: 42,
+            failure: None,
+            required_repos,
+            observed_repos,
+            missing_repos,
+            observed_at_unix_ms,
+            report_seq,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_no_observations_and_empty_required_never_become_ready_by_timeout() {
+        let events = test_events();
+        let svc = RepoConvergenceService::new(events);
+        let wid = test_worker_id("cold-worker");
+
+        // No observations => Stale (unknown), never Ready.
+        assert_eq!(
+            svc.get_drift_state(&wid).await,
+            ConvergenceDriftState::Stale
+        );
+        assert!(svc.get_worker_state(&wid).await.is_none());
+
+        // Passing empty required_repos to update_required_repos must remain Stale, not Ready.
+        svc.update_required_repos(&wid, vec![], vec![]).await;
+        assert_eq!(
+            svc.get_drift_state(&wid).await,
+            ConvergenceDriftState::Stale
+        );
+
+        // Passing staleness timeout checks on unknown/empty workers must never promote to Ready.
+        svc.check_staleness().await;
+        svc.expire_stale_observations().await;
+        assert_eq!(
+            svc.get_drift_state(&wid).await,
+            ConvergenceDriftState::Stale
+        );
+
+        // Repair on a worker with empty required repos stays Stale, never Ready.
+        let prev = svc.repair_worker(&wid).await;
+        assert_eq!(prev, Some(ConvergenceDriftState::Stale));
+        assert_eq!(
+            svc.get_drift_state(&wid).await,
+            ConvergenceDriftState::Stale
+        );
+    }
+
+    #[tokio::test]
+    async fn test_keyed_observations_disjoint_closures_and_same_package_name_in_two_projects() {
+        let events = test_events();
+        let svc = RepoConvergenceService::new(events);
+        let wid = test_worker_id("w-hull");
+        let now = current_unix_ms();
+
+        // Project A and Project B both have a sibling directory named `common`,
+        // under distinct parent directories. Neither may collide or overwrite the other.
+        let obs_a = make_observation(
+            "w-hull",
+            101,
+            "canonical:/data/projects",
+            "/data/projects/alpha/app/",
+            &["/data/projects/alpha/app", "/data/projects/alpha/common"],
+            &["/data/projects/alpha/app", "/data/projects/alpha/common"],
+            &[],
+            now,
+            1,
+            Some(svc.daemon_incarnation()),
+        );
+        let res_a = svc.record_build_observation(&obs_a).await.unwrap();
+        assert!(res_a.accepted);
+        assert_eq!(res_a.drift_state, ConvergenceDriftState::Ready);
+
+        // Disjoint Project B has `/data/projects/beta/common` missing.
+        let obs_b = make_observation(
+            "w-hull",
+            102,
+            "canonical:/data/projects",
+            "/data/projects/beta/app",
+            &["/data/projects/beta/app", "/data/projects/beta/common"],
+            &["/data/projects/beta/app"],
+            &["/data/projects/beta/common"],
+            now + 10,
+            1,
+            Some(svc.daemon_incarnation()),
+        );
+        let res_b = svc.record_build_observation(&obs_b).await.unwrap();
+        assert!(res_b.accepted);
+        assert_eq!(res_b.drift_state, ConvergenceDriftState::Drifting);
+
+        let ws = svc.get_worker_state(&wid).await.unwrap();
+        assert_eq!(
+            ws.required_repos,
+            vec![
+                "/data/projects/alpha/app",
+                "/data/projects/alpha/common",
+                "/data/projects/beta/app",
+                "/data/projects/beta/common",
+            ]
+        );
+        assert_eq!(
+            ws.synced_repos,
+            vec![
+                "/data/projects/alpha/app",
+                "/data/projects/alpha/common",
+                "/data/projects/beta/app",
+            ]
+        );
+        assert_eq!(ws.missing_repos, vec!["/data/projects/beta/common"]);
+        assert_eq!(svc.get_worker_closure_observations(&wid).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_reordered_observations_cannot_regress_fresher_state() {
+        let events = test_events();
+        let svc = RepoConvergenceService::new(events);
+        let wid = test_worker_id("w-reorder");
+        let now = current_unix_ms();
+
+        // Newer converged observation arrives first (reversed repo order produces identical version).
+        let v1 = rch_common::compute_convergence_closure_version(
+            &[
+                "/data/projects/repo-b".to_string(),
+                "/data/projects/repo-a".to_string(),
+            ],
+            None,
+        );
+        let v2 = rch_common::compute_convergence_closure_version(
+            &[
+                "/data/projects/repo-a".to_string(),
+                "/data/projects/repo-b".to_string(),
+            ],
+            None,
+        );
+        assert_eq!(v1, v2, "closure version must be order-independent");
+
+        let newer = make_observation(
+            "w-reorder",
+            202,
+            "canonical:/data/projects",
+            "/data/projects/repo-a",
+            &["/data/projects/repo-b", "/data/projects/repo-a"],
+            &["/data/projects/repo-b", "/data/projects/repo-a"],
+            &[],
+            now + 50,
+            2,
+            Some(svc.daemon_incarnation()),
+        );
+        assert!(svc.record_build_observation(&newer).await.unwrap().accepted);
+        assert_eq!(
+            svc.get_drift_state(&wid).await,
+            ConvergenceDriftState::Ready
+        );
+
+        // Older build's failing/drifting observation arrives out of order -> ignored.
+        let older_build = make_observation(
+            "w-reorder",
+            201,
+            "canonical:/data/projects",
+            "/data/projects/repo-a",
+            &["/data/projects/repo-a", "/data/projects/repo-b"],
+            &["/data/projects/repo-a"],
+            &["/data/projects/repo-b"],
+            now,
+            1,
+            Some(svc.daemon_incarnation()),
+        );
+        let ignored = svc.record_build_observation(&older_build).await.unwrap();
+        assert!(!ignored.accepted);
+        assert_eq!(ignored.reason, "stale_reordered_observation");
+        assert_eq!(
+            svc.get_drift_state(&wid).await,
+            ConvergenceDriftState::Ready
+        );
+
+        // Same build with lower report_seq also rejected.
+        let older_seq = make_observation(
+            "w-reorder",
+            202,
+            "canonical:/data/projects",
+            "/data/projects/repo-a",
+            &["/data/projects/repo-a", "/data/projects/repo-b"],
+            &["/data/projects/repo-a"],
+            &["/data/projects/repo-b"],
+            now + 50,
+            1,
+            Some(svc.daemon_incarnation()),
+        );
+        let ignored_seq = svc.record_build_observation(&older_seq).await.unwrap();
+        assert!(!ignored_seq.accepted);
+        assert_eq!(ignored_seq.reason, "stale_reordered_observation");
+        assert_eq!(
+            svc.get_drift_state(&wid).await,
+            ConvergenceDriftState::Ready
+        );
+    }
+
+    #[tokio::test]
+    async fn test_expiry_restart_and_ownership_invalidation_transition_to_stale_never_ready() {
+        let events = test_events();
+        let svc = RepoConvergenceService::with_reconciliation_and_incarnation(
+            events.clone(),
+            ReconciliationConfig::default(),
+            "incarnation-1",
+        );
+        let wid = test_worker_id("w-expire");
+        let now = current_unix_ms();
+
+        // Cross-incarnation (pre-restart) observation is rejected cleanly.
+        let wrong_incarnation = make_observation(
+            "w-expire",
+            301,
+            "canonical:/data/projects",
+            "/data/projects/app",
+            &["/data/projects/app"],
+            &["/data/projects/app"],
+            &[],
+            now,
+            1,
+            Some("incarnation-0-old"),
+        );
+        let rejected = svc
+            .record_build_observation(&wrong_incarnation)
+            .await
+            .unwrap();
+        assert!(!rejected.accepted);
+        assert_eq!(rejected.reason, "daemon_incarnation_mismatch");
+        assert_eq!(
+            svc.get_drift_state(&wid).await,
+            ConvergenceDriftState::Stale
+        );
+
+        // Valid observation transitions to Ready.
+        let valid = make_observation(
+            "w-expire",
+            302,
+            "canonical:/data/projects",
+            "/data/projects/app",
+            &["/data/projects/app", "/data/projects/dep"],
+            &["/data/projects/app", "/data/projects/dep"],
+            &[],
+            now,
+            1,
+            Some("incarnation-1"),
+        );
+        assert!(svc.record_build_observation(&valid).await.unwrap().accepted);
+        assert_eq!(
+            svc.get_drift_state(&wid).await,
+            ConvergenceDriftState::Ready
+        );
+
+        // Backdate observation past staleness threshold -> lazily expires to Stale (never Ready).
+        svc.backdate_observations(
+            "w-expire",
+            Duration::from_secs(STALENESS_THRESHOLD_SECS + 15),
+        )
+        .await;
+        assert_eq!(
+            svc.get_drift_state(&wid).await,
+            ConvergenceDriftState::Stale
+        );
+        assert!(svc.get_worker_closure_observations(&wid).await.is_empty());
+
+        // Already-expired incoming report is rejected upfront without creating a Ready blip.
+        let ancient = make_observation(
+            "w-expire",
+            303,
+            "canonical:/data/projects",
+            "/data/projects/app",
+            &["/data/projects/app"],
+            &["/data/projects/app"],
+            &[],
+            now - ((STALENESS_THRESHOLD_SECS as i64 + 60) * 1000),
+            1,
+            Some("incarnation-1"),
+        );
+        let rejected_old = svc.record_build_observation(&ancient).await.unwrap();
+        assert!(!rejected_old.accepted);
+        assert_eq!(rejected_old.reason, "observation_already_expired");
+        assert_eq!(
+            svc.get_drift_state(&wid).await,
+            ConvergenceDriftState::Stale
+        );
+
+        // Fresh observation + ownership invalidation returns to Stale.
+        let fresh = make_observation(
+            "w-expire",
+            304,
+            "canonical:/data/projects",
+            "/data/projects/app",
+            &["/data/projects/app"],
+            &["/data/projects/app"],
+            &[],
+            current_unix_ms(),
+            1,
+            Some("incarnation-1"),
+        );
+        assert!(svc.record_build_observation(&fresh).await.unwrap().accepted);
+        assert_eq!(
+            svc.get_drift_state(&wid).await,
+            ConvergenceDriftState::Ready
+        );
+
+        svc.invalidate_namespace(
+            &wid,
+            "canonical:/data/projects",
+            "ownership_or_topology_changed",
+        )
+        .await;
+        assert_eq!(
+            svc.get_drift_state(&wid).await,
+            ConvergenceDriftState::Stale
+        );
+
+        // Simulated daemon restart: new service with a new incarnation starts empty/Stale.
+        let restarted = RepoConvergenceService::with_reconciliation_and_incarnation(
+            events,
+            ReconciliationConfig::default(),
+            "incarnation-2",
+        );
+        assert_eq!(
+            restarted.get_drift_state(&wid).await,
+            ConvergenceDriftState::Stale
+        );
+        assert!(restarted.get_all_worker_states().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_partial_failure_and_auth_failure_consume_budget_and_recover() {
+        let events = test_events();
+        let svc = RepoConvergenceService::new(events);
+        let wid = test_worker_id("w-auth");
+        let now = current_unix_ms();
+
+        // Auth failure consumes attempt budget (fail-open retryable until exhausted).
+        for attempt in 1..=3_u64 {
+            let mut obs = make_observation(
+                "w-auth",
+                400 + attempt,
+                "canonical:/data/projects",
+                "/data/projects/app",
+                &["/data/projects/app", "/data/projects/dep"],
+                &[],
+                &["/data/projects/app", "/data/projects/dep"],
+                now + (attempt as i64 * 10),
+                1,
+                Some(svc.daemon_incarnation()),
+            );
+            obs.failure = Some("auth_credential_expired (AuthFailure)".to_string());
+            let res = svc.record_build_observation(&obs).await.unwrap();
+            assert!(res.accepted);
+            if attempt < 3 {
+                assert_eq!(res.drift_state, ConvergenceDriftState::Drifting);
+            } else {
+                assert_eq!(res.drift_state, ConvergenceDriftState::Failed);
+            }
+        }
+        assert!(!svc.has_budget(&wid).await);
+
+        // Subsequent converged observation restores Ready and resets budgets.
+        let recovered = make_observation(
+            "w-auth",
+            410,
+            "canonical:/data/projects",
+            "/data/projects/app",
+            &["/data/projects/app", "/data/projects/dep"],
+            &["/data/projects/app", "/data/projects/dep"],
+            &[],
+            now + 100,
+            1,
+            Some(svc.daemon_incarnation()),
+        );
+        let res = svc.record_build_observation(&recovered).await.unwrap();
+        assert!(res.accepted);
+        assert_eq!(res.drift_state, ConvergenceDriftState::Ready);
+        assert!(svc.has_budget(&wid).await);
     }
 }

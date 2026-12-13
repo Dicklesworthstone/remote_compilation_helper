@@ -122,6 +122,93 @@ fn completed_source_sync_report(
     Ok(report)
 }
 
+struct ConvergenceBuildContext<'a> {
+    socket_path: &'a str,
+    worker_id: &'a str,
+    build_id: u64,
+    local_wrapper_id: &'a str,
+    namespace: &'a str,
+    closure_key: &'a str,
+    closure_version: &'a str,
+    required_repos: &'a [String],
+}
+
+async fn emit_sync_plan_convergence_observation(
+    ctx: &ConvergenceBuildContext<'_>,
+    root_outcomes: &[(SyncClosurePlanEntry, SyncRootOutcome)],
+    duration_ms: u64,
+    verification_error: Option<&str>,
+) {
+    let mut observed: Vec<String> = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
+    let mut skipped_count = 0u32;
+    let mut failure_reasons: Vec<String> = Vec::new();
+    for (entry, outcome) in root_outcomes {
+        let norm = rch_common::normalize_convergence_repo_path(&entry.local_root.to_string_lossy());
+        if norm.is_empty() {
+            continue;
+        }
+        match outcome {
+            SyncRootOutcome::Synced => observed.push(norm),
+            SyncRootOutcome::Skipped { reason } => {
+                skipped_count = skipped_count.saturating_add(1);
+                missing.push(norm);
+                failure_reasons.push(format!("skipped: {reason}"));
+            }
+            SyncRootOutcome::Failed { error } => {
+                missing.push(norm);
+                failure_reasons.push(format!("failed: {error}"));
+            }
+        }
+    }
+    if let Some(err) = verification_error {
+        failure_reasons.push(format!("closure verification failed: {err}"));
+        observed.clear();
+        missing = ctx.required_repos.to_vec();
+    } else {
+        observed.sort();
+        observed.dedup();
+        let obs_set: std::collections::BTreeSet<&str> =
+            observed.iter().map(String::as_str).collect();
+        for req in ctx.required_repos {
+            if !obs_set.contains(req.as_str()) && !missing.contains(req) {
+                missing.push(req.clone());
+            }
+        }
+    }
+    missing.sort();
+    missing.dedup();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or_default();
+    let observation = rch_common::RepoConvergenceObservationRequest {
+        schema_version: rch_common::REPO_CONVERGENCE_OBSERVATION_SCHEMA_VERSION,
+        worker_id: ctx.worker_id.to_string(),
+        build_id: ctx.build_id,
+        local_wrapper_id: ctx.local_wrapper_id.to_string(),
+        daemon_incarnation: None,
+        namespace: ctx.namespace.to_string(),
+        closure_key: ctx.closure_key.to_string(),
+        closure_version: ctx.closure_version.to_string(),
+        required_repos: ctx.required_repos.to_vec(),
+        synced_count: u32::try_from(observed.len()).unwrap_or(u32::MAX),
+        failed_count: u32::try_from(missing.len()).unwrap_or(u32::MAX),
+        skipped_count,
+        duration_ms,
+        failure: (!failure_reasons.is_empty()).then(|| failure_reasons.join("; ")),
+        observed_repos: observed,
+        missing_repos: missing,
+        observed_at_unix_ms: now_ms,
+        report_seq: 2,
+    };
+    if let Err(err) =
+        super::daemon_ipc::report_repo_convergence_observation(ctx.socket_path, &observation).await
+    {
+        debug!("repo convergence observation (sync_plan) skipped: {err}");
+    }
+}
+
 async fn verify_uploaded_cargo_closure(
     worker: &WorkerConfig,
     root_outcomes: &[(SyncClosurePlanEntry, SyncRootOutcome)],
@@ -2464,6 +2551,40 @@ async fn execute_remote_compilation_inner(
     )
     .await?;
     // Hold source and output authorities through retrieval, not only execution.
+    // Derive the canonical convergence namespace, closure key, and required
+    // repo set from this admitted build's exact sync plan (`bd-vvmd.3.2`).
+    let convergence_namespace = if clean_overlay.is_some() {
+        format!("clean-overlay:{}", transfer_config.remote_base)
+    } else if source_content_receipt {
+        format!("source-content:{}", transfer_config.remote_base)
+    } else if project_lane > 0 {
+        format!(
+            "lane:{}:{}",
+            project_lane,
+            topology_policy.canonical_root().display()
+        )
+    } else {
+        format!("canonical:{}", topology_policy.canonical_root().display())
+    };
+    let convergence_closure_key =
+        rch_common::normalize_convergence_repo_path(&normalized_project_root.to_string_lossy());
+    let mut convergence_required_repos: Vec<String> = sync_plan
+        .iter()
+        .map(|entry| {
+            rch_common::normalize_convergence_repo_path(&entry.local_root.to_string_lossy())
+        })
+        .filter(|path| !path.is_empty())
+        .collect();
+    convergence_required_repos.sort();
+    convergence_required_repos.dedup();
+    let convergence_closure_version =
+        rch_common::compute_convergence_closure_version(&convergence_required_repos, None);
+    let can_report_convergence = build_id.is_some()
+        && local_wrapper_id.is_some()
+        && !super::ssh::should_skip_remote_preflight(&worker_config)
+        && !convergence_closure_key.is_empty()
+        && !convergence_required_repos.is_empty();
+
     // Best-effort repo convergence for ordinary multi-repo dependency graphs.
     // Both isolated modes already name their complete staged source roots.
     // Converging canonical worker checkouts would mutate paths outside this
@@ -2476,13 +2597,50 @@ async fn execute_remote_compilation_inner(
         && !topology_policy.is_off_root()
         && execution_disk_budget.is_none_or(|budget| budget.warm_policy.is_none())
     {
-        maybe_sync_repo_set_with_repo_updater(
+        if let Some(ru_report) = maybe_sync_repo_set_with_repo_updater(
             &worker_config,
             &sync_roots,
             reporter,
             source_identity,
         )
-        .await?;
+        .await?
+            && can_report_convergence
+            && let (Some(bid), Some(wrapper)) = (build_id, local_wrapper_id)
+        {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or_default();
+            let observation = rch_common::RepoConvergenceObservationRequest {
+                schema_version: rch_common::REPO_CONVERGENCE_OBSERVATION_SCHEMA_VERSION,
+                worker_id: worker_config.id.to_string(),
+                build_id: bid,
+                local_wrapper_id: wrapper.to_string(),
+                daemon_incarnation: None,
+                namespace: convergence_namespace.clone(),
+                closure_key: convergence_closure_key.clone(),
+                closure_version: rch_common::compute_convergence_closure_version(
+                    &ru_report.required_repos,
+                    None,
+                ),
+                required_repos: ru_report.required_repos,
+                observed_repos: ru_report.observed_repos,
+                missing_repos: ru_report.missing_repos,
+                synced_count: ru_report.synced_count,
+                failed_count: ru_report.failed_count,
+                skipped_count: ru_report.skipped_count,
+                duration_ms: ru_report.duration_ms,
+                failure: ru_report.failure,
+                observed_at_unix_ms: now_ms,
+                report_seq: 1,
+            };
+            if let Err(err) =
+                super::daemon_ipc::report_repo_convergence_observation(socket_path, &observation)
+                    .await
+            {
+                debug!("repo convergence observation (repo_updater) skipped: {err}");
+            }
+        }
     } else {
         reporter
             .verbose("[RCH] isolated sources selected; canonical repository convergence skipped");
@@ -2897,6 +3055,57 @@ async fn execute_remote_compilation_inner(
                             "[RCH] source sync failed before remote Cargo execution; remote Cargo was not started: {e}"
                         ));
                     }
+                    if can_report_convergence
+                        && let (Some(bid), Some(wrapper)) = (build_id, local_wrapper_id)
+                    {
+                        let observed: Vec<String> = root_outcomes
+                            .iter()
+                            .filter(|(_, o)| matches!(o, SyncRootOutcome::Synced))
+                            .map(|(re, _)| {
+                                rch_common::normalize_convergence_repo_path(
+                                    &re.local_root.to_string_lossy(),
+                                )
+                            })
+                            .collect();
+                        let obs_set: std::collections::BTreeSet<&str> =
+                            observed.iter().map(String::as_str).collect();
+                        let missing: Vec<String> = convergence_required_repos
+                            .iter()
+                            .filter(|r| !obs_set.contains(r.as_str()))
+                            .cloned()
+                            .collect();
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as i64)
+                            .unwrap_or_default();
+                        let observation = rch_common::RepoConvergenceObservationRequest {
+                            schema_version: rch_common::REPO_CONVERGENCE_OBSERVATION_SCHEMA_VERSION,
+                            worker_id: worker_config.id.to_string(),
+                            build_id: bid,
+                            local_wrapper_id: wrapper.to_string(),
+                            daemon_incarnation: None,
+                            namespace: convergence_namespace.clone(),
+                            closure_key: convergence_closure_key.clone(),
+                            closure_version: convergence_closure_version.clone(),
+                            required_repos: convergence_required_repos.clone(),
+                            synced_count: observed.len() as u32,
+                            failed_count: missing.len() as u32,
+                            skipped_count: 0,
+                            duration_ms: aggregate_sync_result
+                                .as_ref()
+                                .map_or(0, |r| r.duration_ms),
+                            failure: Some(format!("source sync failed: {e}")),
+                            observed_repos: observed,
+                            missing_repos: missing,
+                            observed_at_unix_ms: now_ms,
+                            report_seq: 2,
+                        };
+                        let _ = super::daemon_ipc::report_repo_convergence_observation(
+                            socket_path,
+                            &observation,
+                        )
+                        .await;
+                    }
                     return Err(e);
                 }
                 // Dependency root failure is non-fatal (fail-open for deps).
@@ -2973,6 +3182,62 @@ async fn execute_remote_compilation_inner(
             // run_bounded_source_uploads has drained every admitted transfer.
             // Only now may the outer recovery path cancel this grant and
             // establish that no late receiver can race another preparation.
+            if can_report_convergence
+                && let (Some(bid), Some(wrapper)) = (build_id, local_wrapper_id)
+            {
+                let mut observed: Vec<String> = root_outcomes
+                    .iter()
+                    .filter(|(_, o)| matches!(o, SyncRootOutcome::Synced))
+                    .map(|(re, _)| {
+                        rch_common::normalize_convergence_repo_path(
+                            &re.local_root.to_string_lossy(),
+                        )
+                    })
+                    .collect();
+                for (index, _) in &completed {
+                    observed.push(rch_common::normalize_convergence_repo_path(
+                        &queued_uploads[*index].0.local_root.to_string_lossy(),
+                    ));
+                }
+                observed.sort();
+                observed.dedup();
+                let obs_set: std::collections::BTreeSet<&str> =
+                    observed.iter().map(String::as_str).collect();
+                let missing: Vec<String> = convergence_required_repos
+                    .iter()
+                    .filter(|r| !obs_set.contains(r.as_str()))
+                    .cloned()
+                    .collect();
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or_default();
+                let observation = rch_common::RepoConvergenceObservationRequest {
+                    schema_version: rch_common::REPO_CONVERGENCE_OBSERVATION_SCHEMA_VERSION,
+                    worker_id: worker_config.id.to_string(),
+                    build_id: bid,
+                    local_wrapper_id: wrapper.to_string(),
+                    daemon_incarnation: None,
+                    namespace: convergence_namespace.clone(),
+                    closure_key: convergence_closure_key.clone(),
+                    closure_version: convergence_closure_version.clone(),
+                    required_repos: convergence_required_repos.clone(),
+                    synced_count: observed.len() as u32,
+                    failed_count: missing.len() as u32,
+                    skipped_count: 0,
+                    duration_ms,
+                    failure: Some(format!("concurrent source sync failed: {error}")),
+                    observed_repos: observed,
+                    missing_repos: missing,
+                    observed_at_unix_ms: now_ms,
+                    report_seq: 2,
+                };
+                let _ = super::daemon_ipc::report_repo_convergence_observation(
+                    socket_path,
+                    &observation,
+                )
+                .await;
+            }
             return Err(error);
         }
         anyhow::ensure!(
@@ -3033,10 +3298,40 @@ async fn execute_remote_compilation_inner(
     }
     let sync_result = aggregate_sync_result
         .ok_or_else(|| anyhow::anyhow!("dependency sync produced no transfer result"))?;
+    let convergence_ctx = if can_report_convergence
+        && let (Some(bid), Some(wrapper)) = (build_id, local_wrapper_id)
+    {
+        Some(ConvergenceBuildContext {
+            socket_path,
+            worker_id: worker_config.id.as_str(),
+            build_id: bid,
+            local_wrapper_id: wrapper,
+            namespace: &convergence_namespace,
+            closure_key: &convergence_closure_key,
+            closure_version: &convergence_closure_version,
+            required_repos: &convergence_required_repos,
+        })
+    } else {
+        None
+    };
     if let Some(mut session) = source_sync_session.take() {
-        let report = completed_source_sync_report(&sync_plan, &root_outcomes)?;
-        if exact_dependency_closure_sync {
-            verify_uploaded_cargo_closure(
+        let report = match completed_source_sync_report(&sync_plan, &root_outcomes) {
+            Ok(report) => report,
+            Err(err) => {
+                if let Some(ctx) = convergence_ctx.as_ref() {
+                    emit_sync_plan_convergence_observation(
+                        ctx,
+                        &root_outcomes,
+                        sync_result.duration_ms,
+                        Some(&err.to_string()),
+                    )
+                    .await;
+                }
+                return Err(err);
+            }
+        };
+        if exact_dependency_closure_sync
+            && let Err(err) = verify_uploaded_cargo_closure(
                 &worker_config,
                 &root_outcomes,
                 &raw_sync_roots,
@@ -3045,7 +3340,27 @@ async fn execute_remote_compilation_inner(
                 reporter,
                 source_identity,
             )
-            .await?;
+            .await
+        {
+            if let Some(ctx) = convergence_ctx.as_ref() {
+                emit_sync_plan_convergence_observation(
+                    ctx,
+                    &root_outcomes,
+                    sync_result.duration_ms,
+                    Some(&err.to_string()),
+                )
+                .await;
+            }
+            return Err(err);
+        }
+        if let Some(ctx) = convergence_ctx.as_ref() {
+            emit_sync_plan_convergence_observation(
+                ctx,
+                &root_outcomes,
+                sync_result.duration_ms,
+                None,
+            )
+            .await;
         }
         source_authority_lock
             .as_mut()
@@ -3331,8 +3646,8 @@ async fn execute_remote_compilation_inner(
         loop_ref.flush().await;
     }
 
-    if exact_dependency_closure_sync {
-        verify_uploaded_cargo_closure(
+    if exact_dependency_closure_sync
+        && let Err(err) = verify_uploaded_cargo_closure(
             &worker_config,
             &root_outcomes,
             &raw_sync_roots,
@@ -3341,7 +3656,22 @@ async fn execute_remote_compilation_inner(
             reporter,
             source_identity,
         )
-        .await?;
+        .await
+    {
+        if let Some(ctx) = convergence_ctx.as_ref() {
+            emit_sync_plan_convergence_observation(
+                ctx,
+                &root_outcomes,
+                sync_result.duration_ms,
+                Some(&err.to_string()),
+            )
+            .await;
+        }
+        return Err(err);
+    }
+    if let Some(ctx) = convergence_ctx.as_ref() {
+        emit_sync_plan_convergence_observation(ctx, &root_outcomes, sync_result.duration_ms, None)
+            .await;
     }
 
     let dependency_request = source_content_build_id

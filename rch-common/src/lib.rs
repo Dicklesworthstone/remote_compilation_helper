@@ -376,16 +376,19 @@ pub use queue_contract::{
 };
 #[cfg(feature = "full")]
 pub use repo_updater_contract::{
-    MockRepoUpdaterAdapter, REPO_UPDATER_ALIAS_PROJECTS_ROOT, REPO_UPDATER_CANONICAL_PROJECTS_ROOT,
-    REPO_UPDATER_CONTRACT_SCHEMA_VERSION, REPO_UPDATER_DEFAULT_BINARY,
-    REPO_UPDATER_MIN_SUPPORTED_VERSION, RepoUpdaterAdapter, RepoUpdaterAdapterCommand,
-    RepoUpdaterAdapterContract, RepoUpdaterAdapterRequest, RepoUpdaterAdapterResponse,
-    RepoUpdaterFailure, RepoUpdaterFailureKind, RepoUpdaterFallbackMode,
-    RepoUpdaterIdempotencyGuarantee, RepoUpdaterJsonEnvelope, RepoUpdaterOutputFormat,
-    RepoUpdaterResponseStatus, RepoUpdaterVersionCompatibility, RepoUpdaterVersionPolicy,
-    build_invocation, classify_exit_code, evaluate_version_compatibility,
-    map_failure_kind_to_error_code, repo_updater_envelope_schema, repo_updater_request_schema,
-    repo_updater_response_schema,
+    MAX_CONVERGENCE_OBSERVATION_REPOS, MockRepoUpdaterAdapter,
+    REPO_CONVERGENCE_OBSERVATION_SCHEMA_VERSION, REPO_UPDATER_ALIAS_PROJECTS_ROOT,
+    REPO_UPDATER_CANONICAL_PROJECTS_ROOT, REPO_UPDATER_CONTRACT_SCHEMA_VERSION,
+    REPO_UPDATER_DEFAULT_BINARY, REPO_UPDATER_MIN_SUPPORTED_VERSION,
+    RepoConvergenceObservationRequest, RepoConvergenceObservationResponse, RepoUpdaterAdapter,
+    RepoUpdaterAdapterCommand, RepoUpdaterAdapterContract, RepoUpdaterAdapterRequest,
+    RepoUpdaterAdapterResponse, RepoUpdaterFailure, RepoUpdaterFailureKind,
+    RepoUpdaterFallbackMode, RepoUpdaterIdempotencyGuarantee, RepoUpdaterJsonEnvelope,
+    RepoUpdaterOutputFormat, RepoUpdaterResponseStatus, RepoUpdaterVersionCompatibility,
+    RepoUpdaterVersionPolicy, build_invocation, classify_exit_code,
+    compute_convergence_closure_version, evaluate_version_compatibility,
+    map_failure_kind_to_error_code, normalize_convergence_repo_path, repo_updater_envelope_schema,
+    repo_updater_request_schema, repo_updater_response_schema,
 };
 // Platform-independent SSH utilities (available everywhere)
 pub use ssh_utils::{

@@ -152,6 +152,10 @@ impl Default for RestartAdmissionState {
 }
 
 impl RestartAdmissionState {
+    pub(crate) fn incarnation(&self) -> &str {
+        &self.incarnation
+    }
+
     pub(crate) fn take_events(&mut self) -> Vec<MaintenanceEvent> {
         std::mem::take(&mut self.pending_events)
     }

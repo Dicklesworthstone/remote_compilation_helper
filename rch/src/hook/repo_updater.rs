@@ -105,6 +105,36 @@ pub(super) fn build_repo_sync_idempotency_key_for_command(
     format!("rch-repo-sync-{}", &hash[..16])
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RepoUpdaterConvergenceReport {
+    pub(super) required_repos: Vec<String>,
+    pub(super) observed_repos: Vec<String>,
+    pub(super) missing_repos: Vec<String>,
+    pub(super) synced_count: u32,
+    pub(super) failed_count: u32,
+    pub(super) skipped_count: u32,
+    pub(super) duration_ms: u64,
+    pub(super) failure: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RepoUpdaterCommandOutcome {
+    Succeeded { stdout: Vec<u8> },
+    Unavailable,
+    Failed { detail: String },
+}
+
+fn normalized_repo_strings(roots: &[PathBuf]) -> Vec<String> {
+    let mut out: Vec<String> = roots
+        .iter()
+        .map(|p| rch_common::normalize_convergence_repo_path(&p.to_string_lossy()))
+        .filter(|s| !s.is_empty())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 async fn execute_repo_updater_command(
     worker: &WorkerConfig,
     contract: &RepoUpdaterAdapterContract,
@@ -113,7 +143,7 @@ async fn execute_repo_updater_command(
     command: RepoUpdaterAdapterCommand,
     reporter: &HookReporter,
     source_identity: Option<&str>,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<RepoUpdaterCommandOutcome> {
     let mut request = base_request.clone();
     let timeout_secs = repo_updater_timeout_for(contract, command);
     request.command = command;
@@ -139,7 +169,9 @@ async fn execute_repo_updater_command(
             err,
             err.remediation()
         ));
-        return Ok(false);
+        return Ok(RepoUpdaterCommandOutcome::Failed {
+            detail: format!("{} ({:?}): {}", err.reason_code(), failure_kind, err),
+        });
     }
 
     let invocation = build_invocation(&request, contract);
@@ -186,7 +218,7 @@ async fn execute_repo_updater_command(
                     reporter.verbose(
                         "[RCH] repo_updater unavailable; using direct source synchronization",
                     );
-                    return Ok(false);
+                    return Ok(RepoUpdaterCommandOutcome::Unavailable);
                 }
                 if attempt > 0 {
                     reporter.verbose(&format!(
@@ -205,7 +237,9 @@ async fn execute_repo_updater_command(
                         worker.id
                     ));
                 }
-                return Ok(true);
+                return Ok(RepoUpdaterCommandOutcome::Succeeded {
+                    stdout: output.stdout,
+                });
             }
             Ok(output) if source_identity.is_some() => {
                 anyhow::bail!(
@@ -232,7 +266,14 @@ async fn execute_repo_updater_command(
                         max_attempts,
                         worker.id
                     ));
-                    return Ok(false);
+                    return Ok(RepoUpdaterCommandOutcome::Failed {
+                        detail: format!(
+                            "{} exited {:?}: {}",
+                            repo_updater_command_name(command),
+                            output.status.code(),
+                            stderr
+                        ),
+                    });
                 }
             }
             Err(err) if source_identity.is_some() => {
@@ -257,13 +298,19 @@ async fn execute_repo_updater_command(
                         max_attempts,
                         worker.id
                     ));
-                    return Ok(false);
+                    return Ok(RepoUpdaterCommandOutcome::Failed {
+                        detail: format!(
+                            "{} transport failure: {}",
+                            repo_updater_command_name(command),
+                            err
+                        ),
+                    });
                 }
             }
         }
     }
 
-    Ok(false)
+    Ok(RepoUpdaterCommandOutcome::Unavailable)
 }
 
 fn parse_csv_env_var(var_name: &str) -> Option<Vec<String>> {
@@ -603,19 +650,20 @@ pub(super) async fn maybe_sync_repo_set_with_repo_updater(
     sync_roots: &[PathBuf],
     reporter: &HookReporter,
     source_identity: Option<&str>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<RepoUpdaterConvergenceReport>> {
+    let started = std::time::Instant::now();
     if sync_roots.len() <= 1 {
-        return Ok(());
+        return Ok(None);
     }
     if should_skip_remote_preflight(worker) {
         reporter.verbose("[RCH] repo_updater pre-sync skipped in mock mode");
-        return Ok(());
+        return Ok(None);
     }
 
     let repo_updater_roots = collect_repo_updater_roots_and_specs(sync_roots).await;
     if repo_updater_roots.specs.is_empty() {
         reporter.verbose("[RCH] repo_updater pre-sync skipped (no git origin remotes found)");
-        return Ok(());
+        return Ok(None);
     }
 
     let dirty_roots = match status_probe::local(&repo_updater_roots.roots).await {
@@ -627,7 +675,7 @@ pub(super) async fn maybe_sync_repo_set_with_repo_updater(
             reporter.verbose(&format!(
                 "[RCH] repo_updater pre-sync skipped (local status unconfirmed: {err})"
             ));
-            return Ok(());
+            return Ok(None);
         }
     };
     if !dirty_roots.is_empty() {
@@ -639,9 +687,10 @@ pub(super) async fn maybe_sync_repo_set_with_repo_updater(
         reporter.verbose(&format!(
             "[RCH] repo_updater pre-sync skipped (dirty/unavailable local sync roots: {joined})"
         ));
-        return Ok(());
+        return Ok(None);
     }
 
+    let required_repos = normalized_repo_strings(&repo_updater_roots.roots);
     let remote_unsuitable_roots =
         detect_remote_unsuitable_sync_roots(worker, &repo_updater_roots.roots, source_identity)
             .await?;
@@ -655,7 +704,30 @@ pub(super) async fn maybe_sync_repo_set_with_repo_updater(
             "[RCH] repo_updater pre-sync skipped (dirty/broken remote sync roots on {}: {joined})",
             worker.id
         ));
-        return Ok(());
+        let unsuitable_set: std::collections::BTreeSet<String> = remote_unsuitable_roots
+            .iter()
+            .map(|(path, _)| rch_common::normalize_convergence_repo_path(&path.to_string_lossy()))
+            .collect();
+        let observed_repos: Vec<String> = required_repos
+            .iter()
+            .filter(|r| !unsuitable_set.contains(*r))
+            .cloned()
+            .collect();
+        let missing_repos: Vec<String> = required_repos
+            .iter()
+            .filter(|r| unsuitable_set.contains(*r))
+            .cloned()
+            .collect();
+        return Ok(Some(RepoUpdaterConvergenceReport {
+            synced_count: observed_repos.len() as u32,
+            failed_count: missing_repos.len() as u32,
+            skipped_count: 0,
+            duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            failure: Some(format!("remote_unsuitable_sync_roots: {joined}")),
+            required_repos,
+            observed_repos,
+            missing_repos,
+        }));
     }
 
     let mut contract = RepoUpdaterAdapterContract::default();
@@ -730,11 +802,20 @@ pub(super) async fn maybe_sync_repo_set_with_repo_updater(
             err,
             err.remediation()
         ));
-        return Ok(());
+        return Ok(Some(RepoUpdaterConvergenceReport {
+            synced_count: 0,
+            failed_count: required_repos.len() as u32,
+            skipped_count: 0,
+            duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            failure: Some(format!("{} ({:?})", err.reason_code(), failure_kind)),
+            observed_repos: Vec::new(),
+            missing_repos: required_repos.clone(),
+            required_repos,
+        }));
     }
 
     // Read-only convergence preflight to surface policy/auth/drift issues before mutation.
-    let dry_run_ok = execute_repo_updater_command(
+    let dry_run = execute_repo_updater_command(
         worker,
         &contract,
         &request,
@@ -744,13 +825,13 @@ pub(super) async fn maybe_sync_repo_set_with_repo_updater(
         source_identity,
     )
     .await?;
-    if !dry_run_ok {
+    if !matches!(dry_run, RepoUpdaterCommandOutcome::Succeeded { .. }) {
         reporter.verbose(
             "[RCH] repo_updater dry-run did not complete cleanly; attempting sync apply anyway",
         );
     }
 
-    let sync_apply_ok = execute_repo_updater_command(
+    let sync_apply = execute_repo_updater_command(
         worker,
         &contract,
         &request,
@@ -760,20 +841,184 @@ pub(super) async fn maybe_sync_repo_set_with_repo_updater(
         source_identity,
     )
     .await?;
-    if sync_apply_ok {
-        // Post-apply non-mutating snapshot for diagnostics and observability.
-        let _ = execute_repo_updater_command(
-            worker,
-            &contract,
-            &request,
-            &repo_updater_roots.roots,
-            RepoUpdaterAdapterCommand::StatusNoFetch,
-            reporter,
-            source_identity,
-        )
-        .await?;
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match sync_apply {
+        RepoUpdaterCommandOutcome::Unavailable => Ok(None),
+        RepoUpdaterCommandOutcome::Failed { detail } => Ok(Some(RepoUpdaterConvergenceReport {
+            synced_count: 0,
+            failed_count: required_repos.len() as u32,
+            skipped_count: 0,
+            duration_ms,
+            failure: Some(detail),
+            observed_repos: Vec::new(),
+            missing_repos: required_repos.clone(),
+            required_repos,
+        })),
+        RepoUpdaterCommandOutcome::Succeeded { stdout } => {
+            // Post-apply non-mutating snapshot for diagnostics and observability.
+            let _ = execute_repo_updater_command(
+                worker,
+                &contract,
+                &request,
+                &repo_updater_roots.roots,
+                RepoUpdaterAdapterCommand::StatusNoFetch,
+                reporter,
+                source_identity,
+            )
+            .await?;
+            Ok(Some(parse_repo_updater_convergence_report(
+                &stdout,
+                required_repos,
+                duration_ms,
+            )))
+        }
     }
-    Ok(())
+}
+
+/// Parse structured `repo_updater` (`ru`) JSON output into a normalized
+/// convergence report, supporting both raw [`rch_common::RepoUpdaterJsonEnvelope`]
+/// output from `ru --json` and wrapped [`rch_common::RepoUpdaterAdapterResponse`]
+/// envelopes.
+pub(super) fn parse_repo_updater_convergence_report(
+    stdout: &[u8],
+    required_repos: Vec<String>,
+    duration_ms: u64,
+) -> RepoUpdaterConvergenceReport {
+    let mut observed_repos = required_repos.clone();
+    let mut missing_repos = Vec::new();
+    let mut synced_count = u32::try_from(required_repos.len()).unwrap_or(u32::MAX);
+    let mut failed_count = 0u32;
+    let mut skipped_count = 0u32;
+    let mut failure = None;
+
+    let mut parsed_summary: Option<rch_common::repo_updater_contract::RepoUpdaterSyncSummary> =
+        None;
+    let mut parsed_repos: Vec<rch_common::repo_updater_contract::RepoUpdaterRepoRecord> =
+        Vec::new();
+    let mut parsed_exit_code: Option<i32> = None;
+
+    if let Ok(parsed) = serde_json::from_slice::<rch_common::RepoUpdaterAdapterResponse>(stdout) {
+        parsed_summary = parsed.sync_summary;
+        parsed_repos = parsed.repos;
+        parsed_exit_code = parsed.envelope_meta.and_then(|meta| meta.exit_code);
+        if let Some(f) = parsed.failure {
+            failure = Some(format!("{:?}: {}", f.kind, f.message));
+        }
+    } else if let Ok(envelope) =
+        serde_json::from_slice::<rch_common::RepoUpdaterJsonEnvelope>(stdout)
+    {
+        parsed_exit_code = envelope.meta.and_then(|meta| meta.exit_code);
+        if let Some(summary_val) = envelope.data.get("summary")
+            && let Ok(summary) = serde_json::from_value::<
+                rch_common::repo_updater_contract::RepoUpdaterSyncSummary,
+            >(summary_val.clone())
+        {
+            parsed_summary = Some(summary);
+        }
+        if let Some(repos_val) = envelope.data.get("repos")
+            && let Ok(repos) = serde_json::from_value::<
+                Vec<rch_common::repo_updater_contract::RepoUpdaterRepoRecord>,
+            >(repos_val.clone())
+        {
+            parsed_repos = repos;
+        }
+        if let Some(err_val) = envelope
+            .data
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            && !err_val.trim().is_empty()
+        {
+            failure = Some(err_val.trim().to_string());
+        }
+    }
+
+    if let Some(summary) = parsed_summary {
+        let ok_count = summary
+            .cloned
+            .saturating_add(summary.pulled)
+            .max(summary.total.saturating_sub(summary.failed));
+        synced_count = u32::try_from(ok_count).unwrap_or(u32::MAX);
+        failed_count = u32::try_from(summary.failed).unwrap_or(u32::MAX);
+        skipped_count = u32::try_from(summary.skipped).unwrap_or(u32::MAX);
+        if summary.failed > 0 && failure.is_none() {
+            failure = Some(format!(
+                "repo_updater reported {} failed repo(s)",
+                summary.failed
+            ));
+        }
+    }
+
+    if !parsed_repos.is_empty() {
+        let mut obs = Vec::new();
+        let mut miss = Vec::new();
+        for repo in &parsed_repos {
+            let raw_path = repo
+                .path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| repo.repo.clone());
+            let norm = rch_common::normalize_convergence_repo_path(&raw_path);
+            if norm.is_empty() {
+                continue;
+            }
+            let bad_action = repo
+                .action
+                .as_deref()
+                .is_some_and(|a| matches!(a, "failed" | "conflict" | "missing" | "error"));
+            let bad_status = repo.status.as_deref().is_some_and(|s| {
+                matches!(s, "failed" | "conflict" | "missing" | "error" | "dirty")
+            });
+            if bad_action || bad_status || repo.dirty == Some(true) {
+                miss.push(norm);
+            } else {
+                obs.push(norm);
+            }
+        }
+        obs.sort();
+        obs.dedup();
+        miss.sort();
+        miss.dedup();
+        if !obs.is_empty() || !miss.is_empty() {
+            observed_repos = obs;
+            missing_repos = miss;
+        }
+    }
+
+    if let Some(code) = parsed_exit_code {
+        let disposition = rch_common::classify_exit_code(code);
+        if disposition != rch_common::repo_updater_contract::RepoUpdaterExitDisposition::Success
+            && failure.is_none()
+        {
+            failure = Some(format!(
+                "repo_updater exited with {:?} (code {code})",
+                disposition
+            ));
+        }
+    }
+
+    if (failed_count > 0 || failure.is_some()) && missing_repos.is_empty() {
+        let obs_set: std::collections::BTreeSet<&str> =
+            observed_repos.iter().map(String::as_str).collect();
+        let uncovered: Vec<String> = required_repos
+            .iter()
+            .filter(|r| !obs_set.contains(r.as_str()))
+            .cloned()
+            .collect();
+        if !uncovered.is_empty() {
+            missing_repos = uncovered;
+        }
+    }
+
+    RepoUpdaterConvergenceReport {
+        required_repos,
+        observed_repos,
+        missing_repos,
+        synced_count,
+        failed_count,
+        skipped_count,
+        duration_ms,
+        failure,
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -1227,5 +1472,48 @@ mod origin_probe_tests {
                 .all(|root| !root.exists())
         );
         assert_processes_reaped(&roots[..MAX_CONCURRENT_ORIGIN_PROBES]).await;
+    }
+
+    #[test]
+    fn parse_repo_updater_convergence_report_handles_raw_envelope_and_partial_failures() {
+        let required = vec![
+            "/data/projects/app".to_string(),
+            "/data/projects/dep-lib".to_string(),
+        ];
+        let raw_envelope = br#"{
+            "generated_at": "2026-12-13T18:00:00Z",
+            "version": "1.2.1",
+            "output_format": "json",
+            "command": "sync",
+            "data": {
+                "summary": { "total": 2, "cloned": 0, "pulled": 1, "skipped": 0, "failed": 1 },
+                "repos": [
+                    { "repo": "org/app", "path": "/data/projects/app", "action": "pull", "status": "updated", "dirty": false },
+                    { "repo": "org/dep-lib", "path": "/data/projects/dep-lib", "action": "failed", "status": "dirty", "dirty": true }
+                ]
+            },
+            "meta": { "duration_seconds": 2, "exit_code": 1 }
+        }"#;
+
+        let report = parse_repo_updater_convergence_report(raw_envelope, required.clone(), 420);
+        assert_eq!(report.required_repos, required);
+        assert_eq!(report.observed_repos, vec!["/data/projects/app"]);
+        assert_eq!(report.missing_repos, vec!["/data/projects/dep-lib"]);
+        assert_eq!(report.synced_count, 1);
+        assert_eq!(report.failed_count, 1);
+        assert_eq!(report.duration_ms, 420);
+        assert!(
+            report
+                .failure
+                .as_deref()
+                .is_some_and(|msg| msg.contains("failed")),
+            "partial failure must carry a failure reason: {:?}",
+            report.failure
+        );
+
+        let fallback = parse_repo_updater_convergence_report(b"not json", required.clone(), 10);
+        assert_eq!(fallback.observed_repos, required);
+        assert!(fallback.missing_repos.is_empty());
+        assert!(fallback.failure.is_none());
     }
 }

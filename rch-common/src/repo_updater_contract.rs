@@ -1474,6 +1474,190 @@ fn repo_spec_is_allowlisted(spec: &str, allowlist: &[String]) -> bool {
     })
 }
 
+/// Wire schema version for authenticated client-to-daemon repo convergence observations.
+pub const REPO_CONVERGENCE_OBSERVATION_SCHEMA_VERSION: u32 = 1;
+
+/// Maximum number of repositories accepted in one convergence observation payload.
+pub const MAX_CONVERGENCE_OBSERVATION_REPOS: usize = 512;
+
+/// Normalize a repository path lexically while preserving its full hierarchy so
+/// two distinct projects that share a package directory name never collide.
+#[must_use]
+pub fn normalize_convergence_repo_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let path = Path::new(trimmed);
+    let mut is_absolute = false;
+    let mut segments: Vec<String> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir => {
+                is_absolute = true;
+            }
+            Component::Prefix(prefix) => {
+                segments.push(prefix.as_os_str().to_string_lossy().into_owned());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Some(last) = segments.last()
+                    && last != ".."
+                {
+                    segments.pop();
+                } else if !is_absolute {
+                    segments.push("..".to_string());
+                }
+            }
+            Component::Normal(part) => {
+                segments.push(part.to_string_lossy().into_owned());
+            }
+        }
+    }
+    if is_absolute {
+        if segments.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", segments.join("/"))
+        }
+    } else {
+        segments.join("/")
+    }
+}
+
+/// Compute a deterministic, order-independent closure version digest over
+/// normalized required repository roots (and optional revision/source basis).
+#[must_use]
+pub fn compute_convergence_closure_version(
+    required_repos: &[String],
+    revision_hint: Option<&str>,
+) -> String {
+    let mut normalized: Vec<String> = required_repos
+        .iter()
+        .map(|repo| normalize_convergence_repo_path(repo))
+        .filter(|repo| !repo.is_empty())
+        .collect();
+    normalized.sort();
+    normalized.dedup();
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"rch-repo-convergence-closure-v1\n");
+    for repo in &normalized {
+        hasher.update(repo.len().to_string().as_bytes());
+        hasher.update(b":");
+        hasher.update(repo.as_bytes());
+        hasher.update(b"\n");
+    }
+    if let Some(rev) = revision_hint.map(str::trim).filter(|rev| !rev.is_empty()) {
+        hasher.update(b"rev:");
+        hasher.update(rev.len().to_string().as_bytes());
+        hasher.update(b":");
+        hasher.update(rev.as_bytes());
+        hasher.update(b"\n");
+    }
+    let hex = hasher.finalize().to_hex();
+    hex[..32].to_string()
+}
+
+/// Authenticated per-build repository convergence observation posted from `rch`
+/// to `rchd` (`POST /repo-convergence/observe`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoConvergenceObservationRequest {
+    pub schema_version: u32,
+    pub worker_id: String,
+    pub build_id: u64,
+    pub local_wrapper_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_incarnation: Option<String>,
+    /// Worker namespace (canonical checkout vs isolated/lane mirror).
+    pub namespace: String,
+    /// Canonical primary project root path (distinguishes identical package names across projects).
+    pub closure_key: String,
+    /// Deterministic order-independent version digest of the admitted closure.
+    pub closure_version: String,
+    /// Full canonical paths of all repositories required by this admitted build.
+    pub required_repos: Vec<String>,
+    /// Full canonical paths verified present/synchronized on the worker.
+    #[serde(default)]
+    pub observed_repos: Vec<String>,
+    /// Full canonical paths known missing, dirty, or failed on the worker.
+    #[serde(default)]
+    pub missing_repos: Vec<String>,
+    #[serde(default)]
+    pub synced_count: u32,
+    #[serde(default)]
+    pub failed_count: u32,
+    #[serde(default)]
+    pub skipped_count: u32,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+    pub observed_at_unix_ms: i64,
+    /// Monotonic sequence number within the build to guard against reordered replies.
+    #[serde(default)]
+    pub report_seq: u64,
+}
+
+impl RepoConvergenceObservationRequest {
+    /// Validate structural bounds and identity fields before daemon ingestion.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version != REPO_CONVERGENCE_OBSERVATION_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported schema_version {} (expected {})",
+                self.schema_version, REPO_CONVERGENCE_OBSERVATION_SCHEMA_VERSION
+            ));
+        }
+        if self.worker_id.trim().is_empty() {
+            return Err("worker_id cannot be empty".to_string());
+        }
+        if self.build_id == 0 {
+            return Err("build_id must be non-zero".to_string());
+        }
+        if self.local_wrapper_id.trim().is_empty() {
+            return Err("local_wrapper_id cannot be empty".to_string());
+        }
+        if self.namespace.trim().is_empty() {
+            return Err("namespace cannot be empty".to_string());
+        }
+        if self.closure_key.trim().is_empty() {
+            return Err("closure_key cannot be empty".to_string());
+        }
+        if self.closure_version.trim().is_empty() {
+            return Err("closure_version cannot be empty".to_string());
+        }
+        if self.required_repos.is_empty() {
+            return Err("required_repos cannot be empty".to_string());
+        }
+        if self.required_repos.len() > MAX_CONVERGENCE_OBSERVATION_REPOS
+            || self.observed_repos.len() > MAX_CONVERGENCE_OBSERVATION_REPOS
+            || self.missing_repos.len() > MAX_CONVERGENCE_OBSERVATION_REPOS
+        {
+            return Err(format!(
+                "repository list exceeds maximum bound of {MAX_CONVERGENCE_OBSERVATION_REPOS}"
+            ));
+        }
+        if self.observed_at_unix_ms <= 0 {
+            return Err("observed_at_unix_ms must be positive".to_string());
+        }
+        Ok(())
+    }
+}
+
+/// Daemon acknowledgement for `POST /repo-convergence/observe`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoConvergenceObservationResponse {
+    pub status: String,
+    pub worker_id: String,
+    pub build_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drift_state: Option<String>,
+    #[serde(default)]
+    pub accepted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2097,5 +2281,102 @@ mod tests {
                 .expect("exit code present"),
             0
         );
+    }
+
+    #[test]
+    fn convergence_repo_path_normalization_and_closure_version_are_deterministic() {
+        assert_eq!(
+            normalize_convergence_repo_path(" /data/projects/alpha/./common/ "),
+            "/data/projects/alpha/common"
+        );
+        assert_eq!(
+            normalize_convergence_repo_path("/data/projects/alpha/sub/../common/"),
+            "/data/projects/alpha/common"
+        );
+        assert_eq!(normalize_convergence_repo_path("   "), "");
+        assert_eq!(normalize_convergence_repo_path("/"), "/");
+
+        let order_a = vec![
+            "/data/projects/alpha/common/".to_string(),
+            "/data/projects/alpha/app".to_string(),
+        ];
+        let order_b = vec![
+            "/data/projects/alpha/app".to_string(),
+            "/data/projects/alpha/./common".to_string(),
+            "/data/projects/alpha/app".to_string(),
+        ];
+        let beta_same_pkg_name = vec![
+            "/data/projects/beta/app".to_string(),
+            "/data/projects/beta/common".to_string(),
+        ];
+        let v_a = compute_convergence_closure_version(&order_a, None);
+        let v_b = compute_convergence_closure_version(&order_b, None);
+        let v_beta = compute_convergence_closure_version(&beta_same_pkg_name, None);
+        let v_with_rev = compute_convergence_closure_version(&order_a, Some("abc123"));
+
+        assert_eq!(v_a.len(), 32);
+        assert_eq!(v_a, v_b, "closure version must be order-independent");
+        assert_ne!(
+            v_a, v_beta,
+            "same package basename under different projects must hash distinctly"
+        );
+        assert_ne!(
+            v_a, v_with_rev,
+            "explicit revision hint must perturb closure version"
+        );
+    }
+
+    #[test]
+    fn convergence_observation_request_validation_enforces_bounds() {
+        let valid = RepoConvergenceObservationRequest {
+            schema_version: REPO_CONVERGENCE_OBSERVATION_SCHEMA_VERSION,
+            worker_id: "worker-a".to_string(),
+            build_id: 42,
+            local_wrapper_id: "wrap-42".to_string(),
+            daemon_incarnation: Some("inc-1".to_string()),
+            namespace: "canonical:/data/projects".to_string(),
+            closure_key: "/data/projects/app".to_string(),
+            closure_version: compute_convergence_closure_version(
+                &["/data/projects/app".to_string()],
+                None,
+            ),
+            required_repos: vec!["/data/projects/app".to_string()],
+            observed_repos: vec!["/data/projects/app".to_string()],
+            missing_repos: Vec::new(),
+            synced_count: 1,
+            failed_count: 0,
+            skipped_count: 0,
+            duration_ms: 12,
+            failure: None,
+            observed_at_unix_ms: 1_770_000_000_000,
+            report_seq: 1,
+        };
+        valid.validate().expect("valid request must pass");
+
+        let mut bad = valid.clone();
+        bad.schema_version = 99;
+        assert!(bad.validate().is_err());
+
+        let mut bad = valid.clone();
+        bad.build_id = 0;
+        assert!(bad.validate().is_err());
+
+        let mut bad = valid.clone();
+        bad.local_wrapper_id = "  ".to_string();
+        assert!(bad.validate().is_err());
+
+        let mut bad = valid.clone();
+        bad.required_repos.clear();
+        assert!(bad.validate().is_err());
+
+        let mut bad = valid.clone();
+        bad.required_repos = (0..=MAX_CONVERGENCE_OBSERVATION_REPOS)
+            .map(|i| format!("/data/projects/r{i}"))
+            .collect();
+        assert!(bad.validate().is_err());
+
+        let mut bad = valid;
+        bad.observed_at_unix_ms = 0;
+        assert!(bad.validate().is_err());
     }
 }

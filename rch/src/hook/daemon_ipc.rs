@@ -1295,6 +1295,33 @@ pub(crate) async fn disable_worker_for_fault(
     Ok(())
 }
 
+/// Report an authenticated per-build repository convergence observation to the
+/// daemon: `POST /repo-convergence/observe\n{json}\n` (`bd-vvmd.3.2`).
+///
+/// Best-effort and fail-open: a missing, busy, or older daemon that does not
+/// recognize `/repo-convergence/observe` never blocks or fails a build.
+pub(crate) async fn report_repo_convergence_observation(
+    socket_path: &str,
+    observation: &rch_common::RepoConvergenceObservationRequest,
+) -> anyhow::Result<()> {
+    if !Path::new(socket_path).exists() {
+        return Ok(());
+    }
+
+    let stream = match timeout(Duration::from_secs(2), UnixStream::connect(socket_path)).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return Err(e.into()),
+        Err(_) => return Ok(()),
+    };
+    let (reader, mut writer) = stream.into_split();
+
+    let payload = serde_json::to_string(observation)?;
+    let request = format!("POST /repo-convergence/observe\n{payload}\n");
+    write_daemon_request(&mut writer, request.as_bytes(), daemon_io_timeout()).await?;
+    let _ = read_daemon_ack(reader, daemon_io_timeout()).await;
+    Ok(())
+}
+
 /// URL percent-encoding for query parameters.
 ///
 /// Encodes characters that are not URL-safe (RFC 3986 unreserved characters).
@@ -2871,5 +2898,67 @@ mod bounded_ipc_tests {
             probes, 1,
             "unrecorded ownership must stop before another wait"
         );
+    }
+
+    #[tokio::test]
+    async fn report_repo_convergence_observation_frames_post_and_is_fail_open() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing_sock = dir.path().join("missing.sock");
+        let obs = rch_common::RepoConvergenceObservationRequest {
+            schema_version: rch_common::REPO_CONVERGENCE_OBSERVATION_SCHEMA_VERSION,
+            worker_id: "worker-a".to_string(),
+            build_id: 77,
+            local_wrapper_id: "wrap-77".to_string(),
+            daemon_incarnation: None,
+            namespace: "canonical:/data/projects".to_string(),
+            closure_key: "/data/projects/app".to_string(),
+            closure_version: rch_common::compute_convergence_closure_version(
+                &["/data/projects/app".to_string()],
+                None,
+            ),
+            required_repos: vec!["/data/projects/app".to_string()],
+            observed_repos: vec!["/data/projects/app".to_string()],
+            missing_repos: Vec::new(),
+            synced_count: 1,
+            failed_count: 0,
+            skipped_count: 0,
+            duration_ms: 5,
+            failure: None,
+            observed_at_unix_ms: 1_770_000_000_000,
+            report_seq: 2,
+        };
+
+        // Missing daemon socket must fail open without error.
+        report_repo_convergence_observation(missing_sock.to_str().unwrap(), &obs)
+            .await
+            .expect("missing socket should fail open");
+
+        // Real Unix socket listener verifies exact wire framing AND fail-open on 404.
+        let sock = dir.path().join("rch.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).expect("bind unix listener");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut reader = BufReader::new(&mut stream);
+            let mut line1 = String::new();
+            let mut line2 = String::new();
+            reader.read_line(&mut line1).await.expect("read line1");
+            reader.read_line(&mut line2).await.expect("read line2");
+            assert_eq!(line1.trim(), "POST /repo-convergence/observe");
+            let decoded: rch_common::RepoConvergenceObservationRequest =
+                serde_json::from_str(line2.trim()).expect("valid JSON observation payload");
+            assert_eq!(decoded.build_id, 77);
+            assert_eq!(decoded.worker_id, "worker-a");
+            assert_eq!(decoded.report_seq, 2);
+            // Simulate an older daemon that does not know this endpoint.
+            stream
+                .write_all(b"HTTP/1.1 404 Not Found\r\n\r\n")
+                .await
+                .expect("write 404");
+        });
+
+        report_repo_convergence_observation(sock.to_str().unwrap(), &obs)
+            .await
+            .expect("older daemon 404 must still fail open");
+        server.await.expect("server task completed");
     }
 }

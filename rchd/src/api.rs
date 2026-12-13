@@ -29,8 +29,9 @@ use rch_common::job_identity::{DurableJobLease, LOCAL_WRAPPER_ID_PREFIX};
 use rch_common::process_identity::{OwnerPresence, ProcessIdentity, owner_presence};
 use rch_common::readiness::PoolReadiness;
 use rch_common::{
-    ApiError, BuildHeartbeatRequest, BuildRecord, BuildStats, BypassRecord, BypassRecordStore,
-    CircuitState, CommandPriority, ErrorCode, ReleaseRequest, RequiredRuntime,
+    ApiError, BuildHeartbeatRequest, BuildLocation, BuildRecord, BuildStats, BypassRecord,
+    BypassRecordStore, CircuitState, CommandPriority, ErrorCode, ReleaseRequest,
+    RepoConvergenceObservationRequest, RepoConvergenceObservationResponse, RequiredRuntime,
     SELECTION_RESPONSE_PROTOCOL_VERSION, SavedTimeStats, SelectedWorker, SelectionReason,
     SelectionRequest, SelectionResponse, WorkerId, WorkerStatus, default_bypass_record_path,
 };
@@ -259,6 +260,8 @@ enum ApiRequest {
     RepoConvergenceRepair {
         worker_id: WorkerId,
     },
+    /// Ingest an authenticated per-build repo convergence observation (`bd-vvmd.3.2`).
+    RepoConvergenceObserve,
 }
 
 // ============================================================================
@@ -1403,6 +1406,11 @@ async fn handle_connection_with_metrics(
         Ok(ApiRequest::WorkerDrain { worker_id }) => {
             metrics::inc_requests("worker-drain");
             let response = handle_worker_drain(&ctx, &worker_id).await;
+            if response.status == "ok" {
+                ctx.repo_convergence
+                    .invalidate_worker(&worker_id, "worker_drained")
+                    .await;
+            }
             log_worker_admin_action("drain", &worker_id, &response.status, peer_pid).await;
             (serde_json::to_string(&response)?, "application/json")
         }
@@ -1421,6 +1429,11 @@ async fn handle_connection_with_metrics(
             metrics::inc_requests("worker-disable");
             let response =
                 handle_worker_disable(&ctx, &worker_id, reason, drain_first, for_secs).await;
+            if response.status == "ok" {
+                ctx.repo_convergence
+                    .invalidate_worker(&worker_id, "worker_disabled")
+                    .await;
+            }
             log_worker_admin_action("disable", &worker_id, &response.status, peer_pid).await;
             (serde_json::to_string(&response)?, "application/json")
         }
@@ -1496,6 +1509,46 @@ async fn handle_connection_with_metrics(
             metrics::inc_requests("repo-convergence-repair");
             let response = handle_repo_convergence_repair(&ctx, &worker_id).await;
             (serde_json::to_string(&response)?, "application/json")
+        }
+        Ok(ApiRequest::RepoConvergenceObserve) => {
+            metrics::inc_requests("repo-convergence-observe");
+            let mut body = String::new();
+            match tokio::time::timeout(
+                Duration::from_secs(5),
+                read_line_with_limit(&mut reader, &mut body, MAX_LINE_SIZE),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => return Err(e),
+                Err(_) => {
+                    warn!("Repo convergence observation body read timed out");
+                    return Ok(());
+                }
+            }
+            let payload = body.trim();
+            if payload.is_empty() {
+                (
+                    "{\"status\":\"error\",\"accepted\":false,\"reason\":\"empty observation payload\"}"
+                        .to_string(),
+                    "application/json",
+                )
+            } else {
+                match serde_json::from_str::<RepoConvergenceObservationRequest>(payload) {
+                    Ok(observation) => {
+                        let response = handle_repo_convergence_observe(&ctx, observation).await;
+                        (serde_json::to_string(&response)?, "application/json")
+                    }
+                    Err(e) => {
+                        warn!("Failed to parse repo convergence observation JSON: {}", e);
+                        (
+                            "{\"status\":\"error\",\"accepted\":false,\"reason\":\"invalid observation payload\"}"
+                                .to_string(),
+                            "application/json",
+                        )
+                    }
+                }
+            }
         }
         Err(e) => return Err(e),
     };
@@ -2406,6 +2459,12 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
                     Some(id) => Ok(ApiRequest::RepoConvergenceRepair { worker_id: id }),
                     None => Err(anyhow!("Missing required 'worker' parameter for repair")),
                 };
+            }
+            "/repo-convergence/observe" => {
+                if method != "POST" {
+                    return Err(anyhow!("Observe endpoint requires POST method"));
+                }
+                return Ok(ApiRequest::RepoConvergenceObserve);
             }
             _ => return Err(anyhow!("Unknown convergence endpoint: {}", path_only)),
         }
@@ -5744,6 +5803,27 @@ async fn handle_release_worker_from(
     let slots_done = started.elapsed();
 
     if let Some(ref rec) = record {
+        // Expire cached repo convergence observations whenever ownership,
+        // topology, live-checkout, or worker-fault drift is confirmed by the
+        // build's authenticated owner (`bd-vvmd.3.2`).
+        if request.worker_source_topology_mismatch.is_some() {
+            ctx.repo_convergence
+                .invalidate_worker(&release_worker_id, "source_topology_mismatch")
+                .await;
+        } else if exit_code != 0 && request.worker_live_checkout_refused {
+            ctx.repo_convergence
+                .invalidate_worker(&release_worker_id, "live_checkout_refused")
+                .await;
+        } else if exit_code != 0 && request.worker_source_busy {
+            ctx.repo_convergence
+                .invalidate_worker(&release_worker_id, "source_ownership_busy")
+                .await;
+        } else if exit_code != 0 && (request.worker_fault || worker_disk_full) {
+            ctx.repo_convergence
+                .invalidate_worker(&release_worker_id, "worker_fault_drift")
+                .await;
+        }
+
         // The owner-validated worker refused this project's source because it
         // is a live checkout there; every later sync would be refused too.
         if exit_code != 0 && request.worker_live_checkout_refused {
@@ -7458,8 +7538,75 @@ async fn handle_repo_convergence_repair(
             action: "none".into(),
             previous_state: "stale".into(),
             new_state: "stale".into(),
-            message: "Worker not tracked — daemon-side repo convergence adapter is not wired; per-build sync runs on demand via rch.".into(),
+            message:
+                "Worker not tracked — no authenticated build convergence observations recorded yet."
+                    .into(),
         }),
+    }
+}
+
+/// Handle POST /repo-convergence/observe — ingest an authenticated per-build
+/// repository convergence observation (`bd-vvmd.3.2`).
+///
+/// Authenticates the report against the daemon's active remote build ownership
+/// (`build_id`, `worker_id`, `local_wrapper_id`) and live worker pool before
+/// updating `RepoConvergenceService`. Unauthenticated, cross-incarnation, or
+/// reordered observations are rejected cleanly without mutating state.
+async fn handle_repo_convergence_observe(
+    ctx: &DaemonContext,
+    observation: RepoConvergenceObservationRequest,
+) -> RepoConvergenceObservationResponse {
+    let worker_id_str = observation.worker_id.clone();
+    let build_id = observation.build_id;
+    let reject = |reason: String| RepoConvergenceObservationResponse {
+        status: "rejected".into(),
+        worker_id: worker_id_str.clone(),
+        build_id,
+        drift_state: None,
+        accepted: false,
+        reason: Some(reason),
+    };
+
+    if let Err(err) = observation.validate() {
+        return reject(err);
+    }
+    if ctx.history.ownership_failed() {
+        return reject("durable ownership uncertain; restart required".into());
+    }
+
+    let wid = WorkerId::new(&observation.worker_id);
+    if ctx.pool.get(&wid).await.is_none() {
+        return reject(format!("unknown worker {}", observation.worker_id));
+    }
+
+    let Some(active) = ctx.history.active_build(build_id) else {
+        return reject(format!("build {build_id} is not an active remote build"));
+    };
+    if active.location != BuildLocation::Remote
+        || active.worker_id != observation.worker_id
+        || active.local_wrapper_id.as_deref() != Some(observation.local_wrapper_id.as_str())
+    {
+        return reject("build ownership mismatch".into());
+    }
+
+    match ctx
+        .repo_convergence
+        .record_build_observation(&observation)
+        .await
+    {
+        Ok(result) => RepoConvergenceObservationResponse {
+            status: if result.accepted {
+                "ok".into()
+            } else {
+                "ignored".into()
+            },
+            worker_id: worker_id_str,
+            build_id,
+            drift_state: Some(result.drift_state.to_string()),
+            accepted: result.accepted,
+            reason: Some(result.reason),
+        },
+        Err(err) => reject(err),
     }
 }
 
@@ -7504,6 +7651,8 @@ mod tests {
         let history = Arc::new(BuildHistory::new(100));
         let mut selector = WorkerSelector::new();
         selector.set_build_history(history.clone());
+        let admission_state = RestartAdmissionState::default();
+        let incarnation = admission_state.incarnation().to_owned();
         DaemonContext {
             pool,
             worker_selector: Arc::new(selector),
@@ -7511,9 +7660,13 @@ mod tests {
             telemetry: Arc::new(TelemetryStore::new(Duration::from_secs(300), None)),
             benchmark_queue: Arc::new(BenchmarkQueue::new(ChronoDuration::minutes(5))),
             benchmark_trigger: make_test_benchmark_trigger(),
-            repo_convergence: Arc::new(crate::repo_convergence::RepoConvergenceService::new(
-                events.clone(),
-            )),
+            repo_convergence: Arc::new(
+                crate::repo_convergence::RepoConvergenceService::with_reconciliation_and_incarnation(
+                    events.clone(),
+                    rch_common::remediation_config::ReconciliationConfig::default(),
+                    incarnation,
+                ),
+            ),
             cancellation: Arc::new(crate::cancellation::CancellationOrchestrator::new(
                 crate::cancellation::CancellationConfig::default(),
                 events.clone(),
@@ -7532,7 +7685,7 @@ mod tests {
             client_lease_dir: crate::test_client_lease_directory(),
             client_lease_scans: Arc::new(tokio::sync::Semaphore::new(1)),
             client_lease_census: Default::default(),
-            admission_barrier: Arc::new(tokio::sync::RwLock::new(RestartAdmissionState::default())),
+            admission_barrier: Arc::new(tokio::sync::RwLock::new(admission_state)),
         }
     }
 
@@ -21291,6 +21444,192 @@ mod tests {
         let _guard = test_guard!();
         let result = parse_request("GET /repo-convergence/unknown");
         assert!(result.is_err(), "Unknown subpath should error");
+    }
+
+    #[test]
+    fn test_parse_convergence_observe_route_requires_post() {
+        let _guard = test_guard!();
+        assert!(matches!(
+            parse_request("POST /repo-convergence/observe").unwrap(),
+            ApiRequest::RepoConvergenceObserve
+        ));
+        assert!(parse_request("GET /repo-convergence/observe").is_err());
+    }
+
+    #[tokio::test]
+    async fn test_convergence_observe_two_workers_missing_and_valid_and_auth_guards() {
+        let _guard = test_guard!();
+        let pool = WorkerPool::new();
+        for (id, host) in [("worker-a", "10.0.0.1"), ("worker-b", "10.0.0.2")] {
+            pool.add_worker(rch_common::WorkerConfig {
+                id: WorkerId::new(id),
+                host: host.to_string(),
+                user: "ubuntu".to_string(),
+                identity_file: "~/.ssh/id_rsa".to_string(),
+                total_slots: 4,
+                priority: 100,
+                tags: vec!["rust".to_string()],
+                ..Default::default()
+            })
+            .await;
+        }
+        let ctx = make_test_context(pool);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let incarnation = ctx.repo_convergence.daemon_incarnation().to_string();
+
+        // Start two real active remote builds — one on worker-a, one on worker-b.
+        let build_a = ctx
+            .history
+            .start_active_build_with_wrapper(
+                "app".to_string(),
+                "worker-a".to_string(),
+                "cargo check".to_string(),
+                1001,
+                Some("rchw-owner-a".to_string()),
+                1,
+                BuildLocation::Remote,
+            )
+            .id;
+        let build_b = ctx
+            .history
+            .start_active_build_with_wrapper(
+                "app".to_string(),
+                "worker-b".to_string(),
+                "cargo check".to_string(),
+                1002,
+                Some("rchw-owner-b".to_string()),
+                1,
+                BuildLocation::Remote,
+            )
+            .id;
+
+        async fn send_socket_request(ctx: &DaemonContext, payload: &str) -> serde_json::Value {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let (shutdown_tx, _) = tokio::sync::mpsc::channel(1);
+            let task = tokio::spawn(handle_connection(server, ctx.clone(), shutdown_tx));
+            client.write_all(payload.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            tokio::time::timeout(Duration::from_secs(5), client.read_to_string(&mut response))
+                .await
+                .expect("socket response deadline")
+                .unwrap();
+            task.await.unwrap().unwrap();
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+        }
+
+        let required = vec![
+            "/data/projects/app".to_string(),
+            "/data/projects/sibling-dep".to_string(),
+        ];
+        let version = rch_common::compute_convergence_closure_version(&required, None);
+
+        // 1. Unauthenticated / wrong wrapper owner is rejected without mutating state.
+        let forged = RepoConvergenceObservationRequest {
+            schema_version: rch_common::REPO_CONVERGENCE_OBSERVATION_SCHEMA_VERSION,
+            worker_id: "worker-a".to_string(),
+            build_id: build_a,
+            local_wrapper_id: "rchw-wrong-owner".to_string(),
+            daemon_incarnation: Some(incarnation.clone()),
+            namespace: "canonical:/data/projects".to_string(),
+            closure_key: "/data/projects/app".to_string(),
+            closure_version: version.clone(),
+            required_repos: required.clone(),
+            observed_repos: required.clone(),
+            missing_repos: vec![],
+            synced_count: 2,
+            failed_count: 0,
+            skipped_count: 0,
+            duration_ms: 25,
+            failure: None,
+            observed_at_unix_ms: now_ms,
+            report_seq: 1,
+        };
+        let forged_resp = send_socket_request(
+            &ctx,
+            &format!(
+                "POST /repo-convergence/observe\n{}\n",
+                serde_json::to_string(&forged).unwrap()
+            ),
+        )
+        .await;
+        assert_eq!(forged_resp["accepted"], false);
+        assert_eq!(forged_resp["status"], "rejected");
+
+        // 2. Worker-A posts a valid converged observation over the real socket.
+        let obs_a = RepoConvergenceObservationRequest {
+            local_wrapper_id: "rchw-owner-a".to_string(),
+            ..forged.clone()
+        };
+        let resp_a = send_socket_request(
+            &ctx,
+            &format!(
+                "POST /repo-convergence/observe\n{}\n",
+                serde_json::to_string(&obs_a).unwrap()
+            ),
+        )
+        .await;
+        assert_eq!(resp_a["accepted"], true);
+        assert_eq!(resp_a["drift_state"], "ready");
+
+        // 3. Worker-B posts a partial failure observation missing `/data/projects/sibling-dep`.
+        let obs_b = RepoConvergenceObservationRequest {
+            worker_id: "worker-b".to_string(),
+            build_id: build_b,
+            local_wrapper_id: "rchw-owner-b".to_string(),
+            observed_repos: vec!["/data/projects/app".to_string()],
+            missing_repos: vec!["/data/projects/sibling-dep".to_string()],
+            synced_count: 1,
+            failed_count: 1,
+            failure: Some("sibling sync failed".to_string()),
+            ..forged
+        };
+        let resp_b = send_socket_request(
+            &ctx,
+            &format!(
+                "POST /repo-convergence/observe\n{}\n",
+                serde_json::to_string(&obs_b).unwrap()
+            ),
+        )
+        .await;
+        assert_eq!(resp_b["accepted"], true);
+        assert_eq!(resp_b["drift_state"], "drifting");
+
+        // 4. Two-worker GET /repo-convergence/status reports ready on worker-a and
+        // exact missing `/data/projects/sibling-dep` on worker-b.
+        let status = send_socket_request(&ctx, "GET /repo-convergence/status\n").await;
+        assert_eq!(status["status"], "converging");
+        assert_eq!(status["summary"]["total_workers"], 2);
+        assert_eq!(status["summary"]["ready"], 1);
+        assert_eq!(status["summary"]["drifting"], 1);
+        let workers = status["workers"].as_array().unwrap();
+        assert_eq!(workers[0]["worker_id"], "worker-a");
+        assert_eq!(workers[0]["drift_state"], "ready");
+        assert_eq!(workers[0]["missing_repos"].as_array().unwrap().len(), 0);
+        assert_eq!(workers[1]["worker_id"], "worker-b");
+        assert_eq!(workers[1]["drift_state"], "drifting");
+        assert_eq!(
+            workers[1]["missing_repos"],
+            serde_json::json!(["/data/projects/sibling-dep"])
+        );
+
+        // 5. Releasing worker-a with worker_live_checkout_refused invalidates worker-a to stale.
+        let release_resp = send_socket_request(
+            &ctx,
+            &format!(
+                "POST /release-worker?worker=worker-a&slots=1&build_id={build_a}&local_wrapper_id=rchw-owner-a&exit_code=1&worker_live_checkout_refused=1\n"
+            ),
+        )
+        .await;
+        assert_eq!(release_resp, serde_json::json!({}));
+        assert_eq!(
+            ctx.repo_convergence
+                .get_drift_state(&WorkerId::new("worker-a"))
+                .await,
+            crate::repo_convergence::ConvergenceDriftState::Stale
+        );
     }
 
     // ------------------------------------------------------------------

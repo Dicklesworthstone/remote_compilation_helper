@@ -1782,12 +1782,18 @@ async fn async_main() -> Result<()> {
     };
     let alert_manager = Arc::new(alerts::AlertManager::new(alert_config));
 
-    // bd-28xs5: source reconciliation windows/bounds from the central remediation
-    // config (remediation.reconciliation) rather than rchd module constants.
+    let admission_barrier_state = restart_admission::RestartAdmissionState::default();
+    let daemon_incarnation = admission_barrier_state.incarnation().to_owned();
+    let admission_barrier = Arc::new(RwLock::new(admission_barrier_state));
+
+    // bd-28xs5 + bd-vvmd.3.2: source reconciliation windows/bounds from the
+    // central remediation config and bind the service to this daemon
+    // incarnation so pre-restart observations are rejected cleanly.
     let repo_convergence = Arc::new(
-        repo_convergence::RepoConvergenceService::with_reconciliation(
+        repo_convergence::RepoConvergenceService::with_reconciliation_and_incarnation(
             event_bus.clone(),
             rch_config.remediation.reconciliation,
+            daemon_incarnation,
         ),
     );
 
@@ -1827,9 +1833,7 @@ async fn async_main() -> Result<()> {
         client_lease_dir: rch_common::job_identity::default_job_lease_directory(),
         client_lease_scans: Arc::new(tokio::sync::Semaphore::new(1)),
         client_lease_census: Default::default(),
-        admission_barrier: Arc::new(RwLock::new(
-            restart_admission::RestartAdmissionState::default(),
-        )),
+        admission_barrier,
     };
 
     // Replay disk-fault intents saved atomically with terminal ownership
@@ -1922,10 +1926,12 @@ async fn async_main() -> Result<()> {
     let _disk_pressure_handle = disk_pressure_monitor.start();
     info!("Disk pressure monitor started");
 
-    // Note (bd-vkjgg): Per-build repository sync is performed on demand by `rch`
-    // (`rch/src/hook/repo_updater.rs` + `rch/src/transfer.rs`), and no daemon-side
-    // convergence adapter populates `context.repo_convergence`. We intentionally
-    // do not spawn `repo_convergence::ConvergenceLoop` to poll an empty map.
+    // Note (bd-vkjgg, bd-vvmd.3.2): Per-build repository sync is performed on
+    // demand by `rch` (`rch/src/hook/repo_updater.rs` +
+    // `rch/src/hook/transfer_orchestration.rs`), which feeds authenticated
+    // closure observations into `context.repo_convergence` via
+    // `POST /repo-convergence/observe`. We intentionally do not start a
+    // background polling timer over an empty map.
 
     // Nontransport quarantines retain their richer diagnostic/canary policy;
     // ordinary offline transport is owned by the bounded health probe above.
