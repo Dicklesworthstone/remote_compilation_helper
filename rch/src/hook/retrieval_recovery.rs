@@ -9321,10 +9321,28 @@ mod tests {
     #[cfg(unix)]
     async fn run_go_fixture(command: &mut tokio::process::Command) -> std::process::Output {
         command.stdin(Stdio::null()).kill_on_drop(true);
-        tokio::time::timeout(Duration::from_secs(120), command.output())
-            .await
-            .expect("Go output fixture exceeded its bound")
-            .expect("Go and rsync are required for the Go delivery regression")
+        // The published program was written by this test process. A sibling
+        // test that forks meanwhile holds a copy of that write descriptor
+        // until its child execs, and running the program in that window fails
+        // with ETXTBSY before it starts. Retry only that error.
+        let mut attempts = 0;
+        loop {
+            match tokio::time::timeout(Duration::from_secs(120), command.output())
+                .await
+                .expect("Go output fixture exceeded its bound")
+            {
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 50 =>
+                {
+                    attempts += 1;
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                result => {
+                    return result
+                        .expect("Go and rsync are required for the Go delivery regression");
+                }
+            }
+        }
     }
 
     #[cfg(unix)]
