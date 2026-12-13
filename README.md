@@ -2354,6 +2354,25 @@ collector checks freshness when it takes the snapshot. A dashboard opened
 ten minutes later still describes that snapshot. Query `/ready` directly
 for a decision that depends on capacity right now.
 
+#### Interpreting build locations
+
+Suppose a dispatcher retains 100 completion records and returns 20 in its
+status response. The fleet dashboard uses all 100 for its retained totals.
+The dispatcher card and `/api/fleet` row use the 20 recent completions.
+An agent asking for details sees the newest ten. The `basis` field still
+reads `recent:20` because the counts include the entire status window.
+
+If 17 records say remote, two say local and one lacks a location, the card
+reads `17R / 2L / 1?`. An unknown location leaves the bar blank. Open the
+dispatcher to see how many records have a completion timestamp and which
+period they span. A quiet dispatcher can retain records for much longer
+than a busy one, even when both store the same number of builds.
+
+One command can leave a failed attempt on one worker and a successful
+retry on another. A refusal before execution can leave no completion at
+all. The agent API keeps `offload_pct` null for this history. A fallback
+warning alone cannot establish that the local command actually ran.
+
 #### Reading fleet health across dispatchers
 
 Two dispatchers can see the same worker differently. For example, an SSH

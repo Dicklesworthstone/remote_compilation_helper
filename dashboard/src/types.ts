@@ -116,11 +116,9 @@ export type InternedString = string | number | null;
  *
  * `project`, `command` and `worker_id` are additionally INTERNED into
  * `Snapshot.strings` — 137 builds carry only 34 distinct projects and 9 distinct
- * workers. `location` deliberately is NOT: it is the one slot read positionally
- * off the raw tuple (`classifyDev()` in tools/llm-view.mjs) and four consumers
- * call `.toLowerCase()` on it, so an index there is a TypeError rather than a
- * wrong pixel. `completed_at` is not interned either — 137 distinct values in
- * 137 slots means a table that costs more than the strings it replaces.
+ * workers. `buildWindow` reads `location` and `completed_at` directly from
+ * the raw tuples. Keep both literal. With 137 distinct timestamps in
+ * 137 slots, a table costs more than the strings it replaces.
  */
 export type BuildTuple = [
   project: InternedString,
@@ -279,6 +277,7 @@ export interface BuildStats {
   total: number;
   remote: number;
   local: number;
+  locations_complete?: false;
   success: number;
   failure: number;
   avg_duration_ms: number | null;
@@ -536,15 +535,26 @@ export interface WorkerView extends Worker {
 /** Derived health for a dev machine. */
 export type DevLevel = "offloading" | "idle" | "local-only" | "degraded" | "unreachable" | "admission-closed";
 
+export interface BuildWindow {
+  scope: "recent" | "retained" | null;
+  remote: number;
+  local: number;
+  total: number;
+  unknown: number;
+  complete: boolean;
+  dated: number;
+  first_ms: number | null;
+  last_ms: number | null;
+  remotePct: number | null;
+}
+
 export interface DispatcherView extends Dispatcher {
   level: DevLevel;
   levelReason: string;
+  records: BuildWindow;
+  /** Share of recorded attempts, only when every location is known. */
   remotePct: number | null;
-  /**
-   * Which window `remotePct` was measured over. "recent" is the last N actual
-   * builds; "lifetime" is the cumulative daemon counters, used only when no
-   * recent builds are recorded. null when there is nothing to measure.
-   */
+  /** The legacy "lifetime" discriminator means retained history. Display records.scope. */
   remoteBasis: "recent" | "lifetime" | null;
   /** How many builds `remotePct` was computed from. */
   remoteCounted: number;

@@ -16,21 +16,8 @@ export function DevMachineCard({ d, onOpen }: Props) {
   const s = d.build_stats;
   const active = activeCounts(d);
   const survey = compilerSurvey(d);
-  const remotePct = d.remotePct;
-  // The bar shows the share over the MEASURED window — recent builds when the
-  // machine has any, the lifetime counters otherwise. The R/L label must
-  // describe the same window or the bar and its text contradict each other
-  // (a full green bar over "0R / 200L" for a reformed box).
-  const recent = d.remoteBasis === "recent" ? (d.recent_builds ?? []) : [];
-  const recentRemote = recent.filter((b) => (b.location ?? "").toLowerCase() === "remote").length;
-  const shownRemote = recent.length > 0 ? recentRemote : (s?.remote ?? 0);
-  const shownLocal = recent.length > 0 ? recent.length - recentRemote : (s?.local ?? 0);
-  const shownCounted = recent.length > 0 ? recent.length : s ? s.remote + s.local : 0;
-  const windowTag = d.remoteBasis === "recent" ? " recent" : "";
-  // Bar colour encodes the remote share itself, not the posture: a box pushing
-  // 100% of its builds to the pool is doing the right thing even when some
-  // workers are pressure-blocked (posture "degraded") — the pill above carries
-  // that alarm. Red here means builds are mostly landing locally.
+  const { remotePct, scope, remote, local, unknown, total, complete } = d.records;
+  const counts = `${remote} remote, ${local} local, ${unknown} unknown`;
   const cls = remotePct == null ? "off" : remotePct < 50 ? "crit" : remotePct < 80 ? "warn" : "ok";
 
   return (
@@ -53,20 +40,21 @@ export function DevMachineCard({ d, onOpen }: Props) {
 
       <div className="metrics">
         <div className="metric">
-          <span className="metric-label">offload</span>
+          <span className="metric-label">{scope ?? "records"}</span>
           <span
             className="bar"
-            role="meter"
-            aria-label="share of builds sent to the worker pool"
-            aria-valuenow={remotePct != null ? Math.round(remotePct) : 0}
-            aria-valuemin={0}
-            aria-valuemax={100}
-            aria-valuetext={remotePct != null ? `${Math.round(remotePct)}%` : "no builds"}
+            role={remotePct == null ? "presentation" : "meter"}
+            aria-label={remotePct == null ? undefined : `${scope} build records`}
+            aria-valuenow={remotePct == null ? undefined : remote}
+            aria-valuemin={remotePct == null ? undefined : 0}
+            aria-valuemax={remotePct == null ? undefined : total}
+            aria-valuetext={remotePct == null ? undefined : counts}
           >
             <i className={cls} style={{ width: `${remotePct ?? 0}%` }} />
           </span>
-          <span className="metric-value">
-            {shownCounted > 0 ? `${shownRemote}R / ${shownLocal}L${windowTag}` : "no builds"}
+          <span className="metric-value" title={scope ? counts : "History unavailable"}>
+            {!scope ? "unavailable" : !total && complete ? "no records" :
+              `${remote}R / ${local}L${unknown ? ` / ${unknown}?` : complete ? "" : " · partial"}`}
           </span>
         </div>
         <div className="metric">
@@ -143,10 +131,10 @@ export function DevMachineCard({ d, onOpen }: Props) {
         </div>
       )}
 
-      {s && s.avg_duration_ms != null && shownCounted > 0 && (
+      {s && s.avg_duration_ms != null && s.total > 0 && (
         <div className="tags">
-          <span className="tag">avg {fmtDuration(s.avg_duration_ms)}</span>
-          {s.failure > 0 && <span className="tag os">{s.failure} failed</span>}
+          <span className="tag">retained avg {fmtDuration(s.avg_duration_ms)}</span>
+          {s.failure > 0 && <span className="tag os">{s.failure} retained failures</span>}
         </div>
       )}
     </button>

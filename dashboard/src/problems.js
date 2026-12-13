@@ -288,6 +288,64 @@ export function compilerTotals(devs, now = Date.now()) {
   };
 }
 
+export function recordLocation(value) {
+  const location = typeof value === "string" ? value.toLowerCase() : "";
+  return location === "remote" || location === "local" ? location : "unknown";
+}
+
+// Sum only the retained counters. Each dispatcher can have a different
+// oldest completion, so this sum has no common elapsed-time denominator.
+export function retainedCoverage(devs) {
+  let reporting = 0, complete = 0, remote = 0, local = 0, unknown = 0;
+  for (const dev of devs) {
+    if (!dev.reachable || !dev.build_stats) continue;
+    const records = buildWindow({ build_stats: dev.build_stats });
+    reporting++;
+    if (records.complete) complete++;
+    remote += records.remote;
+    local += records.local;
+    unknown += records.unknown;
+  }
+  return { reporting, complete, remote, local, unknown };
+}
+
+// Each tuple is a completion record. A retry can add another record, while
+// a refusal can leave none. Neither window measures unique submitted commands.
+export function buildWindow(d) {
+  const rows = Array.isArray(d.builds) ? d.builds : [];
+  const recent = rows.length > 0;
+  const count = (n) => Number.isSafeInteger(n) && n >= 0;
+  const s = d.build_stats;
+  let remote = 0, local = 0, dated = 0, first = Infinity, last = -Infinity;
+  for (const row of rows) {
+    if (!Array.isArray(row)) continue;
+    const location = recordLocation(row[2]);
+    if (location === "remote") remote++;
+    if (location === "local") local++;
+    const ms = typeof row[6] === "string" ? Date.parse(row[6]) : NaN;
+    if (Number.isFinite(ms)) {
+      dated++;
+      first = Math.min(first, ms);
+      last = Math.max(last, ms);
+    }
+  }
+  if (!recent) {
+    remote = count(s?.remote) ? s.remote : 0;
+    local = count(s?.local) ? s.local : 0;
+  }
+  const known = remote + local;
+  const total = recent ? rows.length : Math.max(known, count(s?.total) ? s.total : 0);
+  const complete = recent ? known === total : Boolean(s && s.locations_complete !== false &&
+    count(s.remote) && count(s.local) && count(s.total) && known === s.total);
+  const scope = recent ? "recent" : s ? "retained" : null;
+  return {
+    scope, remote, local, total, unknown: total - known, complete, dated,
+    first_ms: dated ? first : null,
+    last_ms: dated ? last : null,
+    remotePct: complete && total > 0 ? (remote / total) * 100 : null,
+  };
+}
+
 /** Is anything on this box intercepting cargo without the hook? */
 function shimCovers(d) {
   return d?.shim?.installed === true && d.shim.on_path !== false;

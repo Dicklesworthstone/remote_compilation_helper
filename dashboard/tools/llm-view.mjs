@@ -17,7 +17,7 @@
  */
 
 import { encode as toonEncode } from "@toon-format/toon";
-import { activeCounts, buildProblems, compilerSurvey, compilerTotals, exactBuildId, isHookDead, isStalledBuild, PROBLEM_KINDS } from "../src/problems.js";
+import { activeCounts, buildProblems, buildWindow, compilerSurvey, compilerTotals, exactBuildId, isHookDead, isStalledBuild, PROBLEM_KINDS, recordLocation, retainedCoverage } from "../src/problems.js";
 
 export const STALE_CRIT_SECONDS = 60 * 60;
 
@@ -134,36 +134,8 @@ export function classifyWorker(w, snapshotMs) {
 
 /** Mirror of `classifyDispatcher()` in src/derive.ts — keep in sync. */
 export function classifyDev(d) {
-  // See src/derive.ts: `build_stats` is cumulative since daemon start, which is
-  // the wrong basis for "is this box offloading now". Prefer the real recent
-  // window and fall back to lifetime counters only when it is empty.
-  const s = d.build_stats;
-  // Counted straight off the wire tuples. `location` is the only field this
-  // verdict needs, so expanding all seven into objects first would allocate a
-  // record per build (121 on a 10-machine fleet) purely to read index 2.
-  // Value-identical to `expandBuilds(d.builds).filter(b => b.location …)` — and
-  // it stays value-identical only because `location` is never interned into the
-  // string table, which is the main reason it is excluded. This function has no
-  // access to `snap.strings`, so an interned `location` would read as a number
-  // here and count every build as local.
-  const recent = Array.isArray(d.builds) ? d.builds : [];
-  const recentCounted = recent.length;
-  const recentRemote = recent.filter(
-    (b) => (Array.isArray(b) ? (b[B_LOCATION] ?? "") : "").toLowerCase() === "remote",
-  ).length;
-
-  const lifetimeCounted = s ? s.remote + s.local : 0;
-  const basis = recentCounted > 0 ? "recent" : lifetimeCounted > 0 ? "lifetime" : null;
-
-  const remotePct =
-    basis === "recent"
-      ? (recentRemote / recentCounted) * 100
-      : basis === "lifetime"
-        ? (s.remote / lifetimeCounted) * 100
-        : null;
-
-  const window =
-    basis === "recent" ? `last ${recentCounted} builds` : "all builds since daemon start";
+  const records = buildWindow(d);
+  const { remotePct, remote, total, scope } = records;
 
   let level, reason;
   if (!d.reachable) {
@@ -176,22 +148,26 @@ export function classifyDev(d) {
   } else if (d.posture && d.posture !== "remote_ready") {
     level = d.posture.includes("local") ? "local-only" : "degraded";
     reason = d.posture_description ?? d.posture;
-  } else if (remotePct != null && remotePct < 50) {
-    level = "local-only";
-    reason = `only ${remotePct.toFixed(0)}% of the ${window} went remote`;
-  } else if (basis === null) {
+  } else if (!scope) {
     level = "idle";
-    reason = "no builds recorded yet";
+    reason = "Build history unavailable";
+  } else if (!records.complete) {
+    level = "degraded";
+    reason = `Incomplete locations for ${total} ${scope} records`;
+  } else if (total === 0) {
+    level = "idle";
+    reason = "No retained builds";
   } else {
-    level = "offloading";
-    reason = `${remotePct.toFixed(0)}% of the ${window} went to the pool`;
+    level = remote * 2 < total ? "local-only" : "offloading";
+    reason = `${remote} of ${total} ${scope} build records are remote`;
   }
   return {
     level,
     reason,
     remotePct,
-    remoteBasis: basis,
-    remoteCounted: recentCounted || lifetimeCounted,
+    records,
+    remoteBasis: total === 0 ? null : scope === "recent" ? "recent" : "lifetime",
+    remoteCounted: total,
   };
 }
 
@@ -384,6 +360,8 @@ export function helpView() {
   return {
     schema: SCHEMA,
     what: "rch fleet state for agents: which dev machines are offloading, which workers are healthy, what is broken, and the command that fixes each thing.",
+    build_history:
+      "Summary counts use retained records per reporting dispatcher. Dev rows prefer recent completions. Check basis, unknown_location, locations_complete and records_dated. A retry can add another record, so offload_pct stays null without command identities.",
     start_here:
       "GET ?view=problems — up to 40 problems with severity, target, since, action and WHERE to run it (`on`). Check problems_total and problems_omitted even if problems[] is empty. Inspect rch queue --json for missing build details.",
     auth: "Authorization: Bearer <passphrase> (or X-Fleet-Key header, or ?key=). The passphrase is the AES key; a wrong one is a 401.",
@@ -472,6 +450,7 @@ export function buildLlmView(snap, opts = {}) {
     ? Math.round((now - snapshotMs) / 1000)
     : Number.POSITIVE_INFINITY;
   const workers = snap.workers.map((w) => ({ ...w, ...classifyWorker(w, snapshotMs) }));
+  const retained = retainedCoverage(snap.dispatchers);
   const devs = snap.dispatchers.map((d) => ({
     ...d,
     compiler_survey: compilerSurvey(d, now),
@@ -487,7 +466,6 @@ export function buildLlmView(snap, opts = {}) {
   for (const w of workers) counts[w.health] = (counts[w.health] ?? 0) + 1;
 
   const t = snap.totals ?? {};
-  const buildsCounted = (t.builds_remote ?? 0) + (t.builds_local ?? 0);
 
   // Problems first: this is what an agent should act on. Derived by the SAME
   // module the browser uses, so the two surfaces cannot disagree.
@@ -541,9 +519,14 @@ export function buildLlmView(snap, opts = {}) {
     hooks_missing:
       t.dispatchers_hook_missing ?? devs.filter((d) => d.hook?.claude_code === false).length,
     ...compilerTotals(devs, now),
-    builds_remote: t.builds_remote ?? 0,
-    builds_local: t.builds_local ?? 0,
-    offload_pct: buildsCounted > 0 ? r1(((t.builds_remote ?? 0) / buildsCounted) * 100) : null,
+    builds_remote: retained.reporting ? retained.remote : null,
+    builds_local: retained.reporting ? retained.local : null,
+    unknown_location: retained.reporting ? retained.unknown : null,
+    history_dispatchers: retained.reporting,
+    history_dispatchers_complete: retained.complete,
+    basis: "retained_per_dispatcher",
+    offload_pct: null,
+    offload_coverage: retained.reporting ? "attempts_only" : "unavailable",
     active_builds: t.active_builds ?? devs.reduce((n, d) => n + (d.active_builds ?? 0), 0),
     daemon_version: derived.fleet_version.version ?? "",
     version_skew: derived.fleet_version.off_version.length,
@@ -565,11 +548,16 @@ export function buildLlmView(snap, opts = {}) {
     pool_reason: d.readiness?.reason ?? null,
     pool_observed_ms: d.readiness?.observed_unix_ms ?? null,
     maintenance_generation: d.readiness?.maintenance_generation ?? null,
-    // The measured offload share and its basis — the verdict's own numbers.
-    offload_pct: d.remotePct == null ? null : r1(d.remotePct),
-    basis: d.remoteBasis ? `${d.remoteBasis}:${d.remoteCounted}` : "",
-    remote_builds: d.build_stats?.remote ?? 0,
-    local_builds: d.build_stats?.local ?? 0,
+    offload_pct: null,
+    offload_coverage: d.records.scope ? "attempts_only" : "unavailable",
+    basis: d.records.scope ? `${d.records.scope}:${d.records.total}` : "",
+    remote_builds: d.records.scope ? d.records.remote : null,
+    local_builds: d.records.scope ? d.records.local : null,
+    unknown_location: d.records.scope ? d.records.unknown : null,
+    locations_complete: d.records.complete,
+    records_dated: d.records.dated,
+    first_completion_ms: d.records.first_ms,
+    last_completion_ms: d.records.last_ms,
     local_now: d.compiler_survey.count,
     local_source: d.compiler_survey.source,
     local_scope: d.compiler_survey.scope,
@@ -725,10 +713,10 @@ export function buildLlmView(snap, opts = {}) {
     // above still counts ALL of them — the offload verdict must be measured
     // over the whole window, not the slice an agent happens to be shown.
     recent_builds: expandBuilds(d.builds, snap.strings)
-      .slice(-10)
+      .slice(0, 10)
       .map((b) => ({
         project: b.project ?? "",
-        location: b.location ?? "",
+        location: recordLocation(b.location) === "unknown" ? "unknown" : b.location,
         worker: b.worker_id ?? "",
         ms: b.duration_ms ?? null,
         exit: b.exit_code ?? null,

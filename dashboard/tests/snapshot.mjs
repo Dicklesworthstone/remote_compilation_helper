@@ -1221,6 +1221,27 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
     },
   };
   const viaApi = dispatcherFromProbe("hz3-dev", sectionsFromApi(api, self));
+  const many = Array.from({ length: 28 }, (_, i) => ({
+    project_id: `p${28 - i}`, location: i === 0 ? "Remote" : "Local",
+    completed_at: new Date(Date.UTC(2026, 0, 1, 0, 0, 28 - i)).toISOString(),
+  }));
+  many[1] = null;
+  many[2].location = 1;
+  const history = { ...FULL, recent_builds: many, stats: { total_builds: 28, remote_count: 1 } };
+  for (const [label, probe] of [
+    ["API", sectionsFromApi({ ...api, status: ok(history) }, self)],
+    ["SSH", { sections: new Map([
+      ["s", { text: JSON.stringify({ success: true, data: { daemon: history } }), rc: 0 }],
+    ]) }],
+  ]) {
+    const observed = dispatcherFromProbe("dev", probe);
+    chk(`${label} keeps the newest 25 records including holes`,
+      observed.builds.length === 25 && observed.builds[0][0] === "p28" &&
+      observed.builds[24][0] === "p4" && observed.builds[1][2] === null &&
+      observed.builds[2][2] === null && observed.builds[0][6] === "2026-01-01T00:00:28.000Z");
+    chk(`${label} distinguishes missing retained locations from zero`,
+      observed.build_stats.remote === 1 && observed.build_stats.locations_complete === false);
+  }
   const stamp = Date.now() - 3_720_000;
   for (const [label, times, expected] of [
     ["success then failure", { last_probe_unix_ms: stamp + 1000, last_success_unix_ms: stamp }, stamp / 1000],

@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { fmtAge, fmtDuration, fmtUptime } from "../derive";
-import { compilerSurvey, isHookDead, isStalledBuild } from "../problems";
+import { compilerSurvey, isHookDead, isStalledBuild, recordLocation } from "../problems";
 import type { DispatcherView } from "../types";
 import { useDialog } from "./useDialog";
 
@@ -41,14 +41,14 @@ export function DevMachineDrawer({ d, snapshotMs, onClose, onOpenWorker, fleetWo
 
   const buildRows = useMemo(() => {
     const seen = new Map<string, number>();
-    return [...(d?.recent_builds ?? [])].reverse().map((b) => {
+    return (d?.recent_builds ?? []).map((b) => {
       const base = `${b.completed_at ?? ""}|${b.project ?? ""}|${b.worker_id ?? ""}|${b.duration_ms ?? ""}|${b.exit_code ?? ""}`;
       const n = (seen.get(base) ?? 0) + 1;
       seen.set(base, n);
       const completedMs = b.completed_at ? Date.parse(b.completed_at) : NaN;
       return {
         key: n === 1 ? base : `${base}|${n}`,
-        remote: (b.location ?? "").toLowerCase() === "remote",
+        location: recordLocation(b.location),
         project: b.project,
         command: b.command,
         worker_id: b.worker_id,
@@ -124,15 +124,15 @@ export function DevMachineDrawer({ d, snapshotMs, onClose, onOpenWorker, fleetWo
         <dl style={{ margin: 0 }}>
           <Row k="Assessment" v={d.levelReason} />
           <Row
-            k="Measured window"
+            k="Build records"
             v={
-              d.remoteBasis === "recent"
-                ? `last ${d.remoteCounted} builds`
-                : d.remoteBasis === "lifetime"
-                  ? "since daemon start"
-                  : "—"
+              d.records.scope ? `${d.records.total} ${d.records.scope}` : "Unavailable"
             }
           />
+          {d.records.first_ms != null && d.records.last_ms != null && (
+            <Row k={`Dated completions (${d.records.dated}/${d.records.total})`}
+              v={`${new Date(d.records.first_ms).toISOString()} – ${new Date(d.records.last_ms).toISOString()}`} />
+          )}
           <Row k="rch posture" v={d.posture ?? "—"} />
           <Row k="Description" v={d.posture_description ?? "—"} />
           {d.readiness && (
@@ -152,24 +152,12 @@ export function DevMachineDrawer({ d, snapshotMs, onClose, onOpenWorker, fleetWo
               }
             />
           )}
-          {(() => {
-            // Counts must match the window the share was measured over.
-            const recent = d.remoteBasis === "recent" ? (d.recent_builds ?? []) : [];
-            const r =
-              recent.length > 0
-                ? recent.filter((b) => (b.location ?? "").toLowerCase() === "remote").length
-                : (s?.remote ?? null);
-            const l = recent.length > 0 ? recent.length - (r ?? 0) : (s?.local ?? null);
-            return (
-              <>
-                <Row k="Builds remote" v={r ?? "—"} />
-                <Row k="Builds local" v={l ?? "—"} />
-              </>
-            );
-          })()}
-          <Row k="Remote share" v={d.remotePct != null ? `${d.remotePct.toFixed(0)}%` : "—"} />
-          <Row k="Avg build" v={fmtDuration(s?.avg_duration_ms ?? null)} />
-          <Row k="Failures" v={s ? s.failure : "—"} />
+          <Row k="Records by location" v={d.records.scope
+            ? `${d.records.remote} remote · ${d.records.local} local · ${d.records.unknown} unknown`
+            : "Unavailable"} />
+          <Row k="Command offload rate" v="Unavailable. Retries can produce multiple records." />
+          <Row k="Avg build (retained)" v={fmtDuration(s?.avg_duration_ms ?? null)} />
+          <Row k="Failures (retained)" v={s ? s.failure : "—"} />
         </dl>
       </div>
 
@@ -486,8 +474,8 @@ export function DevMachineDrawer({ d, snapshotMs, onClose, onOpenWorker, fleetWo
           <div className="builds recent">
             {buildRows.map((b) => (
               <div key={b.key} className="build-row">
-                <span className={`pill ${b.remote ? "healthy" : "warn"}`}>
-                  {b.remote ? "remote" : "local"}
+                <span className={`pill ${b.location === "remote" ? "healthy" : b.location === "local" ? "warn" : "idle"}`}>
+                  {b.location}
                 </span>
                 <span className="build-proj" title={b.command ?? undefined}>
                   {b.project ?? "—"}
@@ -501,7 +489,7 @@ export function DevMachineDrawer({ d, snapshotMs, onClose, onOpenWorker, fleetWo
                     {b.worker_id}
                   </button>
                 ) : (
-                  <span className="metric-value">{b.worker_id ?? (b.remote ? "?" : "—")}</span>
+                  <span className="metric-value">{b.worker_id ?? (b.location === "remote" ? "?" : "—")}</span>
                 )}
                 <span className="metric-value" title="when the build finished (snapshot time)">
                   {b.ago ?? "—"}

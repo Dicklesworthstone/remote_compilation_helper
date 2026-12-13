@@ -1,5 +1,5 @@
 import { fmtGb } from "../derive";
-import { compilerTotals } from "../problems";
+import { compilerTotals, retainedCoverage } from "../problems";
 import type { HealthLevel, Snapshot } from "../types";
 import { Sparkline } from "./Sparkline";
 
@@ -19,8 +19,7 @@ export function Overview({ snap, counts, hardProblems }: Props) {
   const t = snap.totals;
   const survey = compilerTotals(snap.dispatchers);
   const attention = (counts.critical ?? 0) + (counts.warn ?? 0) + (counts.offline ?? 0);
-  const buildsCounted = t.builds_remote + t.builds_local;
-  const remotePct = buildsCounted > 0 ? (t.builds_remote / buildsCounted) * 100 : null;
+  const { reporting, complete, remote, local, unknown } = retainedCoverage(snap.dispatchers);
   const diskUsedPct =
     t.disk_total_gb > 0 ? ((t.disk_total_gb - t.disk_free_gb) / t.disk_total_gb) * 100 : null;
   const last = snap.history.length > 0 ? snap.history[snap.history.length - 1] : null;
@@ -78,15 +77,15 @@ export function Overview({ snap, counts, hardProblems }: Props) {
         </div>
         <div
           className="kpi"
-          style={{
-            ["--kpi-accent" as string]:
-              remotePct != null && remotePct < 80 ? "var(--warn)" : "var(--ok)",
-          }}
+          style={{ ["--kpi-accent" as string]: "var(--accent)" }}
         >
-          <div className="kpi-label">Builds offloaded</div>
-          <div className="kpi-value">{remotePct != null ? `${remotePct.toFixed(0)}%` : "—"}</div>
+          <div className="kpi-label">Retained records by location</div>
+          <div className="kpi-value">{reporting ? remote + local + unknown : "—"}</div>
           <div className="kpi-sub">
-            {t.builds_remote} remote · {t.builds_local} local
+            {reporting > 0 && <>{remote} remote · {local} local · </>}
+            {unknown > 0 && <>{unknown} unknown · </>}
+            {reporting}/{snap.dispatchers.length} dispatchers reporting
+            {complete < reporting && <> · {reporting - complete} partial</>}
             {(survey.local_builds_running ?? 0) > 0 && (
               <span style={{ color: "var(--crit)" }}>
                 {" "}
@@ -153,13 +152,13 @@ export function Overview({ snap, counts, hardProblems }: Props) {
               />
             </div>
             <div className="kpi" style={{ ["--kpi-accent" as string]: "var(--accent)" }}>
-              <div className="kpi-label">Remote builds</div>
+              <div className="kpi-label">Retained remote records</div>
               <div className="kpi-value">{last.builds_remote}</div>
               <Sparkline
                 values={snap.history.map((h) => h.builds_remote)}
                 times={times}
                 stroke="var(--accent)"
-                label="remote builds over time"
+                label="retained remote records at each snapshot"
               />
             </div>
           </div>

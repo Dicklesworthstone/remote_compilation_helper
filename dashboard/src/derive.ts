@@ -22,7 +22,7 @@ import type {
   WorkerSlotPair,
   WorkerView,
 } from "./types";
-import { exactBuildId } from "./problems";
+import { buildWindow, exactBuildId } from "./problems";
 
 /** Snapshots older than this are called out — stale data is worse than none. */
 export const STALE_WARN_SECONDS = 15 * 60;
@@ -504,32 +504,9 @@ export function classifyDispatcher(d: Dispatcher, strings?: unknown): Dispatcher
   const table: readonly string[] | undefined = Array.isArray(strings)
     ? (strings as readonly string[])
     : undefined;
-  // `build_stats` is CUMULATIVE since the daemon started, so it is the wrong
-  // basis for a "is this box offloading right now" verdict: a machine that did
-  // 200 local builds last month stays branded local-only through a week of
-  // perfect offloading, and one that broke this morning takes weeks to cross
-  // the threshold. `builds` is the actual recent window, so prefer it and fall
-  // back to the lifetime counters only when it is empty. Every build in the
-  // window counts, not a display slice: the verdict must be measured over what
-  // the collector observed.
-  const s = d.build_stats;
   const recent = expandBuilds(d.builds, table);
-  const recentCounted = recent.length;
-  const recentRemote = recent.filter((b) => (b.location ?? "").toLowerCase() === "remote").length;
-
-  const lifetimeCounted = s ? s.remote + s.local : 0;
-  const basis: "recent" | "lifetime" | null =
-    recentCounted > 0 ? "recent" : lifetimeCounted > 0 ? "lifetime" : null;
-
-  const remotePct =
-    basis === "recent"
-      ? (recentRemote / recentCounted) * 100
-      : basis === "lifetime"
-        ? (s!.remote / lifetimeCounted) * 100
-        : null;
-
-  const window =
-    basis === "recent" ? `last ${recentCounted} builds` : "all builds since daemon start";
+  const records = buildWindow(d);
+  const { remotePct, remote, total, scope } = records;
 
   let level: DevLevel;
   let levelReason: string;
@@ -546,15 +523,18 @@ export function classifyDispatcher(d: Dispatcher, strings?: unknown): Dispatcher
   } else if (d.posture && d.posture !== "remote_ready") {
     level = d.posture.includes("local") ? "local-only" : "degraded";
     levelReason = d.posture_description ?? d.posture;
-  } else if (remotePct != null && remotePct < 50) {
-    level = "local-only";
-    levelReason = `only ${remotePct.toFixed(0)}% of the ${window} went remote`;
-  } else if (basis === null) {
+  } else if (!scope) {
     level = "idle";
-    levelReason = "no builds recorded yet";
+    levelReason = "Build history unavailable";
+  } else if (!records.complete) {
+    level = "degraded";
+    levelReason = `Incomplete locations for ${total} ${scope} records`;
+  } else if (total === 0) {
+    level = "idle";
+    levelReason = "No retained builds";
   } else {
-    level = "offloading";
-    levelReason = `${remotePct!.toFixed(0)}% of the ${window} went to the pool`;
+    level = remote * 2 < total ? "local-only" : "offloading";
+    levelReason = `${remote} of ${total} ${scope} build records are remote`;
   }
 
   return {
@@ -572,8 +552,9 @@ export function classifyDispatcher(d: Dispatcher, strings?: unknown): Dispatcher
     level,
     levelReason,
     remotePct,
-    remoteBasis: basis,
-    remoteCounted: recentCounted || lifetimeCounted,
+    records,
+    remoteBasis: total === 0 ? null : scope === "recent" ? "recent" : "lifetime",
+    remoteCounted: total,
   };
 }
 

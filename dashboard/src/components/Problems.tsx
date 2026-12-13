@@ -99,7 +99,7 @@ export function Problems({
       )}
       {total === 0 ? (
         <div className="empty ok">
-          No problems. Every reachable dev machine is offloading and every worker is admissible.
+          No problems detected in this snapshot.
         </div>
       ) : (
         <div className="problems-scroll">

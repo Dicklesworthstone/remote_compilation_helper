@@ -453,16 +453,38 @@ Per box running `rch`:
 | Field | Meaning |
 |---|---|
 | `offloading` / `idle` / `admission-closed` / `degraded` / `local-only` / `unreachable` | derived posture |
-| offload bar | recent builds that went remote vs local |
+| recent or retained bar | remote records among completions with fully known locations |
 | slots | free / total across the pool *as this machine sees it* |
 | daemon | `rchd` version, uptime, healthy worker count |
 | remediation hints | `rch`'s own per-worker advice |
 | recent builds | each build's local-vs-remote outcome, worker, duration |
 
-`local-only` is the alarm: builds are running on the dev box instead of the pool.
+`local-only` flags a local posture or a majority of local records in the
+displayed window. Check the window and current posture together.
 `admission-closed` means new remote builds are waiting or refused, regardless of
 free worker capacity or earlier successful offloads. It does not imply local
 fallback; the admission status command identifies the actual barrier.
+
+The collector keeps the first 25 records of the daemon's newest-first
+response. A dispatcher uses this recent window whenever it has rows.
+Otherwise it uses retained history. A question mark on a card counts
+unknown locations. Missing locations leave the bar blank. The drawer
+shows the bounds of dated completions and the number of timestamps
+available. Its average duration and failure count use retained history.
+
+In the agent API, `basis` combines the window name and row count.
+`recent:12` covers all twelve rows even though the detailed response
+includes only the newest ten. `records_dated` counts rows with usable
+completion times. `first_completion_ms` and `last_completion_ms` are their
+UTC bounds in Unix milliseconds. Check `locations_complete` alongside
+`remote_builds`, `local_builds` and `unknown_location`.
+
+The fleet summary adds retained counts from reachable dispatchers.
+`history_dispatchers` counts reporting machines and
+`history_dispatchers_complete` counts those whose locations reconcile
+with their retained totals. `offload_pct` stays null because retries can
+produce multiple records for one command. `offload_coverage` is
+`attempts_only` when the window is available and `unavailable` otherwise.
 
 ### Workers
 

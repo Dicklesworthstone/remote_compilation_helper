@@ -277,7 +277,7 @@ const d = (over = {}) => ({
 const bt = (o = {}) => [
   o.project ?? "proj",
   o.command ?? "cargo build",
-  o.location ?? "Remote",
+  Object.hasOwn(o, "location") ? o.location : "Remote",
   o.worker_id ?? "w1",
   o.duration_ms ?? 1000,
   o.exit_code ?? 0,
@@ -1245,6 +1245,56 @@ chk(
   });
   // Endpoint path.
   const api = buildLlmView(snapFx, { view: "problems", now: SNAP_MS });
+
+  const history = (over) => buildLlmView({
+    ...snapFx,
+    dispatchers: [d(over)],
+  }, { view: "full", now: SNAP_MS });
+  const records = Array.from({ length: 12 }, (_, i) => bt({
+    project: `p${12 - i}`, location: i < 10 ? "Remote" : "Local",
+    completed_at: new Date(Date.UTC(2026, 0, 1, 0, 0, 1 - i)).toISOString(),
+  }));
+  const detail = history({ builds: records });
+  const measured = detail.dev_machines[0];
+  const mixed = buildLlmView({ ...snapFx, dispatchers: [
+    d({ id: "busy", builds: records }),
+    d({ id: "partial", build_stats: { total: 4, local: 1, remote: 1 } }),
+    d({ id: "lost", reachable: false }),
+    d({ id: "legacy", build_stats: null }),
+  ] }, { now: SNAP_MS }).summary;
+  chk("fleet totals use retained observations and disclose partial and missing dispatchers",
+    mixed.builds_remote === 11 && mixed.builds_local === 1 && mixed.unknown_location === 2 &&
+    mixed.history_dispatchers === 2 && mixed.history_dispatchers_complete === 1 &&
+    mixed.basis === "retained_per_dispatcher" && mixed.offload_pct === null);
+  const absent = history({ build_stats: null, builds: [] }).summary;
+  chk("no retained reports leaves fleet counts unknown",
+    absent.builds_remote === null && absent.builds_local === null &&
+    absent.history_dispatchers === 0 && absent.offload_coverage === "unavailable");
+  chk("recent counts and timestamps cover all 12 records across midnight",
+    measured.basis === "recent:12" && measured.remote_builds === 10 && measured.local_builds === 2 &&
+    measured.first_completion_ms === Date.UTC(2025, 11, 31, 23, 59, 50) &&
+    measured.last_completion_ms === Date.UTC(2026, 0, 1, 0, 0, 1) && measured.records_dated === 12);
+  chk("ten detail rows start at the newest end",
+    detail.dev_detail[0].recent_builds.length === 10 &&
+    detail.dev_detail[0].recent_builds[0].project === "p12" &&
+    detail.dev_detail[0].recent_builds[9].project === "p3");
+  for (const [name, over, basis, rem, loc, unknown] of [
+    ["two attempts for the same project", { builds: [bt(), bt()] }, "recent:2", 2, 0, 0],
+    ["unknown locations", { builds: [bt(), bt({ location: null }), bt({ location: 42 })] }, "recent:3", 1, 0, 2],
+    ["retained fallback", { builds: [] }, "retained:10", 10, 0, 0],
+    ["short counts", { builds: [], build_stats: { total: 3, remote: 1, local: 1 } }, "retained:3", 1, 1, 1],
+    ["empty", { builds: [], build_stats: { total: 0, remote: 0, local: 0 } }, "retained:0", 0, 0, 0],
+    ["missing", { builds: [], build_stats: null }, "", null, null, null],
+  ]) {
+    const view = history(over);
+    const dev = view.dev_machines[0];
+    const browser = derive.classifyDispatcher(d(over));
+    chk(`${name}: no command rate inferred from retained or recent attempts`,
+      dev.offload_pct === null && view.summary.offload_pct === null &&
+      dev.basis === basis && dev.remote_builds === rem && dev.local_builds === loc &&
+      dev.unknown_location === unknown && (!unknown || (browser.remotePct === null &&
+        browser.records.unknown === unknown && !dev.locations_complete && browser.level !== "local-only")));
+  }
 
   const closed = { ...snapFx.dispatchers[0], posture: "admission_closed", readiness: {
     reason: "restart_admission_barrier_active", slots: 0,

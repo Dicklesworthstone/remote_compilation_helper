@@ -1,6 +1,16 @@
 /** Types for `./problems.js` — see that file for the semantics. */
 
-import type { ActiveBuild, Alert, CompilerSurvey, Dispatcher, Issue, RemediationHint, Worker } from "./types";
+import type { ActiveBuild, Alert, BuildWindow, CompilerSurvey, Dispatcher, Issue, RemediationHint, Worker } from "./types";
+
+export function recordLocation(value: unknown): "remote" | "local" | "unknown";
+export function buildWindow(d: Dispatcher): BuildWindow;
+export function retainedCoverage(devs: readonly Dispatcher[]): {
+  reporting: number;
+  complete: number;
+  remote: number;
+  local: number;
+  unknown: number;
+};
 
 export function compilerSurvey(d: Dispatcher, now?: number): CompilerSurvey;
 export function compilerTotals(devs: readonly Dispatcher[], now?: number): {
