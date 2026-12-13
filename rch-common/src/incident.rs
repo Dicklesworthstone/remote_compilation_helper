@@ -383,6 +383,7 @@ impl IncidentEvent {
     /// an injected secret. The ledger redacts it at write time as defense in
     /// depth even though callers are asked not to put secrets here. Detail
     /// *keys* are stable field names and are left intact.
+    #[cfg(feature = "full")]
     #[must_use]
     pub fn redacted(&self) -> Self {
         let mut out = self.clone();
