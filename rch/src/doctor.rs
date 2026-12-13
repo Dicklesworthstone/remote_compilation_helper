@@ -235,8 +235,8 @@ pub struct DoctorOptions {
 // how to consume, not against aliases of those same live constants.
 const RELIABILITY_DOCTOR_SCHEMA_VERSION: &str =
     rch_common::schema_version(rch_common::SchemaComponent::DoctorReliability);
-const EXPECTED_RELIABILITY_DOCTOR_SCHEMA_VERSION: &str = "1.1.0";
-const EXPECTED_STATUS_SCHEMA_VERSION: &str = "1.1.0";
+const EXPECTED_RELIABILITY_DOCTOR_SCHEMA_VERSION: &str = "1.2.0";
+const EXPECTED_STATUS_SCHEMA_VERSION: &str = "1.2.0";
 const EXPECTED_REPO_UPDATER_CONTRACT_SCHEMA_VERSION: &str = "1.0.0";
 const EXPECTED_PROCESS_TRIAGE_CONTRACT_SCHEMA_VERSION: &str = "1.0.0";
 

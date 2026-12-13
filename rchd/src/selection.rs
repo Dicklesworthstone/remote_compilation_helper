@@ -3168,9 +3168,7 @@ impl WorkerSelector {
                 );
                 // Same reasoning as the preflight branch: an undersized worker
                 // never enters a fail-open list.
-                if !undersized_capacity
-                    && success_rate >= self.config.affinity.fallback_min_success_rate
-                {
+                if !undersized_capacity && self.meets_health_floor(success_rate) {
                     if has_preferred && preferred_set.contains(worker_id.as_str()) {
                         preferred_without_health.push((worker.clone(), circuit_state));
                     } else {
@@ -3855,9 +3853,28 @@ impl WorkerSelector {
     }
 
     async fn health_score(&self, worker: &WorkerState) -> f64 {
-        let stats = worker.circuit_stats().await;
+        Self::sampled_health(&worker.circuit_stats().await)
+    }
+
+    fn sampled_health(stats: &rch_common::CircuitStats) -> f64 {
         let success_rate = 1.0 - stats.error_rate();
         success_rate.clamp(0.0, 1.0)
+    }
+
+    fn meets_health_floor(&self, success_rate: f64) -> bool {
+        success_rate >= self.config.min_success_rate
+            || success_rate >= self.config.affinity.fallback_min_success_rate
+    }
+
+    /// Include viable fallback candidates, but never spend a half-open probe
+    /// just to report capacity.
+    pub(crate) fn health_allows_selection(&self, stats: &rch_common::CircuitStats) -> bool {
+        self.meets_health_floor(Self::sampled_health(stats))
+            && match stats.state() {
+                CircuitState::Closed => true,
+                CircuitState::HalfOpen => stats.can_probe(&self.circuit_config),
+                CircuitState::Open => false,
+            }
     }
 
     fn network_score(&self, worker: &WorkerState) -> f64 {

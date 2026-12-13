@@ -1,6 +1,13 @@
 /** Types for `./problems.js` — see that file for the semantics. */
 
-import type { ActiveBuild, Alert, Dispatcher, Issue, RemediationHint, Worker } from "./types";
+import type { ActiveBuild, Alert, CompilerSurvey, Dispatcher, Issue, RemediationHint, Worker } from "./types";
+
+export function compilerSurvey(d: Dispatcher, now?: number): CompilerSurvey;
+export function compilerTotals(devs: readonly Dispatcher[], now?: number): {
+  local_builds_running: number | null;
+  compiler_surveys_known: number;
+  compiler_surveys_total: number;
+};
 
 export type ProblemSeverity = "critical" | "warn" | "info";
 
@@ -79,6 +86,7 @@ export function activeCounts(d: ProblemDev, worker?: string): {
 };
 
 export function buildProblems(input: {
+  now?: number;
   workers: readonly ProblemWorker[];
   devs: readonly ProblemDev[];
   snapshotValid?: boolean;

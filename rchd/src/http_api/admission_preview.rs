@@ -332,12 +332,11 @@ async fn observe(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::http_api::{HttpState, create_api_router, create_router};
+    use crate::http_api::{create_api_router, create_router};
     use crate::workers::WorkerPool;
     use axum::body::Body;
     use axum::http::Request;
     use rch_common::{RequiredRuntime, WorkerConfig, WorkerId};
-    use std::time::Instant;
     use tower::ServiceExt;
 
     fn input() -> PreviewRequest {
@@ -387,19 +386,11 @@ mod tests {
                 })
                 .await;
         }
-        let ctx = crate::test_daemon_context(pool.clone());
-        let router = create_api_router(
-            ApiState {
-                ctx: ctx.clone(),
-                token: Some("fixture-token".into()),
-            },
-            HttpState {
-                pool,
-                version: "fixture",
-                started_at: Instant::now(),
-                pid: 1,
-            },
-        );
+        let ctx = crate::test_daemon_context(pool);
+        let router = create_api_router(ApiState {
+            ctx: ctx.clone(),
+            token: Some("fixture-token".into()),
+        });
         (ctx, router)
     }
 
@@ -909,12 +900,7 @@ mod tests {
                 "requested",
             );
         }
-        let metrics = create_router(HttpState {
-            pool: ctx.pool.clone(),
-            version: "fixture",
-            started_at: Instant::now(),
-            pid: 1,
-        });
+        let metrics = create_router(ctx.clone());
         let response = metrics
             .oneshot(http_request(&input(), false, None))
             .await
@@ -1270,12 +1256,7 @@ mod tests {
                 ctx: ctx.clone(),
                 token: None,
             }))
-            .merge(create_router(HttpState {
-                pool: ctx.pool.clone(),
-                version: "fixture",
-                started_at: Instant::now(),
-                pid: 1,
-            }))
+            .merge(create_router(ctx.clone()))
     }
 
     async fn body_was_polled(polls: &std::sync::atomic::AtomicUsize) {

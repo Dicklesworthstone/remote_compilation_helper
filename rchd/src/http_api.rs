@@ -9,7 +9,6 @@
 pub(crate) mod admission_preview;
 
 use std::sync::Arc;
-use std::time::Instant;
 
 use axum::{
     Json, Router,
@@ -21,23 +20,9 @@ use axum::{
 use serde_json::json;
 
 use crate::metrics::{self, budget};
-use crate::workers::WorkerPool;
-
-/// Shared state for HTTP handlers.
-#[derive(Clone)]
-pub struct HttpState {
-    /// Worker pool for readiness checks.
-    pub pool: WorkerPool,
-    /// Daemon version.
-    pub version: &'static str,
-    /// Daemon start time.
-    pub started_at: Instant,
-    /// Daemon PID.
-    pub pid: u32,
-}
 
 /// Create the HTTP router for observability endpoints.
-pub fn create_router(state: HttpState) -> Router {
+pub fn create_router(state: DaemonContext) -> Router {
     Router::new()
         .route("/metrics", get(metrics_handler))
         .route("/health", get(health_handler))
@@ -47,7 +32,7 @@ pub fn create_router(state: HttpState) -> Router {
 }
 
 /// Handler for `/metrics` - Prometheus metrics export.
-async fn metrics_handler(State(state): State<Arc<HttpState>>) -> impl IntoResponse {
+async fn metrics_handler(State(state): State<Arc<DaemonContext>>) -> impl IntoResponse {
     match metrics::encode_scrape(&state.pool, state.started_at).await {
         Ok(output) => (
             StatusCode::OK,
@@ -66,7 +51,7 @@ async fn metrics_handler(State(state): State<Arc<HttpState>>) -> impl IntoRespon
 /// Handler for `/health` - Basic daemon health check.
 ///
 /// Returns 200 OK if the daemon is running.
-async fn health_handler(State(state): State<Arc<HttpState>>) -> impl IntoResponse {
+async fn health_handler(State(state): State<Arc<DaemonContext>>) -> impl IntoResponse {
     let uptime_secs = state.started_at.elapsed().as_secs();
 
     Json(json!({
@@ -81,53 +66,15 @@ async fn health_handler(State(state): State<Arc<HttpState>>) -> impl IntoRespons
 ///
 /// Returns 200 OK if workers are available, 503 otherwise.
 ///
-/// "Available" means select-worker could hand the worker a build: the same
-/// predicate as the socket `/ready` and `/status` `slots_available` (healthy
-/// or degraded, circuit not open, pressure not critical — issue #75).
-async fn ready_handler(State(state): State<Arc<HttpState>>) -> impl IntoResponse {
-    let workers = state.pool.all_workers().await;
-    let mut healthy_workers = Vec::new();
-    let mut total_slots = 0;
-
-    for w in workers {
-        let Some(circuit_state) = w.circuit_state().await else {
-            continue;
-        };
-        let pressure_state = w.pressure_assessment().await.state;
-        let assignable =
-            crate::api::worker_accepts_new_builds(w.status().await, circuit_state, pressure_state);
-        let available = w.available_slots().await;
-
-        if assignable && available > 0 {
-            healthy_workers.push(w);
-            total_slots += available;
-        }
-    }
-
-    let workers_available = !healthy_workers.is_empty();
-
-    if workers_available {
-        (
-            StatusCode::OK,
-            Json(json!({
-                "status": "ready",
-                "workers_available": true,
-                "available_workers": healthy_workers.len(),
-                "total_available_slots": total_slots,
-            })),
-        )
+/// Use the socket's public projection. Full maintenance records stay private.
+async fn ready_handler(State(state): State<Arc<DaemonContext>>) -> impl IntoResponse {
+    let ready = crate::api::handle_ready(&state).await;
+    let status = if ready.workers_available {
+        StatusCode::OK
     } else {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "status": "not_ready",
-                "reason": "no_workers_available",
-                "workers_available": false,
-                "available_workers": 0,
-                "total_available_slots": 0,
-            })),
-        )
-    }
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (status, Json(ready))
 }
 
 /// Handler for `/budget` - AGENTS.md budget compliance status.
@@ -146,7 +93,7 @@ async fn budget_handler() -> impl IntoResponse {
 /// A handle to the spawned server task.
 pub async fn start_server(
     port: u16,
-    state: HttpState,
+    state: DaemonContext,
 ) -> tokio::task::JoinHandle<Result<(), std::io::Error>> {
     let router = create_router(state);
     // Bind to localhost only for security
@@ -450,7 +397,8 @@ async fn api_convergence_handler(
 
 /// The tailnet API router: token-gated status routes merged with the
 /// unauthenticated observability routes.
-pub fn create_api_router(api_state: ApiState, http_state: HttpState) -> Router {
+pub fn create_api_router(api_state: ApiState) -> Router {
+    let public = create_router(api_state.ctx.clone());
     let shared = Arc::new(api_state);
     let protected = Router::new()
         .route("/status", get(api_status_handler))
@@ -463,7 +411,7 @@ pub fn create_api_router(api_state: ApiState, http_state: HttpState) -> Router {
             require_token,
         ))
         .with_state(shared);
-    protected.merge(create_router(http_state))
+    protected.merge(public)
 }
 
 /// Resolve `[api]` (plus CLI overrides), validate it, and start the listener.
@@ -476,7 +424,6 @@ pub async fn start_api_server(
     bind_override: Option<&str>,
     token_file_override: Option<&str>,
     ctx: DaemonContext,
-    http_state: HttpState,
 ) -> Result<Option<tokio::task::JoinHandle<Result<(), std::io::Error>>>, String> {
     let mut cfg = cfg.clone();
     if let Some(b) = bind_override {
@@ -497,7 +444,7 @@ pub async fn start_api_server(
         Ok(Some(addr)) => {
             check_bind_addr(addr, allow_any)?;
             let listener = bind_api_listener(addr, token.is_some()).await?;
-            let router = create_api_router(ApiState { ctx, token }, http_state);
+            let router = create_api_router(ApiState { ctx, token });
             Ok(Some(tokio::spawn(async move {
                 axum::serve(listener, router).await
             })))
@@ -535,7 +482,7 @@ pub async fn start_api_server(
                     }
                     match bind_api_listener(addr, token.is_some()).await {
                         Ok(listener) => {
-                            let router = create_api_router(ApiState { ctx, token }, http_state);
+                            let router = create_api_router(ApiState { ctx, token });
                             return axum::serve(listener, router).await;
                         }
                         Err(e) => {
@@ -591,12 +538,14 @@ mod tests {
     use axum::http::Request;
     use tower::ServiceExt;
 
-    fn make_test_state() -> HttpState {
-        HttpState {
-            pool: WorkerPool::new(),
+    use crate::workers::WorkerPool;
+    use std::time::Instant;
+
+    fn make_test_state() -> DaemonContext {
+        DaemonContext {
             version: "0.1.0-test",
-            started_at: Instant::now(),
             pid: 12345,
+            ..crate::test_daemon_context(WorkerPool::new())
         }
     }
 
@@ -750,12 +699,7 @@ mod tests {
         };
         pool.add_worker(worker_config).await;
 
-        let state = HttpState {
-            pool,
-            version: "0.1.0-test",
-            started_at: Instant::now(),
-            pid: 12345,
-        };
+        let state = crate::test_daemon_context(pool);
         let router = create_router(state);
 
         let response = router
@@ -804,12 +748,7 @@ mod tests {
             pool.add_worker(worker_config).await;
         }
 
-        let state = HttpState {
-            pool,
-            version: "0.1.0-test",
-            started_at: Instant::now(),
-            pid: 12345,
-        };
+        let state = crate::test_daemon_context(pool);
         let router = create_router(state);
 
         let response = router
@@ -841,11 +780,11 @@ mod tests {
         use std::time::Duration;
 
         let started_at = Instant::now() - Duration::from_secs(100);
-        let state = HttpState {
-            pool: WorkerPool::new(),
+        let state = DaemonContext {
             version: "0.2.0",
             started_at,
             pid: 99999,
+            ..make_test_state()
         };
         let router = create_router(state);
 
@@ -893,11 +832,11 @@ mod tests {
     fn test_http_state_fields() {
         let pool = WorkerPool::new();
         let started_at = Instant::now();
-        let state = HttpState {
-            pool,
+        let state = DaemonContext {
             version: "1.2.3-custom",
             started_at,
             pid: 54321,
+            ..crate::test_daemon_context(pool)
         };
 
         assert_eq!(state.version, "1.2.3-custom");
@@ -972,12 +911,7 @@ mod tests {
             worker.set_status(WorkerStatus::Degraded).await;
         }
 
-        let state = HttpState {
-            pool,
-            version: "0.1.0-test",
-            started_at: Instant::now(),
-            pid: 12345,
-        };
+        let state = crate::test_daemon_context(pool);
         let router = create_router(state);
 
         let response = router
@@ -1026,12 +960,7 @@ mod tests {
             worker.set_status(WorkerStatus::Unreachable).await;
         }
 
-        let state = HttpState {
-            pool,
-            version: "0.1.0-test",
-            started_at: Instant::now(),
-            pid: 12345,
-        };
+        let state = crate::test_daemon_context(pool);
         let router = create_router(state);
 
         let response = router
@@ -1095,12 +1024,7 @@ mod tests {
             worker.set_status(WorkerStatus::Unreachable).await;
         }
 
-        let state = HttpState {
-            pool,
-            version: "0.1.0-test",
-            started_at: Instant::now(),
-            pid: 12345,
-        };
+        let state = crate::test_daemon_context(pool);
         let router = create_router(state);
 
         let response = router
@@ -1150,12 +1074,7 @@ mod tests {
             worker.reserve_slots(2).await;
         }
 
-        let state = HttpState {
-            pool,
-            version: "0.1.0-test",
-            started_at: Instant::now(),
-            pid: 12345,
-        };
+        let state = crate::test_daemon_context(pool);
         let router = create_router(state);
 
         let response = router
@@ -1259,7 +1178,7 @@ mod tests {
         use std::time::Duration;
 
         let _ = metrics::register_metrics();
-        let state = HttpState {
+        let state = DaemonContext {
             started_at: Instant::now() - Duration::from_secs(100),
             ..make_test_state()
         };
@@ -1300,10 +1219,7 @@ mod tests {
         assert_eq!(tripped, CircuitState::Open);
         worker.close_circuit().await;
 
-        let router = create_router(HttpState {
-            pool,
-            ..make_test_state()
-        });
+        let router = create_router(crate::test_daemon_context(pool));
         // A second scrape must not count the same events again.
         for _ in 0..2 {
             let text = scrape(router.clone()).await;
@@ -1456,13 +1372,10 @@ mod tests {
 
     #[tokio::test]
     async fn api_router_gates_status_routes_with_the_token() {
-        let router = create_api_router(
-            ApiState {
-                ctx: make_api_ctx(),
-                token: Some("s3cret".into()),
-            },
-            make_test_state(),
-        );
+        let router = create_api_router(ApiState {
+            ctx: make_api_ctx(),
+            token: Some("s3cret".into()),
+        });
         let get = |uri: &str, auth: Option<&str>| {
             let mut b = Request::builder().uri(uri);
             if let Some(a) = auth {
@@ -1529,16 +1442,8 @@ mod tests {
             remote_base: None,
         })
         .await;
-        let ctx = crate::test_daemon_context(pool.clone());
-        let router = create_api_router(
-            ApiState { ctx, token: None },
-            HttpState {
-                pool,
-                version: "t",
-                started_at: Instant::now(),
-                pid: 1,
-            },
-        );
+        let ctx = crate::test_daemon_context(pool);
+        let router = create_api_router(ApiState { ctx, token: None });
         let status = body_json(
             router
                 .clone()

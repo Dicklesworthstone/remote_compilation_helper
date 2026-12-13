@@ -284,6 +284,32 @@ dev-machine-local CLI checks — still comes over ssh, but only every 15 minutes
 its record says so (`dev.collection_error`, and `via: ssh` in the agent view's
 dev-machine rows). Plain `name` entries are ssh-only, as before.
 
+For the capacity observed at collection time, read `pool_slots_available`,
+`pool_reason`, `pool_observed_ms` and `maintenance_generation` on the agent
+row or open **Pool observation** in the dispatcher drawer. A hold can close
+admission while a legacy daemon still reports free slots. The pool count
+is zero during that hold. An unverified count stays `null`. Query `/ready`
+on the dispatcher for a current observation before sending new work.
+
+The compiler survey uses the timestamp from `rch shim status`. Each scan
+counts visible Cargo and rustc processes on a Linux dispatcher, excluding
+RCH ancestry, managed fallbacks and zombies. The drawer and agent rows
+distinguish a fresh scan from a cached scan and keep the last successful
+reading separate. At 900 seconds, on refresh failure or when the source
+clock is more than 30 seconds ahead, the current count becomes unknown.
+Worker and hybrid roles and unsupported systems also report unknown.
+Legacy counts without process attribution appear only as raw counts.
+The private `.selfcheck-cache.json` entry for a full SSH probe keeps only
+the last successful count and timestamp. Switching transports preserves
+that history. A failed refresh forces another attempt on the next poll,
+even if the previous reading is less than 15 minutes old.
+
+`summary.compiler_surveys_known` and `summary.compiler_surveys_total` give
+coverage. With partial coverage, a positive `local_builds_running` is a lower
+bound. The summary returns `null` for an incomplete set of clean readings.
+Use `local_reason`, `local_refresh` and `local_age_seconds` in the machine
+row to decide whether to inspect SSH connectivity or run another survey.
+
 ---
 
 ## LLM / agent endpoint
@@ -388,7 +414,7 @@ fix, are served by `?view=help`:
 | kind | severity | means |
 |---|---|---|
 | `dev.hook_missing` | critical / warn | Claude Code's PreToolUse hook is not installed. Critical when no working cargo shim is on the box either (nothing is intercepted); warn when the shim still covers cargo (bun/gcc/make/nix builds from agents run locally) |
-| `dev.unmanaged_local_builds` | critical | compiler processes running **right now** with no rch ancestor (`rch shim status`). Linux dev machines only — rch's detector reads `/proc`, so a macOS box always reports 0 |
+| `dev.unmanaged_local_builds` | critical | A recent Linux dispatcher scan found unmanaged Cargo or rustc processes. The row includes the age of the observation. |
 | `dev.local-only` / `dev.unreachable` | critical | posture local, or the collector could not get `rch status` (the detail says whether ssh, rch or rchd failed) |
 | `dev.admission-closed` | warn | the daemon holds new remote builds during maintenance, committed shutdown, or an ownership fault; inspect `rch daemon admission status --json` on that dev machine |
 | `dev.doctor_failed` / `dev.doctor_warnings` | critical / warn | `rch doctor` findings on the dev machine, with `rch doctor --fix` when fixable |
@@ -477,7 +503,7 @@ human-readable output:
 | `rch workers list --json` | tags, priority (static config) |
 | `:9100/metrics` | probe latency, last-seen timestamps |
 | `rch doctor --json` | the dev machine's own self-checks: hook wired, daemon socket up, config valid, SSH keys — only non-passing checks are shipped |
-| `rch shim status --json` | cargo shim installed / current / first on PATH, and **compiler processes running outside rch right now** |
+| `rch shim status --json` | Cargo shim installation, version, PATH order and timestamped dispatcher compiler survey |
 | `rch hook status --json` | PreToolUse hook install state per agent (Claude Code, Codex, Gemini, Continue) |
 
 All seven run concurrently on the far side of **one** ssh connection per dev

@@ -44,7 +44,7 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 import { compressPlaintext, decompressPlaintext, SNAPSHOT_COMPRESSION } from "./envelope.mjs";
-import { exactBuildId, isHookDead, isStalledBuild } from "../src/problems.js";
+import { compilerSurvey, compilerTotals, exactBuildId, isHookDead, isStalledBuild } from "../src/problems.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -276,9 +276,7 @@ const PROBE_SECTIONS = [
   //   doctor      -> is the hook wired, is the daemon socket up, config valid,
   //                  SSH keys sane (34 checks, ~1.5s, no worker probes)
   //   shim status -> is the cargo shim installed/current/first on PATH, and
-  //                  how many compiler processes are running OUTSIDE rch right
-  //                  now (`local_builds_running` — the "silently burning local
-  //                  cores" detector, which nothing else surfaces)
+  //                  when the dispatcher last scanned for unmanaged compilers
   //   hook status -> per-agent PreToolUse hook install state (Claude Code,
   //                  Codex, Gemini, Continue), ~40ms
   { key: "d", cmd: rchProbeCommand("doctor", 40) },
@@ -658,25 +656,92 @@ async function fetchApi(base, path, token) {
  * Returns `[posture, description]` with the CLI's exact strings, so the
  * dashboard's dev-machine verdict is the same whichever transport served it.
  */
-export function postureFromDaemonStatus(full) {
-  if (full?.admission?.admission_closed === true) {
+export function postureFromDaemonStatus(full, now = Date.now()) {
+  const gate = full?.admission;
+  if (gate?.admission_closed === true || gate?.maintenance_closed === true ||
+      gate?.shutdown_committed === true || gate?.ownership_failed === true || gate?.maintenance_owner) {
     return ["admission_closed", "Daemon admission is closed; new remote builds are waiting or refused"];
   }
   const d = full?.daemon ?? {};
   const workers = Array.isArray(full?.workers) ? full.workers : [];
-  const admissible = workers.filter(
-    (w) => w?.status === "healthy" && w?.pressure_state !== "critical" && !w?.admin_disable,
-  ).length;
   const critical = workers.filter((w) => w?.pressure_state === "critical").length;
   const total = num(d.workers_total) ?? 0;
   const healthy = num(d.workers_healthy) ?? 0;
-  if (total === 0 || healthy === 0 || (workers.length > 0 && admissible === 0)) {
+  const unknown = ["readiness_unknown", "Daemon readiness is stale or inconsistent. Refresh status."];
+  let available;
+  if (Object.hasOwn(full ?? {}, "readiness")) {
+    const r = full.readiness;
+    const count = (n) => Number.isSafeInteger(n) && n >= 0;
+    // Never combine a sample with another daemon's gate or a later hold.
+    // This check runs at collection time, including on the SSH/CLI path.
+    if (r?.schema_version !== 1 || !count(r.observed_unix_ms) || !r.observed_unix_ms ||
+        Math.abs(now - r.observed_unix_ms) > 30_000 ||
+        gate?.success !== true || gate.status !== "open" || gate.admission_closed !== false ||
+        gate.maintenance_closed !== false || gate.ownership_failed !== false ||
+        gate.shutdown_committed !== false || gate.maintenance_owner !== null ||
+        typeof r.daemon_incarnation !== "string" || !r.daemon_incarnation ||
+        r.daemon_incarnation !== gate.daemon_incarnation ||
+        !count(r.maintenance_generation) || r.maintenance_generation !== gate.maintenance_generation ||
+        !count(d.workers_total) || !count(d.workers_healthy) || healthy > total ||
+        !count(d.slots_total) || !count(r.total_available_slots) ||
+        r.total_available_slots !== d.slots_available || r.total_available_slots > d.slots_total ||
+        !count(r.available_workers) || r.available_workers > total ||
+        r.available_workers > r.total_available_slots) return unknown;
+    available = r.available_workers > 0;
+    if (r.workers_available !== available || (available
+      ? r.status !== "ready" || r.reason != null
+      : r.status !== "not_ready" || r.reason !== "no_workers_available" || r.total_available_slots !== 0
+    )) return unknown;
+  } else {
+    // A legacy summary can lack slot counts, circuit details, or the whole gate.
+    if (gate?.success === false || (gate?.status != null && !["open", "admission_open"].includes(gate.status)) ||
+        healthy > total || (d.slots_total != null && d.slots_available > d.slots_total) ||
+        gate?.daemon_incarnation === "") return unknown;
+    available = d.slots_available !== 0 && (workers.length === 0 ? healthy > 0 : workers.some(
+      (w) => ["healthy", "degraded"].includes(w?.status) && !w.admin_disable &&
+        w.pressure_state !== "critical" &&
+        (w.circuit_state == null || ["closed", "half_open"].includes(w.circuit_state)) &&
+        (w.total_slots == null || (w.used_slots ?? 0) < w.total_slots),
+    ));
+  }
+  if (total === 0 || !available) {
     return ["local_only", "No admissible remote workers available; builds cannot run remotely"];
   }
   if (healthy < total || critical > 0) {
     return ["degraded", "Some workers unavailable or pressure-blocked, partial remote capability"];
   }
   return ["remote_ready", "All workers healthy, remote compilation available"];
+}
+
+// Export bounded fields only. An owner's token, arbitrary daemon messages and
+// stale free-slot counts must never accompany an admission verdict.
+function poolObservation(full, posture) {
+  const gate = full?.admission;
+  const r = full?.readiness;
+  const observed = r?.observed_unix_ms;
+  const generation = gate?.maintenance_generation;
+  const paired = r?.schema_version === 1 && gate && r.daemon_incarnation &&
+    r.daemon_incarnation === gate.daemon_incarnation && r.maintenance_generation === generation;
+  let reason = null;
+  let slots = null;
+  if (posture === "admission_closed") {
+    slots = 0;
+    if (gate?.shutdown_committed) reason = "shutdown_committed";
+    else if (gate?.ownership_failed) reason = "durable_ownership_uncertain";
+    else if (gate?.maintenance_closed || gate?.maintenance_owner) reason = "restart_admission_barrier_active";
+    else reason = "admission_closed";
+  } else if (posture === "readiness_unknown") {
+    reason = "readiness_unknown";
+  } else if (paired) {
+    slots = r.total_available_slots;
+    if (slots === 0) reason = "no_workers_available";
+  } else return null;
+  return {
+    observed_unix_ms: paired && Number.isSafeInteger(observed) && observed > 0 && observed <= 8.64e15
+      ? observed : null,
+    maintenance_generation: Number.isSafeInteger(generation) && generation >= 0 ? generation : null,
+    reason, slots,
+  };
 }
 
 /**
@@ -835,45 +900,72 @@ export function sectionsFromApi(r, selfChecks) {
     const sec = selfChecks?.sections?.[key];
     if (sec && typeof sec.text === "string") sections.set(key, { text: sec.text, rc: sec.rc ?? 0 });
   }
-  return { sections, error: null, errors };
+  return { sections, error: null, errors, selfChecks };
+}
+
+function parsedShim(section) {
+  return section?.rc === 0 && typeof section.text === "string"
+    ? parseRchJson("shim status", { stdout: section.text }).data : null;
+}
+
+function cachedSurvey(entry, shim = parsedShim(entry?.sections?.h)) {
+  return compilerSurvey({
+    reachable: true,
+    compiler_survey: { ...shim?.compiler_survey, refresh: "cached", last_success: entry?.last_success },
+  });
 }
 
 /**
  * The ssh-only self-checks for one machine, from the cache when fresh enough,
- * otherwise re-probed and cached. A failed ssh leaves the cache entry alone
- * (a stale answer beats none) and the caller sees the missing sections as
- * "no output" — unknown, never fine.
+ * otherwise re-probed and cached. Keep the last successful observation for
+ * context, without copying a previous ssh response into a new snapshot.
  */
-async function selfChecksFor(host, opts) {
-  const cache = opts?.cache ?? {};
-  const maxAgeMs = (opts?.selfcheckMaxAge ?? 900) * 1000;
-  const entry = cache[host];
-  if (
-    entry &&
-    Number.isFinite(Date.parse(entry.at)) &&
-    Date.now() - Date.parse(entry.at) < maxAgeMs
-  ) {
-    return entry;
-  }
+export async function selfChecksFor(host, opts, refresh = async () => {
   const res = await run(host, SELFCHECK_SCRIPT);
-  const split = splitProbeSections(res.stdout);
-  if (split.size === 0) return entry ?? null;
-  const fresh = { at: new Date().toISOString(), sections: {} };
+  return splitProbeSections(res.stdout);
+}) {
+  const cache = opts?.cache ?? {};
+  const maxAgeMs = Math.min(900, opts?.selfcheckMaxAge ?? 900) * 1000;
+  const entry = cache[host];
+  const age = Date.now() - Date.parse(entry?.at);
+  const shim = parsedShim(entry?.sections?.h);
+  const prior = cachedSurvey(entry, shim);
+  if (shim && age >= 0 && age < maxAgeMs && entry.refresh !== "failed" &&
+      !["stale", "clock_skew", "scan_failed", "invalid_sample"].includes(prior.reason)) {
+    return { ...entry, refresh: "cached" };
+  }
+  const split = await refresh();
+  const fresh = {
+    at: split.size ? new Date().toISOString() : null, sections: {},
+    refresh: parsedShim(split.get("h")) ? "fresh" : "failed",
+    last_success: prior.last_success,
+  };
   for (const key of ["d", "h", "k"]) {
     const sec = split.get(key);
     if (sec) fresh.sections[key] = { text: sec.text, rc: sec.rc };
   }
-  cache[host] = fresh;
+  if (fresh.refresh === "fresh") cache[host] = fresh;
+  else if (entry?.sections) cache[host] = { ...entry, refresh: "failed" };
   return fresh;
+}
+
+/** A full SSH probe always runs the checks. Retain only the last successful
+ * count and timestamp so a transport switch never resurrects an old section. */
+export function sshDispatcherFromProbe(host, probe, cache = {}) {
+  const last_success = cachedSurvey(cache[host]).last_success;
+  const d = dispatcherFromProbe(host, { ...probe, selfChecks: { last_success } });
+  d.transport = "ssh";
+  if (d.compiler_survey.last_success || cache[host]) {
+    cache[host] = { last_success: d.compiler_survey.last_success };
+  }
+  return d;
 }
 
 /** One dispatcher: the tailnet API when it has one and answers, ssh otherwise. */
 async function collectDispatcher(spec, opts = {}) {
   const { host, api } = parseDispatcherSpec(spec);
   if (!api) {
-    const d = dispatcherFromProbe(host, await probeDispatcher(host));
-    d.transport = "ssh";
-    return d;
+    return sshDispatcherFromProbe(host, await probeDispatcher(host), opts.cache);
   }
   const token = opts.apiToken ?? null;
   const [status, caps, config, metrics, conv] = await Promise.all([
@@ -902,8 +994,7 @@ async function collectDispatcher(spec, opts = {}) {
         ? `HTTP ${status.status}`
         : (status.error ?? "no response")
       : "200 but not a daemon status body";
-    const d = dispatcherFromProbe(host, await probeDispatcher(host));
-    d.transport = "ssh";
+    const d = sshDispatcherFromProbe(host, await probeDispatcher(host), opts.cache);
     d.collection_errors.push(`api ${api}/status: ${reason} — fell back to ssh`);
     return d;
   }
@@ -1236,15 +1327,23 @@ export function dispatcherFromProbe(host, probe) {
     : null;
 
   const sh = shimRes.data;
+  const survey = compilerSurvey({
+    reachable,
+    compiler_survey: {
+      ...sh?.compiler_survey,
+      refresh: !sh || probe.sections.get("h")?.rc !== 0
+        ? "failed" : probe.selfChecks?.refresh ?? "fresh",
+      raw_count: sh?.compiler_survey ? null : sh?.local_builds_running,
+      last_success: probe.selfChecks?.last_success,
+    },
+  });
   const shim = sh
     ? {
         installed: typeof sh.installed === "boolean" ? sh.installed : null,
         up_to_date: typeof sh.up_to_date === "boolean" ? sh.up_to_date : null,
         on_path: typeof sh.on_path_ahead_of_cargo === "boolean" ? sh.on_path_ahead_of_cargo : null,
         interception: sh.interception ?? null,
-        // Compiler processes running RIGHT NOW with no rch ancestor — builds
-        // the hook/shim did not see. Linux-only in rch; macOS reports 0.
-        local_builds_running: num(sh.local_builds_running),
+        local_builds_running: survey.count,
         toolchains_wrapped: num(sh.toolchains_wrapped),
         toolchains_total: num(sh.toolchains_total),
       }
@@ -1294,6 +1393,10 @@ export function dispatcherFromProbe(host, probe) {
     }
   }
 
+  const full = status?.daemon;
+  const [posture, description] = full?.daemon?.workers_total != null || full?.admission || full?.readiness
+    ? postureFromDaemonStatus(full)
+    : [status?.posture ?? null, status?.posture_description ?? null];
   return {
     id: dispatcherId(host),
     reachable,
@@ -1301,11 +1404,11 @@ export function dispatcherFromProbe(host, probe) {
     collection_errors: collectionErrors,
     /** True when `workers list` failed, so tags/priority are missing rather than genuinely unset. */
     config_degraded: configDegraded,
+    compiler_survey: survey,
+    readiness: poolObservation(full, posture),
     // The headline dev-machine question: can this box offload at all?
-    posture: status?.daemon?.admission?.admission_closed === true
-      ? "admission_closed" : status?.posture ?? null,
-    posture_description: status?.daemon?.admission?.admission_closed === true
-      ? postureFromDaemonStatus(status.daemon)[1] : status?.posture_description ?? null,
+    posture,
+    posture_description: description,
     daemon: d
       ? {
           version: d.version ?? null,
@@ -1522,9 +1625,7 @@ export function computeTotals(workers, dispatchers) {
     builds_remote: reachable.reduce((n, d) => n + (d.build_stats?.remote ?? 0), 0),
     builds_local: reachable.reduce((n, d) => n + (d.build_stats?.local ?? 0), 0),
     active_builds: reachable.reduce((n, d) => n + d.active_builds, 0),
-    // Compiler processes running outside rch across the fleet, right now.
-    // The headline "silently building locally" number — zero is the goal.
-    local_builds_running: reachable.reduce((n, d) => n + (d.shim?.local_builds_running ?? 0), 0),
+    ...compilerTotals(dispatchers),
     // Dev machines whose Claude Code hook is known to be MISSING (null = unknown, not counted).
     dispatchers_hook_missing: reachable.filter((d) => d.hook?.claude_code === false).length,
   };
@@ -1960,10 +2061,9 @@ async function main() {
   }
   const targets = [...seenHosts.values()];
 
-  // Tailnet API options (bd-2f5ms). The self-check cache is a plaintext
-  // sidecar like the history file: outside public/, never published, and
-  // holding only doctor/shim/hook output — check names and messages, no
-  // hosts or IPs.
+  // The self-check cache is a private sidecar keyed by dispatcher, outside
+  // public/. API probes cache doctor/shim/hook sections. Full SSH probes
+  // keep only the compiler count and timestamp.
   const opts = {
     apiToken: args.apiToken?.trim() || process.env.RCH_DASH_API_TOKEN?.trim() || null,
     selfcheckMaxAge: args.selfcheckMaxAge,
@@ -2037,7 +2137,7 @@ async function main() {
 
   // Persist the self-check cache whatever happens below: a probe that ran is
   // worth keeping even if this snapshot is refused.
-  if (viaApi > 0) {
+  if (viaApi > 0 || targets.some((t) => opts.cache[parseDispatcherSpec(t).host]?.last_success)) {
     try {
       await mkdir(dirname(args.selfcheckCache), { recursive: true });
       await writeFileAtomic(args.selfcheckCache, JSON.stringify(opts.cache));

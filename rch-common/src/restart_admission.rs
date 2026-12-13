@@ -47,6 +47,9 @@ pub struct RestartAdmissionResponse {
     pub status: String,
     pub message: Option<String>,
     pub daemon_incarnation: String,
+    /// Last maintenance acquisition in this incarnation, retained after release.
+    #[serde(default)]
+    pub maintenance_generation: u64,
     /// Effective state, including a durable ownership fault and committed shutdown.
     pub admission_closed: bool,
     pub maintenance_closed: bool,

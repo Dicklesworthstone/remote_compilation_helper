@@ -217,14 +217,16 @@ reports ownership without scanning durable client leases. Its empty
 `restart_permitted` remains false in that snapshot. Use
 `rch daemon admission status --json` for the full bounded lease inspection.
 
-The status and doctor payloads now advertise `data.schema_version: "1.1.0"`.
-This minor schema change adds the admission object and the `admission_closed`
-status posture. Consumers that enumerate posture values must handle that value
-and inspect the admission object before declaring remote builds available.
-An absent admission object in an older saved response means unknown admission
-state. The common `ApiResponse` envelope remains at `api_version: "1.0"`;
-the new `daemon admission` commands use that envelope and return the complete
-fenced snapshot in `data`.
+Status and reliability doctor advertise `data.schema_version` of `1.2.0`.
+The admission object includes `maintenance_generation`, the count of holds
+acquired by this daemon incarnation. Release leaves the count in place.
+Use `admission_closed` to check whether the hold still blocks selection.
+Status also reports `data.daemon.readiness` when the daemon supplies it.
+Treat both `admission_closed` and `readiness_unknown` postures as unavailable
+for automation. Refresh a stale observation before deciding where to send work.
+An older saved response without admission data cannot establish an open gate.
+The `daemon admission` commands return the complete fenced snapshot in `data`
+under the common `ApiResponse` envelope with `api_version` of `1.0`.
 
 Important fields:
 

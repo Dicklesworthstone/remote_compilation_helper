@@ -1928,13 +1928,7 @@ async fn async_main() -> Result<()> {
 
     // Start HTTP server for metrics/health endpoints (if enabled)
     let _http_handle = if cli.metrics_port > 0 {
-        let http_state = http_api::HttpState {
-            pool: worker_pool.clone(),
-            version: env!("CARGO_PKG_VERSION"),
-            started_at: context.started_at,
-            pid: context.pid,
-        };
-        Some(http_api::start_server(cli.metrics_port, http_state).await)
+        Some(http_api::start_server(cli.metrics_port, context.clone()).await)
     } else {
         info!("HTTP metrics endpoint disabled (port 0)");
         None
@@ -1945,18 +1939,11 @@ async fn async_main() -> Result<()> {
     // [api] section is logged with its fix and the daemon carries on — a
     // dashboard knob must never stop builds.
     let _api_handle = {
-        let api_http_state = http_api::HttpState {
-            pool: worker_pool.clone(),
-            version: env!("CARGO_PKG_VERSION"),
-            started_at: context.started_at,
-            pid: context.pid,
-        };
         match http_api::start_api_server(
             &rch_config.api,
             cli.api_bind.as_deref(),
             cli.api_token_file.as_deref(),
             context.clone(),
-            api_http_state,
         )
         .await
         {

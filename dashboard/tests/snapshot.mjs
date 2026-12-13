@@ -39,6 +39,8 @@ import {
   mergeWorkers,
   parseDispatcherSpec,
   postureFromDaemonStatus,
+  selfChecksFor,
+  sshDispatcherFromProbe,
   pressureIsBetter,
   projectDispatchers,
   sectionsFromApi,
@@ -395,6 +397,10 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
       on_path_ahead_of_cargo: true,
       interception: "direct",
       local_builds_running: 2,
+      compiler_survey: {
+        source: "linux_proc", scope: "unmanaged_dispatcher_compilers",
+        count: 2, observed_unix_ms: Date.now(), reason: null,
+      },
       toolchains_wrapped: 3,
       toolchains_total: 3,
     },
@@ -1080,6 +1086,15 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
       postureFromDaemonStatus({ ...status({}, [w("healthy")]), admission })[0] === "remote_ready",
     );
   }
+  for (const [label, worker, slots, expected] of [
+    ["degraded but free", w("degraded"), 2, "degraded"],
+    ["busy", w("healthy"), 0, "local_only"],
+    ["open circuit", { ...w("healthy"), circuit_state: "open" }, 2, "local_only"],
+    ["full worker", { ...w("healthy"), total_slots: 2, used_slots: 2 }, 2, "local_only"],
+  ]) {
+    const full = status({ slots_available: slots, workers_healthy: 0 }, [worker]);
+    chk(`legacy capacity honors ${label}`, postureFromDaemonStatus(full)[0] === expected);
+  }
 
   // Hints from issues.
   const hints = hintsFromIssues([
@@ -1207,6 +1222,86 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
     },
   };
   const viaApi = dispatcherFromProbe("hz3-dev", sectionsFromApi(api, self));
+  chk("raw legacy counts are distinct from attributed observations",
+    viaApi.shim.local_builds_running === null && viaApi.compiler_survey.raw_count === 0 &&
+      viaApi.compiler_survey.reason === "unattributed" &&
+      computeTotals([], [viaApi]).local_builds_running === null);
+
+  const shimSection = (count, age = 0, reason = null) => ({
+    text: JSON.stringify({ success: true, data: {
+      installed: true, local_builds_running: count,
+      compiler_survey: { source: "linux_proc", scope: "unmanaged_dispatcher_compilers",
+        count, observed_unix_ms: Date.now() - age, reason },
+    } }),
+    rc: 0,
+  });
+  const collect = (checks) => dispatcherFromProbe("dev", sectionsFromApi(api, checks));
+  for (const [from, to] of [[0, 3], [3, 0]]) {
+    const cache = { dev: { at: new Date().toISOString(), sections: { h: shimSection(from) } } };
+    const cached = collect(await selfChecksFor("dev", { cache }, () => {
+      throw new Error("fresh entry should be reused");
+    }));
+    chk(`cached survey preserves ${from}`,
+      cached.compiler_survey.refresh === "cached" && cached.shim.local_builds_running === from);
+    const updated = collect(await selfChecksFor("dev", { cache, selfcheckMaxAge: 0 },
+      async () => new Map([["h", shimSection(to)]])));
+    chk(`fresh scan replaces ${from} with ${to}`,
+      updated.compiler_survey.refresh === "fresh" && updated.shim.local_builds_running === to &&
+        computeTotals([], [updated]).local_builds_running === to);
+    cache.dev.at = new Date(Date.now() - 901_000).toISOString();
+    cache.dev.sections.h = shimSection(to, 901_000);
+    const failed = collect(await selfChecksFor("dev", { cache }, async () => new Map()));
+    chk(`expired ${to} stays historical after refresh failure`,
+      failed.shim === null && failed.compiler_survey.reason === "refresh_failed" &&
+        failed.compiler_survey.last_success?.count === to &&
+        failed.compiler_survey.count === null && computeTotals([], [failed]).local_builds_running === null);
+    const partial = collect(await selfChecksFor("dev", { cache },
+      async () => new Map([["h", { ...shimSection(8), rc: 1 }], ["k", self.sections.k]])));
+    chk("failed shim section cannot publish a current count even with valid JSON",
+      partial.compiler_survey.count === null && partial.compiler_survey.last_success?.count === to &&
+        partial.hook.claude_code === true);
+    const invalid = collect(await selfChecksFor("dev", { cache },
+      async () => new Map([["h", { text: "{", rc: 0 }]])));
+    chk("invalid JSON does not replace the last successful scan or extend its lifetime",
+      invalid.compiler_survey.reason === "refresh_failed" &&
+        invalid.compiler_survey.last_success?.count === to && Date.now() - Date.parse(cache.dev.at) >= 900_000);
+
+    // A forced refresh can fail before the previous entry expires. A later
+    // tick must retry, even if it permits the usual 15 minutes of caching.
+    cache.dev = { at: new Date().toISOString(), sections: { h: shimSection(from) } };
+    await selfChecksFor("dev", { cache, selfcheckMaxAge: 0 }, async () => new Map());
+    const retry = collect(await selfChecksFor("dev", { cache }, async () => new Map()));
+    chk("failed refresh cannot turn back into a cached success",
+      retry.compiler_survey.reason === "refresh_failed" &&
+        retry.compiler_survey.last_success?.count === from && retry.compiler_survey.count === null);
+
+    const ssh = (h) => sshDispatcherFromProbe("dev",
+      { sections: sectionsFromApi(api, { sections: { h } }).sections }, cache);
+    const fallback = ssh(null);
+    chk("SSH fallback retains only the last API survey as history",
+      fallback.compiler_survey.count === null && fallback.compiler_survey.last_success?.count === from &&
+        !cache.dev.sections);
+    const fresh = ssh(shimSection(to));
+    const lost = sshDispatcherFromProbe("dev", { sections: new Map(), error: "timeout" }, cache);
+    const returned = collect(await selfChecksFor("dev", { cache }, async () => new Map()));
+    chk("fresh SSH scan survives SSH and API failures without leaking probe sections",
+      fresh.compiler_survey.count === to && Object.keys(cache.dev).join() === "last_success" &&
+        Object.keys(cache.dev.last_success).sort().join() === "count,observed_unix_ms" &&
+        [lost, returned].every(d => d.compiler_survey.reason === "refresh_failed" &&
+          d.compiler_survey.count === null && d.compiler_survey.last_success?.count === to));
+  }
+  for (const [section, reason] of [
+    [shimSection(0, 900_000), "stale"], [shimSection(3, 172_800_000), "stale"],
+    [shimSection(3, -120_000), "clock_skew"], [shimSection(null, 0, "unsupported_platform"), "unsupported_platform"],
+    [shimSection(null, 0, "private /home/secret"), "invalid_sample"],
+  ]) {
+    const probe = sectionsFromApi(api, { sections: { h: section } });
+    const http = dispatcherFromProbe("dev", probe);
+    const ssh = dispatcherFromProbe("dev", { sections: probe.sections });
+    chk(`HTTP and SSH suppress ${reason} samples without leaking diagnostics`,
+      [http, ssh].every((d) => d.shim.local_builds_running === null &&
+        d.compiler_survey.reason === reason && !JSON.stringify(d.compiler_survey).includes("private")));
+  }
   chk(
     "the API path yields a reachable dispatcher with posture, workers, tags, metrics and self-checks",
     viaApi.reachable &&
@@ -1359,6 +1454,77 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
     "the same collector corrects old CLI posture from authoritative daemon admission",
     dispatcherFromProbe("ssh-dev", oldCliSections).posture === "admission_closed",
   );
+  const observed = Date.now();
+  const gate = {
+    success: true, status: "open", daemon_incarnation: "dispatcher-a", maintenance_generation: 2,
+    admission_closed: false, ownership_failed: false, maintenance_closed: false,
+    shutdown_committed: false, maintenance_owner: null,
+  };
+  const capacity = {
+    schema_version: 1, observed_unix_ms: observed, daemon_incarnation: "dispatcher-a",
+    maintenance_generation: 2, status: "ready", workers_available: true,
+    available_workers: 1, total_available_slots: 8,
+  };
+  const usable = {
+    ...FULL, admission: gate, readiness: capacity,
+    daemon: { ...FULL.daemon, workers_healthy: 0 },
+    workers: [{ ...FULL.workers[0], status: "degraded" }],
+  };
+  chk("exact freshness boundary is usable", postureFromDaemonStatus(usable, observed + 30_000)[0] === "degraded");
+  chk("one millisecond past expiry is unknown", postureFromDaemonStatus(usable, observed + 30_001)[0] === "readiness_unknown");
+  for (const [label, over, expected] of [
+    ["degraded only", {}, "degraded"],
+    ["released after an older sample", { admission: { ...gate, maintenance_generation: 3 } }, "readiness_unknown"],
+    ["new incarnation", { admission: { ...gate, daemon_incarnation: "dispatcher-b" } }, "readiness_unknown"],
+    ["missing gate", { admission: null }, "readiness_unknown"],
+    ["empty sample", { readiness: null }, "readiness_unknown"],
+    ["future schema", { readiness: { ...capacity, schema_version: 2 } }, "readiness_unknown"],
+    ["clock skew", { readiness: { ...capacity, observed_unix_ms: observed + 120_000 } }, "readiness_unknown"],
+    ["stale", { readiness: { ...capacity, observed_unix_ms: observed - 120_000 } }, "readiness_unknown"],
+    ["bad summary", { readiness: { ...capacity, total_available_slots: 7 } }, "readiness_unknown"],
+    ["invalid flag", { readiness: { ...capacity, workers_available: false } }, "readiness_unknown"],
+    ["barrier after observation", { admission: { ...gate, maintenance_closed: true } }, "admission_closed"],
+    ["shutdown", { admission: { ...gate, shutdown_committed: true } }, "admission_closed"],
+    ["ownership uncertain", { admission: { ...gate, ownership_failed: true } }, "admission_closed"],
+    ["no remaining slots", {
+      daemon: { ...usable.daemon, slots_available: 0 },
+      readiness: { ...capacity, available_workers: 0, total_available_slots: 0,
+        workers_available: false, status: "not_ready", reason: "no_workers_available" },
+    }, "local_only"],
+  ]) {
+    const full = { ...usable, ...over };
+    const probe = sectionsFromApi({ ...api, status: ok(full) }, self);
+    const http = dispatcherFromProbe("hz3-dev", probe);
+    probe.sections.set("s", {
+      rc: 0, text: JSON.stringify({ success: true, data: { posture: "remote_ready", daemon: full } }),
+    });
+    const ssh = dispatcherFromProbe("hz3-dev", probe);
+    chk(`HTTP and SSH agree on ${label}`,
+      ssh.posture === expected && http.posture === expected &&
+        ssh.posture_description === http.posture_description &&
+        JSON.stringify(ssh.readiness) === JSON.stringify(http.readiness) &&
+        http.readiness.slots === (expected === "degraded" ? 8 : expected === "readiness_unknown" ? null : 0) &&
+        computeTotals(http.workers, [http]).dispatchers_remote_ready === 0);
+  }
+  const ownerToken = crypto.randomUUID();
+  const held = {
+    ...usable,
+    admission: { ...gate, admission_closed: true, maintenance_closed: true,
+      maintenance_owner: { token: ownerToken } },
+    readiness: { ...capacity, status: "not_ready", reason: "private-reason",
+      total_available_slots: 0, available_workers: 0, workers_available: false },
+    daemon: { ...usable.daemon, slots_available: 0 },
+  };
+  const closed = dispatcherFromProbe("dev", sectionsFromApi({ ...api, status: ok(held) }, self));
+  chk("pool observation keeps the matching timestamp and generation without private gate fields",
+    closed.readiness.observed_unix_ms === observed && closed.readiness.maintenance_generation === 2 &&
+      closed.readiness.reason === "restart_admission_barrier_active" && closed.readiness.slots === 0 &&
+      !JSON.stringify(closed).includes(ownerToken) && !JSON.stringify(closed).includes("private-reason"));
+  const changed = dispatcherFromProbe("dev", sectionsFromApi({ ...api,
+    status: ok({ ...held, admission: { ...held.admission, maintenance_generation: 3 } }) }, self));
+  chk("closed gate supersedes the timestamp of an older sample",
+    changed.readiness.observed_unix_ms === null && changed.readiness.maintenance_generation === 3 &&
+      changed.readiness.slots === 0);
   for (const [cause, admission] of [
     ["maintenance drain", { admission_closed: true, maintenance_owner: { purpose: "restart" } }],
     ["ownership fence", { admission_closed: true, ownership_failed: true, ownership_error: "disk full" }],
@@ -1376,6 +1542,7 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
       `${cause} closes HTTP and older SSH clients despite free capacity and remote history`,
       viaHttp.posture === "admission_closed" && viaSsh.posture === viaHttp.posture &&
         viaSsh.posture_description === viaHttp.posture_description &&
+        viaHttp.readiness.slots === 0 && viaSsh.readiness.slots === 0 &&
         viaHttp.daemon.slots_available === 8 && viaHttp.build_stats.remote === 1 &&
         computeTotals(viaHttp.workers, [viaHttp]).dispatchers_remote_ready === 0,
     );

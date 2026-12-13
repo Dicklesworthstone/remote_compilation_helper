@@ -27,6 +27,7 @@ use rch_common::job_identity::journal::{
 };
 use rch_common::job_identity::{DurableJobLease, LOCAL_WRAPPER_ID_PREFIX};
 use rch_common::process_identity::{OwnerPresence, ProcessIdentity, owner_presence};
+use rch_common::readiness::PoolReadiness;
 use rch_common::{
     ApiError, BuildHeartbeatRequest, BuildRecord, BuildStats, BypassRecord, BypassRecordStore,
     CircuitState, CommandPriority, ErrorCode, ReleaseRequest, RequiredRuntime,
@@ -273,6 +274,8 @@ pub struct DaemonFullStatus {
     pub daemon: DaemonStatusInfo,
     /// Effective admission state and the separately fenced maintenance owner.
     pub admission: RestartAdmissionResponse,
+    /// Assignable capacity under this exact admission snapshot.
+    pub readiness: PoolReadiness,
     /// Worker states.
     pub workers: Vec<WorkerStatusInfo>,
     /// Currently active builds.
@@ -500,18 +503,6 @@ pub struct HealthResponse {
     pub version: String,
     /// Uptime in seconds.
     pub uptime_seconds: u64,
-}
-
-/// Readiness check response.
-#[derive(Debug, Serialize)]
-pub struct ReadyResponse {
-    /// Ready status: "ready" or "not_ready".
-    pub status: String,
-    /// Whether workers are available.
-    pub workers_available: bool,
-    /// Reason if not ready.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
 }
 
 // ============================================================================
@@ -6208,57 +6199,83 @@ fn handle_health(ctx: &DaemonContext) -> HealthResponse {
     }
 }
 
-/// Whether select-worker could hand this worker a new build.
-///
-/// Capacity surfaces (`/status` `slots_available`, socket and HTTP `/ready`)
-/// must agree with selection: critical pressure is a hard selection exclusion
-/// whichever pressure rule fired (disk, ratio, IO, memory), so a critical
-/// worker contributes no assignable capacity (issue #75).
-pub(crate) fn worker_accepts_new_builds(
+struct WorkerCapacity {
+    admin_disable: Option<rch_common::bypass_record::AdminDisableRecord>,
     status: WorkerStatus,
-    circuit_state: CircuitState,
-    pressure_state: crate::disk_pressure::PressureState,
-) -> bool {
-    matches!(status, WorkerStatus::Healthy | WorkerStatus::Degraded)
-        && circuit_state != CircuitState::Open
-        && pressure_state != crate::disk_pressure::PressureState::Critical
+    total_slots: u32,
+    used_slots: u32,
+    circuit_stats: rch_common::CircuitStats,
+    pressure: crate::disk_pressure::PressureAssessment,
+    network_allowed: bool,
 }
 
-/// Handle a readiness check request.
-async fn handle_ready(ctx: &DaemonContext) -> ReadyResponse {
-    let workers = ctx.pool.all_workers().await;
+#[derive(Default)]
+struct PoolCapacity {
+    workers: usize,
+    slots: u32,
+}
 
-    // Check if any assignable workers are available. Raw free slots on drained,
-    // disabled, unreachable, open-circuit, or critical-pressure workers cannot
-    // accept new builds.
-    let mut workers_available = false;
-    for w in workers {
-        let Some(circuit_state) = w.circuit_state().await else {
-            continue;
+impl PoolCapacity {
+    /// Use the same observations for the worker rows and the pool summary.
+    async fn sample(
+        &mut self,
+        ctx: &DaemonContext,
+        worker: &crate::workers::WorkerState,
+        worker_id: &str,
+    ) -> WorkerCapacity {
+        // Include failed-persistence intent. Respect the administration -> worker
+        // lock order of enable/disable, releasing both before reading other facts.
+        let (admin_disable, lifecycle) = match &ctx.admin_disable_store {
+            Some(store) => {
+                let store = store.lock().await;
+                (store.effective_disable(worker_id), worker.status().await)
+            }
+            None => (None, worker.status().await),
         };
-        let pressure_state = w.pressure_assessment().await.state;
-        if !worker_accepts_new_builds(w.status().await, circuit_state, pressure_state) {
-            continue;
+        let status = if admin_disable.is_some() {
+            WorkerStatus::Disabled
+        } else {
+            lifecycle
+        };
+        let total_slots = worker.effective_total_slots().await;
+        let used_slots = worker.used_slots();
+        let circuit_stats = worker.circuit_stats().await;
+        let pressure = worker.pressure_assessment().await;
+        let network_allowed = worker.background_network_allowed().await;
+        if network_allowed
+            && total_slots > used_slots
+            && matches!(status, WorkerStatus::Healthy | WorkerStatus::Degraded)
+            && pressure.state != crate::disk_pressure::PressureState::Critical
+            && ctx.worker_selector.health_allows_selection(&circuit_stats)
+        {
+            self.workers += 1;
+            self.slots = self.slots.saturating_add(total_slots - used_slots);
         }
-        if w.available_slots().await > 0 {
-            workers_available = true;
-            break;
+        WorkerCapacity {
+            admin_disable,
+            status,
+            total_slots,
+            used_slots,
+            circuit_stats,
+            pressure,
+            network_allowed,
         }
     }
+}
 
-    if workers_available {
-        ReadyResponse {
-            status: "ready".to_string(),
-            workers_available: true,
-            reason: None,
-        }
-    } else {
-        ReadyResponse {
-            status: "not_ready".to_string(),
-            workers_available: false,
-            reason: Some("no_workers_available".to_string()),
-        }
+/// Sample the gate last, just as selection rechecks it before admitting work.
+/// A probe never needs the full build history or a client lease census.
+pub(crate) async fn handle_ready(ctx: &DaemonContext) -> PoolReadiness {
+    let observed = maintenance_wall_ms();
+    let mut capacity = PoolCapacity::default();
+    for worker in ctx.pool.all_workers().await {
+        let id = worker.config.read().await.id.to_string();
+        capacity.sample(ctx, &worker, &id).await;
     }
+    recover_restart_admission(ctx).await;
+    let gate = ctx.admission_barrier.read().await;
+    let admission = gate.snapshot(Instant::now(), ctx.history.ownership_failure_reason());
+    PoolReadiness::observe(&admission, capacity.workers, capacity.slots, observed)
 }
 
 /// Handle a budget status request.
@@ -6735,7 +6752,7 @@ pub(crate) async fn handle_status(ctx: &DaemonContext) -> Result<DaemonFullStatu
 
     let mut workers_healthy = 0;
     let mut slots_total = 0u32;
-    let mut slots_available = 0u32;
+    let mut capacity = PoolCapacity::default();
 
     let mut worker_infos = Vec::with_capacity(workers.len());
     let mut issues = Vec::new();
@@ -6749,48 +6766,28 @@ pub(crate) async fn handle_status(ctx: &DaemonContext) -> Result<DaemonFullStatu
                 config.user.clone(),
             )
         };
-        // Include failed-persistence intent as well as the persisted record.
-        // Snapshot intent and lifecycle in the same administration -> worker
-        // lock order as enable/disable; release both before reading other facts.
-        let (admin_disable, lifecycle_status) = match &ctx.admin_disable_store {
-            Some(store) => {
-                let store = store.lock().await;
-                (store.effective_disable(&worker_id), worker.status().await)
-            }
-            None => (None, worker.status().await),
-        };
-        let status = if admin_disable.is_some() {
-            WorkerStatus::Disabled
-        } else {
-            lifecycle_status
-        };
-        let total_slots = worker.effective_total_slots().await;
-        let used_slots = worker.used_slots();
-        let available_slots = total_slots.saturating_sub(used_slots);
-        let circuit_stats = worker.circuit_stats().await;
+        let WorkerCapacity {
+            admin_disable,
+            status,
+            total_slots,
+            used_slots,
+            circuit_stats,
+            pressure,
+            network_allowed,
+        } = capacity.sample(ctx, worker, &worker_id).await;
         let circuit_state = circuit_stats.state();
-        let pressure = worker.pressure_assessment().await;
         let capabilities = worker.capabilities().await;
         let source_topology_mismatches = crate::workers::source_topology_mismatches(
             &ctx.history,
             &*worker.config.read().await,
             &capabilities,
         );
-        let assignable_slots = if worker_accepts_new_builds(status, circuit_state, pressure.state)
-            && worker.background_network_allowed().await
-        {
-            available_slots
-        } else {
-            0
-        };
-
         // Count healthy workers
-        if status == WorkerStatus::Healthy && worker.background_network_allowed().await {
+        if status == WorkerStatus::Healthy && network_allowed {
             workers_healthy += 1;
         }
 
         slots_total = slots_total.saturating_add(total_slots);
-        slots_available = slots_available.saturating_add(assignable_slots);
 
         // Build worker status info
         let status_str = match status {
@@ -6938,6 +6935,9 @@ pub(crate) async fn handle_status(ctx: &DaemonContext) -> Result<DaemonFullStatu
         Utc::now(),
     );
 
+    let admission = restart_admission_snapshot(ctx, false).await;
+    let readiness =
+        PoolReadiness::observe(&admission, capacity.workers, capacity.slots, now_unix_ms);
     Ok(DaemonFullStatus {
         daemon: DaemonStatusInfo {
             pid: ctx.pid,
@@ -6948,9 +6948,10 @@ pub(crate) async fn handle_status(ctx: &DaemonContext) -> Result<DaemonFullStatu
             workers_total: workers.len(),
             workers_healthy,
             slots_total,
-            slots_available,
+            slots_available: readiness.total_available_slots,
         },
-        admission: restart_admission_snapshot(ctx, false).await,
+        admission,
+        readiness,
         workers: worker_infos,
         active_builds: active_builds
             .into_iter()
@@ -13462,6 +13463,11 @@ mod tests {
         let verified = restart_admission_snapshot(&ctx, false).await;
         assert!(verified.ownership_failed && verified.admission_closed);
         assert_eq!(verified.ownership_error, response.ownership_error);
+        ctx.pool.add_worker(make_test_worker("free", 8)).await;
+        let ready = handle_ready(&ctx).await;
+        assert_eq!(ready.reason.as_deref(), Some("durable_ownership_uncertain"));
+        assert_eq!(ready.total_available_slots, 0);
+        assert_eq!(handle_status(&ctx).await.unwrap().daemon.slots_available, 0);
     }
 
     #[tokio::test]
@@ -15068,11 +15074,13 @@ mod tests {
     #[test]
     fn test_ready_response_serialization_ready() {
         let _guard = test_guard!();
-        let response = ReadyResponse {
-            status: "ready".to_string(),
-            workers_available: true,
-            reason: None,
+        let admission = RestartAdmissionResponse {
+            success: true,
+            status: "open".into(),
+            daemon_incarnation: "test".into(),
+            ..Default::default()
         };
+        let response = PoolReadiness::observe(&admission, 1, 2, maintenance_wall_ms());
         let json = serde_json::to_string(&response).unwrap();
         assert!(json.contains("\"status\":\"ready\""));
         assert!(json.contains("\"workers_available\":true"));
@@ -15083,11 +15091,13 @@ mod tests {
     #[test]
     fn test_ready_response_serialization_not_ready() {
         let _guard = test_guard!();
-        let response = ReadyResponse {
-            status: "not_ready".to_string(),
-            workers_available: false,
-            reason: Some("no_workers_available".to_string()),
+        let admission = RestartAdmissionResponse {
+            success: true,
+            status: "open".into(),
+            daemon_incarnation: "test".into(),
+            ..Default::default()
         };
+        let response = PoolReadiness::observe(&admission, 0, 0, maintenance_wall_ms());
         let json = serde_json::to_string(&response).unwrap();
         assert!(json.contains("\"status\":\"not_ready\""));
         assert!(json.contains("\"reason\":\"no_workers_available\""));
@@ -16399,6 +16409,127 @@ mod tests {
     // =========================================================================
     // Handler tests
     // =========================================================================
+
+    #[tokio::test]
+    async fn test_handle_ready_respects_selection_health_floor_and_half_open_budget() {
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("worker1", 4)).await;
+        let worker = pool.get(&WorkerId::new("worker1")).await.unwrap();
+        let ctx = make_test_context(pool);
+        worker.record_failure(None).await;
+        assert_eq!(handle_status(&ctx).await.unwrap().daemon.slots_available, 0);
+        assert!(!handle_ready(&ctx).await.workers_available);
+        let query = "project=probe&worker=worker1&runtime=none&cores=1";
+        assert_eq!(
+            select_over_socket(&ctx, query).await.reason,
+            SelectionReason::NoWorkersPassedHealth
+        );
+        worker.record_success().await; // exactly the fallback floor (one of two)
+        assert!(handle_ready(&ctx).await.workers_available);
+        assert!(select_over_socket(&ctx, query).await.worker.is_some());
+        worker.half_open_circuit().await;
+        let circuit = &ctx.worker_selector.circuit_config;
+        for _ in 0..circuit.half_open_max_probes {
+            assert!(handle_ready(&ctx).await.workers_available);
+            assert!(worker.start_probe(circuit).await);
+        }
+        assert!(!handle_ready(&ctx).await.workers_available);
+        assert_eq!(handle_status(&ctx).await.unwrap().daemon.slots_available, 0);
+        worker.close_circuit().await;
+        assert_eq!(handle_ready(&ctx).await.total_available_slots, 3);
+    }
+
+    #[tokio::test]
+    async fn test_handle_ready_tracks_selection_through_a_racing_hold_and_recovery() {
+        use tower::ServiceExt;
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("worker1", 4)).await;
+        let worker = pool.get(&WorkerId::new("worker1")).await.unwrap();
+        worker.set_status(WorkerStatus::Degraded).await;
+        let ctx = make_test_context(pool);
+        let router = crate::http_api::create_router(ctx.clone());
+        let probe = || {
+            router.clone().oneshot(
+                axum::http::Request::builder()
+                    .uri("/ready")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+        };
+        let query = "project=probe&worker=worker1&runtime=none&cores=1";
+        let before = handle_ready(&ctx).await;
+        assert_eq!(before.total_available_slots, 4);
+        assert_eq!(before.maintenance_generation, 0);
+        assert_eq!(probe().await.unwrap().status(), 200);
+        assert!(select_over_socket(&ctx, query).await.worker.is_some());
+
+        // Suspend a probe at the worker read, acquire the barrier, then let
+        // the in-flight probe finish. No scheduler timing assumptions.
+        let lock = worker.config.write().await;
+        let pending = handle_ready(&ctx);
+        tokio::pin!(pending);
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("probe skipped a locked worker"),
+            () = std::future::ready(()) => {}
+        }
+        let fence = acquire_test_maintenance(&ctx).await;
+        drop(lock);
+        let held = pending.await;
+        assert_eq!(held.maintenance_generation, 1);
+        assert_eq!(
+            held.reason.as_deref(),
+            Some("restart_admission_barrier_active")
+        );
+        assert_eq!((held.available_workers, held.total_available_slots), (0, 0));
+        let full = handle_status(&ctx).await.unwrap();
+        assert_eq!(full.daemon.slots_available, 0);
+        assert_eq!(full.readiness.reason, held.reason);
+        assert!(!before.is_current(&full.admission, maintenance_wall_ms()));
+        assert!(held.is_current(&full.admission, maintenance_wall_ms()));
+        let http = probe().await.unwrap();
+        assert_eq!(http.status(), 503);
+        let body = axum::body::to_bytes(http.into_body(), 4096).await.unwrap();
+        assert!(!String::from_utf8_lossy(&body).contains(&fence.token));
+        let http: PoolReadiness = serde_json::from_slice(&body).unwrap();
+        assert!(http.is_current(&full.admission, maintenance_wall_ms()));
+        assert_eq!(http.reason, held.reason);
+        let refused = select_over_socket(&ctx, query).await;
+        assert!(refused.worker.is_none());
+        assert_eq!(
+            refused.reason,
+            SelectionReason::SelectionError("restart_admission_barrier_active".into())
+        );
+
+        let release = handle_restart_admission(
+            &ctx,
+            &fence,
+            MaintenanceAction::Release,
+            MaintenancePeer::capture(i32::try_from(std::process::id()).ok()).as_ref(),
+        )
+        .await;
+        assert!(release.success);
+        assert!(!before.is_current(&release, maintenance_wall_ms()));
+        assert!(!held.is_current(&release, maintenance_wall_ms()));
+        let recovered = handle_ready(&ctx).await;
+        assert_eq!(recovered.total_available_slots, 3);
+        assert_eq!(recovered.maintenance_generation, 1);
+        assert_eq!(probe().await.unwrap().status(), 200);
+        // The first project still owns its slot. A pinned retry must wait,
+        // even though an unrelated project can use the recovered capacity.
+        let retry = select_over_socket(&ctx, query).await;
+        assert!(retry.worker.is_none());
+        assert_eq!(retry.reason, SelectionReason::AllWorkersBusy);
+        assert_eq!(retry.diagnostics.unwrap().active_project_exclusion_count, 1);
+        let other = "project=other&worker=worker1&runtime=none&cores=1";
+        assert!(select_over_socket(&ctx, other).await.worker.is_some());
+        assert_eq!(handle_ready(&ctx).await.total_available_slots, 2);
+        ctx.admission_barrier.write().await.begin_shutdown();
+        let stopped = handle_ready(&ctx).await;
+        assert_eq!(stopped.reason.as_deref(), Some("shutdown_committed"));
+        assert_eq!(stopped.total_available_slots, 0);
+        assert_eq!(probe().await.unwrap().status(), 503);
+    }
 
     #[tokio::test]
     async fn test_handle_ready_with_available_workers() {
@@ -20185,21 +20316,16 @@ mod tests {
         let _guard = test_guard!();
 
         async fn http_ready_status(pool: &WorkerPool) -> axum::http::StatusCode {
-            crate::http_api::create_router(crate::http_api::HttpState {
-                pool: pool.clone(),
-                version: "test",
-                started_at: Instant::now(),
-                pid: 1,
-            })
-            .oneshot(
-                axum::http::Request::builder()
-                    .uri("/ready")
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap()
-            .status()
+            crate::http_api::create_router(make_test_context(pool.clone()))
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/ready")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
         }
 
         for case in ["disk_critical", "memory_critical"] {
@@ -20302,20 +20428,15 @@ mod tests {
                     .contains("selection.disk_critical_ratio_cap_gb=25")
             );
             assert!(handle_ready(&ctx).await.workers_available);
-            let http_ready = crate::http_api::create_router(crate::http_api::HttpState {
-                pool: ctx.pool.clone(),
-                version: "test",
-                started_at: Instant::now(),
-                pid: 1,
-            })
-            .oneshot(
-                axum::http::Request::builder()
-                    .uri("/ready")
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+            let http_ready = crate::http_api::create_router(ctx.clone())
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/ready")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
             assert_eq!(http_ready.status(), axum::http::StatusCode::OK);
 
             let ApiRequest::SelectWorker { mut request, .. } = parse_request(

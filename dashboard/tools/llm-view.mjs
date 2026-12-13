@@ -17,7 +17,7 @@
  */
 
 import { encode as toonEncode } from "@toon-format/toon";
-import { activeCounts, buildProblems, exactBuildId, isHookDead, isStalledBuild, PROBLEM_KINDS } from "../src/problems.js";
+import { activeCounts, buildProblems, compilerSurvey, compilerTotals, exactBuildId, isHookDead, isStalledBuild, PROBLEM_KINDS } from "../src/problems.js";
 
 export const STALE_CRIT_SECONDS = 60 * 60;
 
@@ -474,6 +474,7 @@ export function buildLlmView(snap, opts = {}) {
   const workers = snap.workers.map((w) => ({ ...w, ...classifyWorker(w, snapshotMs) }));
   const devs = snap.dispatchers.map((d) => ({
     ...d,
+    compiler_survey: compilerSurvey(d, now),
     ...classifyDev(d),
     remediation_hints: expandHints(d.hints, snap.strings),
     alert_records: expandAlerts(d.alerts),
@@ -493,6 +494,7 @@ export function buildLlmView(snap, opts = {}) {
   const derived = buildProblems({
     workers,
     devs,
+    now,
     snapshotValid: timestampValid,
     ageSeconds,
     staleAfter: STALE_CRIT_SECONDS,
@@ -538,8 +540,7 @@ export function buildLlmView(snap, opts = {}) {
     // numbers whose correct value is zero.
     hooks_missing:
       t.dispatchers_hook_missing ?? devs.filter((d) => d.hook?.claude_code === false).length,
-    local_builds_running:
-      t.local_builds_running ?? devs.reduce((n, d) => n + (d.shim?.local_builds_running ?? 0), 0),
+    ...compilerTotals(devs, now),
     builds_remote: t.builds_remote ?? 0,
     builds_local: t.builds_local ?? 0,
     offload_pct: buildsCounted > 0 ? r1(((t.builds_remote ?? 0) / buildsCounted) * 100) : null,
@@ -560,13 +561,25 @@ export function buildLlmView(snap, opts = {}) {
     id: d.id,
     level: d.level,
     posture: d.posture ?? "",
+    pool_slots_available: d.readiness?.slots ?? null,
+    pool_reason: d.readiness?.reason ?? null,
+    pool_observed_ms: d.readiness?.observed_unix_ms ?? null,
+    maintenance_generation: d.readiness?.maintenance_generation ?? null,
     // The measured offload share and its basis — the verdict's own numbers.
     offload_pct: d.remotePct == null ? null : r1(d.remotePct),
     basis: d.remoteBasis ? `${d.remoteBasis}:${d.remoteCounted}` : "",
     remote_builds: d.build_stats?.remote ?? 0,
     local_builds: d.build_stats?.local ?? 0,
-    // Compiler processes running outside rch RIGHT NOW (null = unknown).
-    local_now: d.shim?.local_builds_running ?? null,
+    local_now: d.compiler_survey.count,
+    local_source: d.compiler_survey.source,
+    local_scope: d.compiler_survey.scope,
+    local_observed_ms: d.compiler_survey.observed_unix_ms,
+    local_age_seconds: d.compiler_survey.age_seconds,
+    local_refresh: d.compiler_survey.refresh,
+    local_reason: d.compiler_survey.reason,
+    local_raw: d.compiler_survey.raw_count,
+    local_last_count: d.compiler_survey.last_success?.count ?? null,
+    local_last_ms: d.compiler_survey.last_success?.observed_unix_ms ?? null,
     hook: d.hook
       ? d.hook.claude_code === true
         ? "ok"
@@ -683,7 +696,8 @@ export function buildLlmView(snap, opts = {}) {
             .join("|"),
         }
       : null,
-    shim: d.shim ?? null,
+    shim: d.shim ? { ...d.shim, local_builds_running: d.compiler_survey.count } : null,
+    compiler_survey: d.compiler_survey,
     doctor: d.doctor
       ? {
           ...d.doctor,

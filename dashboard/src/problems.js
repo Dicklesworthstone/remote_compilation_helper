@@ -110,8 +110,8 @@ export const PROBLEM_KINDS = {
   "dev.unmanaged_local_builds": {
     severity: "critical",
     meaning:
-      "Compiler processes are running on this dev machine RIGHT NOW with no rch ancestor — builds the hook/shim never saw. This is the 'silently burning local cores' failure. Linux dev machines only: rch's detector reads /proc, so a macOS box always reports 0 and this kind never fires there.",
-    fix: "`rch shim status --json` on the box to list them; check the hook and shim rows for the same machine.",
+      "A recent Linux dispatcher scan found Cargo or rustc processes without an rch ancestor or a managed fallback marker.",
+    fix: "Run `rch shim status --json` on the dispatcher and check hook coverage and PATH order.",
   },
   "dev.daemon_version_skew": {
     severity: "warn",
@@ -237,6 +237,57 @@ function problemTouches(p, id) {
   return false;
 }
 
+/** The survey has its own clock. Refreshing /status never refreshes /proc. */
+export function compilerSurvey(d, now = Date.now()) {
+  const s = d.compiler_survey;
+  const count = (n) => Number.isSafeInteger(n) && n >= 0 ? n : null;
+  const timestamp = (n) => count(n) && n <= 8.64e15 ? n : null;
+  const observed = timestamp(s?.observed_unix_ms);
+  const age = observed == null ? null : now - observed;
+  const attributed = s?.source === "linux_proc" && s.scope === "unmanaged_dispatcher_compilers";
+  const refresh = ["fresh", "cached", "failed"].includes(s?.refresh) ? s.refresh : "unknown";
+  const raw = count(s ? s.raw_count : d.shim?.local_builds_running);
+  let reason = null;
+  if (!d.reachable || refresh === "failed") reason = "refresh_failed";
+  else if (!attributed) reason = raw == null ? "unavailable" : "unattributed";
+  else if (s.reason != null) {
+    // Keep diagnostics bounded. Never copy a probe's stderr or a private path.
+    reason = ["unsupported_platform", "not_dispatcher", "role_unknown", "scan_failed",
+      "stale", "clock_skew", "invalid_sample"].includes(s.reason) ? s.reason : "invalid_sample";
+  } else if (age == null || refresh === "unknown" || count(s.count) == null) reason = "invalid_sample";
+  else if (age < -30_000) reason = "clock_skew";
+  else if (age >= 900_000) reason = "stale";
+
+  const last = attributed && count(s.count) != null && (reason == null || reason === "stale") && observed
+    ? s : s?.last_success;
+  return {
+    source: attributed ? "linux_proc" : raw == null ? null : "legacy",
+    scope: attributed ? "unmanaged_dispatcher_compilers" : null,
+    observed_unix_ms: observed,
+    age_seconds: age == null ? null : Math.floor(Math.max(0, age) / 1000),
+    refresh, reason, count: reason ? null : s.count, raw_count: raw,
+    last_success: count(last?.count) != null && timestamp(last.observed_unix_ms)
+      ? { count: last.count, observed_unix_ms: last.observed_unix_ms } : null,
+  };
+}
+
+/** A partial survey can establish a lower bound, but never a clean fleet. */
+export function compilerTotals(devs, now = Date.now()) {
+  let known = 0, running = 0;
+  for (const d of devs) {
+    const { count } = compilerSurvey(d, now);
+    if (count != null) {
+      known++;
+      running += count;
+    }
+  }
+  return {
+    local_builds_running: running || (known && known === devs.length ? 0 : null),
+    compiler_surveys_known: known,
+    compiler_surveys_total: devs.length,
+  };
+}
+
 /** Is anything on this box intercepting cargo without the hook? */
 function shimCovers(d) {
   return d?.shim?.installed === true && d.shim.on_path !== false;
@@ -325,6 +376,7 @@ export function fleetVersion(devs) {
 export function buildProblems({
   workers,
   devs,
+  now = Date.now(),
   snapshotValid = true,
   ageSeconds = 0,
   staleAfter = 3600,
@@ -521,14 +573,14 @@ export function buildProblems({
           }),
         );
       }
-      if ((d.shim.local_builds_running ?? 0) > 0) {
-        const n = d.shim.local_builds_running;
+      const { count: n, age_seconds: age } = compilerSurvey(d, now);
+      if (n > 0) {
         problems.push(
           row(
             "critical",
             "dev.unmanaged_local_builds",
             d.id,
-            `${n} compiler process${n === 1 ? "" : "es"} running outside rch right now`,
+            `${n} compiler process${n === 1 ? "" : "es"} outside rch at the last scan (${age}s ago)`,
             { action: "rch shim status --json", on: d.id },
           ),
         );

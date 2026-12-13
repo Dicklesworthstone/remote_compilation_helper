@@ -1,4 +1,5 @@
 import { fmtGb } from "../derive";
+import { compilerTotals } from "../problems";
 import type { HealthLevel, Snapshot } from "../types";
 import { Sparkline } from "./Sparkline";
 
@@ -16,6 +17,7 @@ interface Props {
  */
 export function Overview({ snap, counts, hardProblems }: Props) {
   const t = snap.totals;
+  const survey = compilerTotals(snap.dispatchers);
   const attention = (counts.critical ?? 0) + (counts.warn ?? 0) + (counts.offline ?? 0);
   const buildsCounted = t.builds_remote + t.builds_local;
   const remotePct = buildsCounted > 0 ? (t.builds_remote / buildsCounted) * 100 : null;
@@ -85,11 +87,15 @@ export function Overview({ snap, counts, hardProblems }: Props) {
           <div className="kpi-value">{remotePct != null ? `${remotePct.toFixed(0)}%` : "—"}</div>
           <div className="kpi-sub">
             {t.builds_remote} remote · {t.builds_local} local
-            {(t.local_builds_running ?? 0) > 0 && (
+            {(survey.local_builds_running ?? 0) > 0 && (
               <span style={{ color: "var(--crit)" }}>
                 {" "}
-                · {t.local_builds_running} compiling outside rch now
+                · {survey.local_builds_running} unmanaged compiler{" "}
+                {survey.local_builds_running === 1 ? "process" : "processes"}
               </span>
+            )}
+            {survey.compiler_surveys_known < survey.compiler_surveys_total && (
+              <> · compiler scans {survey.compiler_surveys_known}/{survey.compiler_surveys_total}</>
             )}
           </div>
         </div>

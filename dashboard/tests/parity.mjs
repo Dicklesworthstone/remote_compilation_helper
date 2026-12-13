@@ -1166,6 +1166,10 @@ chk(
             ["CodexCli", true],
           ],
         },
+        compiler_survey: {
+          source: "linux_proc", scope: "unmanaged_dispatcher_compilers",
+          observed_unix_ms: SNAP_MS, count: 2, reason: null, refresh: "fresh",
+        },
         shim: {
           installed: true,
           up_to_date: false,
@@ -1234,12 +1238,38 @@ chk(
   const browser = buildProblems({
     workers: bw,
     devs: bd,
+    now: SNAP_MS,
     snapshotValid: true,
     ageSeconds: 0,
     staleAfter: 3600,
   });
   // Endpoint path.
   const api = buildLlmView(snapFx, { view: "problems", now: SNAP_MS });
+
+  const closed = { ...snapFx.dispatchers[0], posture: "admission_closed", readiness: {
+    reason: "restart_admission_barrier_active", slots: 0,
+    observed_unix_ms: SNAP_MS, maintenance_generation: 7,
+  } };
+  const row = buildLlmView({ ...snapFx, dispatchers: [closed] }, { now: SNAP_MS }).dev_machines[0];
+  chk("agent row gives the admission reason and observation behind a closed dispatcher",
+    row.pool_slots_available === 0 && row.maintenance_generation === 7 &&
+      row.pool_observed_ms === SNAP_MS && row.pool_reason === closed.readiness.reason);
+
+  for (const [label, survey, time, reason] of [
+    ["old snapshot", snapFx.dispatchers[0].compiler_survey, SNAP_MS + 900_000, "stale"],
+    ["clock skew", snapFx.dispatchers[0].compiler_survey, SNAP_MS - 31_000, "clock_skew"],
+    ["legacy raw count", undefined, SNAP_MS, "unattributed"],
+    ["failed refresh", { ...snapFx.dispatchers[0].compiler_survey, refresh: "failed" }, SNAP_MS, "refresh_failed"],
+  ]) {
+    const d = { ...snapFx.dispatchers[0], compiler_survey: survey };
+    const scoped = { ...snapFx, dispatchers: [d], totals: { ...snapFx.totals, local_builds_running: 2 } };
+    const view = buildLlmView(scoped, { view: "summary", now: time });
+    const human = buildProblems({ workers: bw, devs: [derive.classifyDispatcher(d)], now: time });
+    chk(`${label} is unknown for browser, fleet total and agent row`,
+      view.summary.local_builds_running === null && view.summary.compiler_surveys_known === 0 &&
+        view.dev_machines[0].local_now === null && view.dev_machines[0].local_reason === reason &&
+        ![...human.problems, ...view.problems].some((p) => p.kind === "dev.unmanaged_local_builds"));
+  }
 
   chk(
     "problems are byte-identical on the browser and endpoint paths",

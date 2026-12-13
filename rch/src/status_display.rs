@@ -264,6 +264,7 @@ fn render_full_status_to<W: Write>(
         crate::status_types::SystemPosture::Degraded => style.warning("degraded"),
         crate::status_types::SystemPosture::LocalOnly => style.error("local-only"),
         crate::status_types::SystemPosture::AdmissionClosed => style.warning("admission-closed"),
+        crate::status_types::SystemPosture::ReadinessUnknown => style.warning("readiness-unknown"),
     };
     writeln!(
         out,
@@ -1393,6 +1394,7 @@ mod tests {
     fn sample_status() -> DaemonFullStatusResponse {
         DaemonFullStatusResponse {
             admission: None,
+            readiness: None,
             daemon: DaemonInfoFromApi {
                 pid: 4242,
                 uptime_secs: 90,

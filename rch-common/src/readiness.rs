@@ -19,6 +19,86 @@ use serde::{Deserialize, Serialize};
 
 use crate::admission_rejection::AdmissionRejectionCategory;
 use crate::incident::{IncidentEvent, IncidentReasonCode};
+use crate::restart_admission::RestartAdmissionResponse;
+
+/// One observation of the daemon's capacity for new work. Project requirements,
+/// local hook policy and reservations are outside the scope of this probe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PoolReadiness {
+    pub schema_version: u32,
+    pub observed_unix_ms: u64,
+    pub daemon_incarnation: String,
+    pub maintenance_generation: u64,
+    pub status: String,
+    pub workers_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub available_workers: usize,
+    pub total_available_slots: u32,
+}
+
+impl PoolReadiness {
+    /// Project the gate onto sampled worker capacity without publishing the
+    /// maintenance owner's identity, token or internal ownership errors.
+    #[must_use]
+    pub fn observe(
+        admission: &RestartAdmissionResponse,
+        workers: usize,
+        slots: u32,
+        observed_unix_ms: u64,
+    ) -> Self {
+        let reason = if admission.shutdown_committed {
+            Some("shutdown_committed")
+        } else if admission.ownership_failed {
+            Some("durable_ownership_uncertain")
+        } else if admission.maintenance_closed || admission.maintenance_owner.is_some() {
+            Some("restart_admission_barrier_active")
+        } else if admission.admission_closed
+            || !admission.success
+            || admission.status != "open"
+            || admission.daemon_incarnation.is_empty()
+            || observed_unix_ms == 0
+        {
+            Some("admission_unknown")
+        } else if workers == 0 || slots == 0 {
+            Some("no_workers_available")
+        } else {
+            None
+        };
+        let ready = reason.is_none();
+        Self {
+            schema_version: 1,
+            observed_unix_ms,
+            daemon_incarnation: admission.daemon_incarnation.clone(),
+            maintenance_generation: admission.maintenance_generation,
+            status: if ready { "ready" } else { "not_ready" }.into(),
+            workers_available: ready,
+            reason: reason.map(String::from),
+            available_workers: if ready { workers } else { 0 },
+            total_available_slots: if ready { slots } else { 0 },
+        }
+    }
+
+    /// Reject a stale, future-dated or internally inconsistent status sample.
+    /// Recompute from the accompanying gate so even a recent green observation
+    /// cannot override a newer hold.
+    #[must_use]
+    pub fn is_current(&self, admission: &RestartAdmissionResponse, now_ms: u64) -> bool {
+        self.observed_unix_ms != 0
+            && self.observed_unix_ms.abs_diff(now_ms) <= 30_000
+            && !self.daemon_incarnation.is_empty()
+            && self.available_workers <= self.total_available_slots as usize
+            && self.reason.as_deref() != Some("admission_unknown")
+            && *self
+                == Self::observe(
+                    admission,
+                    self.available_workers,
+                    self.total_available_slots,
+                    self.observed_unix_ms,
+                )
+    }
+}
 
 /// The four real readiness dimensions, never collapsed into one boolean.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,6 +274,50 @@ pub fn assess_readiness(inputs: &ReadinessInputs) -> ReadinessReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pool_observation_rejects_stale_inconsistent_or_uninitialized_data() {
+        let mut gate = RestartAdmissionResponse::default();
+        let unknown = PoolReadiness::observe(&gate, 1, 4, 90_000);
+        assert_eq!(unknown.reason.as_deref(), Some("admission_unknown"));
+        assert!(!unknown.is_current(&gate, 90_000));
+        gate.success = true;
+        gate.status = "open".into();
+        gate.daemon_incarnation = "abc".into();
+        let ready = PoolReadiness::observe(&gate, 1, 4, 90_000);
+        assert!(ready.is_current(&gate, 120_000));
+        assert!(!ready.is_current(&gate, 120_001));
+        assert!(!ready.is_current(&gate, 59_999));
+        assert!(!PoolReadiness::observe(&gate, 1, 4, 0).workers_available);
+        for (workers, slots) in [(0, 0), (1, 0), (0, 4)] {
+            let empty = PoolReadiness::observe(&gate, workers, slots, 90_000);
+            assert_eq!(empty.reason.as_deref(), Some("no_workers_available"));
+            assert_eq!(
+                (empty.available_workers, empty.total_available_slots),
+                (0, 0)
+            );
+        }
+        let mut invalid = ready.clone();
+        invalid.schema_version += 1;
+        assert!(!invalid.is_current(&gate, 90_000));
+        invalid = ready.clone();
+        invalid.status = "not_ready".into();
+        assert!(!invalid.is_current(&gate, 90_000));
+        invalid = ready.clone();
+        invalid.available_workers = 5;
+        assert!(!invalid.is_current(&gate, 90_000));
+        gate.daemon_incarnation = "def".into();
+        assert!(!ready.is_current(&gate, 90_000));
+        gate.daemon_incarnation = "abc".into();
+        gate.maintenance_generation += 1;
+        assert!(!ready.is_current(&gate, 90_000));
+        gate.maintenance_closed = true;
+        gate.ownership_failed = true;
+        gate.shutdown_committed = true;
+        let stopped = PoolReadiness::observe(&gate, 1, 4, 90_000);
+        assert_eq!(stopped.reason.as_deref(), Some("shutdown_committed"));
+        assert!(!stopped.workers_available);
+    }
 
     fn entry(reason: IncidentReasonCode, ts: u64) -> IncidentChainEntry {
         IncidentChainEntry {

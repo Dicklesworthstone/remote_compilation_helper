@@ -995,29 +995,49 @@ fn toolchain_wrappers_current() -> bool {
     })
 }
 
-/// Count `rustc`/`cargo` processes running on this box right now (best-effort,
-/// Unix only). A dispatcher with the shim working should see ~0 (aside from
-/// rust-analyzer's short-lived probes).
-#[cfg(unix)]
-fn local_build_process_count() -> Option<usize> {
-    let out = std::process::Command::new("pgrep")
-        .args(["-x", "rustc"])
-        .output()
-        .ok()?;
-    if !out.status.success() && out.stdout.is_empty() {
-        return Some(0);
-    }
-    Some(
-        out.stdout
-            .split(|b| *b == b'\n')
-            .filter(|l| !l.is_empty())
-            .count(),
-    )
+/// Same role and process attribution as status/doctor. A shim query must
+/// neither change the alarm latch nor export process names or paths.
+#[derive(Debug, Serialize)]
+struct CompilerSurvey {
+    source: &'static str,
+    scope: &'static str,
+    observed_unix_ms: i64,
+    count: Option<usize>,
+    reason: Option<&'static str>,
 }
 
-#[cfg(not(unix))]
-fn local_build_process_count() -> Option<usize> {
-    None
+impl CompilerSurvey {
+    fn capture() -> Self {
+        let role = crate::config::load_config().ok().map(|c| c.general.role);
+        Self::sample(role, || {
+            crate::local_builds::scan_local_builds().map(|rows| rows.len())
+        })
+    }
+
+    fn sample(
+        role: Option<rch_common::BoxRole>,
+        scan: impl FnOnce() -> std::io::Result<usize>,
+    ) -> Self {
+        let observed_unix_ms = chrono::Utc::now().timestamp_millis();
+        let result = match role {
+            Some(rch_common::BoxRole::Dispatcher) => scan().map_err(|error| {
+                if error.kind() == std::io::ErrorKind::Unsupported {
+                    "unsupported_platform"
+                } else {
+                    "scan_failed"
+                }
+            }),
+            Some(_) => Err("not_dispatcher"),
+            None => Err("role_unknown"),
+        };
+        Self {
+            source: "linux_proc",
+            scope: "unmanaged_dispatcher_compilers",
+            observed_unix_ms,
+            count: result.ok(),
+            reason: result.err(),
+        }
+    }
 }
 
 /// Machine-readable result for `--json`.
@@ -1038,6 +1058,7 @@ struct ShimStatus {
     /// How `cargo` actually resolves: direct / delegated / none.
     interception: Interception,
     local_builds_running: Option<usize>,
+    compiler_survey: CompilerSurvey,
     /// Rustup toolchains whose `bin/cargo` is wrapped, and the total installed.
     toolchains_wrapped: usize,
     toolchains_total: usize,
@@ -1127,6 +1148,7 @@ pub fn shim_install(
     let (tc_wrapped, tc_total) = toolchain_wrap_counts();
 
     if ctx.is_json() {
+        let compiler_survey = CompilerSurvey::capture();
         let status = ShimStatus {
             installed: true,
             clippy_shim_installed: cargo_clippy_shim_path()
@@ -1138,7 +1160,8 @@ pub fn shim_install(
             up_to_date: true,
             on_path_ahead_of_cargo: ahead,
             interception,
-            local_builds_running: local_build_process_count(),
+            local_builds_running: compiler_survey.count,
+            compiler_survey,
             toolchains_wrapped: tc_wrapped,
             toolchains_total: tc_total,
             toolchain_errors: wrap_errors.clone(),
@@ -1311,7 +1334,7 @@ pub fn shim_status(ctx: &OutputContext) -> Result<()> {
         Interception::None
     };
     let ahead = interception.intercepts();
-    let local_builds = local_build_process_count();
+    let compiler_survey = CompilerSurvey::capture();
     let (tc_wrapped, tc_total) = toolchain_wrap_counts();
 
     if ctx.is_json() {
@@ -1324,7 +1347,8 @@ pub fn shim_status(ctx: &OutputContext) -> Result<()> {
             up_to_date,
             on_path_ahead_of_cargo: ahead,
             interception,
-            local_builds_running: local_builds,
+            local_builds_running: compiler_survey.count,
+            compiler_survey,
             toolchains_wrapped: tc_wrapped,
             toolchains_total: tc_total,
             // `status` never mutates, so it has no failures of its own.
@@ -1332,6 +1356,23 @@ pub fn shim_status(ctx: &OutputContext) -> Result<()> {
         };
         ctx.json(&rch_common::ApiResponse::ok("shim status", &status))?;
         return Ok(());
+    }
+
+    // Missing interception is exactly when the local survey matters most.
+    match compiler_survey.count {
+        Some(0) => println!(
+            "  {} no unmanaged Cargo or rustc processes detected",
+            StatusIndicator::Info.display(style)
+        ),
+        Some(n) => println!(
+            "  {} unmanaged Cargo or rustc processes detected ({n}). Check PATH order and unwrapped toolchains.",
+            StatusIndicator::Warning.display(style)
+        ),
+        None => println!(
+            "  {} unmanaged compiler count unknown ({})",
+            StatusIndicator::Info.display(style),
+            compiler_survey.reason.unwrap_or("unavailable")
+        ),
     }
 
     // Surfaced separately from the cargo shim: a box can have a perfect cargo
@@ -1410,19 +1451,6 @@ pub fn shim_status(ctx: &OutputContext) -> Result<()> {
             tc_total - tc_wrapped
         );
     }
-    if let Some(n) = local_builds {
-        if n == 0 {
-            println!(
-                "  {} no local rustc running",
-                StatusIndicator::Info.display(style)
-            );
-        } else {
-            println!(
-                "  {} {n} local rustc running — builds are compiling on this box (check PATH order / unwrapped toolchains above)",
-                StatusIndicator::Warning.display(style)
-            );
-        }
-    }
     Ok(())
 }
 
@@ -1464,6 +1492,7 @@ pub fn shim_uninstall(ctx: &OutputContext) -> Result<()> {
 
     if ctx.is_json() {
         let (tc_wrapped, tc_total) = toolchain_wrap_counts();
+        let compiler_survey = CompilerSurvey::capture();
         let status = ShimStatus {
             installed: false,
             clippy_shim_installed: false,
@@ -1473,7 +1502,8 @@ pub fn shim_uninstall(ctx: &OutputContext) -> Result<()> {
             up_to_date: false,
             on_path_ahead_of_cargo: false,
             interception: Interception::None,
-            local_builds_running: local_build_process_count(),
+            local_builds_running: compiler_survey.count,
+            compiler_survey,
             toolchains_wrapped: tc_wrapped,
             toolchains_total: tc_total,
             toolchain_errors: unwrap_errors.clone(),
@@ -1522,6 +1552,34 @@ pub(crate) fn test_toolchain_wrap_body() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compiler_survey_only_attributes_dispatcher_scans_and_redacts_errors() {
+        use rch_common::BoxRole;
+        for role in [Some(BoxRole::Worker), Some(BoxRole::Hybrid), None] {
+            let survey = CompilerSurvey::sample(role, || panic!("unexpected scan"));
+            assert!(survey.count.is_none());
+            assert!(survey.reason.is_some());
+        }
+        let dispatcher = Some(BoxRole::Dispatcher);
+        for count in [0, 3] {
+            let survey = CompilerSurvey::sample(dispatcher, || Ok(count));
+            assert_eq!(survey.count, Some(count));
+            assert_eq!(survey.reason, None);
+            assert!(survey.observed_unix_ms > 0);
+        }
+        for (kind, reason) in [
+            (std::io::ErrorKind::PermissionDenied, "scan_failed"),
+            (std::io::ErrorKind::Unsupported, "unsupported_platform"),
+        ] {
+            let survey = CompilerSurvey::sample(dispatcher, || {
+                Err(std::io::Error::new(kind, "private process path"))
+            });
+            assert_eq!(survey.count, None);
+            assert_eq!(survey.reason, Some(reason));
+            assert!(!serde_json::to_string(&survey).unwrap().contains("private"));
+        }
+    }
 
     #[test]
     fn shim_body_is_loop_safe_and_fail_open() {

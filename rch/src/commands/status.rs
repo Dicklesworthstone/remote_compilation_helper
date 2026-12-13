@@ -13,7 +13,7 @@ use crate::hook::{
 use crate::status_types::{
     DaemonFullStatusResponse, IssueFromApi, SelfTestHistoryResponseFromApi,
     SelfTestResultRecordFromApi, SelfTestRunResponseFromApi, SelfTestStatusResponseFromApi,
-    WorkerStatusFromApi, extract_json_body,
+    WorkerStatusFromApi, extract_json_body, worker_has_remote_admission_capacity,
 };
 use crate::ui::context::OutputContext;
 use crate::ui::progress::Spinner;
@@ -3277,6 +3277,15 @@ pub async fn status_overview(
 
     // Posture-level hints.
     match &posture {
+        SystemPosture::ReadinessUnknown => {
+            remediation_hints.push(RemediationHint {
+                reason_code: "readiness_unknown".into(),
+                severity: "warning".into(),
+                message: posture.description().into(),
+                suggested_action: "Refresh rch status --json and check the dispatcher clock".into(),
+                worker_id: None,
+            });
+        }
         SystemPosture::AdmissionClosed => {
             if let Some(admission) = &status.admission {
                 remediation_hints.push(RemediationHint {
@@ -3329,6 +3338,19 @@ pub async fn status_overview(
                     suggested_action:
                         "Use the pressure_critical worker hints for read-only df/du attribution; free space only with explicit operator approval, then run rch workers capabilities --refresh"
                             .into(),
+                    worker_id: None,
+                });
+            } else if status
+                .workers
+                .iter()
+                .any(|worker| matches!(worker.status.as_str(), "healthy" | "degraded"))
+            {
+                remediation_hints.push(RemediationHint {
+                    reason_code: "no_assignable_slots".into(),
+                    severity: "warning".into(),
+                    message: "No worker has a slot available for new builds".into(),
+                    suggested_action: "Inspect rch queue and rch status --workers, then retry"
+                        .into(),
                     worker_id: None,
                 });
             } else {
@@ -3705,7 +3727,7 @@ fn derive_check_outcome(
         ("not_ready".to_string(), 2)
     } else if healthy_count == total_count {
         ("ready".to_string(), 0)
-    } else if healthy_count > 0 {
+    } else if healthy_count > 0 || workers.iter().any(worker_has_remote_admission_capacity) {
         if !workers.iter().any(|worker| worker.status != "healthy") {
             let not_healthy = total_count.saturating_sub(healthy_count);
             let worker_word = if not_healthy == 1 {
@@ -3732,7 +3754,7 @@ fn derive_check_outcome(
     };
 
     // An error about one worker (an open circuit, critical disk pressure) takes
-    // that worker out of rotation, not the daemon: while another healthy worker
+    // that worker out of rotation, not the daemon: while another usable worker
     // can still take builds, it degrades the fleet rather than making it not
     // ready. Daemon-level errors, and worker errors that leave no usable
     // worker, still mean not ready.
@@ -3743,7 +3765,9 @@ fn derive_check_outcome(
         .collect();
     let usable_workers = workers
         .iter()
-        .filter(|worker| worker.status == "healthy" && !impaired.contains(worker.id.as_str()))
+        .filter(|worker| {
+            worker_has_remote_admission_capacity(worker) && !impaired.contains(worker.id.as_str())
+        })
         .count();
     match daemon_issues
         .iter()
@@ -3784,6 +3808,69 @@ fn derive_check_outcome(
     (status, exit_code, issues)
 }
 
+/// Apply daemon-wide and local policy constraints after ranking individual
+/// worker issues. Keep every diagnostic even when several blockers overlap.
+fn check_readiness(
+    full: &DaemonFullStatusResponse,
+    hook_installed: bool,
+    config: Option<&rch_common::RchConfig>,
+) -> (String, i32, Vec<String>) {
+    use crate::status_types::SystemPosture;
+    let (mut status, mut exit, mut issues) = derive_check_outcome(
+        full.daemon.workers_total,
+        full.daemon.workers_healthy,
+        &full.workers,
+        &full.issues,
+        hook_installed,
+    );
+    let blocker = match SystemPosture::from_status(full) {
+        SystemPosture::AdmissionClosed => {
+            let gate = full.admission.as_ref();
+            Some(if gate.is_some_and(|g| g.shutdown_committed) {
+                "Daemon shutdown committed. Wait for the daemon to restart."
+            } else if gate.is_some_and(|g| g.ownership_failed) {
+                "Durable build ownership is uncertain. Inspect rch daemon logs."
+            } else {
+                "Admission is closed. Inspect rch daemon admission status --json."
+            })
+        }
+        SystemPosture::ReadinessUnknown => Some(SystemPosture::ReadinessUnknown.description()),
+        SystemPosture::LocalOnly if exit != 2 => {
+            Some("No assignable slots. Inspect rch queue and rch status --workers.")
+        }
+        SystemPosture::Degraded if exit == 0 => {
+            status = "degraded".into();
+            exit = 1;
+            issues.push(SystemPosture::Degraded.description().into());
+            None
+        }
+        _ => None,
+    };
+    if let Some(reason) = blocker {
+        issues.insert(0, reason.into());
+        exit = 2;
+    }
+    let policy = match config {
+        Some(config) => {
+            rch_common::hook_decision::config_local_policy(config, None).map(|policy| {
+                format!(
+                    "Offloading disabled by {}. Inspect rch config show.",
+                    policy.reason()
+                )
+            })
+        }
+        None => Some("Unable to load local policy. Run rch config validate.".into()),
+    };
+    if let Some(reason) = policy {
+        issues.insert(0, reason);
+        exit = 2;
+    }
+    if exit == 2 {
+        status = "not_ready".into();
+    }
+    (status, exit, issues)
+}
+
 /// Quick health check: "Is RCH working right now?"
 ///
 /// Returns exit codes:
@@ -3796,6 +3883,8 @@ pub async fn check(ctx: &OutputContext) -> Result<()> {
         status: String,
         exit_code: i32,
         daemon: Option<DaemonCheckInfo>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        readiness: Option<rch_common::readiness::PoolReadiness>,
         workers: WorkersCheckInfo,
         hook: HookCheckInfo,
         issues: Vec<String>,
@@ -3833,6 +3922,7 @@ pub async fn check(ctx: &OutputContext) -> Result<()> {
         )
     };
 
+    let mut readiness = None;
     let (status, exit_code, daemon_info, workers_info, issues) = match daemon_result {
         Ok(response) => {
             match extract_json_body(&response) {
@@ -3861,13 +3951,12 @@ pub async fn check(ctx: &OutputContext) -> Result<()> {
                                 unhealthy: unhealthy.clone(),
                             };
 
-                            let (status, exit_code, issues) = derive_check_outcome(
-                                total_count,
-                                healthy_count,
-                                &daemon_status.workers,
-                                &daemon_status.issues,
+                            let (status, exit_code, issues) = check_readiness(
+                                &daemon_status,
                                 hook_installed,
+                                crate::config::load_config().ok().as_ref(),
                             );
+                            readiness = daemon_status.readiness;
                             (status, exit_code, daemon_info, workers_info, issues)
                         }
                         Err(_) => {
@@ -3942,6 +4031,7 @@ pub async fn check(ctx: &OutputContext) -> Result<()> {
         status: status.clone(),
         exit_code,
         daemon: Some(daemon_info),
+        readiness,
         workers: workers_info.clone(),
         hook: hook_info.clone(),
         issues: issues.clone(),
@@ -4712,6 +4802,48 @@ mod tests {
         assert!(output.contains("Started"));
         assert!(output.contains("Active Alerts"));
         assert!(output.contains("Known Issues"));
+    }
+
+    #[test]
+    fn check_readiness_applies_gate_capacity_hook_and_local_policy() {
+        use crate::status_types::admission_test_snapshot;
+        let mut full = make_daemon_status();
+        full.issues.clear();
+        let mut config = rch_common::RchConfig::default();
+        let check = |full: &DaemonFullStatusResponse, config: &rch_common::RchConfig| {
+            check_readiness(full, true, Some(config))
+        };
+        assert_eq!(check(&full, &config).1, 0);
+        full.daemon.workers_healthy = 0;
+        full.workers = vec![mk_worker_status("one", "degraded", "closed", 6, 1.0)];
+        assert_eq!(check(&full, &config).1, 1);
+        assert_eq!(check_readiness(&full, false, Some(&config)).1, 2);
+        full.daemon.slots_available = 0;
+        let (_, exit, issues) = check(&full, &config);
+        assert_eq!(exit, 2);
+        assert!(issues[0].contains("No assignable slots"));
+        full.daemon.slots_available = 6;
+        full.admission = Some(admission_test_snapshot(true));
+        let (_, exit, issues) = check(&full, &config);
+        assert_eq!(exit, 2);
+        assert!(issues[0].contains("rch daemon admission status"));
+        assert!(!issues.join(" ").contains("1d8233f0"));
+        let mut gate = admission_test_snapshot(false);
+        gate.status = "open".into();
+        full.readiness = Some(rch_common::readiness::PoolReadiness::observe(
+            &gate, 1, 6, 1,
+        ));
+        full.admission = Some(gate);
+        let (_, exit, issues) = check(&full, &config);
+        assert_eq!(exit, 2);
+        assert!(issues[0].contains("stale"));
+        full.readiness = None;
+        assert_eq!(check_readiness(&full, true, None).1, 2);
+        config.general.force_local = true;
+        assert_eq!(check(&full, &config).1, 2);
+        assert!(check(&full, &config).2[0].contains("force_local"));
+        config.general.enabled = false;
+        assert!(check(&full, &config).2[0].contains("enabled=false"));
     }
 
     #[test]

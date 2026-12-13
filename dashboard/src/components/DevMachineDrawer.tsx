@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { fmtAge, fmtDuration, fmtUptime } from "../derive";
-import { isHookDead, isStalledBuild } from "../problems";
+import { compilerSurvey, isHookDead, isStalledBuild } from "../problems";
 import type { DispatcherView } from "../types";
 import { useDialog } from "./useDialog";
 
@@ -80,6 +80,10 @@ export function DevMachineDrawer({ d, snapshotMs, onClose, onOpenWorker, fleetWo
   // A closed native dialog stays in the DOM (display:none), and tests plus the
   // padding-click guard assert on its removal — early return keeps them honest.
   if (!d) return null;
+  const survey = compilerSurvey(d);
+  const last = survey.last_success;
+  const poolTime = d.readiness?.observed_unix_ms;
+  const observed = poolTime == null ? null : new Date(poolTime).toJSON();
 
   return (
     <dialog
@@ -131,6 +135,23 @@ export function DevMachineDrawer({ d, snapshotMs, onClose, onOpenWorker, fleetWo
           />
           <Row k="rch posture" v={d.posture ?? "—"} />
           <Row k="Description" v={d.posture_description ?? "—"} />
+          {d.readiness && (
+            <Row
+              k="Pool observation"
+              v={
+                <>
+                  {d.readiness.slots == null
+                    ? "Unknown capacity"
+                    : `${d.readiness.slots} available slot${d.readiness.slots === 1 ? "" : "s"}`}
+                  {d.readiness.reason && <> · {d.readiness.reason.replaceAll("_", " ")}</>}
+                  {d.readiness.maintenance_generation != null && (
+                    <> · generation {d.readiness.maintenance_generation}</>
+                  )}
+                  {observed && <> · {observed}</>}
+                </>
+              }
+            />
+          )}
           {(() => {
             // Counts must match the window the share was measured over.
             const recent = d.remoteBasis === "recent" ? (d.recent_builds ?? []) : [];
@@ -222,14 +243,17 @@ export function DevMachineDrawer({ d, snapshotMs, onClose, onOpenWorker, fleetWo
             }
           />
           <Row
-            k="Compiles outside rch"
+            k="Unmanaged Cargo and rustc"
             v={
-              d.shim?.local_builds_running == null ? (
-                "unknown"
-              ) : d.shim.local_builds_running > 0 ? (
-                <span className="fail-mark">{d.shim.local_builds_running} running right now</span>
+              survey.count == null ? (
+                <>Unknown ({survey.reason?.replaceAll("_", " ")})
+                  {survey.raw_count != null && <> · raw count {survey.raw_count}</>}
+                  {last && <> · last scan found {last.count}, {fmtAge((Date.now() - last.observed_unix_ms) / 1000)}</>}
+                </>
               ) : (
-                "none"
+                <span className={survey.count > 0 ? "fail-mark" : undefined}>
+                  {survey.count} · Linux dispatcher scan {fmtAge(survey.age_seconds)} ({survey.refresh})
+                </span>
               )
             }
           />

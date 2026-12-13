@@ -10,6 +10,17 @@ use rch_common::{
 use rch_telemetry::TestRunStatsScope;
 use serde::{Deserialize, Serialize};
 
+// An older daemon can omit the observation. An explicit null or malformed
+// observation must never be treated as permission to infer a green result.
+fn present_readiness<'de, D>(
+    deserializer: D,
+) -> Result<Option<rch_common::readiness::PoolReadiness>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    rch_common::readiness::PoolReadiness::deserialize(deserializer).map(Some)
+}
+
 /// Full status response from daemon's GET /status.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonFullStatusResponse {
@@ -17,6 +28,13 @@ pub struct DaemonFullStatusResponse {
     /// Authoritative admission state, including fencing and recovery evidence.
     #[serde(default)]
     pub admission: Option<rch_common::RestartAdmissionResponse>,
+    /// Omitted by daemons predating versioned pool observations.
+    #[serde(
+        default,
+        deserialize_with = "present_readiness",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub readiness: Option<rch_common::readiness::PoolReadiness>,
     pub workers: Vec<WorkerStatusFromApi>,
     pub active_builds: Vec<ActiveBuildFromApi>,
     #[serde(default)]
@@ -377,21 +395,60 @@ pub enum SystemPosture {
     LocalOnly,
     /// Daemon admission is closed, regardless of available worker capacity.
     AdmissionClosed,
+    /// Explicit observation is stale or conflicts with the admission snapshot.
+    ReadinessUnknown,
 }
 
 impl SystemPosture {
     /// Compute posture from daemon status response.
     pub fn from_status(status: &DaemonFullStatusResponse) -> Self {
-        if status
-            .admission
-            .as_ref()
-            .is_some_and(|admission| admission.admission_closed)
+        let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+        Self::at(status, now_ms)
+    }
+
+    fn at(status: &DaemonFullStatusResponse, now_ms: u64) -> Self {
+        if status.admission.as_ref().is_some_and(|gate| {
+            gate.admission_closed
+                || gate.maintenance_closed
+                || gate.ownership_failed
+                || gate.shutdown_committed
+                || gate.maintenance_owner.is_some()
+        }) {
+            return Self::AdmissionClosed;
+        }
+        if status.daemon.workers_healthy > status.daemon.workers_total
+            || status.daemon.slots_available > status.daemon.slots_total
         {
-            Self::AdmissionClosed
-        } else if status.daemon.workers_total == 0
-            || status.daemon.workers_healthy == 0
-            || (!status.workers.is_empty() && remote_admissible_worker_count(&status.workers) == 0)
-        {
+            return Self::ReadinessUnknown;
+        }
+        let available = if let Some(sample) = &status.readiness {
+            if !status
+                .admission
+                .as_ref()
+                .is_some_and(|gate| sample.is_current(gate, now_ms))
+                || sample.total_available_slots != status.daemon.slots_available
+                || sample.available_workers > status.daemon.workers_total
+            {
+                return Self::ReadinessUnknown;
+            }
+            sample.workers_available
+        } else {
+            // Older daemons only report the summary and, optionally, worker rows.
+            if status.admission.as_ref().is_some_and(|gate| {
+                !gate.success
+                    || !matches!(gate.status.as_str(), "open" | "admission_open")
+                    || gate.daemon_incarnation.is_empty()
+            }) {
+                return Self::ReadinessUnknown;
+            }
+            status.daemon.slots_available > 0
+                && if status.workers.is_empty() {
+                    status.daemon.workers_healthy > 0
+                } else {
+                    remote_admissible_worker_count(&status.workers) > 0
+                }
+        };
+        if status.daemon.workers_total == 0 || !available {
             Self::LocalOnly
         } else if status.daemon.workers_healthy < status.daemon.workers_total
             || critical_pressure_worker_count(&status.workers) > 0
@@ -409,6 +466,7 @@ impl SystemPosture {
             Self::Degraded => "degraded",
             Self::LocalOnly => "local-only",
             Self::AdmissionClosed => "admission-closed",
+            Self::ReadinessUnknown => "readiness-unknown",
         }
     }
 
@@ -422,6 +480,7 @@ impl SystemPosture {
             Self::AdmissionClosed => {
                 "Daemon admission is closed; new remote builds are waiting or refused"
             }
+            Self::ReadinessUnknown => "Daemon readiness is stale or inconsistent. Refresh status.",
         }
     }
 }
@@ -536,7 +595,9 @@ pub(crate) fn admission_test_snapshot(closed: bool) -> rch_common::RestartAdmiss
 /// signals that mirror the daemon's hard admission blockers.
 pub fn worker_has_remote_admission_capacity(worker: &WorkerStatusFromApi) -> bool {
     worker.admin_disable.is_none()
-        && worker.status == "healthy"
+        && matches!(worker.status.as_str(), "healthy" | "degraded")
+        && matches!(worker.circuit_state.as_str(), "closed" | "half_open")
+        && worker.used_slots < worker.total_slots
         && worker.pressure_state.as_deref() != Some("critical")
 }
 
@@ -1729,6 +1790,7 @@ mod tests {
     ) -> DaemonFullStatusResponse {
         DaemonFullStatusResponse {
             admission: None,
+            readiness: None,
             daemon: DaemonInfoFromApi {
                 pid: 1,
                 uptime_secs: 100,
@@ -1851,6 +1913,49 @@ mod tests {
         assert!(lines.contains("Restart readiness unknown"));
         assert!(lines.contains("lease directory unreadable"));
         assert!(!lines.contains("0 durable"));
+    }
+
+    #[test]
+    fn posture_rejects_stale_or_mismatched_pool_data_and_preserves_legacy_status() {
+        use rch_common::readiness::PoolReadiness;
+        let mut full = make_daemon_status(1, 1);
+        let mut gate = admission_test_snapshot(false);
+        gate.status = "open".into();
+        full.readiness = Some(PoolReadiness::observe(&gate, 1, 8, 100_000));
+        let posture = |full: &DaemonFullStatusResponse| SystemPosture::at(full, 100_000);
+        assert_eq!(posture(&full), SystemPosture::ReadinessUnknown);
+        full.admission = Some(gate.clone());
+        assert_eq!(posture(&full), SystemPosture::RemoteReady);
+        assert_eq!(
+            SystemPosture::at(&full, 130_001),
+            SystemPosture::ReadinessUnknown
+        );
+        full.daemon.slots_available = 1;
+        assert_eq!(posture(&full), SystemPosture::ReadinessUnknown);
+        full.daemon.slots_available = 8;
+        full.admission = Some(admission_test_snapshot(true));
+        assert_eq!(posture(&full), SystemPosture::AdmissionClosed);
+        full.admission = Some(gate);
+        full.readiness = None;
+        let mut legacy = serde_json::to_value(&full).unwrap();
+        assert!(legacy.get("readiness").is_none());
+        let mut malformed = legacy.clone();
+        malformed["readiness"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<DaemonFullStatusResponse>(malformed).is_err());
+        legacy["admission"]
+            .as_object_mut()
+            .unwrap()
+            .remove("maintenance_generation");
+        let mut legacy: DaemonFullStatusResponse = serde_json::from_value(legacy).unwrap();
+        assert_eq!(posture(&legacy), SystemPosture::RemoteReady);
+        legacy.daemon.workers_healthy = 0;
+        legacy.workers = vec![make_worker("one", "degraded", "half_open")];
+        assert_eq!(posture(&legacy), SystemPosture::Degraded);
+        legacy.workers[0].circuit_state = "open".into();
+        assert_eq!(posture(&legacy), SystemPosture::LocalOnly);
+        legacy.workers[0].circuit_state = "closed".into();
+        legacy.workers[0].used_slots = legacy.workers[0].total_slots;
+        assert_eq!(posture(&legacy), SystemPosture::LocalOnly);
     }
 
     #[test]
@@ -2451,7 +2556,7 @@ mod tests {
     #[test]
     fn test_cli_status_schema_version_constant() {
         let _guard = test_guard!();
-        assert_eq!(STATUS_SCHEMA_VERSION, "1.1.0");
+        assert_eq!(STATUS_SCHEMA_VERSION, "1.2.0");
     }
 
     #[test]

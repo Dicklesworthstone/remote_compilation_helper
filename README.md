@@ -2226,6 +2226,76 @@ RCH exposes observability through daemon APIs and metrics:
 - the **fleet dashboard** under `dashboard/` (encrypted static console + an
   agent endpoint `GET /api/fleet?view=problems|diagnose|help`); `rch web` opens it
 
+#### Can this dispatcher take another build?
+
+Suppose two workers have two slots each and one build is running. During a
+maintenance drain, the existing build keeps its slot. The daemon answers
+`/health`, both workers can still be healthy, and **zero slots are available
+for new work**. If the drain times out and releases its hold while the build
+is still running, three slots become available again.
+
+| Question | Where to look | What the answer covers |
+|---|---|---|
+| Is the daemon responding? | `GET /health` | The daemon can answer requests, including during a drain. |
+| Is there room for any new work? | `GET /ready` | HTTP 200 means at least one assignable slot. HTTP 503 includes a reason. On the Unix socket, read the JSON `status` field. |
+| Why is the pool unavailable? | `rch status --workers --json` | `data.daemon.readiness`, the admission record, and individual workers come from one status request. |
+| Can this checkout use transparent offloading? | `rch check --json` | The CLI checks local policy and the Claude Code hook as well as the daemon's capacity and issues. |
+| Can a worker run this particular command? | `rch --json admit -- cargo test --workspace` | A preview applies command requirements such as runtime, tools and project constraints. Only selection reserves slots. |
+
+The daemon starts with each worker's **effective** slot limit. A worker
+configured for eight slots might have a limit of three under disk pressure.
+If two are occupied, it contributes one. The subtraction stops at zero if
+the limit falls below the number already in use. Draining, disabled,
+unreachable and critically pressured workers contribute zero. A degraded
+worker can contribute slots if its connection is usable and its recent
+success rate passes the normal or fallback threshold. An open circuit
+contributes zero. A half-open circuit must have room for a trial request.
+Reading readiness never spends that trial.
+
+After sampling workers, the daemon checks admission. A maintenance hold
+(`restart_admission_barrier_active`), committed shutdown (`shutdown_committed`)
+or failure to persist build ownership (`durable_ownership_uncertain`) sets
+both `available_workers` and `total_available_slots` to zero. Inspect
+`rch daemon admission status --json` for a hold. For an ownership failure,
+inspect `rch daemon logs` before taking recovery action. If admission is open
+and no slots qualify, `no_workers_available` directs attention to the worker
+rows and `rch queue`.
+
+For automation, capture the exit code even when `rch check` returns valid JSON.
+
+```bash
+rc=0
+report=$(rch check --json) || rc=$?
+printf '%s\n' "$report" | jq '.data | {status, readiness, issues}'
+printf 'check exit %s\n' "$rc"
+```
+
+Exit **0** means ready, **1** means degraded, and **2** means unavailable
+for transparent offloading. A pool consisting entirely of usable degraded
+workers can return HTTP 200 and check exit 1. With `general.force_local` set,
+the same pool can return HTTP 200 and check exit 2. The nested `readiness`
+object describes shared capacity. The outer `status` includes this caller's
+configuration.
+
+The version 1 pool observation records `observed_unix_ms` at the start of
+sampling. Compare `daemon_incarnation` and `maintenance_generation` with
+the admission record in the same response. Each acquired hold advances
+the generation, which stays advanced after release. A restart changes
+the incarnation. The CLI and dashboard collector treat an observation
+more than 30 seconds from their clock, an unsupported version or mismatched
+counts as `readiness_unknown`. Check clock synchronization and request a
+fresh sample. Older daemons can omit the observation, in which case clients
+use available worker and slot information. A matching generation still
+leaves room for another caller to claim the last slot.
+
+The [fleet dashboard](dashboard/README.md) shows that sample under **Pool
+observation** in the dispatcher drawer. In `/api/fleet?view=summary`,
+read `pool_slots_available`, `pool_reason`, `pool_observed_ms` and
+`maintenance_generation` together on the same `dev_machines` row. The
+collector checks freshness when it takes the snapshot. A dashboard opened
+ten minutes later still describes that snapshot. Query `/ready` directly
+for a decision that depends on capacity right now.
+
 #### Reading fleet health across dispatchers
 
 Two dispatchers can see the same worker differently. For example, an SSH
@@ -2310,6 +2380,38 @@ one-byte latch at `$XDG_CACHE_HOME/rch/local-build-alarm` (normally
 `~/.cache/rch/local-build-alarm`). Scan failures preserve the previous episode;
 latch failures are reported without hiding current builds. Reliability doctor
 includes this check in the `triage` scope and its default `all` scope.
+
+#### Interpreting a local compiler count
+
+`rch shim status --json` reports `compiler_survey` with the scan time, source,
+scope, count and a short reason when the count is unknown. The Linux dispatcher
+scan walks the visible process table and excludes zombies, processes descended
+from `rch` and local fallbacks carrying both origin markers. It counts
+**processes**. One Cargo invocation can have several `rustc` children, so
+adding that number to the build history would count a single job many times.
+A short compiler query can also appear between two scans.
+
+The fleet dashboard collects the survey over SSH even when it reads daemon
+status over HTTP. A fresh status response tells you when the daemon answered.
+It says nothing about when the dispatcher last inspected its process table.
+The dashboard checks the survey timestamp separately and displays the last
+successful reading as history when a refresh fails. An unattended dispatcher
+with a two-day-old reading of zero has an unknown current count. A worker
+compiling on behalf of the fleet also has no dispatcher count.
+
+Survey readings expire at 15 minutes. A failed refresh makes the current
+count unknown immediately and forces another attempt on the next poll.
+For example, `local_now: null` alongside `local_last_count: 3` means the
+last successful scan saw three processes. Check `local_last_ms` for when
+that happened and `local_reason` for why the count is unavailable. A raw
+count from an older CLI cannot identify which processes RCH manages.
+
+Use `compiler_surveys_known` and `compiler_surveys_total` alongside
+`local_builds_running` in the agent summary. With three of four machines
+reporting, two observed processes establish a lower bound of two. If those
+three scans are clean, the fleet count stays `null` until the fourth machine
+reports. The dashboard can report a fleet-wide zero only with complete,
+current coverage.
 
 ---
 

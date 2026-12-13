@@ -401,6 +401,7 @@ impl RestartAdmissionState {
             .into(),
             message: None,
             daemon_incarnation: self.incarnation.clone(),
+            maintenance_generation: self.generation,
             admission_closed: self.is_closed() || ownership_failed,
             maintenance_closed: self.lease.is_some(),
             ownership_failed,

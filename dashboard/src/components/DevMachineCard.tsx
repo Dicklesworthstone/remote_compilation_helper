@@ -1,5 +1,5 @@
 import { fmtDuration, fmtUptime } from "../derive";
-import { activeCounts } from "../problems";
+import { activeCounts, compilerSurvey } from "../problems";
 import type { DispatcherView } from "../types";
 
 interface Props {
@@ -15,6 +15,7 @@ interface Props {
 export function DevMachineCard({ d, onOpen }: Props) {
   const s = d.build_stats;
   const active = activeCounts(d);
+  const survey = compilerSurvey(d);
   const remotePct = d.remotePct;
   // The bar shows the share over the MEASURED window — recent builds when the
   // machine has any, the lifetime counters otherwise. The R/L label must
@@ -112,7 +113,7 @@ export function DevMachineCard({ d, onOpen }: Props) {
         d.shim?.installed === false ||
         d.shim?.up_to_date === false ||
         d.shim?.on_path === false ||
-        (d.shim?.local_builds_running ?? 0) > 0 ||
+        (survey.count ?? 0) > 0 ||
         (d.doctor?.failed ?? 0) > 0 ||
         active.hook_dead > 0 || active.stalled > 0 || (d.reachable && !active.complete)) && (
         <div className="card-flags">
@@ -122,9 +123,9 @@ export function DevMachineCard({ d, onOpen }: Props) {
             (d.shim.up_to_date === false || d.shim.on_path === false) && (
               <span className="pill warn">shim stale</span>
             )}
-          {(d.shim?.local_builds_running ?? 0) > 0 && (
+          {(survey.count ?? 0) > 0 && (
             <span className="pill critical">
-              {d.shim!.local_builds_running} compiling outside rch
+              {survey.count} unmanaged compiler {survey.count === 1 ? "process" : "processes"}
             </span>
           )}
           {(d.doctor?.failed ?? 0) > 0 && (

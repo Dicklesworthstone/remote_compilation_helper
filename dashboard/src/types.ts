@@ -284,6 +284,18 @@ export interface BuildStats {
   avg_duration_ms: number | null;
 }
 
+export interface CompilerSurvey {
+  source: string | null;
+  scope: string | null;
+  observed_unix_ms: number | null;
+  age_seconds: number | null;
+  refresh: "fresh" | "cached" | "failed" | "unknown";
+  reason: string | null;
+  count: number | null;
+  raw_count: number | null;
+  last_success: { count: number; observed_unix_ms: number } | null;
+}
+
 /** A dev machine — a box that RUNS rch and dispatches builds to the pool. */
 export interface Dispatcher {
   id: string;
@@ -308,6 +320,13 @@ export interface Dispatcher {
   transport?: "api" | "ssh";
   /** When the ssh self-checks (doctor/shim/hook) behind an API-collected record were taken. */
   selfchecks_at?: string | null;
+  compiler_survey?: CompilerSurvey;
+  readiness?: {
+    observed_unix_ms: number | null;
+    maintenance_generation: number | null;
+    reason: string | null;
+    slots: number | null;
+  } | null;
   posture: string | null;
   posture_description: string | null;
   daemon: {
@@ -386,8 +405,8 @@ export interface Dispatcher {
   } | null;
   /**
    * `rch shim status`: is the cargo shim installed, current and first on PATH,
-   * and how many compiler processes are running OUTSIDE rch right now. The
-   * latter is the "silently burning local cores" detector. `null` = unknown.
+   * plus its count at collection time. Read compilerSurvey() for current
+   * attribution and freshness, including legacy snapshots with raw counts.
    */
   shim?: {
     installed: boolean | null;
@@ -477,8 +496,10 @@ export interface Snapshot {
     builds_remote: number;
     builds_local: number;
     active_builds: number;
-    /** Compiler processes running outside rch across the fleet right now (absent on old snapshots). */
-    local_builds_running?: number;
+    /** Confirmed lower bound at collection time. Zero requires complete coverage. */
+    local_builds_running?: number | null;
+    compiler_surveys_known?: number;
+    compiler_surveys_total?: number;
     /** Dev machines whose Claude Code hook is known to be missing (absent on old snapshots). */
     dispatchers_hook_missing?: number;
   };
