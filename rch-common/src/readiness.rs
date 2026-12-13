@@ -21,6 +21,15 @@ use crate::admission_rejection::AdmissionRejectionCategory;
 use crate::incident::{IncidentEvent, IncidentReasonCode};
 use crate::restart_admission::RestartAdmissionResponse;
 
+/// Published health checks for one worker endpoint during this daemon run.
+/// A failed check updates only the probe time. Neither time is a status poll.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct WorkerProbeTimes {
+    pub last_probe_unix_ms: Option<i64>,
+    pub last_success_unix_ms: Option<i64>,
+}
+
 /// One observation of the daemon's capacity for new work. Project requirements,
 /// local hook policy and reservations are outside the scope of this probe.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

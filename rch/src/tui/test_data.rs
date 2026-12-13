@@ -55,7 +55,8 @@ pub fn mock_worker(id: &str) -> WorkerState {
         total_slots: 8,
         used_slots: 1,
         latency_ms: Some(10),
-        last_seen: Utc::now(),
+        last_probe: None,
+        last_seen: None,
         builds_completed: 0,
     }
 }
@@ -84,7 +85,8 @@ pub fn mock_worker_with_status(
         total_slots: 8,
         used_slots: 2,
         latency_ms: Some(15),
-        last_seen: Utc::now(),
+        last_probe: None,
+        last_seen: None,
         builds_completed: 5,
     }
 }
@@ -109,7 +111,8 @@ pub fn mock_worker_with_slots(id: &str, used_slots: u32, total_slots: u32) -> Wo
         total_slots,
         used_slots,
         latency_ms: Some(10),
-        last_seen: Utc::now(),
+        last_probe: None,
+        last_seen: None,
         builds_completed: 0,
     }
 }
@@ -124,7 +127,8 @@ pub fn mock_worker_with_host(id: &str, host: &str) -> WorkerState {
         total_slots: 8,
         used_slots: 0,
         latency_ms: Some(10),
-        last_seen: Utc::now(),
+        last_probe: None,
+        last_seen: None,
         builds_completed: 0,
     }
 }
@@ -324,8 +328,11 @@ pub fn mock_daemon_running() -> DaemonState {
         version: "0.1.0-test".to_string(),
         config_path: PathBuf::from("/etc/rch/config.toml"),
         socket_path: PathBuf::from("/tmp/rch.sock"),
-        builds_today: 42,
-        bytes_transferred: 1_000_000,
+        retained_builds: 42,
+        bytes_transferred: Some(1_000_000),
+        recent_builds: 20,
+        transfer_samples: 20,
+        refreshed_at: Some(Utc::now()),
     }
 }
 
@@ -338,8 +345,7 @@ pub fn mock_daemon_stopped() -> DaemonState {
         version: String::new(),
         config_path: PathBuf::new(),
         socket_path: PathBuf::from("/tmp/rch.sock"),
-        builds_today: 0,
-        bytes_transferred: 0,
+        ..Default::default()
     }
 }
 
@@ -351,8 +357,11 @@ pub fn mock_daemon_error() -> DaemonState {
         version: "0.1.0-test".to_string(),
         config_path: PathBuf::new(),
         socket_path: PathBuf::from("/tmp/rch.sock"),
-        builds_today: 5,
-        bytes_transferred: 50_000,
+        retained_builds: 5,
+        recent_builds: 5,
+        transfer_samples: 5,
+        bytes_transferred: Some(50_000),
+        refreshed_at: Some(Utc::now()),
     }
 }
 
@@ -542,8 +551,11 @@ pub fn mock_state_complete() -> TuiState {
         version: "0.1.0-mock".to_string(),
         config_path: PathBuf::from("/etc/rch/config.toml"),
         socket_path: PathBuf::from("/tmp/rch.sock"),
-        builds_today: 25,
-        bytes_transferred: 500_000_000,
+        retained_builds: 25,
+        recent_builds: 20,
+        transfer_samples: 20,
+        bytes_transferred: Some(500_000_000),
+        refreshed_at: Some(Utc::now()),
     };
 
     state.workers = vec![

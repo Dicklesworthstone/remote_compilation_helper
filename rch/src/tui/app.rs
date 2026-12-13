@@ -245,12 +245,18 @@ fn state_to_json(state: &TuiState) -> serde_json::Value {
     };
 
     serde_json::json!({
+        "schema_version": 2,
         "daemon": {
             "status": daemon_status,
             "version": &state.daemon.version,
             "uptime_ms": state.daemon.uptime.as_millis() as u64,
             "socket_path": state.daemon.socket_path.display().to_string(),
-            "builds_today": state.daemon.builds_today,
+            "refreshed_at": state.daemon.refreshed_at,
+            "retained_builds": state.daemon.retained_builds,
+            "recent_builds": state.daemon.recent_builds,
+            "worker_builds_scope": "recent_builds",
+            "transfer_scope": "recent_builds",
+            "transfer_samples": state.daemon.transfer_samples,
             "bytes_transferred": state.daemon.bytes_transferred,
         },
         "workers": &state.workers,
@@ -286,14 +292,18 @@ fn apply_mock_data(state: &mut TuiState) {
     use crate::tui::state::{BuildStatus, CircuitState, WorkerStatus};
     use chrono::Utc;
 
+    let now = Utc::now();
     state.daemon = DaemonState {
         status: Status::Running,
         uptime: Duration::from_secs(123),
         version: "mock".to_string(),
         config_path: PathBuf::new(),
         socket_path: PathBuf::from("/tmp/rch.sock"),
-        builds_today: 7,
-        bytes_transferred: 42_000_000,
+        refreshed_at: Some(now),
+        retained_builds: 7,
+        recent_builds: 5,
+        transfer_samples: 5,
+        bytes_transferred: Some(42_000_000),
     };
 
     state.workers = vec![
@@ -305,8 +315,9 @@ fn apply_mock_data(state: &mut TuiState) {
             total_slots: 16,
             used_slots: 4,
             latency_ms: Some(12),
-            last_seen: Utc::now(),
-            builds_completed: 3,
+            last_probe: Some(now),
+            last_seen: Some(now),
+            builds_completed: 5,
         },
         WorkerState {
             id: "worker-2".to_string(),
@@ -316,8 +327,9 @@ fn apply_mock_data(state: &mut TuiState) {
             total_slots: 32,
             used_slots: 20,
             latency_ms: Some(25),
-            last_seen: Utc::now(),
-            builds_completed: 9,
+            last_probe: Some(now),
+            last_seen: Some(now - chrono::Duration::minutes(3)),
+            builds_completed: 0,
         },
         WorkerState {
             id: "worker-3".to_string(),
@@ -327,8 +339,9 @@ fn apply_mock_data(state: &mut TuiState) {
             total_slots: 8,
             used_slots: 7,
             latency_ms: Some(40),
-            last_seen: Utc::now(),
-            builds_completed: 1,
+            last_probe: None,
+            last_seen: None,
+            builds_completed: 0,
         },
     ];
 
@@ -691,12 +704,19 @@ fn update_state_from_daemon(state: &mut TuiState, response: DaemonFullStatusResp
     // before the rest of `response` is consumed field-by-field below.
     state.remediation = response.remediation;
 
-    // Aggregate real transfer volume and per-worker completed build counts from recent builds.
-    let mut total_bytes_transferred: u64 = 0;
+    // Bound a future daemon's larger response once. The displayed rows, byte
+    // coverage and per-worker counts must all use exactly the same window.
+    let mut recent = response.recent_builds;
+    recent.truncate(100);
+    let refreshed_at = Utc::now();
+    let mut total_bytes_transferred = Some(0_u64);
+    let mut transfer_samples = 0;
     let mut worker_build_counts: HashMap<String, u32> = HashMap::new();
-    for build in &response.recent_builds {
+    for build in &recent {
         if let Some(bytes) = build.bytes_transferred {
-            total_bytes_transferred = total_bytes_transferred.saturating_add(bytes);
+            transfer_samples += 1;
+            total_bytes_transferred =
+                total_bytes_transferred.and_then(|sum| sum.checked_add(bytes));
         }
         if let Some(ref wid) = build.worker_id {
             let entry = worker_build_counts.entry(wid.clone()).or_insert(0);
@@ -711,8 +731,11 @@ fn update_state_from_daemon(state: &mut TuiState, response: DaemonFullStatusResp
         version: response.daemon.version,
         config_path: PathBuf::new(),
         socket_path: PathBuf::from(&response.daemon.socket_path),
-        builds_today: response.stats.total_builds as u32,
-        bytes_transferred: total_bytes_transferred,
+        refreshed_at: Some(refreshed_at),
+        retained_builds: response.stats.total_builds,
+        recent_builds: recent.len(),
+        transfer_samples,
+        bytes_transferred: total_bytes_transferred.filter(|_| transfer_samples > 0),
     };
 
     // Update workers and rich worker detail snapshots
@@ -736,6 +759,16 @@ fn update_state_from_daemon(state: &mut TuiState, response: DaemonFullStatusResp
             };
             let latency_ms = w.latency_ms.map(|ms| u32::try_from(ms).unwrap_or(u32::MAX));
             let builds_completed = worker_build_counts.get(&w.id).copied().unwrap_or(0);
+            let times = w.probe_times.unwrap_or_default();
+            let last_probe = times
+                .last_probe_unix_ms
+                .filter(|&ms| ms > 0 && ms <= refreshed_at.timestamp_millis())
+                .and_then(DateTime::from_timestamp_millis);
+            let last_seen = times
+                .last_success_unix_ms
+                .filter(|&ms| ms > 0)
+                .and_then(DateTime::from_timestamp_millis)
+                .filter(|&time| last_probe.is_some_and(|probe| time <= probe));
             state.worker_details.insert(
                 w.id.clone(),
                 WorkerDetailInfo {
@@ -774,7 +807,8 @@ fn update_state_from_daemon(state: &mut TuiState, response: DaemonFullStatusResp
                 total_slots: w.total_slots,
                 used_slots: w.used_slots,
                 latency_ms,
-                last_seen: Utc::now(),
+                last_probe,
+                last_seen,
                 builds_completed,
             }
         })
@@ -840,7 +874,7 @@ fn update_state_from_daemon(state: &mut TuiState, response: DaemonFullStatusResp
     // Update build history and rich build detail snapshots
     state.build_history.clear();
     state.build_details.clear();
-    for b in response.recent_builds.into_iter().take(100) {
+    for b in recent {
         let started_at = DateTime::parse_from_rfc3339(&b.started_at)
             .map(|dt| dt.with_timezone(&Utc))
             .unwrap_or_else(|_| Utc::now());
@@ -1428,6 +1462,7 @@ mod tests {
             total_slots: 8,
             speed_score: 75.0,
             latency_ms: Some(18),
+            probe_times: None,
             last_error: None,
             consecutive_failures: 0,
             recovery_in_secs: None,
@@ -2007,8 +2042,8 @@ mod tests {
         assert_eq!(state.daemon.status, Status::Running);
         assert_eq!(state.daemon.uptime, Duration::from_secs(123));
         assert_eq!(state.daemon.version, "mock");
-        assert_eq!(state.daemon.builds_today, 7);
-        assert_eq!(state.daemon.bytes_transferred, 42_000_000);
+        assert_eq!(state.daemon.retained_builds, 7);
+        assert_eq!(state.daemon.bytes_transferred, Some(42_000_000));
 
         assert_eq!(state.workers.len(), 3);
         assert_eq!(state.workers[0].id, "worker-1");
@@ -2146,6 +2181,129 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_preserves_probe_evidence_and_scopes_history_across_refreshes() {
+        let _guard = test_guard!();
+        use rch_common::readiness::WorkerProbeTimes;
+
+        let midnight = 1_735_689_600_000;
+        let mut healthy = worker_status("worker-1", "healthy", "closed");
+        healthy.probe_times = Some(WorkerProbeTimes {
+            last_probe_unix_ms: Some(midnight),
+            last_success_unix_ms: Some(midnight),
+        });
+        let mut stale = worker_status("slow", "unreachable", "open");
+        stale.probe_times = Some(WorkerProbeTimes {
+            last_probe_unix_ms: Some(midnight + 5000),
+            last_success_unix_ms: Some(midnight - 1000),
+        });
+        let mut disabled = worker_status("disabled", "disabled", "closed");
+        disabled.probe_times = Some(WorkerProbeTimes::default());
+        let legacy = worker_status("legacy", "healthy", "closed");
+        let mut invalid = worker_status("invalid", "degraded", "closed");
+        invalid.probe_times = Some(WorkerProbeTimes {
+            last_probe_unix_ms: Some(i64::MAX),
+            last_success_unix_ms: Some(0),
+        });
+        let mut rows = Vec::new();
+        for id in 1..=25 {
+            let mut row = build_record(id, 0, "cargo check");
+            let stamp = if id <= 10 {
+                "2024-12-31T23:59:59Z"
+            } else {
+                "2025-01-01T00:00:01Z"
+            };
+            row.started_at = stamp.into();
+            row.completed_at = stamp.into();
+            row.bytes_transferred = (id != 15).then_some(id);
+            if id % 2 == 0 {
+                row.worker_id = Some("slow".into());
+            }
+            rows.push(row);
+        }
+        let mut full = make_response(
+            vec![healthy, stale, disabled, legacy, invalid],
+            vec![],
+            rows.iter().rev().take(20).cloned().collect(),
+        );
+        full.stats.total_builds = rows.len();
+        let mut state = TuiState::new();
+        for _ in 0..2 {
+            update_state_from_daemon(&mut state, full.clone());
+            let json = state_to_json(&state);
+            let daemon = &json["daemon"];
+            assert_eq!(json["schema_version"], 2);
+            assert!(daemon.get("builds_today").is_none());
+            assert!(daemon["refreshed_at"].is_string());
+            assert_eq!(daemon["retained_builds"], 25);
+            assert_eq!(daemon["recent_builds"], 20);
+            assert_eq!(daemon["transfer_samples"], 19);
+            assert_eq!(daemon["bytes_transferred"], 295); // 6..=25 except 15
+            assert_eq!(json["workers"][0]["builds_completed"], 10);
+            assert_eq!(json["workers"][1]["builds_completed"], 10);
+            assert_eq!(json["workers"][0]["last_seen"], "2025-01-01T00:00:00Z");
+            assert_eq!(json["workers"][1]["last_probe"], "2025-01-01T00:00:05Z");
+            assert_eq!(json["workers"][1]["last_seen"], "2024-12-31T23:59:59Z");
+            for index in 2..5 {
+                assert!(json["workers"][index]["last_seen"].is_null());
+                assert!(json["workers"][index]["last_probe"].is_null());
+            }
+            state.selected_panel = Panel::Workers;
+            state.selected_index = 1;
+            let detail = state.selected_detail().unwrap();
+            assert!(detail.contains("Last OK: 2024-12-31 23:59:59Z"));
+            assert!(detail.contains("recent builds: 10 of 20"));
+            assert!(detail.contains("transfer bytes: 295 (19 of 20 recent)"));
+            let screen = render_snapshot(&state, 120, 32);
+            assert!(screen.contains("Retained: 25 | Recent: 20"));
+            assert!(screen.contains("Transfer: 295 B (19/20)"));
+            assert!(screen.contains("seen unknown"));
+        }
+
+        // A new daemon using the same worker ID starts with no observations.
+        let mut fresh = make_response(
+            vec![worker_status("slow", "healthy", "closed")],
+            vec![],
+            vec![],
+        );
+        fresh.stats.total_builds = 0;
+        update_state_from_daemon(&mut state, fresh);
+        assert!(state.workers[0].last_seen.is_none());
+        assert!(state.workers[0].last_probe.is_none());
+        assert_eq!(state.workers[0].builds_completed, 0);
+        assert!(state.build_history.is_empty());
+        assert_eq!(state.daemon.transfer_samples, 0);
+        assert!(state.daemon.bytes_transferred.is_none());
+    }
+
+    #[test]
+    fn dashboard_bounds_the_transfer_sum_to_visible_rows_and_rejects_overflow() {
+        let _guard = test_guard!();
+        let mut state = TuiState::new();
+        let mut rows = vec![build_record(1, 0, "cargo check"); 101];
+        for (i, row) in rows.iter_mut().enumerate() {
+            row.id = i as u64;
+            row.bytes_transferred = Some(0);
+        }
+        rows[100].bytes_transferred = Some(55);
+        let mut full = make_response(
+            vec![worker_status("worker-1", "healthy", "closed")],
+            vec![],
+            rows,
+        );
+        full.stats.total_builds = 101;
+        update_state_from_daemon(&mut state, full.clone());
+        assert_eq!(state.build_history.len(), 100);
+        assert_eq!(state.daemon.recent_builds, 100);
+        assert_eq!(state.workers[0].builds_completed, 100);
+        assert_eq!(state.daemon.transfer_samples, 100);
+        assert_eq!(state.daemon.bytes_transferred, Some(0));
+        full.recent_builds[0].bytes_transferred = Some(u64::MAX);
+        full.recent_builds[1].bytes_transferred = Some(1);
+        update_state_from_daemon(&mut state, full);
+        assert!(state.daemon.bytes_transferred.is_none());
+    }
+
+    #[test]
     fn test_update_state_hydrates_live_metrics_and_details() {
         let _guard = test_guard!();
         let mut w1 = worker_status("worker-1", "healthy", "closed");
@@ -2173,7 +2331,7 @@ mod tests {
         let mut state = TuiState::new();
         update_state_from_daemon(&mut state, response);
 
-        assert_eq!(state.daemon.bytes_transferred, 6144);
+        assert_eq!(state.daemon.bytes_transferred, Some(6144));
         assert_eq!(state.workers[0].latency_ms, Some(23));
         assert_eq!(state.workers[0].builds_completed, 2);
         assert_eq!(state.workers[1].latency_ms, None);

@@ -76,10 +76,9 @@ pub enum SchemaComponent {
 #[must_use]
 pub const fn current_version(component: SchemaComponent) -> &'static str {
     match component {
-        // Both admission records carry the maintenance generation. Status
-        // also carries pool readiness and the readiness_unknown posture.
         SchemaComponent::DoctorReliability => "1.2.0",
-        SchemaComponent::Status => "1.2.0",
+        // Status worker rows carry endpoint-scoped health probe timestamps.
+        SchemaComponent::Status => "1.3.0",
         SchemaComponent::RepoUpdaterContract => "1.0.0",
         SchemaComponent::ProcessTriageContract => "1.0.0",
         SchemaComponent::IncidentLedger => "1.0.0",
@@ -164,7 +163,7 @@ mod tests {
     /// surfaces immediately.
     const PINNED_SNAPSHOT: &[(SchemaComponent, &str)] = &[
         (SchemaComponent::DoctorReliability, "1.2.0"),
-        (SchemaComponent::Status, "1.2.0"),
+        (SchemaComponent::Status, "1.3.0"),
         (SchemaComponent::RepoUpdaterContract, "1.0.0"),
         (SchemaComponent::ProcessTriageContract, "1.0.0"),
         (SchemaComponent::IncidentLedger, "1.0.0"),

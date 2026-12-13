@@ -85,6 +85,9 @@ pub struct WorkerStatusFromApi {
     /// Last measured health-check latency in milliseconds, if reported by daemon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latency_ms: Option<u64>,
+    /// Missing on older daemons. Explicit empty times mean no observation yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_times: Option<rch_common::readiness::WorkerProbeTimes>,
     pub last_error: Option<String>,
     /// Confirmed exclusions for particular source-root mappings. Other
     /// topologies can still use this worker's healthy capacity.
@@ -2028,6 +2031,7 @@ mod tests {
             total_slots: 8,
             speed_score: 50.0,
             latency_ms: None,
+            probe_times: None,
             last_error: None,
             consecutive_failures: 0,
             recovery_in_secs: None,
@@ -2556,7 +2560,7 @@ mod tests {
     #[test]
     fn test_cli_status_schema_version_constant() {
         let _guard = test_guard!();
-        assert_eq!(STATUS_SCHEMA_VERSION, "1.2.0");
+        assert_eq!(STATUS_SCHEMA_VERSION, "1.3.0");
     }
 
     #[test]
