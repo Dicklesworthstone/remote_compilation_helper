@@ -708,7 +708,8 @@ exit 255
 
         fn select(&self, worker: Option<&str>) -> Option<Value> {
             let seq = self.selections.fetch_add(1, Ordering::Relaxed);
-            let mut query = format!("GET /select-worker?project=offline-fixture-{seq}&cores=1&runtime=none");
+            let mut query =
+                format!("GET /select-worker?project=offline-fixture-{seq}&cores=1&runtime=none");
             if let Some(name) = worker {
                 query.push_str("&worker=");
                 query.push_str(name);
@@ -721,8 +722,7 @@ exit 255
                     .get("build_id")
                     .and_then(Value::as_u64)
                     .or_else(|| picked.get("build_id").and_then(Value::as_u64));
-                let mut release =
-                    format!("POST /release-worker?worker={id}&slots=1&exit_code=0");
+                let mut release = format!("POST /release-worker?worker={id}&slots=1&exit_code=0");
                 if let Some(bid) = build_id {
                     release.push_str(&format!("&build_id={bid}"));
                 }
@@ -732,8 +732,7 @@ exit 255
         }
 
         fn reserve_with_toolchain(&self, project: &str) -> Value {
-            let encoded_toolchain =
-                "%7B%22channel%22%3A%22stable%22%2C%22date%22%3Anull%2C%22full_version%22%3A%22rustc%201.100.0%22%7D";
+            let encoded_toolchain = "%7B%22channel%22%3A%22stable%22%2C%22date%22%3Anull%2C%22full_version%22%3A%22rustc%201.100.0%22%7D";
             let query = format!(
                 "GET /select-worker?project={project}&cores=3&runtime=none&worker=offline\
                  &hook_pid={}&toolchain={encoded_toolchain}",
@@ -743,9 +742,8 @@ exit 255
             loop {
                 let reservation = self.request(&query);
                 let has_worker = reservation.get("worker").is_some_and(|v| !v.is_null());
-                let preflight_race =
-                    reservation.get("reason").and_then(Value::as_str)
-                        == Some("all_workers_failed_preflight");
+                let preflight_race = reservation.get("reason").and_then(Value::as_str)
+                    == Some("all_workers_failed_preflight");
                 if has_worker || Instant::now() >= deadline || !preflight_race {
                     return reservation;
                 }
@@ -792,7 +790,9 @@ exit 255
     }
 
     fn worker_has_slots(status: &Value) -> bool {
-        status["total_slots"].as_u64().is_some_and(|slots| slots > 0)
+        status["total_slots"]
+            .as_u64()
+            .is_some_and(|slots| slots > 0)
     }
 
     fn run_recovery_case(root: PathBuf) {
@@ -908,10 +908,7 @@ exit 255
             Duration::from_secs(3),
             "disabled warm SSH sessions close",
             || {
-                let any_live = fixture
-                    .dials(Some("offline"), 0)
-                    .iter()
-                    .any(transport_live);
+                let any_live = fixture.dials(Some("offline"), 0).iter().any(transport_live);
                 Ok((!any_live).then_some(()))
             },
         );
@@ -939,10 +936,14 @@ exit 255
         );
 
         fixture.disconnect_worker("offline", "refused");
-        wait_until(Duration::from_secs(10), "established connection loss", || {
-            let st = fixture.try_status("offline")?;
-            Ok(worker_status_is(&st, "unreachable").then_some(()))
-        });
+        wait_until(
+            Duration::from_secs(10),
+            "established connection loss",
+            || {
+                let st = fixture.try_status("offline")?;
+                Ok(worker_status_is(&st, "unreachable").then_some(()))
+            },
+        );
         assert_eq!(
             fixture.select(None).expect("fallback to healthy")["id"].as_str(),
             Some("healthy")
@@ -969,7 +970,10 @@ exit 255
             Ok(worker_has_slots(&st).then_some(()))
         });
         assert_eq!(
-            fixture.select(None).expect("select healthy during VPN blackhole")["id"].as_str(),
+            fixture
+                .select(None)
+                .expect("select healthy during VPN blackhole")["id"]
+                .as_str(),
             Some("healthy")
         );
         wait_until(Duration::from_secs(12), "VPN down marking", || {
@@ -984,10 +988,7 @@ exit 255
         }
 
         wait_until(Duration::from_secs(5), "in-flight VPN probe", || {
-            let any_live = fixture
-                .dials(Some("offline"), 0)
-                .iter()
-                .any(transport_live);
+            let any_live = fixture.dials(Some("offline"), 0).iter().any(transport_live);
             Ok(any_live.then_some(()))
         });
         let response = fixture.request("POST /workers/offline/disable?reason=fixture");
@@ -997,14 +998,16 @@ exit 255
             Duration::from_secs(3),
             "disabled SSH child cancellation",
             || {
-                let any_live = fixture
-                    .dials(Some("offline"), 0)
-                    .iter()
-                    .any(transport_live);
+                let any_live = fixture.dials(Some("offline"), 0).iter().any(transport_live);
                 Ok((!any_live).then_some(()))
             },
         );
-        assert_eq!(fixture.observe(Duration::from_secs(4), "offline").dial_attempts, 0);
+        assert_eq!(
+            fixture
+                .observe(Duration::from_secs(4), "offline")
+                .dial_attempts,
+            0
+        );
         assert_eq!(fixture.dials(Some("offline"), 0).len(), count);
     }
 
@@ -1030,7 +1033,12 @@ exit 255
         }
         let response = fixture.request("POST /workers/offline/disable?reason=fixture");
         assert_eq!(response["status"].as_str(), Some("ok"), "{response:?}");
-        assert_eq!(fixture.observe(Duration::from_secs(4), "offline").dial_attempts, 0);
+        assert_eq!(
+            fixture
+                .observe(Duration::from_secs(4), "offline")
+                .dial_attempts,
+            0
+        );
     }
 
     fn run_warm_transport_freeze(root: PathBuf) {
@@ -1060,14 +1068,18 @@ exit 255
             .or_else(|| selected.get("build_id").and_then(Value::as_u64))
             .unwrap_or_else(|| panic!("expected build_id in reservation: {reservation:?}"));
 
-        wait_until(Duration::from_secs(8), "both authenticated pools warm", || {
-            let live = fixture
-                .dials(Some("offline"), 0)
-                .iter()
-                .filter(|event| transport_live(event))
-                .count();
-            Ok((live >= 2).then_some(()))
-        });
+        wait_until(
+            Duration::from_secs(8),
+            "both authenticated pools warm",
+            || {
+                let live = fixture
+                    .dials(Some("offline"), 0)
+                    .iter()
+                    .filter(|event| transport_live(event))
+                    .count();
+                Ok((live >= 2).then_some(()))
+            },
+        );
 
         let assert_reservation_owned = || {
             let snapshot = fixture.request("GET /status");
@@ -1101,7 +1113,12 @@ exit 255
         wait_until(
             Duration::from_secs(3),
             "frozen authenticated transports reaped",
-            || Ok(frozen.iter().all(|dial| !transport_live(dial)).then_some(())),
+            || {
+                Ok(frozen
+                    .iter()
+                    .all(|dial| !transport_live(dial))
+                    .then_some(()))
+            },
         );
         assert_reservation_owned();
         assert!(fixture.select(Some("offline")).is_none());
@@ -1251,10 +1268,7 @@ exit 255
             Duration::from_secs(3),
             "disabled owned worker closes both SSH pools",
             || {
-                let any_live = fixture
-                    .dials(Some("offline"), 0)
-                    .iter()
-                    .any(transport_live);
+                let any_live = fixture.dials(Some("offline"), 0).iter().any(transport_live);
                 Ok((!any_live).then_some(()))
             },
         );
@@ -1266,7 +1280,10 @@ exit 255
             let new_dials = fixture.dials(Some("offline"), 0).len() - disabled_dials;
             assert_eq!(observation.dial_attempts, 0, "{name}: {observation:?}");
             assert_eq!(new_dials, 0, "{name}: new dials since disable");
-            assert_eq!(observation.peak_live_transports, 0, "{name}: {observation:?}");
+            assert_eq!(
+                observation.peak_live_transports, 0,
+                "{name}: {observation:?}"
+            );
             assert_owned(&state);
             assert!(
                 worker_status_is(state.0.as_ref().unwrap(), "disabled"),
@@ -1275,7 +1292,10 @@ exit 255
             );
             assert!(fixture.select(Some("offline")).is_none(), "{name}");
             assert_eq!(
-                fixture.select(Some("healthy")).expect("select healthy peer")["id"].as_str(),
+                fixture
+                    .select(Some("healthy"))
+                    .expect("select healthy peer")["id"]
+                    .as_str(),
                 Some("healthy"),
                 "{name}"
             );
@@ -1295,16 +1315,29 @@ exit 255
             let observation = fixture.observe(Duration::from_millis(3200), "offline");
             let (worker, active) = owned_state();
             let new_dials = fixture.dials(Some("offline"), 0).len() - disabled_dials;
-            assert!(worker.is_none(), "{name}: expected absent worker, got {worker:?}");
+            assert!(
+                worker.is_none(),
+                "{name}: expected absent worker, got {worker:?}"
+            );
             let active = active.unwrap_or_else(|| panic!("{name}: missing owned active build"));
-            assert_eq!(active["worker_id"].as_str(), Some("offline"), "{name}: {active:?}");
+            assert_eq!(
+                active["worker_id"].as_str(),
+                Some("offline"),
+                "{name}: {active:?}"
+            );
             assert_eq!(active["slots"].as_u64(), Some(3), "{name}: {active:?}");
             assert_eq!(observation.dial_attempts, 0, "{name}: {observation:?}");
             assert_eq!(new_dials, 0, "{name}: new dials since disable");
-            assert_eq!(observation.peak_live_transports, 0, "{name}: {observation:?}");
+            assert_eq!(
+                observation.peak_live_transports, 0,
+                "{name}: {observation:?}"
+            );
             assert!(fixture.select(Some("offline")).is_none(), "{name}");
             assert_eq!(
-                fixture.select(Some("healthy")).expect("select healthy peer")["id"].as_str(),
+                fixture
+                    .select(Some("healthy"))
+                    .expect("select healthy peer")["id"]
+                    .as_str(),
                 Some("healthy"),
                 "{name}"
             );
@@ -1396,8 +1429,10 @@ exit 255
             "blackhole-13",
         ];
         let blackhole_set: BTreeSet<&'static str> = blackhole_names.into_iter().collect();
-        let mut modes: Vec<(&'static str, &'static str)> =
-            blackhole_names.into_iter().map(|name| (name, "blackhole")).collect();
+        let mut modes: Vec<(&'static str, &'static str)> = blackhole_names
+            .into_iter()
+            .map(|name| (name, "blackhole"))
+            .collect();
         modes.push(("healthy", "healthy"));
 
         let fixture = DaemonFixture::new(
