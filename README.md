@@ -492,6 +492,27 @@ The optional Linux GNU toolset uses `rabs-install` to probe a staged
 generation before activating it. `RCH_RABS_INSTALL_DIR` lets the worker
 account keep that generation in a separate bin directory.
 
+#### Check which daemon is serving builds
+
+The shell resolves `rchd --version` from disk. A running process can still
+serve the previous version over the socket. Compare the client, the binary
+on disk and the process that answered the status request.
+
+```bash
+rch --version
+rchd --version
+rch status --json | jq -e 'select(.success) | .data.daemon |
+  {version: .daemon.version, pid: .daemon.pid, admission_closed: .admission.admission_closed}'
+```
+
+An `admission_closed` value of `null` leaves admission unknown. For example,
+a 2.1.43 client can read a 2.1.34 daemon's version and PID but cannot prove
+ownership of its restart barrier. On a user-managed dispatcher, the local
+easy-mode installer stages the incoming daemon and keeps the existing
+client available to drain the running one. The incoming client then checks
+that the replacement accepts work. See the [restart runbook](docs/runbooks/daemon-restart.md#after-rch-upgrade)
+for the order of operations and how to handle a timeout.
+
 ### From Source
 
 For a dispatcher and its workers, build from the workspace root with the
