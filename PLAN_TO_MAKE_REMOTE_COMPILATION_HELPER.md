@@ -4,6 +4,67 @@
 
 ---
 
+## Reality check for the next RCH candidate, December 12, 2026
+
+**Linux Cargo offload works end to end on a real worker. Automation can still get a successful exit for a command that never ran.** Fix command identity first. The evidence below is for the maintainers of `rch exec`, the hook and the release operator deciding which paths to qualify. Retire this section when a later candidate has independently reproduced the controls, corrected the failures and published the measured results in the linked issues. The original targets below still apply.
+
+### What a caller can reproduce
+
+The installed client and hook matched [v2.1.43](https://github.com/Dicklesworthstone/remote_compilation_helper/releases/tag/v2.1.43) at `7ffc26b856cd`. The daemon reported 2.1.43. Source review and the pinned test runs used `7d46918ed985`, 143 commits later. The published Linux x86_64 archive contained `rch`, `rch-hook`, `rchd` and `rch-wkr`. The release also offered Linux arm64 and Apple arm64 archives. Changes to ownership probing, admission socket binding, retries, disk supervision, cancellation and output have landed since that tag. A release failure needs a separate candidate retest.
+
+| Probe on the installed client | Observed result | Required result |
+|---|---|---|
+| `rch exec --require-remote -- printf '%s' ordinary` | E301, exit 1 | Keep this strict refusal as the control. |
+| Substitute `--capabilities` or `--help-json` for `ordinary` | RCH discovery response, exit 0 | Same refusal. The argument belongs to printf. |
+| `rch --json exec --require-remote -- cargo test -- --capabilities` | `rch.capabilities.v1`, exit 0, no test launch | Dispatch the original argv once or report a real refusal. |
+| `RCH_ENABLED=0 rch --json admit -- cargo check` | Offload, while diagnose says disabled | Preview the effective policy before consulting capacity. |
+| `rch --json admit --require-tool clang -- printf '%s' ordinary` | Local with proof required, while exec refuses | Never advise a forbidden fallback. |
+| `rch --json workers probe reality-no-such-worker-0a6be` | E008 and `success=false`, exit 0 | Failed named request exits nonzero. Keep mixed health surveys distinct. |
+| `rch --json workers list >/dev/full` on Linux | Exit 0, while status exits 1 | Propagate write and flush failures without repeating side effects. |
+| `rch --format toon config get imaginary.invalid_key` | JSON E504 with internal recovery advice | Same CLI encoding as a valid key, actionable input error. |
+
+### Delivery and performance evidence
+
+- On the shipped path, an explicit strict job matched three source digests. In `tests/true_e2e/fixtures/hello_world`, strict remote `cargo test --lib` passed six tests with two intentional ignores (build `30149214692442758`). Selecting the ignored failure returned Cargo exit 101 (`30149214692442759`).
+- Strict `cargo build --bin hello_world` delivered a previously absent executable (`30149214692442760`, SHA-256 `cc818974fba8d3d6dfbfe48314fa9b45b8f1787a35a31e54407186eda879001b`). It ran locally and printed the expected greeting and `2 + 2 = 4`. Attaching by wrapper ID returned the same acknowledged terminal build. This covers ordinary completion. Interrupted recovery remains a separate test.
+- Builds `30149214692442756` and `30149214692442763` hit E330 disk reservations with `started=false`, zero growth and exit 120. Both receipts said `completed`. [The receipt contract](rch/src/hook/remote_result.rs#L122) says that means the command ran. Keep the two refusals in the evidence even though separate attempts succeeded.
+- On the pinned source using strict remote `--base 7d46918ed985faa3f1c3dfac461459a13a16473d --clean-overlay --no-overlay`, 67 selected tests passed. Builds `30149214692442761`, `30149214692442762` and `30149214692442764` covered hook protocol (9), replay library (51), wrapped classification (3) and the Python debt guard (4). The default protocol run skipped two opt-in tests. The guard allows existing debt, including 67 tracked Python files.
+- The [hook latency test](rch-hook/tests/protocol.rs#L420) ran separately twice with `--profile wrapper-release`, 10 warmups and 101 samples per case. Both builds (`30149214692442765`, `30149214692442766`) exited 101. The first binary was 1,404,344 bytes. This was a shared Linux worker. Repeat on a quiet host with the incumbent and an A/A control before attributing a regression.
+
+| Subprocess case | Target p50 / p95 | Run 1 in ms | Run 2 in ms | Result here |
+|---|---|---|---|---|
+| Ordinary | <1 / <5 ms | 2.212 / 5.998 | 2.208 / 6.681 | Failed both |
+| Compilation | <5 / <10 ms | 2.361 / 6.191 | 3.079 / 8.594 | Passed both |
+
+At one observation the dispatcher was degraded with 10 of 12 workers healthy. A healthy worker could still be pressure-blocked. Two ownership doctor sweeps each produced 11 RCH-R703 warnings at the eight-second limit. Recheck with the `f10f2eaa` changes on matched binaries. The cumulative [selection timer](rchd/src/selection.rs#L1082) showed 608 of 26,584 decisions above 10 ms, including 606 above 50 ms. These are decisions across outcomes, including retries. The scrape cannot identify unique affected builds or attribute the delay.
+
+### What closes the gap
+
+Before this review, 2,313 of 2,385 issues were closed. Completing the remaining 39 open, 32 in progress and one blocked would still leave the argv, preview, receipt and delivery failures above. In this table, **new** means no active task had acceptance criteria for that specific gap. **Extend** means prior work covers only part. **Existing** names work that already calls for the missing evidence. Short IDs beginning with a dot belong to `bd-eh0nw`.
+
+| # | Goal and source | Assessment at the tested boundary | Work and decisive check |
+|---|---|---|---|
+| 1 | Preserve command identity, §§5, 8 and README discovery | **Critical, partial.** [Early parsing](rch/src/main.rs#L2355) scans the whole vector before clap. The hook preserves the payload. | **New .1 → .8.** Bound discovery and error parsing to RCH options. Verify a nonce, exact argv, start count, output and exit through direct, hook and shim entry points. |
+| 2 | Predict safe local execution, §§11, 14 and README placement | **Major, partial.** [Admission](rch/src/commands/status.rs#L1657) diverges from [execution](rch/src/hook.rs#L5317) even before a capacity race. | **New .2 → .8.** Share the effective nonmutating decision. Test disabled, forced, strict, tool, job and unavailable cases without acquiring a lease. Retain the distinct hook policy. |
+| 3 | Report actual launch and recovery, §§8–9, 14 | **Critical, partial.** Retry exhaustion in [hook.rs](rch/src/hook.rs#L7043) loses launch evidence. | **New .3 → .8.** Distinguish proven refusal, a real exit 120 and ambiguous postlaunch failure. Verify attach, release and zero duplicate starts. **Existing** `bd-gh140-fresh-results`, `bd-0xuvl`, `bd-rqyhi` cover fresh results, destinations and custody. |
+| 4 | Return a usable Rust artifact and original test exit, §§7–10 | **Working for the Linux fixture.** No large-workspace or timing inference. | Preserve the binary and failing-test controls above in **new .8**. Include a direct compiler and stream-only runner through RCH. A toolchain skip leaves that cell unverified. |
+| 5 | Classify without disrupting local tools, README interception | **Partial.** Hook rewrote Cargo test/run, Go, tsc, Nix build and an eligible pipe. Git status, Cargo clean, nix develop and Bun watch passed through. Only Claude integration was installed here. | **Extend** `bd-ejgqv`, **.8**, **.10**. Test actual installed siblings and alternate frontends. Check PATH and toolchain wrappers separately. A single shim status label cannot establish effective interception. |
+| 6 | Preserve machine delivery and diagnostics, §17 and README output modes | **Major, partial.** [Worker commands](rch/src/commands/workers.rs#L1039) discard some writer results. [Top-level errors](rch/src/main.rs#L2318) lose context. | **New .4, .5 → .9.** Test real process exits, full sinks, partial writes, final flush, decoded CLI errors and mixed surveys. Preserve hook, discovery, Cargo and versioned execution consumers. |
+| 7 | Show worker age and load accurately, §16 and Rich UI plan | **Major, partial.** [Dashboard refresh](rch/src/tui/app.rs#L694) assigns current time to missing observations, labels retained history as today and uses recent rows for other totals. | **New .6 → .9.** Compare two refreshes without contact and more than 20 completions across midnight. Show unknown age and explicit windows. **Existing** `bd-fuf8y` covers unused UI paths. |
+| 8 | Keep selection and interception within budget, §§1, 6, 13 | **Major, missed in observed runs.** Timing and fleet evidence above. | **Existing** `bd-ejgqv`, `bd-3y0hp`, `bd-i4koc`, `bd-yeb9u`, `bd-7ult0`. Split process startup, cold preflight and synchronous disk probes. Use matched histogram deltas and retain tail failures. |
+| 9 | Meet transfer and full-pipeline budgets, §§1, 7, 9 | **Unproven.** The tiny build took 8.803 s end to end. Its 0.27 s Cargo line is an invalid baseline for overhead. | **New .7.** Pair live incumbent, candidate, same-worker and local references with A/A. Time 100 MB first sync <30 s, edit <3 s, debug return <10 s and overhead <15%. Report useful throughput, local responsiveness and losses under a 15-agent storm. |
+| 10 | Bound disk growth and tolerate busy hosts, README reliability | **Critical, partial.** Successful delivery coexists with pressure refusals and open retention defects. | **Existing** `bd-psywj`, `bd-7442e`, `bd-t0gc7`, `bd-zi8zr`, `bd-fwc2h`, `bd-q2po3`. Prove bounded retention without reclaiming live work. Exercise cancellation and a subsequent build on isolated constrained storage. |
+| 11 | Prove exact source and workspace closure, README overlays | **Partial.** Clean pinned tests ran. Prefix ordering, prepared Node trees and trusted archive reuse remain open. | **Existing** `bd-os348`, `bd-u3y6y`, `bd-0m1np`. Compare exact manifests across prefix collisions, overlays and prepared dependencies. Preserve rejection of real drift. |
+| 12 | Select and recover on each advertised platform, §§6, 10, 14 | **Partial.** Linux exercised. Windows disabled here. Darwin and Windows have unresolved supervision, deployment or recovery reports. | **Existing** `bd-wlkkr`, `bd-3bh1b`, `bd-qorrj`, `bd-0grcc`, `bd-646my`, `bd-73pj1`, `bd-jp071`, `bd-quf5o`, `bd-nknnm`. Require native launch, cancellation, delivery and recovery with enforced resource limits. |
+| 13 | Install the supported binaries and trust policy, §§12, 15 and README setup | **Partial.** The source recipe omits the lean hook and uses the aborting profile. [Git pins](Cargo.toml#L175) contradict the registry-only claim. [Installer signature checks](install.sh#L1598) go beyond the checksum-only text. | **Extend** `bd-7ult0` with **.10**. Exercise split profiles, missing sibling, optional and required signature verification and tampering. Align fallback, explicit jobs and source instructions with each tested artifact. **Existing** `bd-ymtg5` owns Rust-only migration. |
+| 14 | Expose operational truth, README monitoring and reliability | **Partial.** Live status, Prometheus and doctor responded. A successful status request can describe a degraded fleet. | **Existing** `bd-7ult0` covers ownership and counters. For remote monitoring claims repeat the documented OTLP collector, authenticated tailnet and encrypted dashboard tests against the same candidate. Those services were outside this live run. |
+
+**Order of work.** Start .1 immediately. Run .2–.3 and .4–.6 independently, then .8 and .9 against the exact integrated binaries. In parallel fix retention and selector stalls before treating .7 as representative of steady load. Recheck packaging and documentation with .10 and `bd-7ult0`. Keep the [RABS acceleration decision](RABS_BRIDGE_PLAN.md) separate. Neither an unmeasured release path nor a passed unit suite clears a fleet target.
+
+This review did not run a whole-workspace build, Clippy, destructive recovery tests, a native cross-platform release gate or a sustained load trial. Local storage was below the 20 GB readiness threshold. Compilation stayed on admitted remote capacity.
+
+---
+
 ## Table of Contents
 
 1. [Executive Summary](#1-executive-summary)
