@@ -1658,6 +1658,41 @@ pub struct RepoConvergenceObservationResponse {
     pub reason: Option<String>,
 }
 
+/// Closure-scoped convergence lookup key sent alongside worker selection requests
+/// (`bd-vvmd.3.3`) so preflight checks consume independent, fresh evidence for the
+/// requested namespace and repository closure rather than unrelated project reports.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SelectionConvergenceScope {
+    /// Worker namespace (e.g. `canonical:/data/projects` or `isolated:/data/tmp/rch`).
+    pub namespace: String,
+    /// Canonical full path of the primary project root (e.g. `/data/projects/alpha/common`).
+    pub closure_key: String,
+    /// Optional order-independent BLAKE3 digest of the required repository closure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closure_version: Option<String>,
+}
+
+impl SelectionConvergenceScope {
+    /// Validate structural bounds and normalize safety invariants.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let ns = self.namespace.trim();
+        if ns.is_empty() || ns.len() > 4096 || ns.chars().any(char::is_control) {
+            return Err("convergence namespace must be a bounded non-empty string");
+        }
+        let key = normalize_convergence_repo_path(&self.closure_key);
+        if key.is_empty() || key.len() > 4096 || key.chars().any(char::is_control) {
+            return Err("convergence closure_key must be a bounded non-empty path");
+        }
+        if let Some(version) = self.closure_version.as_deref() {
+            let trimmed = version.trim();
+            if trimmed.is_empty() || trimmed.len() > 128 || trimmed.chars().any(char::is_control) {
+                return Err("convergence closure_version must be a bounded non-empty token");
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2378,5 +2413,24 @@ mod tests {
         let mut bad = valid;
         bad.observed_at_unix_ms = 0;
         assert!(bad.validate().is_err());
+
+        let scope = SelectionConvergenceScope {
+            namespace: "canonical:/data/projects".to_string(),
+            closure_key: "/data/projects/alpha/common".to_string(),
+            closure_version: Some("0123456789abcdef0123456789abcdef".to_string()),
+        };
+        scope.validate().expect("valid selection convergence scope");
+
+        let mut bad_scope = scope.clone();
+        bad_scope.namespace = "  ".to_string();
+        assert!(bad_scope.validate().is_err());
+
+        let mut bad_scope = scope.clone();
+        bad_scope.closure_key = "".to_string();
+        assert!(bad_scope.validate().is_err());
+
+        let mut bad_scope = scope;
+        bad_scope.closure_version = Some("bad\nversion".to_string());
+        assert!(bad_scope.validate().is_err());
     }
 }

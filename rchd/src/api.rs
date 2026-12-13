@@ -32,8 +32,9 @@ use rch_common::{
     ApiError, BuildHeartbeatRequest, BuildLocation, BuildRecord, BuildStats, BypassRecord,
     BypassRecordStore, CircuitState, CommandPriority, ErrorCode, ReleaseRequest,
     RepoConvergenceObservationRequest, RepoConvergenceObservationResponse, RequiredRuntime,
-    SELECTION_RESPONSE_PROTOCOL_VERSION, SavedTimeStats, SelectedWorker, SelectionReason,
-    SelectionRequest, SelectionResponse, WorkerId, WorkerStatus, default_bypass_record_path,
+    SELECTION_RESPONSE_PROTOCOL_VERSION, SavedTimeStats, SelectedWorker, SelectionConvergenceScope,
+    SelectionReason, SelectionRequest, SelectionResponse, WorkerId, WorkerStatus,
+    default_bypass_record_path,
 };
 use rch_telemetry::protocol::{TelemetrySource, TestRunRecord, TestRunStats, WorkerTelemetry};
 use rch_telemetry::speedscore::SpeedScore;
@@ -141,6 +142,8 @@ enum ApiRequest {
         /// A job's `cores` is only the client's configured default
         /// (`job_mode=1&cores_default=1`); see `fitted_default_job_cores`.
         default_job_cores: bool,
+        /// Optional closure-scoped convergence lookup key (`bd-vvmd.3.3`).
+        convergence_scope: Option<SelectionConvergenceScope>,
     },
     ReleaseWorker(Box<ReleaseRequest>),
     ReleaseBeforeLaunch(Box<ReleaseRequest>),
@@ -911,13 +914,19 @@ async fn handle_connection_with_metrics(
             dry_run,
             resume_queued,
             default_job_cores,
+            convergence_scope,
         }) => {
             metrics::inc_requests("select-worker");
             let response = if dry_run {
                 let request = fit_default_job_cores(&ctx.pool, &request, default_job_cores).await;
-                handle_select_worker_dry_run(&ctx, &request).await
+                handle_select_worker_dry_run_with_convergence(
+                    &ctx,
+                    &request,
+                    convergence_scope.as_ref(),
+                )
+                .await
             } else {
-                handle_select_worker_request(
+                handle_select_worker_request_with_convergence(
                     &ctx,
                     request,
                     default_job_cores,
@@ -925,6 +934,7 @@ async fn handle_connection_with_metrics(
                     queue_wait,
                     local_wrapper_id,
                     resume_queued,
+                    convergence_scope.as_ref(),
                 )
                 .await?
             };
@@ -2517,6 +2527,9 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
     let mut required_tools: Vec<String> = Vec::new();
     let mut source_topology = None;
     let mut isolated_source = None;
+    let mut convergence_namespace = None;
+    let mut convergence_closure_key = None;
+    let mut convergence_closure_version = None;
     let mut dry_run = false;
 
     for param in query.split('&') {
@@ -2641,6 +2654,15 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
             "workers" | "preferred_workers" => {
                 preferred_workers.extend(parse_worker_id_list(value));
             }
+            "convergence_namespace" => {
+                convergence_namespace = Some(percent_unescape_query_value(value));
+            }
+            "convergence_closure_key" => {
+                convergence_closure_key = Some(percent_unescape_query_value(value));
+            }
+            "convergence_closure_version" => {
+                convergence_closure_version = Some(percent_unescape_query_value(value));
+            }
             _ => {} // Ignore unknown parameters
         }
     }
@@ -2694,6 +2716,24 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
         ));
     }
 
+    let convergence_scope = match (convergence_namespace, convergence_closure_key) {
+        (Some(namespace), Some(closure_key)) => {
+            let scope = SelectionConvergenceScope {
+                namespace,
+                closure_key,
+                closure_version: convergence_closure_version.filter(|v| !v.trim().is_empty()),
+            };
+            scope.validate().map_err(anyhow::Error::msg)?;
+            Some(scope)
+        }
+        (None, None) => None,
+        _ => {
+            return Err(anyhow!(
+                "convergence_namespace and convergence_closure_key must be supplied together"
+            ));
+        }
+    };
+
     Ok(ApiRequest::SelectWorker {
         request: SelectionRequest {
             project,
@@ -2720,6 +2760,7 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
         // Only a job's estimate may be a default; a compilation keeps its
         // existing refusal on an undersized pin (rch#35).
         default_job_cores: cores_default && job_mode,
+        convergence_scope,
     })
 }
 
@@ -3218,9 +3259,18 @@ fn cancelled_selection() -> SelectionResponse {
 /// Releasing with the build_id would instead record a phantom successful build.
 /// A dry run selects exactly as a real request does and stops before
 /// reservation.
+#[cfg(test)]
 async fn handle_select_worker_dry_run(
     ctx: &DaemonContext,
     request: &SelectionRequest,
+) -> SelectionResponse {
+    handle_select_worker_dry_run_with_convergence(ctx, request, None).await
+}
+
+async fn handle_select_worker_dry_run_with_convergence(
+    ctx: &DaemonContext,
+    request: &SelectionRequest,
+    convergence_scope: Option<&SelectionConvergenceScope>,
 ) -> SelectionResponse {
     // Same exclusions as a real request: a worker already building this
     // project would not be handed a second build of it.
@@ -3231,7 +3281,12 @@ async fn handle_select_worker_dry_run(
     // decision even when it selects one (GH #125).
     let mut result = ctx
         .worker_selector
-        .preview_with_inventory(&ctx.pool, request, &excluded_worker_ids)
+        .preview_with_inventory_and_convergence(
+            &ctx.pool,
+            request,
+            &excluded_worker_ids,
+            convergence_scope,
+        )
         .await;
     if let Some(diagnostics) = result.diagnostics.as_mut() {
         describe_project_exclusions(diagnostics, &exclusions);
@@ -3300,13 +3355,26 @@ async fn handle_select_worker_with_wrapper(
     .await
 }
 
+#[cfg(test)]
 fn queue_selection_digest(
     request: &SelectionRequest,
     wait: impl Into<QueueWait>,
 ) -> Result<[u8; 32]> {
+    queue_selection_digest_with_convergence(request, wait, None)
+}
+
+fn queue_selection_digest_with_convergence(
+    request: &SelectionRequest,
+    wait: impl Into<QueueWait>,
+    convergence_scope: Option<&SelectionConvergenceScope>,
+) -> Result<[u8; 32]> {
     let mut digest = Sha256::new();
     digest.update(b"rch-queued-selection-v1\0");
     digest.update(serde_json::to_vec(&(request, wait.into()))?);
+    if let Some(scope) = convergence_scope {
+        digest.update(b"\0convergence-scope-v1\0");
+        digest.update(serde_json::to_vec(scope)?);
+    }
     Ok(digest.finalize().into())
 }
 
@@ -3438,6 +3506,7 @@ impl Drop for QueueWaitStamp<'_> {
 /// are at that moment (`fit_default_job_cores`); the queue identity and its
 /// resume digest keep the count the client sent, so a restart that has not yet
 /// measured a worker's capacity cannot orphan a queued job.
+#[cfg(test)]
 async fn handle_select_worker_request(
     ctx: &DaemonContext,
     request: SelectionRequest,
@@ -3446,6 +3515,30 @@ async fn handle_select_worker_request(
     wait: impl Into<QueueWait>,
     local_wrapper_id: Option<String>,
     resume_queued: bool,
+) -> Result<SelectionResponse> {
+    handle_select_worker_request_with_convergence(
+        ctx,
+        request,
+        default_job_cores,
+        wait_for_worker,
+        wait,
+        local_wrapper_id,
+        resume_queued,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_select_worker_request_with_convergence(
+    ctx: &DaemonContext,
+    request: SelectionRequest,
+    default_job_cores: bool,
+    wait_for_worker: bool,
+    wait: impl Into<QueueWait>,
+    local_wrapper_id: Option<String>,
+    resume_queued: bool,
+    convergence_scope: Option<&SelectionConvergenceScope>,
 ) -> Result<SelectionResponse> {
     let mut queue_obs = SelectionQueueObservation::default();
     let (response, reason_override) = handle_select_worker_request_inner(
@@ -3456,6 +3549,7 @@ async fn handle_select_worker_request(
         wait.into(),
         local_wrapper_id,
         resume_queued,
+        convergence_scope,
         Some(&mut queue_obs),
     )
     .await?;
@@ -3476,6 +3570,7 @@ async fn handle_select_worker_request_inner(
     wait: QueueWait,
     local_wrapper_id: Option<String>,
     resume_queued: bool,
+    convergence_scope: Option<&SelectionConvergenceScope>,
     mut queue_obs: Option<&mut SelectionQueueObservation>,
 ) -> Result<(SelectionResponse, Option<&'static str>)> {
     if let Some(obs) = queue_obs.as_deref_mut() {
@@ -3496,7 +3591,7 @@ async fn handle_select_worker_request_inner(
             request
                 .hook_pid
                 .ok_or_else(|| anyhow!("missing queued process"))?,
-            &queue_selection_digest(&request, wait)?,
+            &queue_selection_digest_with_convergence(&request, wait, convergence_scope)?,
         )?;
         drop(admission);
         // One line per reattached waiter, so a restart can be checked for
@@ -3574,6 +3669,7 @@ async fn handle_select_worker_request_inner(
         local_wrapper_id: Option<String>,
         waiter: Option<&QueuedWaiterClaim>,
         queue_candidates: &mut std::collections::HashSet<String>,
+        convergence_scope: Option<&SelectionConvergenceScope>,
     ) -> Result<SelectionResponse> {
         queue_candidates.clear();
         // Selection, its diagnostics and the reservation all see the fitted
@@ -3626,11 +3722,12 @@ async fn handle_select_worker_request_inner(
                 // Use the configured worker selector.
                 let (result, candidates) = ctx
                     .worker_selector
-                    .select_with_queue_candidates(
+                    .select_with_queue_candidates_and_convergence(
                         &ctx.pool,
                         request,
                         &excluded_worker_ids,
                         waiter.is_some(),
+                        convergence_scope,
                     )
                     .await;
                 *queue_candidates = candidates;
@@ -3974,6 +4071,7 @@ async fn handle_select_worker_request_inner(
             local_wrapper_id.clone(),
             None,
             &mut queue_candidates,
+            convergence_scope,
         )
         .await?
     };
@@ -3993,7 +4091,8 @@ async fn handle_select_worker_request_inner(
 
     let effective_queue_timeout_secs =
         queue_wait_secs(request.job_mode, wait, ctx.queue_timeout_secs);
-    let selection_digest = queue_selection_digest(&request, wait)?;
+    let selection_digest =
+        queue_selection_digest_with_convergence(&request, wait, convergence_scope)?;
     recover_restart_admission(ctx).await;
     let admission = ctx.admission_barrier.read().await;
     if admission.is_closed() || ctx.history.ownership_failed() {
@@ -4222,6 +4321,7 @@ async fn handle_select_worker_request_inner(
             local_wrapper_id.clone(),
             Some(&waiter),
             &mut queue_candidates,
+            convergence_scope,
         )
         .await?;
         if response.worker.is_some() {
@@ -7373,6 +7473,7 @@ async fn handle_self_test_load_canary(
         QueueWait::Standard(Some(timeout_secs)),
         Some(request.submission_id.clone()),
         false,
+        None,
         Some(&mut queue_obs),
     )
     .await?;
@@ -7649,10 +7750,18 @@ mod tests {
         ));
         let events = EventBus::new(16);
         let history = Arc::new(BuildHistory::new(100));
-        let mut selector = WorkerSelector::new();
-        selector.set_build_history(history.clone());
         let admission_state = RestartAdmissionState::default();
         let incarnation = admission_state.incarnation().to_owned();
+        let repo_convergence = Arc::new(
+            crate::repo_convergence::RepoConvergenceService::with_reconciliation_and_incarnation(
+                events.clone(),
+                rch_common::remediation_config::ReconciliationConfig::default(),
+                incarnation,
+            ),
+        );
+        let mut selector = WorkerSelector::new();
+        selector.set_build_history(history.clone());
+        selector.set_repo_convergence(repo_convergence.clone());
         DaemonContext {
             pool,
             worker_selector: Arc::new(selector),
@@ -7660,13 +7769,7 @@ mod tests {
             telemetry: Arc::new(TelemetryStore::new(Duration::from_secs(300), None)),
             benchmark_queue: Arc::new(BenchmarkQueue::new(ChronoDuration::minutes(5))),
             benchmark_trigger: make_test_benchmark_trigger(),
-            repo_convergence: Arc::new(
-                crate::repo_convergence::RepoConvergenceService::with_reconciliation_and_incarnation(
-                    events.clone(),
-                    rch_common::remediation_config::ReconciliationConfig::default(),
-                    incarnation,
-                ),
-            ),
+            repo_convergence,
             cancellation: Arc::new(crate::cancellation::CancellationOrchestrator::new(
                 crate::cancellation::CancellationConfig::default(),
                 events.clone(),
@@ -21630,6 +21733,305 @@ mod tests {
                 .await,
             crate::repo_convergence::ConvergenceDriftState::Stale
         );
+    }
+
+    #[tokio::test]
+    async fn test_select_worker_convergence_queue_wait_revalidates_divergence_and_deadlines() {
+        let _guard = test_guard!();
+        let pool = WorkerPool::new();
+        for (name, speed) in [("worker-a", 80.0), ("worker-b", 95.0)] {
+            pool.add_worker(rch_common::WorkerConfig {
+                id: WorkerId::new(name),
+                host: format!("{name}.example.internal"),
+                user: "ubuntu".to_string(),
+                identity_file: "~/.ssh/id_rsa".to_string(),
+                total_slots: 2,
+                priority: 100,
+                tags: vec!["rust".to_string()],
+                ..Default::default()
+            })
+            .await;
+            let w = pool.get(&WorkerId::new(name)).await.unwrap();
+            w.set_speed_score(speed);
+        }
+        let ctx = make_test_context(pool.clone());
+        assert!(
+            ctx.worker_selector.repo_convergence.is_some(),
+            "selector must be wired to repo_convergence"
+        );
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let incarnation = ctx.repo_convergence.daemon_incarnation().to_string();
+        let required = vec![
+            "/data/projects/app".to_string(),
+            "/data/projects/sibling-dep".to_string(),
+        ];
+        let version = rch_common::compute_convergence_closure_version(&required, None);
+
+        // Start two live builds to authenticate convergence reports.
+        let build_a = ctx
+            .history
+            .start_active_build_with_wrapper(
+                "app".to_string(),
+                "worker-a".to_string(),
+                "cargo check".to_string(),
+                std::process::id(),
+                Some("rchw-auth-a".to_string()),
+                1,
+                BuildLocation::Remote,
+            )
+            .id;
+        let build_b = ctx
+            .history
+            .start_active_build_with_wrapper(
+                "app".to_string(),
+                "worker-b".to_string(),
+                "cargo check".to_string(),
+                std::process::id(),
+                Some("rchw-auth-b".to_string()),
+                1,
+                BuildLocation::Remote,
+            )
+            .id;
+
+        // worker-a Ready for /data/projects/app; worker-b Failed (budgets exhausted) for /data/projects/app.
+        let obs_a = RepoConvergenceObservationRequest {
+            schema_version: rch_common::REPO_CONVERGENCE_OBSERVATION_SCHEMA_VERSION,
+            worker_id: "worker-a".to_string(),
+            build_id: build_a,
+            local_wrapper_id: "rchw-auth-a".to_string(),
+            daemon_incarnation: Some(incarnation.clone()),
+            namespace: "canonical:/data/projects".to_string(),
+            closure_key: "/data/projects/app".to_string(),
+            closure_version: version.clone(),
+            required_repos: required.clone(),
+            observed_repos: required.clone(),
+            missing_repos: vec![],
+            synced_count: 2,
+            failed_count: 0,
+            skipped_count: 0,
+            duration_ms: 10,
+            failure: None,
+            observed_at_unix_ms: now_ms,
+            report_seq: 1,
+        };
+        assert!(
+            handle_repo_convergence_observe(&ctx, obs_a.clone())
+                .await
+                .accepted
+        );
+
+        for seq in 1..=3u64 {
+            let obs_b = RepoConvergenceObservationRequest {
+                worker_id: "worker-b".to_string(),
+                build_id: build_b,
+                local_wrapper_id: "rchw-auth-b".to_string(),
+                observed_repos: vec!["/data/projects/app".to_string()],
+                missing_repos: vec!["/data/projects/sibling-dep".to_string()],
+                synced_count: 1,
+                failed_count: 1,
+                failure: Some("sibling sync failed".to_string()),
+                report_seq: seq,
+                ..obs_a.clone()
+            };
+            assert!(handle_repo_convergence_observe(&ctx, obs_b).await.accepted);
+        }
+
+        // Complete the seeding builds so project exclusions don't mask slot/convergence checks.
+        let _ = ctx
+            .history
+            .finish_active_build(build_a, 0, Some(10), None, None);
+        let _ = ctx
+            .history
+            .finish_active_build(build_b, 1, Some(10), None, None);
+
+        // 1. Socket-parsed closure-scoped request picks Ready worker-a over Failed worker-b.
+        let query = format!(
+            "GET /select-worker?project=app&cores=1&runtime=none&dry_run=1&convergence_namespace=canonical%3A%2Fdata%2Fprojects&convergence_closure_key=%2Fdata%2Fprojects%2Fapp&convergence_closure_version={version}\n"
+        );
+        let ApiRequest::SelectWorker {
+            request,
+            convergence_scope,
+            ..
+        } = parse_request(&query).expect("parse closure-scoped select-worker")
+        else {
+            panic!("expected SelectWorker");
+        };
+        let scope = convergence_scope.expect("scope must be parsed");
+        assert_eq!(scope.namespace, "canonical:/data/projects");
+        assert_eq!(scope.closure_key, "/data/projects/app");
+        assert_eq!(scope.closure_version.as_deref(), Some(version.as_str()));
+
+        let preview =
+            handle_select_worker_dry_run_with_convergence(&ctx, &request, Some(&scope)).await;
+        assert_eq!(
+            preview.worker.as_ref().map(|w| w.id.as_str()),
+            Some("worker-a"),
+            "must route around Failed worker-b to Ready worker-a"
+        );
+
+        // 2. Digest binds to convergence_scope while None preserves legacy digest.
+        let digest_none = queue_selection_digest(&request, Some(10)).unwrap();
+        let digest_scoped =
+            queue_selection_digest_with_convergence(&request, Some(10), Some(&scope)).unwrap();
+        assert_ne!(digest_none, digest_scoped);
+
+        // 3. Queue-wait revalidation: saturate worker-a (2/2 slots), enqueue waiter for app,
+        // then drive worker-a to Failed mid-wait -> waiter revalidates and exits immediately
+        // with AllWorkersFailedConvergence and zero leaked waiters or slots.
+        let worker_a = pool.get(&WorkerId::new("worker-a")).await.unwrap();
+        assert!(worker_a.reserve_slots(2).await);
+
+        let ctx_bg = ctx.clone();
+        let scope_bg = scope.clone();
+        let req_bg = request.clone();
+        let waiter_task = tokio::spawn(async move {
+            handle_select_worker_request_with_convergence(
+                &ctx_bg,
+                req_bg,
+                false,
+                true,
+                QueueWait::Standard(Some(10)),
+                Some("rchw-queued-reval".to_string()),
+                false,
+                Some(&scope_bg),
+            )
+            .await
+        });
+
+        // Wait until the waiter is queued, then fail worker-a for this closure.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while ctx.history.queue_depth() == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("waiter should enter queue while worker-a is full");
+
+        let build_a2 = ctx
+            .history
+            .start_active_build_with_wrapper(
+                "other".to_string(),
+                "worker-a".to_string(),
+                "cargo check".to_string(),
+                std::process::id(),
+                Some("rchw-auth-a2".to_string()),
+                0,
+                BuildLocation::Remote,
+            )
+            .id;
+        for seq in 1..=3u64 {
+            let obs_fail = RepoConvergenceObservationRequest {
+                worker_id: "worker-a".to_string(),
+                build_id: build_a2,
+                local_wrapper_id: "rchw-auth-a2".to_string(),
+                observed_repos: vec!["/data/projects/app".to_string()],
+                missing_repos: vec!["/data/projects/sibling-dep".to_string()],
+                synced_count: 1,
+                failed_count: 1,
+                failure: Some("checkout corrupted mid-wait".to_string()),
+                observed_at_unix_ms: now_ms + 5_000,
+                report_seq: seq,
+                ..obs_a.clone()
+            };
+            assert!(
+                handle_repo_convergence_observe(&ctx, obs_fail)
+                    .await
+                    .accepted
+            );
+        }
+        let _ = ctx
+            .history
+            .finish_active_build(build_a2, 1, Some(5), None, None);
+
+        let reval_resp = tokio::time::timeout(Duration::from_secs(5), waiter_task)
+            .await
+            .expect("waiter must exit promptly after worker-a diverges to Failed")
+            .expect("join waiter task")
+            .expect("select handler ok");
+        assert!(reval_resp.worker.is_none());
+        assert_eq!(
+            reval_resp.reason,
+            SelectionReason::AllWorkersFailedConvergence
+        );
+        assert_eq!(ctx.history.queue_depth(), 0, "no leaked queued waiter");
+
+        // 4. Queue deadline expiration with zero leaked reservations or waiters:
+        // recover worker-a to Ready while keeping its slots saturated, wait with 1s timeout.
+        let build_a3 = ctx
+            .history
+            .start_active_build_with_wrapper(
+                "other".to_string(),
+                "worker-a".to_string(),
+                "cargo check".to_string(),
+                std::process::id(),
+                Some("rchw-auth-a3".to_string()),
+                0,
+                BuildLocation::Remote,
+            )
+            .id;
+        let obs_recover = RepoConvergenceObservationRequest {
+            worker_id: "worker-a".to_string(),
+            build_id: build_a3,
+            local_wrapper_id: "rchw-auth-a3".to_string(),
+            observed_at_unix_ms: now_ms + 10_000,
+            report_seq: 1,
+            ..obs_a
+        };
+        assert!(
+            handle_repo_convergence_observe(&ctx, obs_recover)
+                .await
+                .accepted
+        );
+        let _ = ctx
+            .history
+            .finish_active_build(build_a3, 0, Some(5), None, None);
+
+        let deadline_resp = handle_select_worker_request_with_convergence(
+            &ctx,
+            request.clone(),
+            false,
+            true,
+            QueueWait::Standard(Some(1)),
+            Some("rchw-queued-deadline".to_string()),
+            false,
+            Some(&scope),
+        )
+        .await
+        .expect("deadline request ok");
+        assert!(deadline_resp.worker.is_none());
+        assert_eq!(
+            deadline_resp.reason,
+            SelectionReason::SelectionError("queue_timeout".to_string())
+        );
+        assert_eq!(
+            ctx.history.queue_depth(),
+            0,
+            "no leaked queued waiter after deadline"
+        );
+
+        // Release our synthetic slot hold and verify slots return cleanly to 2.
+        worker_a.release_slots(2).await;
+        assert_eq!(worker_a.available_slots().await, 2);
+
+        // 5. Partial convergence params rejected cleanly; legacy request omitting both works.
+        assert!(
+            parse_request(
+                "GET /select-worker?project=app&convergence_namespace=canonical:/data/projects\n"
+            )
+            .is_err()
+        );
+        let legacy = parse_request("GET /select-worker?project=app&cores=1\n").unwrap();
+        assert!(matches!(
+            legacy,
+            ApiRequest::SelectWorker {
+                convergence_scope: None,
+                ..
+            }
+        ));
     }
 
     // ------------------------------------------------------------------

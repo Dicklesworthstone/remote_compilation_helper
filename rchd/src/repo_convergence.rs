@@ -21,7 +21,7 @@
 use rch_common::WorkerId;
 use rch_common::remediation_config::ReconciliationConfig;
 use rch_common::repo_updater_contract::{
-    RepoConvergenceObservationRequest, normalize_convergence_repo_path,
+    RepoConvergenceObservationRequest, SelectionConvergenceScope, normalize_convergence_repo_path,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -258,10 +258,21 @@ pub struct ClosureObservation {
     pub required_repos: BTreeSet<String>,
     pub observed_repos: BTreeSet<String>,
     pub missing_repos: BTreeSet<String>,
+    pub failure: Option<String>,
     pub build_id: u64,
     pub report_seq: u64,
     pub observed_at_unix_ms: i64,
     pub observed_at: Instant,
+}
+
+/// Fast read-only convergence evidence evaluated during worker selection
+/// (`bd-vvmd.3.3`) without issuing any remote calls or taking write locks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectionConvergenceEvidence {
+    pub state: ConvergenceDriftState,
+    pub closure_scoped: bool,
+    pub missing_repos: Vec<String>,
+    pub reason_code: &'static str,
 }
 
 impl ClosureObservation {
@@ -422,6 +433,150 @@ impl RepoConvergenceService {
     }
 
     // ── State Queries ──────────────────────────────────────────────────
+
+    /// Evaluate convergence readiness for worker selection (`bd-vvmd.3.3`) using
+    /// pure in-memory read locks (zero remote I/O, zero write-lock contention).
+    ///
+    /// When `scope` is provided, only fresh evidence for that exact
+    /// `(namespace, closure_key)` (and `closure_version`, when specified) affects
+    /// the verdict: cold starts, expired reports, and adverse reports from
+    /// unrelated projects or namespaces return `Stale` (fail-open, allowing
+    /// on-demand first-use synchronization).
+    pub async fn evaluate_for_selection(
+        &self,
+        worker_id: &WorkerId,
+        scope: Option<&SelectionConvergenceScope>,
+    ) -> SelectionConvergenceEvidence {
+        let staleness_threshold = Duration::from_secs(self.reconciliation.staleness_threshold_secs);
+        let now_inst = Instant::now();
+
+        // Maintain strict global lock order: `state` -> `observations`.
+        let state_guard = self.state.read().await;
+        let obs_guard = self.observations.read().await;
+        let worker_state = state_guard.get(worker_id.as_str());
+
+        if let Some(scope) = scope {
+            if worker_state.is_some_and(|ws| ws.current_state == ConvergenceDriftState::Converging)
+            {
+                return SelectionConvergenceEvidence {
+                    state: ConvergenceDriftState::Converging,
+                    closure_scoped: true,
+                    missing_repos: Vec::new(),
+                    reason_code: "worker_converging",
+                };
+            }
+
+            let key = ClosureObservationKey {
+                namespace: scope.namespace.trim().to_string(),
+                closure_key: normalize_convergence_repo_path(&scope.closure_key),
+            };
+            let Some(obs) = obs_guard
+                .get(worker_id.as_str())
+                .and_then(|map| map.get(&key))
+            else {
+                return SelectionConvergenceEvidence {
+                    state: ConvergenceDriftState::Stale,
+                    closure_scoped: true,
+                    missing_repos: Vec::new(),
+                    reason_code: "closure_unobserved_allow_first_use",
+                };
+            };
+
+            if now_inst.saturating_duration_since(obs.observed_at) > staleness_threshold {
+                return SelectionConvergenceEvidence {
+                    state: ConvergenceDriftState::Stale,
+                    closure_scoped: true,
+                    missing_repos: Vec::new(),
+                    reason_code: "closure_observation_expired",
+                };
+            }
+
+            if let Some(requested_version) = scope
+                .closure_version
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                && obs.closure_version != requested_version
+            {
+                return SelectionConvergenceEvidence {
+                    state: ConvergenceDriftState::Stale,
+                    closure_scoped: true,
+                    missing_repos: Vec::new(),
+                    reason_code: "closure_version_changed",
+                };
+            }
+
+            if obs.missing_repos.is_empty() && obs.failure.is_none() {
+                return SelectionConvergenceEvidence {
+                    state: ConvergenceDriftState::Ready,
+                    closure_scoped: true,
+                    missing_repos: Vec::new(),
+                    reason_code: "closure_ready",
+                };
+            }
+
+            let missing_repos: Vec<String> = obs.missing_repos.iter().cloned().collect();
+            let budget_exhausted = worker_state.is_some_and(|ws| {
+                ws.current_state == ConvergenceDriftState::Failed
+                    && (ws.attempt_budget_remaining == 0 || ws.time_budget_remaining_ms == 0)
+            });
+            if budget_exhausted && obs.failure.is_some() {
+                return SelectionConvergenceEvidence {
+                    state: ConvergenceDriftState::Failed,
+                    closure_scoped: true,
+                    missing_repos,
+                    reason_code: "closure_failed_budget_exhausted",
+                };
+            }
+
+            return SelectionConvergenceEvidence {
+                state: ConvergenceDriftState::Drifting,
+                closure_scoped: true,
+                missing_repos,
+                reason_code: "closure_missing_repos",
+            };
+        }
+
+        // Legacy/unscoped path: preserve aggregate worker convergence state while
+        // still honoring lazy expiry of closure observations.
+        let Some(ws) = worker_state else {
+            return SelectionConvergenceEvidence {
+                state: ConvergenceDriftState::Stale,
+                closure_scoped: false,
+                missing_repos: Vec::new(),
+                reason_code: "worker_unobserved",
+            };
+        };
+
+        if ws.current_state != ConvergenceDriftState::Converging
+            && let Some(map) = obs_guard.get(worker_id.as_str())
+            && !map.is_empty()
+            && map.values().all(|obs| {
+                now_inst.saturating_duration_since(obs.observed_at) > staleness_threshold
+            })
+        {
+            return SelectionConvergenceEvidence {
+                state: ConvergenceDriftState::Stale,
+                closure_scoped: false,
+                missing_repos: Vec::new(),
+                reason_code: "worker_observations_expired",
+            };
+        }
+
+        let reason_code = match ws.current_state {
+            ConvergenceDriftState::Ready => "worker_ready",
+            ConvergenceDriftState::Drifting => "worker_drifting",
+            ConvergenceDriftState::Converging => "worker_converging",
+            ConvergenceDriftState::Failed => "worker_failed",
+            ConvergenceDriftState::Stale => "worker_stale",
+        };
+        SelectionConvergenceEvidence {
+            state: ws.current_state,
+            closure_scoped: false,
+            missing_repos: ws.missing_repos.clone(),
+            reason_code,
+        }
+    }
 
     /// Get the current drift state for a worker (lazily expiring stale closure
     /// observations without spawning a background timer).
@@ -824,6 +979,7 @@ impl RepoConvergenceService {
             required_repos: required_set,
             observed_repos: observed_set,
             missing_repos: missing_set,
+            failure: obs.failure.clone(),
             build_id: obs.build_id,
             report_seq: obs.report_seq,
             observed_at_unix_ms: obs.observed_at_unix_ms,

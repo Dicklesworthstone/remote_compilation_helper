@@ -606,6 +606,9 @@ pub struct WorkerSelector {
     default_source_topology: rch_common::SourceTopology,
     /// Optional repo convergence service for pre-build freshness checks (bd-vvmd.3.3).
     pub repo_convergence: Option<Arc<crate::repo_convergence::RepoConvergenceService>>,
+    /// Per-round closure scope for closure-specific repo convergence checks
+    /// (`bd-vvmd.3.3`). Populated only on cloned per-request rounds.
+    convergence_scope: Option<rch_common::SelectionConvergenceScope>,
     /// Optional unified reliability aggregator for multi-signal health (bd-vvmd.5.5).
     pub reliability: Option<Arc<crate::reliability::ReliabilityAggregator>>,
     /// Optional shared SSH connection pool. When `Some`, the toolchain preflight
@@ -671,6 +674,7 @@ impl WorkerSelector {
             build_history: None,
             default_source_topology: rch_common::SourceTopology::from_policy(&Default::default()),
             repo_convergence: None,
+            convergence_scope: None,
             reliability: None,
             ssh_pool: None,
             preview: false,
@@ -691,6 +695,7 @@ impl WorkerSelector {
             build_history: None,
             default_source_topology: rch_common::SourceTopology::from_policy(&Default::default()),
             repo_convergence: None,
+            convergence_scope: None,
             reliability: None,
             ssh_pool: None,
             preview: false,
@@ -994,12 +999,32 @@ impl WorkerSelector {
         excluded_worker_ids: &'a HashSet<String>,
         existing_waiter: bool,
     ) -> impl std::future::Future<Output = (SelectionResult, HashSet<String>)> + Send + 'a {
+        self.select_with_queue_candidates_and_convergence(
+            pool,
+            request,
+            excluded_worker_ids,
+            existing_waiter,
+            None,
+        )
+    }
+
+    /// Closure-scoped worker selection returning fully checked wait candidates
+    /// alongside selection (`bd-vvmd.3.3`).
+    pub(crate) fn select_with_queue_candidates_and_convergence<'a>(
+        &'a self,
+        pool: &'a WorkerPool,
+        request: &'a SelectionRequest,
+        excluded_worker_ids: &'a HashSet<String>,
+        existing_waiter: bool,
+        convergence_scope: Option<&'a rch_common::SelectionConvergenceScope>,
+    ) -> impl std::future::Future<Output = (SelectionResult, HashSet<String>)> + Send + 'a {
         async fn select_round(
             selector: &WorkerSelector,
             pool: &WorkerPool,
             request: &SelectionRequest,
             excluded_worker_ids: &HashSet<String>,
             existing_waiter: bool,
+            convergence_scope: Option<&rch_common::SelectionConvergenceScope>,
         ) -> (SelectionResult, HashSet<String>) {
             // Scoring, diagnostics, and audit must see this request's verdicts.
             // A shared cache lets concurrent requests erase one another's disk
@@ -1007,6 +1032,7 @@ impl WorkerSelector {
             let mut round = selector.clone();
             round.queued_disk_wait = existing_waiter;
             round.queue_candidates = Arc::default();
+            round.convergence_scope = convergence_scope.cloned();
             round.admission_gate = selector
                 .admission_gate
                 .as_ref()
@@ -1022,7 +1048,34 @@ impl WorkerSelector {
             (result, candidates)
         }
 
-        select_round(self, pool, request, excluded_worker_ids, existing_waiter)
+        select_round(
+            self,
+            pool,
+            request,
+            excluded_worker_ids,
+            existing_waiter,
+            convergence_scope,
+        )
+    }
+
+    /// Convenience entry point for closure-scoped selection (`bd-vvmd.3.3`).
+    #[cfg(test)]
+    pub(crate) async fn select_with_convergence(
+        &self,
+        pool: &WorkerPool,
+        request: &SelectionRequest,
+        convergence_scope: Option<&rch_common::SelectionConvergenceScope>,
+    ) -> SelectionResult {
+        let excluded = HashSet::new();
+        self.select_with_queue_candidates_and_convergence(
+            pool,
+            request,
+            &excluded,
+            false,
+            convergence_scope,
+        )
+        .await
+        .0
     }
 
     /// The worker [`Self::select_with_exclusions`] would choose, without
@@ -1048,7 +1101,19 @@ impl WorkerSelector {
         request: &SelectionRequest,
         excluded_worker_ids: &HashSet<String>,
     ) -> SelectionResult {
-        let round = self.preview_round();
+        self.preview_with_inventory_and_convergence(pool, request, excluded_worker_ids, None)
+            .await
+    }
+
+    /// Closure-scoped preview returning full per-worker inventory (`bd-vvmd.3.3`).
+    pub async fn preview_with_inventory_and_convergence(
+        &self,
+        pool: &WorkerPool,
+        request: &SelectionRequest,
+        excluded_worker_ids: &HashSet<String>,
+        convergence_scope: Option<&rch_common::SelectionConvergenceScope>,
+    ) -> SelectionResult {
+        let round = self.preview_round_with_convergence(convergence_scope);
         let mut result = round
             .select_in_round(pool, request, excluded_worker_ids)
             .await;
@@ -1063,9 +1128,17 @@ impl WorkerSelector {
     }
 
     fn preview_round(&self) -> Self {
+        self.preview_round_with_convergence(None)
+    }
+
+    fn preview_round_with_convergence(
+        &self,
+        convergence_scope: Option<&rch_common::SelectionConvergenceScope>,
+    ) -> Self {
         let mut round = self.clone();
         round.preview = true;
         round.queue_candidates = Arc::default();
+        round.convergence_scope = convergence_scope.cloned();
         round.admission_gate = self
             .admission_gate
             .as_ref()
@@ -1329,22 +1402,29 @@ impl WorkerSelector {
                 )
                 .await;
 
+                let selection_duration = select_start.elapsed();
                 if circuit_state == CircuitState::HalfOpen {
                     debug!(
-                        "Worker {} selected (half-open probe), strategy={:?}",
-                        worker_id, self.config.strategy
+                        worker = %worker_id,
+                        strategy = ?self.config.strategy,
+                        selection_duration_us = selection_duration.as_micros() as u64,
+                        closure_scoped = self.convergence_scope.is_some(),
+                        "Worker selected (half-open probe)"
                     );
                 } else {
                     debug!(
-                        "Worker {} selected, strategy={:?}",
-                        worker_id, self.config.strategy
+                        worker = %worker_id,
+                        strategy = ?self.config.strategy,
+                        selection_duration_us = selection_duration.as_micros() as u64,
+                        closure_scoped = self.convergence_scope.is_some(),
+                        "Worker selected"
                     );
                 }
 
                 // Record the selection for fairness tracking
                 let mut history = self.selection_history.write().await;
                 history.record_selection(&worker_id);
-                record_selection_metrics(&SelectionReason::Success, select_start.elapsed());
+                record_selection_metrics(&SelectionReason::Success, selection_duration);
 
                 return SelectionResult {
                     worker: Some(worker),
@@ -1578,15 +1658,20 @@ impl WorkerSelector {
             return None;
         }
         if let Some(convergence) = &self.repo_convergence {
-            let state = convergence.get_drift_state(&worker_id).await;
+            let evidence = convergence
+                .evaluate_for_selection(&worker_id, self.convergence_scope.as_ref())
+                .await;
             if matches!(
-                state,
+                evidence.state,
                 crate::repo_convergence::ConvergenceDriftState::Converging
                     | crate::repo_convergence::ConvergenceDriftState::Failed
             ) {
                 debug!(
-                    "Affinity fallback worker {} skipped: repo convergence is {}",
-                    fallback_id, state
+                    worker = %fallback_id,
+                    state = %evidence.state,
+                    reason_code = evidence.reason_code,
+                    missing_repos = ?evidence.missing_repos,
+                    "Affinity fallback worker skipped due to repo convergence"
                 );
                 return None;
             }
@@ -1770,7 +1855,10 @@ impl WorkerSelector {
             // Query convergence state for audit trail (bd-vvmd.3.3)
             let convergence_state = if let Some(ref convergence_svc) = self.repo_convergence {
                 let wid = rch_common::WorkerId::new(worker_id.as_str());
-                Some(convergence_svc.get_drift_state(&wid).await.to_string())
+                let evidence = convergence_svc
+                    .evaluate_for_selection(&wid, self.convergence_scope.as_ref())
+                    .await;
+                Some(evidence.state.to_string())
             } else {
                 None
             };
@@ -2165,11 +2253,25 @@ impl WorkerSelector {
             } else {
                 let mut hard_decision = None;
                 if let Some(ref convergence_svc) = self.repo_convergence {
-                    let drift_state = convergence_svc.get_drift_state(&worker_id).await;
-                    match drift_state {
+                    let evidence = convergence_svc
+                        .evaluate_for_selection(&worker_id, self.convergence_scope.as_ref())
+                        .await;
+                    match evidence.state {
                         crate::repo_convergence::ConvergenceDriftState::Ready => {}
                         crate::repo_convergence::ConvergenceDriftState::Drifting => {
                             push_reason_code(&mut reason_codes, "convergence.drifting");
+                            if evidence.closure_scoped {
+                                let detail = if evidence.missing_repos.is_empty() {
+                                    format!("repo convergence drifting ({})", evidence.reason_code)
+                                } else {
+                                    format!(
+                                        "repo convergence drifting ({}; missing: {})",
+                                        evidence.reason_code,
+                                        evidence.missing_repos.join(", ")
+                                    )
+                                };
+                                soft_reason = Some(detail);
+                            }
                         }
                         crate::repo_convergence::ConvergenceDriftState::Stale => {
                             push_reason_code(&mut reason_codes, "convergence.stale");
@@ -2183,10 +2285,16 @@ impl WorkerSelector {
                         }
                         crate::repo_convergence::ConvergenceDriftState::Failed => {
                             push_reason_code(&mut reason_codes, "convergence.failed");
-                            hard_decision = Some((
-                                WorkerSelectionDiagnosticDecision::Deny,
-                                "repo convergence failed".to_string(),
-                            ));
+                            let detail = if evidence.missing_repos.is_empty() {
+                                format!("repo convergence failed ({})", evidence.reason_code)
+                            } else {
+                                format!(
+                                    "repo convergence failed ({}; missing: {})",
+                                    evidence.reason_code,
+                                    evidence.missing_repos.join(", ")
+                                )
+                            };
+                            hard_decision = Some((WorkerSelectionDiagnosticDecision::Deny, detail));
                         }
                     }
                 }
@@ -2864,16 +2972,23 @@ impl WorkerSelector {
 
             // Filter by repo convergence state (bd-vvmd.3.3)
             //
-            // When a convergence service is wired, check whether the candidate
-            // worker has the required repos present and fresh.  Workers with
-            // Failed or Stale convergence are soft-excluded (still available for
-            // fail-open fallback).  Workers actively Converging are soft-excluded
-            // to avoid racing with an in-progress sync.  Drifting workers are
-            // allowed with a debug warning since partial freshness may suffice.
+            // Pure in-memory evaluation (zero remote calls, zero write locks):
+            // - Ready: all required repos for the requested closure are fresh.
+            // - Stale: unobserved / cold start / expired / unrelated-closure-only
+            //   report — fail-open allows first-use on-demand synchronization.
+            // - Drifting: when closure-scoped fresh evidence shows missing or
+            //   failed repos for THIS closure, soft-exclude (`passes_preflight = false`)
+            //   so selection routes around it whenever a Ready/Stale worker is
+            //   available, while preserving bounded fail-open and explicit pin
+            //   fallback when no cleaner candidate exists.
+            // - Converging / Failed (budgets exhausted): hard exclude.
             if let Some(ref convergence_svc) = self.repo_convergence {
                 let convergence_start = Instant::now();
                 let wid = rch_common::WorkerId::new(worker_id.as_str());
-                let drift_state = convergence_svc.get_drift_state(&wid).await;
+                let evidence = convergence_svc
+                    .evaluate_for_selection(&wid, self.convergence_scope.as_ref())
+                    .await;
+                let drift_state = evidence.state;
                 let convergence_outcome = match drift_state {
                     crate::repo_convergence::ConvergenceDriftState::Ready => "ready",
                     crate::repo_convergence::ConvergenceDriftState::Drifting => "drifting",
@@ -2888,20 +3003,37 @@ impl WorkerSelector {
                 );
                 match drift_state {
                     crate::repo_convergence::ConvergenceDriftState::Ready => {
-                        // All repos present and fresh — passes check.
+                        debug!(
+                            worker = %worker_id,
+                            reason_code = evidence.reason_code,
+                            closure_scoped = evidence.closure_scoped,
+                            "Worker repo convergence ready"
+                        );
                     }
                     crate::repo_convergence::ConvergenceDriftState::Drifting => {
-                        // Some repos stale but may still work; allow with warning.
-                        debug!(
-                            "Worker {} convergence drifting: some repos may be stale",
-                            worker_id
-                        );
+                        if evidence.closure_scoped {
+                            debug!(
+                                worker = %worker_id,
+                                reason_code = evidence.reason_code,
+                                missing_repos = ?evidence.missing_repos,
+                                "Worker soft-deprioritized: requested closure has drifting/missing repos"
+                            );
+                            passes_preflight = false;
+                        } else {
+                            debug!(
+                                worker = %worker_id,
+                                reason_code = evidence.reason_code,
+                                missing_repos = ?evidence.missing_repos,
+                                "Worker convergence drifting: some repos may be stale"
+                            );
+                        }
                     }
                     crate::repo_convergence::ConvergenceDriftState::Converging => {
                         // Active sync in progress — hard exclude to avoid racing.
                         debug!(
-                            "Worker {} excluded: repo convergence sync in progress",
-                            worker_id
+                            worker = %worker_id,
+                            reason_code = evidence.reason_code,
+                            "Worker excluded: repo convergence sync in progress"
                         );
                         passes_preflight = false;
                         hard_preflight_block = true;
@@ -2910,8 +3042,10 @@ impl WorkerSelector {
                     crate::repo_convergence::ConvergenceDriftState::Failed => {
                         // Convergence failed after exhausting budgets — hard exclude.
                         debug!(
-                            "Worker {} excluded: repo convergence failed (budgets exhausted)",
-                            worker_id
+                            worker = %worker_id,
+                            reason_code = evidence.reason_code,
+                            missing_repos = ?evidence.missing_repos,
+                            "Worker excluded: repo convergence failed (budgets exhausted)"
                         );
                         metrics::inc_reliability_error(
                             "preflight_convergence",
@@ -2922,12 +3056,13 @@ impl WorkerSelector {
                         filtered_by_convergence += 1;
                     }
                     crate::repo_convergence::ConvergenceDriftState::Stale => {
-                        // No recent convergence data — fail-open: allow with warning.
-                        // Stale state means we don't know, so we let it through
-                        // to honor the fail-open philosophy.
+                        // No recent convergence data for this closure — fail-open
+                        // allows first-use synchronization without false blocks.
                         debug!(
-                            "Worker {} convergence stale: no recent status check, fail-open allows",
-                            worker_id
+                            worker = %worker_id,
+                            reason_code = evidence.reason_code,
+                            closure_scoped = evidence.closure_scoped,
+                            "Worker convergence stale/unobserved: fail-open allows first-use sync"
                         );
                     }
                 }
@@ -16057,6 +16192,480 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
             assert!(
                 result.worker.is_some(),
                 "All-stale scenario should still select a worker (fail-open)"
+            );
+        }
+
+        // ── bd-vvmd.3.3: Closure-scoped convergence selection tests ────────
+
+        #[allow(clippy::too_many_arguments)]
+        fn make_closure_obs(
+            worker_id: &str,
+            build_id: u64,
+            namespace: &str,
+            closure_key: &str,
+            required: &[&str],
+            observed: &[&str],
+            missing: &[&str],
+            failure: Option<&str>,
+            incarnation: &str,
+        ) -> rch_common::RepoConvergenceObservationRequest {
+            let required_repos: Vec<String> = required.iter().map(|s| (*s).to_string()).collect();
+            let observed_repos: Vec<String> = observed.iter().map(|s| (*s).to_string()).collect();
+            let missing_repos: Vec<String> = missing.iter().map(|s| (*s).to_string()).collect();
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64;
+            rch_common::RepoConvergenceObservationRequest {
+                schema_version: rch_common::REPO_CONVERGENCE_OBSERVATION_SCHEMA_VERSION,
+                worker_id: worker_id.to_string(),
+                build_id,
+                local_wrapper_id: format!("rchw-sel-{build_id}"),
+                daemon_incarnation: Some(incarnation.to_string()),
+                namespace: namespace.to_string(),
+                closure_key: closure_key.to_string(),
+                closure_version: rch_common::compute_convergence_closure_version(
+                    &required_repos,
+                    None,
+                ),
+                required_repos,
+                observed_repos,
+                missing_repos: missing_repos.clone(),
+                synced_count: observed.len() as u32,
+                failed_count: missing_repos.len() as u32,
+                skipped_count: 0,
+                duration_ms: 15,
+                failure: failure.map(str::to_string),
+                observed_at_unix_ms: now_ms,
+                report_seq: 1,
+            }
+        }
+
+        #[tokio::test]
+        async fn test_convergence_cold_start_and_stale_unrelated_reports_never_block() {
+            let pool = WorkerPool::new();
+            pool.add_worker(make_worker("w1", 8, 85.0).config.read().await.clone())
+                .await;
+
+            let convergence = make_convergence_svc();
+            let inc = convergence.daemon_incarnation().to_string();
+
+            let mut selector = budgeted_fixture_selector(&pool, WorkerSelector::new()).await;
+            selector.set_repo_convergence(convergence.clone());
+
+            let app_repos = vec![
+                "/data/projects/my-app".to_string(),
+                "/data/projects/my-dep".to_string(),
+            ];
+            let app_v1 = rch_common::compute_convergence_closure_version(&app_repos, None);
+            let app_scope_v1 = rch_common::SelectionConvergenceScope {
+                namespace: "canonical:/data/projects".to_string(),
+                closure_key: "/data/projects/my-app".to_string(),
+                closure_version: Some(app_v1.clone()),
+            };
+            let request = make_selection_request("my-app");
+
+            // 1. Cold start (zero observations) -> Stale, admitted for first-use sync.
+            let cold = selector
+                .select_with_convergence(&pool, &request, Some(&app_scope_v1))
+                .await;
+            assert!(
+                cold.worker.is_some(),
+                "cold start must allow first-use sync"
+            );
+
+            // 2. Drive w1 to Failed on an UNRELATED closure (/data/projects/other-app).
+            for attempt in 1..=3u64 {
+                let obs = make_closure_obs(
+                    "w1",
+                    attempt,
+                    "canonical:/data/projects",
+                    "/data/projects/other-app",
+                    &["/data/projects/other-app", "/data/projects/other-dep"],
+                    &["/data/projects/other-app"],
+                    &["/data/projects/other-dep"],
+                    Some("auth_failed"),
+                    &inc,
+                );
+                assert!(
+                    convergence
+                        .record_build_observation(&obs)
+                        .await
+                        .unwrap()
+                        .accepted
+                );
+            }
+            assert_eq!(
+                convergence.get_drift_state(&WorkerId::new("w1")).await,
+                crate::repo_convergence::ConvergenceDriftState::Failed
+            );
+
+            // Unrelated Failed report must NOT block /data/projects/my-app!
+            let unrelated_ev = convergence
+                .evaluate_for_selection(&WorkerId::new("w1"), Some(&app_scope_v1))
+                .await;
+            assert_eq!(
+                unrelated_ev.state,
+                crate::repo_convergence::ConvergenceDriftState::Stale
+            );
+            assert_eq!(
+                unrelated_ev.reason_code,
+                "closure_unobserved_allow_first_use"
+            );
+            let selected = selector
+                .select_with_convergence(&pool, &request, Some(&app_scope_v1))
+                .await;
+            assert!(
+                selected.worker.is_some(),
+                "unrelated Failed closure report must not exclude worker for my-app"
+            );
+
+            // 3. Record Ready observation for my-app v1; requesting v2 must NOT see Ready.
+            let ready_v1 = make_closure_obs(
+                "w1",
+                10,
+                "canonical:/data/projects",
+                "/data/projects/my-app",
+                &["/data/projects/my-app", "/data/projects/my-dep"],
+                &["/data/projects/my-app", "/data/projects/my-dep"],
+                &[],
+                None,
+                &inc,
+            );
+            assert!(
+                convergence
+                    .record_build_observation(&ready_v1)
+                    .await
+                    .unwrap()
+                    .accepted
+            );
+            let app_scope_v2 = rch_common::SelectionConvergenceScope {
+                namespace: "canonical:/data/projects".to_string(),
+                closure_key: "/data/projects/my-app".to_string(),
+                closure_version: Some("different-closure-version-digest".to_string()),
+            };
+            let v2_ev = convergence
+                .evaluate_for_selection(&WorkerId::new("w1"), Some(&app_scope_v2))
+                .await;
+            assert_eq!(
+                v2_ev.state,
+                crate::repo_convergence::ConvergenceDriftState::Stale
+            );
+            assert_eq!(v2_ev.reason_code, "closure_version_changed");
+        }
+
+        #[tokio::test]
+        async fn test_convergence_two_workers_diverge_route_around_and_recover() {
+            let pool = WorkerPool::new();
+            // w-fast has higher speed (95 vs 75) so without convergence routing it wins.
+            pool.add_worker_state(make_worker("w-steady", 8, 75.0))
+                .await;
+            pool.add_worker_state(make_worker("w-fast", 8, 95.0)).await;
+
+            let convergence = make_convergence_svc();
+            let inc = convergence.daemon_incarnation().to_string();
+
+            let mut selector = budgeted_fixture_selector(&pool, WorkerSelector::new()).await;
+            selector.set_repo_convergence(convergence.clone());
+
+            let scope = rch_common::SelectionConvergenceScope {
+                namespace: "canonical:/data/projects".to_string(),
+                closure_key: "/data/projects/app".to_string(),
+                closure_version: None,
+            };
+            let request = make_selection_request("app");
+
+            // w-steady is Ready; w-fast is Drifting (missing /data/projects/sibling-dep).
+            let obs_steady = make_closure_obs(
+                "w-steady",
+                1,
+                "canonical:/data/projects",
+                "/data/projects/app",
+                &["/data/projects/app", "/data/projects/sibling-dep"],
+                &["/data/projects/app", "/data/projects/sibling-dep"],
+                &[],
+                None,
+                &inc,
+            );
+            let obs_fast_drift = make_closure_obs(
+                "w-fast",
+                2,
+                "canonical:/data/projects",
+                "/data/projects/app",
+                &["/data/projects/app", "/data/projects/sibling-dep"],
+                &["/data/projects/app"],
+                &["/data/projects/sibling-dep"],
+                Some("sibling sync failed"),
+                &inc,
+            );
+            assert!(
+                convergence
+                    .record_build_observation(&obs_steady)
+                    .await
+                    .unwrap()
+                    .accepted
+            );
+            assert!(
+                convergence
+                    .record_build_observation(&obs_fast_drift)
+                    .await
+                    .unwrap()
+                    .accepted
+            );
+
+            // Selection must proactively route around drifting w-fast to Ready w-steady.
+            let res = selector
+                .select_with_convergence(&pool, &request, Some(&scope))
+                .await;
+            let chosen = res
+                .worker
+                .expect("Ready worker should be chosen")
+                .config
+                .read()
+                .await
+                .id
+                .as_str()
+                .to_string();
+            assert_eq!(chosen, "w-steady");
+
+            // Preview diagnostics expose repo-level missing evidence for w-fast.
+            let preview = selector
+                .preview_with_inventory_and_convergence(
+                    &pool,
+                    &request,
+                    &HashSet::new(),
+                    Some(&scope),
+                )
+                .await;
+            let diag = preview.diagnostics.expect("preview diagnostics");
+            let fast_diag = diag
+                .workers
+                .iter()
+                .find(|w| w.worker_id.as_str() == "w-fast")
+                .expect("w-fast diagnostic");
+            assert!(
+                fast_diag
+                    .reason_codes
+                    .iter()
+                    .any(|code| code == "convergence.drifting"),
+                "expected convergence.drifting code: {:?}",
+                fast_diag.reason_codes
+            );
+            assert!(
+                fast_diag
+                    .final_reason
+                    .contains("/data/projects/sibling-dep"),
+                "diagnostic should name the missing repo: {}",
+                fast_diag.final_reason
+            );
+
+            // w-fast recovers -> Ready -> faster worker wins again.
+            let obs_fast_ok = make_closure_obs(
+                "w-fast",
+                3,
+                "canonical:/data/projects",
+                "/data/projects/app",
+                &["/data/projects/app", "/data/projects/sibling-dep"],
+                &["/data/projects/app", "/data/projects/sibling-dep"],
+                &[],
+                None,
+                &inc,
+            );
+            assert!(
+                convergence
+                    .record_build_observation(&obs_fast_ok)
+                    .await
+                    .unwrap()
+                    .accepted
+            );
+            let recovered = selector
+                .select_with_convergence(&pool, &request, Some(&scope))
+                .await;
+            let chosen_after = recovered
+                .worker
+                .expect("recovered faster worker should be chosen")
+                .config
+                .read()
+                .await
+                .id
+                .as_str()
+                .to_string();
+            assert_eq!(chosen_after, "w-fast");
+        }
+
+        #[tokio::test]
+        async fn test_convergence_pin_conflict_and_explicit_pin_to_drifting() {
+            let pool = WorkerPool::new();
+            pool.add_worker(make_worker("w-ready", 8, 80.0).config.read().await.clone())
+                .await;
+            pool.add_worker(make_worker("w-pin", 8, 90.0).config.read().await.clone())
+                .await;
+
+            let convergence = make_convergence_svc();
+            let inc = convergence.daemon_incarnation().to_string();
+
+            let mut selector = budgeted_fixture_selector(&pool, WorkerSelector::new()).await;
+            selector.set_repo_convergence(convergence.clone());
+
+            let scope = rch_common::SelectionConvergenceScope {
+                namespace: "canonical:/data/projects".to_string(),
+                closure_key: "/data/projects/app".to_string(),
+                closure_version: None,
+            };
+            let ready_obs = make_closure_obs(
+                "w-ready",
+                1,
+                "canonical:/data/projects",
+                "/data/projects/app",
+                &["/data/projects/app", "/data/projects/dep"],
+                &["/data/projects/app", "/data/projects/dep"],
+                &[],
+                None,
+                &inc,
+            );
+            assert!(
+                convergence
+                    .record_build_observation(&ready_obs)
+                    .await
+                    .unwrap()
+                    .accepted
+            );
+
+            // 1. Single retryable drift on w-pin: explicit pin to w-pin MUST still
+            // honor the pin (fail-open for on-demand sync) rather than escaping to w-ready.
+            let drift_obs = make_closure_obs(
+                "w-pin",
+                2,
+                "canonical:/data/projects",
+                "/data/projects/app",
+                &["/data/projects/app", "/data/projects/dep"],
+                &["/data/projects/app"],
+                &["/data/projects/dep"],
+                Some("transient sync error"),
+                &inc,
+            );
+            assert!(
+                convergence
+                    .record_build_observation(&drift_obs)
+                    .await
+                    .unwrap()
+                    .accepted
+            );
+            let mut pinned_req = make_selection_request("app");
+            pinned_req.preferred_workers = vec![WorkerId::new("w-pin")];
+            let pinned_drift_res = selector
+                .select_with_convergence(&pool, &pinned_req, Some(&scope))
+                .await;
+            let chosen = pinned_drift_res
+                .worker
+                .expect("pinned drifting worker should stay pinned for on-demand sync")
+                .config
+                .read()
+                .await
+                .id
+                .as_str()
+                .to_string();
+            assert_eq!(chosen, "w-pin");
+
+            // 2. Exhaust w-pin's budget -> Failed. Explicit pin conflict MUST refuse
+            // with AllWorkersFailedConvergence instead of violating the pin onto w-ready.
+            for build_id in 3..=4u64 {
+                let obs = make_closure_obs(
+                    "w-pin",
+                    build_id,
+                    "canonical:/data/projects",
+                    "/data/projects/app",
+                    &["/data/projects/app", "/data/projects/dep"],
+                    &["/data/projects/app"],
+                    &["/data/projects/dep"],
+                    Some("repeated failure"),
+                    &inc,
+                );
+                assert!(
+                    convergence
+                        .record_build_observation(&obs)
+                        .await
+                        .unwrap()
+                        .accepted
+                );
+            }
+            let conflict = selector
+                .select_with_convergence(&pool, &pinned_req, Some(&scope))
+                .await;
+            assert!(
+                conflict.worker.is_none(),
+                "pin conflict on Failed worker must not silently route to w-ready"
+            );
+            assert_eq!(
+                conflict.reason,
+                SelectionReason::AllWorkersFailedConvergence
+            );
+        }
+
+        #[tokio::test]
+        async fn test_convergence_selection_latency_stays_within_10ms_budget() {
+            let pool = WorkerPool::new();
+            let convergence = make_convergence_svc();
+            let inc = convergence.daemon_incarnation().to_string();
+
+            for idx in 0..16u64 {
+                let name = format!("w-{idx:02}");
+                pool.add_worker(
+                    make_worker(&name, 8, 70.0 + (idx as f64))
+                        .config
+                        .read()
+                        .await
+                        .clone(),
+                )
+                .await;
+                let obs = make_closure_obs(
+                    &name,
+                    idx + 1,
+                    "canonical:/data/projects",
+                    "/data/projects/app",
+                    &["/data/projects/app", "/data/projects/dep"],
+                    if idx % 3 == 0 {
+                        &["/data/projects/app"]
+                    } else {
+                        &["/data/projects/app", "/data/projects/dep"]
+                    },
+                    if idx % 3 == 0 {
+                        &["/data/projects/dep"]
+                    } else {
+                        &[]
+                    },
+                    None,
+                    &inc,
+                );
+                assert!(
+                    convergence
+                        .record_build_observation(&obs)
+                        .await
+                        .unwrap()
+                        .accepted
+                );
+            }
+
+            let mut selector = budgeted_fixture_selector(&pool, WorkerSelector::new()).await;
+            selector.set_repo_convergence(convergence);
+            let scope = rch_common::SelectionConvergenceScope {
+                namespace: "canonical:/data/projects".to_string(),
+                closure_key: "/data/projects/app".to_string(),
+                closure_version: None,
+            };
+            let request = make_selection_request("app");
+
+            let start = Instant::now();
+            for _ in 0..50 {
+                let res = selector
+                    .select_with_convergence(&pool, &request, Some(&scope))
+                    .await;
+                assert!(res.worker.is_some());
+            }
+            let mean_ms = start.elapsed().as_secs_f64() * 1000.0 / 50.0;
+            assert!(
+                mean_ms < 10.0,
+                "closure-scoped selection must stay well within 10ms budget (observed mean {mean_ms:.3}ms)"
             );
         }
     }

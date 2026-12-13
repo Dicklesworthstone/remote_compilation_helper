@@ -214,11 +214,27 @@ fn daemon_log_level(
     (level, rejected)
 }
 
-/// Build the selector used by daemon startup with disk admission enabled.
+/// Build the selector used by daemon startup with disk admission and repo
+/// convergence preflight enabled (`bd-vvmd.3.3`).
+#[cfg(test)]
 fn daemon_worker_selector(
     config: &rch_common::RchConfig,
     history: Arc<BuildHistory>,
     ssh_pool: Option<Arc<rch_common::SshPool>>,
+) -> WorkerSelector {
+    let repo_convergence = Arc::new(repo_convergence::RepoConvergenceService::new(
+        EventBus::new(16),
+    ));
+    daemon_worker_selector_with_convergence(config, history, ssh_pool, repo_convergence)
+}
+
+/// Build the production daemon selector sharing the daemon's live
+/// [`repo_convergence::RepoConvergenceService`] (`bd-vvmd.3.3`).
+fn daemon_worker_selector_with_convergence(
+    config: &rch_common::RchConfig,
+    history: Arc<BuildHistory>,
+    ssh_pool: Option<Arc<rch_common::SshPool>>,
+    repo_convergence: Arc<repo_convergence::RepoConvergenceService>,
 ) -> WorkerSelector {
     let mut selector =
         WorkerSelector::with_config(config.selection.clone(), config.circuit.clone());
@@ -240,6 +256,7 @@ fn daemon_worker_selector(
         },
         headroom,
     )));
+    selector.set_repo_convergence(repo_convergence);
     selector.set_ssh_pool(ssh_pool);
     selector
 }
@@ -282,20 +299,22 @@ pub(crate) fn test_daemon_context(pool: workers::WorkerPool) -> DaemonContext {
         runtime.spawn(Arc::new(scheduler).run());
     }
     let history = Arc::new(BuildHistory::new(100));
+    let repo_convergence = Arc::new(repo_convergence::RepoConvergenceService::new(
+        events.clone(),
+    ));
     DaemonContext {
         pool,
-        worker_selector: Arc::new(daemon_worker_selector(
+        worker_selector: Arc::new(daemon_worker_selector_with_convergence(
             &rch_common::RchConfig::default(),
             history.clone(),
             None,
+            repo_convergence.clone(),
         )),
         history,
         telemetry,
         benchmark_queue: Arc::new(BenchmarkQueue::new(ChronoDuration::minutes(5))),
         benchmark_trigger,
-        repo_convergence: Arc::new(repo_convergence::RepoConvergenceService::new(
-            events.clone(),
-        )),
+        repo_convergence,
         cancellation: Arc::new(cancellation::CancellationOrchestrator::new(
             cancellation::CancellationConfig::default(),
             events.clone(),
@@ -1635,14 +1654,6 @@ async fn async_main() -> Result<()> {
         }
     }
 
-    // Admission uses the same persisted build history as the API. Attach it
-    // before sharing the selector so normal startup cannot omit the gate.
-    let worker_selector = Arc::new(daemon_worker_selector(
-        &rch_config,
-        history.clone(),
-        ssh_pool.clone(),
-    ));
-
     // Initialize self-test config and history
     let self_test_config = match config::load_self_test_config() {
         Ok(cfg) => cfg,
@@ -1796,6 +1807,16 @@ async fn async_main() -> Result<()> {
             daemon_incarnation,
         ),
     );
+
+    // Admission uses the same persisted build history and repo convergence
+    // service as the API. Attach both before sharing the selector so normal
+    // startup cannot omit either gate (bd-vvmd.3.3).
+    let worker_selector = Arc::new(daemon_worker_selector_with_convergence(
+        &rch_config,
+        history.clone(),
+        ssh_pool.clone(),
+        repo_convergence.clone(),
+    ));
 
     let cancellation_orchestrator = Arc::new(cancellation::CancellationOrchestrator::new(
         cancellation::CancellationConfig::default(),
@@ -3752,6 +3773,27 @@ mod tests {
         assert_eq!(stats.remote_count, 2);
         assert_eq!(stats.local_count, 2);
         assert_eq!(stats.avg_duration_ms, 1250); // (1000+2000+500+1500)/4
+    }
+
+    #[test]
+    fn test_daemon_worker_selector_wires_repo_convergence() {
+        let events = EventBus::new(16);
+        let history = Arc::new(BuildHistory::new(16));
+        let convergence = Arc::new(repo_convergence::RepoConvergenceService::new(events));
+        let selector = daemon_worker_selector_with_convergence(
+            &rch_common::RchConfig::default(),
+            history,
+            None,
+            Arc::clone(&convergence),
+        );
+        let wired = selector
+            .repo_convergence
+            .as_ref()
+            .expect("daemon_worker_selector must wire repo_convergence");
+        assert!(
+            Arc::ptr_eq(wired, &convergence),
+            "daemon selector must share the exact daemon RepoConvergenceService instance"
+        );
     }
 }
 

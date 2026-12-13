@@ -693,6 +693,24 @@ async fn query_daemon_with_mode(
     if isolated_source {
         query.push_str("&isolated_source=true");
     }
+    if let Some(scope) = derive_selection_convergence_scope(
+        project,
+        source_topology,
+        isolated_source,
+        std::env::current_dir().ok().as_deref(),
+    ) {
+        query.push_str(&format!(
+            "&convergence_namespace={}&convergence_closure_key={}",
+            urlencoding_encode(&scope.namespace),
+            urlencoding_encode(&scope.closure_key),
+        ));
+        if let Some(version) = scope.closure_version.as_deref() {
+            query.push_str(&format!(
+                "&convergence_closure_version={}",
+                urlencoding_encode(version)
+            ));
+        }
+    }
 
     if let Some(tc) = toolchain
         && let Ok(json) = serde_json::to_string(tc)
@@ -1293,6 +1311,94 @@ pub(crate) async fn disable_worker_for_fault(
     write_daemon_request(&mut writer, request.as_bytes(), daemon_io_timeout()).await?;
     let _ = read_daemon_ack(reader, daemon_io_timeout()).await;
     Ok(())
+}
+
+/// Derive a zero-I/O closure-scoped convergence lookup key for `/select-worker`
+/// (`bd-vvmd.3.3`) from the selection project, topology namespace, and current
+/// working directory.
+///
+/// Older daemons ignore unknown query parameters, preserving rolling-upgrade
+/// compatibility. Returns `None` when no matching canonical project root can be
+/// identified lexically (e.g. synthetic test project IDs unrelated to `cwd`).
+pub(super) fn derive_selection_convergence_scope(
+    project: &str,
+    source_topology: Option<&rch_common::SourceTopology>,
+    isolated_source: bool,
+    cwd: Option<&Path>,
+) -> Option<rch_common::SelectionConvergenceScope> {
+    let topology = source_topology?;
+    let canonical_root = rch_common::normalize_convergence_repo_path(&topology.canonical_root);
+    if canonical_root.is_empty() {
+        return None;
+    }
+    let alias_root = rch_common::normalize_convergence_repo_path(&topology.alias_root);
+    let map_alias = |raw: &str| -> String {
+        let norm = rch_common::normalize_convergence_repo_path(raw);
+        if !alias_root.is_empty() && alias_root != canonical_root {
+            if norm == alias_root {
+                return canonical_root.clone();
+            }
+            if let Some(suffix) = norm.strip_prefix(&format!("{alias_root}/")) {
+                return format!("{canonical_root}/{suffix}");
+            }
+        }
+        norm
+    };
+
+    let namespace = if isolated_source {
+        format!("isolated:{canonical_root}")
+    } else {
+        format!("canonical:{canonical_root}")
+    };
+
+    let project_trimmed = project.trim();
+    if project_trimmed.is_empty() {
+        return None;
+    }
+
+    let closure_key = if let Some(cwd_path) = cwd {
+        let mapped_cwd = map_alias(&cwd_path.to_string_lossy());
+        let canonical_prefix = format!("{canonical_root}/");
+        if mapped_cwd.starts_with(&canonical_prefix) {
+            let mut candidate = Path::new(&mapped_cwd);
+            let mut matched = None;
+            while candidate.to_string_lossy().starts_with(&canonical_prefix) {
+                if candidate
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name == project_trimmed)
+                {
+                    matched = Some(candidate.to_string_lossy().into_owned());
+                    break;
+                }
+                let Some(parent) = candidate.parent() else {
+                    break;
+                };
+                candidate = parent;
+            }
+            matched
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+    .or_else(|| {
+        if project_trimmed.starts_with('/') {
+            let mapped = map_alias(project_trimmed);
+            (!mapped.is_empty()).then_some(mapped)
+        } else {
+            None
+        }
+    })?;
+
+    let scope = rch_common::SelectionConvergenceScope {
+        namespace,
+        closure_key,
+        closure_version: None,
+    };
+    scope.validate().ok()?;
+    Some(scope)
 }
 
 /// Report an authenticated per-build repository convergence observation to the
@@ -2960,5 +3066,71 @@ mod bounded_ipc_tests {
             .await
             .expect("older daemon 404 must still fail open");
         server.await.expect("server task completed");
+    }
+
+    #[test]
+    fn derive_selection_convergence_scope_isolates_same_package_name_and_maps_alias() {
+        let topology = rch_common::SourceTopology {
+            canonical_root: "/data/projects".to_string(),
+            alias_root: "/dp".to_string(),
+        };
+
+        // Nested subdir under /dp alias resolves to exact canonical project root.
+        let alpha = derive_selection_convergence_scope(
+            "common",
+            Some(&topology),
+            false,
+            Some(Path::new("/dp/alpha/common/crates/sub")),
+        )
+        .expect("alpha/common scope");
+        let beta = derive_selection_convergence_scope(
+            "common",
+            Some(&topology),
+            false,
+            Some(Path::new("/data/projects/beta/common")),
+        )
+        .expect("beta/common scope");
+        assert_eq!(alpha.namespace, "canonical:/data/projects");
+        assert_eq!(alpha.closure_key, "/data/projects/alpha/common");
+        assert_eq!(beta.closure_key, "/data/projects/beta/common");
+        assert_ne!(
+            alpha.closure_key, beta.closure_key,
+            "identical package names in different projects must stay distinct"
+        );
+
+        // Isolated builds get their own namespace so canonical drift never blocks them.
+        let isolated_topo = rch_common::SourceTopology {
+            canonical_root: "/data/tmp/rch".to_string(),
+            alias_root: "/data/tmp/rch".to_string(),
+        };
+        let isolated = derive_selection_convergence_scope(
+            "/data/tmp/rch/job-1",
+            Some(&isolated_topo),
+            true,
+            None,
+        )
+        .expect("isolated scope");
+        assert_eq!(isolated.namespace, "isolated:/data/tmp/rch");
+        assert_eq!(isolated.closure_key, "/data/tmp/rch/job-1");
+
+        // Unrelated synthetic test project returns None rather than attaching cwd.
+        assert!(
+            derive_selection_convergence_scope(
+                "synthetic-unrelated-project",
+                Some(&topology),
+                false,
+                Some(Path::new("/data/projects/remote_compilation_helper")),
+            )
+            .is_none()
+        );
+        assert!(
+            derive_selection_convergence_scope(
+                "common",
+                None,
+                false,
+                Some(Path::new("/dp/common"))
+            )
+            .is_none()
+        );
     }
 }
