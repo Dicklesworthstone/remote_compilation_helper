@@ -13,6 +13,7 @@ mod agents;
 mod config;
 mod config_doctor;
 mod config_init;
+pub mod convergence;
 pub(crate) mod daemon;
 pub mod footprints;
 mod helpers;

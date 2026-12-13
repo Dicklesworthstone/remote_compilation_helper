@@ -1004,6 +1004,10 @@ fn hook_mode_panic_fail_open_enabled() -> bool {
 /// as a single argv entry; split that shell command once before re-quoting so
 /// `sh -c` sees `env VAR=... cargo ...` instead of one quoted command name.
 pub(crate) fn join_exec_command(command_parts: &[String]) -> String {
+    shell_words::join(exec_argv(command_parts))
+}
+
+fn exec_argv(command_parts: &[String]) -> Vec<String> {
     let mut normalized_parts = normalize_exec_command_parts(command_parts);
     // `shell_words::join` quotes `FOO=1` as a whole word, and a quoted
     // assignment is no longer an assignment: `'FOO=1' cargo test` runs a
@@ -1016,7 +1020,7 @@ pub(crate) fn join_exec_command(command_parts: &[String]) -> String {
     {
         normalized_parts.insert(0, "env".to_string());
     }
-    shell_words::join(normalized_parts)
+    normalized_parts
 }
 
 /// `NAME=value` where NAME is a valid POSIX shell variable name.
@@ -5196,6 +5200,7 @@ pub async fn run_exec(
     out_ctx: &std::sync::Arc<crate::ui::context::OutputContext>,
 ) -> anyhow::Result<()> {
     let exec_start = std::time::Instant::now();
+    let corpus_start = rabs_recorder::Boundary::now();
     // bd-uoh4x: machine consumers (`--json` / `--format`) get a result
     // envelope on stdout at every terminal path. Remote command output keeps
     // streaming to stderr, so stdout stays envelope-only.
@@ -6112,6 +6117,7 @@ pub async fn run_exec(
         )
         .await;
         let remote_elapsed = remote_start.elapsed();
+        let corpus_end = rabs_recorder::Boundary::now();
         // bd-uoh4x: snapshot for envelope emission — the match below may move
         // `result`, and transport-failure paths have no successful result at
         // all (their envelopes carry None for both).
@@ -6401,21 +6407,31 @@ pub async fn run_exec(
                 // RABS B002: completed exec-path invocations join the
                 // corpus too (off the latency path; fail-open inside).
                 {
-                    let command_for_corpus = command.to_string();
+                    let argv_for_corpus = exec_argv(&command_parts);
                     let cwd_for_corpus =
                         std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                     let kind_for_corpus = classification.kind;
                     let exit_code = result.exit_code;
                     let duration_ms = result.duration_ms;
-                    tokio::task::spawn_blocking(move || {
+                    let recording = tokio::task::spawn_blocking(move || {
                         record_invocation(
-                            &command_for_corpus,
+                            rabs_recorder::Arguments::Words(&argv_for_corpus),
                             &cwd_for_corpus,
                             kind_for_corpus,
                             exit_code,
                             duration_ms,
+                            (corpus_start, corpus_end),
                         );
                     });
+                    // process::exit below skips runtime teardown. Give the
+                    // append a bounded chance to finish even on fast failures.
+                    if !matches!(
+                        tokio::time::timeout(std::time::Duration::from_millis(100), recording)
+                            .await,
+                        Ok(Ok(()))
+                    ) {
+                        debug!("rabs-recorder: spool task failed or exceeded its time budget");
+                    }
                 }
                 if cargo_json_stdout {
                     // The compiler-output API never replays a completed
@@ -7624,6 +7640,7 @@ async fn handle_selection_response(
     project: &str,
     estimated_cores: u32,
 ) -> HookOutput {
+    let corpus_start = rabs_recorder::Boundary::now();
     if selection_cancelled_before_start(&response) {
         reporter.summary("[RCH] cancelled before remote admission");
         return HookOutput::allow_with_modified_command("exit 130".to_owned());
@@ -7698,6 +7715,7 @@ async fn handle_selection_response(
     )
     .await;
     let remote_elapsed = remote_start.elapsed();
+    let corpus_end = rabs_recorder::Boundary::now();
 
     // Neither ownership uncertainty nor pending local retirement authorizes
     // a terminal release or another execution of the same invocation.
@@ -7790,11 +7808,12 @@ async fn handle_selection_response(
                 let duration_ms = result.duration_ms;
                 tokio::task::spawn_blocking(move || {
                     record_invocation(
-                        &command_for_corpus,
+                        rabs_recorder::Arguments::Opaque(&command_for_corpus),
                         &cwd_for_corpus,
                         classification_kind,
                         exit_code,
                         duration_ms,
+                        (corpus_start, corpus_end),
                     );
                 });
             }

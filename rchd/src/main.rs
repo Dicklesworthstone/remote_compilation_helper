@@ -1959,6 +1959,17 @@ async fn async_main() -> Result<()> {
         .canonical_root()
         .to_string_lossy()
         .into_owned();
+    let convergence_prober: Arc<dyn repo_convergence::ConvergenceClosureProber> = Arc::new(
+        repo_convergence::SshConvergenceClosureProber::new(ssh_pool.clone()),
+    );
+    context
+        .repo_convergence
+        .set_prober(Some(convergence_prober.clone()))
+        .await;
+    context
+        .repo_convergence
+        .set_allowed_roots(vec![convergence_allowed_root.clone()])
+        .await;
     let convergence_loop = repo_convergence::ConvergenceLoop::new(
         context.repo_convergence.clone(),
         worker_pool.clone(),
@@ -1966,9 +1977,7 @@ async fn async_main() -> Result<()> {
         repo_convergence::ConvergenceLoopConfig::default(),
     )
     .with_alert_manager(alert_manager.clone())
-    .with_prober(Arc::new(
-        repo_convergence::SshConvergenceClosureProber::new(ssh_pool.clone()),
-    ))
+    .with_prober(convergence_prober)
     .with_refresh_config(repo_convergence::ConvergenceRefreshConfig {
         allowed_roots: vec![convergence_allowed_root],
         ..repo_convergence::ConvergenceRefreshConfig::default()

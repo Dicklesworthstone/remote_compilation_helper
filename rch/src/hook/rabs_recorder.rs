@@ -14,9 +14,9 @@
 //!   hook's decision latency never pays for it.
 //! - **Fail-open**: every error is a `debug!` log and a dropped record;
 //!   recording can never affect a build.
-//! - **No source bytes, no secrets**: the only payload fields are the
-//!   B001 record's — redacted presentation forms and correlation
-//!   digests. The env capture is a bounded, build-relevant subset
+//! - **No source bytes, no secrets**: the B001 record uses redacted
+//!   presentation forms and correlation digests. Timing identities are
+//!   correlated by digest too. The env capture is a bounded, build-relevant subset
 //!   (`CARGO*`/`RUST*` names), and redaction still applies to it.
 //! - **Bounded disk**: one rotation at [`MAX_SPOOL_BYTES`]
 //!   (`.ndjsonl` → `.ndjsonl.1`, previous `.1` dropped) keeps the
@@ -34,6 +34,7 @@ use rabs_protocol::invocation_record::{
     INVOCATION_RECORD_VERSION, InvocationRecord, NormalizedOutcome, ToolKind,
 };
 use rabs_protocol::raw_bytes::RawBytes;
+use rabs_protocol::redaction::{DataClass, REDACTED, classify_env_key};
 
 use super::*;
 
@@ -93,24 +94,90 @@ fn relevant_env() -> Vec<(RawBytes, RawBytes)> {
     pairs
 }
 
-/// Spool-level metadata accompanying one B001 record (B006): arrival
-/// time (scenario stratification needs overlap detection — storm
-/// labels are validated from interval overlap) and the CI-environment
-/// flag (a boolean, never the env value).
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+/// Sample boundaries in the caller, before release RPCs or spool scheduling.
+/// A process-relative Instant cannot order invocations from separate wrappers.
+#[derive(Clone, Copy)]
+pub(super) struct Boundary {
+    wall_ms: u64,
+    monotonic_ns: Option<u64>,
+}
+
+impl Boundary {
+    pub(super) fn now() -> Self {
+        #[cfg(unix)]
+        let monotonic_ns = {
+            let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+            u64::try_from(t.tv_sec)
+                .ok()
+                .and_then(|s| s.checked_mul(1_000_000_000))
+                .and_then(|ns| ns.checked_add(u64::try_from(t.tv_nsec).ok()?))
+        };
+        #[cfg(not(unix))]
+        let monotonic_ns = None;
+        Self {
+            wall_ms: unix_ms(),
+            monotonic_ns,
+        }
+    }
+}
+
+fn correlation(value: &str) -> u64 {
+    let mut bytes = [0; 8];
+    bytes.copy_from_slice(&blake3::hash(value.as_bytes()).as_bytes()[..8]);
+    u64::from_le_bytes(bytes)
+}
+
+fn benchmark_id(key: &str) -> Option<u64> {
+    let value = std::env::var(key).ok()?;
+    (!value.trim().is_empty()).then(|| correlation(&value))
+}
+
+fn timing_json((start, end): (Boundary, Boundary)) -> Option<serde_json::Value> {
+    let start_ns = start.monotonic_ns?;
+    let end_ns = end.monotonic_ns?;
+    let elapsed_ns = end_ns.checked_sub(start_ns)?;
+    let domain = rch_common::process_identity::current_process_identity()?.boot_id;
+    // Linux permits distinct CLOCK_MONOTONIC origins within one boot.
+    #[cfg(target_os = "linux")]
+    let domain = {
+        let namespace = std::fs::read_link("/proc/self/ns/time").ok()?;
+        format!("{domain}/{}", namespace.display())
+    };
+    Some(serde_json::json!({
+        "version": 2,
+        "ingress_unix_ms": start.wall_ms,
+        "completion_unix_ms": end.wall_ms,
+        "start_ns": start_ns,
+        "end_ns": end_ns,
+        "elapsed_ns": elapsed_ns,
+        "clock_domain": correlation(&domain),
+        "session": benchmark_id("RCH_BENCH_SESSION"),
+        "agent": benchmark_id("RCH_BENCH_AGENT"),
+    }))
+}
+
+/// Spool-level metadata accompanying one B001 record (B006).
 pub(super) struct SpoolMeta {
-    /// Wall-clock arrival, Unix milliseconds.
+    /// Writer time, never an invocation boundary.
     pub(super) recorded_at_unix_ms: u64,
+    timing: Option<serde_json::Value>,
     /// Whether a CI environment marker (`CI`/`GITHUB_ACTIONS`) was set.
     pub(super) ci_env: bool,
 }
 
 impl SpoolMeta {
-    fn now() -> Self {
+    fn now(boundaries: (Boundary, Boundary)) -> Self {
         Self {
-            recorded_at_unix_ms: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-                .unwrap_or(0),
+            timing: timing_json(boundaries),
+            recorded_at_unix_ms: unix_ms(),
             ci_env: std::env::var_os("CI").is_some()
                 || std::env::var_os("GITHUB_ACTIONS").is_some(),
         }
@@ -130,6 +197,7 @@ pub(super) fn record_to_ndjson(record: &InvocationRecord, meta: &SpoolMeta) -> S
         "schema": "rabs.invocation-record",
         "schema_version": record.schema_version,
         "tool": format!("{:?}", record.tool),
+        "argv_encoding": "literal-argv.v1",
         "argv_correlation": record.argv_correlation,
         "argv_redacted": record.argv_redacted,
         "env_correlation": record.env_correlation,
@@ -139,6 +207,7 @@ pub(super) fn record_to_ndjson(record: &InvocationRecord, meta: &SpoolMeta) -> S
         "outcome_value": outcome_value,
         "duration_ms": record.duration_ms,
         "recorded_at_unix_ms": meta.recorded_at_unix_ms,
+        "timing": meta.timing,
         "ci_env": meta.ci_env,
     })
     .to_string()
@@ -186,15 +255,78 @@ pub(super) fn append_line(path: &Path, line: &str, max_bytes: u64) -> std::io::R
     file.write_all(&record)
 }
 
+/// Only the exec entry point knows the original word boundaries. A shell
+/// string from the direct hook can be correlated but cannot safely be split.
+pub(super) enum Arguments<'a> {
+    Words(&'a [String]),
+    Opaque(&'a str),
+}
+
+impl Arguments<'_> {
+    fn raw(&self) -> Vec<RawBytes> {
+        match self {
+            Self::Words(words) => words.iter().map(|w| RawBytes::from(w.as_str())).collect(),
+            Self::Opaque(command) => vec![RawBytes::from(*command)],
+        }
+    }
+
+    fn opaque(&self) -> bool {
+        let Self::Words(words) = self else {
+            return true;
+        };
+        // Nested command languages, assignments and credential-like names
+        // can hide several words in one argument. Keep only the digest.
+        words.len() < 2
+            || words.len() > 256
+            || words.first().is_some_and(|s| {
+                matches!(
+                    s.rsplit('/').next(),
+                    Some("env" | "sh" | "bash" | "zsh" | "fish")
+                )
+            })
+            || words.iter().any(|w| {
+                w.len() > 1024
+                    || w.is_empty()
+                    || !w
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_./=+:,@%".contains(&b))
+                    || w.contains("://")
+                    || w.starts_with("--config")
+                    || is_shell_assignment(w)
+                    || classify_env_key(&w.replace('-', "_")) != DataClass::Public
+            })
+    }
+}
+
+// Keep correlation over the full original bytes. Environment names alone
+// cannot tell us whether free-form values (RUSTFLAGS, proxy URLs, custom
+// launchers) contain credentials. Persist only bounded stratification tags.
+fn bound_presentation(record: &mut InvocationRecord, args: &Arguments<'_>) {
+    if args.opaque() {
+        record.argv_redacted = vec![REDACTED.to_owned()];
+    }
+    record.env_redacted.retain(|pair| {
+        pair.split_once('=').is_some_and(|(key, value)| {
+            matches!(key, "RUSTUP_TOOLCHAIN" | "CARGO_BUILD_TARGET")
+                && !value.is_empty()
+                && value.len() <= 128
+                && value
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+        })
+    });
+}
+
 /// Record one completed offloaded invocation. Called from
 /// `spawn_blocking` after the build finished — never on the decision
 /// path. Every failure mode is fail-open.
 pub(super) fn record_invocation(
-    command: &str,
+    args: Arguments<'_>,
     cwd: &Path,
     kind: Option<CompilationKind>,
     exit_code: i32,
     duration_ms: u64,
+    boundaries: (Boundary, Boundary),
 ) {
     let Some(kind) = kind else {
         debug!("rabs-recorder: unclassified command, skipping");
@@ -207,12 +339,9 @@ pub(super) fn record_invocation(
     let home = dirs::home_dir()
         .map(|h| h.to_string_lossy().into_owned())
         .unwrap_or_default();
-    // The hook intercepts one SHELL COMMAND; that string is the argv
-    // evidence we actually have (element boundaries inside it are the
-    // shell's business). One element keeps the correlation byte-exact.
-    let argv = [RawBytes::new(command.as_bytes().to_vec())];
+    let argv = args.raw();
     let cwd_raw = RawBytes::new(cwd.to_string_lossy().into_owned().into_bytes());
-    let record = InvocationRecord::capture(
+    let mut record = InvocationRecord::capture(
         tool,
         &argv,
         &relevant_env(),
@@ -222,11 +351,12 @@ pub(super) fn record_invocation(
         duration_ms,
     );
     debug_assert_eq!(record.schema_version, INVOCATION_RECORD_VERSION);
+    bound_presentation(&mut record, &args);
     let Some(path) = spool_path() else {
         debug!("rabs-recorder: no cache dir, dropping record");
         return;
     };
-    let line = record_to_ndjson(&record, &SpoolMeta::now());
+    let line = record_to_ndjson(&record, &SpoolMeta::now(boundaries));
     if let Err(e) = append_line(&path, &line, MAX_SPOOL_BYTES) {
         debug!("rabs-recorder: append failed (fail-open): {e}");
     }
@@ -290,6 +420,7 @@ mod tests {
             &record,
             &SpoolMeta {
                 recorded_at_unix_ms: 1_700_000_000_000,
+                timing: None,
                 ci_env: true,
             },
         );
@@ -315,6 +446,74 @@ mod tests {
         );
         // The B004 raw-content audit stays empty through this path.
         assert!(record.raw_content_fields().is_empty());
+    }
+
+    #[test]
+    fn b007_separate_flags_nested_values_and_shell_text_are_opaque() {
+        let env = [
+            (
+                RawBytes::from("CARGO_HTTP_PROXY"),
+                RawBytes::from("https://u:canary@host"),
+            ),
+            (RawBytes::from("RUSTFLAGS"), RawBytes::from("--cfg=canary")),
+            (
+                RawBytes::from("RUSTUP_TOOLCHAIN"),
+                RawBytes::from("nightly"),
+            ),
+        ];
+        let capture = |args: Arguments<'_>| {
+            let mut record = InvocationRecord::capture(
+                ToolKind::CargoWholeCommand,
+                &args.raw(),
+                &env,
+                &RawBytes::from("/tmp"),
+                "",
+                NormalizedOutcome::Exited(0),
+                1,
+            );
+            let original = record.argv_correlation;
+            bound_presentation(&mut record, &args);
+            assert_eq!(record.argv_correlation, original);
+            assert_eq!(record.env_redacted, ["RUSTUP_TOOLCHAIN=nightly"]);
+            record.argv_redacted
+        };
+        for suffix in [
+            vec!["two words"],
+            vec!["--token", "canary"],
+            vec!["--token", "canary with spaces"],
+            vec!["--api-key=canary"],
+            vec!["--config", "registry.token='canary'"],
+            vec!["https://u:canary@host"],
+            vec!["--password", "秘密-canary"],
+        ] {
+            let words: Vec<_> = ["cargo", "test"]
+                .into_iter()
+                .chain(suffix)
+                .map(str::to_owned)
+                .collect();
+            assert_eq!(capture(Arguments::Words(&words)), [REDACTED]);
+        }
+        assert_eq!(
+            capture(Arguments::Opaque("cargo test --token canary")),
+            [REDACTED]
+        );
+        let words = vec!["cargo".into(), "test".into(), "--workspace".into()];
+        assert_eq!(capture(Arguments::Words(&words)), words);
+    }
+
+    #[test]
+    fn b006_reversed_or_missing_clock_cannot_supply_an_interval() {
+        let start = Boundary {
+            wall_ms: 100,
+            monotonic_ns: Some(12),
+        };
+        for monotonic_ns in [None, Some(11)] {
+            let end = Boundary {
+                monotonic_ns,
+                ..start
+            };
+            assert!(timing_json((start, end)).is_none());
+        }
     }
 
     #[test]

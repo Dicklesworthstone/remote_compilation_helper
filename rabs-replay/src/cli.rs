@@ -21,7 +21,7 @@ use crate::benchmark_report::{
     SpeculationMetrics, StorageGrowthMetrics, ToolSecondsMetrics, TransferMetrics, percentiles,
 };
 use crate::intent_to_green::{self, IntentToGreenReport};
-use crate::scenario_labels::{SessionRecord, parse_session_record, peak_overlap};
+use crate::scenario_labels::{ClockBounds, StormEvidence, parse_session_record, storm_evidence};
 use crate::stratified_selection::{
     MultiRepoCorpusAudit, StratifiedSample, audit_multi_repo_corpus, select_stratified,
 };
@@ -55,6 +55,8 @@ pub enum ReplayCliCommand {
         json: bool,
         /// Number of top repositories to display.
         top: usize,
+        /// Explicit calibration supplied independently of the trace.
+        clock_bounds: Option<PathBuf>,
     },
     /// Run B010 stratified selection and B003 multi-repo coverage audit.
     Stratify {
@@ -62,6 +64,10 @@ pub enum ReplayCliCommand {
         path: PathBuf,
         /// Maximum records selected per stratum.
         per_stratum: usize,
+        /// Select only invocations with proven multi-agent overlap.
+        min_overlap: Option<u32>,
+        /// Explicit calibration supplied independently of the trace.
+        clock_bounds: Option<PathBuf>,
         /// Emit machine-readable JSON instead of human text.
         json: bool,
     },
@@ -146,10 +152,8 @@ pub struct CorpusInspectReport {
     pub duration_percentiles: Option<Percentiles>,
     /// Exact nearest-rank p99 duration (ms).
     pub p99_duration_ms: Option<u64>,
-    /// Peak simultaneous interval overlap across records.
-    pub peak_overlap: u32,
-    /// Count of records whose execution interval overlapped at least one other record.
-    pub overlapping_records: usize,
+    /// Full-corpus concurrency before sampling.
+    pub concurrency: StormEvidence,
     /// Reconstructed agent intent-to-green loops.
     pub intent_to_green: IntentToGreenReport,
     /// B003 multi-repo / 10-context coverage audit.
@@ -167,6 +171,10 @@ pub struct CorpusStratifyReport {
     pub per_stratum: usize,
     /// Total non-empty lines read.
     pub total_lines: usize,
+    /// Full-corpus concurrency before sampling.
+    pub concurrency: StormEvidence,
+    /// Requested participation threshold, if present.
+    pub min_overlap: Option<u32>,
     /// B010 stratified sample.
     pub sample: StratifiedSample,
     /// B003 multi-repo / 10-context coverage audit.
@@ -238,7 +246,7 @@ pub struct PairBenchmarkReport {
 /// Usage text for `rabs-replay`.
 #[must_use]
 pub const fn usage() -> &'static str {
-    "Usage:\n  rabs-replay inspect <invocations.ndjsonl> [--top N] [--json]\n  rabs-replay stratify <invocations.ndjsonl> [--per-stratum N] [--json]\n  rabs-replay pair --workdir <DIR> [--rabs-wrap <PATH>] [--rabs-socket <PATH>] [--iterations N] [--artifact TARGET_RELATIVE_FILE]... [--aa-check] [--json] -- <cmd...>\n"
+    "Usage:\n  rabs-replay inspect <invocations.ndjsonl> [--top N] [--clock-bounds FILE] [--json]\n  rabs-replay stratify <invocations.ndjsonl> [--per-stratum N] [--min-overlap N] [--clock-bounds FILE] [--json]\n  rabs-replay pair --workdir <DIR> [--rabs-wrap <PATH>] [--rabs-socket <PATH>] [--iterations N] [--artifact TARGET_RELATIVE_FILE]... [--aa-check] [--json] -- <cmd...>\n"
 }
 
 /// Parse command-line arguments (excluding argv[0]).
@@ -260,12 +268,19 @@ pub fn parse_args(args: &[String]) -> Result<ReplayCliCommand, String> {
 
 fn parse_inspect_args(args: &[String]) -> Result<ReplayCliCommand, String> {
     let mut path: Option<PathBuf> = None;
+    let mut clock_bounds = None;
     let mut json = false;
     let mut top: usize = 10;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--json" => json = true,
+            "--clock-bounds" => {
+                i += 1;
+                clock_bounds = Some(PathBuf::from(
+                    args.get(i).ok_or("missing clock bounds file")?,
+                ));
+            }
             "--top" => {
                 i += 1;
                 let value = args
@@ -292,17 +307,39 @@ fn parse_inspect_args(args: &[String]) -> Result<ReplayCliCommand, String> {
         i += 1;
     }
     let path = path.ok_or_else(|| "inspect requires <invocations.ndjsonl>".to_owned())?;
-    Ok(ReplayCliCommand::Inspect { path, json, top })
+    Ok(ReplayCliCommand::Inspect {
+        path,
+        json,
+        top,
+        clock_bounds,
+    })
 }
 
 fn parse_stratify_args(args: &[String]) -> Result<ReplayCliCommand, String> {
     let mut path: Option<PathBuf> = None;
     let mut per_stratum: usize = 3;
+    let mut clock_bounds = None;
+    let mut min_overlap = None;
     let mut json = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--json" => json = true,
+            "--clock-bounds" => {
+                i += 1;
+                clock_bounds = Some(PathBuf::from(
+                    args.get(i).ok_or("missing clock bounds file")?,
+                ));
+            }
+            "--min-overlap" => {
+                i += 1;
+                let count = args
+                    .get(i)
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .filter(|&n| n >= 2)
+                    .ok_or("--min-overlap requires an integer >= 2")?;
+                min_overlap = Some(count);
+            }
             "--per-stratum" => {
                 i += 1;
                 let value = args
@@ -332,6 +369,8 @@ fn parse_stratify_args(args: &[String]) -> Result<ReplayCliCommand, String> {
     Ok(ReplayCliCommand::Stratify {
         path,
         per_stratum,
+        clock_bounds,
+        min_overlap,
         json,
     })
 }
@@ -441,35 +480,50 @@ fn exact_percentile(durations: &[u64], percent: u64) -> Option<u64> {
     Some(sorted[usize::try_from(position - 1).unwrap_or(0)])
 }
 
-/// Count how many records overlapped in time with at least one other record.
-fn count_overlapping_records(records: &[SessionRecord]) -> usize {
-    if records.len() < 2 {
-        return 0;
-    }
-    let mut intervals: Vec<(u64, u64, usize)> = records
+fn load_bounds(path: Option<&Path>) -> Result<ClockBounds, String> {
+    let Some(path) = path else {
+        return Ok(ClockBounds::default());
+    };
+    let contents = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    ClockBounds::parse(&contents)
+}
+
+fn corpus_evidence(lines: &[&str], bounds: &ClockBounds, threshold: u32) -> StormEvidence {
+    let (indexes, records): (Vec<_>, Vec<_>) = lines
         .iter()
         .enumerate()
-        .map(|(idx, r)| {
-            let start = r.recorded_at_unix_ms;
-            let end = start.saturating_add(r.duration_ms.max(1));
-            (start, end, idx)
-        })
-        .collect();
-    intervals.sort_by_key(|&(start, end, idx)| (start, end, idx));
-    let mut overlapped = vec![false; records.len()];
-    let mut max_end = intervals[0].1;
-    let mut max_end_owner = intervals[0].2;
-    for &(start, end, idx) in intervals.iter().skip(1) {
-        if start < max_end {
-            overlapped[idx] = true;
-            overlapped[max_end_owner] = true;
-        }
-        if end > max_end {
-            max_end = end;
-            max_end_owner = idx;
-        }
-    }
-    overlapped.into_iter().filter(|&flag| flag).count()
+        .filter_map(|(i, line)| Some((i, parse_session_record(line).ok()?)))
+        .unzip();
+    let mut evidence = storm_evidence(&records, bounds, threshold);
+    evidence.members = evidence.members.iter().map(|&i| indexes[i]).collect();
+    evidence
+}
+
+fn concurrency_json(evidence: &StormEvidence) -> serde_json::Value {
+    serde_json::json!({
+        "timing_version": 2,
+        "eligible_records": evidence.eligible_records,
+        "unknown_timing": evidence.unknown_timing,
+        "missing_identity": evidence.missing_identity,
+        "peak_overlap": evidence.peak_overlap,
+        "possible_peak_overlap": evidence.possible_peak_overlap,
+        "overlapping_records": evidence.overlapping_records,
+        "storm_ge_2": evidence.peak_overlap >= 2,
+        "storm_ge_4": evidence.peak_overlap >= 4,
+        "storm_ge_15": evidence.peak_overlap >= 15,
+    })
+}
+
+fn concurrency_summary(e: &StormEvidence) -> String {
+    format!(
+        "  concurrency: peak_overlap={}, possible_peak_overlap={}, overlapping_records={}, eligible={}, unknown_timing={}, missing_identity={}",
+        e.peak_overlap,
+        e.possible_peak_overlap,
+        e.overlapping_records,
+        e.eligible_records,
+        e.unknown_timing,
+        e.missing_identity
+    )
 }
 
 fn contains_secret_marker(value: &serde_json::Value) -> bool {
@@ -498,8 +552,16 @@ fn contains_secret_marker(value: &serde_json::Value) -> bool {
 ///
 /// # Errors
 /// File open/read errors.
-#[allow(clippy::too_many_lines)]
 pub fn inspect_corpus(path: &Path, top: usize) -> Result<CorpusInspectReport, String> {
+    inspect_with_bounds(path, top, &ClockBounds::default())
+}
+
+#[allow(clippy::too_many_lines)]
+fn inspect_with_bounds(
+    path: &Path,
+    top: usize,
+    bounds: &ClockBounds,
+) -> Result<CorpusInspectReport, String> {
     let lines = read_non_empty_lines(path)?;
     let line_refs: Vec<&str> = lines.iter().map(String::as_str).collect();
 
@@ -519,7 +581,6 @@ pub fn inspect_corpus(path: &Path, top: usize) -> Result<CorpusInspectReport, St
     let mut latest_unix_ms: Option<u64> = None;
     let mut durations: Vec<u64> = Vec::new();
     let mut total_duration_ms = 0_u64;
-    let mut session_records: Vec<SessionRecord> = Vec::new();
     let mut per_repo: BTreeMap<String, (u64, u64, u64)> = BTreeMap::new();
 
     for line in &lines {
@@ -604,9 +665,6 @@ pub fn inspect_corpus(path: &Path, top: usize) -> Result<CorpusInspectReport, St
             earliest_unix_ms = Some(earliest_unix_ms.map_or(ts, |prev| prev.min(ts)));
             latest_unix_ms = Some(latest_unix_ms.map_or(ts, |prev| prev.max(ts)));
         }
-        if let Ok(rec) = parse_session_record(line) {
-            session_records.push(rec);
-        }
         let repo_entry = per_repo.entry(cwd.to_owned()).or_insert((0, 0, 0));
         repo_entry.0 += 1;
         repo_entry.1 = repo_entry.1.saturating_add(duration_ms);
@@ -619,8 +677,7 @@ pub fn inspect_corpus(path: &Path, top: usize) -> Result<CorpusInspectReport, St
     let max_duration_ms = durations.iter().copied().max();
     let duration_percentiles = percentiles(&durations);
     let p99_duration_ms = exact_percentile(&durations, 99);
-    let peak = peak_overlap(&session_records);
-    let overlapping_records = count_overlapping_records(&session_records);
+    let concurrency = corpus_evidence(&line_refs, bounds, 2);
     let intent_to_green = intent_to_green::reconstruct(&line_refs);
     let b003_audit = audit_multi_repo_corpus(&line_refs);
 
@@ -665,8 +722,7 @@ pub fn inspect_corpus(path: &Path, top: usize) -> Result<CorpusInspectReport, St
         total_duration_ms,
         duration_percentiles,
         p99_duration_ms,
-        peak_overlap: peak,
-        overlapping_records,
+        concurrency,
         intent_to_green,
         b003_audit,
         top_repos,
@@ -751,15 +807,10 @@ pub fn inspect_to_json(report: &CorpusInspectReport) -> serde_json::Value {
             "percentiles": pct(&report.duration_percentiles),
             "p99_ms": report.p99_duration_ms,
         },
-        "concurrency": {
-            "peak_overlap": report.peak_overlap,
-            "overlapping_records": report.overlapping_records,
-            "storm_ge_2": report.peak_overlap >= 2,
-            "storm_ge_4": report.peak_overlap >= 4,
-            "storm_ge_15": report.peak_overlap >= 15,
-        },
+        "concurrency": concurrency_json(&report.concurrency),
         "intent_to_green": {
             "completed_loops": report.intent_to_green.loops.len(),
+            "unknown_timing_or_identity": report.intent_to_green.unknown_timing_or_identity,
             "unresolved_loops": report.intent_to_green.unresolved_loops,
             "percentiles": pct(&report.intent_to_green.intent_to_green),
         },
@@ -802,10 +853,7 @@ pub fn format_inspect(report: &CorpusInspectReport) -> String {
             report.total_duration_ms
         ));
     }
-    lines.push(format!(
-        "  concurrency: peak_overlap={}, overlapping_records={}",
-        report.peak_overlap, report.overlapping_records
-    ));
+    lines.push(concurrency_summary(&report.concurrency));
     if let Some(itg) = &report.intent_to_green.intent_to_green {
         lines.push(format!(
             "  intent_to_green: {} completed loops (p50={}ms p90={}ms p95={}ms), {} unresolved",
@@ -843,9 +891,35 @@ pub fn format_inspect(report: &CorpusInspectReport) -> String {
 /// # Errors
 /// File open/read errors.
 pub fn stratify_corpus(path: &Path, per_stratum: usize) -> Result<CorpusStratifyReport, String> {
+    stratify_with_bounds(path, per_stratum, None, &ClockBounds::default())
+}
+
+fn stratify_with_bounds(
+    path: &Path,
+    per_stratum: usize,
+    min_overlap: Option<u32>,
+    bounds: &ClockBounds,
+) -> Result<CorpusStratifyReport, String> {
     let lines = read_non_empty_lines(path)?;
     let line_refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-    let sample = select_stratified(&line_refs, per_stratum);
+    let concurrency = corpus_evidence(&line_refs, bounds, min_overlap.unwrap_or(2));
+    let sample = if min_overlap.is_some() {
+        // Keep malformed-line accounting and original indexes. Sampling first
+        // could erase a real storm or pick sequential work from the same run.
+        let indexes: Vec<_> = concurrency.members.iter().copied().collect();
+        let candidates: Vec<_> = indexes.iter().map(|&i| line_refs[i]).collect();
+        let mut sample = select_stratified(&candidates, per_stratum);
+        for i in &mut sample.selected_indexes {
+            *i = indexes[*i];
+        }
+        sample.skipped_malformed = line_refs
+            .iter()
+            .filter(|l| crate::stratified_selection::stratum_of(l).is_err())
+            .count();
+        sample
+    } else {
+        select_stratified(&line_refs, per_stratum)
+    };
     let b003_audit = audit_multi_repo_corpus(&line_refs);
 
     let mut selected_durations = Vec::with_capacity(sample.selected_indexes.len());
@@ -865,6 +939,8 @@ pub fn stratify_corpus(path: &Path, per_stratum: usize) -> Result<CorpusStratify
         path: path.display().to_string(),
         per_stratum,
         total_lines: lines.len(),
+        concurrency,
+        min_overlap,
         sample,
         b003_audit,
         selected_recorded_latency,
@@ -887,6 +963,9 @@ pub fn stratify_to_json(report: &CorpusStratifyReport) -> serde_json::Value {
         "path": report.path,
         "per_stratum": report.per_stratum,
         "total_lines": report.total_lines,
+        "concurrency": concurrency_json(&report.concurrency),
+        "min_overlap": report.min_overlap,
+        "selected_indexes": report.sample.selected_indexes,
         "strata_count": report.sample.coverage.len(),
         "selected_count": report.sample.selected_indexes.len(),
         "skipped_malformed": report.sample.skipped_malformed,
@@ -902,6 +981,7 @@ pub fn stratify_to_json(report: &CorpusStratifyReport) -> serde_json::Value {
 pub fn format_stratify(report: &CorpusStratifyReport) -> String {
     let mut lines = vec![
         format!("rabs-replay stratify: {}", report.path),
+        concurrency_summary(&report.concurrency),
         format!(
             "  {} lines -> {} strata -> {} selected (cap {}/stratum, {} malformed)",
             report.total_lines,
@@ -2238,8 +2318,13 @@ pub fn format_pair(report: &PairBenchmarkReport) -> String {
 pub fn run_from_args(args: &[String]) -> Result<String, String> {
     match parse_args(args)? {
         ReplayCliCommand::Help => Ok(usage().to_owned()),
-        ReplayCliCommand::Inspect { path, json, top } => {
-            let report = inspect_corpus(&path, top)?;
+        ReplayCliCommand::Inspect {
+            path,
+            json,
+            top,
+            clock_bounds,
+        } => {
+            let report = inspect_with_bounds(&path, top, &load_bounds(clock_bounds.as_deref())?)?;
             if json {
                 serde_json::to_string_pretty(&inspect_to_json(&report))
                     .map_err(|e| format!("json encode failed: {e}"))
@@ -2250,9 +2335,16 @@ pub fn run_from_args(args: &[String]) -> Result<String, String> {
         ReplayCliCommand::Stratify {
             path,
             per_stratum,
+            min_overlap,
+            clock_bounds,
             json,
         } => {
-            let report = stratify_corpus(&path, per_stratum)?;
+            let report = stratify_with_bounds(
+                &path,
+                per_stratum,
+                min_overlap,
+                &load_bounds(clock_bounds.as_deref())?,
+            )?;
             if json {
                 serde_json::to_string_pretty(&stratify_to_json(&report))
                     .map_err(|e| format!("json encode failed: {e}"))
@@ -2293,6 +2385,15 @@ pub fn run_from_args(args: &[String]) -> Result<String, String> {
 mod tests {
     use super::*;
 
+    fn timing(agent: u64, start: u64, end: u64) -> serde_json::Value {
+        serde_json::json!({
+            "version": 2, "clock_domain": 1, "session": 1, "agent": agent,
+            "ingress_unix_ms": start, "completion_unix_ms": end,
+            "start_ns": start * 1_000_000, "end_ns": end * 1_000_000,
+            "elapsed_ns": (end - start) * 1_000_000,
+        })
+    }
+
     fn write_sample_corpus(dir: &Path) -> PathBuf {
         let path = dir.join("invocations.ndjsonl");
         let lines = [
@@ -2308,7 +2409,8 @@ mod tests {
                 "outcome_kind": "exited",
                 "outcome_value": 101,
                 "duration_ms": 5_000_u64,
-                "recorded_at_unix_ms": 1_000_u64,
+                "recorded_at_unix_ms": 6_000_u64,
+                "timing": timing(1, 1000, 6000),
                 "ci_env": false,
             })
             .to_string(),
@@ -2324,7 +2426,8 @@ mod tests {
                 "outcome_kind": "exited",
                 "outcome_value": 0,
                 "duration_ms": 2_000_u64,
-                "recorded_at_unix_ms": 3_000_u64,
+                "recorded_at_unix_ms": 5_000_u64,
+                "timing": timing(2, 3000, 5000),
                 "ci_env": false,
             })
             .to_string(),
@@ -2340,7 +2443,8 @@ mod tests {
                 "outcome_kind": "signaled",
                 "outcome_value": 9,
                 "duration_ms": 15_000_u64,
-                "recorded_at_unix_ms": 4_000_u64,
+                "recorded_at_unix_ms": 19_000_u64,
+                "timing": timing(3, 4000, 19000),
                 "ci_env": true,
             })
             .to_string(),
@@ -2367,10 +2471,12 @@ mod tests {
         assert_eq!(inspected.ci_records, 1);
         assert_eq!(inspected.non_ci_records, 2);
         // Records overlap: [1000,6000), [3000,5000), [4000,19000) -> peak 3!
-        assert_eq!(inspected.peak_overlap, 3);
-        assert_eq!(inspected.overlapping_records, 3);
+        assert_eq!(inspected.concurrency.peak_overlap, 3);
+        assert_eq!(inspected.concurrency.overlapping_records, 3);
         assert_eq!(inspected.intent_to_green.loops.len(), 1);
-        assert_eq!(inspected.intent_to_green.unresolved_loops, 1);
+        // The green second agent cannot resolve the first agent's failure.
+        assert_eq!(inspected.intent_to_green.unresolved_loops, 2);
+        assert_eq!(inspected.intent_to_green.loops[0].invocations, 1);
         assert_eq!(inspected.top_repos[0].repo, "/work/repo_a");
         assert_eq!(inspected.top_repos[0].records, 2);
         let json = inspect_to_json(&inspected);
@@ -2382,6 +2488,7 @@ mod tests {
         assert_eq!(stratified.sample.skipped_malformed, 1);
         assert_eq!(stratified.sample.selected_indexes.len(), 3);
         let strat_json = stratify_to_json(&stratified);
+        assert_eq!(json["concurrency"], strat_json["concurrency"]);
         assert_eq!(strat_json["schema"], STRATIFY_SCHEMA);
         assert!(
             strat_json["benchmark_report"]["first_diagnostic_latency"]["not_instrumented"]
@@ -2669,6 +2776,7 @@ mod tests {
                 path: PathBuf::from("corpus.ndjsonl"),
                 json: true,
                 top: 5,
+                clock_bounds: None,
             }
         );
         let pair = parse_args(&[

@@ -29,7 +29,13 @@ fn binary_inspect_stratify_and_pair_emit_valid_json() {
             "outcome_kind": "exited",
             "outcome_value": 0,
             "duration_ms": 1200_u64,
-            "recorded_at_unix_ms": 10_000_u64,
+            "recorded_at_unix_ms": 20_000_u64,
+            "timing": {
+                "version": 2, "clock_domain": 1, "session": 1, "agent": 1,
+                "ingress_unix_ms": 10000, "completion_unix_ms": 11200,
+                "start_ns": 10_000_000_000_u64, "end_ns": 11_200_000_000_u64,
+                "elapsed_ns": 1_200_000_000_u64,
+            },
             "ci_env": false,
         })
         .to_string(),
@@ -45,7 +51,13 @@ fn binary_inspect_stratify_and_pair_emit_valid_json() {
             "outcome_kind": "exited",
             "outcome_value": 101,
             "duration_ms": 4500_u64,
-            "recorded_at_unix_ms": 10_500_u64,
+            "recorded_at_unix_ms": 15_000_u64,
+            "timing": {
+                "version": 2, "clock_domain": 1, "session": 1, "agent": 2,
+                "ingress_unix_ms": 10500, "completion_unix_ms": 15000,
+                "start_ns": 10_500_000_000_u64, "end_ns": 15_000_000_000_u64,
+                "elapsed_ns": 4_500_000_000_u64,
+            },
             "ci_env": true,
         })
         .to_string(),
@@ -87,6 +99,64 @@ fn binary_inspect_stratify_and_pair_emit_valid_json() {
     assert_eq!(stratify_json["schema"], "rabs.replay-stratify.v1");
     assert_eq!(stratify_json["selected_count"], 2);
     assert_eq!(stratify_json["skipped_malformed"], 1);
+    assert_eq!(stratify_json["concurrency"], inspect_json["concurrency"]);
+
+    // A legacy writer, a different clock, and a delayed write. Offset
+    // measurements must come from the separate file supplied by the caller.
+    let mixed = base.join("mixed.ndjsonl");
+    let mut legacy: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+    legacy["timing"] = serde_json::Value::Null;
+    let mut second: serde_json::Value = serde_json::from_str(&lines[1]).unwrap();
+    second["timing"]["clock_domain"] = 2.into();
+    fs::write(&mixed, format!("{legacy}\n{}\ncorrupt\n{second}", lines[0])).unwrap();
+    let bounds = base.join("bounds.json");
+    let offset = |domain| {
+        serde_json::json!({
+            "clock_domain": domain, "session": 1, "valid_from_ns": 0,
+            "valid_through_ns": 16_000_000_000_u64, "min_offset_ns": -10, "max_offset_ns": 10,
+        })
+    };
+    fs::write(
+        &bounds,
+        serde_json::json!({
+            "schema": "rabs.clock-bounds.v1", "bounds": [offset(1), offset(2)]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    for calibrated in [false, true] {
+        let run = |subcommand| {
+            let mut command = Command::new(replay_bin());
+            command.arg(subcommand).arg(&mixed).arg("--json");
+            if calibrated {
+                command.arg("--clock-bounds").arg(&bounds);
+            }
+            if subcommand == "stratify" {
+                command.args(["--min-overlap", "2"]);
+            }
+            let out = command.output().unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+        };
+        let inspect = run("inspect");
+        let stratify = run("stratify");
+        let evidence = &inspect["concurrency"];
+        assert_eq!(evidence, &stratify["concurrency"]);
+        assert_eq!(evidence["unknown_timing"], 1);
+        assert_eq!(evidence["eligible_records"], 2);
+        assert_eq!(evidence["possible_peak_overlap"], 2);
+        assert_eq!(evidence["peak_overlap"], if calibrated { 2 } else { 1 });
+        assert_eq!(stratify["skipped_malformed"], 1);
+        if calibrated {
+            assert_eq!(stratify["selected_indexes"], serde_json::json!([1, 3]));
+        } else {
+            assert_eq!(stratify["selected_count"], 0);
+        }
+    }
 
     let pair_out = Command::new(replay_bin())
         .args([

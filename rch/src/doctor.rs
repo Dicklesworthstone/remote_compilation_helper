@@ -2990,41 +2990,56 @@ fn reliability_repo_diagnostics(
                 ReliabilityCategory::RepoPresence,
                 "repo_convergence",
                 ReliabilitySeverity::Warning,
-                "Repo-convergence status is unavailable",
+                "Repo-convergence status is unavailable (coverage unknown)",
                 ReliabilityReasonCode::RepoConvergenceUnavailable,
             )
-            .with_remediation("rch daemon start", "rch status --json"),
+            .with_remediation("rch convergence status", "rch daemon status"),
         ];
     };
 
     let summary = &convergence.summary;
     let mut diagnostics = Vec::new();
-    let (severity, code, message) = if summary.failed > 0 {
+    let (severity, code, message, remediation) = if summary.failed > 0 {
         (
             ReliabilitySeverity::Critical,
             ReliabilityReasonCode::RepoConvergenceFailed,
             format!("{} worker(s) failed repo convergence", summary.failed),
+            ("rch convergence status", "rch status --json"),
         )
-    } else if summary.drifting > 0 || summary.stale > 0 {
+    } else if summary.drifting > 0 || summary.converging > 0 || summary.stale > 0 {
         (
             ReliabilitySeverity::Warning,
             ReliabilityReasonCode::RepoConvergenceDrift,
             format!(
-                "{} drifting and {} stale worker(s)",
-                summary.drifting, summary.stale
+                "{} drifting, {} converging, and {} stale worker(s)",
+                summary.drifting, summary.converging, summary.stale
             ),
+            ("rch convergence status", "rch status --json"),
         )
-    } else if summary.total_workers == 0 {
+    } else if summary.total_workers == 0 || convergence.status == "unknown" {
         (
-            ReliabilitySeverity::Info,
+            ReliabilitySeverity::Warning,
             ReliabilityReasonCode::RepoConvergenceNoWorkers,
-            "No worker repo-convergence records were reported".to_string(),
+            "No worker repo-convergence records were reported (coverage unknown)".to_string(),
+            ("rch convergence status", "rch status --json"),
+        )
+    } else if !convergence.untracked_workers.is_empty() || convergence.status == "partial" {
+        (
+            ReliabilitySeverity::Warning,
+            ReliabilityReasonCode::RepoConvergenceDrift,
+            format!(
+                "Partial repo-convergence coverage: {} worker(s) untracked ({})",
+                convergence.untracked_workers.len(),
+                convergence.untracked_workers.join(", ")
+            ),
+            ("rch convergence status", "rch status --workers --json"),
         )
     } else {
         (
             ReliabilitySeverity::Pass,
             ReliabilityReasonCode::RepoConvergenceReady,
             format!("{} worker(s) are repo-converged", summary.ready),
+            ("rch convergence status", "rch status --json"),
         )
     };
 
@@ -3036,21 +3051,21 @@ fn reliability_repo_diagnostics(
         code,
     )
     .with_details(format!(
-        "status={}, total={}, ready={}, converging={}, drifting={}, failed={}, stale={}",
+        "status={}, total={}, ready={}, converging={}, drifting={}, failed={}, stale={}, untracked={}",
         convergence.status,
         summary.total_workers,
         summary.ready,
         summary.converging,
         summary.drifting,
         summary.failed,
-        summary.stale
+        summary.stale,
+        convergence.untracked_workers.len()
     ));
     if matches!(
         severity,
         ReliabilitySeverity::Critical | ReliabilitySeverity::Warning
     ) {
-        summary_diag =
-            summary_diag.with_remediation("rch workers probe --all", "rch status --json");
+        summary_diag = summary_diag.with_remediation(remediation.0, remediation.1);
     }
     diagnostics.push(summary_diag);
 
@@ -7478,10 +7493,81 @@ mod tests {
     #[test]
     fn repo_diagnostics_unavailable_when_convergence_missing() {
         let diags = reliability_repo_diagnostics(None);
-        assert!(
-            diags
-                .iter()
-                .any(|d| d.code == ReliabilityReasonCode::RepoConvergenceUnavailable)
+        assert!(diags.iter().any(
+            |d| d.code == ReliabilityReasonCode::RepoConvergenceUnavailable
+                && d.severity == ReliabilitySeverity::Warning
+        ));
+    }
+
+    #[test]
+    fn repo_diagnostics_empty_and_partial_never_report_healthy() {
+        let empty = RepoConvergenceStatusFromApi {
+            status: "unknown".to_string(),
+            workers: vec![],
+            summary: crate::status_types::ConvergenceSummaryFromApi {
+                total_workers: 0,
+                ready: 0,
+                drifting: 0,
+                converging: 0,
+                failed: 0,
+                stale: 0,
+            },
+            untracked_workers: vec![],
+        };
+        let diags = reliability_repo_diagnostics(Some(&empty));
+        assert_eq!(diags.len(), 1);
+        assert_eq!(
+            diags[0].code,
+            ReliabilityReasonCode::RepoConvergenceNoWorkers
+        );
+        assert_eq!(
+            diags[0].severity,
+            ReliabilitySeverity::Warning,
+            "empty convergence set (RCH-R303) must warn rather than claiming Healthy"
+        );
+        assert_eq!(aggregate_verdict(&diags), ReliabilityVerdict::Degraded);
+
+        let partial = RepoConvergenceStatusFromApi {
+            status: "partial".to_string(),
+            workers: vec![crate::status_types::ConvergenceWorkerViewFromApi {
+                worker_id: "w1".to_string(),
+                drift_state: "ready".to_string(),
+                drift_confidence: 1.0,
+                required_repos: vec![],
+                synced_repos: vec![],
+                missing_repos: vec![],
+                attempt_budget_remaining: 3,
+                time_budget_remaining_ms: 120_000,
+                last_status_check_unix_ms: 1,
+                remediation: vec![],
+            }],
+            summary: crate::status_types::ConvergenceSummaryFromApi {
+                total_workers: 1,
+                ready: 1,
+                drifting: 0,
+                converging: 0,
+                failed: 0,
+                stale: 0,
+            },
+            untracked_workers: vec!["w2".to_string()],
+        };
+        let partial_diags = reliability_repo_diagnostics(Some(&partial));
+        assert_eq!(partial_diags[0].severity, ReliabilitySeverity::Warning);
+        assert_eq!(
+            aggregate_verdict(&partial_diags),
+            ReliabilityVerdict::Degraded
+        );
+
+        let healthy = RepoConvergenceStatusFromApi {
+            status: "healthy".to_string(),
+            untracked_workers: vec![],
+            ..partial
+        };
+        let healthy_diags = reliability_repo_diagnostics(Some(&healthy));
+        assert_eq!(healthy_diags[0].severity, ReliabilitySeverity::Pass);
+        assert_eq!(
+            aggregate_verdict(&healthy_diags),
+            ReliabilityVerdict::Healthy
         );
     }
 

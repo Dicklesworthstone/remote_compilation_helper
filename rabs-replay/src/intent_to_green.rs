@@ -7,14 +7,13 @@
 //! matters spans the whole loop. This module stitches B002 corpus
 //! records into those loops:
 //!
-//! - records group by repo (the redacted cwd — one agent loop lives in
-//!   one working tree) and order by arrival time;
+//! - records group by repo, benchmark run, agent and monotonic clock.
+//!   Missing boundaries or identities are counted separately;
 //! - a LOOP starts at the first invocation after a green state (or the
 //!   session's first record) — that invocation is the observable proxy
 //!   for "the agent formed an intent";
 //! - the loop ends at the first invocation that exits 0 — GREEN — and
-//!   intent-to-green is `green.end - loop_start.begin` (wall clock,
-//!   from the recorded timestamps);
+//!   intent-to-green is `green.end - loop_start.begin` on that clock;
 //! - a session that ends RED leaves an UNRESOLVED loop: counted and
 //!   reported, never dropped — a corpus where half the loops never
 //!   green is a finding, not noise;
@@ -29,14 +28,17 @@
 
 use crate::ReplaySkip;
 use crate::benchmark_report::{MetricGroup, Percentiles, percentiles};
+use crate::scenario_labels::InvocationTiming;
 
 /// One timeline event parsed from a corpus line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimelineEvent {
     /// Repo identity (redacted cwd).
     pub repo: String,
-    /// Arrival wall-clock (Unix ms).
+    /// Writer time, retained for legacy command histories.
     pub recorded_at_unix_ms: u64,
+    /// Validated wrapper boundaries when available.
+    pub timing: Option<InvocationTiming>,
     /// Duration (ms).
     pub duration_ms: u64,
     /// Whether the invocation exited 0 (GREEN).
@@ -67,6 +69,7 @@ pub fn parse_timeline_event(line: &str) -> Result<TimelineEvent, ReplaySkip> {
     Ok(TimelineEvent {
         repo,
         recorded_at_unix_ms,
+        timing: InvocationTiming::parse(&value),
         duration_ms: value["duration_ms"].as_u64().unwrap_or(0),
         green: value["outcome_kind"] == "exited" && value["outcome_value"] == 0,
     })
@@ -98,6 +101,8 @@ pub struct IntentToGreenReport {
     pub unresolved_loops: usize,
     /// Malformed lines skipped (counted, never silent).
     pub skipped_malformed: usize,
+    /// Records that cannot be placed on an identified agent's timeline.
+    pub unknown_timing_or_identity: usize,
     /// Per-stage decomposition of the north-star metric: needs the
     /// stage taps (queueing/transfer/materialization/…); typed as
     /// not-instrumented until they exist.
@@ -105,46 +110,47 @@ pub struct IntentToGreenReport {
 }
 
 /// Reconstruct agent loops from corpus lines. Lines may arrive in any
-/// order; events sort by (repo, arrival).
+/// order. A green result can only resolve its own agent's loop.
 #[must_use]
 pub fn reconstruct(lines: &[&str]) -> IntentToGreenReport {
-    let mut events: Vec<TimelineEvent> = Vec::new();
+    let mut sessions = BTreeMap::new();
     let mut skipped_malformed = 0;
+    let mut unknown_timing_or_identity = 0;
     for line in lines {
         match parse_timeline_event(line) {
-            Ok(event) => events.push(event),
+            Ok(event) => {
+                let Some(t) = event.timing else {
+                    unknown_timing_or_identity += 1;
+                    continue;
+                };
+                let (Some(run), Some(agent)) = (t.session, t.agent) else {
+                    unknown_timing_or_identity += 1;
+                    continue;
+                };
+                sessions
+                    .entry((event.repo, run, agent, t.domain))
+                    .or_insert_with(Vec::new)
+                    .push((t.start_ns, t.end_ns, t.ingress_ms, event.green));
+            }
             Err(_) => skipped_malformed += 1,
         }
     }
-    events.sort_by(|a, b| {
-        (a.repo.as_str(), a.recorded_at_unix_ms).cmp(&(b.repo.as_str(), b.recorded_at_unix_ms))
-    });
 
     let mut loops: Vec<AgentLoop> = Vec::new();
     let mut unresolved_loops = 0;
-    let mut index = 0;
-    while index < events.len() {
-        let repo = events[index].repo.clone();
-        // One repo's session slice.
-        let mut end = index;
-        while end < events.len() && events[end].repo == repo {
-            end += 1;
-        }
-        let session = &events[index..end];
+    for ((repo, _, _, _), mut session) in sessions {
+        session.sort_unstable();
         // Walk loops: start at first record (or first after a green),
         // close at the first green.
-        let mut loop_start: Option<(u64, usize)> = None;
-        for event in session {
-            let (started, count) = loop_start.get_or_insert((event.recorded_at_unix_ms, 0));
+        let mut loop_start = None;
+        for (start, end, wall, green) in session {
+            let (started, ingress_ms, count) = loop_start.get_or_insert((start, wall, 0));
             *count += 1;
-            if event.green {
+            if green {
                 loops.push(AgentLoop {
                     repo: repo.clone(),
-                    started_at_unix_ms: *started,
-                    intent_to_green_ms: event
-                        .recorded_at_unix_ms
-                        .saturating_add(event.duration_ms)
-                        .saturating_sub(*started),
+                    started_at_unix_ms: *ingress_ms,
+                    intent_to_green_ms: (end - *started) / 1_000_000,
                     invocations: *count,
                 });
                 loop_start = None;
@@ -153,7 +159,6 @@ pub fn reconstruct(lines: &[&str]) -> IntentToGreenReport {
         if loop_start.is_some() {
             unresolved_loops += 1;
         }
-        index = end;
     }
     loops.sort_by_key(|l| l.started_at_unix_ms);
     let durations: Vec<u64> = loops.iter().map(|l| l.intent_to_green_ms).collect();
@@ -162,6 +167,7 @@ pub fn reconstruct(lines: &[&str]) -> IntentToGreenReport {
         loops,
         unresolved_loops,
         skipped_malformed,
+        unknown_timing_or_identity,
         stage_breakdown: MetricGroup::NotInstrumented {
             needs: "per-stage taps (queueing/capture/key/lookup/transfer/execution/\
                     materialization/notification/cancellation/retries)",
@@ -193,6 +199,7 @@ pub fn report_to_ndjson(report: &IntentToGreenReport) -> String {
         "completed_loops": report.loops.len(),
         "unresolved_loops": report.unresolved_loops,
         "skipped_malformed": report.skipped_malformed,
+        "unknown_timing_or_identity": report.unknown_timing_or_identity,
         "intent_to_green": latency,
         "stage_breakdown": stage,
     })
@@ -348,7 +355,9 @@ pub fn parse_command_sequence_event(line: &str) -> Result<CommandSequenceEvent, 
 
     Ok(CommandSequenceEvent {
         repo: timeline.repo,
-        recorded_at_unix_ms: timeline.recorded_at_unix_ms,
+        recorded_at_unix_ms: timeline
+            .timing
+            .map_or(timeline.recorded_at_unix_ms, |t| t.ingress_ms),
         duration_ms: timeline.duration_ms,
         green: timeline.green,
         command,
@@ -745,8 +754,18 @@ mod tests {
 
     fn line(repo: &str, at_ms: u64, duration_ms: u64, exit: i64) -> String {
         serde_json::json!({
+            "schema": "rabs.invocation-record",
+            "schema_version": 1,
+            "tool": "CargoWholeCommand",
+            "argv_redacted": ["cargo check"],
             "cwd_redacted": repo,
-            "recorded_at_unix_ms": at_ms,
+            "recorded_at_unix_ms": at_ms + duration_ms,
+            "timing": {
+                "version": 2, "clock_domain": 1, "session": 1, "agent": 1,
+                "ingress_unix_ms": at_ms, "completion_unix_ms": at_ms + duration_ms,
+                "start_ns": at_ms * 1_000_000, "end_ns": (at_ms + duration_ms) * 1_000_000,
+                "elapsed_ns": duration_ms * 1_000_000,
+            },
             "duration_ms": duration_ms,
             "outcome_kind": "exited",
             "outcome_value": exit,
@@ -780,6 +799,27 @@ mod tests {
         assert_eq!(p.p50_ms, 6_000);
         assert_eq!(p.p95_ms, 10_000);
         assert_eq!(p.samples, 2);
+    }
+
+    #[test]
+    fn b012_delayed_red_and_another_agents_green_do_not_join() {
+        let mut red: serde_json::Value = serde_json::from_str(&line("~/a", 100, 1, 1)).unwrap();
+        red["recorded_at_unix_ms"] = 9_999.into();
+        let mut other = red.clone();
+        other["timing"]["agent"] = 2.into();
+        let mut legacy = red.clone();
+        legacy["timing"] = serde_json::Value::Null;
+        let report = reconstruct(&[
+            &line("~/a", 200, 30, 0),
+            &other.to_string(),
+            &legacy.to_string(),
+            &red.to_string(),
+        ]);
+        assert_eq!(report.loops.len(), 1);
+        assert_eq!(report.loops[0].intent_to_green_ms, 130);
+        assert_eq!(report.loops[0].invocations, 2);
+        assert_eq!(report.unresolved_loops, 1);
+        assert_eq!(report.unknown_timing_or_identity, 1);
     }
 
     #[test]

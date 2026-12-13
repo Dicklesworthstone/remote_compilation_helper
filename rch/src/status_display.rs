@@ -853,8 +853,12 @@ fn render_convergence_summary_to<W: Write>(
         style.error("failed")
     } else if s.drifting > 0 || s.converging > 0 {
         style.warning("drifting")
+    } else if s.total_workers == 0 || convergence.status == "unknown" {
+        style.warning("unknown")
     } else if s.stale > 0 && s.ready == 0 {
         style.warning("stale")
+    } else if !convergence.untracked_workers.is_empty() || convergence.status == "partial" {
+        style.warning("partial")
     } else {
         style.success("ready")
     };
@@ -870,6 +874,17 @@ fn render_convergence_summary_to<W: Write>(
         s.failed,
         s.stale
     )?;
+
+    if !convergence.untracked_workers.is_empty() {
+        writeln!(
+            out,
+            "  {} {} {} ({})",
+            style.key("Untracked"),
+            style.muted(":"),
+            convergence.untracked_workers.len(),
+            style.muted(&convergence.untracked_workers.join(", "))
+        )?;
+    }
 
     // Show details for non-ready workers
     for w in &convergence.workers {
@@ -1906,5 +1921,63 @@ mod tests {
         assert!(output.contains("Running (not responding)"));
         assert!(!output.contains("Start with: rch daemon start"));
         info!("PASS: basic status running message rendered");
+    }
+
+    #[test]
+    fn test_render_convergence_summary_distinguishes_unknown_partial_stale_and_ready() {
+        let _guard = test_guard!();
+        let style = Theme::new(false, true, false);
+
+        // 0 tracked workers MUST render "unknown", NEVER "ready"!
+        let empty_conv = crate::status_types::RepoConvergenceStatusFromApi {
+            status: "unknown".to_string(),
+            workers: vec![],
+            summary: crate::status_types::ConvergenceSummaryFromApi {
+                total_workers: 0,
+                ready: 0,
+                drifting: 0,
+                converging: 0,
+                failed: 0,
+                stale: 0,
+            },
+            untracked_workers: vec![],
+        };
+        let mut buf = Vec::new();
+        render_convergence_summary_to(&mut buf, &empty_conv, &style).expect("render empty");
+        let empty_out = String::from_utf8(buf).expect("utf8");
+        assert!(empty_out.contains("unknown (0 ready, 0 drifting, 0 failed, 0 stale)"));
+        assert!(!empty_out.contains("State : ready"));
+
+        // Partial coverage MUST render "partial" and list untracked workers.
+        let partial_conv = crate::status_types::RepoConvergenceStatusFromApi {
+            status: "partial".to_string(),
+            workers: vec![crate::status_types::ConvergenceWorkerViewFromApi {
+                worker_id: "w1".to_string(),
+                drift_state: "ready".to_string(),
+                drift_confidence: 1.0,
+                required_repos: vec![],
+                synced_repos: vec![],
+                missing_repos: vec![],
+                attempt_budget_remaining: 3,
+                time_budget_remaining_ms: 120_000,
+                last_status_check_unix_ms: 1,
+                remediation: vec![],
+            }],
+            summary: crate::status_types::ConvergenceSummaryFromApi {
+                total_workers: 1,
+                ready: 1,
+                drifting: 0,
+                converging: 0,
+                failed: 0,
+                stale: 0,
+            },
+            untracked_workers: vec!["w2".to_string()],
+        };
+        let mut buf = Vec::new();
+        render_convergence_summary_to(&mut buf, &partial_conv, &style).expect("render partial");
+        let partial_out = String::from_utf8(buf).expect("utf8");
+        assert!(partial_out.contains("partial (1 ready, 0 drifting, 0 failed, 0 stale)"));
+        assert!(partial_out.contains("Untracked"));
+        assert!(partial_out.contains("w2"));
     }
 }

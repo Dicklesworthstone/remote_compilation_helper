@@ -373,6 +373,9 @@ pub struct RepoConvergenceStatusFromApi {
     pub status: String,
     pub workers: Vec<ConvergenceWorkerViewFromApi>,
     pub summary: ConvergenceSummaryFromApi,
+    /// Assignable pool workers with no convergence observations yet (missing coverage).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub untracked_workers: Vec<String>,
 }
 
 // ============================================================================
@@ -827,6 +830,28 @@ pub fn generate_convergence_remediations(
 ) -> Vec<RemediationHint> {
     let mut hints = Vec::new();
 
+    if convergence.summary.total_workers == 0 || convergence.status == "unknown" {
+        hints.push(RemediationHint {
+            reason_code: "convergence_missing_coverage".into(),
+            severity: "warning".into(),
+            message: "No repo convergence observations recorded yet (coverage unknown)".into(),
+            suggested_action: "rch convergence status".into(),
+            worker_id: None,
+        });
+    } else if !convergence.untracked_workers.is_empty() || convergence.status == "partial" {
+        hints.push(RemediationHint {
+            reason_code: "convergence_missing_coverage".into(),
+            severity: "warning".into(),
+            message: format!(
+                "{} assignable worker(s) lack repo convergence coverage: {}",
+                convergence.untracked_workers.len(),
+                convergence.untracked_workers.join(", ")
+            ),
+            suggested_action: "rch convergence status".into(),
+            worker_id: None,
+        });
+    }
+
     for w in &convergence.workers {
         match w.drift_state.as_str() {
             "drifting" => {
@@ -839,7 +864,7 @@ pub fn generate_convergence_remediations(
                     reason_code: "convergence_drifting".into(),
                     severity: "warning".into(),
                     message: format!("Worker {} repos drifting{}", w.worker_id, missing),
-                    suggested_action: format!("rch sync --force --worker {}", w.worker_id),
+                    suggested_action: format!("rch convergence dry-run {}", w.worker_id),
                     worker_id: Some(w.worker_id.clone()),
                 });
             }
@@ -851,7 +876,7 @@ pub fn generate_convergence_remediations(
                         "Worker {} convergence failed (budget: {} attempts, {}ms remaining)",
                         w.worker_id, w.attempt_budget_remaining, w.time_budget_remaining_ms
                     ),
-                    suggested_action: format!("rch sync --force --worker {}", w.worker_id),
+                    suggested_action: format!("rch convergence repair {}", w.worker_id),
                     worker_id: Some(w.worker_id.clone()),
                 });
             }
@@ -860,7 +885,7 @@ pub fn generate_convergence_remediations(
                     reason_code: "convergence_stale".into(),
                     severity: "info".into(),
                     message: format!("Worker {} convergence data stale", w.worker_id),
-                    suggested_action: format!("rch sync --dry-run --worker {}", w.worker_id),
+                    suggested_action: format!("rch convergence dry-run {}", w.worker_id),
                     worker_id: Some(w.worker_id.clone()),
                 });
             }
@@ -2371,6 +2396,7 @@ mod tests {
                 failed: 0,
                 stale: 0,
             },
+            untracked_workers: vec![],
         };
         let hints = generate_convergence_remediations(&conv);
 
@@ -2381,7 +2407,7 @@ mod tests {
         assert_eq!(drift.len(), 1);
         assert_eq!(drift[0].severity, "warning");
         assert!(drift[0].message.contains("repo-a"));
-        assert_eq!(drift[0].suggested_action, "rch sync --force --worker w1");
+        assert_eq!(drift[0].suggested_action, "rch convergence dry-run w1");
     }
 
     #[test]
@@ -2409,6 +2435,7 @@ mod tests {
                 failed: 1,
                 stale: 0,
             },
+            untracked_workers: vec![],
         };
         let hints = generate_convergence_remediations(&conv);
 
@@ -2418,7 +2445,7 @@ mod tests {
             .collect();
         assert_eq!(failed.len(), 1);
         assert_eq!(failed[0].severity, "critical");
-        assert_eq!(failed[0].suggested_action, "rch sync --force --worker w2");
+        assert_eq!(failed[0].suggested_action, "rch convergence repair w2");
     }
 
     #[test]
@@ -2446,6 +2473,7 @@ mod tests {
                 failed: 0,
                 stale: 1,
             },
+            untracked_workers: vec![],
         };
         let hints = generate_convergence_remediations(&conv);
 
@@ -2455,7 +2483,7 @@ mod tests {
             .collect();
         assert_eq!(stale.len(), 1);
         assert_eq!(stale[0].severity, "info");
-        assert_eq!(stale[0].suggested_action, "rch sync --dry-run --worker w3");
+        assert_eq!(stale[0].suggested_action, "rch convergence dry-run w3");
     }
 
     #[test]
@@ -2483,12 +2511,36 @@ mod tests {
                 failed: 0,
                 stale: 0,
             },
+            untracked_workers: vec![],
         };
         let hints = generate_convergence_remediations(&conv);
         assert!(
             hints.is_empty(),
             "ready convergence should produce no hints"
         );
+    }
+
+    #[test]
+    fn test_convergence_remediation_missing_coverage_warns() {
+        let _guard = test_guard!();
+        let conv = RepoConvergenceStatusFromApi {
+            status: "unknown".to_string(),
+            workers: vec![],
+            summary: ConvergenceSummaryFromApi {
+                total_workers: 0,
+                ready: 0,
+                drifting: 0,
+                converging: 0,
+                failed: 0,
+                stale: 0,
+            },
+            untracked_workers: vec!["w1".to_string()],
+        };
+        let hints = generate_convergence_remediations(&conv);
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].reason_code, "convergence_missing_coverage");
+        assert_eq!(hints[0].severity, "warning");
+        assert_eq!(hints[0].suggested_action, "rch convergence status");
     }
 
     #[test]
@@ -2516,6 +2568,7 @@ mod tests {
                 failed: 0,
                 stale: 0,
             },
+            untracked_workers: vec![],
         };
         let hints = generate_convergence_remediations(&conv);
 

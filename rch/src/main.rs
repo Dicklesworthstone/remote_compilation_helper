@@ -430,6 +430,22 @@ to clean up. Use --force to immediately terminate with SIGKILL."#)]
         dry_run: bool,
     },
 
+    /// Inspect repo convergence status, preview scoped actions, or authorize targeted repair
+    #[command(after_help = r#"EXAMPLES:
+    rch convergence status                 # Fleet repo convergence status
+    rch convergence status --worker css    # Single-worker convergence status
+    rch convergence dry-run css            # Read-only preview of scoped candidates (zero writes)
+    rch convergence repair css             # Authorized repair + independent observation refresh
+    rch convergence status --json          # Machine-readable JSON envelope
+
+Distinct from 'rch sync --force' (which invalidates RCH-managed worker caches under
+transfer.remote_base). Repair revalidates worker identity, admission, active build
+ownership, and path allowlists before mutating any state."#)]
+    Convergence {
+        #[command(subcommand)]
+        action: commands::convergence::ConvergenceAction,
+    },
+
     /// Force-resync stale worker caches for a project's path-dependency closure
     #[command(after_help = r#"EXAMPLES:
     rch sync --project .                 # Preview: what force-resync would invalidate
@@ -2675,6 +2691,7 @@ async fn dispatch_command(cli: Cli, ctx: Arc<OutputContext>) -> Result<()> {
                 yes,
                 dry_run,
             } => commands::cancel_build(build_id, all, force, yes, dry_run, &ctx).await,
+            Commands::Convergence { action } => commands::convergence::run(action, &ctx).await,
             Commands::Sync {
                 force,
                 worker,
@@ -3090,188 +3107,203 @@ fn schema_json_for_command(command: &Option<Commands>) -> Result<String> {
         DiagnoseResponse, HookActionResponse, WorkersListResponse,
     };
 
-    let schema_json = match command {
-        Some(Commands::Config { action }) => match action {
-            ConfigAction::Lint => {
+    let schema_json =
+        match command {
+            Some(Commands::Config { action }) => match action {
+                ConfigAction::Lint => {
+                    let schema = SchemaSettings::draft07()
+                        .into_generator()
+                        .into_root_schema_for::<ConfigLintResponse>();
+                    serde_json::to_string_pretty(&schema)?
+                }
+                ConfigAction::Doctor => {
+                    let schema = SchemaSettings::draft07()
+                        .into_generator()
+                        .into_root_schema_for::<ConfigDoctorResponse>();
+                    serde_json::to_string_pretty(&schema)?
+                }
+                ConfigAction::Diff => {
+                    let schema = SchemaSettings::draft07()
+                        .into_generator()
+                        .into_root_schema_for::<ConfigDiffResponse>();
+                    serde_json::to_string_pretty(&schema)?
+                }
+                ConfigAction::Show { .. } => {
+                    let schema = SchemaSettings::draft07()
+                        .into_generator()
+                        .into_root_schema_for::<ConfigShowResponse>();
+                    serde_json::to_string_pretty(&schema)?
+                }
+                ConfigAction::Get { .. } => {
+                    let schema = SchemaSettings::draft07()
+                        .into_generator()
+                        .into_root_schema_for::<ConfigGetResponse>();
+                    serde_json::to_string_pretty(&schema)?
+                }
+                ConfigAction::Reset { .. } => {
+                    let schema = SchemaSettings::draft07()
+                        .into_generator()
+                        .into_root_schema_for::<ConfigResetResponse>();
+                    serde_json::to_string_pretty(&schema)?
+                }
+                ConfigAction::Validate => {
+                    let schema = SchemaSettings::draft07()
+                        .into_generator()
+                        .into_root_schema_for::<ConfigValidationResponse>();
+                    serde_json::to_string_pretty(&schema)?
+                }
+                _ => {
+                    eprintln!(
+                        "No JSON Schema available for 'config {}' output",
+                        action.as_str()
+                    );
+                    std::process::exit(1);
+                }
+            },
+            Some(Commands::Workers { action }) => match action {
+                WorkersAction::List { .. } => {
+                    let schema = SchemaSettings::draft07()
+                        .into_generator()
+                        .into_root_schema_for::<WorkersListResponse>();
+                    serde_json::to_string_pretty(&schema)?
+                }
+                _ => {
+                    eprintln!(
+                        "No JSON Schema available for 'workers {}' output",
+                        action.as_str()
+                    );
+                    std::process::exit(1);
+                }
+            },
+            Some(Commands::Daemon { action }) => match action {
+                DaemonAction::Status => {
+                    let schema = SchemaSettings::draft07()
+                        .into_generator()
+                        .into_root_schema_for::<DaemonStatusResponse>();
+                    serde_json::to_string_pretty(&schema)?
+                }
+                _ => {
+                    eprintln!(
+                        "No JSON Schema available for 'daemon {}' output",
+                        action.as_str()
+                    );
+                    std::process::exit(1);
+                }
+            },
+            Some(Commands::Diagnose { .. }) => {
                 let schema = SchemaSettings::draft07()
                     .into_generator()
-                    .into_root_schema_for::<ConfigLintResponse>();
+                    .into_root_schema_for::<DiagnoseResponse>();
                 serde_json::to_string_pretty(&schema)?
             }
-            ConfigAction::Doctor => {
+            Some(Commands::Why {
+                action: commands::why::WhyAction::Action { .. },
+            }) => {
                 let schema = SchemaSettings::draft07()
                     .into_generator()
-                    .into_root_schema_for::<ConfigDoctorResponse>();
+                    .into_root_schema_for::<commands::why::ActionExplanation>();
                 serde_json::to_string_pretty(&schema)?
             }
-            ConfigAction::Diff => {
+            Some(Commands::Why {
+                action:
+                    commands::why::WhyAction::Miss {
+                        prior_key: Some(_), ..
+                    },
+            }) => {
                 let schema = SchemaSettings::draft07()
                     .into_generator()
-                    .into_root_schema_for::<ConfigDiffResponse>();
+                    .into_root_schema_for::<commands::why::StoredMissExplanation>();
                 serde_json::to_string_pretty(&schema)?
             }
-            ConfigAction::Show { .. } => {
+            Some(Commands::Why {
+                action: commands::why::WhyAction::Miss { .. },
+            }) => {
                 let schema = SchemaSettings::draft07()
                     .into_generator()
-                    .into_root_schema_for::<ConfigShowResponse>();
+                    .into_root_schema_for::<commands::why::MissExplanation>();
                 serde_json::to_string_pretty(&schema)?
             }
-            ConfigAction::Get { .. } => {
+            Some(Commands::Why {
+                action: commands::why::WhyAction::Refusal { .. },
+            }) => {
                 let schema = SchemaSettings::draft07()
                     .into_generator()
-                    .into_root_schema_for::<ConfigGetResponse>();
+                    .into_root_schema_for::<commands::why::RefusalExplanation>();
                 serde_json::to_string_pretty(&schema)?
             }
-            ConfigAction::Reset { .. } => {
+            Some(Commands::Why {
+                action: commands::why::WhyAction::Fragmentation { .. },
+            }) => {
                 let schema = SchemaSettings::draft07()
                     .into_generator()
-                    .into_root_schema_for::<ConfigResetResponse>();
+                    .into_root_schema_for::<commands::why::FragmentationReport>();
                 serde_json::to_string_pretty(&schema)?
             }
-            ConfigAction::Validate => {
+            Some(Commands::Rabs {
+                action: commands::rabs_gc::RabsCommand::Telemetry { .. },
+            }) => {
                 let schema = SchemaSettings::draft07()
                     .into_generator()
-                    .into_root_schema_for::<ConfigValidationResponse>();
+                    .into_root_schema_for::<commands::rabs_gc::CasTelemetryReceipt>();
                 serde_json::to_string_pretty(&schema)?
+            }
+            Some(Commands::Convergence { action }) => {
+                let schema = match action {
+                commands::convergence::ConvergenceAction::Status { .. } => SchemaSettings::draft07()
+                    .into_generator()
+                    .into_root_schema_for::<commands::convergence::ConvergenceStatusOutput>(),
+                commands::convergence::ConvergenceAction::DryRun { .. } => SchemaSettings::draft07()
+                    .into_generator()
+                    .into_root_schema_for::<commands::convergence::ConvergenceDryRunOutput>(),
+                commands::convergence::ConvergenceAction::Repair { .. } => SchemaSettings::draft07()
+                    .into_generator()
+                    .into_root_schema_for::<commands::convergence::ConvergenceRepairOutput>(),
+            };
+                serde_json::to_string_pretty(&schema)?
+            }
+            Some(Commands::Advise(_)) => {
+                let schema = SchemaSettings::draft07()
+                    .into_generator()
+                    .into_root_schema_for::<commands::advise::AdviseReport>();
+                serde_json::to_string_pretty(&schema)?
+            }
+            Some(Commands::Hook { action }) => match action {
+                HookAction::Install | HookAction::Uninstall { .. } | HookAction::Status => {
+                    let schema = SchemaSettings::draft07()
+                        .into_generator()
+                        .into_root_schema_for::<HookActionResponse>();
+                    serde_json::to_string_pretty(&schema)?
+                }
+                _ => {
+                    eprintln!(
+                        "No JSON Schema available for 'hook {}' output",
+                        action.as_str()
+                    );
+                    std::process::exit(1);
+                }
+            },
+            None => {
+                eprintln!("Usage: rch --schema <command> [subcommand]");
+                eprintln!();
+                eprintln!("Available schemas:");
+                eprintln!("  rch --schema config lint       # ConfigLintResponse");
+                eprintln!("  rch --schema config diff       # ConfigDiffResponse");
+                eprintln!("  rch --schema config show       # ConfigShowResponse");
+                eprintln!("  rch --schema config get        # ConfigGetResponse");
+                eprintln!("  rch --schema config reset      # ConfigResetResponse");
+                eprintln!("  rch --schema config validate   # ConfigValidationResponse");
+                eprintln!("  rch --schema workers list      # WorkersListResponse");
+                eprintln!("  rch --schema daemon status     # DaemonStatusResponse");
+                eprintln!("  rch --schema diagnose <cmd>    # DiagnoseResponse");
+                eprintln!("  rch --schema hook install      # HookActionResponse");
+                eprintln!("  rch --schema advise            # AdviseReport");
+                std::process::exit(0);
             }
             _ => {
-                eprintln!(
-                    "No JSON Schema available for 'config {}' output",
-                    action.as_str()
-                );
+                eprintln!("No JSON Schema available for this command");
                 std::process::exit(1);
             }
-        },
-        Some(Commands::Workers { action }) => match action {
-            WorkersAction::List { .. } => {
-                let schema = SchemaSettings::draft07()
-                    .into_generator()
-                    .into_root_schema_for::<WorkersListResponse>();
-                serde_json::to_string_pretty(&schema)?
-            }
-            _ => {
-                eprintln!(
-                    "No JSON Schema available for 'workers {}' output",
-                    action.as_str()
-                );
-                std::process::exit(1);
-            }
-        },
-        Some(Commands::Daemon { action }) => match action {
-            DaemonAction::Status => {
-                let schema = SchemaSettings::draft07()
-                    .into_generator()
-                    .into_root_schema_for::<DaemonStatusResponse>();
-                serde_json::to_string_pretty(&schema)?
-            }
-            _ => {
-                eprintln!(
-                    "No JSON Schema available for 'daemon {}' output",
-                    action.as_str()
-                );
-                std::process::exit(1);
-            }
-        },
-        Some(Commands::Diagnose { .. }) => {
-            let schema = SchemaSettings::draft07()
-                .into_generator()
-                .into_root_schema_for::<DiagnoseResponse>();
-            serde_json::to_string_pretty(&schema)?
-        }
-        Some(Commands::Why {
-            action: commands::why::WhyAction::Action { .. },
-        }) => {
-            let schema = SchemaSettings::draft07()
-                .into_generator()
-                .into_root_schema_for::<commands::why::ActionExplanation>();
-            serde_json::to_string_pretty(&schema)?
-        }
-        Some(Commands::Why {
-            action:
-                commands::why::WhyAction::Miss {
-                    prior_key: Some(_), ..
-                },
-        }) => {
-            let schema = SchemaSettings::draft07()
-                .into_generator()
-                .into_root_schema_for::<commands::why::StoredMissExplanation>();
-            serde_json::to_string_pretty(&schema)?
-        }
-        Some(Commands::Why {
-            action: commands::why::WhyAction::Miss { .. },
-        }) => {
-            let schema = SchemaSettings::draft07()
-                .into_generator()
-                .into_root_schema_for::<commands::why::MissExplanation>();
-            serde_json::to_string_pretty(&schema)?
-        }
-        Some(Commands::Why {
-            action: commands::why::WhyAction::Refusal { .. },
-        }) => {
-            let schema = SchemaSettings::draft07()
-                .into_generator()
-                .into_root_schema_for::<commands::why::RefusalExplanation>();
-            serde_json::to_string_pretty(&schema)?
-        }
-        Some(Commands::Why {
-            action: commands::why::WhyAction::Fragmentation { .. },
-        }) => {
-            let schema = SchemaSettings::draft07()
-                .into_generator()
-                .into_root_schema_for::<commands::why::FragmentationReport>();
-            serde_json::to_string_pretty(&schema)?
-        }
-        Some(Commands::Rabs {
-            action: commands::rabs_gc::RabsCommand::Telemetry { .. },
-        }) => {
-            let schema = SchemaSettings::draft07()
-                .into_generator()
-                .into_root_schema_for::<commands::rabs_gc::CasTelemetryReceipt>();
-            serde_json::to_string_pretty(&schema)?
-        }
-        Some(Commands::Advise(_)) => {
-            let schema = SchemaSettings::draft07()
-                .into_generator()
-                .into_root_schema_for::<commands::advise::AdviseReport>();
-            serde_json::to_string_pretty(&schema)?
-        }
-        Some(Commands::Hook { action }) => match action {
-            HookAction::Install | HookAction::Uninstall { .. } | HookAction::Status => {
-                let schema = SchemaSettings::draft07()
-                    .into_generator()
-                    .into_root_schema_for::<HookActionResponse>();
-                serde_json::to_string_pretty(&schema)?
-            }
-            _ => {
-                eprintln!(
-                    "No JSON Schema available for 'hook {}' output",
-                    action.as_str()
-                );
-                std::process::exit(1);
-            }
-        },
-        None => {
-            eprintln!("Usage: rch --schema <command> [subcommand]");
-            eprintln!();
-            eprintln!("Available schemas:");
-            eprintln!("  rch --schema config lint       # ConfigLintResponse");
-            eprintln!("  rch --schema config diff       # ConfigDiffResponse");
-            eprintln!("  rch --schema config show       # ConfigShowResponse");
-            eprintln!("  rch --schema config get        # ConfigGetResponse");
-            eprintln!("  rch --schema config reset      # ConfigResetResponse");
-            eprintln!("  rch --schema config validate   # ConfigValidationResponse");
-            eprintln!("  rch --schema workers list      # WorkersListResponse");
-            eprintln!("  rch --schema daemon status     # DaemonStatusResponse");
-            eprintln!("  rch --schema diagnose <cmd>    # DiagnoseResponse");
-            eprintln!("  rch --schema hook install      # HookActionResponse");
-            eprintln!("  rch --schema advise            # AdviseReport");
-            std::process::exit(0);
-        }
-        _ => {
-            eprintln!("No JSON Schema available for this command");
-            std::process::exit(1);
-        }
-    };
+        };
 
     Ok(schema_json)
 }
@@ -3764,8 +3796,8 @@ fn command_category(name: &str) -> &'static str {
         "status" | "check" | "queue" | "speedscore" | "dashboard" | "web" | "footprints" => {
             "monitoring"
         }
-        "daemon" | "workers" | "cancel" | "sync" | "exec" | "update" | "fleet" | "jobs"
-        | "cache" | "gc" | "rabs" => "management",
+        "daemon" | "workers" | "cancel" | "convergence" | "sync" | "exec" | "update" | "fleet"
+        | "jobs" | "cache" | "gc" | "rabs" => "management",
         "config" => "configuration",
         "diagnose" | "doctor" | "self-test" | "schema" | "admit" | "why" | "advise" | "error" => {
             "debugging"
@@ -13434,5 +13466,38 @@ mod tests {
             uncategorized.is_empty(),
             "all visible CLI subcommands should have a specific category, found general: {uncategorized:?}"
         );
+    }
+
+    #[test]
+    fn test_cli_parse_convergence_subcommands() {
+        let _guard = test_guard!();
+        let cli_status =
+            Cli::try_parse_from(["rch", "convergence", "status", "--worker", "w1", "--json"])
+                .expect("parse convergence status");
+        assert!(cli_status.json);
+        assert!(matches!(
+            cli_status.command,
+            Some(Commands::Convergence {
+                action: commands::convergence::ConvergenceAction::Status { worker: Some(ref w) }
+            }) if w == "w1"
+        ));
+
+        let cli_dry = Cli::try_parse_from(["rch", "convergence", "dry-run", "w2"])
+            .expect("parse convergence dry-run");
+        assert!(matches!(
+            cli_dry.command,
+            Some(Commands::Convergence {
+                action: commands::convergence::ConvergenceAction::DryRun { ref worker }
+            }) if worker == "w2"
+        ));
+
+        let cli_repair = Cli::try_parse_from(["rch", "convergence", "repair", "w3"])
+            .expect("parse convergence repair");
+        assert!(matches!(
+            cli_repair.command,
+            Some(Commands::Convergence {
+                action: commands::convergence::ConvergenceAction::Repair { ref worker }
+            }) if worker == "w3"
+        ));
     }
 }

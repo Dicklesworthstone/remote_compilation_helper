@@ -709,6 +709,9 @@ pub struct RepoConvergenceStatusResponse {
     pub workers: Vec<ConvergenceWorkerView>,
     pub recent_outcomes: Vec<crate::repo_convergence::ConvergenceOutcome>,
     pub summary: ConvergenceSummary,
+    /// Assignable pool workers with no convergence observations yet (missing coverage).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub untracked_workers: Vec<String>,
 }
 
 /// Summary statistics for convergence status.
@@ -735,6 +738,27 @@ pub struct RepoConvergenceDryRunResponse {
     pub would_attempt: bool,
     pub reason: String,
     pub remediation: Vec<String>,
+    /// Exact allowlist-validated candidate repo set scoped to this worker.
+    #[serde(default)]
+    pub scoped_candidate_repos: Vec<String>,
+    /// Repo paths rejected locally for violating allowlist or path-safety rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected_repos: Vec<String>,
+    /// Canonical bound closures associated with this worker.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bound_closures: Vec<String>,
+    /// Whether the daemon has a live read-only observation prober available.
+    #[serde(default)]
+    pub adapter_available: bool,
+    /// Whether the worker is registered and admissible for convergence operations.
+    #[serde(default)]
+    pub worker_admissible: bool,
+    /// Number of active builds currently holding ownership on this worker.
+    #[serde(default)]
+    pub active_build_count: usize,
+    /// Always true for dry-run previews (guarantees zero writes/mutations).
+    #[serde(default)]
+    pub preview_only: bool,
 }
 
 /// Repair response: result of triggering convergence repair.
@@ -746,6 +770,18 @@ pub struct RepoConvergenceRepairResponse {
     pub previous_state: String,
     pub new_state: String,
     pub message: String,
+    /// Exact allowlisted repos covered by this repair operation.
+    #[serde(default)]
+    pub scoped_repos: Vec<String>,
+    /// True if an independent read-only observation refresh ran and succeeded.
+    #[serde(default)]
+    pub refreshed_from_observation: bool,
+    /// Error from independent observation refresh or missing adapter, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_error: Option<String>,
+    /// Correlation/audit identifier emitted on `repo_convergence.repair_audit`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub audit_id: String,
 }
 
 /// Local API response enum for daemon endpoints.
@@ -7205,6 +7241,7 @@ pub(crate) async fn handle_status(ctx: &DaemonContext) -> Result<DaemonFullStatu
 fn convergence_remediation(state: &crate::repo_convergence::WorkerConvergenceState) -> Vec<String> {
     use crate::repo_convergence::ConvergenceDriftState;
 
+    let wid = &state.worker_id;
     let mut hints = Vec::new();
     match state.current_state {
         ConvergenceDriftState::Ready => {}
@@ -7216,7 +7253,9 @@ fn convergence_remediation(state: &crate::repo_convergence::WorkerConvergenceSta
                     state.missing_repos.join(", ")
                 ));
             }
-            hints.push("Run convergence repair to sync missing repos.".into());
+            hints.push(format!(
+                "Preview with 'rch convergence dry-run {wid}' or repair with 'rch convergence repair {wid}'."
+            ));
         }
         ConvergenceDriftState::Converging => {
             hints.push("Sync in progress — wait for completion.".into());
@@ -7226,10 +7265,14 @@ fn convergence_remediation(state: &crate::repo_convergence::WorkerConvergenceSta
                 "Budget exhausted (attempts: {}, time: {}ms remaining).",
                 state.attempt_budget_remaining, state.time_budget_remaining_ms
             ));
-            hints.push("Reset worker state with a new repo set update or manual repair.".into());
+            hints.push(format!(
+                "Preview with 'rch convergence dry-run {wid}' then reset with 'rch convergence repair {wid}'."
+            ));
         }
         ConvergenceDriftState::Stale => {
-            hints.push("No recent status check — run status refresh.".into());
+            hints.push(format!(
+                "No recent status check — inspect with 'rch convergence dry-run {wid}'."
+            ));
         }
     }
     hints
@@ -7255,6 +7298,148 @@ fn build_convergence_worker_view(
     }
 }
 
+/// Read-only evaluation of a worker's convergence scope, admission, ownership,
+/// and path-allowlist safety shared by `/repo-convergence/dry-run` and
+/// `/repo-convergence/repair` (`bd-vvmd.3.5`).
+struct EvaluatedConvergenceScope {
+    pool_config: Option<rch_common::WorkerConfig>,
+    worker_admissible: bool,
+    refusal_action: Option<&'static str>,
+    refusal_reason: Option<String>,
+    active_build_count: usize,
+    tracked_state: Option<crate::repo_convergence::WorkerConvergenceState>,
+    bound_closures: Vec<crate::repo_convergence::BoundClosure>,
+    scoped_candidate_repos: Vec<String>,
+    rejected_repos: Vec<String>,
+    adapter_available: bool,
+    prober: Option<Arc<dyn crate::repo_convergence::ConvergenceClosureProber>>,
+}
+
+async fn evaluate_worker_convergence_scope(
+    ctx: &DaemonContext,
+    worker_id: &WorkerId,
+) -> EvaluatedConvergenceScope {
+    use std::collections::BTreeSet;
+
+    let svc = &ctx.repo_convergence;
+    let pool_workers = ctx.pool.all_workers().await;
+    let pool_worker = ctx.pool.get(worker_id).await;
+    let pool_config = match pool_worker.as_ref() {
+        Some(w) => Some(w.config.read().await.clone()),
+        None => None,
+    };
+    let pool_status = match pool_worker.as_ref() {
+        Some(w) => Some(w.status().await),
+        None => None,
+    };
+    let used_slots = pool_worker.as_ref().map_or(0, |w| w.used_slots());
+    let history_active = ctx
+        .history
+        .active_builds()
+        .into_iter()
+        .filter(|b| b.worker_id == worker_id.as_str())
+        .count();
+    let active_build_count = history_active.max(usize::from(used_slots > 0));
+
+    let (worker_admissible, refusal_action, refusal_reason) = match pool_status {
+        Some(
+            status @ (WorkerStatus::Disabled
+            | WorkerStatus::Drained
+            | WorkerStatus::Draining
+            | WorkerStatus::Unreachable),
+        ) => (
+            false,
+            Some("refused_worker_denied"),
+            Some(format!(
+                "Worker '{}' is {:?} and denied for convergence operations.",
+                worker_id, status
+            )),
+        ),
+        Some(_) => (true, None, None),
+        None if !pool_workers.is_empty() => (
+            false,
+            Some("refused_unknown_worker"),
+            Some(format!(
+                "Worker '{}' is not registered in the daemon worker pool.",
+                worker_id
+            )),
+        ),
+        None => (true, None, None),
+    };
+
+    let tracked_state = svc.get_worker_state(worker_id).await;
+    let bound_closures = svc.bound_closures_for_worker(worker_id).await;
+    let configured_roots = svc.allowed_roots().await;
+    let prober = svc.prober().await;
+    let adapter_available = prober.is_some() && !rch_common::mock::is_mock_enabled();
+
+    let mut candidate_set = BTreeSet::new();
+    let mut rejected_set = BTreeSet::new();
+
+    for closure in &bound_closures {
+        let roots = svc.effective_allowed_roots_for_closure(closure).await;
+        for repo in &closure.required_repos {
+            match crate::repo_convergence::validate_probe_paths_against_allowlist(
+                std::slice::from_ref(repo),
+                &roots,
+            ) {
+                Ok(valid) => {
+                    for p in valid {
+                        candidate_set.insert(p);
+                    }
+                }
+                Err(_) => {
+                    rejected_set.insert(repo.clone());
+                }
+            }
+        }
+    }
+
+    if let Some(ref ws) = tracked_state {
+        for repo in ws.required_repos.iter().chain(ws.missing_repos.iter()) {
+            let trimmed = repo.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.contains('\0') || trimmed.split('/').any(|seg| seg == "..") {
+                rejected_set.insert(trimmed.to_string());
+                continue;
+            }
+            if trimmed.starts_with('/') && !configured_roots.is_empty() {
+                match crate::repo_convergence::validate_probe_paths_against_allowlist(
+                    &[trimmed.to_string()],
+                    &configured_roots,
+                ) {
+                    Ok(valid) => {
+                        for p in valid {
+                            candidate_set.insert(p);
+                        }
+                    }
+                    Err(_) => {
+                        rejected_set.insert(trimmed.to_string());
+                    }
+                }
+            } else if !rejected_set.contains(trimmed) {
+                candidate_set.insert(trimmed.to_string());
+            }
+        }
+    }
+
+    EvaluatedConvergenceScope {
+        pool_config,
+        worker_admissible,
+        refusal_action,
+        refusal_reason,
+        active_build_count,
+        tracked_state,
+        bound_closures,
+        scoped_candidate_repos: candidate_set.into_iter().collect(),
+        rejected_repos: rejected_set.into_iter().collect(),
+        adapter_available,
+        prober,
+    }
+}
+
 /// Handle GET /repo-convergence/status — full convergence dashboard.
 ///
 /// `pub(crate)` because the tailnet API (`http_api.rs`) serves the same body
@@ -7264,12 +7449,29 @@ pub(crate) async fn handle_repo_convergence_status(
     worker_id: Option<&WorkerId>,
 ) -> ApiResponse<RepoConvergenceStatusResponse> {
     let svc = &ctx.repo_convergence;
+    let mut untracked_workers = Vec::new();
 
     let workers: Vec<ConvergenceWorkerView> = if let Some(wid) = worker_id {
         match svc.get_worker_state(wid).await {
             Some(ws) => vec![build_convergence_worker_view(&ws)],
             None => {
-                // Worker not tracked — return Stale view.
+                let remediation = if let Some(pool_w) = ctx.pool.get(wid).await {
+                    let st = pool_w.status().await;
+                    if matches!(st, WorkerStatus::Disabled | WorkerStatus::Drained) {
+                        format!(
+                            "Worker '{}' is {:?}; no convergence data recorded.",
+                            wid, st
+                        )
+                    } else {
+                        format!(
+                            "No convergence data for '{}' yet — run 'rch convergence dry-run {}'.",
+                            wid, wid
+                        )
+                    }
+                } else {
+                    "No convergence data — run status refresh.".into()
+                };
+                // Worker not tracked — return explicit Stale view (never Ready).
                 vec![ConvergenceWorkerView {
                     worker_id: wid.as_str().to_string(),
                     drift_state: "stale".into(),
@@ -7280,12 +7482,26 @@ pub(crate) async fn handle_repo_convergence_status(
                     attempt_budget_remaining: 3,
                     time_budget_remaining_ms: 120_000,
                     last_status_check_unix_ms: 0,
-                    remediation: vec!["No convergence data — run status refresh.".into()],
+                    remediation: vec![remediation],
                 }]
             }
         }
     } else {
         let all = svc.get_all_worker_states().await;
+        let tracked_ids: std::collections::HashSet<&str> =
+            all.iter().map(|ws| ws.worker_id.as_str()).collect();
+        for w in ctx.pool.all_workers().await {
+            let status = w.status().await;
+            if matches!(status, WorkerStatus::Disabled | WorkerStatus::Drained) {
+                continue;
+            }
+            let wid = w.config.read().await.id.as_str().to_string();
+            if !tracked_ids.contains(wid.as_str()) {
+                untracked_workers.push(wid);
+            }
+        }
+        untracked_workers.sort();
+        untracked_workers.dedup();
         all.iter().map(build_convergence_worker_view).collect()
     };
 
@@ -7316,6 +7532,8 @@ pub(crate) async fn handle_repo_convergence_status(
         "converging"
     } else if summary.total_workers == 0 || summary.stale == summary.total_workers {
         "unknown"
+    } else if !untracked_workers.is_empty() {
+        "partial"
     } else {
         "healthy"
     };
@@ -7325,10 +7543,13 @@ pub(crate) async fn handle_repo_convergence_status(
         workers,
         recent_outcomes,
         summary,
+        untracked_workers,
     })
 }
 
-/// Handle GET /repo-convergence/dry-run — simulate what convergence would do.
+/// Handle GET /repo-convergence/dry-run — strictly read-only simulation of what
+/// convergence would do, returning the exact scoped candidate set and reasons.
+/// Guarantees zero writes on preview or refusal (`bd-vvmd.3.5`).
 async fn handle_repo_convergence_dry_run(
     ctx: &DaemonContext,
     worker_id: &WorkerId,
@@ -7337,55 +7558,193 @@ async fn handle_repo_convergence_dry_run(
 
     let svc = &ctx.repo_convergence;
     let has_budget = svc.has_budget(worker_id).await;
+    let scope = evaluate_worker_convergence_scope(ctx, worker_id).await;
+    let bound_closure_keys: Vec<String> = scope
+        .bound_closures
+        .iter()
+        .map(|c| c.closure_key.clone())
+        .collect();
 
-    match svc.get_worker_state(worker_id).await {
-        Some(ws) => {
-            let (would_attempt, reason) = match ws.current_state {
-                ConvergenceDriftState::Ready => (false, "Worker is already converged.".into()),
-                ConvergenceDriftState::Drifting => {
-                    if has_budget {
-                        (true, "Would attempt sync for missing repos.".into())
-                    } else {
-                        (false, "Budget exhausted — cannot attempt sync.".into())
-                    }
-                }
-                ConvergenceDriftState::Converging => (false, "Sync already in progress.".into()),
-                ConvergenceDriftState::Failed => {
-                    (false, "Budget exhausted — manual reset required.".into())
-                }
-                ConvergenceDriftState::Stale => {
-                    (true, "Would attempt fresh status check and sync.".into())
-                }
-            };
+    let (current_state, missing_repos, attempt_budget, time_budget, mut remediation) =
+        match scope.tracked_state.as_ref() {
+            Some(ws) => (
+                ws.current_state.to_string(),
+                ws.missing_repos.clone(),
+                ws.attempt_budget_remaining,
+                ws.time_budget_remaining_ms,
+                convergence_remediation(ws),
+            ),
+            None => (
+                "stale".to_string(),
+                vec![],
+                3,
+                120_000,
+                vec!["No convergence data — run status refresh.".into()],
+            ),
+        };
 
-            let remediation = convergence_remediation(&ws);
+    // 1. Refuse denied or unknown pool workers without writing anything.
+    if !scope.worker_admissible {
+        let reason = scope
+            .refusal_reason
+            .unwrap_or_else(|| format!("Worker '{}' is not admissible.", worker_id));
+        return ApiResponse::Ok(RepoConvergenceDryRunResponse {
+            status: "refused".into(),
+            worker_id: worker_id.as_str().to_string(),
+            current_state,
+            missing_repos,
+            has_budget,
+            attempt_budget_remaining: attempt_budget,
+            time_budget_remaining_ms: time_budget,
+            would_attempt: false,
+            reason: reason.clone(),
+            remediation: vec![reason],
+            scoped_candidate_repos: scope.scoped_candidate_repos,
+            rejected_repos: scope.rejected_repos,
+            bound_closures: bound_closure_keys,
+            adapter_available: scope.adapter_available,
+            worker_admissible: false,
+            active_build_count: scope.active_build_count,
+            preview_only: true,
+        });
+    }
 
-            ApiResponse::Ok(RepoConvergenceDryRunResponse {
-                status: "ok".into(),
-                worker_id: worker_id.as_str().to_string(),
-                current_state: ws.current_state.to_string(),
-                missing_repos: ws.missing_repos.clone(),
-                has_budget,
-                attempt_budget_remaining: ws.attempt_budget_remaining,
-                time_budget_remaining_ms: ws.time_budget_remaining_ms,
-                would_attempt,
-                reason,
-                remediation,
-            })
-        }
-        None => ApiResponse::Ok(RepoConvergenceDryRunResponse {
+    // 2. Refuse untrusted / out-of-allowlist paths locally before any remote probe.
+    if !scope.rejected_repos.is_empty() {
+        let reason = format!(
+            "Refused {} untrusted repo path(s) outside allowed roots: {}",
+            scope.rejected_repos.len(),
+            scope.rejected_repos.join(", ")
+        );
+        return ApiResponse::Ok(RepoConvergenceDryRunResponse {
+            status: "refused".into(),
+            worker_id: worker_id.as_str().to_string(),
+            current_state,
+            missing_repos,
+            has_budget,
+            attempt_budget_remaining: attempt_budget,
+            time_budget_remaining_ms: time_budget,
+            would_attempt: false,
+            reason: reason.clone(),
+            remediation: vec![reason],
+            scoped_candidate_repos: scope.scoped_candidate_repos,
+            rejected_repos: scope.rejected_repos,
+            bound_closures: bound_closure_keys,
+            adapter_available: scope.adapter_available,
+            worker_admissible: true,
+            active_build_count: scope.active_build_count,
+            preview_only: true,
+        });
+    }
+
+    // 3. Defer if an active build currently holds ownership on this worker.
+    if scope.active_build_count > 0 {
+        let reason = format!(
+            "Worker '{}' has {} active build(s); convergence repair deferred until active build ownership clears.",
+            worker_id, scope.active_build_count
+        );
+        remediation.insert(0, reason.clone());
+        return ApiResponse::Ok(RepoConvergenceDryRunResponse {
             status: "ok".into(),
             worker_id: worker_id.as_str().to_string(),
-            current_state: "stale".into(),
-            missing_repos: vec![],
-            has_budget: true,
-            attempt_budget_remaining: 3,
-            time_budget_remaining_ms: 120_000,
-            would_attempt: true,
-            reason: "No convergence data — would attempt fresh sync.".into(),
-            remediation: vec!["No convergence data — run status refresh.".into()],
-        }),
+            current_state,
+            missing_repos,
+            has_budget,
+            attempt_budget_remaining: attempt_budget,
+            time_budget_remaining_ms: time_budget,
+            would_attempt: false,
+            reason,
+            remediation,
+            scoped_candidate_repos: scope.scoped_candidate_repos,
+            rejected_repos: scope.rejected_repos,
+            bound_closures: bound_closure_keys,
+            adapter_available: scope.adapter_available,
+            worker_admissible: true,
+            active_build_count: scope.active_build_count,
+            preview_only: true,
+        });
     }
+
+    if !scope.adapter_available && !bound_closure_keys.is_empty() {
+        remediation.push(
+            "Read-only convergence observation adapter unavailable; repair will reset state without live probe refresh."
+                .into(),
+        );
+    }
+
+    let (would_attempt, reason) = match scope.tracked_state.as_ref() {
+        Some(ws) => match ws.current_state {
+            ConvergenceDriftState::Ready => (false, "Worker is already converged.".into()),
+            ConvergenceDriftState::Drifting => {
+                if has_budget {
+                    let adapter_note = if !scope.adapter_available && !bound_closure_keys.is_empty()
+                    {
+                        " (observation adapter unavailable; reset only)"
+                    } else {
+                        ""
+                    };
+                    (
+                        true,
+                        format!(
+                            "Would reset and re-verify {} scoped candidate repo(s) ({} missing){}.",
+                            scope.scoped_candidate_repos.len(),
+                            ws.missing_repos.len(),
+                            adapter_note
+                        ),
+                    )
+                } else {
+                    (false, "Budget exhausted — cannot attempt sync.".into())
+                }
+            }
+            ConvergenceDriftState::Converging => (false, "Sync already in progress.".into()),
+            ConvergenceDriftState::Failed => (
+                false,
+                format!(
+                    "Budget exhausted — manual repair ('rch convergence repair {}') required.",
+                    worker_id
+                ),
+            ),
+            ConvergenceDriftState::Stale => {
+                let adapter_note = if !scope.adapter_available && !bound_closure_keys.is_empty() {
+                    " (observation adapter unavailable)"
+                } else {
+                    ""
+                };
+                (
+                    true,
+                    format!(
+                        "Stale convergence state — would refresh {} scoped repo(s){}.",
+                        scope.scoped_candidate_repos.len(),
+                        adapter_note
+                    ),
+                )
+            }
+        },
+        None => (
+            true,
+            "No convergence data — would attempt fresh status check and sync.".into(),
+        ),
+    };
+
+    ApiResponse::Ok(RepoConvergenceDryRunResponse {
+        status: "ok".into(),
+        worker_id: worker_id.as_str().to_string(),
+        current_state,
+        missing_repos,
+        has_budget,
+        attempt_budget_remaining: attempt_budget,
+        time_budget_remaining_ms: time_budget,
+        would_attempt,
+        reason,
+        remediation,
+        scoped_candidate_repos: scope.scoped_candidate_repos,
+        rejected_repos: scope.rejected_repos,
+        bound_closures: bound_closure_keys,
+        adapter_available: scope.adapter_available,
+        worker_admissible: true,
+        active_build_count: 0,
+        preview_only: true,
+    })
 }
 
 /// Execute a scheduler-admitted live load canary (`POST /self-test/load-canary`, `bd-tx1bf`).
@@ -7606,34 +7965,234 @@ async fn handle_self_test_load_canary(
     }
 }
 
-/// Handle POST /repo-convergence/repair — reset tracked convergence state for a worker.
+/// Handle POST /repo-convergence/repair — separately authorized targeted repair.
 ///
-/// Resets budget and marks a tracked worker for re-convergence. Bypasses
-/// hysteresis since this is a deliberate operator action. Note (`bd-vkjgg`):
-/// no daemon-side convergence adapter currently populates `RepoConvergenceService`;
-/// per-build sync runs on demand via `rch`, so untracked workers return `noop`.
+/// Revalidates worker identity, pool admission status, active build ownership,
+/// and path-allowlist safety BEFORE mutating any state (zero writes on refusal).
+/// After resetting convergence state and budgets, refreshes from independent
+/// read-only observation when a prober and active canonical bound closures are
+/// present (`bd-vvmd.3.5`).
 async fn handle_repo_convergence_repair(
     ctx: &DaemonContext,
     worker_id: &WorkerId,
 ) -> ApiResponse<RepoConvergenceRepairResponse> {
     let svc = &ctx.repo_convergence;
+    let scope = evaluate_worker_convergence_scope(ctx, worker_id).await;
+    let audit_id = format!("conv-repair-{}", uuid::Uuid::new_v4());
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let current_state_str = scope
+        .tracked_state
+        .as_ref()
+        .map_or_else(|| "stale".to_string(), |ws| ws.current_state.to_string());
 
+    let emit_and_return = |resp: RepoConvergenceRepairResponse| {
+        svc.emit_repair_audit(&crate::repo_convergence::ConvergenceRepairAuditEvent {
+            audit_id: resp.audit_id.clone(),
+            worker_id: resp.worker_id.clone(),
+            action: resp.action.clone(),
+            status: resp.status.clone(),
+            previous_state: resp.previous_state.clone(),
+            new_state: resp.new_state.clone(),
+            scoped_repos: resp.scoped_repos.clone(),
+            refreshed_from_observation: resp.refreshed_from_observation,
+            probe_error: resp.probe_error.clone(),
+            timestamp_unix_ms: now_ms,
+        });
+        ApiResponse::Ok(resp)
+    };
+
+    // 1. Revalidate worker identity and admission status (zero writes on refusal).
+    if !scope.worker_admissible {
+        let action = scope.refusal_action.unwrap_or("refused_worker_denied");
+        let message = scope
+            .refusal_reason
+            .unwrap_or_else(|| format!("Worker '{}' is denied for repair.", worker_id));
+        return emit_and_return(RepoConvergenceRepairResponse {
+            status: "refused".into(),
+            worker_id: worker_id.as_str().to_string(),
+            action: action.into(),
+            previous_state: current_state_str.clone(),
+            new_state: current_state_str,
+            message,
+            scoped_repos: scope.scoped_candidate_repos,
+            refreshed_from_observation: false,
+            probe_error: None,
+            audit_id,
+        });
+    }
+
+    // 2. Revalidate path allowlist safety before any mutation (zero writes on refusal).
+    if !scope.rejected_repos.is_empty() {
+        let message = format!(
+            "Refused untrusted repo path(s) outside allowed roots: {}",
+            scope.rejected_repos.join(", ")
+        );
+        return emit_and_return(RepoConvergenceRepairResponse {
+            status: "refused".into(),
+            worker_id: worker_id.as_str().to_string(),
+            action: "refused_untrusted_path".into(),
+            previous_state: current_state_str.clone(),
+            new_state: current_state_str,
+            message,
+            scoped_repos: scope.scoped_candidate_repos,
+            refreshed_from_observation: false,
+            probe_error: None,
+            audit_id,
+        });
+    }
+
+    // 3. Revalidate active build ownership before mutating worker state.
+    if scope.active_build_count > 0 {
+        let message = format!(
+            "Refused repair: worker '{}' has {} active build(s) holding ownership.",
+            worker_id, scope.active_build_count
+        );
+        return emit_and_return(RepoConvergenceRepairResponse {
+            status: "refused".into(),
+            worker_id: worker_id.as_str().to_string(),
+            action: "refused_active_build_ownership".into(),
+            previous_state: current_state_str.clone(),
+            new_state: current_state_str,
+            message,
+            scoped_repos: scope.scoped_candidate_repos,
+            refreshed_from_observation: false,
+            probe_error: None,
+            audit_id,
+        });
+    }
+
+    // 4. Reset tracked state & budgets, then refresh from independent observation.
     match svc.repair_worker(worker_id).await {
         Some(previous_state) => {
+            let mut refreshed_from_observation = false;
+            let mut refreshed_count = 0usize;
+            let mut probe_errors: Vec<String> = Vec::new();
+
+            if let Some(ref worker_cfg) = scope.pool_config
+                && !scope.bound_closures.is_empty()
+            {
+                if let Some(ref prober) = scope.prober {
+                    let probe_timeout = Duration::from_secs(5);
+                    for closure in &scope.bound_closures {
+                        let roots = svc.effective_allowed_roots_for_closure(closure).await;
+                        let validated_paths =
+                            match crate::repo_convergence::validate_probe_paths_against_allowlist(
+                                &closure.required_repos,
+                                &roots,
+                            ) {
+                                Ok(paths) => paths,
+                                Err(err) => {
+                                    probe_errors.push(format!("{}: {}", closure.closure_key, err));
+                                    continue;
+                                }
+                            };
+                        match tokio::time::timeout(
+                            probe_timeout,
+                            prober.probe_closure(
+                                worker_cfg,
+                                closure,
+                                &validated_paths,
+                                probe_timeout,
+                            ),
+                        )
+                        .await
+                        {
+                            Ok(Ok(outcome)) => {
+                                svc.record_background_refresh_observation(
+                                    worker_id, closure, &outcome, now_ms,
+                                )
+                                .await;
+                                refreshed_count += 1;
+                                refreshed_from_observation = true;
+                            }
+                            Ok(Err(err)) => {
+                                svc.record_background_probe_failure(
+                                    worker_id, closure, &err, now_ms, 30_000, 600_000,
+                                )
+                                .await;
+                                probe_errors.push(format!("{}: {}", closure.closure_key, err));
+                            }
+                            Err(_) => {
+                                let err = format!(
+                                    "independent observation probe timed out after {}ms",
+                                    probe_timeout.as_millis()
+                                );
+                                svc.record_background_probe_failure(
+                                    worker_id, closure, &err, now_ms, 30_000, 600_000,
+                                )
+                                .await;
+                                probe_errors.push(format!("{}: {}", closure.closure_key, err));
+                            }
+                        }
+                    }
+                } else {
+                    probe_errors.push(
+                        "convergence_adapter_unavailable: no read-only observation prober configured"
+                            .to_string(),
+                    );
+                }
+            }
+
             let new_state = svc.get_drift_state(worker_id).await;
-            ApiResponse::Ok(RepoConvergenceRepairResponse {
-                status: "ok".into(),
+            let probe_error = if probe_errors.is_empty() {
+                None
+            } else {
+                Some(probe_errors.join("; "))
+            };
+            let (status, action, message) = if let Some(ref err) = probe_error {
+                if refreshed_count > 0 {
+                    (
+                        "partial",
+                        "reset_and_partial_refresh",
+                        format!(
+                            "Worker convergence state reset from {} to {}; {} closure(s) refreshed, partial probe failure: {}",
+                            previous_state, new_state, refreshed_count, err
+                        ),
+                    )
+                } else {
+                    (
+                        "degraded",
+                        "reset_without_refresh",
+                        format!(
+                            "Worker convergence state reset from {} to {}; independent observation refresh unavailable/failed: {}",
+                            previous_state, new_state, err
+                        ),
+                    )
+                }
+            } else if refreshed_from_observation {
+                (
+                    "ok",
+                    "reset_and_refreshed",
+                    format!(
+                        "Worker convergence state reset from {} and independently refreshed to {} ({} closure(s)).",
+                        previous_state, new_state, refreshed_count
+                    ),
+                )
+            } else {
+                (
+                    "ok",
+                    "reset_convergence",
+                    format!(
+                        "Worker convergence state reset from {} to {}.",
+                        previous_state, new_state
+                    ),
+                )
+            };
+
+            emit_and_return(RepoConvergenceRepairResponse {
+                status: status.into(),
                 worker_id: worker_id.as_str().to_string(),
-                action: "reset_convergence".into(),
+                action: action.into(),
                 previous_state: previous_state.to_string(),
                 new_state: new_state.to_string(),
-                message: format!(
-                    "Worker convergence state reset from {} to {}.",
-                    previous_state, new_state
-                ),
+                message,
+                scoped_repos: scope.scoped_candidate_repos,
+                refreshed_from_observation,
+                probe_error,
+                audit_id,
             })
         }
-        None => ApiResponse::Ok(RepoConvergenceRepairResponse {
+        None => emit_and_return(RepoConvergenceRepairResponse {
             status: "noop".into(),
             worker_id: worker_id.as_str().to_string(),
             action: "none".into(),
@@ -7642,6 +8201,17 @@ async fn handle_repo_convergence_repair(
             message:
                 "Worker not tracked — no authenticated build convergence observations recorded yet."
                     .into(),
+            scoped_repos: scope.scoped_candidate_repos,
+            refreshed_from_observation: false,
+            probe_error: if !scope.adapter_available && !scope.bound_closures.is_empty() {
+                Some(
+                    "convergence_adapter_unavailable: no read-only observation prober configured"
+                        .to_string(),
+                )
+            } else {
+                None
+            },
+            audit_id,
         }),
     }
 }
@@ -21478,6 +22048,423 @@ mod tests {
         let json = serde_json::to_string(&response).expect("Should serialize to JSON");
         assert!(json.contains("drifting"));
         assert!(json.contains("w1"));
+    }
+
+    struct TestApiFixtureProber {
+        fail_closure_prefix: Option<String>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::repo_convergence::ConvergenceClosureProber for TestApiFixtureProber {
+        fn probe_closure<'a>(
+            &'a self,
+            _worker: &'a rch_common::WorkerConfig,
+            closure: &'a crate::repo_convergence::BoundClosure,
+            validated_paths: &'a [String],
+            _timeout: Duration,
+        ) -> crate::repo_convergence::ClosureProbeFuture<'a> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(ref prefix) = self.fail_closure_prefix
+                    && closure.closure_key.contains(prefix)
+                {
+                    return Err("simulated partial probe failure".to_string());
+                }
+                let mut present = Vec::new();
+                let mut missing = Vec::new();
+                for path in validated_paths {
+                    if std::path::Path::new(path).is_dir() {
+                        present.push(path.clone());
+                    } else {
+                        missing.push(path.clone());
+                    }
+                }
+                Ok(crate::repo_convergence::ClosureProbeOutcome {
+                    present_repos: present,
+                    missing_repos: missing,
+                    revisions: std::collections::BTreeMap::new(),
+                    duration_ms: 1,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_bd_vvmd_3_5_status_distinguishes_missing_coverage_stale_drift_and_ready() {
+        let _guard = test_guard!();
+        let pool = WorkerPool::new();
+        for (id, host) in [("w-ready", "10.0.1.1"), ("w-untracked", "10.0.1.2")] {
+            pool.add_worker(rch_common::WorkerConfig {
+                id: WorkerId::new(id),
+                host: host.to_string(),
+                user: "ubuntu".to_string(),
+                identity_file: "~/.ssh/id_rsa".to_string(),
+                total_slots: 4,
+                priority: 100,
+                tags: vec!["rust".to_string()],
+                ..Default::default()
+            })
+            .await;
+        }
+        let ctx = make_test_context(pool);
+
+        // 0 tracked workers across a 2-worker pool -> status "unknown", never "healthy".
+        match handle_repo_convergence_status(&ctx, None).await {
+            ApiResponse::Ok(st) => {
+                assert_eq!(st.status, "unknown");
+                assert_eq!(st.summary.total_workers, 0);
+                assert_eq!(st.untracked_workers, vec!["w-ready", "w-untracked"]);
+            }
+            ApiResponse::Error(e) => panic!("unexpected error: {}", e.message),
+        }
+
+        // Only 1 of 2 assignable pool workers converged -> status "partial" (missing coverage).
+        let wid_ready = WorkerId::new("w-ready");
+        ctx.repo_convergence
+            .update_required_repos(
+                &wid_ready,
+                vec!["/data/projects/app".into()],
+                vec!["/data/projects/app".into()],
+            )
+            .await;
+        match handle_repo_convergence_status(&ctx, None).await {
+            ApiResponse::Ok(st) => {
+                assert_eq!(st.status, "partial");
+                assert_eq!(st.summary.ready, 1);
+                assert_eq!(st.untracked_workers, vec!["w-untracked"]);
+            }
+            ApiResponse::Error(e) => panic!("unexpected error: {}", e.message),
+        }
+
+        // Once both are Ready -> status "healthy", untracked_workers empty.
+        let wid_other = WorkerId::new("w-untracked");
+        ctx.repo_convergence
+            .update_required_repos(
+                &wid_other,
+                vec!["/data/projects/app".into()],
+                vec!["/data/projects/app".into()],
+            )
+            .await;
+        match handle_repo_convergence_status(&ctx, None).await {
+            ApiResponse::Ok(st) => {
+                assert_eq!(st.status, "healthy");
+                assert_eq!(st.summary.ready, 2);
+                assert!(st.untracked_workers.is_empty());
+            }
+            ApiResponse::Error(e) => panic!("unexpected error: {}", e.message),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_bd_vvmd_3_5_denied_unknown_and_active_build_workers_refused_without_writes() {
+        let _guard = test_guard!();
+        let pool = WorkerPool::new();
+        for (id, host) in [("w-disabled", "10.0.2.1"), ("w-busy", "10.0.2.2")] {
+            pool.add_worker(rch_common::WorkerConfig {
+                id: WorkerId::new(id),
+                host: host.to_string(),
+                user: "ubuntu".to_string(),
+                identity_file: "~/.ssh/id_rsa".to_string(),
+                total_slots: 4,
+                priority: 100,
+                tags: vec!["rust".to_string()],
+                ..Default::default()
+            })
+            .await;
+        }
+        pool.set_status(&WorkerId::new("w-disabled"), WorkerStatus::Disabled)
+            .await;
+        let ctx = make_test_context(pool);
+
+        // Seed both workers Ready so we can assert ZERO writes on refusal.
+        for id in ["w-disabled", "w-busy"] {
+            ctx.repo_convergence
+                .update_required_repos(
+                    &WorkerId::new(id),
+                    vec!["/data/projects/app".into()],
+                    vec!["/data/projects/app".into()],
+                )
+                .await;
+        }
+
+        // Denied (disabled) worker refused in both dry-run and repair with zero mutations.
+        match handle_repo_convergence_dry_run(&ctx, &WorkerId::new("w-disabled")).await {
+            ApiResponse::Ok(dr) => {
+                assert_eq!(dr.status, "refused");
+                assert!(!dr.would_attempt);
+                assert!(!dr.worker_admissible);
+                assert!(dr.preview_only);
+            }
+            ApiResponse::Error(e) => panic!("unexpected error: {}", e.message),
+        }
+        match handle_repo_convergence_repair(&ctx, &WorkerId::new("w-disabled")).await {
+            ApiResponse::Ok(rep) => {
+                assert_eq!(rep.status, "refused");
+                assert_eq!(rep.action, "refused_worker_denied");
+                assert!(!rep.audit_id.is_empty());
+            }
+            ApiResponse::Error(e) => panic!("unexpected error: {}", e.message),
+        }
+        assert_eq!(
+            ctx.repo_convergence
+                .get_drift_state(&WorkerId::new("w-disabled"))
+                .await,
+            crate::repo_convergence::ConvergenceDriftState::Ready,
+            "refused repair must not mutate worker convergence state"
+        );
+
+        // Unknown worker against populated pool refused with zero mutations.
+        match handle_repo_convergence_dry_run(&ctx, &WorkerId::new("w-ghost")).await {
+            ApiResponse::Ok(dr) => {
+                assert_eq!(dr.status, "refused");
+                assert!(!dr.would_attempt);
+                assert!(!dr.worker_admissible);
+            }
+            ApiResponse::Error(e) => panic!("unexpected error: {}", e.message),
+        }
+        match handle_repo_convergence_repair(&ctx, &WorkerId::new("w-ghost")).await {
+            ApiResponse::Ok(rep) => {
+                assert_eq!(rep.status, "refused");
+                assert_eq!(rep.action, "refused_unknown_worker");
+            }
+            ApiResponse::Error(e) => panic!("unexpected error: {}", e.message),
+        }
+
+        // Active build ownership on w-busy prevents repair with zero writes.
+        let _active = ctx.history.start_active_build_with_wrapper(
+            "app".to_string(),
+            "w-busy".to_string(),
+            "cargo test".to_string(),
+            4242,
+            Some("rchw-active".to_string()),
+            1,
+            BuildLocation::Remote,
+        );
+        match handle_repo_convergence_dry_run(&ctx, &WorkerId::new("w-busy")).await {
+            ApiResponse::Ok(dr) => {
+                assert!(!dr.would_attempt);
+                assert_eq!(dr.active_build_count, 1);
+            }
+            ApiResponse::Error(e) => panic!("unexpected error: {}", e.message),
+        }
+        match handle_repo_convergence_repair(&ctx, &WorkerId::new("w-busy")).await {
+            ApiResponse::Ok(rep) => {
+                assert_eq!(rep.status, "refused");
+                assert_eq!(rep.action, "refused_active_build_ownership");
+            }
+            ApiResponse::Error(e) => panic!("unexpected error: {}", e.message),
+        }
+        assert_eq!(
+            ctx.repo_convergence
+                .get_drift_state(&WorkerId::new("w-busy"))
+                .await,
+            crate::repo_convergence::ConvergenceDriftState::Ready
+        );
+    }
+
+    #[tokio::test]
+    async fn test_bd_vvmd_3_5_untrusted_paths_missing_adapter_and_private_fixture_refresh() {
+        let _guard = test_guard!();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("projects");
+        let app_dir = root.join("app");
+        let dep_dir = root.join("sibling-dep");
+        let other_dir = root.join("other-app");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+        // Omit sibling-dep initially so the fixture starts genuinely drifted.
+
+        let root_str = root.to_string_lossy().to_string();
+        let app_str = app_dir.to_string_lossy().to_string();
+        let dep_str = dep_dir.to_string_lossy().to_string();
+        let other_str = other_dir.to_string_lossy().to_string();
+
+        let pool = WorkerPool::new();
+        pool.add_worker(rch_common::WorkerConfig {
+            id: WorkerId::new("w-fix"),
+            host: "127.0.0.1".to_string(),
+            user: "ubuntu".to_string(),
+            identity_file: "~/.ssh/id_rsa".to_string(),
+            total_slots: 4,
+            priority: 100,
+            tags: vec!["rust".to_string()],
+            ..Default::default()
+        })
+        .await;
+        let ctx = make_test_context(pool);
+        ctx.repo_convergence
+            .set_allowed_roots(vec![root_str.clone()])
+            .await;
+
+        let wid = WorkerId::new("w-fix");
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let incarnation = ctx.repo_convergence.daemon_incarnation().to_string();
+
+        // Record an authenticated drifting observation (missing sibling-dep).
+        let obs_app = RepoConvergenceObservationRequest {
+            schema_version: rch_common::REPO_CONVERGENCE_OBSERVATION_SCHEMA_VERSION,
+            worker_id: "w-fix".to_string(),
+            build_id: 101,
+            local_wrapper_id: "rchw-1".to_string(),
+            daemon_incarnation: Some(incarnation.clone()),
+            namespace: format!("canonical:{root_str}"),
+            closure_key: app_str.clone(),
+            closure_version: rch_common::compute_convergence_closure_version(
+                &[app_str.clone(), dep_str.clone()],
+                None,
+            ),
+            required_repos: vec![app_str.clone(), dep_str.clone()],
+            observed_repos: vec![app_str.clone()],
+            missing_repos: vec![dep_str.clone()],
+            synced_count: 1,
+            skipped_count: 0,
+            failed_count: 1,
+            duration_ms: 5,
+            observed_at_unix_ms: now_ms,
+            report_seq: 1,
+            failure: Some("missing sibling-dep".to_string()),
+        };
+        assert!(
+            ctx.repo_convergence
+                .record_build_observation(&obs_app)
+                .await
+                .unwrap()
+                .accepted
+        );
+
+        // 1. Missing adapter: dry-run reports adapter_available=false and exact scoped repos;
+        //    repair surfaces degraded + probe_error rather than faking Ready.
+        match handle_repo_convergence_dry_run(&ctx, &wid).await {
+            ApiResponse::Ok(dr) => {
+                assert_eq!(dr.status, "ok");
+                assert!(dr.would_attempt);
+                assert!(!dr.adapter_available);
+                assert!(dr.preview_only);
+                assert_eq!(dr.scoped_candidate_repos.len(), 2);
+                assert!(dr.scoped_candidate_repos.contains(&app_str));
+                assert!(dr.scoped_candidate_repos.contains(&dep_str));
+            }
+            ApiResponse::Error(e) => panic!("unexpected error: {}", e.message),
+        }
+        match handle_repo_convergence_repair(&ctx, &wid).await {
+            ApiResponse::Ok(rep) => {
+                assert_eq!(rep.status, "degraded");
+                assert!(!rep.refreshed_from_observation);
+                assert!(
+                    rep.probe_error
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("convergence_adapter_unavailable")
+                );
+                assert_eq!(rep.new_state, "drifting");
+            }
+            ApiResponse::Error(e) => panic!("unexpected error: {}", e.message),
+        }
+
+        // 2. Wire real fixture prober and restore sibling-dep on disk ->
+        //    preview stays strictly read-only (0 prober calls!), then repair refreshes to Ready!
+        let prober = Arc::new(TestApiFixtureProber {
+            fail_closure_prefix: None,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        ctx.repo_convergence.set_prober(Some(prober.clone())).await;
+        std::fs::create_dir_all(&dep_dir).unwrap();
+
+        match handle_repo_convergence_dry_run(&ctx, &wid).await {
+            ApiResponse::Ok(dr) => {
+                assert_eq!(dr.status, "ok");
+                assert!(dr.would_attempt);
+                assert!(dr.preview_only);
+                assert_eq!(
+                    prober.calls.load(std::sync::atomic::Ordering::SeqCst),
+                    0,
+                    "dry-run preview must never invoke mutating or remote actions"
+                );
+            }
+            ApiResponse::Error(e) => panic!("unexpected error: {}", e.message),
+        }
+        match handle_repo_convergence_repair(&ctx, &wid).await {
+            ApiResponse::Ok(rep) => {
+                assert_eq!(rep.status, "ok");
+                assert_eq!(rep.action, "reset_and_refreshed");
+                assert!(rep.refreshed_from_observation);
+                assert!(rep.probe_error.is_none());
+                assert_eq!(rep.new_state, "ready");
+                assert_eq!(prober.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            }
+            ApiResponse::Error(e) => panic!("unexpected error: {}", e.message),
+        }
+
+        // 3. Partial failure: add a second closure whose probe fails -> repair reports "partial".
+        let obs_other = RepoConvergenceObservationRequest {
+            schema_version: rch_common::REPO_CONVERGENCE_OBSERVATION_SCHEMA_VERSION,
+            worker_id: "w-fix".to_string(),
+            build_id: 102,
+            local_wrapper_id: "rchw-2".to_string(),
+            daemon_incarnation: Some(incarnation.clone()),
+            namespace: format!("canonical:{root_str}"),
+            closure_key: other_str.clone(),
+            closure_version: rch_common::compute_convergence_closure_version(
+                std::slice::from_ref(&other_str),
+                None,
+            ),
+            required_repos: vec![other_str.clone()],
+            observed_repos: vec![other_str.clone()],
+            missing_repos: vec![],
+            synced_count: 1,
+            skipped_count: 0,
+            failed_count: 0,
+            duration_ms: 2,
+            observed_at_unix_ms: now_ms + 10,
+            report_seq: 1,
+            failure: None,
+        };
+        assert!(
+            ctx.repo_convergence
+                .record_build_observation(&obs_other)
+                .await
+                .unwrap()
+                .accepted
+        );
+        ctx.repo_convergence
+            .set_prober(Some(Arc::new(TestApiFixtureProber {
+                fail_closure_prefix: Some("other-app".to_string()),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            })))
+            .await;
+        match handle_repo_convergence_repair(&ctx, &wid).await {
+            ApiResponse::Ok(rep) => {
+                assert_eq!(rep.status, "partial");
+                assert_eq!(rep.action, "reset_and_partial_refresh");
+                assert!(rep.refreshed_from_observation);
+                assert!(rep.probe_error.is_some());
+            }
+            ApiResponse::Error(e) => panic!("unexpected error: {}", e.message),
+        }
+
+        // 4. Untrusted path outside allowed_roots is refused locally in both dry-run and repair.
+        ctx.repo_convergence
+            .update_required_repos(
+                &wid,
+                vec![app_str.clone(), "/etc/shadow".to_string()],
+                vec![app_str.clone()],
+            )
+            .await;
+        match handle_repo_convergence_dry_run(&ctx, &wid).await {
+            ApiResponse::Ok(dr) => {
+                assert_eq!(dr.status, "refused");
+                assert!(!dr.would_attempt);
+                assert_eq!(dr.rejected_repos, vec!["/etc/shadow"]);
+            }
+            ApiResponse::Error(e) => panic!("unexpected error: {}", e.message),
+        }
+        match handle_repo_convergence_repair(&ctx, &wid).await {
+            ApiResponse::Ok(rep) => {
+                assert_eq!(rep.status, "refused");
+                assert_eq!(rep.action, "refused_untrusted_path");
+            }
+            ApiResponse::Error(e) => panic!("unexpected error: {}", e.message),
+        }
     }
 
     #[test]

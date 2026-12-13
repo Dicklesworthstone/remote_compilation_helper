@@ -3233,6 +3233,8 @@ struct FallbackGateRun {
     incidents: Vec<serde_json::Value>,
     job_leases: Vec<rch_common::job_identity::DurableJobLease>,
     lease_at_local_start: Option<rch_common::job_identity::DurableJobLease>,
+    #[cfg(target_os = "linux")]
+    corpus: String,
     daemon_requests: Vec<String>,
     ssh_ran: bool,
 }
@@ -3258,6 +3260,42 @@ enum FallbackDaemonFixture {
 struct FallbackDaemonServer {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     thread: Option<std::thread::JoinHandle<Vec<String>>>,
+}
+
+#[cfg(unix)]
+fn retire_fixture_listener(listener: std::os::unix::net::UnixListener) {
+    // A concurrent fork can retain a copy until exec. Shut down the socket
+    // itself on Linux, keeping the inode so the next connect sees ECONNREFUSED.
+    #[cfg(target_os = "linux")]
+    rustix::net::shutdown(&listener, rustix::net::Shutdown::Both).unwrap();
+    drop(listener);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn restart_disappears_refuses_connect_with_inherited_listener() {
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    let dir = tempfile::Builder::new()
+        .prefix("rch-retire-")
+        .disable_cleanup(true)
+        .tempdir_in("/tmp")
+        .unwrap();
+    let path = dir.path().join("restart.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let inherited = listener.try_clone().unwrap();
+    let retiring = listener.try_clone().unwrap();
+    drop(listener);
+    // Closing a descriptor alone still allows dispatch.
+    let client = UnixStream::connect(&path).unwrap();
+    let (accepted, _) = retiring.accept().unwrap();
+    retire_fixture_listener(retiring);
+    assert!(path.exists());
+    assert_eq!(
+        UnixStream::connect(&path).unwrap_err().kind(),
+        std::io::ErrorKind::ConnectionRefused
+    );
+    drop((inherited, accepted, client));
 }
 
 #[cfg(unix)]
@@ -3324,7 +3362,7 @@ impl FallbackDaemonServer {
                             // Stop accepting before replying that the barrier
                             // is open, so the subsequent selection cannot race
                             // this fixture's shutdown.
-                            drop(listener.take());
+                            retire_fixture_listener(listener.take().unwrap());
                         }
                         json!({"admission_closed": false})
                     } else if route.starts_with("GET /select-worker?") {
@@ -3664,6 +3702,8 @@ fn run_isolated_exec_with_socket(
     }
     if let FallbackDaemonFixture::MockCompletedJob { exit_code, stderr } = daemon_fixture {
         command
+            .env("RCH_BENCH_SESSION", "fixture-private-session")
+            .env("RCH_BENCH_AGENT", "fixture-private-agent")
             .env("RCH_MOCK_SSH", "1")
             .env("RCH_MOCK_SSH_EXIT_CODE", exit_code.to_string())
             .env("RCH_MOCK_SSH_STDERR", stderr)
@@ -3704,6 +3744,9 @@ fn run_isolated_exec_with_socket(
         incidents,
         job_leases,
         lease_at_local_start,
+        #[cfg(target_os = "linux")]
+        corpus: std::fs::read_to_string(home.join(".cache/rch/rabs-corpus/invocations.ndjsonl"))
+            .unwrap_or_default(),
         daemon_requests,
         ssh_ran: ssh_sentinel.exists(),
     }
@@ -3919,6 +3962,57 @@ fn exec_transfer_skip_preserves_cancellation_and_unconfirmed_completion() {
 /// sends none, rather than a 0 that rchd would count as an instant decision.
 /// Only the selection request matters here, so the fixture daemon leaves each
 /// selection unconfirmed and the run stops there.
+#[cfg(target_os = "linux")]
+#[test]
+fn exec_records_boundaries_before_exiting_on_remote_failure() {
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+    };
+    let before = now();
+    let run = run_isolated_exec_with_socket(
+        "",
+        false,
+        true,
+        true,
+        &["--", "cargo", "check"],
+        FallbackDaemonFixture::MockCompletedJob {
+            exit_code: 101,
+            stderr: "compile failed",
+        },
+    );
+    let after = now();
+    assert_eq!(run.status.code(), Some(101), "{}", run.stderr);
+    assert_eq!(run.corpus.lines().count(), 1, "{}", run.stderr);
+    assert!(!run.corpus.contains("fixture-private-"));
+    let record: serde_json::Value = serde_json::from_str(&run.corpus).unwrap();
+    let timing = &record["timing"];
+    assert_eq!(record["argv_encoding"], "literal-argv.v1");
+    assert_eq!(
+        record["argv_redacted"],
+        serde_json::json!(["cargo", "check"])
+    );
+    assert_eq!(
+        record["argv_correlation"],
+        rabs_protocol::redaction::correlation_hash(b"cargo\0check\0")
+    );
+    assert_eq!(record["outcome_value"], 101);
+    assert_eq!(timing["version"], 2);
+    for key in ["agent", "session", "clock_domain"] {
+        assert!(timing[key].is_u64(), "{key}");
+    }
+    let start = timing["ingress_unix_ms"].as_u64().unwrap();
+    let end = timing["completion_unix_ms"].as_u64().unwrap();
+    let written = record["recorded_at_unix_ms"].as_u64().unwrap();
+    assert!(before <= u128::from(start) && start <= end);
+    assert!(end <= written && u128::from(written) <= after);
+    let elapsed = timing["end_ns"].as_u64().unwrap() - timing["start_ns"].as_u64().unwrap();
+    assert!(elapsed > 0);
+    assert_eq!(timing["elapsed_ns"], elapsed);
+}
+
 #[cfg(unix)]
 #[test]
 fn exec_reports_its_classification_time_and_none_for_jobs() {

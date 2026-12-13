@@ -23,6 +23,8 @@
 //! Replay selection filters by label, and the gates that prove
 //! quantitative targets select `Confirmed` sessions only.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::ReplaySkip;
 
 /// The benchmark scenario vocabulary (plan §141's stratification).
@@ -59,14 +61,67 @@ pub struct SessionRecord {
     /// Correlation digest of the invocation (identity for
     /// repeat/alternation signatures).
     pub argv_correlation: u64,
-    /// Arrival wall-clock, Unix milliseconds.
+    /// Spool writer wall-clock, Unix milliseconds. Never a start time.
     pub recorded_at_unix_ms: u64,
+    /// Validated wrapper boundaries, absent for legacy or invalid timing.
+    pub timing: Option<InvocationTiming>,
     /// Duration in milliseconds.
     pub duration_ms: u64,
     /// Whether the invocation exited 0.
     pub exited_zero: bool,
     /// Whether the CI environment marker was set at record time.
     pub ci_env: bool,
+}
+
+/// One positive half-open interval within a single monotonic clock domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvocationTiming {
+    pub(crate) ingress_ms: u64,
+    pub(crate) start_ns: u64,
+    pub(crate) end_ns: u64,
+    pub(crate) domain: u64,
+    pub(crate) session: Option<u64>,
+    pub(crate) agent: Option<u64>,
+}
+
+impl InvocationTiming {
+    pub(crate) fn parse(record: &serde_json::Value) -> Option<Self> {
+        use rabs_protocol::invocation_record::{INVOCATION_RECORD_VERSION, ToolKind};
+
+        let t = &record["timing"];
+        if record["schema"] != "rabs.invocation-record"
+            || record["schema_version"] != INVOCATION_RECORD_VERSION
+            || t["version"] != 2
+            || !matches!(record["outcome_kind"].as_str()?, "exited" | "signaled")
+            || !record["argv_redacted"]
+                .as_array()?
+                .iter()
+                .all(serde_json::Value::is_string)
+        {
+            return None;
+        }
+        ToolKind::from_str_name(record["tool"].as_str()?)?;
+        record["cwd_redacted"].as_str()?;
+        i32::try_from(record["outcome_value"].as_i64()?).ok()?;
+        let start_ns = t["start_ns"].as_u64()?;
+        let end_ns = t["end_ns"].as_u64()?;
+        let ingress = t["ingress_unix_ms"].as_u64()?;
+        if ingress == 0
+            || t["completion_unix_ms"].as_u64()? < ingress
+            || end_ns <= start_ns
+            || end_ns - start_ns != t["elapsed_ns"].as_u64()?
+        {
+            return None;
+        }
+        Some(Self {
+            ingress_ms: ingress,
+            start_ns,
+            end_ns,
+            domain: t["clock_domain"].as_u64()?,
+            session: t["session"].as_u64(),
+            agent: t["agent"].as_u64(),
+        })
+    }
 }
 
 /// Parse the stratification fields from one spool line.
@@ -86,6 +141,7 @@ pub fn parse_session_record(line: &str) -> Result<SessionRecord, ReplaySkip> {
             })
     };
     Ok(SessionRecord {
+        timing: InvocationTiming::parse(&value),
         argv_correlation: field_u64("argv_correlation")?,
         recorded_at_unix_ms: field_u64("recorded_at_unix_ms")?,
         duration_ms: field_u64("duration_ms")?,
@@ -113,26 +169,207 @@ pub enum LabelCheck {
     },
 }
 
-/// Peak interval overlap across records (start, start+duration).
+/// An external measurement maps a domain's monotonic ticks into one
+/// reference clock for the specified session and validity window.
+#[derive(Debug, Clone, Copy)]
+struct Offset {
+    from: u64,
+    through: u64,
+    min: i64,
+    max: i64,
+}
+
+/// Never derive offsets from spool timestamps or self-reported wall time.
+#[derive(Debug, Default)]
+pub struct ClockBounds(BTreeMap<(u64, u64), Offset>);
+
+impl ClockBounds {
+    /// Load independently measured offset intervals, one per run and domain.
+    ///
+    /// # Errors
+    /// Reject ambiguous, duplicate, malformed or inverted measurements.
+    pub fn parse(json: &str) -> Result<Self, String> {
+        let value: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        if value["schema"] != "rabs.clock-bounds.v1" {
+            return Err("unsupported clock bounds schema".into());
+        }
+        let mut bounds = Self::default();
+        for row in value["bounds"].as_array().ok_or("missing bounds array")? {
+            let unsigned = |k: &str| row[k].as_u64().ok_or_else(|| format!("invalid {k}"));
+            let signed = |k: &str| row[k].as_i64().ok_or_else(|| format!("invalid {k}"));
+            let key = (unsigned("session")?, unsigned("clock_domain")?);
+            let offset = Offset {
+                from: unsigned("valid_from_ns")?,
+                through: unsigned("valid_through_ns")?,
+                min: signed("min_offset_ns")?,
+                max: signed("max_offset_ns")?,
+            };
+            if offset.from >= offset.through || offset.min > offset.max {
+                return Err("inverted clock offset or empty validity window".into());
+            }
+            if bounds.0.insert(key, offset).is_some() {
+                return Err("duplicate session and clock domain".into());
+            }
+        }
+        Ok(bounds)
+    }
+}
+
+/// Bounds apply only to the eligible, identified agents. Missing records
+/// cannot prove concurrency or disprove a declaration about the whole trace.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct StormEvidence {
+    /// Maximum proven simultaneous agent count in any one run.
+    pub peak_overlap: u32,
+    /// Conservative upper bound, including uncalibrated domains.
+    pub possible_peak_overlap: u32,
+    /// Valid intervals with session and agent identity.
+    pub eligible_records: usize,
+    /// Legacy, malformed or absent interval evidence.
+    pub unknown_timing: usize,
+    /// Valid intervals without both identity tags.
+    pub missing_identity: usize,
+    /// Records proven concurrent with a different agent.
+    pub overlapping_records: usize,
+    /// Input indexes participating in the requested guaranteed overlap.
+    pub members: BTreeSet<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct Interval {
+    index: usize,
+    agent: u64,
+    start: i128,
+    end: i128,
+}
+
+// Sorting ends before starts makes adjacent intervals disjoint. At each end
+// the most recent qualifying start tells us whether this interval witnessed
+// the threshold, without scanning the active set on every event.
+fn sweep(intervals: &[Interval], threshold: u32, members: &mut BTreeSet<usize>) -> u32 {
+    let mut events = Vec::with_capacity(intervals.len() * 2);
+    for (i, interval) in intervals.iter().enumerate() {
+        if interval.start < interval.end {
+            events.push((interval.start, true, i));
+            events.push((interval.end, false, i));
+        }
+    }
+    events.sort_unstable();
+    let mut active = BTreeMap::<u64, usize>::new();
+    let mut peak = 0;
+    let mut last = None;
+    for (time, start, i) in events {
+        let interval = intervals[i];
+        if start {
+            *active.entry(interval.agent).or_default() += 1;
+            let count = u32::try_from(active.len()).unwrap_or(u32::MAX);
+            peak = peak.max(count);
+            if count >= threshold {
+                last = Some(time);
+            }
+        } else {
+            if last.is_some_and(|t| t >= interval.start) {
+                members.insert(interval.index);
+            }
+            if let Some(n) = active.get_mut(&interval.agent) {
+                *n -= 1;
+                if *n == 0 {
+                    active.remove(&interval.agent);
+                }
+            }
+        }
+    }
+    peak
+}
+
+/// Compute storm membership before any sampling. Exact local overlap survives
+/// uncertainty in a domain's offset. Cross-domain lower bounds use latest
+/// starts and earliest ends, upper bounds use the reverse. Without calibration
+/// we may only sum local peaks for an upper bound, never for confirmation.
+#[must_use]
+pub fn storm_evidence(
+    records: &[SessionRecord],
+    bounds: &ClockBounds,
+    threshold: u32,
+) -> StormEvidence {
+    let mut result = StormEvidence::default();
+    let mut runs = BTreeMap::<u64, BTreeMap<u64, Vec<Interval>>>::new();
+    for (index, record) in records.iter().enumerate() {
+        let Some(t) = record.timing else {
+            result.unknown_timing += 1;
+            continue;
+        };
+        let (Some(session), Some(agent)) = (t.session, t.agent) else {
+            result.missing_identity += 1;
+            continue;
+        };
+        result.eligible_records += 1;
+        let domains = runs.entry(session).or_default();
+        domains.entry(t.domain).or_default().push(Interval {
+            index,
+            agent,
+            start: t.start_ns.into(),
+            end: t.end_ns.into(),
+        });
+    }
+    let mut overlapping = BTreeSet::new();
+    for (session, domains) in runs {
+        let mut agents = BTreeSet::new();
+        let mut inner = Vec::new();
+        let mut outer = Vec::new();
+        let mut unbounded = 0_u32;
+        let mut calibrated = 0_u32;
+        let mut guaranteed = |rows: &[Interval]| {
+            let peak = sweep(rows, 2, &mut overlapping);
+            result.peak_overlap = result.peak_overlap.max(peak);
+            if threshold != 2 && peak >= threshold {
+                sweep(rows, threshold, &mut result.members);
+            }
+            peak
+        };
+        for (domain, rows) in domains {
+            agents.extend(rows.iter().map(|r| r.agent));
+            let peak = guaranteed(&rows);
+            let Some(offset) = bounds.0.get(&(session, domain)).filter(|offset| {
+                rows.iter().all(|r| {
+                    i128::from(offset.from) <= r.start && r.end <= i128::from(offset.through)
+                })
+            }) else {
+                unbounded = unbounded.saturating_add(peak);
+                continue;
+            };
+            calibrated = calibrated.saturating_add(peak);
+            for r in rows {
+                inner.push(Interval {
+                    start: r.start + i128::from(offset.max),
+                    end: r.end + i128::from(offset.min),
+                    ..r
+                });
+                outer.push(Interval {
+                    start: r.start + i128::from(offset.min),
+                    end: r.end + i128::from(offset.max),
+                    ..r
+                });
+            }
+        }
+        guaranteed(&inner);
+        let upper = sweep(&outer, u32::MAX, &mut BTreeSet::new()).min(calibrated);
+        let distinct = u32::try_from(agents.len()).unwrap_or(u32::MAX);
+        result.possible_peak_overlap = result
+            .possible_peak_overlap
+            .max(upper.saturating_add(unbounded).min(distinct));
+    }
+    result.overlapping_records = overlapping.len();
+    if threshold == 2 {
+        result.members = overlapping;
+    }
+    result
+}
+
+/// Peak guaranteed overlap without external clock measurements.
 #[must_use]
 pub fn peak_overlap(records: &[SessionRecord]) -> u32 {
-    let mut events: Vec<(u64, i32)> = Vec::with_capacity(records.len() * 2);
-    for r in records {
-        events.push((r.recorded_at_unix_ms, 1));
-        events.push((
-            r.recorded_at_unix_ms.saturating_add(r.duration_ms.max(1)),
-            -1,
-        ));
-    }
-    // Ends sort before starts at the same instant (half-open interval).
-    events.sort_by_key(|(t, delta)| (*t, *delta));
-    let mut current: i32 = 0;
-    let mut peak: i32 = 0;
-    for (_, delta) in events {
-        current += delta;
-        peak = peak.max(current);
-    }
-    u32::try_from(peak.max(0)).unwrap_or(0)
+    storm_evidence(records, &ClockBounds::default(), 2).peak_overlap
 }
 
 /// Count alternations in a period-2 ping-pong (A B A B …): transitions
@@ -163,9 +400,23 @@ fn ping_pong_alternations(records: &[SessionRecord]) -> Option<u32> {
 pub fn validate_label(label: ScenarioLabel, records: &[SessionRecord]) -> LabelCheck {
     match label {
         ScenarioLabel::AgentStorm { min_overlap } => {
-            let observed = peak_overlap(records);
-            if observed >= min_overlap {
+            let evidence = storm_evidence(records, &ClockBounds::default(), min_overlap);
+            let observed = evidence.peak_overlap;
+            let sessions: BTreeSet<_> = records.iter().filter_map(|r| r.timing?.session).collect();
+            if min_overlap < 2 {
+                LabelCheck::Contradicted {
+                    why: "a storm requires at least two agents".into(),
+                }
+            } else if evidence.eligible_records != records.len() || sessions.len() != 1 {
+                LabelCheck::Unverifiable {
+                    missing: "one identified run with valid, tagged invocation intervals",
+                }
+            } else if observed >= min_overlap {
                 LabelCheck::Confirmed
+            } else if evidence.possible_peak_overlap >= min_overlap {
+                LabelCheck::Unverifiable {
+                    missing: "independent clock bounds to prove cross-domain overlap",
+                }
             } else {
                 LabelCheck::Contradicted {
                     why: format!("declared overlap >= {min_overlap}, observed {observed}"),
@@ -204,7 +455,7 @@ pub fn validate_label(label: ScenarioLabel, records: &[SessionRecord]) -> LabelC
             },
         },
         ScenarioLabel::Ci => {
-            if records.iter().all(|r| r.ci_env) {
+            if !records.is_empty() && records.iter().all(|r| r.ci_env) {
                 LabelCheck::Confirmed
             } else {
                 let missing = records.iter().filter(|r| !r.ci_env).count();
@@ -272,8 +523,24 @@ pub fn select_sessions<'a>(
     sessions
         .iter()
         .filter(|s| {
-            std::mem::discriminant(&s.label) == std::mem::discriminant(wanted)
-                && (!confirmed_only || s.check == LabelCheck::Confirmed)
+            if std::mem::discriminant(&s.label) != std::mem::discriminant(wanted) {
+                return false;
+            }
+            if !confirmed_only {
+                return true;
+            }
+            // A session confirmed at three agents need not meet a request
+            // for fifteen. Recheck the lines too: callers can mutate them.
+            s.check == LabelCheck::Confirmed
+                && s.lines
+                    .iter()
+                    .map(|l| parse_session_record(l))
+                    .collect::<Result<Vec<_>, _>>()
+                    .is_ok_and(|records| {
+                        validate_label(*wanted, &records) == LabelCheck::Confirmed
+                            && (s.label == *wanted
+                                || validate_label(s.label, &records) == LabelCheck::Confirmed)
+                    })
         })
         .collect()
 }
@@ -295,6 +562,8 @@ pub struct DegradedStormBenchmark {
     pub mode_label: &'static str,
     /// Number of fallback Cargo roots in the storm session.
     pub fallback_roots: usize,
+    /// Roots excluded because no reliable interval was recorded.
+    pub unknown_timing: usize,
     /// Host CPU core count used to compute workstation saturation.
     pub host_cpu_cores: u32,
     /// Peak concurrent local Cargo roots without a host-local limiter.
@@ -324,41 +593,43 @@ pub fn run_degraded_storm_benchmark(
     optional_limiter: Option<HostLocalEmergencyLimiter>,
 ) -> DegradedStormBenchmark {
     let cores = host_cpu_cores.max(1);
-    let unthrottled_peak_overlap = peak_overlap(records);
-    let unthrottled_saturation_permille = unthrottled_peak_overlap
-        .saturating_mul(1_000)
-        .checked_div(cores)
-        .unwrap_or(0);
-
-    // Track active local roots across arrival order when the optional host-local
-    // emergency limiter is consulted within its safety latency bound.
-    let mut sorted: Vec<(usize, SessionRecord)> = records.iter().copied().enumerate().collect();
-    sorted.sort_by_key(|(_, r)| r.recorded_at_unix_ms);
-
-    let mut active_end_times_ms: Vec<u64> = Vec::new();
+    // Local saturation counts roots, even if a single agent launched several.
+    let mut sorted: Vec<_> = records
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| Some((i, r.timing?)))
+        .collect();
+    sorted.sort_by_key(|(_, r)| (r.session, r.domain, r.start_ns));
+    let mut previous = None;
+    let mut unthrottled_peak_overlap = 0;
+    let mut all_ends = Vec::new();
+    let mut active_ends: Vec<u64> = Vec::new();
     let mut effective_peak_local_roots: u32 = 0;
     let mut max_safety_path_delay_us: u64 = 0;
     let mut telemetry = Vec::with_capacity(records.len());
 
     for (idx, rec) in sorted {
-        active_end_times_ms.retain(|&end_ms| end_ms > rec.recorded_at_unix_ms);
-        let current_active = u32::try_from(active_end_times_ms.len()).unwrap_or(u32::MAX);
+        if previous.replace((rec.session, rec.domain)) != Some((rec.session, rec.domain)) {
+            all_ends.clear();
+            active_ends.clear();
+        }
+        all_ends.retain(|&end| end > rec.start_ns);
+        all_ends.push(rec.end_ns);
+        unthrottled_peak_overlap =
+            unthrottled_peak_overlap.max(u32::try_from(all_ends.len()).unwrap_or(u32::MAX));
+        active_ends.retain(|&end| end > rec.start_ns);
+        let current_active = u32::try_from(active_ends.len()).unwrap_or(u32::MAX);
 
         let decision = match optional_limiter {
             None => EmergencyLimiterDecision::NotConfigured,
             Some(limiter) => {
                 // Estimate wait in microseconds until the earliest active root finishes,
                 // capped by a fast local slot check when within budget.
-                let earliest_free_wait_us =
-                    active_end_times_ms
-                        .iter()
-                        .copied()
-                        .min()
-                        .map_or(0, |earliest_end| {
-                            earliest_end
-                                .saturating_sub(rec.recorded_at_unix_ms)
-                                .saturating_mul(1_000)
-                        });
+                let earliest_free_wait_us = active_ends
+                    .iter()
+                    .copied()
+                    .min()
+                    .map_or(0, |end| (end - rec.start_ns).div_ceil(1_000));
                 limiter.evaluate(current_active, earliest_free_wait_us)
             }
         };
@@ -381,10 +652,7 @@ pub fn run_degraded_storm_benchmark(
             decision,
             EmergencyLimiterDecision::QueuedWithinSafetyBudget { .. }
         ) {
-            active_end_times_ms.push(
-                rec.recorded_at_unix_ms
-                    .saturating_add(rec.duration_ms.max(1)),
-            );
+            active_ends.push(rec.end_ns);
         }
         effective_peak_local_roots = effective_peak_local_roots.max(running_after);
 
@@ -395,6 +663,7 @@ pub fn run_degraded_storm_benchmark(
         ));
     }
 
+    let unthrottled_saturation_permille = unthrottled_peak_overlap.saturating_mul(1_000) / cores;
     let effective_saturation_permille = effective_peak_local_roots
         .saturating_mul(1_000)
         .checked_div(cores)
@@ -402,7 +671,8 @@ pub fn run_degraded_storm_benchmark(
 
     DegradedStormBenchmark {
         mode_label: UNCOORDINATED_LOCAL_FALLBACK_LABEL,
-        fallback_roots: records.len(),
+        fallback_roots: telemetry.len(),
+        unknown_timing: records.len() - telemetry.len(),
         host_cpu_cores: cores,
         unthrottled_peak_overlap,
         unthrottled_saturation_permille,
@@ -421,6 +691,7 @@ pub fn degraded_storm_to_ndjson(bench: &DegradedStormBenchmark) -> String {
         "schema_version": 1,
         "mode": bench.mode_label,
         "fallback_roots": bench.fallback_roots,
+        "unknown_timing": bench.unknown_timing,
         "host_cpu_cores": bench.host_cpu_cores,
         "unthrottled_peak_overlap": bench.unthrottled_peak_overlap,
         "unthrottled_saturation_permille": bench.unthrottled_saturation_permille,
@@ -438,7 +709,15 @@ mod tests {
     fn record(correlation: u64, start: u64, duration: u64) -> SessionRecord {
         SessionRecord {
             argv_correlation: correlation,
-            recorded_at_unix_ms: start,
+            recorded_at_unix_ms: start + duration,
+            timing: (duration > 0).then_some(InvocationTiming {
+                ingress_ms: start + 1,
+                start_ns: start * 1_000_000,
+                end_ns: (start + duration) * 1_000_000,
+                domain: 1,
+                session: Some(1),
+                agent: Some(correlation),
+            }),
             duration_ms: duration,
             exited_zero: true,
             ci_env: false,
@@ -448,8 +727,18 @@ mod tests {
     fn line(correlation: u64, start: u64, duration: u64, ci: bool) -> String {
         serde_json::json!({
             "schema": "rabs.invocation-record",
+            "schema_version": 1,
+            "tool": "CargoWholeCommand",
+            "cwd_redacted": "~/test",
+            "argv_redacted": ["cargo check"],
             "argv_correlation": correlation,
-            "recorded_at_unix_ms": start,
+            "recorded_at_unix_ms": start + duration + 1,
+            "timing": {
+                "version": 2, "clock_domain": 1, "session": 1, "agent": correlation,
+                "start_ns": start * 1_000_000, "end_ns": (start + duration) * 1_000_000,
+                "elapsed_ns": duration * 1_000_000, "ingress_unix_ms": start + 1,
+                "completion_unix_ms": start + duration + 1,
+            },
             "duration_ms": duration,
             "outcome_kind": "exited",
             "outcome_value": 0,
@@ -477,6 +766,148 @@ mod tests {
         // Sequential (non-overlapping) invocations are never a storm.
         let sequential: Vec<SessionRecord> = (0..15).map(|i| record(i, i * 10_000, 5000)).collect();
         assert_eq!(peak_overlap(&sequential), 1);
+    }
+
+    #[test]
+    fn b006_post_completion_timestamps_bias_in_both_directions() {
+        // [10,110) then [110,111). Replaying from 110 and 111 would
+        // manufacture overlap. Moving both writes arbitrarily cannot help.
+        let mut sequential = [record(1, 10, 100), record(2, 110, 1)];
+        assert_eq!(peak_overlap(&sequential), 1);
+        sequential[0].recorded_at_unix_ms = u64::MAX;
+        sequential[1].recorded_at_unix_ms = u64::MAX;
+        assert_eq!(peak_overlap(&sequential), 1);
+        // [10,11) inside [10,110). Replaying from 11 and 110 hides it.
+        let concurrent = [record(1, 10, 1), record(2, 10, 100)];
+        assert_eq!(peak_overlap(&concurrent), 2);
+        let duplicate = [concurrent[0], concurrent[0], concurrent[0]];
+        assert_eq!(peak_overlap(&duplicate), 1);
+        let mut other_run = concurrent;
+        other_run[0].timing.as_mut().unwrap().session = Some(2);
+        let evidence = storm_evidence(&other_run, &ClockBounds::default(), 2);
+        assert_eq!(evidence.possible_peak_overlap, 1);
+        assert!(evidence.members.is_empty());
+    }
+
+    #[test]
+    fn b006_unknown_origins_cannot_be_promoted_to_storm_evidence() {
+        let valid = line(1, 10, 100, false);
+        let mut mixed = vec![parse_session_record(&valid).unwrap()];
+        for (field, value) in [
+            ("version", 1),
+            ("end_ns", 1),
+            ("elapsed_ns", 0),
+            ("ingress_unix_ms", 0),
+            ("completion_unix_ms", 1),
+        ] {
+            let mut row: serde_json::Value = serde_json::from_str(&valid).unwrap();
+            row["timing"][field] = value.into();
+            mixed.push(parse_session_record(&row.to_string()).unwrap());
+        }
+        let mut row: serde_json::Value = serde_json::from_str(&valid).unwrap();
+        row["timing"]["agent"] = serde_json::Value::Null;
+        mixed.push(parse_session_record(&row.to_string()).unwrap());
+        row.as_object_mut().unwrap().remove("timing");
+        mixed.push(parse_session_record(&row.to_string()).unwrap());
+        mixed.push(parse_session_record(&line(8, 10, 0, false)).unwrap());
+        let evidence = storm_evidence(&mixed, &ClockBounds::default(), 2);
+        assert_eq!(evidence.eligible_records, 1);
+        assert_eq!(evidence.unknown_timing, 7);
+        assert_eq!(evidence.missing_identity, 1);
+        assert_eq!(evidence.peak_overlap, 1);
+        assert!(matches!(
+            validate_label(ScenarioLabel::AgentStorm { min_overlap: 2 }, &mixed),
+            LabelCheck::Unverifiable { .. }
+        ));
+        let bench = run_degraded_storm_benchmark(&mixed, 1, None);
+        assert_eq!(bench.unknown_timing, 7);
+        assert_eq!(bench.unthrottled_peak_overlap, 2);
+    }
+
+    #[test]
+    fn b006_cross_clock_uncertainty_never_promotes_fourteen_to_fifteen() {
+        let mut rows: Vec<_> = (0..14).map(|i| record(i, 1, 10)).collect();
+        let mut last = record(14, 11, 2);
+        last.timing.as_mut().unwrap().domain = 2;
+        rows.push(last);
+        let bounds = |min, max, through| {
+            let offset = |domain, lo, hi| {
+                serde_json::json!({
+                    "session": 1, "clock_domain": domain,
+                    "valid_from_ns": 0, "valid_through_ns": through,
+                    "min_offset_ns": lo, "max_offset_ns": hi,
+                })
+            };
+            ClockBounds::parse(
+                &serde_json::json!({
+                    "schema": "rabs.clock-bounds.v1",
+                    "bounds": [offset(1, 0, 0), offset(2, min, max)]
+                })
+                .to_string(),
+            )
+        };
+        assert!(bounds(1, -1, 20_000_000).is_err());
+        assert!(bounds(0, 0, 0).is_err());
+        for uncertain in [
+            ClockBounds::default(),
+            bounds(-1, 1, 20_000_000).unwrap(),
+            bounds(-2, -1, 12_999_999).unwrap(),
+        ] {
+            let report = storm_evidence(&rows, &uncertain, 15);
+            assert_eq!(report.peak_overlap, 14);
+            assert_eq!(report.possible_peak_overlap, 15);
+            assert!(report.members.is_empty());
+        }
+        let touching = storm_evidence(&rows, &bounds(0, 1, 13_000_000).unwrap(), 15);
+        assert_eq!(touching.possible_peak_overlap, 14);
+        let proven = storm_evidence(&rows, &bounds(-2, -1, 13_000_000).unwrap(), 15);
+        assert_eq!(proven.peak_overlap, 15);
+        assert_eq!(proven.members.len(), 15);
+    }
+
+    #[test]
+    fn b006_shuffled_membership_matches_independent_start_time_enumeration() {
+        // Deterministic random order, write delays, tied endpoints, repeated
+        // agents and short intervals. The oracle never sorts endpoint events.
+        let mut state = 0x632f_65ea_u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            state >> 32
+        };
+        for _ in 0..64 {
+            let mut rows: Vec<_> = (0..15).map(|i| record(i, 50, 1)).collect();
+            for _ in 0..28 {
+                rows.push(record(next() % 18, next() % 100, 1 + next() % 36));
+            }
+            for i in 0..rows.len() {
+                rows[i].recorded_at_unix_ms += next() % 5000;
+                rows.swap(i, next() as usize % (i + 1));
+            }
+            let mut expected = BTreeSet::new();
+            let mut peak = 0;
+            for r in &rows {
+                let at = r.timing.unwrap().start_ns;
+                let active: Vec<_> = rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, row)| {
+                        let t = row.timing.unwrap();
+                        t.start_ns <= at && at < t.end_ns
+                    })
+                    .collect();
+                let agents: BTreeSet<_> = active
+                    .iter()
+                    .map(|(_, r)| r.timing.unwrap().agent)
+                    .collect();
+                peak = peak.max(agents.len());
+                if agents.len() >= 15 {
+                    expected.extend(active.iter().map(|(i, _)| *i));
+                }
+            }
+            let report = storm_evidence(&rows, &ClockBounds::default(), 15);
+            assert_eq!(report.peak_overlap as usize, peak);
+            assert_eq!(report.members, expected);
+        }
     }
 
     #[test]
@@ -591,6 +1022,14 @@ mod tests {
         );
         assert_eq!(confirmed.len(), 1);
         assert_eq!(confirmed[0].check, LabelCheck::Confirmed);
+        assert!(
+            select_sessions(
+                &sessions,
+                &ScenarioLabel::AgentStorm { min_overlap: 15 },
+                true,
+            )
+            .is_empty()
+        );
         // And the label vocabulary covers the full benchmark list.
         let _every: [ScenarioLabel; 8] = [
             ScenarioLabel::Clean,

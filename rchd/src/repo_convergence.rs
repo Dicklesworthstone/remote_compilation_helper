@@ -375,6 +375,11 @@ pub struct RepoConvergenceService {
     outcomes: RwLock<VecDeque<ConvergenceOutcome>>,
     /// Per-worker transition history (bounded per worker).
     transitions: RwLock<HashMap<String, VecDeque<DriftStateTransition>>>,
+    /// Optional read-only observation prober (`bd-vvmd.3.5`) used by targeted
+    /// operator repair to refresh convergence from independent observation.
+    prober: RwLock<Option<Arc<dyn ConvergenceClosureProber>>>,
+    /// Configured allowed canonical roots enforced before any preview/probe/repair.
+    allowed_roots: RwLock<Vec<String>>,
 }
 
 impl RepoConvergenceService {
@@ -410,7 +415,67 @@ impl RepoConvergenceService {
             bound_closures: RwLock::new(HashMap::new()),
             outcomes: RwLock::new(VecDeque::new()),
             transitions: RwLock::new(HashMap::new()),
+            prober: RwLock::new(None),
+            allowed_roots: RwLock::new(Vec::new()),
         }
+    }
+
+    /// Configure the read-only observation prober used for independent
+    /// post-repair refresh (`bd-vvmd.3.5`).
+    pub async fn set_prober(&self, prober: Option<Arc<dyn ConvergenceClosureProber>>) {
+        *self.prober.write().await = prober;
+    }
+
+    /// Return the configured read-only observation prober, if any.
+    pub async fn prober(&self) -> Option<Arc<dyn ConvergenceClosureProber>> {
+        self.prober.read().await.clone()
+    }
+
+    /// Configure the allowlisted canonical roots for operator preview and repair.
+    pub async fn set_allowed_roots(&self, roots: Vec<String>) {
+        *self.allowed_roots.write().await = roots
+            .into_iter()
+            .map(|r| normalize_convergence_repo_path(&r))
+            .filter(|r| !r.is_empty())
+            .collect();
+    }
+
+    /// Return the configured allowlisted canonical roots.
+    pub async fn allowed_roots(&self) -> Vec<String> {
+        self.allowed_roots.read().await.clone()
+    }
+
+    /// Read-only snapshot of canonical bound closures for `worker_id` (zero mutations).
+    pub async fn bound_closures_for_worker(&self, worker_id: &WorkerId) -> Vec<BoundClosure> {
+        let bound_guard = self.bound_closures.read().await;
+        let mut closures: Vec<BoundClosure> = bound_guard
+            .get(worker_id.as_str())
+            .map(|m| m.values().cloned().collect())
+            .unwrap_or_default();
+        closures.sort_by(|a, b| {
+            b.last_active_unix_ms
+                .cmp(&a.last_active_unix_ms)
+                .then_with(|| a.closure_key.cmp(&b.closure_key))
+        });
+        closures
+    }
+
+    /// Effective allowlisted roots for validating `closure`'s repo paths.
+    pub async fn effective_allowed_roots_for_closure(&self, closure: &BoundClosure) -> Vec<String> {
+        let configured = self.allowed_roots.read().await;
+        if !configured.is_empty() {
+            return configured.clone();
+        }
+        closure
+            .namespace
+            .strip_prefix("canonical:")
+            .map(|root| vec![normalize_convergence_repo_path(root)])
+            .unwrap_or_default()
+    }
+
+    /// Emit a structured audit event for an operator convergence repair attempt.
+    pub fn emit_repair_audit(&self, audit: &ConvergenceRepairAuditEvent) {
+        self.events.emit("repo_convergence.repair_audit", audit);
     }
 
     /// Return the daemon incarnation bound to this service.
@@ -2320,6 +2385,22 @@ pub struct ConvergenceAlert {
 pub struct ConvergenceRecoveryEvent {
     pub worker_id: String,
     pub recovered_at_unix_ms: i64,
+}
+
+/// Auditable event emitted for every operator `POST /repo-convergence/repair` attempt
+/// (both accepted and refused, `bd-vvmd.3.5`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConvergenceRepairAuditEvent {
+    pub audit_id: String,
+    pub worker_id: String,
+    pub action: String,
+    pub status: String,
+    pub previous_state: String,
+    pub new_state: String,
+    pub scoped_repos: Vec<String>,
+    pub refreshed_from_observation: bool,
+    pub probe_error: Option<String>,
+    pub timestamp_unix_ms: i64,
 }
 
 /// Summary of a single convergence loop tick.
