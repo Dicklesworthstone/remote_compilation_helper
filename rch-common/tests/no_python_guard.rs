@@ -59,7 +59,6 @@ const PORT_DEBT: &[(&str, usize)] = &[
     ("rch/src/transfer/node_prepare_tests.rs", 2),
     ("rch/tests/integration/command_tests.rs", 1),
     ("rch/tests/node_prepare_paths.rs", 1),
-    ("rchd/tests/daemon_lifecycle.rs", 4),
     ("rchd/tests/source_registry_health.rs", 2),
     ("scripts/ci_validation_gate.sh", 6),
     ("scripts/e2e_bun_prepare.sh", 5),

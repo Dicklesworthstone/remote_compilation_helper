@@ -20,34 +20,1520 @@ use rch_common::e2e::{
 };
 
 /// Drive the actual daemon, API, persistent state, and owned SSH subprocesses
-/// through outage/recovery/disable races. The transport executable supplies a
-/// deterministic worker protocol; the same fixture also supports real local
-/// OpenSSH handshakes for before/after measurements (`--openssh --before`).
+/// through outage/recovery/disable races using a pure-Rust driver and POSIX sh
+/// fake-SSH transport (bd-gjqj0 / RULE 0.75).
 #[cfg(target_os = "linux")]
 #[test]
 fn offline_worker_process_recovery() {
-    let script = project_root().join("scripts/test_offline_worker_recovery.py");
-    // The fixture's daemons bind `<output>/<case>/daemon.sock`; its default
-    // output root under TMPDIR is too deep for sun_path on an RCH worker.
-    let fixture_root = rch_common::testing::short_socket_dir();
-    let output = std::process::Command::new("python3")
-        .arg(script)
-        .arg("--binary")
-        .arg(env!("CARGO_BIN_EXE_rchd"))
-        .arg("--output")
-        .arg(fixture_root.path())
-        .output()
-        .expect("run offline-worker daemon process fixture with python3");
-    if !output.status.success() {
-        // Keep the fixture's logs and measurements for diagnosis.
-        let _ = fixture_root.keep();
+    offline_worker_recovery_integration::run_all();
+}
+
+#[cfg(target_os = "linux")]
+mod offline_worker_recovery_integration {
+    use nix::sys::signal::{Signal, kill, killpg};
+    use nix::unistd::Pid;
+    use serde_json::Value;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::io::{Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixStream;
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    const MIN_DIAL_SPACING_NS: u128 = 3_000_000_000;
+
+    /// Pure POSIX sh SSH transport fixture matching the OpenSSH master/check/command
+    /// process contract without spawning an external interpreter per invocation.
+    const FAKE_SSH_SCRIPT: &str = r#"#!/bin/sh
+set -eu
+trap 'exit 143' TERM INT
+root=$RCH_OFFLINE_FIXTURE_ROOT
+owner=$PPID
+all_args=$*
+
+now_secs() {
+    date +%s.%N
+}
+
+self_stat_fields() {
+    IFS= read -r _line < /proc/self/stat || return 1
+    _rest=${_line##*)}
+    set -- $_rest
+    _stat_ppid=$2
+    shift 19
+    _stat_start_ticks=$1
+}
+
+owner_alive() {
+    self_stat_fields || return 1
+    [ "$_stat_ppid" = "$owner" ]
+}
+
+mode_for() {
+    IFS= read -r _mode < "$root/modes/$1" || return 1
+    printf '%s' "$_mode"
+}
+
+append_event() {
+    _ev_now=$(now_secs)
+    self_stat_fields || _stat_start_ticks=0
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$_ev_now" "$$" "$_stat_start_ticks" "$1" "$2" "$3" \
+        >> "$root/ssh-events.tsv"
+}
+
+worker_reply() {
+    _w=$1
+    _cmd=$2
+    case "$_cmd" in
+        *rch_source_registry_health*) _hp=1 ;;
+        *) _hp=0 ;;
+    esac
+    append_event command "$_w" "$_hp"
+    case "$_cmd" in
+        *rch_source_registry_health*)
+            printf 'health_check\n'
+            ;;
+        *capabilities*)
+            printf '{"rustc_version":"rustc 1.100.0","num_cpus":64,"load_avg_1":0.0,"load_avg_5":0.0,"load_avg_15":0.0,"disk_free_gb":900.0,"disk_total_gb":1000.0,"build_disk_free_gb":900.0,"build_disk_total_gb":1000.0,"projects_root_ok":true}\n'
+            ;;
+        *telemetry*)
+            _ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+            printf '{"version":1,"worker_id":"%s","timestamp":"%s","cpu":{"timestamp":"%s","overall_percent":1.0,"per_core_percent":[1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0],"num_cores":64,"load_average":{"one_min":0.0,"five_min":0.0,"fifteen_min":0.0,"running_processes":1,"total_processes":10}},"memory":{"timestamp":"%s","total_gb":128.0,"available_gb":120.0,"used_percent":6.25,"pressure_score":1.0,"swap_used_gb":0.0,"dirty_mb":0.0},"collection_duration_ms":1}\n' \
+                "$_w" "$_ts" "$_ts" "$_ts"
+            ;;
+        *"echo ok"*)
+            printf 'ok\n'
+            ;;
+        *rch_canary*|*RCH_CANARY*)
+            printf 'rch_canary_ok\n'
+            ;;
+        *)
+            printf '{}\n'
+            ;;
+    esac
+}
+
+is_config=0
+is_master=0
+control=
+operation=
+error_log=
+last_arg=
+while [ "$#" -gt 0 ]; do
+    last_arg=$1
+    case "$1" in
+        -G)
+            is_config=1
+            shift
+            ;;
+        -M)
+            is_master=1
+            shift
+            ;;
+        -S)
+            control=${2:-}
+            shift 2
+            ;;
+        -S*)
+            control=${1#-S}
+            shift
+            ;;
+        -O)
+            operation=${2:-}
+            shift 2
+            ;;
+        -O*)
+            operation=${1#-O}
+            shift
+            ;;
+        -E)
+            error_log=${2:-}
+            shift 2
+            ;;
+        -E*)
+            error_log=${1#-E}
+            shift
+            ;;
+        *)
+            shift
+            ;;
+    esac
+done
+
+if [ "$is_config" -eq 1 ]; then
+    printf 'hostname none\nforkafterauthentication no\n'
+    exit 0
+fi
+
+if [ -n "$operation" ]; then
+    if [ "$operation" = "check" ] && [ -n "$control" ] && [ -f "$control" ]; then
+        exit 0
+    fi
+    exit 255
+fi
+
+if [ "$is_master" -eq 1 ]; then
+    worker=${last_arg##*@}
+    mode=$(mode_for "$worker")
+    append_event dial "$worker" "$mode"
+    if [ "$mode" = "refused" ]; then
+        if [ -n "$error_log" ]; then
+            printf 'Connection refused\n' > "$error_log"
+        fi
+        exit 255
+    fi
+    if [ "$mode" = "healthy" ]; then
+        _tmp="$control.tmp.$$"
+        printf '%s' "$worker" > "$_tmp"
+        mv -f "$_tmp" "$control"
+    fi
+    while owner_alive; do
+        sleep 0.1
+    done
+    exit 255
+fi
+
+if [ -n "$control" ]; then
+    IFS= read -r worker < "$control"
+    if [ "$(mode_for "$worker")" = "blackhole" ]; then
+        _i=0
+        _recovered=0
+        while [ "$_i" -lt 1200 ] && [ -e "$control" ] && owner_alive; do
+            if [ "$(mode_for "$worker")" = "healthy" ]; then
+                _recovered=1
+                break
+            fi
+            sleep 0.05
+            _i=$((_i + 1))
+        done
+        if [ "$_recovered" -ne 1 ]; then
+            exit 255
+        fi
+    fi
+    worker_reply "$worker" "$all_args"
+    exit 0
+fi
+
+printf 'fixture refused unexpected SSH invocation: %s\n' "$all_args" >&2
+exit 255
+"#;
+
+    #[derive(Debug, Clone)]
+    struct SshEvent {
+        time_ns: u128,
+        pid: i32,
+        start_ticks: u64,
+        kind: String,
+        worker: String,
+        detail: String,
     }
-    assert!(
-        output.status.success(),
-        "offline-worker process fixture failed:\n{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
+
+    #[derive(Debug, Clone, Copy)]
+    struct ProcStat {
+        state: char,
+        pgrp: i32,
+        session: i32,
+        start_ticks: u64,
+        rss: i64,
+    }
+
+    #[derive(Debug)]
+    struct Observation {
+        dial_attempts: usize,
+        min_dial_spacing_ns: Option<u128>,
+        peak_live_transports: usize,
+    }
+
+    struct FixtureConfig {
+        recovery_secs: u64,
+        cooldown_secs: u64,
+        health_interval_secs: u64,
+        worker_timeout_secs: u64,
+        pooling: bool,
+        modes: Vec<(&'static str, &'static str)>,
+    }
+
+    impl Default for FixtureConfig {
+        fn default() -> Self {
+            Self {
+                recovery_secs: 3,
+                cooldown_secs: 0,
+                health_interval_secs: 1,
+                worker_timeout_secs: 3,
+                pooling: true,
+                modes: vec![("offline", "refused"), ("healthy", "healthy")],
+            }
+        }
+    }
+
+    fn now_epoch_ns() -> u128 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock after UNIX_EPOCH")
+            .as_nanos()
+    }
+
+    fn parse_epoch_ns(raw: &str) -> Option<u128> {
+        let (secs_str, nanos_str) = raw.split_once('.')?;
+        let secs: u128 = secs_str.parse().ok()?;
+        let mut padded = [b'0'; 9];
+        for (dst, src) in padded.iter_mut().zip(nanos_str.as_bytes().iter().copied()) {
+            if !src.is_ascii_digit() {
+                return None;
+            }
+            *dst = src;
+        }
+        let nanos: u128 = std::str::from_utf8(&padded).ok()?.parse().ok()?;
+        secs.checked_mul(1_000_000_000)?.checked_add(nanos)
+    }
+
+    fn read_proc_stat(pid: i32) -> Option<ProcStat> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let (_, after) = stat.rsplit_once(')')?;
+        let mut fields = after.split_whitespace();
+        let state = fields.next()?.chars().next()?;
+        let _ppid = fields.next()?;
+        let pgrp: i32 = fields.next()?.parse().ok()?;
+        let session: i32 = fields.next()?.parse().ok()?;
+        // Skip fields[4..19] (15 fields: tty_nr..itrealvalue) to reach starttime (fields[19]).
+        let start_ticks: u64 = fields.nth(15)?.parse().ok()?;
+        let _vsize = fields.next()?;
+        let rss: i64 = fields.next()?.parse().ok()?;
+        Some(ProcStat {
+            state,
+            pgrp,
+            session,
+            start_ticks,
+            rss,
+        })
+    }
+
+    fn transport_live(event: &SshEvent) -> bool {
+        read_proc_stat(event.pid).is_some_and(|st| {
+            st.state != 'Z' && st.state != 'X' && st.start_ticks == event.start_ticks && st.rss > 0
+        })
+    }
+
+    fn verify_proc_pid_namespace() {
+        let self_stat = std::fs::read_to_string("/proc/self/stat").expect("read /proc/self/stat");
+        let proc_pid: u32 = self_stat
+            .split_whitespace()
+            .next()
+            .expect("pid in /proc/self/stat")
+            .parse()
+            .expect("numeric pid in /proc/self/stat");
+        assert_eq!(
+            proc_pid,
+            std::process::id(),
+            "offline-worker fixture requires /proc in the current PID namespace"
+        );
+    }
+
+    fn setsid_binary() -> &'static str {
+        if Path::new("/usr/bin/setsid").is_file() {
+            "/usr/bin/setsid"
+        } else if Path::new("/bin/setsid").is_file() {
+            "/bin/setsid"
+        } else {
+            "setsid"
+        }
+    }
+
+    fn wait_until<T, F>(timeout: Duration, message: &str, mut predicate: F) -> T
+    where
+        F: FnMut() -> Result<Option<T>, String>,
+    {
+        let deadline = Instant::now() + timeout;
+        let mut last_error: Option<String> = None;
+        while Instant::now() < deadline {
+            match predicate() {
+                Ok(Some(value)) => return value,
+                Ok(None) => {}
+                Err(error) => last_error = Some(error),
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("{message}; last error: {last_error:?}");
+    }
+
+    fn unix_http_request(socket_path: &Path, request_line: &str) -> Result<Value, String> {
+        let mut stream = UnixStream::connect(socket_path)
+            .map_err(|err| format!("connect {}: {err}", socket_path.display()))?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .map_err(|err| format!("set read timeout: {err}"))?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .map_err(|err| format!("set write timeout: {err}"))?;
+        stream
+            .write_all(format!("{request_line}\n").as_bytes())
+            .map_err(|err| format!("write request {request_line}: {err}"))?;
+        let mut raw = Vec::new();
+        stream
+            .read_to_end(&mut raw)
+            .map_err(|err| format!("read response {request_line}: {err}"))?;
+        if !raw.starts_with(b"HTTP/1.0 200 OK") {
+            return Err(format!(
+                "non-200 response for {request_line}: {}",
+                String::from_utf8_lossy(&raw)
+            ));
+        }
+        let header_end = raw
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .ok_or_else(|| format!("missing HTTP header separator for {request_line}"))?;
+        serde_json::from_slice(&raw[header_end + 4..])
+            .map_err(|err| format!("parse JSON body for {request_line}: {err}"))
+    }
+
+    struct DaemonFixture {
+        root: PathBuf,
+        socket: PathBuf,
+        user: String,
+        modes: Mutex<BTreeMap<String, String>>,
+        mode_seq: AtomicU64,
+        selections: AtomicU64,
+        process: Mutex<Option<Child>>,
+    }
+
+    impl DaemonFixture {
+        fn new(root: PathBuf, config: FixtureConfig) -> Self {
+            std::fs::create_dir_all(&root).expect("create fixture root");
+            for dir in ["bin", "config", "state", "data", "cache", "run", "modes"] {
+                std::fs::create_dir(root.join(dir)).expect("create fixture subdir");
+            }
+
+            let ssh = root.join("bin/ssh");
+            std::fs::write(&ssh, FAKE_SSH_SCRIPT).expect("write fake ssh");
+            std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod fake ssh");
+
+            std::fs::write(
+                root.join("config/daemon.toml"),
+                format!(
+                    "health_check_interval_secs = {}\nworker_timeout_secs = {}\n\
+                     connection_pooling = {}\n[cache_cleanup]\nenabled = false\n",
+                    config.health_interval_secs, config.worker_timeout_secs, config.pooling
+                ),
+            )
+            .expect("write daemon.toml");
+            std::fs::write(
+                root.join("config/config.toml"),
+                format!(
+                    "[circuit]\nfailure_threshold = 2\nsuccess_threshold = 1\n\
+                     open_cooldown_secs = {}\nrecovery_probe_interval_secs = {}\n\
+                     [self_test]\nenabled = false\n",
+                    config.cooldown_secs, config.recovery_secs
+                ),
+            )
+            .expect("write config.toml");
+
+            let user = whoami::username().unwrap_or_else(|_| "fixture".to_owned());
+            let worker_ids: Vec<String> = config
+                .modes
+                .iter()
+                .map(|(worker, _)| (*worker).to_owned())
+                .collect();
+            let fixture = Self {
+                socket: root.join("daemon.sock"),
+                root,
+                user,
+                modes: Mutex::new(BTreeMap::new()),
+                mode_seq: AtomicU64::new(0),
+                selections: AtomicU64::new(0),
+                process: Mutex::new(None),
+            };
+            fixture.set_modes(&config.modes);
+            let refs: Vec<&str> = worker_ids.iter().map(String::as_str).collect();
+            fixture.write_workers(&refs);
+            fixture
+        }
+
+        fn set_modes(&self, changes: &[(&str, &str)]) {
+            let mut guard = self.modes.lock().unwrap();
+            for &(worker, mode) in changes {
+                guard.insert(worker.to_owned(), mode.to_owned());
+                let seq = self.mode_seq.fetch_add(1, Ordering::Relaxed);
+                let tmp = self.root.join("modes").join(format!(".{worker}.tmp.{seq}"));
+                let dst = self.root.join("modes").join(worker);
+                std::fs::write(&tmp, format!("{mode}\n")).expect("write mode tmp");
+                std::fs::rename(&tmp, &dst).expect("rename mode file");
+            }
+        }
+
+        fn write_workers(&self, worker_ids: &[&str]) {
+            let modes = self.modes.lock().unwrap();
+            let mut entries = Vec::with_capacity(worker_ids.len());
+            for &worker in worker_ids {
+                assert!(modes.contains_key(worker), "unknown mode for {worker}");
+                entries.push(format!(
+                    "[[workers]]\nid = \"{worker}\"\nhost = \"{worker}\"\nuser = \"{}\"\n\
+                     identity_file = \"{}\"\ntotal_slots = 64\npriority = 100\n",
+                    self.user,
+                    self.root.join("client").display()
+                ));
+            }
+            let content = if entries.is_empty() {
+                "workers = []\n".to_owned()
+            } else {
+                entries.join("\n")
+            };
+            let tmp = self.root.join("config/workers.next");
+            let dst = self.root.join("config/workers.toml");
+            std::fs::write(&tmp, content).expect("write workers.next");
+            std::fs::rename(&tmp, &dst).expect("rename workers.toml");
+        }
+
+        fn start(&self) {
+            let log = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.root.join("daemon.log"))
+                .expect("open daemon.log");
+            let log_err = log.try_clone().expect("clone daemon.log fd");
+            let child = Command::new(setsid_binary())
+                .arg(env!("CARGO_BIN_EXE_rchd"))
+                .args([
+                    "--foreground",
+                    "--metrics-port",
+                    "0",
+                    "--no-hot-reload",
+                    "--socket",
+                ])
+                .arg(&self.socket)
+                .arg("--workers-config")
+                .arg(self.root.join("config/workers.toml"))
+                .arg("--history-file")
+                .arg(self.root.join("history.jsonl"))
+                .current_dir(&self.root)
+                .env_clear()
+                .env(
+                    "PATH",
+                    format!("{}:/usr/bin:/bin", self.root.join("bin").display()),
+                )
+                .env("HOME", &self.root)
+                .env("RCH_OFFLINE_FIXTURE_ROOT", &self.root)
+                .env("RCH_CONFIG_DIR", self.root.join("config"))
+                .env("RCH_STATE_HOME", self.root.join("state"))
+                .env("XDG_CONFIG_HOME", self.root.join("config"))
+                .env("XDG_DATA_HOME", self.root.join("data"))
+                .env("XDG_STATE_HOME", self.root.join("state"))
+                .env("XDG_CACHE_HOME", self.root.join("cache"))
+                .env("XDG_RUNTIME_DIR", self.root.join("run"))
+                .env("NO_COLOR", "1")
+                .env("RUST_LOG", "info")
+                .stdin(Stdio::null())
+                .stdout(log)
+                .stderr(log_err)
+                .spawn()
+                .expect("spawn rchd via setsid");
+            *self.process.lock().unwrap() = Some(child);
+            wait_until(Duration::from_secs(20), "daemon startup", || {
+                self.try_request("GET /health").map(Some)
+            });
+        }
+
+        fn daemon_pid(&self) -> Option<i32> {
+            self.process
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|child| i32::try_from(child.id()).expect("daemon pid fits in i32"))
+        }
+
+        fn stop(&self) {
+            let maybe_child = self.process.lock().unwrap().take();
+            let Some(mut child) = maybe_child else {
+                return;
+            };
+            let daemon_pid = i32::try_from(child.id()).expect("daemon pid fits in i32");
+            let mut groups = BTreeSet::new();
+            groups.insert(daemon_pid);
+            for dial in self.dials(None, 0) {
+                if transport_live(&dial)
+                    && let Some(stat) = read_proc_stat(dial.pid)
+                    && stat.session == daemon_pid
+                {
+                    groups.insert(stat.pgrp);
+                }
+            }
+            for group in groups {
+                let _ = killpg(Pid::from_raw(group), Signal::SIGKILL);
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Ok(None) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+
+        fn daemon_log_tail(&self) -> String {
+            let text = std::fs::read_to_string(self.root.join("daemon.log")).unwrap_or_default();
+            let start = text.len().saturating_sub(8000);
+            text[start..].to_owned()
+        }
+
+        fn try_request(&self, line: &str) -> Result<Value, String> {
+            {
+                let mut guard = self.process.lock().unwrap();
+                if let Some(child) = guard.as_mut()
+                    && let Ok(Some(status)) = child.try_wait()
+                {
+                    return Err(format!(
+                        "daemon exited ({status}):\n{}",
+                        self.daemon_log_tail()
+                    ));
+                }
+            }
+            unix_http_request(&self.socket, line)
+        }
+
+        fn request(&self, line: &str) -> Value {
+            self.try_request(line)
+                .unwrap_or_else(|err| panic!("request {line} failed: {err}"))
+        }
+
+        fn try_status(&self, worker: &str) -> Result<Value, String> {
+            let snapshot = self.try_request("GET /status")?;
+            snapshot["workers"]
+                .as_array()
+                .ok_or_else(|| "missing workers array in /status".to_owned())?
+                .iter()
+                .find(|entry| entry["id"].as_str() == Some(worker))
+                .cloned()
+                .ok_or_else(|| format!("worker {worker} not found in /status"))
+        }
+
+        fn status(&self, worker: &str) -> Value {
+            self.try_status(worker)
+                .unwrap_or_else(|err| panic!("status({worker}) failed: {err}"))
+        }
+
+        fn events(&self) -> Vec<SshEvent> {
+            let path = self.root.join("ssh-events.tsv");
+            let Ok(content) = std::fs::read_to_string(&path) else {
+                return Vec::new();
+            };
+            content
+                .lines()
+                .filter_map(|line| {
+                    let mut parts = line.split('\t');
+                    let time_ns = parse_epoch_ns(parts.next()?)?;
+                    let pid: i32 = parts.next()?.parse().ok()?;
+                    let start_ticks: u64 = parts.next()?.parse().ok()?;
+                    let kind = parts.next()?.to_owned();
+                    let worker = parts.next()?.to_owned();
+                    let detail = parts.next()?.to_owned();
+                    Some(SshEvent {
+                        time_ns,
+                        pid,
+                        start_ticks,
+                        kind,
+                        worker,
+                        detail,
+                    })
+                })
+                .collect()
+        }
+
+        fn dials(&self, worker: Option<&str>, since_ns: u128) -> Vec<SshEvent> {
+            self.events()
+                .into_iter()
+                .filter(|event| {
+                    event.kind == "dial"
+                        && event.time_ns >= since_ns
+                        && worker.is_none_or(|name| event.worker == name)
+                })
+                .collect()
+        }
+
+        fn disconnect_worker(&self, worker: &str, mode: &str) {
+            self.set_modes(&[(worker, mode)]);
+            for dial in self.dials(Some(worker), 0) {
+                if transport_live(&dial) {
+                    let _ = kill(Pid::from_raw(dial.pid), Signal::SIGKILL);
+                }
+            }
+        }
+
+        fn freeze_worker(&self, worker: &str) -> Vec<SshEvent> {
+            let daemon_pid = self.daemon_pid().expect("daemon running");
+            let self_pgrp = read_proc_stat(i32::try_from(std::process::id()).unwrap())
+                .expect("read own pgrp")
+                .pgrp;
+            self.set_modes(&[(worker, "blackhole")]);
+            let mut frozen = Vec::new();
+            for dial in self.dials(Some(worker), 0) {
+                if !transport_live(&dial) {
+                    continue;
+                }
+                if let Some(stat) = read_proc_stat(dial.pid) {
+                    assert!(
+                        stat.pgrp != daemon_pid && stat.pgrp != self_pgrp,
+                        "unexpected transport pgrp {} (daemon={}, self={})",
+                        stat.pgrp,
+                        daemon_pid,
+                        self_pgrp
+                    );
+                    assert_eq!(
+                        stat.session, daemon_pid,
+                        "transport {:?} not in daemon session {daemon_pid}",
+                        dial
+                    );
+                    if killpg(Pid::from_raw(stat.pgrp), Signal::SIGSTOP).is_ok() {
+                        frozen.push(dial);
+                    }
+                }
+            }
+            assert!(
+                !frozen.is_empty(),
+                "the worker must have an established transport to freeze"
+            );
+            frozen
+        }
+
+        fn select(&self, worker: Option<&str>) -> Option<Value> {
+            let seq = self.selections.fetch_add(1, Ordering::Relaxed);
+            let mut query = format!("GET /select-worker?project=offline-fixture-{seq}&cores=1&runtime=none");
+            if let Some(name) = worker {
+                query.push_str("&worker=");
+                query.push_str(name);
+            }
+            let response = self.request(&query);
+            let selected = response.get("worker").filter(|v| !v.is_null()).cloned();
+            if let Some(ref picked) = selected {
+                let id = picked["id"].as_str().expect("selected worker id");
+                let build_id = response
+                    .get("build_id")
+                    .and_then(Value::as_u64)
+                    .or_else(|| picked.get("build_id").and_then(Value::as_u64));
+                let mut release =
+                    format!("POST /release-worker?worker={id}&slots=1&exit_code=0");
+                if let Some(bid) = build_id {
+                    release.push_str(&format!("&build_id={bid}"));
+                }
+                let _ = self.request(&release);
+            }
+            selected
+        }
+
+        fn reserve_with_toolchain(&self, project: &str) -> Value {
+            let encoded_toolchain =
+                "%7B%22channel%22%3A%22stable%22%2C%22date%22%3Anull%2C%22full_version%22%3A%22rustc%201.100.0%22%7D";
+            let query = format!(
+                "GET /select-worker?project={project}&cores=3&runtime=none&worker=offline\
+                 &hook_pid={}&toolchain={encoded_toolchain}",
+                std::process::id()
+            );
+            let deadline = Instant::now() + Duration::from_secs(21);
+            loop {
+                let reservation = self.request(&query);
+                let has_worker = reservation.get("worker").is_some_and(|v| !v.is_null());
+                let preflight_race =
+                    reservation.get("reason").and_then(Value::as_str)
+                        == Some("all_workers_failed_preflight");
+                if has_worker || Instant::now() >= deadline || !preflight_race {
+                    return reservation;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+
+        fn observe(&self, duration: Duration, worker: &str) -> Observation {
+            let started_ns = now_epoch_ns();
+            let started = Instant::now();
+            let mut peak_live = 0usize;
+            while started.elapsed() < duration {
+                let live = self
+                    .dials(Some(worker), 0)
+                    .iter()
+                    .filter(|event| transport_live(event))
+                    .count();
+                peak_live = peak_live.max(live);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let dials = self.dials(Some(worker), started_ns);
+            let min_dial_spacing_ns = dials
+                .windows(2)
+                .map(|pair| pair[1].time_ns.saturating_sub(pair[0].time_ns))
+                .min();
+            Observation {
+                dial_attempts: dials.len(),
+                min_dial_spacing_ns,
+                peak_live_transports: peak_live,
+            }
+        }
+    }
+
+    impl Drop for DaemonFixture {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    fn worker_status_is(status: &Value, expected: &str) -> bool {
+        status["status"]
+            .as_str()
+            .is_some_and(|value| value.eq_ignore_ascii_case(expected))
+    }
+
+    fn worker_has_slots(status: &Value) -> bool {
+        status["total_slots"].as_u64().is_some_and(|slots| slots > 0)
+    }
+
+    fn run_recovery_case(root: PathBuf) {
+        let fixture = DaemonFixture::new(root, FixtureConfig::default());
+        fixture.start();
+        wait_until(Duration::from_secs(12), "mark down", || {
+            let st = fixture.try_status("offline")?;
+            Ok(worker_status_is(&st, "unreachable").then_some(()))
+        });
+        wait_until(Duration::from_secs(8), "healthy peer capacity", || {
+            let st = fixture.try_status("healthy")?;
+            Ok(worker_has_slots(&st).then_some(()))
+        });
+        let settled_ns = now_epoch_ns();
+        let baseline = fixture.dials(Some("offline"), 0).len();
+        let observed = fixture.observe(Duration::from_millis(9200), "offline");
+        assert!(
+            (2..=4).contains(&observed.dial_attempts),
+            "prolonged outage dials: {observed:?}"
+        );
+        assert!(
+            observed.peak_live_transports <= 1,
+            "prolonged outage live transports: {observed:?}"
+        );
+        assert!(
+            observed
+                .min_dial_spacing_ns
+                .is_some_and(|ns| ns >= MIN_DIAL_SPACING_NS),
+            "prolonged outage spacing: {observed:?}"
+        );
+
+        let selected: Vec<Option<Value>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..12)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let first = fixture.select(None);
+                        let second = fixture.select(None);
+                        [first, second]
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|handle| handle.join().expect("selection thread"))
+                .collect()
+        });
+        assert!(
+            selected
+                .iter()
+                .all(|worker| worker.as_ref().and_then(|w| w["id"].as_str()) == Some("healthy")),
+            "mixed fleet selections: {selected:?}"
+        );
+        let since_settled = fixture.dials(Some("offline"), settled_ns);
+        assert!(
+            since_settled.len() <= 5,
+            "extra dials during mixed fleet burst: {since_settled:?}"
+        );
+
+        let refresh_started_ns = now_epoch_ns();
+        let refresh_started = Instant::now();
+        let refreshed: Vec<Value> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..12)
+                .map(|_| scope.spawn(|| fixture.request("GET /workers/capabilities?refresh=true")))
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("refresh thread"))
+                .collect()
+        });
+        let refresh_elapsed = refresh_started.elapsed();
+        for response in &refreshed {
+            let offline = response["workers"]
+                .as_array()
+                .expect("workers array")
+                .iter()
+                .find(|w| w["id"].as_str() == Some("offline"))
+                .expect("offline in capabilities refresh");
+            assert!(
+                !offline["refresh"]["live"].as_bool().unwrap_or(true),
+                "offline worker refresh must not be live: {offline:?}"
+            );
+        }
+        let recovery_dials = fixture.dials(Some("offline"), settled_ns);
+        for pair in recovery_dials.windows(2) {
+            let spacing = pair[1].time_ns.saturating_sub(pair[0].time_ns);
+            assert!(
+                spacing >= MIN_DIAL_SPACING_NS,
+                "capability refresh broke recovery spacing ({spacing}ns): {recovery_dials:?}"
+            );
+        }
+        let refresh_dials = fixture.dials(Some("offline"), refresh_started_ns).len();
+        let max_refresh_dials = usize::try_from(refresh_elapsed.as_secs() / 3).unwrap() + 1;
+        assert!(
+            refresh_dials <= max_refresh_dials,
+            "too many dials during capability refresh ({refresh_dials} > {max_refresh_dials}): {recovery_dials:?}"
+        );
+
+        fixture.set_modes(&[("offline", "healthy")]);
+        wait_until(Duration::from_secs(8), "automatic recovery", || {
+            let st = fixture.try_status("offline")?;
+            Ok((worker_status_is(&st, "healthy") && worker_has_slots(&st)).then_some(()))
+        });
+        assert_eq!(
+            fixture.select(Some("offline")).expect("select recovered")["id"].as_str(),
+            Some("offline")
+        );
+        assert!(fixture.dials(Some("offline"), 0).len() > baseline);
+
+        let response = fixture.request("POST /workers/offline/disable?reason=fixture");
+        assert_eq!(response["status"].as_str(), Some("ok"), "{response:?}");
+        let disabled_count = fixture.dials(Some("offline"), 0).len();
+        wait_until(
+            Duration::from_secs(3),
+            "disabled warm SSH sessions close",
+            || {
+                let any_live = fixture
+                    .dials(Some("offline"), 0)
+                    .iter()
+                    .any(transport_live);
+                Ok((!any_live).then_some(()))
+            },
+        );
+        let disabled = fixture.observe(Duration::from_secs(4), "offline");
+        assert_eq!(disabled.dial_attempts, 0, "{disabled:?}");
+        assert!(worker_status_is(&fixture.status("offline"), "disabled"));
+
+        fixture.stop();
+        fixture.start();
+        let restarted = fixture.observe(Duration::from_secs(4), "offline");
+        assert_eq!(restarted.dial_attempts, 0, "{restarted:?}");
+        assert_eq!(fixture.dials(Some("offline"), 0).len(), disabled_count);
+        assert!(worker_status_is(&fixture.status("offline"), "disabled"));
+        assert!(fixture.select(Some("offline")).is_none());
+
+        let response = fixture.request("POST /workers/offline/enable");
+        assert_eq!(response["status"].as_str(), Some("ok"), "{response:?}");
+        wait_until(Duration::from_secs(8), "explicit enable", || {
+            let st = fixture.try_status("offline")?;
+            Ok((worker_status_is(&st, "healthy") && worker_has_slots(&st)).then_some(()))
+        });
+        assert_eq!(
+            fixture.select(Some("offline")).expect("select enabled")["id"].as_str(),
+            Some("offline")
+        );
+
+        fixture.disconnect_worker("offline", "refused");
+        wait_until(Duration::from_secs(10), "established connection loss", || {
+            let st = fixture.try_status("offline")?;
+            Ok(worker_status_is(&st, "unreachable").then_some(()))
+        });
+        assert_eq!(
+            fixture.select(None).expect("fallback to healthy")["id"].as_str(),
+            Some("healthy")
+        );
+        assert!(fixture.select(Some("offline")).is_none());
+        let loss = fixture.observe(Duration::from_millis(6200), "offline");
+        assert!((1..=3).contains(&loss.dial_attempts), "{loss:?}");
+        if let Some(spacing) = loss.min_dial_spacing_ns {
+            assert!(spacing >= MIN_DIAL_SPACING_NS, "{loss:?}");
+        }
+    }
+
+    fn run_vpn_case(root: PathBuf) {
+        let fixture = DaemonFixture::new(
+            root,
+            FixtureConfig {
+                modes: vec![("offline", "blackhole"), ("healthy", "healthy")],
+                ..FixtureConfig::default()
+            },
+        );
+        fixture.start();
+        wait_until(Duration::from_secs(6), "VPN peer starvation", || {
+            let st = fixture.try_status("healthy")?;
+            Ok(worker_has_slots(&st).then_some(()))
+        });
+        assert_eq!(
+            fixture.select(None).expect("select healthy during VPN blackhole")["id"].as_str(),
+            Some("healthy")
+        );
+        wait_until(Duration::from_secs(12), "VPN down marking", || {
+            let st = fixture.try_status("offline")?;
+            Ok(worker_status_is(&st, "unreachable").then_some(()))
+        });
+        let vpn = fixture.observe(Duration::from_secs(8), "offline");
+        assert!((1..=3).contains(&vpn.dial_attempts), "{vpn:?}");
+        assert!(vpn.peak_live_transports <= 1, "{vpn:?}");
+        if let Some(spacing) = vpn.min_dial_spacing_ns {
+            assert!(spacing >= MIN_DIAL_SPACING_NS, "{vpn:?}");
+        }
+
+        wait_until(Duration::from_secs(5), "in-flight VPN probe", || {
+            let any_live = fixture
+                .dials(Some("offline"), 0)
+                .iter()
+                .any(transport_live);
+            Ok(any_live.then_some(()))
+        });
+        let response = fixture.request("POST /workers/offline/disable?reason=fixture");
+        assert_eq!(response["status"].as_str(), Some("ok"), "{response:?}");
+        let count = fixture.dials(Some("offline"), 0).len();
+        wait_until(
+            Duration::from_secs(3),
+            "disabled SSH child cancellation",
+            || {
+                let any_live = fixture
+                    .dials(Some("offline"), 0)
+                    .iter()
+                    .any(transport_live);
+                Ok((!any_live).then_some(()))
+            },
+        );
+        assert_eq!(fixture.observe(Duration::from_secs(4), "offline").dial_attempts, 0);
+        assert_eq!(fixture.dials(Some("offline"), 0).len(), count);
+    }
+
+    fn run_unpooled_case(root: PathBuf) {
+        let fixture = DaemonFixture::new(
+            root,
+            FixtureConfig {
+                pooling: false,
+                modes: vec![("offline", "refused")],
+                ..FixtureConfig::default()
+            },
+        );
+        fixture.start();
+        wait_until(Duration::from_secs(10), "unpooled down marking", || {
+            let st = fixture.try_status("offline")?;
+            Ok(worker_status_is(&st, "unreachable").then_some(()))
+        });
+        let unpooled = fixture.observe(Duration::from_millis(6200), "offline");
+        assert!((1..=3).contains(&unpooled.dial_attempts), "{unpooled:?}");
+        assert!(unpooled.peak_live_transports <= 1, "{unpooled:?}");
+        if let Some(spacing) = unpooled.min_dial_spacing_ns {
+            assert!(spacing >= MIN_DIAL_SPACING_NS, "{unpooled:?}");
+        }
+        let response = fixture.request("POST /workers/offline/disable?reason=fixture");
+        assert_eq!(response["status"].as_str(), Some("ok"), "{response:?}");
+        assert_eq!(fixture.observe(Duration::from_secs(4), "offline").dial_attempts, 0);
+    }
+
+    fn run_warm_transport_freeze(root: PathBuf) {
+        let fixture = DaemonFixture::new(
+            root,
+            FixtureConfig {
+                modes: vec![("offline", "healthy"), ("healthy", "healthy")],
+                ..FixtureConfig::default()
+            },
+        );
+        fixture.start();
+        for worker in ["offline", "healthy"] {
+            wait_until(Duration::from_secs(8), &format!("warm {worker}"), || {
+                let st = fixture.try_status(worker)?;
+                Ok((worker_status_is(&st, "healthy") && worker_has_slots(&st)).then_some(()))
+            });
+        }
+        let reservation = fixture.reserve_with_toolchain("warm-freeze-owned-reservation");
+        let selected = reservation
+            .get("worker")
+            .filter(|v| !v.is_null())
+            .unwrap_or_else(|| panic!("expected worker reservation: {reservation:?}"));
+        assert_eq!(selected["id"].as_str(), Some("offline"), "{reservation:?}");
+        let build_id = reservation
+            .get("build_id")
+            .and_then(Value::as_u64)
+            .or_else(|| selected.get("build_id").and_then(Value::as_u64))
+            .unwrap_or_else(|| panic!("expected build_id in reservation: {reservation:?}"));
+
+        wait_until(Duration::from_secs(8), "both authenticated pools warm", || {
+            let live = fixture
+                .dials(Some("offline"), 0)
+                .iter()
+                .filter(|event| transport_live(event))
+                .count();
+            Ok((live >= 2).then_some(()))
+        });
+
+        let assert_reservation_owned = || {
+            let snapshot = fixture.request("GET /status");
+            let active = snapshot["active_builds"]
+                .as_array()
+                .expect("active_builds")
+                .iter()
+                .find(|build| build["id"].as_u64() == Some(build_id))
+                .unwrap_or_else(|| panic!("active build {build_id} missing: {snapshot:?}"));
+            let worker = snapshot["workers"]
+                .as_array()
+                .expect("workers")
+                .iter()
+                .find(|w| w["id"].as_str() == Some("offline"))
+                .expect("offline worker");
+            assert_eq!(active["worker_id"].as_str(), Some("offline"), "{active:?}");
+            assert_eq!(active["slots"].as_u64(), Some(3), "{active:?}");
+            assert_eq!(worker["used_slots"].as_u64(), Some(3), "{worker:?}");
+        };
+
+        assert_reservation_owned();
+        let frozen = fixture.freeze_worker("offline");
+        wait_until(
+            Duration::from_secs(10),
+            "authenticated transport deadline and down marking",
+            || {
+                let st = fixture.try_status("offline")?;
+                Ok(worker_status_is(&st, "unreachable").then_some(()))
+            },
+        );
+        wait_until(
+            Duration::from_secs(3),
+            "frozen authenticated transports reaped",
+            || Ok(frozen.iter().all(|dial| !transport_live(dial)).then_some(())),
+        );
+        assert_reservation_owned();
+        assert!(fixture.select(Some("offline")).is_none());
+
+        let selected: Vec<Option<Value>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..6)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let first = fixture.select(None);
+                        let second = fixture.select(None);
+                        [first, second]
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|handle| handle.join().expect("selection thread"))
+                .collect()
+        });
+        assert!(
+            selected
+                .iter()
+                .all(|worker| worker.as_ref().and_then(|w| w["id"].as_str()) == Some("healthy")),
+            "{selected:?}"
+        );
+
+        let outage = fixture.observe(Duration::from_millis(6200), "offline");
+        assert!((1..=3).contains(&outage.dial_attempts), "{outage:?}");
+        assert!(outage.peak_live_transports <= 1, "{outage:?}");
+        if let Some(spacing) = outage.min_dial_spacing_ns {
+            assert!(spacing >= MIN_DIAL_SPACING_NS, "{outage:?}");
+        }
+        assert_reservation_owned();
+
+        fixture.set_modes(&[("offline", "healthy")]);
+        wait_until(
+            Duration::from_secs(8),
+            "authenticated transport recovery",
+            || {
+                let st = fixture.try_status("offline")?;
+                Ok((worker_status_is(&st, "healthy") && worker_has_slots(&st)).then_some(()))
+            },
+        );
+        assert_reservation_owned();
+        assert_eq!(
+            fixture.select(Some("offline")).expect("select recovered")["id"].as_str(),
+            Some("offline")
+        );
+
+        let response = fixture.request("POST /workers/offline/disable?reason=warm-freeze-fixture");
+        assert_eq!(response["status"].as_str(), Some("ok"), "{response:?}");
+        assert_reservation_owned();
+        let disabled_count = fixture.dials(Some("offline"), 0).len();
+        let disabled = fixture.observe(Duration::from_millis(3200), "offline");
+        assert_eq!(disabled.dial_attempts, 0, "{disabled:?}");
+        fixture.stop();
+        fixture.start();
+        let restarted = fixture.observe(Duration::from_millis(3200), "offline");
+        assert_eq!(restarted.dial_attempts, 0, "{restarted:?}");
+        assert_eq!(fixture.dials(Some("offline"), 0).len(), disabled_count);
+        assert!(worker_status_is(&fixture.status("offline"), "disabled"));
+        assert_reservation_owned();
+
+        let response = fixture.request(&format!(
+            "POST /release-worker?worker=offline&slots=3&exit_code=0&build_id={build_id}"
+        ));
+        assert_eq!(response, serde_json::json!({}), "{response:?}");
+        assert_eq!(fixture.status("offline")["used_slots"].as_u64(), Some(0));
+        assert!(
+            fixture.request("GET /status")["active_builds"]
+                .as_array()
+                .expect("active_builds")
+                .iter()
+                .all(|build| build["id"].as_u64() != Some(build_id))
+        );
+    }
+
+    fn run_disabled_worker_reload(root: PathBuf) {
+        let fixture = DaemonFixture::new(
+            root,
+            FixtureConfig {
+                modes: vec![("offline", "healthy"), ("healthy", "healthy")],
+                ..FixtureConfig::default()
+            },
+        );
+        fixture.start();
+        for worker in ["offline", "healthy"] {
+            wait_until(Duration::from_secs(8), &format!("warm {worker}"), || {
+                let st = fixture.try_status(worker)?;
+                Ok((worker_status_is(&st, "healthy") && worker_has_slots(&st)).then_some(()))
+            });
+        }
+        let reservation = fixture.reserve_with_toolchain("disabled-reload-owned-reservation");
+        let selected = reservation
+            .get("worker")
+            .filter(|v| !v.is_null())
+            .unwrap_or_else(|| panic!("expected reservation: {reservation:?}"));
+        assert_eq!(selected["id"].as_str(), Some("offline"), "{reservation:?}");
+        let build_id = reservation
+            .get("build_id")
+            .and_then(Value::as_u64)
+            .or_else(|| selected.get("build_id").and_then(Value::as_u64))
+            .unwrap_or_else(|| panic!("expected build_id: {reservation:?}"));
+
+        wait_until(
+            Duration::from_secs(8),
+            "both authenticated pools warm before inventory retirement",
+            || {
+                let live = fixture
+                    .dials(Some("offline"), 0)
+                    .iter()
+                    .filter(|event| transport_live(event))
+                    .count();
+                Ok((live >= 2).then_some(()))
+            },
+        );
+
+        let owned_state = || -> (Option<Value>, Option<Value>) {
+            let snapshot = fixture.request("GET /status");
+            let active = snapshot["active_builds"]
+                .as_array()
+                .expect("active_builds")
+                .iter()
+                .find(|build| build["id"].as_u64() == Some(build_id))
+                .cloned();
+            let worker = snapshot["workers"]
+                .as_array()
+                .expect("workers")
+                .iter()
+                .find(|w| w["id"].as_str() == Some("offline"))
+                .cloned();
+            (worker, active)
+        };
+
+        let assert_owned = |(worker, active): &(Option<Value>, Option<Value>)| {
+            let active = active.as_ref().expect("active_build must remain owned");
+            let worker = worker.as_ref().expect("worker entry must exist");
+            assert_eq!(active["worker_id"].as_str(), Some("offline"), "{active:?}");
+            assert_eq!(active["slots"].as_u64(), Some(3), "{active:?}");
+            assert_eq!(worker["used_slots"].as_u64(), Some(3), "{worker:?}");
+        };
+
+        assert_owned(&owned_state());
+        let response = fixture.request("POST /workers/offline/disable?reason=owned-reload-fixture");
+        assert_eq!(response["status"].as_str(), Some("ok"), "{response:?}");
+        wait_until(
+            Duration::from_secs(3),
+            "disabled owned worker closes both SSH pools",
+            || {
+                let any_live = fixture
+                    .dials(Some("offline"), 0)
+                    .iter()
+                    .any(transport_live);
+                Ok((!any_live).then_some(()))
+            },
+        );
+        let disabled_dials = fixture.dials(Some("offline"), 0).len();
+
+        let assert_disabled_phase = |name: &str| {
+            let observation = fixture.observe(Duration::from_millis(3200), "offline");
+            let state = owned_state();
+            let new_dials = fixture.dials(Some("offline"), 0).len() - disabled_dials;
+            assert_eq!(observation.dial_attempts, 0, "{name}: {observation:?}");
+            assert_eq!(new_dials, 0, "{name}: new dials since disable");
+            assert_eq!(observation.peak_live_transports, 0, "{name}: {observation:?}");
+            assert_owned(&state);
+            assert!(
+                worker_status_is(state.0.as_ref().unwrap(), "disabled"),
+                "{name}: {:?}",
+                state.0
+            );
+            assert!(fixture.select(Some("offline")).is_none(), "{name}");
+            assert_eq!(
+                fixture.select(Some("healthy")).expect("select healthy peer")["id"].as_str(),
+                Some("healthy"),
+                "{name}"
+            );
+            assert_owned(&owned_state());
+        };
+
+        fixture.write_workers(&["healthy"]);
+        let removed = fixture.request("POST /reload");
+        assert_eq!(removed["success"].as_bool(), Some(true), "{removed:?}");
+        assert_eq!(removed["removed"].as_u64(), Some(0), "{removed:?}");
+        assert_disabled_phase("removed_with_owned_build");
+
+        fixture.stop();
+        fixture.start();
+
+        let assert_absent_owned_phase = |name: &str| {
+            let observation = fixture.observe(Duration::from_millis(3200), "offline");
+            let (worker, active) = owned_state();
+            let new_dials = fixture.dials(Some("offline"), 0).len() - disabled_dials;
+            assert!(worker.is_none(), "{name}: expected absent worker, got {worker:?}");
+            let active = active.unwrap_or_else(|| panic!("{name}: missing owned active build"));
+            assert_eq!(active["worker_id"].as_str(), Some("offline"), "{name}: {active:?}");
+            assert_eq!(active["slots"].as_u64(), Some(3), "{name}: {active:?}");
+            assert_eq!(observation.dial_attempts, 0, "{name}: {observation:?}");
+            assert_eq!(new_dials, 0, "{name}: new dials since disable");
+            assert_eq!(observation.peak_live_transports, 0, "{name}: {observation:?}");
+            assert!(fixture.select(Some("offline")).is_none(), "{name}");
+            assert_eq!(
+                fixture.select(Some("healthy")).expect("select healthy peer")["id"].as_str(),
+                Some("healthy"),
+                "{name}"
+            );
+        };
+
+        assert_absent_owned_phase("removed_restart_absent");
+        let response = fixture.request("POST /workers/offline/enable");
+        assert_eq!(response["status"].as_str(), Some("ok"), "{response:?}");
+        assert_eq!(response["active_slots"].as_u64(), Some(3), "{response:?}");
+        assert_absent_owned_phase("absent_enabled_without_inventory");
+
+        let response =
+            fixture.request("POST /workers/offline/disable?reason=historical-recovery-fixture");
+        assert_eq!(response["status"].as_str(), Some("ok"), "{response:?}");
+        assert_eq!(response["active_slots"].as_u64(), Some(3), "{response:?}");
+        fixture.stop();
+        fixture.start();
+        assert_absent_owned_phase("absent_disabled_restart");
+
+        fixture.write_workers(&["offline", "healthy"]);
+        let readded = fixture.request("POST /reload");
+        assert_eq!(readded["success"].as_bool(), Some(true), "{readded:?}");
+        assert_disabled_phase("identical_reintroduction");
+        fixture.stop();
+        fixture.start();
+        assert_disabled_phase("disabled_restart");
+
+        fixture.set_modes(&[("offline", "refused")]);
+        let enable_dials = fixture.dials(Some("offline"), 0).len();
+        let response = fixture.request("POST /workers/offline/enable");
+        assert_eq!(response["status"].as_str(), Some("ok"), "{response:?}");
+        assert!(fixture.select(Some("offline")).is_none());
+        wait_until(
+            Duration::from_secs(8),
+            "enabled worker requires fresh connectivity evidence",
+            || {
+                let dials = fixture.dials(Some("offline"), 0).len();
+                let st = fixture.try_status("offline")?;
+                Ok((dials > enable_dials && worker_status_is(&st, "unreachable")).then_some(()))
+            },
+        );
+        assert!(fixture.select(Some("offline")).is_none());
+        assert_owned(&owned_state());
+
+        fixture.set_modes(&[("offline", "healthy")]);
+        wait_until(
+            Duration::from_secs(8),
+            "explicitly enabled worker recovers through a successful probe",
+            || {
+                let st = fixture.try_status("offline")?;
+                Ok((worker_status_is(&st, "healthy") && worker_has_slots(&st)).then_some(()))
+            },
+        );
+        assert_eq!(
+            fixture.select(Some("offline")).expect("select re-enabled")["id"].as_str(),
+            Some("offline")
+        );
+        assert_owned(&owned_state());
+
+        let response = fixture.request(&format!(
+            "POST /release-worker?worker=offline&slots=3&exit_code=0&build_id={build_id}"
+        ));
+        assert_eq!(response, serde_json::json!({}), "{response:?}");
+        assert_eq!(fixture.status("offline")["used_slots"].as_u64(), Some(0));
+        assert!(
+            fixture.request("GET /status")["active_builds"]
+                .as_array()
+                .expect("active_builds")
+                .iter()
+                .all(|build| build["id"].as_u64() != Some(build_id))
+        );
+    }
+
+    fn run_saturated_fleet(root: PathBuf) {
+        let blackhole_names: [&'static str; 14] = [
+            "blackhole-00",
+            "blackhole-01",
+            "blackhole-02",
+            "blackhole-03",
+            "blackhole-04",
+            "blackhole-05",
+            "blackhole-06",
+            "blackhole-07",
+            "blackhole-08",
+            "blackhole-09",
+            "blackhole-10",
+            "blackhole-11",
+            "blackhole-12",
+            "blackhole-13",
+        ];
+        let blackhole_set: BTreeSet<&'static str> = blackhole_names.into_iter().collect();
+        let mut modes: Vec<(&'static str, &'static str)> =
+            blackhole_names.into_iter().map(|name| (name, "blackhole")).collect();
+        modes.push(("healthy", "healthy"));
+
+        let fixture = DaemonFixture::new(
+            root,
+            FixtureConfig {
+                worker_timeout_secs: 5,
+                modes,
+                ..FixtureConfig::default()
+            },
+        );
+        fixture.start();
+
+        let live_blackholes = || {
+            fixture
+                .dials(None, 0)
+                .iter()
+                .filter(|event| {
+                    blackhole_set.contains(event.worker.as_str()) && transport_live(event)
+                })
+                .count()
+        };
+
+        let stop_sampling = AtomicBool::new(false);
+        let peak_blackholes = std::thread::scope(|scope| {
+            let sampler = scope.spawn(|| {
+                let mut peak = 0usize;
+                while !stop_sampling.load(Ordering::Relaxed) {
+                    let count = fixture
+                        .dials(None, 0)
+                        .iter()
+                        .filter(|event| {
+                            blackhole_set.contains(event.worker.as_str()) && transport_live(event)
+                        })
+                        .count();
+                    peak = peak.max(count);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                peak
+            });
+
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                wait_until(
+                    Duration::from_secs(8),
+                    "healthy worker behind a saturated recovery queue",
+                    || {
+                        let st = fixture.try_status("healthy")?;
+                        Ok(worker_has_slots(&st).then_some(()))
+                    },
+                );
+                wait_until(
+                    Duration::from_secs(8),
+                    "all 12 recovery permits occupied",
+                    || Ok((live_blackholes() == 12).then_some(())),
+                );
+                let saturated_before = live_blackholes();
+                let selected: Vec<Option<Value>> = std::thread::scope(|inner| {
+                    let handles: Vec<_> = (0..12)
+                        .map(|_| {
+                            inner.spawn(|| {
+                                let first = fixture.select(None);
+                                let second = fixture.select(None);
+                                [first, second]
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .flat_map(|handle| handle.join().expect("saturated selection thread"))
+                        .collect()
+                });
+                let saturated_after = live_blackholes();
+                assert_eq!(
+                    (saturated_before, saturated_after),
+                    (12, 12),
+                    "all 12 recovery permits must remain occupied across admissions"
+                );
+                assert!(
+                    selected.iter().all(|worker| {
+                        worker.as_ref().and_then(|w| w["id"].as_str()) == Some("healthy")
+                    }),
+                    "saturated fleet selections: {selected:?}"
+                );
+                let heartbeat_start_ns = now_epoch_ns();
+                fixture.observe(Duration::from_millis(2200), "healthy");
+                let heartbeats = fixture
+                    .events()
+                    .iter()
+                    .filter(|event| {
+                        event.kind == "command"
+                            && event.detail == "1"
+                            && event.time_ns >= heartbeat_start_ns
+                    })
+                    .count();
+                assert!(
+                    heartbeats >= 2,
+                    "expected >= 2 healthy heartbeats in 2.2s, got {heartbeats}"
+                );
+            }));
+
+            stop_sampling.store(true, Ordering::Relaxed);
+            let peak = sampler.join().expect("occupancy sampler thread");
+            if let Err(payload) = result {
+                std::panic::resume_unwind(payload);
+            }
+            peak
+        });
+        assert_eq!(
+            peak_blackholes, 12,
+            "peak blackhole transports must cap at 12 recovery permits"
+        );
+    }
+
+    pub fn run_all() {
+        verify_proc_pid_namespace();
+        // Daemons bind `<root>/<case>/daemon.sock`; TMPDIR on an RCH worker can
+        // exceed sun_path limits, so use the short socket fixture root.
+        let fixture_root = rch_common::testing::short_socket_dir();
+        let root = fixture_root.path().to_path_buf();
+        let outcome = std::panic::catch_unwind(|| {
+            run_recovery_case(root.join("recovery"));
+            run_vpn_case(root.join("vpn"));
+            run_unpooled_case(root.join("unpooled"));
+            run_warm_transport_freeze(root.join("warm-freeze"));
+            run_disabled_worker_reload(root.join("disabled-reload"));
+            run_saturated_fleet(root.join("saturated"));
+        });
+        if let Err(payload) = outcome {
+            // Keep fixture logs and event traces on failure for diagnosis.
+            let kept = fixture_root.keep();
+            eprintln!(
+                "offline_worker_process_recovery failed; fixture retained at {}",
+                kept.display()
+            );
+            std::panic::resume_unwind(payload);
+        }
+    }
 }
 
 /// Get the absolute path to the project root directory
