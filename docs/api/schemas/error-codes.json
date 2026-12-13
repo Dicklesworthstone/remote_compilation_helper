@@ -1175,7 +1175,11 @@
       "number": 504,
       "category": "internal",
       "message": "Unexpected internal state",
-      "remediation": ["Restart the daemon", "Clear any lock files", "Report bug if persists"],
+      "remediation": [
+        "Check the failed operation and its logs",
+        "Identify the lock owner and leave lock files in place",
+        "Report persistent failures with the command and build version"
+      ],
       "doc_url": "https://rch.dev/docs/troubleshooting"
     },
     {

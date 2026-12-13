@@ -30,7 +30,7 @@ use rabs_cas::metadata_store::{
 use serde::Serialize;
 
 use crate::ui::context::OutputContext;
-use rch_common::ApiResponse;
+use rch_common::{ApiError, ApiResponse, ErrorCode};
 
 /// Default cap on listed locations per receipt section (output stays
 /// bounded regardless of store size).
@@ -168,10 +168,18 @@ pub struct GcRunReceipt {
     pub seq: u64,
     /// Locations the plan intended to reclaim.
     pub planned: u64,
-    /// Locations actually reclaimed.
+    /// Metadata locations actually retired, before any listing limit.
+    pub reclaimed_total: u64,
+    /// Bounded detail for the retired locations.
     pub reclaimed: Vec<LocationDto>,
-    /// Planned locations already gone when executed (skipped, never silent).
+    /// Whether the listing limit omitted retired locations.
+    pub reclaimed_truncated: bool,
+    /// Locations protected or already gone at execution time.
+    pub skipped_total: u64,
+    /// Bounded detail for the skipped locations.
     pub skipped: Vec<LocationDto>,
+    /// Whether the listing limit omitted skipped locations.
+    pub skipped_truncated: bool,
     /// Whether the underlying plan was budget-truncated.
     pub truncated: bool,
     /// Quarantined copies among the reclaimed ([`RC_QUARANTINE_RECLAIM_CANDIDATE`]).
@@ -210,7 +218,7 @@ pub struct GcHistoryReceipt {
 }
 
 const PLAN_SCHEMA: &str = "rch.rabs-gc-plan.v1";
-const RUN_SCHEMA: &str = "rch.rabs-gc-run.v1";
+const RUN_SCHEMA: &str = "rch.rabs-gc-run.v2";
 const HISTORY_SCHEMA: &str = "rch.rabs-gc-history.v1";
 
 /// Next monotonic run sequence: one past the highest persisted receipt.
@@ -235,18 +243,43 @@ pub fn next_seq(store: &mut dyn RabsMetadataStore) -> Result<u64, StoreError> {
 /// Build the engine [`GcWorld`] from operator input. Protections enter as
 /// ACTIVE BUILD holds (`--protect`, repeatable). Reconciliation defaults
 /// to INCOMPLETE so unreconciled provisional state stays protected unless
-/// the caller asserts otherwise.
-#[must_use]
-pub fn build_world(protected_keys: &[String], budget: usize, reconciled: bool) -> GcWorld {
-    GcWorld {
+/// the caller asserts otherwise. Resolve every hold in the same snapshot
+/// (for a run, the same maintenance transaction) used to compute the plan.
+///
+/// # Errors
+/// Refuse the entire request if any key is absent from the selected store.
+fn build_world(
+    store: &mut dyn RabsMetadataStore,
+    protected_keys: &[String],
+    budget: usize,
+    reconciled: bool,
+) -> anyhow::Result<GcWorld> {
+    let active_builds: BTreeSet<_> = protected_keys.iter().cloned().collect();
+    for key in &active_builds {
+        let rows = store.query(
+            "SELECT 1 FROM objects WHERE key = ?1",
+            &[SqlValue::Text(key.clone())],
+        )?;
+        if rows.is_empty() {
+            return Err(ApiError {
+                message: format!("unknown --protect key {key:?} in this store"),
+                remediation: vec![
+                    "Check --cas-root and copy the full domain:hex object_key from rch --json rabs gc plan".into(),
+                ],
+                ..ApiError::from_code(ErrorCode::ConfigValidationError)
+            }
+            .into());
+        }
+    }
+    Ok(GcWorld {
         protections: ActiveProtections {
-            active_builds: protected_keys.iter().cloned().collect(),
+            active_builds,
             ..ActiveProtections::default()
         },
         policies: BTreeMap::new(),
         reconciliation_complete: reconciled,
-        reclaim_budget: budget.max(1),
-    }
+        reclaim_budget: budget,
+    })
 }
 
 /// Parse `--mode`.
@@ -356,10 +389,10 @@ fn quarantined_set(
 }
 
 fn intersect_quarantine(
-    plan_reclaim: &[rabs_cas::gc::LocationRef],
+    locations: &[rabs_cas::gc::LocationRef],
     quarantined: &BTreeSet<(String, String)>,
 ) -> u64 {
-    plan_reclaim
+    locations
         .iter()
         .filter(|loc| quarantined.contains(&(loc.object_key.clone(), loc.store_path.clone())))
         .count() as u64
@@ -469,9 +502,16 @@ pub fn run_receipt(
     let seq = next_seq(store)?;
     let plan = gc::plan_gc(store, world, mode, seq)?;
     let quarantined = quarantined_set(store)?;
-    let quarantine_reclaimed = intersect_quarantine(&plan.reclaim, &quarantined);
     let receipt = gc::execute_gc(store, &plan)?;
+    Ok(execution_receipt(&plan, &receipt, &quarantined, max_listed))
+}
 
+fn execution_receipt(
+    plan: &gc::GcPlan,
+    receipt: &gc::GcExecutionReceipt,
+    quarantined: &BTreeSet<(String, String)>,
+    max_listed: usize,
+) -> GcRunReceipt {
     let bounded = |locs: &[rabs_cas::gc::LocationRef]| {
         locs.iter()
             .take(max_listed)
@@ -482,16 +522,20 @@ pub fn run_receipt(
             .collect::<Vec<LocationDto>>()
     };
 
-    Ok(GcRunReceipt {
+    GcRunReceipt {
         schema: RUN_SCHEMA,
-        mode: mode_str(mode),
+        mode: mode_str(plan.mode),
         seq: plan.seq,
         planned: receipt.planned as u64,
+        reclaimed_total: receipt.reclaimed.len() as u64,
         reclaimed: bounded(&receipt.reclaimed),
+        reclaimed_truncated: receipt.reclaimed.len() > max_listed,
+        skipped_total: receipt.skipped.len() as u64,
         skipped: bounded(&receipt.skipped),
+        skipped_truncated: receipt.skipped.len() > max_listed,
         truncated: plan.truncated,
-        quarantine_reclaimed,
-    })
+        quarantine_reclaimed: intersect_quarantine(&receipt.reclaimed, quarantined),
+    }
 }
 
 /// Prior runs, newest first, from persisted receipts.
@@ -505,11 +549,11 @@ pub fn history_receipt(
 ) -> Result<GcHistoryReceipt, StoreError> {
     let rows = store.query(
         "SELECT seq, mode, planned, reclaimed, skipped, truncated \
-         FROM gc_receipts ORDER BY seq DESC, id DESC",
-        &[],
+         FROM gc_receipts ORDER BY seq DESC, id DESC LIMIT ?1",
+        &[SqlValue::Int(i64::try_from(limit).unwrap_or(i64::MAX))],
     )?;
-    let mut entries = Vec::with_capacity(rows.len().min(limit));
-    for row in rows.into_iter().take(limit) {
+    let mut entries = Vec::with_capacity(rows.len());
+    for row in rows {
         let mut cols = row.into_iter();
         let Some(SqlValue::Int(seq)) = cols.next() else {
             return Err(StoreError::Backend(
@@ -598,12 +642,21 @@ fn print_run(receipt: &GcRunReceipt) {
         receipt.seq,
         receipt.mode,
         receipt.planned,
-        receipt.reclaimed.len(),
-        receipt.skipped.len(),
+        receipt.reclaimed_total,
+        receipt.skipped_total,
         receipt.truncated
     );
     print_locations("RECLAIMED", &receipt.reclaimed);
+    if receipt.reclaimed_truncated {
+        println!(
+            "RECLAIMED ... listing truncated at {}",
+            receipt.reclaimed.len()
+        );
+    }
     print_locations("SKIPPED", &receipt.skipped);
+    if receipt.skipped_truncated {
+        println!("SKIPPED ... listing truncated at {}", receipt.skipped.len());
+    }
     if receipt.quarantine_reclaimed > 0 {
         println!(
             "{} count={}",
@@ -644,10 +697,11 @@ async fn run_gc_inner(action: GcAction, ctx: &OutputContext) -> anyhow::Result<(
             let parsed = parse_mode(mode.as_deref())?;
             let mut store = open_store(&resolve_cas_root(cas_root.as_deref())?)?;
             let world = build_world(
+                &mut store,
                 &protect,
                 budget.unwrap_or(DEFAULT_RECLAIM_BUDGET),
                 reconciled,
-            );
+            )?;
             let receipt = plan_receipt(&mut store, &world, parsed, max_listed)?;
             if ctx.is_json() || ctx.is_toon() {
                 ctx.json(&ApiResponse::ok("rabs gc plan", &receipt))?;
@@ -665,12 +719,13 @@ async fn run_gc_inner(action: GcAction, ctx: &OutputContext) -> anyhow::Result<(
         } => {
             let parsed = parse_mode(mode.as_deref())?;
             let root = resolve_cas_root(cas_root.as_deref())?;
-            let world = build_world(
-                &protect,
-                budget.unwrap_or(DEFAULT_RECLAIM_BUDGET),
-                reconciled,
-            );
             let receipt = maintain(&root, "gc run", |store| {
+                let world = build_world(
+                    store,
+                    &protect,
+                    budget.unwrap_or(DEFAULT_RECLAIM_BUDGET),
+                    reconciled,
+                )?;
                 Ok(run_receipt(store, &world, parsed, max_listed)?)
             })?;
             if ctx.is_json() || ctx.is_toon() {
@@ -1771,7 +1826,7 @@ pub async fn run_telemetry(cas_root: Option<PathBuf>, ctx: &OutputContext) -> an
 pub enum RabsCommand {
     /// Content-addressed store garbage collection (H014 engine)
     #[command(
-        after_help = "EXAMPLES:\n    rch rabs gc plan\n    rch rabs gc plan --mode emergency --protect sha256:abc --budget 32\n    rch rabs gc run --json\n    rch rabs gc history --limit 20"
+        after_help = "EXAMPLES:\n    rch rabs gc plan\n    rch rabs gc plan --mode emergency --protect \"$object_key\" --budget 32\n    rch rabs gc history --limit 20\n\nUse a complete object_key from this store's JSON plan for every --protect."
     )]
     Gc {
         /// GC operation
@@ -1974,10 +2029,10 @@ pub enum GcAction {
         /// GC mode
         #[arg(long, value_name = "normal|emergency")]
         mode: Option<String>,
-        /// Object key to hold as an active build (repeatable)
+        /// Complete object_key in this store to hold as an active build (repeatable)
         #[arg(long = "protect", value_name = "KEY")]
         protect: Vec<String>,
-        /// Maximum locations one run may reclaim
+        /// Maximum locations to select (zero selects none)
         #[arg(long, value_name = "N")]
         budget: Option<usize>,
         /// Assert reconciliation has completed (unlocks provisional eviction)
@@ -1995,10 +2050,10 @@ pub enum GcAction {
         /// GC mode
         #[arg(long, value_name = "normal|emergency")]
         mode: Option<String>,
-        /// Object key to hold as an active build (repeatable)
+        /// Complete object_key in this store to hold as an active build (repeatable)
         #[arg(long = "protect", value_name = "KEY")]
         protect: Vec<String>,
-        /// Maximum locations one run may reclaim
+        /// Maximum locations to retire (zero still records a run)
         #[arg(long, value_name = "N")]
         budget: Option<usize>,
         /// Assert reconciliation has completed (unlocks provisional eviction)
@@ -2162,6 +2217,36 @@ mod tests {
     }
 
     #[test]
+    fn zero_budget_retires_nothing_even_in_emergency_mode() {
+        let mut ts = fresh_store("zero-budget");
+        seed(&mut ts.store);
+        let before = ts.store.reconciliation_scan().unwrap();
+        assert_eq!(before.len(), 7);
+        for mode in [GcMode::Normal, GcMode::Emergency] {
+            let world = build_world(&mut ts.store, &[], 0, true).unwrap();
+            let plan = plan_receipt(&mut ts.store, &world, mode, 0).unwrap();
+            assert_eq!(plan.budget, 0);
+            assert_eq!(plan.reclaim_total, 0);
+            assert_eq!(plan.protected_total, 7);
+            assert!(plan.truncated && plan.protected_truncated);
+            assert_eq!(plan.reason_counts.len(), 1);
+            assert_eq!(plan.reason_counts[0].reason_code, RC_BUDGET_TRUNCATED);
+            assert_eq!(plan.reason_counts[0].count, 7);
+            let run = run_receipt(&mut ts.store, &world, mode, 50).unwrap();
+            assert!(run.truncated);
+            assert_eq!(run.planned, 0);
+            assert_eq!(run.reclaimed_total, 0);
+            assert_eq!(run.skipped_total, 0);
+            assert_eq!(ts.store.reconciliation_scan().unwrap(), before);
+        }
+        assert_eq!(history_receipt(&mut ts.store, 0).unwrap().count, 0);
+        let recent = history_receipt(&mut ts.store, 1).unwrap();
+        assert_eq!(recent.count, 1);
+        assert_eq!(recent.entries[0].mode, "emergency");
+        assert_eq!(recent.entries[0].reclaimed, 0);
+    }
+
+    #[test]
     fn budget_truncation_marks_overflow_as_budget_truncated() {
         let mut ts = fresh_store("plan-budget");
         let world = seed(&mut ts.store);
@@ -2224,12 +2309,21 @@ mod tests {
     fn vanished_planned_location_is_skipped_never_silent() {
         let mut ts = fresh_store("run-skip");
         let world = seed(&mut ts.store);
+        ts.store
+            .set_location_quarantined(&digest(1), "/cas/1", true)
+            .unwrap();
+        let quarantined = quarantined_set(&mut ts.store).unwrap();
         // Compute the plan manually so we can delete one candidate between
         // plan and execute — the exact SKIP contract.
         let seq = next_seq(&mut ts.store).expect("seq");
         let plan = rabs_cas::gc::plan_gc(&mut ts.store, &world, GcMode::Normal, seq).expect("plan");
         assert_eq!(plan.reclaim.len(), 3);
-        let victim = plan.reclaim[0].clone();
+        let held_key = key(1);
+        let victim = plan
+            .reclaim
+            .iter()
+            .find(|loc| loc.object_key == held_key)
+            .unwrap();
         assert!(
             ts.store
                 .remove_location_by_key(&victim.object_key, &victim.store_path)
@@ -2239,9 +2333,42 @@ mod tests {
         assert_eq!(receipt.planned, 3);
         assert_eq!(receipt.reclaimed.len(), 2);
         assert_eq!(receipt.skipped.len(), 1);
+        for limit in [0, 1, 2, 50] {
+            let run = execution_receipt(&plan, &receipt, &quarantined, limit);
+            assert_eq!(run.reclaimed_total, 2);
+            assert_eq!(run.skipped_total, 1);
+            assert_eq!(run.reclaimed.len(), limit.min(2));
+            assert_eq!(run.skipped.len(), limit.min(1));
+            assert_eq!(run.reclaimed_truncated, limit < 2);
+            assert_eq!(run.skipped_truncated, limit == 0);
+            assert_eq!(run.quarantine_reclaimed, 0, "quarantined copy skipped");
+            assert!(!run.truncated);
+        }
         let history = history_receipt(&mut ts.store, 5).expect("history");
         assert_eq!(history.entries[0].skipped, 1);
         assert_eq!(history.entries[0].unaccounted, 0);
+    }
+
+    #[test]
+    fn every_requested_hold_must_resolve_in_the_selected_store() {
+        let mut ts = fresh_store("gc-protect-keys");
+        seed(&mut ts.store);
+        for unknown in [String::new(), "sha256:abc".to_owned(), key(8)] {
+            let error = build_world(&mut ts.store, &[key(1), unknown], 7, false).unwrap_err();
+            let api = crate::top_level_api_error(&error);
+            assert_eq!(api.code, ErrorCode::ConfigValidationError.code_string());
+            assert!(api.message.contains("unknown --protect key"));
+            assert!(api.remediation.iter().any(|s| s.contains("object_key")));
+        }
+        let holds = [key(1), key(2), key(1)];
+        let world = build_world(&mut ts.store, &holds, 7, false).unwrap();
+        let plan = plan_receipt(&mut ts.store, &world, GcMode::Emergency, 7).unwrap();
+        assert_eq!(plan.protected_total, 2);
+        let run = run_receipt(&mut ts.store, &world, GcMode::Emergency, 7).unwrap();
+        assert_eq!(run.reclaimed_total, 5);
+        let remaining = ts.store.reconciliation_scan().unwrap();
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.iter().all(|loc| holds.contains(&loc.object_key)));
     }
 
     #[test]
@@ -2272,6 +2399,12 @@ mod tests {
         assert_eq!(receipt.quarantine_reclaim_candidates, 1);
         // Engine semantics untouched: object 1 remains reclaim-planned.
         assert!(receipt.reclaim.iter().any(|l| l.object_key == key(1)));
+        let actual = run_receipt(&mut ts.store, &world, GcMode::Normal, 0).unwrap();
+        assert_eq!(actual.quarantine_reclaimed, 1);
+        assert!(actual.reclaimed.is_empty());
+        assert_eq!(actual.reclaimed_total, 3);
+        let history = history_receipt(&mut ts.store, 1).unwrap();
+        assert_eq!(history.entries[0].reclaimed, actual.reclaimed_total);
     }
 
     #[test]
@@ -2385,7 +2518,16 @@ mod tests {
         let blocked = maintain(&root, "gc run", |store| {
             Ok(run_receipt(store, &world, GcMode::Normal, 50)?)
         });
-        assert!(blocked.unwrap_err().to_string().contains("already mounted"));
+        let blocked = blocked.unwrap_err();
+        assert!(blocked.to_string().contains("already mounted"));
+        let api = crate::top_level_api_error(&blocked);
+        assert!(api.remediation.iter().any(|s| s.contains("rabsd")));
+        assert!(
+            api.remediation
+                .iter()
+                .any(|s| s.contains("leave lock files"))
+        );
+        assert!(!api.remediation.iter().any(|s| s.contains("Clear")));
         writer
             .create_pin(
                 8,

@@ -1144,9 +1144,9 @@ impl ErrorCode {
                 "Review logs for detailed error",
             ],
             Self::InternalStateError => &[
-                "Restart the daemon",
-                "Clear any lock files",
-                "Report bug if persists",
+                "Check the failed operation and its logs",
+                "Identify the lock owner and leave lock files in place",
+                "Report persistent failures with the command and build version",
             ],
             Self::InternalSerdeError => &[
                 "Check for corrupted state files",

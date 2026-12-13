@@ -621,7 +621,7 @@ wiped. Without --force (or with --dry-run) it only previews the plan."#)]
     /// JSON/TOON receipts with stable reason codes.
     #[command(after_help = r#"EXAMPLES:
     rch rabs gc plan
-    rch rabs gc run --mode emergency --protect sha256:deadbeef
+    rch rabs gc plan --mode emergency --protect "$object_key"
     rch rabs gc history --limit 20 --json"#)]
     Rabs {
         #[command(subcommand)]
@@ -2964,6 +2964,13 @@ fn top_level_api_error(error: &anyhow::Error) -> ApiError {
         };
     }
     let details = format!("{error:#}");
+    if error.is::<rabs_cas::metadata_store::StoreError>() {
+        return ApiError::from_code(ErrorCode::InternalStateError)
+            .with_details(details)
+            .with_remediation([
+                "Check the selected CAS root and its owner. For offline maintenance, drain work and stop the owning rabsd before retrying",
+            ]);
+    }
     let code = if details.contains("TOML parse error")
         || details.contains("Invalid TOML syntax")
         || details.contains("Failed to parse workers config")

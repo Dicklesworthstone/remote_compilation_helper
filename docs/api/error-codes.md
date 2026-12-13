@@ -701,9 +701,9 @@ This document provides a comprehensive reference for all error codes used in the
 **Message:** Unexpected internal state
 
 **Remediation:**
-1. Restart the daemon
-2. Clear any lock files
-3. Report bug if persists
+1. Check the failed operation and its logs
+2. Identify the lock owner and leave lock files in place
+3. Report persistent failures with the command and build version
 
 ### RCH-E505: InternalSerdeError
 **Message:** Serialization/deserialization error
