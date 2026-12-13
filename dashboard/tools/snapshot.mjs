@@ -477,9 +477,7 @@ function parseRchJson(subcommand, res) {
 function parseMetrics(res) {
   const out = { latency: {}, lastSeen: {}, error: null };
   if (!res.stdout) {
-    // Worth surfacing: `last_seen_unix` comes only from here, so losing this
-    // endpoint silently disables the "worker has gone dark" rule fleet-wide
-    // and everything keeps rendering green.
+    // Older daemons only report successful contact on this endpoint.
     out.error = `metrics: ${res.error || "no response from 127.0.0.1:9100"}`;
     return out;
   }
@@ -503,6 +501,18 @@ function parseMetrics(res) {
 
 function num(v) {
   return typeof v === "number" && Number.isFinite(v) ? v : null;
+}
+
+// A worker ID can point to a different endpoint after a reload. Only fall
+// back to the ID-keyed metrics gauge when the daemon predates probe_times.
+function lastSuccessfulProbe(worker, metrics) {
+  if (!Object.hasOwn(worker, "probe_times")) {
+    const seconds = num(metrics.lastSeen?.[worker.id]);
+    return seconds > 0 && seconds <= Date.now() / 1000 + 30 ? seconds : null;
+  }
+  const { last_probe_unix_ms: probe, last_success_unix_ms: success } = worker.probe_times ?? {};
+  return Number.isSafeInteger(success) && Number.isSafeInteger(probe) &&
+    success > 0 && success <= probe && probe <= Date.now() + 30_000 ? success / 1000 : null;
 }
 
 /** Higher = more alarming, so a max() merge keeps the worst observation. */
@@ -1187,7 +1197,7 @@ export function dispatcherFromProbe(host, probe) {
         telemetry_fresh: w.pressure_telemetry_fresh ?? null,
       },
       latency_ms: num(metrics.latency?.[w.id]),
-      last_seen_unix: num(metrics.lastSeen?.[w.id]),
+      last_seen_unix: lastSuccessfulProbe(w, metrics),
       caps: {
         num_cpus: num(c.num_cpus),
         load_avg_1: num(c.load_avg_1),

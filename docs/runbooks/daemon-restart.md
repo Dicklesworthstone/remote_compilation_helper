@@ -217,7 +217,10 @@ reports ownership without scanning durable client leases. Its empty
 `restart_permitted` remains false in that snapshot. Use
 `rch daemon admission status --json` for the full bounded lease inspection.
 
-Status and reliability doctor advertise `data.schema_version` of `1.2.0`.
+Status advertises `data.schema_version` of `1.3.0` and reliability doctor
+uses `1.2.0`. After a restart, worker `probe_times` remain unknown until the
+new daemon publishes health results. A failed probe records its completion
+time and leaves the time of the last successful probe unchanged.
 The admission object includes `maintenance_generation`, the count of holds
 acquired by this daemon incarnation. Release leaves the count in place.
 Use `admission_closed` to check whether the hold still blocks selection.

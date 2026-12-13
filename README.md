@@ -1619,6 +1619,43 @@ rch schema export|list
 rch completions generate|install|uninstall|status
 ```
 
+#### Reading the terminal dashboard
+
+Use `rch dashboard --test-mode` for one frame or `rch dashboard --dump-state`
+for a JSON snapshot. Both read the same daemon response. Three clocks help
+explain a worker that appears in the list but has stopped answering.
+
+| Field in the version 2 state dump | Meaning |
+|---|---|
+| `daemon.refreshed_at` | When the dashboard last received a successful status response. |
+| `workers[].last_probe` | When the daemon finished its latest health check for this endpoint, including a failed check. |
+| `workers[].last_seen` | When a health check last succeeded. The worker list shows the elapsed time since this observation. |
+
+A failed probe advances `last_probe` and preserves `last_seen`. A disabled
+worker may retain an old success while probes are paused. Restarting the
+daemon or replacing the worker endpoint clears both observations. Missing
+times appear as `null`, including when a daemon lacks probe timestamps.
+Open a worker's details to compare the two UTC timestamps.
+
+The header separates **retained** history from the **recent** records sent
+with status. The daemon sends up to 20 recent completions, newest first.
+The terminal client limits a larger response to 100. Both counts can span
+midnight. Each worker's `builds_completed` counts its rows in that recent
+window. Filters change which rows are visible and leave the totals alone.
+
+For example, a header showing `Retained: 100 | Recent: 20 | Transfer: 6.0 MiB (17/20)`
+means 17 of those 20 records supplied a byte count. The other three may have
+transferred more. A reported zero counts as a measurement. With no measurements
+or a sum too large for the counter, `bytes_transferred` is `null`.
+
+```bash
+rch dashboard --dump-state | jq '{
+  refresh: .daemon.refreshed_at,
+  history: (.daemon | {retained_builds, recent_builds, transfer_samples, bytes_transferred}),
+  workers: [.workers[] | {id, status, last_probe, last_seen, builds_completed}]
+}'
+```
+
 ### Agent Discovery Surface
 
 For AI agents and automation, start with:
