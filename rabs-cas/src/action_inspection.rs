@@ -16,6 +16,8 @@ use std::time::Duration;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, Row, Transaction, TransactionBehavior};
 
+use crate::startup_reconciliation::MountLock;
+
 const ACTION_DOMAIN: &str = "rabs.action-key.sha256.v1";
 const MAX_TEXT_BYTES: usize = 4096;
 const LEGACY_SCHEMA_VERSION: u32 = 25;
@@ -235,8 +237,8 @@ impl From<rusqlite::Error> for InspectionError {
 ///
 /// Accepts a bare 64-digit digest or the canonical action-key domain followed by
 /// that digest. Hexadecimal digits are normalized to lowercase. The database is
-/// opened read-only, with bounded lock waiting and without SQLite's `immutable`
-/// option: an active coordinator's WAL must remain visible.
+/// opened read-only, with bounded lock waiting. An active coordinator's WAL
+/// must remain visible.
 pub fn inspect_action(database: &Path, key: &str) -> Result<ActionInspection, InspectionError> {
     let key = normalize_key(key)?;
     with_snapshot(database, |transaction, version| {
@@ -283,16 +285,78 @@ fn with_snapshot<T>(
     database: &Path,
     inspect: impl FnOnce(&Transaction<'_>, u32) -> Result<T, InspectionError>,
 ) -> Result<T, InspectionError> {
-    let mut connection = Connection::open_with_flags(
-        database,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    connection.busy_timeout(Duration::from_millis(250))?;
+    let (mut connection, _guard) = inspection_connection(database)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
     let version = inspect_schema(&transaction)?;
     let inspection = inspect(&transaction, version)?;
     transaction.commit()?;
     Ok(inspection)
+}
+
+/// Opening a closed WAL database even read-only can create -wal and -shm.
+/// Only use immutable mode under a shared offline mount with no pending
+/// journal. A live WAL needs normal SQLite locking and both existing files.
+pub(crate) fn inspection_connection(
+    database: &Path,
+) -> Result<(Connection, Option<MountLock>), InspectionError> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let path = database.canonicalize().map_err(|_| {
+        InspectionError::Database(rusqlite::Error::InvalidPath(database.to_owned()))
+    })?;
+    if !database.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return Err(invalid("expected a regular CAS metadata file"));
+    }
+    let sidecar = |suffix: &str| {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(suffix);
+        match std::fs::symlink_metadata(name) {
+            Ok(meta) if meta.is_file() => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            _ => Err(invalid("cannot verify CAS journal files")),
+        }
+    };
+    if sidecar("-journal")? {
+        return Err(invalid(
+            "CAS rollback journal present, retry after recovery",
+        ));
+    }
+    let (conn, guard) = match (sidecar("-wal")?, sidecar("-shm")?) {
+        (true, true) => (Connection::open_with_flags(&path, flags)?, None),
+        #[cfg(unix)]
+        (false, false) => {
+            use std::fmt::Write as _;
+            use std::os::unix::ffi::OsStrExt as _;
+            let root = path.parent().ok_or_else(|| invalid("missing CAS root"))?;
+            let guard = MountLock::inspect(root).map_err(invalid)?;
+            if sidecar("-journal")? || sidecar("-wal")? || sidecar("-shm")? {
+                return Err(invalid("CAS journal changed during inspection"));
+            }
+            // Encode the path, including literal '?', '#' and '%' bytes.
+            let mut uri = String::from("file:");
+            for byte in path.as_os_str().as_bytes() {
+                if *byte == b'/' || byte.is_ascii_alphanumeric() {
+                    uri.push(char::from(*byte));
+                } else {
+                    write!(uri, "%{byte:02X}").expect("format into String");
+                }
+            }
+            uri.push_str("?immutable=1");
+            let conn = Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI)?;
+            (conn, Some(guard))
+        }
+        #[cfg(not(unix))]
+        (false, false) => (Connection::open_with_flags(&path, flags)?, None),
+        _ => {
+            return Err(invalid(
+                "incomplete CAS WAL, start the owning daemon for recovery",
+            ));
+        }
+    };
+    conn.busy_timeout(Duration::from_millis(250))?;
+    conn.pragma_update(None, "query_only", true)?;
+    Ok((conn, guard))
 }
 
 fn inspect_pair_snapshot(

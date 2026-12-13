@@ -33,6 +33,9 @@
 //!   error, not a silent re-typing (risk R121).
 
 use std::collections::HashMap;
+use std::path::Path;
+
+use crate::startup_reconciliation::MountLock;
 
 use rabs_protocol::descriptor::ActionDescriptor;
 use rabs_protocol::generation::{
@@ -1601,7 +1604,7 @@ pub trait RabsMetadataStore {
     /// attempt exists.
     fn attempt_worker_by_hex(&mut self, attempt_hex: &str) -> Result<Option<String>, StoreError>;
 
-    /// Take a GC snapshot (and record the run).
+    /// Take a GC snapshot. Writable stores also record the run.
     fn gc_snapshot(&mut self, seq: u64) -> Result<GcSnapshot, StoreError>;
 
     /// List location rows for reconciliation against the filesystem.
@@ -2383,6 +2386,14 @@ pub struct SqlMetadataStore<E: SqlEngine> {
     /// Domains this process has written, interned so reads can restore
     /// `&'static str` domains fail-closed (R121).
     domains: HashMap<String, &'static str>,
+    // Drop the database before releasing any offline inspection guard.
+    access: StoreAccess,
+}
+
+enum StoreAccess {
+    Normal,
+    Inspection { _guard: Option<MountLock> },
+    Maintenance,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -2425,6 +2436,7 @@ impl<E: SqlEngine> SqlMetadataStore<E> {
         let mut store = Self {
             engine,
             domains: HashMap::new(),
+            access: StoreAccess::Normal,
         };
         store.apply_migrations()?;
         Ok(store)
@@ -2564,15 +2576,28 @@ impl<E: SqlEngine> SqlMetadataStore<E> {
         &mut self,
         body: impl FnOnce(&mut E) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
-        self.engine.execute("BEGIN", &[])?;
+        // Maintenance already owns one IMMEDIATE transaction. Preserve the
+        // individual method's rollback boundary without committing the pass.
+        let nested = matches!(self.access, StoreAccess::Maintenance);
+        let (begin, commit) = if nested {
+            ("SAVEPOINT cas_method", "RELEASE cas_method")
+        } else {
+            ("BEGIN", "COMMIT")
+        };
+        self.engine.execute(begin, &[])?;
         let result = body(&mut self.engine).and_then(|value| {
-            self.engine.execute("COMMIT", &[])?;
+            self.engine.execute(commit, &[])?;
             Ok(value)
         });
         if result.is_err() {
             // A busy or failed COMMIT can leave the transaction open too.
             // Never let a later operation inherit unacknowledged writes.
-            let _ = self.engine.execute("ROLLBACK", &[]);
+            if nested {
+                let _ = self.engine.execute("ROLLBACK TO cas_method", &[]);
+                let _ = self.engine.execute("RELEASE cas_method", &[]);
+            } else {
+                let _ = self.engine.execute("ROLLBACK", &[]);
+            }
         }
         result
     }
@@ -4756,7 +4781,7 @@ impl<E: SqlEngine> RabsMetadataStore for SqlMetadataStore<E> {
     fn gc_snapshot(&mut self, seq: u64) -> Result<GcSnapshot, StoreError> {
         let seq =
             i64::try_from(seq).map_err(|_| StoreError::Corruption("seq out of range".into()))?;
-        self.in_txn(move |engine| {
+        let read = |engine: &mut E| {
             let pinned = engine.query(
                 "SELECT root_key FROM pins WHERE released = 0 ORDER BY root_key",
                 &[],
@@ -4854,12 +4879,23 @@ impl<E: SqlEngine> RabsMetadataStore for SqlMetadataStore<E> {
                     frontier.extend(next.iter().cloned());
                 }
             }
-            let reachable_from_pins: Vec<String> = reachable.into_iter().collect();
-            let pinned_count = i64::try_from(pinned_roots.len())
+            Ok(GcSnapshot {
+                pinned_roots,
+                located_objects,
+                reachable_from_pins: reachable.into_iter().collect(),
+                storage_dependencies,
+            })
+        };
+        if matches!(self.access, StoreAccess::Inspection { .. }) {
+            return read(&mut self.engine);
+        }
+        self.in_txn(move |engine| {
+            let snapshot = read(engine)?;
+            let pinned_count = i64::try_from(snapshot.pinned_roots.len())
                 .map_err(|_| StoreError::Corruption("pin count".into()))?;
-            let located_count = i64::try_from(located_objects.len())
+            let located_count = i64::try_from(snapshot.located_objects.len())
                 .map_err(|_| StoreError::Corruption("location count".into()))?;
-            let reachable_count = i64::try_from(reachable_from_pins.len())
+            let reachable_count = i64::try_from(snapshot.reachable_from_pins.len())
                 .map_err(|_| StoreError::Corruption("reachable count".into()))?;
             engine.execute(
                 "INSERT INTO gc_runs (seq, pinned_roots, located_objects, reachable_objects) \
@@ -4871,12 +4907,7 @@ impl<E: SqlEngine> RabsMetadataStore for SqlMetadataStore<E> {
                     SqlValue::Int(reachable_count),
                 ],
             )?;
-            Ok(GcSnapshot {
-                pinned_roots,
-                located_objects,
-                reachable_from_pins,
-                storage_dependencies,
-            })
+            Ok(snapshot)
         })
     }
 
@@ -7916,6 +7947,140 @@ pub struct RusqliteEngine {
     conn: rusqlite::Connection,
 }
 
+impl SqlMetadataStore<RusqliteEngine> {
+    fn existing(engine: RusqliteEngine, access: StoreAccess) -> Result<Self, StoreError> {
+        let mut store = Self {
+            engine,
+            domains: HashMap::new(),
+            access,
+        };
+        let version = store.schema_version()?;
+        if version != SCHEMA_VERSION {
+            return Err(StoreError::Backend(format!(
+                "unsupported CAS schema {version}, expected {SCHEMA_VERSION}. Start the matching daemon to migrate"
+            )));
+        }
+        Ok(store)
+    }
+
+    /// One pinned, read-only view for a whole operator command, including GC
+    /// planning. The schema query establishes the snapshot before returning.
+    pub fn open_inspection(path: &Path) -> Result<Self, StoreError> {
+        let (conn, guard) = crate::action_inspection::inspection_connection(path)
+            .map_err(|error| StoreError::Backend(error.to_string()))?;
+        conn.execute_batch("BEGIN DEFERRED")
+            .map_err(|error| StoreError::Backend(error.to_string()))?;
+        Self::existing(
+            RusqliteEngine { conn },
+            StoreAccess::Inspection { _guard: guard },
+        )
+    }
+
+    /// Apply one operator command under the daemon's mount fence and SQLite
+    /// write exclusion. Keep namespace, generation and file identity stable
+    /// from the first planning read through the committed decision receipt.
+    /// Returning an error drops the transaction without publishing changes.
+    pub fn with_offline_maintenance<T, E: From<StoreError>>(
+        root: &Path,
+        cluster: &str,
+        actor: &str,
+        command: &str,
+        initialize: bool,
+        apply: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<T, E> {
+        use rusqlite::{Connection, OpenFlags};
+        let io = |error: std::io::Error| StoreError::Backend(error.to_string());
+        let sql = |error: rusqlite::Error| StoreError::Backend(error.to_string());
+        let root = root.canonicalize().map_err(io)?;
+        let guard = MountLock::acquire(&root).map_err(StoreError::Backend)?;
+        let path = root.join("meta.sqlite");
+        let identity = || -> Result<(u64, u64), StoreError> {
+            let meta = path.symlink_metadata().map_err(io)?;
+            if !meta.is_file() {
+                return Err(StoreError::Backend("expected a regular CAS index".into()));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                if meta.nlink() != 1 || meta.uid() != root.metadata().map_err(io)?.uid() {
+                    return Err(StoreError::Backend("ambiguous CAS index ownership".into()));
+                }
+                Ok((meta.dev(), meta.ino()))
+            }
+            #[cfg(not(unix))]
+            Err(StoreError::Backend(
+                "cannot prove offline CAS file identity".into(),
+            ))
+        };
+        if initialize
+            && path
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            // Only explicit release recording can bootstrap a missing store.
+            // Never run migrations on a pre-existing store here.
+            std::fs::File::create_new(&path).map_err(io)?;
+            let _initialized = Self::open(RusqliteEngine::open(&path)?)?;
+        }
+        let file = identity()?;
+        let conn = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(sql)?;
+        conn.busy_timeout(std::time::Duration::from_millis(250))
+            .map_err(sql)?;
+        conn.execute_batch("PRAGMA synchronous=FULL; BEGIN IMMEDIATE")
+            .map_err(sql)?;
+        let mut store = Self::existing(RusqliteEngine { conn }, StoreAccess::Maintenance)?;
+        let term = store.authority_term_high_water(cluster)?;
+        let verify = || -> Result<(), StoreError> {
+            guard.verify(&root).map_err(StoreError::Backend)?;
+            if identity()? != file {
+                return Err(StoreError::Backend(
+                    "CAS metadata file changed during maintenance".into(),
+                ));
+            }
+            Ok(())
+        };
+        verify()?;
+        let value = apply(&mut store)?;
+        if store.authority_term_high_water(cluster)? != term
+            || store.schema_version()? != SCHEMA_VERSION
+        {
+            return Err(
+                StoreError::Backend("CAS generation changed during maintenance".into()).into(),
+            );
+        }
+        let last: i64 = store
+            .engine
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(seq), 0) FROM decision_receipts WHERE kind='offline-maintenance'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sql)?;
+        let seq = last
+            .checked_add(1)
+            .filter(|value| *value > 0)
+            .and_then(|value| u64::try_from(value).ok())
+            .ok_or_else(|| StoreError::Corruption("invalid maintenance sequence".into()))?;
+        store.record_decision_receipt(
+            "offline-maintenance",
+            command,
+            seq,
+            "committed",
+            &format!(
+                "actor={actor} file={file:?} cluster={cluster} term={term} schema={SCHEMA_VERSION}"
+            ),
+        )?;
+        verify()?;
+        store.engine.conn.execute_batch("COMMIT").map_err(sql)?;
+        Ok(value)
+    }
+}
+
 impl RusqliteEngine {
     /// Open (or create) a database file with a write-ahead log and
     /// `synchronous=FULL`. Durability is unchanged from the rollback journal
@@ -8260,6 +8425,7 @@ mod tests {
                 let mut failed = SqlMetadataStore {
                     engine: migration_probe(engine, Some(fail_at)),
                     domains: HashMap::new(),
+                    access: StoreAccess::Normal,
                 };
                 assert_eq!(
                     failed.apply_migrations(),
@@ -8339,6 +8505,100 @@ mod tests {
             incarnation: u128::from(tag),
             term: u64::from(tag),
             acquired_seq: 1,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn offline_maintenance_rejects_legacy_schema_without_upgrading_or_creating_files_on_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = root.join("meta.sqlite");
+        let inspect = || SqlMetadataStore::open_inspection(&path);
+        assert!(inspect().is_err());
+        assert_eq!(root.read_dir().unwrap().count(), 0);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_epochs(version INTEGER PRIMARY KEY, applied_seq INTEGER);
+             INSERT INTO schema_epochs VALUES (1, 1)",
+        )
+        .unwrap();
+        drop(conn);
+        let before = std::fs::read(&path).unwrap();
+        assert!(inspect().is_err());
+        assert_eq!(root.read_dir().unwrap().count(), 1);
+        let result: Result<(), StoreError> = SqlMetadataStore::with_offline_maintenance(
+            root,
+            "cluster-a",
+            "actor",
+            "verify",
+            false,
+            |_| panic!("legacy write"),
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported CAS schema")
+        );
+        assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn offline_maintenance_rolls_back_on_error_namespace_generation_and_lock_replacement() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = root.join("meta.sqlite");
+        let mut writer = SqlMetadataStore::open(RusqliteEngine::open(&path).unwrap()).unwrap();
+        writer.acquire_authority(&authority(1)).unwrap();
+        writer.release_authority(&authority(1).digest).unwrap();
+        let before = writer.differential_snapshot().unwrap();
+        drop(writer);
+        for fault in ["aborted", "cluster", "generation", "lock"] {
+            let cluster = if fault == "cluster" {
+                "wrong"
+            } else {
+                "cluster-a"
+            };
+            let result: Result<(), StoreError> = SqlMetadataStore::with_offline_maintenance(
+                root,
+                cluster,
+                "tester",
+                "gc run",
+                false,
+                |store| {
+                    assert_ne!(fault, "cluster");
+                    assert!(MountLock::acquire(root).is_err());
+                    store.record_object(&digest("rabs.object.sha256.v1", 1), 100)?;
+                    match fault {
+                        "aborted" => return Err(StoreError::Backend("interrupted".to_owned())),
+                        "generation" => store.acquire_authority(&authority(2))?,
+                        "lock" => {
+                            let lock = root.join(crate::startup_reconciliation::MOUNT_LOCK);
+                            std::fs::rename(&lock, root.join("former-lock")).unwrap();
+                            std::fs::write(&lock, b"replacement").unwrap();
+                            std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600))
+                                .unwrap();
+                        }
+                        _ => unreachable!(),
+                    }
+                    Ok(())
+                },
+            );
+            let error = result.unwrap_err();
+            match fault {
+                "cluster" => assert!(matches!(error, StoreError::AuthorityClusterMismatch { .. })),
+                "generation" => assert!(error.to_string().contains("generation changed")),
+                "lock" => assert!(error.to_string().contains("mount lock changed")),
+                _ => assert!(error.to_string().contains("interrupted")),
+            }
+            let mut reader = SqlMetadataStore::open_inspection(&path).unwrap();
+            assert_eq!(reader.differential_snapshot().unwrap(), before);
         }
     }
 
@@ -11078,6 +11338,7 @@ mod action_key_provenance_tests {
         let mut store = SqlMetadataStore {
             engine,
             domains: HashMap::new(),
+            access: StoreAccess::Normal,
         };
         let descriptor = descriptor();
         let breakdown = compute_action_key(&descriptor);

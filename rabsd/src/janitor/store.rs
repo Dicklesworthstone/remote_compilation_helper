@@ -8,7 +8,6 @@
 //! not reinterpret a live coordinator's authority as a dead boot's authority.
 
 use std::collections::BTreeSet;
-use std::fs::{File, OpenOptions};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -17,123 +16,9 @@ use rabs_cas::blob_store::BlobStoreLayout;
 use rabs_cas::metadata_store::{RabsMetadataStore, RusqliteEngine, SqlMetadataStore};
 use rabs_cas::startup_reconciliation::{FilesystemReality, ServingDecision, reconcile_startup};
 
-const MOUNT_LOCK: &str = ".mount.lock";
-
-/// Local filesystem fencing, not a cross-host election mechanism. All production
-/// mounts must use this entry point. The inode is retained after unlock: removing
-/// it would let an old waiter and a new opener lock different files for one root.
-fn acquire_mount_lock(root: &Path) -> Result<MountLock, String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let metadata = std::fs::metadata(root).map_err(|e| format!("CAS root metadata: {e}"))?;
-        if metadata.permissions().mode() & 0o022 != 0 {
-            return Err("CAS root must not be writable by group or other users".to_owned());
-        }
-    }
-    let path = root.join(MOUNT_LOCK);
-    let validate = || -> Result<std::fs::Metadata, String> {
-        let metadata = std::fs::symlink_metadata(&path)
-            .map_err(|e| format!("CAS mount lock metadata: {e}"))?;
-        if !metadata.is_file() {
-            return Err(
-                "CAS mount lock must be an ordinary file, not a link or directory".to_owned(),
-            );
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            if metadata.nlink() != 1 || metadata.permissions().mode() & 0o077 != 0 {
-                return Err("CAS mount lock must be private and have one link".to_owned());
-            }
-        }
-        Ok(metadata)
-    };
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let file = match options.open(&path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            validate()?;
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)
-                .map_err(|e| format!("open CAS mount lock: {e}"))?
-        }
-        Err(error) => return Err(format!("create CAS mount lock: {error}")),
-    };
-    file.try_lock()
-        .map_err(|e| format!("CAS already mounted or exclusive lock unavailable: {e}"))?;
-    // Take the guard the instant the lock is held, not once validation
-    // has passed. Everything below can still refuse, and each of those
-    // returns was previously a plain `File` drop — release by last
-    // close, with the fork hazard `MountLock` exists to remove. The
-    // adversarial paths are exactly the ones that should not fall back
-    // to the weaker rule.
-    let file = MountLock(file);
-    let named = validate()?;
-    let opened = file
-        .0
-        .metadata()
-        .map_err(|e| format!("opened CAS mount lock: {e}"))?;
-    if !opened.is_file() {
-        return Err("opened CAS mount lock is not a regular file".to_owned());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if (named.dev(), named.ino()) != (opened.dev(), opened.ino()) || opened.nlink() != 1 {
-            return Err("CAS mount lock changed during acquisition".to_owned());
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = named;
-    Ok(file)
-}
-
-/// Exclusive process ownership of one CAS root, released DETERMINISTICALLY.
-///
-/// The lock is `flock(2)`, which belongs to the open file description
-/// rather than to the descriptor. `flock(2)` is explicit about what ends
-/// one: "A lock is released either by an explicit `LOCK_UN` operation on
-/// any of these duplicate file descriptors, or when ALL such file
-/// descriptors have been closed." Duplicates here means the ones `dup`
-/// and `fork` create.
-///
-/// Dropping a `File` only closes OUR descriptor, so before this type
-/// existed the release was the second clause: the lock survived until
-/// every duplicate anywhere in the system was gone. Anything that forks
-/// while a `LiveCas` is mounted — every `Command::spawn` in this process,
-/// including the capability probes — hands the child a duplicate, and
-/// `O_CLOEXEC` does not retire it until the child reaches `exec`. A drop
-/// inside that window therefore did NOT free the root, and the next
-/// mount of it failed with "would block" for reasons unrelated to the
-/// caller.
-///
-/// That was observable: the janitor mount-lock tests failed 3 runs in 14
-/// (bd-oxi0c), always the reacquire-after-drop assertion, and only when
-/// a sibling test forked concurrently.
-///
-/// Taking the first clause instead makes release a property of this
-/// type rather than of what else happens to be forking: `LOCK_UN` frees
-/// the description immediately, whoever else still references it.
-#[derive(Debug)]
-pub struct MountLock(File);
-
-impl Drop for MountLock {
-    fn drop(&mut self) {
-        // Best effort by necessity — drop cannot report. An unlock
-        // failure leaves exactly the old behaviour (released on last
-        // close), so this can only improve on it, never regress it.
-        let _ = self.0.unlock();
-    }
-}
+#[cfg(test)]
+use rabs_cas::startup_reconciliation::MOUNT_LOCK;
+pub use rabs_cas::startup_reconciliation::MountLock;
 
 /// A fully inspected startup inventory, constructed BEFORE reconciliation can
 /// retire any location or tombstone. Only an explicit NotFound observation
@@ -384,18 +269,7 @@ impl LiveCas {
     /// A pathname replaced after mounting must not redirect physical GC into
     /// another store. Check the named fencing inode against the held descriptor.
     pub(super) fn verify_mount_path(&self) -> Result<(), String> {
-        use std::os::unix::fs::MetadataExt;
-        let held = self._mount_lock.0.metadata().map_err(|e| e.to_string())?;
-        let named = std::fs::symlink_metadata(self.cas_root.join(MOUNT_LOCK))
-            .map_err(|e| format!("CAS mount lock disappeared: {e}"))?;
-        if !named.file_type().is_file()
-            || named.nlink() != 1
-            || named.mode() & 0o077 != 0
-            || (named.dev(), named.ino(), named.uid()) != (held.dev(), held.ino(), held.uid())
-        {
-            return Err("CAS mount lock changed after mounting".into());
-        }
-        Ok(())
+        self._mount_lock.verify(&self.cas_root)
     }
 }
 
@@ -416,7 +290,7 @@ impl std::fmt::Debug for LiveCas {
 pub fn mount_and_reconcile(cas_root: &Path) -> Result<LiveCas, String> {
     // `create_dir_all` honours the process umask, and the Debian/Ubuntu
     // default is 0002 (user-private groups), which creates a 0775 root
-    // — group-writable, which `acquire_mount_lock` then refuses. The
+    // — group-writable, which `MountLock::acquire` then refuses. The
     // daemon would create a CAS root and immediately decline to mount
     // it, so a cold start could not succeed on a stock host at all.
     //
@@ -436,7 +310,7 @@ pub fn mount_and_reconcile(cas_root: &Path) -> Result<LiveCas, String> {
     }
     let cas_root =
         std::fs::canonicalize(cas_root).map_err(|e| format!("canonical CAS root: {e}"))?;
-    let mount_lock = acquire_mount_lock(&cas_root)?;
+    let mount_lock = MountLock::acquire(&cas_root)?;
     let layout = BlobStoreLayout::open(&cas_root.join("blobs"))
         .map_err(|e| format!("blob layout: {e:?}"))?;
     let engine = RusqliteEngine::open(&cas_root.join("meta.sqlite"))
@@ -776,10 +650,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn inventory_refuses_links_cycles_and_special_nodes_without_following_them() {
-        use std::os::unix::fs::symlink;
+        use std::os::unix::fs::{PermissionsExt, symlink};
         use std::os::unix::net::UnixListener;
         for case in ["cycle", "external", "file", "dangling", "socket"] {
-            let dir = private_tempdir();
+            // The socket case needs room for its name even with a deep worker TMPDIR.
+            let dir = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir_in("/tmp")
+                .unwrap();
             let outside = private_tempdir();
             let root = std::fs::canonicalize(dir.path()).unwrap();
             let outside = std::fs::canonicalize(outside.path()).unwrap();

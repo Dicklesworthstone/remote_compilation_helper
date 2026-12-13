@@ -5,6 +5,29 @@ thread. The default remains **non-deleting**. A quota breach is advisory; it
 never enables physical deletion, releases a pin, or evicts a published result.
 The previous startup GC audit remains available in this default mode.
 
+## Inspecting a store and running offline maintenance
+
+`rch rabs gc plan`, `gc history`, `doctor`, `inventory`, `locate`,
+`release-verdict show`, `quarantine list` and `quarantine inspect` read a single
+SQLite snapshot per command. Planning leaves the run history untouched. An
+active writer's committed WAL data is visible to a new inspection. A closed
+Unix store with no journals can be inspected without creating SQLite sidecars
+or a mount lock file. If journal files are incomplete, use the matching
+daemon to recover the store before trying again.
+
+Drain the daemon that owns the CAS before running `gc run`, `worker reconcile`,
+`verify`, `release-verdict record` or `quarantine release`. Verification can
+repair or quarantine a location. These commands require exclusive ownership
+and the matching `RABS_CLUSTER_ID` (default `local`). Only release recording
+can initialize a missing index. For a schema upgrade, start the matching
+daemon first. Leave `.mount.lock` in place across restarts.
+
+Each successful offline command commits its metadata changes and an
+`offline-maintenance` decision receipt together. The receipt identifies the
+command, actor, index, cluster, authority term and schema. An offline
+`gc run` retires eligible metadata locations. Physical reclamation uses the
+separate daemon settings below.
+
 ## Explicitly enable physical reclamation
 
 Set these in the daemon's environment before starting a new process:

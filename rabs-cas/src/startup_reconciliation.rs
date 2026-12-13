@@ -26,6 +26,161 @@
 //! cold cache (plan §62).
 
 use crate::metadata_store::{QuarantineScope, RabsMetadataStore, StoreError};
+use std::fs::{File, OpenOptions};
+use std::path::Path;
+
+/// One fencing inode shared with deployed daemons. Never unlink it on unlock.
+pub const MOUNT_LOCK: &str = ".mount.lock";
+
+/// Explicit unlock is essential. A concurrent fork can retain an open file
+/// description until exec, even with CLOEXEC (bd-oxi0c).
+#[derive(Debug)]
+struct LockedFile(File);
+
+impl Drop for LockedFile {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// Process ownership of an offline store or a live daemon mount. Keep this
+/// guard until after closing SQLite. The directory lock also fences creation
+/// of the first lock file against a reader of an old, sidecar-free snapshot.
+#[derive(Debug)]
+pub struct MountLock {
+    file: Option<LockedFile>,
+    #[cfg(unix)]
+    directory: LockedFile,
+}
+
+impl MountLock {
+    /// Acquire exclusive ownership before any writable open, including startup.
+    pub fn acquire(root: &Path) -> Result<Self, String> {
+        Self::lock(root, true)
+    }
+
+    /// A shared inspection must never initialize the directory or lock file.
+    #[cfg(unix)]
+    pub(crate) fn inspect(root: &Path) -> Result<Self, String> {
+        Self::lock(root, false)
+    }
+
+    fn lock(root: &Path, exclusive: bool) -> Result<Self, String> {
+        let hold = |file: File| {
+            if exclusive {
+                file.try_lock()
+            } else {
+                file.try_lock_shared()
+            }
+            .map_err(|e| format!("CAS already mounted or lock unavailable: {e}"))?;
+            Ok::<_, String>(LockedFile(file))
+        };
+        #[cfg(unix)]
+        let directory = {
+            use std::os::unix::fs::MetadataExt as _;
+            let dir = File::open(root).map_err(|e| format!("open CAS root: {e}"))?;
+            let meta = dir.metadata().map_err(|e| e.to_string())?;
+            if !meta.is_dir() || (exclusive && meta.mode() & 0o022 != 0) {
+                return Err(
+                    "CAS root must be a directory and must not be writable by group or other users"
+                        .into(),
+                );
+            }
+            hold(dir)?
+        };
+        let path = root.join(MOUNT_LOCK);
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let file = if exclusive {
+            match options.write(true).create_new(true).open(&path) {
+                Ok(file) => Some(hold(file)?),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    validate_lock(&path)?;
+                    let file = options
+                        .create_new(false)
+                        .open(&path)
+                        .map_err(|e| format!("open CAS mount lock: {e}"))?;
+                    Some(hold(file)?)
+                }
+                Err(error) => return Err(format!("create CAS mount lock: {error}")),
+            }
+        } else if path
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            None
+        } else {
+            validate_lock(&path)?;
+            Some(hold(options.open(&path).map_err(|e| e.to_string())?)?)
+        };
+        let guard = Self {
+            file,
+            #[cfg(unix)]
+            directory,
+        };
+        guard.verify(root)?;
+        Ok(guard)
+    }
+
+    /// Revalidate the retained identities before committing a maintenance pass.
+    pub fn verify(&self, root: &Path) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let named = root.symlink_metadata().map_err(|e| e.to_string())?;
+            let held = self.directory.0.metadata().map_err(|e| e.to_string())?;
+            if !named.is_dir() || (named.dev(), named.ino()) != (held.dev(), held.ino()) {
+                return Err("CAS root changed after mounting".into());
+            }
+        }
+        let path = root.join(MOUNT_LOCK);
+        let Some(file) = &self.file else {
+            return match path.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                _ => Err("CAS mount lock appeared during inspection".into()),
+            };
+        };
+        let named = validate_lock(&path)?;
+        let held = file.0.metadata().map_err(|e| e.to_string())?;
+        if !held.is_file() {
+            return Err("opened CAS mount lock is not a regular file".into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if (named.dev(), named.ino(), named.uid()) != (held.dev(), held.ino(), held.uid())
+                || held.nlink() != 1
+            {
+                return Err("CAS mount lock changed after mounting".into());
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = named;
+        Ok(())
+    }
+}
+
+fn validate_lock(path: &Path) -> Result<std::fs::Metadata, String> {
+    let metadata = path
+        .symlink_metadata()
+        .map_err(|e| format!("CAS mount lock metadata: {e}"))?;
+    if !metadata.is_file() {
+        return Err("CAS mount lock must be an ordinary file, not a link or directory".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if metadata.nlink() != 1 || metadata.mode() & 0o077 != 0 {
+            return Err("CAS mount lock must be private and have one link".into());
+        }
+    }
+    Ok(metadata)
+}
 
 /// Filesystem reality as the reconciler sees it. The production adapter
 /// wraps real IO; tests use a set-backed view.

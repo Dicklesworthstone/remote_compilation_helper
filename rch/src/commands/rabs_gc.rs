@@ -286,9 +286,7 @@ pub fn resolve_cas_root(flag: Option<&Path>) -> anyhow::Result<PathBuf> {
     Ok(Path::new(&home).join(".cache/rch/rabs-state/cas"))
 }
 
-/// Open the metadata index under `cas_root`. Refuses to auto-create: an
-/// operator GC command against a nonexistent store is a mistake, not a
-/// fresh install.
+/// Pin a single inspection snapshot. No migrations, repairs or journal changes.
 ///
 /// # Errors
 /// [`RC_CAS_ROOT_MISSING`] when the index file does not exist; engine and
@@ -301,9 +299,48 @@ pub fn open_store(cas_root: &Path) -> anyhow::Result<SqlMetadataStore<RusqliteEn
             meta.display()
         );
     }
-    let engine =
-        RusqliteEngine::open(&meta).map_err(|e| anyhow::anyhow!("metadata engine: {e:?}"))?;
-    SqlMetadataStore::open(engine).map_err(|e| anyhow::anyhow!("metadata store: {e:?}"))
+    Ok(SqlMetadataStore::open_inspection(&meta)?)
+}
+
+fn maintain<T>(
+    root: &Path,
+    command: &'static str,
+    apply: impl FnOnce(&mut SqlMetadataStore<RusqliteEngine>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let cluster = match std::env::var("RABS_CLUSTER_ID") {
+        Ok(cluster) if !cluster.trim().is_empty() => cluster,
+        Err(std::env::VarError::NotPresent) => "local".to_owned(),
+        _ => anyhow::bail!("RABS_CLUSTER_ID must be nonempty UTF-8"),
+    };
+    let initialize = command == "release-verdict record";
+    if initialize {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        builder.create(root)?;
+    } else if !root.join("meta.sqlite").try_exists()? {
+        anyhow::bail!(
+            "{RC_CAS_ROOT_MISSING}: no RABS metadata index in {}",
+            root.display()
+        );
+    }
+    #[cfg(unix)]
+    let actor = {
+        use std::os::unix::fs::MetadataExt as _;
+        let uid = rustix::process::geteuid().as_raw();
+        anyhow::ensure!(
+            root.metadata()?.uid() == uid,
+            "CAS root belongs to another user"
+        );
+        format!("uid={uid} pid={}", std::process::id())
+    };
+    #[cfg(not(unix))]
+    let actor = format!("pid={}", std::process::id());
+    SqlMetadataStore::with_offline_maintenance(root, &cluster, &actor, command, initialize, apply)
 }
 
 /// Quarantined `(object_key, store_path)` pairs, from one scan.
@@ -627,13 +664,15 @@ async fn run_gc_inner(action: GcAction, ctx: &OutputContext) -> anyhow::Result<(
             max_listed,
         } => {
             let parsed = parse_mode(mode.as_deref())?;
-            let mut store = open_store(&resolve_cas_root(cas_root.as_deref())?)?;
+            let root = resolve_cas_root(cas_root.as_deref())?;
             let world = build_world(
                 &protect,
                 budget.unwrap_or(DEFAULT_RECLAIM_BUDGET),
                 reconciled,
             );
-            let receipt = run_receipt(&mut store, &world, parsed, max_listed)?;
+            let receipt = maintain(&root, "gc run", |store| {
+                Ok(run_receipt(store, &world, parsed, max_listed)?)
+            })?;
             if ctx.is_json() || ctx.is_toon() {
                 ctx.json(&ApiResponse::ok("rabs gc run", &receipt))?;
             } else {
@@ -669,16 +708,17 @@ pub async fn run_worker_reconcile(
     ctx: &OutputContext,
 ) -> anyhow::Result<()> {
     let root = resolve_cas_root(cas_root.as_deref())?;
-    let mut store = open_store(&root)?;
-    let now_seq = operations_watermark(&mut store)?;
-    let fs = CasFilesystem { root };
-    let report = rabs_cas::worker_reconcile::reconcile_worker(
-        &mut store,
-        &fs,
-        &worker,
-        now_seq,
-        DEFAULT_MIN_SEQ_LAG,
-    )?;
+    let report = maintain(&root, "worker reconcile", |store| {
+        let now_seq = operations_watermark(store)?;
+        let fs = CasFilesystem { root: root.clone() };
+        Ok(rabs_cas::worker_reconcile::reconcile_worker(
+            store,
+            &fs,
+            &worker,
+            now_seq,
+            DEFAULT_MIN_SEQ_LAG,
+        )?)
+    })?;
     if ctx.is_json() || ctx.is_toon() {
         ctx.json(&ApiResponse::ok(
             "rabs worker reconcile",
@@ -1026,7 +1066,6 @@ fn build_release_verdict_receipt(
 }
 
 fn record_and_verify_release_verdict(
-    store: &mut dyn RabsMetadataStore,
     cas_root: &Path,
     verdict: &rabs_protocol::release_authorization::ReleaseVerdict,
     now_unix_micros: i64,
@@ -1043,25 +1082,20 @@ fn record_and_verify_release_verdict(
             "release verdict requires replayed > 0 (zero replayed records can never authorize serving)"
         );
     }
-    store
-        .record_release_verdict(verdict)
-        .map_err(|e| anyhow::anyhow!("record release verdict: {e:?}"))?;
-    build_release_verdict_receipt(
-        store,
-        cas_root,
-        &verdict.build,
-        now_unix_micros,
-        clock_epoch,
-    )
-}
-
-fn open_or_init_store(cas_root: &Path) -> anyhow::Result<SqlMetadataStore<RusqliteEngine>> {
-    std::fs::create_dir_all(cas_root)
-        .map_err(|e| anyhow::anyhow!("create CAS root directory {}: {e}", cas_root.display()))?;
-    let meta = cas_root.join("meta.sqlite");
-    let engine =
-        RusqliteEngine::open(&meta).map_err(|e| anyhow::anyhow!("metadata engine: {e:?}"))?;
-    SqlMetadataStore::open(engine).map_err(|e| anyhow::anyhow!("metadata store: {e:?}"))
+    // Validate before bootstrapping a missing index. A rejected request
+    // should leave the next operator with the same filesystem they started with.
+    maintain(cas_root, "release-verdict record", |store| {
+        store
+            .record_release_verdict(verdict)
+            .map_err(|e| anyhow::anyhow!("record release verdict: {e:?}"))?;
+        build_release_verdict_receipt(
+            store,
+            cas_root,
+            &verdict.build,
+            now_unix_micros,
+            clock_epoch,
+        )
+    })
 }
 
 fn print_release_verdict(receipt: &ReleaseVerdictReceipt) {
@@ -1141,7 +1175,6 @@ pub async fn run_release_verdict(
             clock_epoch,
         } => {
             let root = resolve_cas_root(cas_root.as_deref())?;
-            let mut store = open_or_init_store(&root)?;
             let build =
                 build.unwrap_or_else(rabs_protocol::release_authorization::default_build_identity);
             let evaluated_at = evaluated_at_micros.unwrap_or_else(current_unix_micros);
@@ -1158,13 +1191,8 @@ pub async fn run_release_verdict(
                     coordinator_clock_epoch: clock_epoch,
                 },
             };
-            let receipt = record_and_verify_release_verdict(
-                &mut store,
-                &root,
-                &verdict,
-                evaluated_at,
-                clock_epoch,
-            )?;
+            let receipt =
+                record_and_verify_release_verdict(&root, &verdict, evaluated_at, clock_epoch)?;
             if ctx.is_json() || ctx.is_toon() {
                 ctx.json(&ApiResponse::ok("rabs release-verdict record", &receipt))?;
             } else {
@@ -1417,8 +1445,7 @@ pub fn quarantine_release_receipt(
 /// Entry point for `rch rabs verify` (R004).
 pub async fn run_verify(cas_root: Option<PathBuf>, ctx: &OutputContext) -> anyhow::Result<()> {
     let root = resolve_cas_root(cas_root.as_deref())?;
-    let mut store = open_store(&root)?;
-    let receipt = verify_cas_receipt(&mut store, &root)?;
+    let receipt = maintain(&root, "verify", |store| verify_cas_receipt(store, &root))?;
     if ctx.is_json() || ctx.is_toon() {
         ctx.json(&ApiResponse::ok("rabs verify", &receipt))?;
     } else {
@@ -1511,9 +1538,9 @@ pub async fn run_quarantine(action: QuarantineAction, ctx: &OutputContext) -> an
             cas_root,
         } => {
             let root = resolve_cas_root(cas_root.as_deref())?;
-            let mut store = open_store(&root)?;
-            let receipt =
-                quarantine_release_receipt(&mut store, &scope, &subject, &receipt_id, seq)?;
+            let receipt = maintain(&root, "quarantine release", |store| {
+                quarantine_release_receipt(store, &scope, &subject, &receipt_id, seq)
+            })?;
             if ctx.is_json() || ctx.is_toon() {
                 ctx.json(&ApiResponse::ok("rabs quarantine release", &receipt))?;
             } else {
@@ -2010,6 +2037,11 @@ mod tests {
         TestStore { _dir: dir, store }
     }
 
+    fn test_index(cas_root: &Path) -> SqlMetadataStore<RusqliteEngine> {
+        let engine = RusqliteEngine::open(&cas_root.join("meta.sqlite")).expect("engine opens");
+        SqlMetadataStore::open(engine).expect("store opens")
+    }
+
     fn digest(tag: u8) -> TypedDigest {
         TypedDigest {
             algorithm: DigestAlgorithm::Sha256V1,
@@ -2272,6 +2304,189 @@ mod tests {
         assert!(!root.exists(), "must not create anything");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn inspection_and_gc_plan_preserve_closed_database_bytes_metadata_and_siblings() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let dir = tempfile::Builder::new().prefix("cas?#%").tempdir().unwrap();
+        let root = dir.path();
+        let mut writer = test_index(root);
+        let world = seed(&mut writer);
+        drop(writer);
+        let path = root.join("meta.sqlite");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let capture = || {
+            let meta = path.metadata().unwrap();
+            let names: BTreeSet<_> = root
+                .read_dir()
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            (
+                names,
+                std::fs::read(&path).unwrap(),
+                meta.ino(),
+                meta.mode(),
+                meta.mtime(),
+                meta.mtime_nsec(),
+                meta.ctime(),
+                meta.ctime_nsec(),
+                root.metadata().unwrap().mtime_nsec(),
+            )
+        };
+        let before = capture();
+        {
+            let mut reader = open_store(root).unwrap();
+            let plan = plan_receipt(&mut reader, &world, GcMode::Normal, 50).unwrap();
+            assert_eq!(plan.reclaim_total, 3);
+            assert_eq!(history_receipt(&mut reader, 10).unwrap().count, 0);
+            assert_eq!(
+                locate_object_receipt(&mut reader, &key(1))
+                    .unwrap()
+                    .replicas
+                    .len(),
+                1
+            );
+            assert_eq!(quarantine_list_receipt(&mut reader, None).unwrap().count, 0);
+            assert!(
+                !quarantine_inspect_receipt(&mut reader, "location", "/cas/1")
+                    .unwrap()
+                    .quarantined
+            );
+            assert_eq!(
+                build_release_verdict_receipt(&mut reader, root, "unseen", 1, 0)
+                    .unwrap()
+                    .standing,
+                "absent"
+            );
+            let watermark = operations_watermark(&mut reader).unwrap();
+            rabs_cas::worker_reconcile::find_stale_state(&mut reader, watermark, 1).unwrap();
+            telemetry_receipt(root).unwrap();
+            assert!(reader.record_object(&digest(10), 1).is_err());
+            assert_eq!(capture(), before);
+        }
+        assert_eq!(capture(), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_wal_inspection_pins_one_view_and_offline_gc_observes_new_pin() {
+        use rabs_cas::startup_reconciliation::MountLock;
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let owner = MountLock::acquire(&root).unwrap();
+        let mut writer = test_index(&root);
+        let world = seed(&mut writer);
+        let mut reader = open_store(&root).unwrap();
+        let plan = plan_receipt(&mut reader, &world, GcMode::Normal, 50).unwrap();
+        assert_eq!(plan.reclaim_total, 3);
+        let blocked = maintain(&root, "gc run", |store| {
+            Ok(run_receipt(store, &world, GcMode::Normal, 50)?)
+        });
+        assert!(blocked.unwrap_err().to_string().contains("already mounted"));
+        writer
+            .create_pin(
+                8,
+                &digest(1),
+                "reader",
+                "transfer",
+                Some(1),
+                None,
+                true,
+                "concurrent",
+            )
+            .unwrap();
+        let pinned = plan_receipt(&mut reader, &world, GcMode::Normal, 50).unwrap();
+        assert_eq!(pinned, plan);
+        drop(reader);
+        let new_plan =
+            plan_receipt(&mut open_store(&root).unwrap(), &world, GcMode::Normal, 50).unwrap();
+        assert_eq!(new_plan.reclaim_total, 2);
+        drop(writer);
+        drop(owner);
+        let receipt = maintain(&root, "gc run", |store| {
+            Ok(run_receipt(store, &world, GcMode::Normal, 50)?)
+        })
+        .unwrap();
+        assert_eq!(receipt.reclaimed.len(), 2);
+        let mut after = open_store(&root).unwrap();
+        assert_eq!(
+            locate_object_receipt(&mut after, &key(1))
+                .unwrap()
+                .replicas
+                .len(),
+            1
+        );
+        assert_eq!(history_receipt(&mut after, 5).unwrap().count, 1);
+        let rows = after.query(
+            "SELECT reason FROM decision_receipts WHERE kind='offline-maintenance' AND subject='gc run'",
+            &[],
+        ).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(&rows[0][0], SqlValue::Text(reason)
+            if reason.contains("actor=uid=") && reason.contains("term=0")));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn release_handlers_bootstrap_only_on_valid_record_and_respect_legacy_owner() {
+        use crate::ui::test_utils::{OutputCapture, assert_valid_json};
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("cas");
+        let show = || ReleaseVerdictAction::Show {
+            cas_root: Some(root.clone()),
+            build: Some("fixture".into()),
+            now_micros: Some(2_000),
+            clock_epoch: 0,
+        };
+        let record = |replayed| ReleaseVerdictAction::Record {
+            cas_root: Some(root.clone()),
+            build: Some("fixture".into()),
+            corpus: "test".into(),
+            replayed,
+            explained: 0,
+            max_age_secs: Some(1),
+            evaluated_at_micros: Some(1_000),
+            clock_uncertainty_micros: 0,
+            clock_epoch: 0,
+        };
+        let output = OutputCapture::json();
+        assert!(
+            run_release_verdict(show(), &output.context())
+                .await
+                .is_err()
+        );
+        assert!(
+            run_release_verdict(record(0), &output.context())
+                .await
+                .is_err()
+        );
+        assert!(!root.exists());
+        run_release_verdict(record(1), &output.context())
+            .await
+            .unwrap();
+        let recorded = assert_valid_json(&output.stdout_string());
+        assert_eq!(recorded["data"]["standing"], "authorized");
+
+        // A deployed daemon may only hold the original .mount.lock inode.
+        let lock =
+            std::fs::File::open(root.join(rabs_cas::startup_reconciliation::MOUNT_LOCK)).unwrap();
+        lock.try_lock().unwrap();
+        let output = OutputCapture::json();
+        let error = run_release_verdict(record(2), &output.context())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("already mounted"));
+        lock.unlock().unwrap();
+        run_release_verdict(show(), &output.context())
+            .await
+            .unwrap();
+        let shown = assert_valid_json(&output.stdout_string());
+        assert_eq!(shown["data"]["verdict"]["replayed"], 1);
+    }
+
     #[test]
     fn release_verdict_show_and_record_round_trip_and_enforce_evidence_and_expiry() {
         let mut ts = fresh_store("release-verdict");
@@ -2284,6 +2499,12 @@ mod tests {
         assert!(initial.permits_advisory);
         assert!(!initial.permits_required);
         assert!(initial.verdict.is_none());
+        drop(ts.store);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
 
         let zero_replayed = rabs_protocol::release_authorization::ReleaseVerdict {
             build: build.clone(),
@@ -2298,8 +2519,7 @@ mod tests {
             },
         };
         assert!(
-            record_and_verify_release_verdict(&mut ts.store, &root, &zero_replayed, 1_000, 0)
-                .is_err(),
+            record_and_verify_release_verdict(&root, &zero_replayed, 1_000, 0).is_err(),
             "zero-replayed verdicts must be refused at record time"
         );
 
@@ -2315,8 +2535,7 @@ mod tests {
                 coordinator_clock_epoch: 0,
             },
         };
-        let recorded = record_and_verify_release_verdict(&mut ts.store, &root, &valid, 2_000, 0)
-            .expect("record");
+        let recorded = record_and_verify_release_verdict(&root, &valid, 2_000, 0).expect("record");
         assert_eq!(recorded.standing, "authorized");
         assert!(recorded.permits_advisory);
         assert!(recorded.permits_required);
@@ -2326,7 +2545,8 @@ mod tests {
             "{recorded:?}"
         );
 
-        let expired = build_release_verdict_receipt(&mut ts.store, &root, &build, 25_000, 0)
+        let mut reader = open_store(&root).expect("open recorded verdict");
+        let expired = build_release_verdict_receipt(&mut reader, &root, &build, 25_000, 0)
             .expect("show expired");
         assert_eq!(expired.standing, "expired");
         assert!(expired.permits_advisory);
@@ -2450,7 +2670,7 @@ mod tests {
 
         let cas_root = dir.path().join("cas");
         std::fs::create_dir_all(&cas_root).expect("mkdir");
-        let mut store = open_or_init_store(&cas_root).expect("open store");
+        let mut store = test_index(&cas_root);
         let authority = rabs_cas::metadata_store::AuthorityRow {
             digest: rabs_key::typed_digest::compute("rabs.telemetry-auth.v1", b"active"),
             cluster_id: "telemetry-test".to_owned(),
@@ -2516,7 +2736,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let cas_root = dir.path().join("cas");
         let layout = BlobStoreLayout::open(&cas_root.join("blobs")).expect("layout");
-        let mut store = open_or_init_store(&cas_root).expect("store");
+        let mut store = test_index(&cas_root);
 
         let alpha = b"dep-info-alpha: src/lib.rs\n";
         let beta = b"dep-info-beta: src/main.rs\n";
