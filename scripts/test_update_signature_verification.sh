@@ -82,7 +82,7 @@ if (
         [ -n "$key" ] && keys+=("$key")
     done < <(tr '\r\n' '  ' < "$verify_file" | grep -oE 'const[[:space:]]+RELEASE_MINISIGN_PUBLIC_KEY[[:space:]]*:[[:space:]]*&str[[:space:]]*=[[:space:]]*"[A-Za-z0-9+/=]+"[[:space:]]*;' | sed -nE 's/.*"([A-Za-z0-9+\/=]+)".*/\1/p')
     [ "${#keys[@]}" -eq 1 ] || { echo "updater must pin one unambiguous release key" >&2; exit 1; }
-    # Strict base64 validation (matching Python base64.b64decode(..., validate=True)).
+    # Strict RFC 4648 base64 validation (rejects whitespace and non-alphabet bytes).
     b64_re='^[A-Za-z0-9+/]+={0,2}$'
     [[ "${doc[1]}" =~ $b64_re ]] && [ $(( ${#doc[1]} % 4 )) -eq 0 ] || { echo "published key is not valid strict base64" >&2; exit 1; }
     [[ "${keys[0]}" =~ $b64_re ]] && [ $(( ${#keys[0]} % 4 )) -eq 0 ] || { echo "pinned key is not valid strict base64" >&2; exit 1; }

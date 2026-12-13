@@ -2,60 +2,26 @@
 //! The fast fixture doubles systemd/cgroupfs, not the production protocol.
 
 #![cfg(target_os = "linux")]
+#![forbid(unsafe_code)]
 
 #[path = "support/owned_protocol.rs"]
 mod owned_protocol;
 
 use std::collections::BTreeMap;
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 const INVOCATION: &str = "1234567890abcdef1234567890abcdef";
 
-#[cfg(target_os = "linux")]
 #[test]
-fn remote_scope_recovery_contract() {
-    // Keep the existing environment-driven live gate when the complete legacy
-    // target runs. Native-only validation can select the ignored case directly.
+fn live_systemd_slice_gate_when_selected() {
+    // Keep the existing environment-driven live gate when the suite runs.
+    // Native-only validation can also select the ignored case directly.
     if std::env::var_os("RCH_TEST_SYSTEMD_SLICE").is_some_and(|value| !value.is_empty()) {
         native_setsid_descendant_is_reaped_after_leader_disconnect();
     }
-    let status = std::process::Command::new("python3")
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/remote_scope_recovery.py"
-        ))
-        .args([
-            "ScopeProtocol.test_receipt_roundtrip_and_empty_original_group_does_not_mean_empty_scope",
-            "ScopeProtocol.test_probe_opens_but_does_not_fire_kill",
-            "ScopeProtocol.test_publisher_binds_scope_in_one_atomic_required_record",
-            "ScopeProtocol.test_scope_without_cleanup_capability_starts_no_payload",
-            "ScopeProtocol.test_slow_scope_snapshots_admit_only_after_both_generation_checks",
-            "ScopeProtocol.test_unavailable_scope_snapshots_never_publish_or_start_payload",
-            "ScopeProtocol.test_binding_ready_after_four_unknown_observations_publishes_once",
-            "ScopeProtocol.test_binding_failure_expires_at_scaled_or_inherited_deadline",
-            "ScopeProtocol.test_frozen_binding_clock_refuses_without_publication",
-            "ScopeProtocol.test_slow_scope_state_and_kill_preserve_pinned_generation_authority",
-            "ScopeProtocol.test_generation_change_during_slow_pinned_snapshot_never_authorizes_kill",
-            "ScopeProtocol.test_descriptor_pin_survives_path_replacement",
-            "ScopeProtocol.test_reused_systemd_generation_is_never_signalled",
-            "ScopeProtocol.test_changed_boot_uid_namespace_mount_and_inode_refuse",
-            "ScopeProtocol.test_invalid_or_incomplete_binding_is_not_a_legacy_record",
-            "ScopeProtocol.test_wrong_build_and_unsafe_record_are_refused",
-            "ScopeProtocol.test_failed_or_legacy_read_clears_scope_authority",
-            "ScopeProtocol.test_no_kill_primitive_or_wrong_cgroup_type_refuses_admission",
-            "ScopeProtocol.test_incomplete_populated_evidence_is_unknown",
-            "ScopeProtocol.test_incomplete_or_contradictory_manager_snapshot_is_unknown",
-            "ScopeProtocol.test_gc_requires_terminal_manager_and_physical_absence",
-            "ScopeProtocol.test_symlinked_scope_does_not_authorize_kill_or_absence",
-            "ScopeProtocol.test_concurrent_scopes_keep_distinct_cleanup_authority",
-        ])
-        .env("RCH_WKR_BIN", rch_common::testing::worker_binary())
-        .status()
-        .expect("Linux scope-recovery integration tests require python3");
-    assert!(status.success(), "remote scope recovery contract failed");
 }
 
 // These cancellation cases replace the corresponding legacy methods above.
@@ -192,14 +158,141 @@ case "$1" in -fc|-fLc) printf '%s\n' cgroup2fs;; *) exec /usr/bin/stat "$@";; es
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
-    fn run(&self, body: &str, arguments: &[&Path]) -> Output {
+    fn run_with(&self, shell: &str, body: &str, arguments: &[&Path], timeout: Duration) -> Output {
         let script = format!(
             "{}\nrch_scope_root() {{ printf '%s\\n' \"$RCH_SCOPE_TEST_ROOT/cgroups\"; }}\n{body}",
             rch_common::REMOTE_PROCESS_IDENTITY_SCRIPT
         );
-        let mut command = owned_protocol::shell(&script, arguments);
-        command.envs(&self.env);
-        owned_protocol::run(command, Duration::from_secs(12))
+        let worker = rch_common::testing::worker_binary();
+        let mut command = Command::new(&worker);
+        command
+            .args(["setsid", "--", shell, "-c", &script, "rch-native-protocol"])
+            .args(arguments)
+            .env("RCH_WKR_BIN", worker)
+            .env("RCH_TIMING_SCALE", "1")
+            .envs(&self.env);
+        owned_protocol::run(command, timeout)
+    }
+
+    fn run(&self, body: &str, arguments: &[&Path]) -> Output {
+        self.run_with("/bin/sh", body, arguments, Duration::from_secs(12))
+    }
+
+    fn make_scope(&self, start: &str) -> (PathBuf, PathBuf, Vec<String>, PathBuf) {
+        let boot = &self.fields[2];
+        let pgid = &self.fields[3];
+        let unit = format!("rch-{boot}-{pgid}-{start}.scope");
+        let cgroup = format!("/jobs.slice/{unit}");
+        let scope = self
+            .root()
+            .join("cgroups")
+            .join(cgroup.trim_start_matches('/'));
+        std::fs::create_dir(&scope).unwrap();
+        write(scope.join("cgroup.events"), "populated 1\nfrozen 0\n");
+        write(scope.join("cgroup.type"), "domain\n");
+        write(scope.join("cgroup.kill"), "");
+        let snapshot = self.root().join("manager").join(&unit);
+        write(
+            &snapshot,
+            format!(
+                "LoadState=loaded\nActiveState=active\nInvocationID={INVOCATION}\nControlGroup={cgroup}\n"
+            ),
+        );
+        let fields = vec![
+            "RCH_REMOTE_PROCESS_V2".into(),
+            "42".into(),
+            boot.clone(),
+            pgid.clone(),
+            start.into(),
+            rustix::process::getuid().as_raw().to_string(),
+            "user".into(),
+            INVOCATION.into(),
+            Path::new("/proc/self/ns/cgroup")
+                .metadata()
+                .unwrap()
+                .ino()
+                .to_string(),
+            identity(&self.root().join("cgroups")),
+            identity(&scope),
+            cgroup,
+        ];
+        let record = self.root().join(format!("{pgid}-{start}.pgid"));
+        write(&record, format!("{}\n", fields.join(":")));
+        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600)).unwrap();
+        (scope, snapshot, fields, record)
+    }
+
+    fn launch_with_scope_fixture(
+        &self,
+        omit_kill: bool,
+        timeout: Duration,
+        clock_step: Option<u64>,
+    ) -> Output {
+        if clock_step.is_some() {
+            write(self.root().join("clock"), "100\n");
+        }
+        let step_str = clock_step.map(|s| s.to_string()).unwrap_or_default();
+        let omit_str = if omit_kill { "yes" } else { "no" };
+        // Model ONLY systemd's creation/move. The binding, cleanup admission,
+        // atomic receipt publication, and payload gate are production functions.
+        let body = r#"
+rch_apply_configured_worker_policy() {
+    rch_policy_manager=user
+    rch_policy_scope="rch-$rch_boot-$rch_pgid-$rch_start.scope"
+    rch_policy_expected_cgroup="/jobs.slice/$rch_policy_scope"
+    directory="$RCH_SCOPE_TEST_ROOT/cgroups$rch_policy_expected_cgroup"
+    mkdir "$directory" || return 1
+    printf 'populated 1\nfrozen 0\n' > "$directory/cgroup.events"
+    printf 'domain\n' > "$directory/cgroup.type"
+    if [ "$omit" = no ]; then : > "$directory/cgroup.kill"; fi
+    printf 'LoadState=loaded\nActiveState=active\nInvocationID=1234567890abcdef1234567890abcdef\nControlGroup=%s\n' \
+        "$rch_policy_expected_cgroup" > "$RCH_SCOPE_TEST_ROOT/manager/$rch_policy_scope"
+    printf '%s\n' "${rch_observation_deadline-}" > "$RCH_SCOPE_TEST_ROOT/binding-inherited-deadline" || return 1
+    rch_scope_bind_created
+}
+if [ -n "$4" ]; then
+    rch_test_clock_step=$4
+    rch_observation_clock() {
+        read -r rch_observation_now < "$RCH_SCOPE_TEST_ROOT/clock"
+    }
+    sleep() {
+        [ "$1" = 0.1 ] || return 125
+        read -r rch_test_tick < "$RCH_SCOPE_TEST_ROOT/clock" || return 1
+        printf '%s\n' "$((rch_test_tick + rch_test_clock_step))" > "$RCH_SCOPE_TEST_ROOT/clock"
+    }
+fi
+omit=$3
+rch_remote_record "$1" 42 || exit $?
+printf 'payload\n' > "$2"
+rch_read_record "$1" 42 || exit $?
+[ "$rch_scope_bound" = 1 ] && [ "$rch_identified" = 1 ]
+"#;
+        let launched = self.root().join("launched.pgid");
+        let payload = self.root().join("payload");
+        self.run_with(
+            "/bin/sh",
+            body,
+            &[
+                &launched,
+                &payload,
+                Path::new(omit_str),
+                Path::new(&step_str),
+            ],
+            timeout,
+        )
+    }
+
+    fn launched_partials(&self) -> Vec<PathBuf> {
+        std::fs::read_dir(self.root())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("launched.pgid."))
+            })
+            .collect()
     }
 
     fn operation(&self, operation: &str) -> Output {
@@ -267,6 +360,18 @@ case " $* " in
                 printf 'populated 0\nfrozen 0\n' > "$RCH_SCOPE_TEST_ROOT/cgroups/jobs.slice/$unit/cgroup.events"
             fi
         fi
+        if [ "$phase" = before_pin ] && [ -n "${RCH_SCOPE_TEST_BIND_FAILURES:-}" ]; then
+            bind_attempt=0
+            if [ -f "$RCH_SCOPE_TEST_ROOT/bind-attempts" ]; then
+                read -r bind_attempt < "$RCH_SCOPE_TEST_ROOT/bind-attempts" || exit 1
+            fi
+            bind_attempt=$((bind_attempt + 1))
+            printf '%s\n' "$bind_attempt" > "$RCH_SCOPE_TEST_ROOT/bind-attempts"
+            if [ -e "$RCH_SCOPE_TEST_ROOT/launched.pgid" ] || [ -e "$RCH_SCOPE_TEST_ROOT/payload" ]; then
+                printf 'published before binding proof\n' > "$RCH_SCOPE_TEST_ROOT/unsafe-binding"
+            fi
+            [ "$bind_attempt" -gt "$RCH_SCOPE_TEST_BIND_FAILURES" ] || exit 19
+        fi
         [ ! -e "$RCH_SCOPE_TEST_ROOT/snapshots-down" ] || exit 19
         delay=${RCH_SCOPE_TEST_SNAPSHOT_DELAY:-0}
         if [ "$phase" = pinned ]; then
@@ -281,6 +386,15 @@ case " $* " in
         fi
         printf '%s\n' "$phase" >> "$RCH_SCOPE_TEST_ROOT/snapshot-completed";;
 esac
+if [ -e "$RCH_SCOPE_TEST_ROOT/swap-when-pinned" ] && [ -e /proc/self/fd/8/cgroup.events ]; then
+    old="$RCH_SCOPE_TEST_ROOT/cgroups/jobs.slice/$unit"
+    mv "$old" "$old.retired" || exit 1
+    mkdir "$old" || exit 1
+    printf 'populated 1\nfrozen 0\n' > "$old/cgroup.events"
+    printf 'domain\n' > "$old/cgroup.type"
+    : > "$old/cgroup.kill"
+    mv "$RCH_SCOPE_TEST_ROOT/swap-when-pinned" "$RCH_SCOPE_TEST_ROOT/swapped"
+fi
 case " $* " in
     *' --value '* )
         for arg do
@@ -733,6 +847,473 @@ rch_remote_cancel "$1" 42 kill
     );
     status(&output, 0);
     assert!(!String::from_utf8_lossy(&output.stderr).contains("should-not-load-policy"));
+}
+
+#[test]
+fn receipt_roundtrip_and_empty_original_group_does_not_mean_empty_scope() {
+    let fixture = ScopeFixture::new();
+    for shell in ["/bin/sh", "/bin/bash"] {
+        let output = fixture.run_with(
+            shell,
+            "rch_read_record \"$1\" 42 || exit $?\nrch_group_state",
+            &[&fixture.record],
+            Duration::from_secs(12),
+        );
+        status(&output, 1);
+    }
+    write(
+        fixture.scope.join("cgroup.events"),
+        "populated 0\nfrozen 0\n",
+    );
+    let output = fixture.run(
+        "rch_read_record \"$1\" 42 || exit $?\nrch_group_state",
+        &[&fixture.record],
+    );
+    status(&output, 0);
+}
+
+#[test]
+fn probe_opens_but_does_not_fire_kill() {
+    let fixture = ScopeFixture::new();
+    status(&fixture.operation("probe"), 0);
+    assert_eq!(fixture.kill(), "");
+}
+
+#[test]
+fn publisher_binds_scope_in_one_atomic_required_record() {
+    let fixture = ScopeFixture::new();
+    let output = fixture.launch_with_scope_fixture(false, Duration::from_secs(12), None);
+    status(&output, 0);
+    let record = fixture.root().join("launched.pgid");
+    assert!(read(&record).starts_with("RCH_REMOTE_PROCESS_V2:42:"));
+    assert_eq!(record.metadata().unwrap().mode() & 0o777, 0o600);
+    assert_eq!(read(fixture.root().join("payload")), "payload\n");
+    assert!(
+        fixture.launched_partials().is_empty(),
+        "no partial publication"
+    );
+}
+
+#[test]
+fn scope_without_cleanup_capability_starts_no_payload() {
+    let mut fixture = ScopeFixture::new();
+    fixture.env.insert("RCH_TIMING_SCALE".into(), "1".into());
+    let output = fixture.launch_with_scope_fixture(true, Duration::from_secs(12), Some(750));
+    status(&output, 125);
+    assert!(!fixture.root().join("launched.pgid").exists());
+    assert!(!fixture.root().join("payload").exists());
+    assert_eq!(read(fixture.root().join("clock")), "3100\n");
+}
+
+#[test]
+fn slow_scope_snapshots_admit_only_after_both_generation_checks() {
+    let mut fixture = ScopeFixture::new();
+    fixture
+        .env
+        .insert("RCH_SCOPE_TEST_SNAPSHOT_DELAY".into(), "1.25".into());
+    let output = fixture.launch_with_scope_fixture(false, Duration::from_secs(12), None);
+    status(&output, 0);
+    let record = fixture.root().join("launched.pgid");
+    assert!(read(&record).starts_with("RCH_REMOTE_PROCESS_V2:42:"));
+    assert_eq!(record.metadata().unwrap().mode() & 0o777, 0o600);
+    assert_eq!(read(fixture.root().join("payload")), "payload\n");
+    assert!(fixture.launched_partials().is_empty());
+    assert_eq!(
+        read(fixture.root().join("snapshot-completed"))
+            .lines()
+            .collect::<Vec<_>>(),
+        vec!["before_pin", "pinned"]
+    );
+}
+
+#[test]
+fn unavailable_scope_snapshots_never_publish_or_start_payload() {
+    let mut fixture = ScopeFixture::new();
+    fixture.env.insert("RCH_TIMING_SCALE".into(), "1".into());
+    let unavailable = fixture.root().join("snapshots-down");
+    write(&unavailable, "");
+    for fault in ["failure", "timeout"] {
+        write(fixture.root().join("snapshot-started"), "");
+        if fault == "timeout" {
+            std::fs::rename(&unavailable, fixture.root().join("snapshots-down-resolved")).unwrap();
+            fixture
+                .env
+                .insert("RCH_SCOPE_TEST_SNAPSHOT_DELAY".into(), "20".into());
+        }
+        let output = fixture.launch_with_scope_fixture(false, Duration::from_secs(35), Some(750));
+        status(&output, 125);
+        assert!(!fixture.root().join("launched.pgid").exists());
+        assert!(!fixture.root().join("payload").exists());
+        assert!(fixture.launched_partials().is_empty());
+        let started: Vec<String> = read(fixture.root().join("snapshot-started"))
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert!(!started.is_empty(), "fault={fault}");
+        assert_eq!(read(fixture.root().join("clock")), "3100\n");
+        assert!(started.iter().all(|s| s == "before_pin"), "{started:?}");
+        assert!(!fixture.root().join("snapshot-completed").exists());
+    }
+}
+
+#[test]
+fn binding_ready_after_four_unknown_observations_publishes_once() {
+    let mut fixture = ScopeFixture::new();
+    fixture.env.insert("RCH_TIMING_SCALE".into(), "1".into());
+    fixture
+        .env
+        .insert("RCH_SCOPE_TEST_BIND_FAILURES".into(), "4".into());
+    let output = fixture.launch_with_scope_fixture(false, Duration::from_secs(12), None);
+    status(&output, 0);
+    assert!(!fixture.root().join("unsafe-binding").exists());
+    let record = fixture.root().join("launched.pgid");
+    assert!(read(&record).starts_with("RCH_REMOTE_PROCESS_V2:42:"));
+    assert_eq!(record.metadata().unwrap().mode() & 0o777, 0o600);
+    assert_eq!(read(fixture.root().join("payload")), "payload\n");
+    assert!(fixture.launched_partials().is_empty());
+    assert_eq!(
+        read(fixture.root().join("snapshot-completed"))
+            .lines()
+            .collect::<Vec<_>>(),
+        vec!["before_pin", "pinned"]
+    );
+}
+
+#[test]
+fn binding_failure_expires_at_scaled_or_inherited_deadline() {
+    let mut fixture = ScopeFixture::new();
+    write(fixture.root().join("snapshots-down"), "");
+    for (scale, step, expected_clock, inherited) in [
+        ("1", 750_u64, 3100_u64, None),
+        ("2", 1500, 6100, None),
+        ("10", 7500, 30100, None),
+        ("10", 750, 1600, Some("1600")),
+    ] {
+        fixture.env.insert("RCH_TIMING_SCALE".into(), scale.into());
+        fixture.env.remove("rch_observation_deadline");
+        if let Some(deadline) = inherited {
+            fixture
+                .env
+                .insert("rch_observation_deadline".into(), deadline.into());
+        }
+        write(fixture.root().join("snapshot-started"), "");
+        let output = fixture.launch_with_scope_fixture(false, Duration::from_secs(12), Some(step));
+        status(&output, 125);
+        assert_eq!(
+            read(fixture.root().join("binding-inherited-deadline")),
+            format!("{}\n", inherited.unwrap_or(""))
+        );
+        assert_eq!(
+            read(fixture.root().join("clock")),
+            format!("{expected_clock}\n")
+        );
+        assert!(!fixture.root().join("launched.pgid").exists());
+        assert!(!fixture.root().join("payload").exists());
+        assert!(fixture.launched_partials().is_empty());
+        let started: Vec<String> = read(fixture.root().join("snapshot-started"))
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert!(!started.is_empty());
+        assert!(started.iter().all(|s| s == "before_pin"), "{started:?}");
+        assert!(!fixture.root().join("snapshot-completed").exists());
+    }
+}
+
+#[test]
+fn frozen_binding_clock_refuses_without_publication() {
+    let mut fixture = ScopeFixture::new();
+    fixture.env.insert("RCH_TIMING_SCALE".into(), "10".into());
+    write(fixture.root().join("snapshots-down"), "");
+    let output = fixture.launch_with_scope_fixture(false, Duration::from_secs(12), Some(0));
+    status(&output, 125);
+    assert_eq!(read(fixture.root().join("clock")), "100\n");
+    assert_eq!(
+        read(fixture.root().join("snapshot-started"))
+            .lines()
+            .collect::<Vec<_>>(),
+        vec!["before_pin"]
+    );
+    assert!(!fixture.root().join("launched.pgid").exists());
+    assert!(!fixture.root().join("payload").exists());
+    assert!(fixture.launched_partials().is_empty());
+}
+
+#[test]
+fn slow_scope_state_and_kill_preserve_pinned_generation_authority() {
+    let mut fixture = ScopeFixture::new();
+    fixture
+        .env
+        .insert("RCH_SCOPE_TEST_SNAPSHOT_DELAY".into(), "1.25".into());
+    let receipt = fixture.receipt();
+    status(&fixture.operation("state"), 1);
+    status(&fixture.operation("kill"), 0);
+    assert_eq!(fixture.kill(), "1\n");
+    fixture.unchanged(&receipt);
+    assert_eq!(
+        read(fixture.root().join("snapshot-completed"))
+            .lines()
+            .collect::<Vec<_>>(),
+        vec!["before_pin", "pinned", "before_pin", "pinned"]
+    );
+}
+
+#[test]
+fn generation_change_during_slow_pinned_snapshot_never_authorizes_kill() {
+    let mut fixture = ScopeFixture::new();
+    fixture
+        .env
+        .insert("RCH_SCOPE_TEST_SNAPSHOT_DELAY".into(), "1.25".into());
+    write(fixture.root().join("change-generation-when-pinned"), "");
+    let receipt = fixture.receipt();
+    status(&fixture.operation("kill"), 3);
+    assert_eq!(fixture.kill(), "");
+    fixture.unchanged(&receipt);
+    assert!(read(&fixture.snapshot).contains(&format!("InvocationID={}", "f".repeat(32))));
+    assert_eq!(
+        read(fixture.root().join("snapshot-completed"))
+            .lines()
+            .collect::<Vec<_>>(),
+        vec!["before_pin", "pinned"]
+    );
+}
+
+#[test]
+fn descriptor_pin_survives_path_replacement() {
+    let fixture = ScopeFixture::new();
+    write(fixture.root().join("swap-when-pinned"), "");
+    status(&fixture.operation("kill"), 0);
+    let original = PathBuf::from(format!("{}.retired", fixture.scope.display()));
+    assert_eq!(read(original.join("cgroup.kill")), "1\n");
+    assert_eq!(fixture.kill(), "");
+    // A later channel must not adopt the replacement at the old name.
+    status(&fixture.operation("kill"), 3);
+}
+
+#[test]
+fn reused_systemd_generation_is_never_signalled() {
+    let fixture = ScopeFixture::new();
+    let text = read(&fixture.snapshot).replace(INVOCATION, &"f".repeat(32));
+    write(&fixture.snapshot, text);
+    status(&fixture.operation("kill"), 3);
+    assert_eq!(fixture.kill(), "");
+}
+
+#[test]
+fn changed_boot_uid_namespace_mount_and_inode_refuse() {
+    let fixture = ScopeFixture::new();
+    let next_uid = (rustix::process::getuid().as_raw() + 1).to_string();
+    for (index, value) in [
+        (2, "00000000-0000-0000-0000-000000000000"),
+        (5, next_uid.as_str()),
+        (8, "1"),
+        (9, "1.1"),
+        (10, "1.1"),
+    ] {
+        let mut fields = fixture.fields.clone();
+        fields[index] = value.into();
+        write(&fixture.record, format!("{}\n", fields.join(":")));
+        assert_ne!(
+            fixture.operation("kill").status.code(),
+            Some(0),
+            "field={index}"
+        );
+        assert_eq!(fixture.kill(), "");
+    }
+    write(&fixture.record, format!("{}\n", fixture.fields.join(":")));
+}
+
+#[test]
+fn invalid_or_incomplete_binding_is_not_a_legacy_record() {
+    let fixture = ScopeFixture::new();
+    let zeros = "0".repeat(32);
+    let bad_hex = "g".repeat(32);
+    for (index, value) in [
+        (6, "auto"),
+        (7, zeros.as_str()),
+        (7, bad_hex.as_str()),
+        (8, "01"),
+        (9, "1.2.3"),
+        (11, "/"),
+        (11, "/jobs.slice/../other"),
+        (11, "/jobs.slice/not-the-recorded-unit.scope"),
+        (11, "/jobs.slice/$(touch nope)"),
+    ] {
+        let mut fields = fixture.fields.clone();
+        fields[index] = value.into();
+        write(&fixture.record, format!("{}\n", fields.join(":")));
+        status(&fixture.operation("kill"), 42);
+    }
+    let joined = fixture.fields.join(":");
+    let truncated = fixture.fields[..fixture.fields.len() - 1].join(":");
+    for raw in [
+        format!("{truncated}\n"),
+        joined.clone(),
+        format!("{joined}\n\n"),
+        format!("{joined}\0\n"),
+    ] {
+        write(&fixture.record, raw.as_bytes());
+        status(&fixture.operation("kill"), 42);
+    }
+}
+
+#[test]
+fn wrong_build_and_unsafe_record_are_refused() {
+    let fixture = ScopeFixture::new();
+    status(
+        &fixture.run("rch_read_record \"$1\" 43", &[&fixture.record]),
+        43,
+    );
+    std::fs::set_permissions(&fixture.record, std::fs::Permissions::from_mode(0o666)).unwrap();
+    status(&fixture.operation("kill"), 42);
+    std::fs::set_permissions(&fixture.record, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::hard_link(&fixture.record, fixture.root().join("alias.pgid")).unwrap();
+    status(&fixture.operation("kill"), 42);
+}
+
+#[test]
+fn failed_or_legacy_read_clears_scope_authority() {
+    let fixture = ScopeFixture::new();
+    let legacy = fixture.root().join("legacy.pgid");
+    write(
+        &legacy,
+        format!(
+            "RCH_REMOTE_PROCESS_V1:42:{}:{}:1\n",
+            fixture.fields[2], fixture.fields[3]
+        ),
+    );
+    let absent = fixture.root().join("absent.pgid");
+    let output = fixture.run(
+        r#"
+rch_read_record "$1" 42 || exit 80
+rch_read_record "$2" 42 || exit 81
+[ "$rch_scope_bound" = 0 ] || exit 82
+rch_read_record "$1" 42 || exit 83
+rch_read_record "$3" 42
+[ "$?" = 42 ] && [ "$rch_identified" = 0 ] && [ "$rch_scope_bound" = 0 ] || exit 84
+rch_signal_group KILL
+[ "$?" = 43 ]
+"#,
+        &[&fixture.record, &legacy, &absent],
+    );
+    status(&output, 0);
+}
+
+#[test]
+fn no_kill_primitive_or_wrong_cgroup_type_refuses_admission() {
+    let fixture = ScopeFixture::new();
+    let kill = fixture.scope.join("cgroup.kill");
+    let retained = fixture.scope.join("retained.kill");
+    std::fs::rename(&kill, &retained).unwrap();
+    status(&fixture.operation("probe"), 2);
+    std::fs::rename(&retained, &kill).unwrap();
+    write(fixture.scope.join("cgroup.type"), "threaded\n");
+    status(&fixture.operation("probe"), 2);
+    status(&fixture.operation("kill"), 2);
+    assert_eq!(fixture.kill(), "");
+}
+
+#[test]
+fn incomplete_populated_evidence_is_unknown() {
+    let fixture = ScopeFixture::new();
+    let events = fixture.scope.join("cgroup.events");
+    for text in [
+        "",
+        "frozen 0\n",
+        "populated 2\n",
+        "populated 0 junk\n",
+        "populated 0\npopulated 0\n",
+    ] {
+        write(&events, text);
+        status(&fixture.operation("state"), 2);
+    }
+}
+
+#[test]
+fn incomplete_or_contradictory_manager_snapshot_is_unknown() {
+    let fixture = ScopeFixture::new();
+    let original = read(&fixture.snapshot);
+    for text in [
+        String::new(),
+        original.replace("LoadState=loaded\n", ""),
+        format!("{original}ActiveState=active\n"),
+        original.replace("active", "activating"),
+        original.replace("LoadState=loaded", "LoadState=not-found"),
+    ] {
+        write(&fixture.snapshot, text);
+        assert_ne!(fixture.operation("state").status.code(), Some(0));
+    }
+    write(&fixture.snapshot, original);
+}
+
+#[test]
+fn gc_requires_terminal_manager_and_physical_absence() {
+    let fixture = ScopeFixture::new();
+    write(fixture.scope.join("cgroup.events"), "populated 0\n");
+    let retained = PathBuf::from(format!("{}.retained", fixture.scope.display()));
+    std::fs::rename(&fixture.scope, &retained).unwrap();
+    status(&fixture.operation("state"), 2);
+    write(
+        &fixture.snapshot,
+        "LoadState=not-found\nActiveState=inactive\nInvocationID=\nControlGroup=\n",
+    );
+    status(&fixture.operation("state"), 0);
+    status(&fixture.operation("kill"), 0);
+    status(&fixture.operation("probe"), 2);
+}
+
+#[test]
+fn symlinked_scope_does_not_authorize_kill_or_absence() {
+    let fixture = ScopeFixture::new();
+    let original = PathBuf::from(format!("{}.retained", fixture.scope.display()));
+    std::fs::rename(&fixture.scope, &original).unwrap();
+    symlink(&original, &fixture.scope).unwrap();
+    status(&fixture.operation("kill"), 2);
+    assert_eq!(read(original.join("cgroup.kill")), "");
+}
+
+#[test]
+fn concurrent_scopes_keep_distinct_cleanup_authority() {
+    let fixture = ScopeFixture::new();
+    let (other_scope, _other_snap, other_fields, other_record) = fixture.make_scope("2");
+    let script = format!(
+        "{}\nrch_scope_root() {{ printf '%s\\n' \"$RCH_SCOPE_TEST_ROOT/cgroups\"; }}\n\
+         rch_read_record \"$1\" 42 || exit $?\nrch_scope_operation kill",
+        rch_common::REMOTE_PROCESS_IDENTITY_SCRIPT
+    );
+    let worker = rch_common::testing::worker_binary();
+    let mut children = Vec::new();
+    for rec in [&fixture.record, &other_record] {
+        let child = Command::new(&worker)
+            .args([
+                "setsid",
+                "--",
+                "/bin/sh",
+                "-c",
+                &script,
+                "scope-test",
+                rec.to_str().unwrap(),
+            ])
+            .env("RCH_WKR_BIN", &worker)
+            .env("RCH_TIMING_SCALE", "1")
+            .envs(&fixture.env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        children.push(child);
+    }
+    for child in children {
+        let output = child.wait_with_output().unwrap();
+        status(&output, 0);
+    }
+    assert_eq!(fixture.kill(), "1\n");
+    assert_eq!(read(other_scope.join("cgroup.kill")), "1\n");
+    let original = read(&fixture.record);
+    let swapped = original.replace(fixture.fields.last().unwrap(), other_fields.last().unwrap());
+    write(&fixture.record, swapped);
+    status(&fixture.operation("kill"), 42);
 }
 
 #[test]

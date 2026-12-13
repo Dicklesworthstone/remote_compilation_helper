@@ -39,15 +39,7 @@ const PY_FILES_DEBT: usize = 67;
 const EXTENSIONLESS_PY_DEBT: &[&str] = &[];
 
 /// Sources that still run Python. Shrink only; never add or raise an entry.
-const PORT_DEBT: &[(&str, usize)] = &[
-    ("rch-common/tests/control_deadlines.rs", 2),
-    ("rch-common/tests/remote_launch_once.rs", 1),
-    ("rch-common/tests/remote_scope_recovery.rs", 2),
-    ("rch-common/tests/remote_scoped_backpressure.rs", 1),
-    ("rch-common/tests/remote_scoped_launch.rs", 2),
-    ("rch-common/tests/remote_scoped_stdin.rs", 1),
-    ("rch-wkr/tests/prepare_transactions.rs", 2),
-];
+const PORT_DEBT: &[(&str, usize)] = &[];
 
 const THIS_FILE: &str = "rch-common/tests/no_python_guard.rs";
 
