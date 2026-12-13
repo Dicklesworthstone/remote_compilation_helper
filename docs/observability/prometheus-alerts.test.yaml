@@ -1,0 +1,164 @@
+# Run with promtool test rules docs/observability/prometheus-alerts.test.yaml
+rule_files: [prometheus-alerts.yaml]
+evaluation_interval: 30s
+tests:
+  - name: Separate jobs sharing an instance and preserve zeroes through recovery
+    interval: 30s
+    input_series:
+      - series: 'rch_worker_state{job="east",instance="a",worker="one"}'
+        values: '0x10 1x10'
+      - series: 'rch_worker_state{job="east",instance="a",worker="two"}'
+        values: '5x21'
+      - series: 'rch_worker_state{job="west",instance="a",worker="one"}'
+        values: '2x20 1'
+      - series: 'rch_worker_state{job="west",instance="b",worker="one"}'
+        values: '1x21'
+      - series: 'rch_worker_state{job="east",instance="maintenance",worker="one"}'
+        values: '3x5 4x5 5x9'
+      - series: 'rch_worker_last_seen_timestamp{job="east",instance="maintenance",worker="one"}'
+        values: '0x21'
+      - series: 'rch_circuit_state{job="east",instance="maintenance",worker="one"}'
+        values: '2x21'
+      # The old alert silently loses the lone unreachable worker.
+      - series: 'rch_worker_status{job="east",instance="a",worker="one",status="current"}'
+        values: '0x10 1x10'
+    promql_expr_test:
+      - expr: sum(rch_worker_status{status="current"} == 1) == 0
+        eval_time: 2m
+        exp_samples: []
+      # Grafana Reachable Workers, including the zeroes.
+      - expr: sum by (job, instance) ((rch_worker_state == bool 1) + (rch_worker_state == bool 2))
+        eval_time: 2m
+        exp_samples:
+          - {labels: '{job="east",instance="a"}', value: 0}
+          - {labels: '{job="east",instance="maintenance"}', value: 0}
+          - {labels: '{job="west",instance="a"}', value: 1}
+          - {labels: '{job="west",instance="b"}', value: 1}
+    alert_rule_test:
+      - {alertname: RchAllWorkersDown, eval_time: 1m30s, exp_alerts: []}
+      - alertname: RchAllWorkersDown
+        eval_time: 2m
+        exp_alerts:
+          - exp_labels: {job: east, instance: a, severity: critical}
+            exp_annotations:
+              summary: "No reachable RCH workers on east/a"
+              description: "Every in-service worker is unreachable or bypassed. Strict remote commands can queue or refuse."
+              runbook_url: "https://github.com/Dicklesworthstone/remote_compilation_helper/blob/main/docs/runbooks/reliability-operations.md#all-workers-down-fail-open"
+      - {alertname: RchWorkerDown, eval_time: 4m30s, exp_alerts: []}
+      - alertname: RchWorkerDown
+        eval_time: 5m
+        exp_alerts:
+          - exp_labels: {job: east, instance: a, worker: one, severity: warning}
+            exp_annotations:
+              summary: "RCH worker one offline on east/a"
+              description: "The dispatcher reports this worker unreachable or bypassed for at least 5 minutes."
+      - {alertname: RchAllWorkersDown, eval_time: 5m30s, exp_alerts: []}
+      - {alertname: RchWorkerDown, eval_time: 5m30s, exp_alerts: []}
+      - {alertname: RchWorkerDegraded, eval_time: 9m30s, exp_alerts: []}
+      - alertname: RchWorkerDegraded
+        eval_time: 10m
+        exp_alerts:
+          - exp_labels: {job: west, instance: a, worker: one, severity: info}
+            exp_annotations:
+              summary: "RCH worker one degraded on west/a"
+              description: "Check probes and free slots. A degraded worker may still accept builds."
+      - {alertname: RchWorkerDegraded, eval_time: 10m30s, exp_alerts: []}
+      - {alertname: RchWorkerStale, eval_time: 10m30s, exp_alerts: []}
+      - {alertname: RchCircuitBreakerOpen, eval_time: 10m30s, exp_alerts: []}
+
+  - name: Failed scrape, missing service metric and vanished discovery target
+    interval: 30s
+    input_series:
+      - series: 'up{job="east",instance="a",rch_dispatcher="true"}'
+        values: '0x2 1x2'
+      - series: 'rch_daemon_uptime_seconds{job="east",instance="a"}'
+        values: '_ _ _ 5+30x2'
+      - series: 'up{job="east",instance="b",rch_dispatcher="true"}'
+        values: '1x5'
+      - series: 'rch_daemon_uptime_seconds{job="east",instance="b"}'
+        values: '_ _ _ 1+30x2'
+      - series: 'up{job="west",instance="a"}'
+        values: '1x5'
+      - series: 'rch_daemon_uptime_seconds{job="west",instance="a"}'
+        values: '30+30x5'
+      - series: 'up{job="west",instance="b"}'
+        values: '1 stale _ _ 1x1'
+      - series: 'rch_daemon_uptime_seconds{job="west",instance="b"}'
+        values: '30 stale _ _ 140 170'
+      - series: 'up{job="unrelated",instance="a"}'
+        values: '0x5'
+    promql_expr_test:
+      - expr: absent(rch_daemon_uptime_seconds) == 1
+        eval_time: 1m
+        exp_samples: []
+    alert_rule_test:
+      - {alertname: RchDaemonDown, eval_time: 30s, exp_alerts: []}
+      - alertname: RchDaemonDown
+        eval_time: 1m
+        exp_alerts:
+          - exp_labels: {job: east, instance: a, severity: critical}
+            exp_annotations:
+              summary: "RCH scrape failed on east/a"
+              description: "Check the target, scrape path and rchd process. Prometheus could not scrape this dispatcher."
+      - {alertname: RchDaemonMetricsMissing, eval_time: 30s, exp_alerts: []}
+      - alertname: RchDaemonMetricsMissing
+        eval_time: 1m
+        exp_alerts:
+          - exp_labels: {job: east, instance: b, severity: critical}
+            exp_annotations:
+              summary: "RCH uptime missing on east/b"
+              description: "The scrape succeeded. Check the endpoint identity and metric relabeling."
+      - {alertname: RchDispatcherMissing, eval_time: 1m, exp_alerts: []}
+      - alertname: RchDispatcherMissing
+        eval_time: 1m30s
+        exp_alerts:
+          - exp_labels: {job: west, instance: b, severity: warning}
+            exp_annotations:
+              summary: "RCH target disappeared on west/b"
+              description: "Check service discovery and intended removals. The target has no current up series."
+      - {alertname: RchDaemonDown, eval_time: 2m, exp_alerts: []}
+      - {alertname: RchDaemonMetricsMissing, eval_time: 2m, exp_alerts: []}
+      - {alertname: RchDispatcherMissing, eval_time: 2m, exp_alerts: []}
+
+  - name: A disabled peer cannot hide saturation or page for stale probes
+    interval: 30s
+    input_series:
+      - {series: 'rch_worker_state{job="east",instance="hot",worker="busy"}', values: '1x121'}
+      - {series: 'rch_worker_slots_total{job="east",instance="hot",worker="busy"}', values: '4x121'}
+      - {series: 'rch_worker_slots_available{job="east",instance="hot",worker="busy"}', values: '0x30 2x90'}
+      - {series: 'rch_worker_last_seen_timestamp{job="east",instance="hot",worker="busy"}', values: '0x21 660+30x99'}
+      - {series: 'rch_worker_state{job="east",instance="hot",worker="spare"}', values: '5x121'}
+      - {series: 'rch_worker_slots_total{job="east",instance="hot",worker="spare"}', values: '64x121'}
+      - {series: 'rch_worker_slots_available{job="east",instance="hot",worker="spare"}', values: '64x121'}
+      - {series: 'rch_worker_last_seen_timestamp{job="east",instance="hot",worker="spare"}', values: '0x121'}
+      - {series: 'rch_worker_state{job="west",instance="hot",worker="busy"}', values: '1x121'}
+      - {series: 'rch_worker_slots_total{job="west",instance="hot",worker="busy"}', values: '4x121'}
+      - {series: 'rch_worker_slots_available{job="west",instance="hot",worker="busy"}', values: '4x120 2'}
+    alert_rule_test:
+      - {alertname: RchWorkerStale, eval_time: 10m, exp_alerts: []}
+      - alertname: RchWorkerStale
+        eval_time: 10m30s
+        exp_alerts:
+          - exp_labels: {job: east, instance: hot, worker: busy, severity: warning}
+            exp_annotations:
+              summary: "RCH worker busy health check stale"
+              description: "Worker busy hasn't reported healthy in over 5 minutes."
+      - {alertname: RchWorkerStale, eval_time: 11m, exp_alerts: []}
+      - {alertname: RchHighSlotUtilization, eval_time: 14m30s, exp_alerts: []}
+      - alertname: RchHighSlotUtilization
+        eval_time: 15m
+        exp_alerts:
+          - exp_labels: {job: east, instance: hot, severity: warning}
+            exp_annotations:
+              summary: "High RCH slot utilization (100%)"
+              description: "Over 90% of build slots are in use. Consider adding workers to maintain capacity headroom."
+      - {alertname: RchHighSlotUtilization, eval_time: 15m30s, exp_alerts: []}
+      - {alertname: RchLowSlotUtilization, eval_time: 59m30s, exp_alerts: []}
+      - alertname: RchLowSlotUtilization
+        eval_time: 1h
+        exp_alerts:
+          - exp_labels: {job: west, instance: hot, severity: info}
+            exp_annotations:
+              summary: "Low RCH slot utilization (0%)"
+              description: "Slot utilization is below 10%. You may be able to reduce worker count to save costs."
+      - {alertname: RchLowSlotUtilization, eval_time: 60m30s, exp_alerts: []}

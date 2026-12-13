@@ -977,10 +977,17 @@ when in doubt.
 
 ### All Workers Down (Fail-Open)
 
-**Symptoms:** Posture `local-only`, all builds running locally
+`RchAllWorkersDown` means every in-service worker for the alert's `job`
+and `instance` has been unreachable or bypassed for two minutes. Connect to
+that dispatcher. A second dispatcher can have a working route to the same
+workers. Draining, drained and disabled workers stay outside this check.
 
-**Reason:** No healthy workers available — often a cloud/VMI fleet incident or a
-self-induced swarm-load collapse (see the dedicated sections below)
+Start with the scrape if the worker data is missing. For `RchDaemonDown`
+inspect the target's scrape error and the daemon process. For
+`RchDaemonMetricsMissing` check which service answered and whether metric
+relabeling dropped uptime. For `RchDispatcherMissing` check discovery,
+target labels and planned removals. See the [alert conditions and time
+windows](../guides/monitoring.md#prometheus-alertmanager-rules).
 
 **Diagnosis:**
 ```bash
@@ -988,10 +995,10 @@ rch status --fleet
 rch doctor
 ```
 
-**Remediation:** fail-open is working as designed — builds are not blocked. Fix
-the systemic cause (network, DNS, SSH keys, cloud outage), then workers
-auto-rejoin. Do **not** `rch workers disable` or delete absent workers to "clean
-up"; they are part of desired state and rejoin on recovery.
+Local fallback depends on policy. Strict remote commands can queue or
+refuse. Check network, DNS, SSH keys, provider health and simultaneous
+worker load. Restore connectivity and confirm that the dispatcher admits
+work again. Keep absent workers in the desired fleet for recovery.
 
 ### Schema/Contract Mismatch
 

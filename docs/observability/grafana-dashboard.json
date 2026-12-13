@@ -49,11 +49,7 @@
           "thresholds": {
             "mode": "absolute",
             "steps": [{ "color": "red", "value": null }, { "color": "green", "value": 1 }]
-          },
-          "mappings": [
-            { "options": { "0": { "text": "DOWN" } }, "type": "value" },
-            { "options": { "1": { "text": "UP" } }, "type": "value" }
-          ]
+          }
         }
       },
       "gridPos": { "h": 4, "w": 4, "x": 0, "y": 1 },
@@ -68,11 +64,13 @@
       },
       "targets": [
         {
-          "expr": "sum(rch_worker_status{status=\"current\"} == 1)",
-          "legendFormat": "Healthy Workers"
+          "expr": "sum by (job, instance) ((rch_worker_state == bool 1) + (rch_worker_state == bool 2))",
+          "instant": true,
+          "legendFormat": "{{job}} / {{instance}}"
         }
       ],
-      "title": "Healthy Workers",
+      "title": "Reachable Workers",
+      "description": "Healthy plus degraded per dispatcher. Zero includes pools entirely in maintenance. Check Worker Status for the individual states.",
       "type": "stat"
     },
     {
@@ -157,8 +155,9 @@
       },
       "targets": [
         {
-          "expr": "1 - (sum(rch_worker_slots_available) / sum(rch_worker_slots_total))",
-          "legendFormat": "Utilization"
+          "expr": "1 - (sum by (job, instance) (rch_worker_slots_available and on (job, instance, worker) (rch_worker_state <= 2)) / sum by (job, instance) (rch_worker_slots_total and on (job, instance, worker) (rch_worker_state <= 2)))",
+          "instant": true,
+          "legendFormat": "{{job}} / {{instance}}"
         }
       ],
       "title": "Slot Utilization",
@@ -220,7 +219,8 @@
       "targets": [
         {
           "expr": "rch_daemon_uptime_seconds",
-          "legendFormat": "Uptime"
+          "instant": true,
+          "legendFormat": "{{job}} / {{instance}}"
         }
       ],
       "title": "Daemon Uptime",
@@ -356,12 +356,12 @@
       },
       "targets": [
         {
-          "expr": "rch_worker_slots_total",
-          "legendFormat": "{{worker}} total"
+          "expr": "rch_worker_slots_total and on (job, instance, worker) (rch_worker_state <= 2)",
+          "legendFormat": "{{job}} / {{instance}} / {{worker}} total"
         },
         {
-          "expr": "rch_worker_slots_available",
-          "legendFormat": "{{worker}} available"
+          "expr": "rch_worker_slots_available and on (job, instance, worker) (rch_worker_state <= 2)",
+          "legendFormat": "{{job}} / {{instance}} / {{worker}} available"
         }
       ],
       "title": "Worker Slots",
@@ -393,8 +393,8 @@
       },
       "targets": [
         {
-          "expr": "histogram_quantile(0.95, sum(rate(rch_worker_latency_ms_bucket[5m])) by (worker, le))",
-          "legendFormat": "{{worker}} P95"
+          "expr": "histogram_quantile(0.95, sum(rate(rch_worker_latency_ms_bucket[5m])) by (job, instance, worker, le))",
+          "legendFormat": "{{job}} / {{instance}} / {{worker}} P95"
         }
       ],
       "title": "Worker Health Check Latency",
@@ -410,9 +410,14 @@
             "steps": [{ "color": "red", "value": null }, { "color": "green", "value": 1 }]
           },
           "mappings": [
-            { "options": { "0": { "color": "red", "text": "DOWN" } }, "type": "value" },
-            { "options": { "1": { "color": "green", "text": "UP" } }, "type": "value" },
-            { "options": { "2": { "color": "yellow", "text": "DRAINING" } }, "type": "value" }
+            { "options": {
+              "0": { "color": "red", "text": "UNREACHABLE / BYPASSED" },
+              "1": { "color": "green", "text": "HEALTHY" },
+              "2": { "color": "yellow", "text": "DEGRADED" },
+              "3": { "color": "blue", "text": "DRAINING" },
+              "4": { "color": "blue", "text": "DRAINED" },
+              "5": { "color": "gray", "text": "DISABLED" }
+            }, "type": "value" }
           ]
         }
       },
@@ -422,16 +427,18 @@
         "colorMode": "background",
         "orientation": "auto",
         "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
-        "showUnfilled": true
+        "graphMode": "none",
+        "textMode": "value_and_name"
       },
       "targets": [
         {
-          "expr": "rch_worker_status{status=\"current\"}",
-          "legendFormat": "{{worker}}"
+          "expr": "rch_worker_state",
+          "instant": true,
+          "legendFormat": "{{job}} / {{instance}} / {{worker}}"
         }
       ],
       "title": "Worker Status",
-      "type": "bargauge"
+      "type": "stat"
     },
     {
       "collapsed": false,
@@ -603,8 +610,9 @@
       },
       "targets": [
         {
-          "expr": "rch_circuit_state",
-          "legendFormat": "{{worker}}"
+          "expr": "rch_circuit_state and on (job, instance, worker) (rch_worker_state <= 2)",
+          "instant": true,
+          "legendFormat": "{{job}} / {{instance}} / {{worker}}"
         }
       ],
       "title": "Circuit Breaker State",
@@ -638,11 +646,11 @@
       "targets": [
         {
           "expr": "increase(rch_circuit_trips_total[1h])",
-          "legendFormat": "{{worker}} trips"
+          "legendFormat": "{{job}} / {{instance}} / {{worker}} trips"
         },
         {
           "expr": "increase(rch_circuit_recoveries_total[1h])",
-          "legendFormat": "{{worker}} recoveries"
+          "legendFormat": "{{job}} / {{instance}} / {{worker}} recoveries"
         }
       ],
       "title": "Circuit Breaker Events (per hour)",

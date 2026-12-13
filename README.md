@@ -2226,6 +2226,30 @@ RCH exposes observability through daemon APIs and metrics:
 - the **fleet dashboard** under `dashboard/` (encrypted static console + an
   agent endpoint `GET /api/fleet?view=problems|diagnose|help`); `rch web` opens it
 
+#### Reading fleet health across dispatchers
+
+Two dispatchers can see the same worker differently. For example, an SSH
+route can fail on a laptop while a build server still reaches the worker.
+The [Prometheus rules](docs/observability/prometheus-alerts.yaml) group
+worker health by `job` and `instance` so the build server cannot mask
+the laptop's outage. Each scrape reads `rch_worker_state` from the current
+pool, including workers that have stopped receiving probes.
+
+The [Grafana dashboard](docs/observability/grafana-dashboard.json) counts
+healthy and degraded workers as reachable. Draining, drained and disabled
+workers appear separately in Worker Status. If all workers are drained,
+the reachable count is zero and the outage alert stays quiet. If one
+worker remains in service and becomes unreachable, the same count is zero
+but the dispatcher raises an alert after two minutes. A reachable worker
+can still lack a free slot or the toolchain for a particular build.
+
+Set `rch_dispatcher="true"` on each Prometheus scrape target to catch a
+failed first scrape. The [monitoring guide](docs/guides/monitoring.md#prometheus-alertmanager-rules)
+explains how to distinguish a failed scrape, missing daemon metrics and a
+target that disappeared from discovery.
+
+#### Exporting request metrics
+
 Enable OTLP metrics in the daemon's environment with `RCH_OTEL_ENABLED=1`
 and `RCH_OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317` (OTLP/gRPC).
 The endpoint falls back to `OTEL_EXPORTER_OTLP_ENDPOINT`. `OTEL_SERVICE_NAME`

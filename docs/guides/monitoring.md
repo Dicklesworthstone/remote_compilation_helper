@@ -251,6 +251,7 @@ Metrics most useful for dashboards and alerts:
 | `rch_transfer_bytes_total` | `direction` (`upload`, `download`) | Bytes each completed remote run moved on the wire, as the hook reports them in the release: the source upload, and the artifacts and declared result directories it downloaded |
 | `rch_transfer_files_total` | `direction` (`upload`, `download`) | Files those transfers moved, reported the same way |
 | `rch_worker_status` | `worker`, `status` (always `current`) | 1 healthy, 2 degraded or draining, 0 otherwise |
+| `rch_worker_state` | `worker` | Current pool at scrape time. 0 unreachable or bypassed, 1 healthy, 2 degraded, 3 draining, 4 drained, 5 disabled |
 | `rch_worker_slots_total`, `rch_worker_slots_available` | `worker` | Slots per worker |
 | `rch_worker_latency_ms` | `worker` | Health-check latency histogram |
 | `rch_worker_last_seen_timestamp` | `worker` | Unix time of the last good health check |
@@ -492,7 +493,7 @@ Import the provided Grafana dashboard from `docs/observability/grafana-dashboard
 ```
 
 Key panels included:
-1. **Overview** - Healthy workers, active builds, queue depth, slot utilization
+1. **Overview** - Reachable workers and slot utilization per dispatcher, active builds, queue depth
 2. **Build Metrics** - Throughput by result and of selections that found no worker, duration percentiles
 3. **Worker Metrics** - Slots per worker, health check latency, status
 4. **Decision Latency (SLA Critical)** - P95/P99 for worker selection (<10ms) and compilation (<5ms)
@@ -508,6 +509,59 @@ has no latency for non-compilation commands, which the hook decides alone
 ([Prometheus Integration](#prometheus-integration)).
 
 ### Prometheus AlertManager Rules
+
+Give each dispatcher a distinct `(job, instance)` pair. Label each RCH
+target at scrape time so even a failed first scrape identifies the
+dispatcher. For a Prometheus process on the same host as one daemon, use
+the following entry under `scrape_configs`.
+
+```yaml
+- job_name: rch
+  static_configs:
+    - targets: ["127.0.0.1:9100"]
+      labels:
+        rch_dispatcher: "true"
+```
+
+Check that each daemon exports `rch_worker_state` for its configured
+workers before enabling the worker rules. The last-probe gauge
+`rch_worker_status` combines several states and cannot identify deliberate
+maintenance. The scrape reads pool membership even when probes skip a
+disabled worker. Removed workers disappear on the next scrape. An empty
+pool produces no worker series.
+
+The **Reachable Workers** panel sums one or zero per worker using PromQL
+`bool` comparisons. An in-service worker contributes one when healthy or
+degraded. A bypassed or unreachable worker contributes zero. Draining,
+drained and disabled workers contribute zero and stay outside the outage
+and slot calculations. The alert takes the maximum state over the remaining
+workers. A maximum of zero means every one of them is unreachable. With no
+workers in service there is no maximum and no outage page. Check the
+individual states in **Worker Status** to distinguish those cases.
+
+| Alert | Condition for one dispatcher | Hold |
+|---|---|---|
+| `RchAllWorkersDown` | At least one in-service worker and none reachable | 2m |
+| `RchWorkerDown` | One worker unreachable or bypassed | 5m |
+| `RchWorkerDegraded` | One worker degraded | 10m |
+| `RchDaemonDown` | Prometheus reports `up = 0` | 1m |
+| `RchDaemonMetricsMissing` | Scrape succeeds but lacks `rch_daemon_uptime_seconds` | 1m |
+| `RchDispatcherMissing` | Expected target has no current `up` series | 1m |
+
+`rch:dispatcher_expected` remembers a labeled target or observed RCH uptime
+for one hour. Disappearance timing starts once Prometheus considers the
+series stale. A planned retirement can trigger the discovery warning during
+that hour. Silence the retiring pair if appropriate. After an hour with no
+observations the pair ages out. Permanent inventory monitoring requires
+an external list of expected targets.
+
+Check the rule syntax and evaluate outage, maintenance and recovery
+examples with Prometheus's rule tester from the repository root.
+
+```bash
+promtool check rules docs/observability/prometheus-alerts.yaml
+promtool test rules docs/observability/prometheus-alerts.test.yaml
+```
 
 Deploy the alert rules from `docs/observability/prometheus-alerts.yaml`:
 

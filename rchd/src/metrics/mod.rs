@@ -30,6 +30,7 @@ use prometheus::{
 };
 use rch_common::{
     CircuitEventCounts, CommandTimingBreakdown, ReleaseTransferCounts, SelectionReason,
+    WorkerStatus,
 };
 use std::time::{Duration, Instant};
 
@@ -41,11 +42,17 @@ lazy_static! {
     // Worker Metrics
     // =========================================================================
 
-    /// Worker status gauge (0=down, 1=up, 2=draining).
+    /// Legacy probe gauge. Keep its values stable for deployed dashboards.
     pub static ref WORKER_STATUS: GaugeVec = GaugeVec::new(
-        Opts::new("rch_worker_status", "Worker status (0=down, 1=up, 2=draining)"),
+        Opts::new("rch_worker_status", "Last probe status (0=down or inactive, 1=healthy, 2=degraded or draining)"),
         &["worker", "status"]
     ).expect("Failed to create WORKER_STATUS metric");
+
+    /// Current pool membership and lifecycle, including workers that skip probes.
+    static ref WORKER_STATE: GaugeVec = GaugeVec::new(
+        Opts::new("rch_worker_state", "Worker state (0=unreachable or bypassed, 1=healthy, 2=degraded, 3=draining, 4=drained, 5=disabled)"),
+        &["worker"]
+    ).expect("Failed to create WORKER_STATE metric");
 
     /// Total build slots per worker.
     pub static ref WORKER_SLOTS_TOTAL: GaugeVec = GaugeVec::new(
@@ -311,6 +318,7 @@ static SCRAPE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 fn daemon_collectors() -> Vec<Box<dyn prometheus::core::Collector>> {
     vec![
         // Worker metrics
+        Box::new(WORKER_STATE.clone()),
         Box::new(WORKER_STATUS.clone()),
         Box::new(WORKER_SLOTS_TOTAL.clone()),
         Box::new(WORKER_SLOTS_AVAILABLE.clone()),
@@ -387,8 +395,22 @@ pub fn encode_metrics() -> Result<String> {
 pub async fn encode_scrape(pool: &WorkerPool, started_at: Instant) -> Result<String> {
     let _scrape = SCRAPE.lock().await;
     set_daemon_uptime(started_at.elapsed());
+    // Rebuild under the scrape lock. Administrative transitions can happen
+    // without a health check, and removed peers must leave the denominator.
+    WORKER_STATE.reset();
     for worker in pool.all_workers().await {
         let worker_id = worker.config.read().await.id.clone();
+        let state = match worker.status().await {
+            WorkerStatus::Unreachable => 0.0,
+            WorkerStatus::Healthy => 1.0,
+            WorkerStatus::Degraded => 2.0,
+            WorkerStatus::Draining => 3.0,
+            WorkerStatus::Drained => 4.0,
+            WorkerStatus::Disabled => 5.0,
+        };
+        WORKER_STATE
+            .with_label_values(&[worker_id.as_str()])
+            .set(state);
         let events = worker.take_circuit_event_counts().await;
         record_circuit_events(worker_id.as_str(), events);
     }
@@ -836,6 +858,47 @@ mod tests {
         info!("TEST PASS: test_encode_format");
     }
 
+    #[tokio::test]
+    async fn scrape_tracks_lifecycle_without_probes_and_forgets_retired_workers() {
+        use rch_common::{WorkerConfig, WorkerId};
+
+        let _ = register_metrics();
+        let pool = WorkerPool::new();
+        let id = WorkerId::new("scrape-lifecycle");
+        pool.add_worker(WorkerConfig {
+            id: id.clone(),
+            host: "localhost".to_owned(),
+            user: "worker".to_owned(),
+            identity_file: "~/.ssh/id_rsa".to_owned(),
+            total_slots: 4,
+            priority: 100,
+            tags: vec![],
+            tools: vec![],
+            remote_base: None,
+        })
+        .await;
+        let worker = pool.get(&id).await.unwrap();
+        let start = Instant::now();
+        let series = r#"rch_worker_state{worker="scrape-lifecycle"}"#;
+        for (status, expected) in [
+            (WorkerStatus::Healthy, 1),
+            (WorkerStatus::Degraded, 2),
+            (WorkerStatus::Draining, 3),
+            (WorkerStatus::Drained, 4),
+            (WorkerStatus::Disabled, 5),
+            (WorkerStatus::Unreachable, 0),
+            (WorkerStatus::Healthy, 1),
+        ] {
+            worker.set_status(status).await;
+            let text = encode_scrape(&pool, start).await.unwrap();
+            let mut rows = text.lines().filter(|line| line.starts_with(series));
+            assert_eq!(rows.next().unwrap(), format!("{series} {expected}"));
+            assert_eq!(rows.next(), None);
+        }
+        assert!(pool.remove_worker(&id).await);
+        assert!(!encode_scrape(&pool, start).await.unwrap().contains(series));
+    }
+
     #[test]
     fn test_worker_metric_helpers() {
         let _guard = test_guard!();
@@ -1157,6 +1220,7 @@ mod tests {
     // Maps each daemon-registered family to the production emitter symbols
     // verified in non-test `rchd/src/` code outside `metrics/mod.rs`.
     const DAEMON_FAMILY_EMITTERS: &[(&str, &[&str])] = &[
+        ("rch_worker_state", &["encode_scrape("]),
         ("rch_worker_status", &["set_worker_status("]),
         ("rch_worker_slots_total", &["set_worker_slots_total("]),
         (

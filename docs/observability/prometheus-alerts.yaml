@@ -16,31 +16,31 @@ groups:
   - name: rch-worker-health
     interval: 30s
     rules:
-      # CRITICAL: All workers offline means compilation offloading is completely unavailable
+      # Only states 0/1/2 belong to the in-service pool. Keep zeroes in
+      # the maximum. A pool entirely in maintenance has no denominator.
       - alert: RchAllWorkersDown
-        expr: sum(rch_worker_status{status="current"} == 1) == 0
+        expr: max by (job, instance) (rch_worker_state <= 2) == 0
         for: 2m
         labels:
           severity: critical
         annotations:
-          summary: "All RCH workers are offline"
-          description: "No healthy workers available for remote compilation. All builds will fall back to local execution."
-          runbook_url: "https://docs.rch.dev/runbooks/all-workers-down"
+          summary: "No reachable RCH workers on {{ $labels.job }}/{{ $labels.instance }}"
+          description: "Every in-service worker is unreachable or bypassed. Strict remote commands can queue or refuse."
+          runbook_url: "https://github.com/Dicklesworthstone/remote_compilation_helper/blob/main/docs/runbooks/reliability-operations.md#all-workers-down-fail-open"
 
       # WARNING: Individual worker offline
       - alert: RchWorkerDown
-        expr: rch_worker_status{status="current"} == 0
+        expr: rch_worker_state == 0
         for: 5m
         labels:
           severity: warning
         annotations:
-          summary: "RCH worker {{ $labels.worker }} is offline"
-          description: "Worker {{ $labels.worker }} has been unreachable for more than 5 minutes."
-          runbook_url: "https://docs.rch.dev/runbooks/worker-recovery"
+          summary: "RCH worker {{ $labels.worker }} offline on {{ $labels.job }}/{{ $labels.instance }}"
+          description: "The dispatcher reports this worker unreachable or bypassed for at least 5 minutes."
 
       # WARNING: Worker not seen recently (stale health check)
       - alert: RchWorkerStale
-        expr: time() - rch_worker_last_seen_timestamp > 300
+        expr: (time() - rch_worker_last_seen_timestamp > 300) and on (job, instance, worker) (rch_worker_state <= 2)
         for: 5m
         labels:
           severity: warning
@@ -50,20 +50,20 @@ groups:
 
       # INFO: Worker degraded but still functional
       - alert: RchWorkerDegraded
-        expr: rch_worker_status{status="current"} == 2
+        expr: rch_worker_state == 2
         for: 10m
         labels:
           severity: info
         annotations:
-          summary: "RCH worker {{ $labels.worker }} is degraded"
-          description: "Worker {{ $labels.worker }} is experiencing issues but still accepting builds."
+          summary: "RCH worker {{ $labels.worker }} degraded on {{ $labels.job }}/{{ $labels.instance }}"
+          description: "Check probes and free slots. A degraded worker may still accept builds."
 
   - name: rch-circuit-breaker
     interval: 30s
     rules:
       # WARNING: Circuit breaker open means worker is being avoided
       - alert: RchCircuitBreakerOpen
-        expr: rch_circuit_state == 2
+        expr: (rch_circuit_state == 2) and on (job, instance, worker) (rch_worker_state <= 2)
         for: 5m
         labels:
           severity: warning
@@ -74,7 +74,7 @@ groups:
 
       # WARNING: High circuit trip rate indicates systemic issues
       - alert: RchHighCircuitTripRate
-        expr: sum(increase(rch_circuit_trips_total[1h])) > 10
+        expr: sum by (job, instance) (increase(rch_circuit_trips_total[1h]) and on (job, instance, worker) (rch_worker_state <= 2)) > 10
         for: 5m
         labels:
           severity: warning
@@ -198,16 +198,44 @@ groups:
   - name: rch-daemon
     interval: 30s
     rules:
-      # CRITICAL: Daemon process down (detected by absent metric)
+      # Label RCH scrape targets rch_dispatcher="true" for coverage from
+      # their first scrape. Retain recently observed identities for an hour
+      # so a target removed from discovery can still raise a distinct alert.
+      - record: rch:dispatcher_expected
+        expr: |
+          group by (job, instance) (
+            max_over_time(up{rch_dispatcher="true"}[1h])
+            or max_over_time(rch_daemon_uptime_seconds[1h])
+          )
+
       - alert: RchDaemonDown
-        expr: absent(rch_daemon_uptime_seconds) == 1
+        expr: rch:dispatcher_expected and on (job, instance) (up == 0)
         for: 1m
         labels:
           severity: critical
         annotations:
-          summary: "RCH daemon is not running"
-          description: "The rchd daemon is not exposing metrics. It may have crashed or failed to start."
-          runbook_url: "https://docs.rch.dev/runbooks/daemon-recovery"
+          summary: "RCH scrape failed on {{ $labels.job }}/{{ $labels.instance }}"
+          description: "Check the target, scrape path and rchd process. Prometheus could not scrape this dispatcher."
+
+      - alert: RchDaemonMetricsMissing
+        expr: |
+          (rch:dispatcher_expected and on (job, instance) (up == 1))
+          unless on (job, instance) rch_daemon_uptime_seconds
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "RCH uptime missing on {{ $labels.job }}/{{ $labels.instance }}"
+          description: "The scrape succeeded. Check the endpoint identity and metric relabeling."
+
+      - alert: RchDispatcherMissing
+        expr: rch:dispatcher_expected unless on (job, instance) up
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "RCH target disappeared on {{ $labels.job }}/{{ $labels.instance }}"
+          description: "Check service discovery and intended removals. The target has no current up series."
 
       # WARNING: High connection count may indicate client issues
       - alert: RchHighConnectionCount
@@ -225,7 +253,10 @@ groups:
       # WARNING: High slot utilization means builds may queue
       - alert: RchHighSlotUtilization
         expr: |
-          1 - (sum(rch_worker_slots_available) / sum(rch_worker_slots_total)) > 0.9
+          1 - (
+            sum by (job, instance) (rch_worker_slots_available and on (job, instance, worker) (rch_worker_state <= 2))
+            / sum by (job, instance) (rch_worker_slots_total and on (job, instance, worker) (rch_worker_state <= 2))
+          ) > 0.9
         for: 15m
         labels:
           severity: warning
@@ -236,7 +267,10 @@ groups:
       # INFO: Very low utilization may indicate over-provisioning
       - alert: RchLowSlotUtilization
         expr: |
-          1 - (sum(rch_worker_slots_available) / sum(rch_worker_slots_total)) < 0.1
+          1 - (
+            sum by (job, instance) (rch_worker_slots_available and on (job, instance, worker) (rch_worker_state <= 2))
+            / sum by (job, instance) (rch_worker_slots_total and on (job, instance, worker) (rch_worker_state <= 2))
+          ) < 0.1
         for: 1h
         labels:
           severity: info
