@@ -8,6 +8,9 @@
 //! `RABS_CANONICAL_TEST_DAEMON` explicitly selects an already built daemon;
 //! otherwise Cargo's companion is used. The invoking runner must bind selected
 //! tools to their source and hashes; the harness profile is reported separately.
+//! Frontend cache tests also need sibling `rabs-cargo` and `cargo-rabs` binaries,
+//! or explicit `RABS_CANONICAL_TEST_CARGO` and
+//! `RABS_CANONICAL_TEST_CARGO_SUBCOMMAND` paths from the same revision.
 #![cfg(target_os = "linux")]
 
 use rabs_asupersync::process_groups::ManagedProcessGroup;
@@ -522,16 +525,27 @@ fn run_with_stdin(
     environment: &[(String, String)],
     stdin: Stdio,
 ) -> (i32, Vec<Value>, String) {
+    let mut command = Command::new(daemon_binary());
+    command.arg("--canonical-compile-local");
+    run_with_command(root, number, profile, environment, stdin, command)
+}
+
+fn run_with_command(
+    root: &Path,
+    number: u32,
+    profile: &Value,
+    environment: &[(String, String)],
+    stdin: Stdio,
+    mut command: Command,
+) -> (i32, Vec<Value>, String) {
     let path = root.join(format!("profile-{number}.json"));
     fs::write(&path, serde_json::to_vec(profile).unwrap()).unwrap();
-    let mut command = Command::new(daemon_binary());
     command
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("RABS_CONFIG", root.join("config.toml"))
         .env("RABS_SPRT_SAMPLING", "0")
         .envs(environment.iter().map(|(name, value)| (name, value)))
-        .args(["--canonical-compile-local"])
         .arg(path)
         .stdin(stdin)
         .stdout(Stdio::piped())
@@ -13165,6 +13179,49 @@ pub fn configured_lint(project_marker: u32) -> u32 { project_marker }
 #[test]
 #[ignore = "requires real bubblewrap namespaces, native toolchain and RABS_CANONICAL_TEST_WRAPPER"]
 fn canonical_whole_command_bounded_cache_hit_source_edit_miss_and_unclosed_refusal() {
+    assert_whole_command_bounded_cache(run);
+}
+
+/// Exercise the same real Cargo, CAS, invalidation and excluded-action checks
+/// through both documented local frontends. A driver-only test cannot detect a
+/// frontend rejecting or dropping the operator's whole-command cache policy.
+#[test]
+#[ignore = "requires real bubblewrap namespaces, native toolchain, RABS_CANONICAL_TEST_WRAPPER and matching rabs-cargo/cargo-rabs binaries"]
+fn canonical_frontends_deliver_whole_command_cache_hits_and_refuse_unclosed_actions() {
+    let daemon = daemon_binary();
+    for (key, name, subcommand) in [
+        ("RABS_CANONICAL_TEST_CARGO", "rabs-cargo", false),
+        ("RABS_CANONICAL_TEST_CARGO_SUBCOMMAND", "cargo-rabs", true),
+    ] {
+        let frontend = std::env::var_os(key)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| daemon.with_file_name(name));
+        assert!(frontend.is_absolute(), "{key} must be absolute");
+        let metadata = fs::metadata(&frontend)
+            .unwrap_or_else(|error| panic!("build {name} or set {key}: {error}"));
+        assert!(
+            metadata.is_file() && metadata.mode() & 0o111 != 0,
+            "{key} must select an executable {name}"
+        );
+        let environment = vec![(
+            "CARGO_RABS_DAEMON".to_owned(),
+            daemon.to_str().unwrap().to_owned(),
+        )];
+        assert_whole_command_bounded_cache(|root, number, profile| {
+            let mut command = Command::new(&frontend);
+            if subcommand {
+                command.args(["rabs", "--rabs-canonical-local"]);
+            } else {
+                command.arg("--local");
+            }
+            run_with_command(root, number, profile, &environment, Stdio::null(), command)
+        });
+    }
+}
+
+fn assert_whole_command_bounded_cache(
+    run: impl Fn(&Path, u32, &Value) -> (i32, Vec<Value>, String),
+) {
     let (owner, mut profile) = native_fixture();
     let first = owner.path().join("source-a");
     let second = owner.path().join("source-b");

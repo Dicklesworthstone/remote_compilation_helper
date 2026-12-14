@@ -990,6 +990,7 @@ fn validate_profile(
                 "cargo_home_source",
                 "service_socket",
                 "target_cache",
+                "whole_command_cache",
             ],
         ),
         Mode::Remote => (
@@ -1158,6 +1159,50 @@ fn validate_profile(
                             .as_u64()
                             .is_some_and(|value| value > 0 && value <= limit),
                         "target_cache bound is invalid",
+                    )?;
+                }
+            }
+        }
+        // This is local operator policy, not a logical setting a remote client
+        // may submit. Keep the native driver's bounds at the frontend boundary
+        // so invalid intent cannot start Rustup discovery or create retained
+        // operation state. The driver still decides whether the actual graph
+        // and effects are closed enough to publish or serve a command result.
+        if let Some(cache) = profile
+            .get("whole_command_cache")
+            .filter(|value| !value.is_null())
+        {
+            let cache = cache
+                .as_object()
+                .ok_or_else(|| invalid("whole_command_cache must be an object"))?;
+            require(
+                cache.keys().all(|key| {
+                    matches!(
+                        key.as_str(),
+                        "runtime_epoch" | "max_output_bytes" | "max_entries"
+                    )
+                }),
+                "unknown whole_command_cache field",
+            )?;
+            let epoch = string(cache, "runtime_epoch")?;
+            require(
+                !epoch.is_empty()
+                    && epoch.len() <= 256
+                    && epoch.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
+                    }),
+                "whole_command_cache requires a bounded runtime_epoch",
+            )?;
+            for (field, limit) in [
+                ("max_output_bytes", 1024 * 1024 * 1024_u64),
+                ("max_entries", 256),
+            ] {
+                if let Some(value) = cache.get(field) {
+                    require(
+                        value
+                            .as_u64()
+                            .is_some_and(|value| value > 0 && value <= limit),
+                        "whole_command_cache bound is invalid",
                     )?;
                 }
             }

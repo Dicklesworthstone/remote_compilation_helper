@@ -14866,17 +14866,48 @@ async fn registered_preflight_rejection_sends_heartbeat_and_stops_guard() {
     ))
     .await;
     assert!(result.unwrap_err().to_string().contains("require the Unix"));
-    let heartbeat = received_rx.try_recv().expect("heartbeat before rejection");
-    assert_eq!(heartbeat.build_id, 71);
-    assert_eq!(heartbeat.worker_id, worker.id);
-    assert_eq!(heartbeat.hook_pid, Some(std::process::id()));
-    assert_eq!(
-        heartbeat.local_wrapper_id.as_deref(),
-        Some("preflight-wrapper")
+    // The loop's first tick fires at once on the heartbeat runtime's thread, so
+    // it can reach the socket before the preflight update and still carry the
+    // initial `build_started` detail (seen on a loaded root worker in the
+    // 2.1.44 gate). The awaited flush must have delivered `source_validation`
+    // before the rejection returned; nothing else may have been sent.
+    let mut before_rejection = Vec::new();
+    while let Ok(heartbeat) = received_rx.try_recv() {
+        before_rejection.push(heartbeat);
+    }
+    for heartbeat in &before_rejection {
+        assert_eq!(heartbeat.build_id, 71);
+        assert_eq!(heartbeat.worker_id, worker.id);
+        assert_eq!(heartbeat.hook_pid, Some(std::process::id()));
+        assert_eq!(
+            heartbeat.local_wrapper_id.as_deref(),
+            Some("preflight-wrapper")
+        );
+        assert_eq!(heartbeat.phase, BuildHeartbeatPhase::SyncUp);
+        assert!(heartbeat.remote_pgid_file.is_none());
+    }
+    let details: Vec<Option<&str>> = before_rejection
+        .iter()
+        .map(|heartbeat| heartbeat.detail.as_deref())
+        .collect();
+    assert!(
+        details.contains(&Some("source_validation")),
+        "the flushed preflight heartbeat must arrive before the rejection: {details:?}"
     );
-    assert_eq!(heartbeat.phase, BuildHeartbeatPhase::SyncUp);
-    assert_eq!(heartbeat.detail.as_deref(), Some("source_validation"));
-    assert!(heartbeat.remote_pgid_file.is_none());
+    assert!(
+        details
+            .iter()
+            .all(|detail| matches!(detail, Some("source_validation" | "build_started"))),
+        "unexpected heartbeat before the rejection: {details:?}"
+    );
+    assert!(
+        details
+            .iter()
+            .filter(|detail| **detail == Some("build_started"))
+            .count()
+            <= 1,
+        "only the loop's first tick may predate the preflight update: {details:?}"
+    );
     // The loop ticks on another thread, so its first heartbeat may already be in
     // the socket when the guard stops it. Accept what arrives within a second,
     // then wait past the production interval: an early error must stop the loop.

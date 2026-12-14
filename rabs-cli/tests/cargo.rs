@@ -1200,6 +1200,171 @@ fn local_intent_is_retained_before_one_exec_and_original_edits_cannot_replace_it
 }
 
 #[test]
+fn whole_command_cache_policy_reaches_both_local_frontends_and_retained_replay() {
+    for binary in [BINARY, SUBCOMMAND] {
+        for service in [false, true] {
+            for cache in [
+                Value::Null,
+                json!({"runtime_epoch":"builder-image-2026.10"}),
+                json!({"runtime_epoch":"x", "max_output_bytes":1, "max_entries":1}),
+                json!({
+                    "runtime_epoch":"X".repeat(256),
+                    "max_output_bytes":1_073_741_824_u64,
+                    "max_entries":256,
+                }),
+            ] {
+                let mut fixture = Fixture::new();
+                rewrite_json(&fixture.local, |profile| {
+                    profile["whole_command_cache"] = cache.clone();
+                    profile["target_cache"] = json!({"runtime_epoch":"private-target-v1"});
+                    if service {
+                        profile["service_socket"] = json!(fixture.root.join("service.sock"));
+                    }
+                });
+                let mut command = fixture.command_using(false, Path::new(binary));
+                command
+                    .env("CARGO_RABS_DAEMON", &fixture.daemon)
+                    .env("RABS_CARGO_TEST_MUTATE_ORIGINAL", "1")
+                    .arg("check");
+                let report = fixture.handed_off(command.output().unwrap());
+                assert_eq!(report["profile"]["whole_command_cache"], cache);
+                assert_eq!(report["profile"]["command"], "check");
+                assert_eq!(
+                    report["profile"]["target_cache"]["runtime_epoch"],
+                    "private-target-v1"
+                );
+                assert_eq!(report["profile"].get("service_socket").is_some(), service);
+                assert_eq!(fs::read(&fixture.local).unwrap(), b"changed after exec");
+
+                // A later explicit invocation may use retained intent even
+                // after the original operator profile is gone or changed. It
+                // must keep the same cache policy and create a new operation.
+                fixture.local = PathBuf::from(report["retained"].as_str().unwrap());
+                fixture.report = fixture.root.join("replay-report.json");
+                let mut replay = fixture.command_using(false, Path::new(binary));
+                replay.env("CARGO_RABS_DAEMON", &fixture.daemon);
+                let replay = fixture.handed_off(replay.output().unwrap());
+                assert_eq!(replay["profile"], report["profile"]);
+                assert_ne!(replay["retained"], report["retained"]);
+                assert_eq!(fs::read_dir(&fixture.operations).unwrap().count(), 2);
+            }
+        }
+    }
+}
+
+#[test]
+fn whole_command_cache_eligibility_stays_with_the_native_driver() {
+    // A valid policy is not evidence that a particular command or dependency
+    // graph can be cached. Excluded commands must still reach the driver for
+    // ordinary execution and its authoritative cache-refusal verdict.
+    for binary in [BINARY, SUBCOMMAND] {
+        for arguments in [vec!["build", "--lib"], vec!["test", "--no-run"]] {
+            let fixture = Fixture::new();
+            rewrite_json(&fixture.local, |profile| {
+                profile["whole_command_cache"] = json!({"runtime_epoch":"host-runtime-v1"});
+            });
+            let mut command = fixture.command_using(false, Path::new(binary));
+            command
+                .env("CARGO_RABS_DAEMON", &fixture.daemon)
+                .args(&arguments);
+            let report = fixture.handed_off(command.output().unwrap());
+            assert_eq!(report["profile"]["command"], arguments[0]);
+            assert_eq!(
+                report["profile"]["whole_command_cache"],
+                json!({"runtime_epoch":"host-runtime-v1"})
+            );
+        }
+    }
+}
+
+#[test]
+fn whole_command_cache_invalid_policies_refuse_before_handoff_or_retention() {
+    for binary in [BINARY, SUBCOMMAND] {
+        for cache in [
+            json!(true),
+            json!([]),
+            json!("enabled"),
+            json!({}),
+            json!({"runtime_epoch":null}),
+            json!({"runtime_epoch":7}),
+            json!({"runtime_epoch":""}),
+            json!({"runtime_epoch":"a".repeat(257)}),
+            json!({"runtime_epoch":"host runtime"}),
+            json!({"runtime_epoch":"host/epoch"}),
+            json!({"runtime_epoch":"host-époch"}),
+            json!({"runtime_epoch":"host\nepoch"}),
+            json!({"runtime_epoch":"host", "max_output_bytes":0}),
+            json!({"runtime_epoch":"host", "max_output_bytes":1_073_741_825_u64}),
+            json!({"runtime_epoch":"host", "max_output_bytes":1.5}),
+            json!({"runtime_epoch":"host", "max_output_bytes":"1024"}),
+            json!({"runtime_epoch":"host", "max_entries":0}),
+            json!({"runtime_epoch":"host", "max_entries":257}),
+            json!({"runtime_epoch":"host", "max_entries":-1}),
+            json!({"runtime_epoch":"host", "max_entries":null}),
+            json!({"runtime_epoch":"host", "allow_side_effects":true}),
+        ] {
+            let fixture = Fixture::new();
+            rewrite_json(&fixture.local, |profile| {
+                profile["whole_command_cache"] = cache;
+            });
+            let mut command = fixture.command_using(false, Path::new(binary));
+            command.env("CARGO_RABS_DAEMON", &fixture.daemon);
+            let output = command.output().unwrap();
+            if binary == SUBCOMMAND {
+                fixture.refused_subcommand(output);
+            } else {
+                fixture.refused(output);
+            }
+        }
+    }
+}
+
+#[test]
+fn whole_command_cache_invalid_policy_does_not_start_rustup_discovery() {
+    let fixture = Fixture::new();
+    rewrite_json(&fixture.local, |profile| {
+        profile["whole_command_cache"] = json!({"runtime_epoch":"host", "max_entries":257});
+    });
+    let output = fixture.rustup_command(false).output().unwrap();
+    let stderr = fixture.refused(output);
+    assert!(stderr.contains("whole_command_cache bound is invalid"));
+    assert!(!fixture.root.join("rustup-report.json").exists());
+}
+
+#[test]
+fn whole_command_cache_policy_cannot_be_supplied_by_remote_clients() {
+    for binary in [BINARY, SUBCOMMAND] {
+        for logical in [false, true] {
+            let fixture = Fixture::new();
+            rewrite_json(&fixture.remote, |profile| {
+                let settings = if logical {
+                    &mut profile["settings"]
+                } else {
+                    profile
+                };
+                settings["whole_command_cache"] = json!({"runtime_epoch":"client-override"});
+            });
+            let mut command = fixture.command_using(true, Path::new(binary));
+            command.env("CARGO_RABS_DAEMON", &fixture.daemon);
+            let output = command.output().unwrap();
+            let stderr = if binary == SUBCOMMAND {
+                fixture.refused_subcommand(output)
+            } else {
+                fixture.refused(output)
+            };
+            assert!(
+                stderr.contains(if logical {
+                    "unknown remote settings field"
+                } else {
+                    "unknown canonical profile field"
+                }),
+                "{stderr}"
+            );
+        }
+    }
+}
+
+#[test]
 fn nextest_unknown_runtime_concurrency_refuses_before_native_handoff() {
     for remote in [false, true] {
         for arguments in [

@@ -75,6 +75,10 @@ pub const SCHEMA_VERSION: u32 = 27;
 
 const INCIDENT_KIND: &str = "rabs-quarantine-incident-v2";
 const RELEASE_KIND: &str = "rabs-quarantine-release-v2";
+/// A physical-copy hold created by a serving reader, including historical
+/// location flags which predate scoped incidents. This says nothing about the
+/// logical object's semantics or an action's provenance.
+pub(crate) const LOCATION_INTEGRITY_QUARANTINE_REASON: &str = "location-integrity-unverified";
 
 /// One transactional, versioned migration step.
 pub struct Migration {
@@ -1482,9 +1486,11 @@ pub trait RabsMetadataStore {
     /// location (H032: the commit-gate durability check).
     fn object_durably_located(&mut self, object: &TypedDigest) -> Result<bool, StoreError>;
 
-    /// Quarantine (or clear quarantine on) one location. Location
-    /// quarantine is evidence about a COPY: the object row and its edges
-    /// are untouched by construction.
+    /// Quarantine one location and start a new, inspectable repair incident.
+    /// Passing `false` cannot clear a current hold, including legacy flags:
+    /// release requires [`Self::release_quarantine_with_receipt`]. Location
+    /// quarantine is evidence about a COPY: the object row and its edges are
+    /// untouched by construction.
     fn set_location_quarantined(
         &mut self,
         object: &TypedDigest,
@@ -2687,6 +2693,21 @@ impl<E: SqlEngine> SqlMetadataStore<E> {
             ],
         )?;
         let Some(row) = rows.first() else {
+            // Older serving readers only set object_locations.quarantined.
+            // Keep that protection visible without mutating on inspection.
+            // A successful repair verification binds it to a fresh incident;
+            // a failed verification rolls the adoption back with its proof.
+            if scope == QuarantineScope::Location
+                && !engine
+                    .query(
+                        "SELECT 1 FROM object_locations \
+                         WHERE store_path = ?1 AND quarantined != 0 LIMIT 1",
+                        &[SqlValue::Text(subject.into())],
+                    )?
+                    .is_empty()
+            {
+                return Ok(Some((0, LOCATION_INTEGRITY_QUARANTINE_REASON.into())));
+            }
             return Ok(None);
         };
         let [SqlValue::Int(incident), SqlValue::Text(reason)] = row.as_slice() else {
@@ -2695,7 +2716,7 @@ impl<E: SqlEngine> SqlMetadataStore<E> {
         Ok(Some((*incident, reason.clone())))
     }
 
-    /// Only a digest mismatch can be resolved by re-reading object bytes.
+    /// Only copy-integrity incidents can be resolved by re-reading object bytes.
     /// A valid file alone cannot resolve a collision, an invalid manifest,
     /// a trust decision or a divergent action.
     fn byte_repair_incident(
@@ -2708,6 +2729,10 @@ impl<E: SqlEngine> SqlMetadataStore<E> {
         if !matches!(
             (scope, reason),
             (QuarantineScope::Location, "scrub-checksum-mismatch")
+                | (
+                    QuarantineScope::Location,
+                    LOCATION_INTEGRITY_QUARANTINE_REASON
+                )
                 | (QuarantineScope::LogicalObject, "scrub-all-replicas-corrupt")
         ) {
             return Err(StoreError::QuarantineRequiresRepair);
@@ -4468,14 +4493,18 @@ impl<E: SqlEngine> RabsMetadataStore for SqlMetadataStore<E> {
         let key = digest_key(object);
         let path = store_path.to_owned();
         self.in_txn(move |engine| {
-            if let Some((_, reason)) =
-                Self::current_quarantine(engine, QuarantineScope::Location, &path)?
-            {
-                if !quarantined {
-                    return Err(StoreError::QuarantineRequiresRepair);
-                }
-                // Another failure at this path invalidates any pending proof.
-                Self::start_quarantine(engine, QuarantineScope::Location, &path, &reason)?;
+            let incident = Self::current_quarantine(engine, QuarantineScope::Location, &path)?;
+            if !quarantined && incident.is_some() {
+                return Err(StoreError::QuarantineRequiresRepair);
+            }
+            if quarantined {
+                // Every serving path must create the same operator-visible
+                // lifecycle as scrub. Preserve stronger explicit reasons, and
+                // invalidate any proof from an earlier failure of this copy.
+                let reason = incident
+                    .as_ref()
+                    .map_or(LOCATION_INTEGRITY_QUARANTINE_REASON, |(_, reason)| reason);
+                Self::start_quarantine(engine, QuarantineScope::Location, &path, reason)?;
             }
             let changed = engine.execute(
                 "UPDATE object_locations SET quarantined = ?1 \
@@ -4836,6 +4865,8 @@ impl<E: SqlEngine> RabsMetadataStore for SqlMetadataStore<E> {
                 "scrub-checksum-mismatch" | "scrub-all-replicas-corrupt"
             ) && let Some((_, prior)) = Self::current_quarantine(engine, scope, subject)?
                 && prior != reason
+                && !(scope == QuarantineScope::Location
+                    && prior == LOCATION_INTEGRITY_QUARANTINE_REASON)
             {
                 return Err(StoreError::QuarantineRequiresRepair);
             }
@@ -9253,11 +9284,13 @@ mod tests {
             !store.object_located(&object).unwrap(),
             "all copies quarantined: object unavailable"
         );
-        // The object row and its edges are untouched by construction.
-        store
-            .set_location_quarantined(&object, "/cas/aa/bb", false)
-            .unwrap();
-        assert!(store.object_located(&object).unwrap());
+        // The object row and its edges are untouched by construction. A
+        // flag setter cannot bypass incident-bound byte verification.
+        assert_eq!(
+            store.set_location_quarantined(&object, "/cas/aa/bb", false),
+            Err(StoreError::QuarantineRequiresRepair)
+        );
+        assert!(!store.object_located(&object).unwrap());
 
         // Recipes, breakdowns, trust, quarantine, verification.
         store
@@ -9301,7 +9334,7 @@ mod tests {
         assert_eq!(scan.len(), 2);
         assert_eq!(scan[0].verified_seq, Some(8));
         assert_eq!(scan[0].encoding, "raw");
-        assert!(!scan[0].quarantined);
+        assert!(scan[0].quarantined);
         assert_eq!(scan[1].verified_seq, None);
         assert_eq!(scan[1].encoding, "zstd");
         assert!(scan[1].quarantined);
@@ -11057,13 +11090,11 @@ mod object_location_tests {
         drop(store);
         let mut reopened = SqlMetadataStore::open(open(&path).unwrap()).unwrap();
         assert_eq!(snapshot(&mut reopened), quarantined);
-        reopened
-            .set_location_quarantined(&id, "/cas/object", false)
-            .unwrap();
         assert_eq!(
-            reopened.object_locations(&id).unwrap(),
-            vec![("/cas/object".into(), "raw-v1".into(), false)]
+            reopened.set_location_quarantined(&id, "/cas/object", false),
+            Err(StoreError::QuarantineRequiresRepair)
         );
+        assert!(reopened.object_locations(&id).unwrap().is_empty());
         assert!(!reopened.object_durably_located(&id).unwrap());
         reopened
             .record_object_location(&id, 64, "/cas/replica", Some(8), "raw-v1", true)
@@ -11074,6 +11105,192 @@ mod object_location_tests {
     #[test]
     fn atomic_record_matches_split_metadata_with_one_commit_reference() {
         atomic_record_reopen(RusqliteEngine::open);
+    }
+
+    #[test]
+    fn serving_copy_quarantine_is_inspectable_repairable_and_fenced_on_recurrence() {
+        use crate::materialization::{inspect_quarantine, list_quarantines};
+        let (directory, mut store) = fixture();
+        let bytes = b"a verified replacement for a damaged serving copy";
+        let id = digest_set(bytes, DigestRequest::default(), None)
+            .unwrap()
+            .atp_content_id;
+        let path = directory.path().join("replica.raw");
+        let subject = path.to_str().unwrap();
+        std::fs::write(&path, b"damaged copy").unwrap();
+        store
+            .record_object_location(&id, bytes.len() as u64, subject, Some(7), "raw-v1", true)
+            .unwrap();
+        store.set_location_quarantined(&id, subject, true).unwrap();
+        let holds = list_quarantines(&mut store, None).unwrap();
+        assert_eq!(holds.len(), 1);
+        assert_eq!(holds[0].scope, QuarantineScope::Location);
+        assert_eq!(holds[0].subject, subject);
+        assert_eq!(holds[0].reason, LOCATION_INTEGRITY_QUARANTINE_REASON);
+        assert_eq!(
+            store.verify_quarantine_repair(QuarantineScope::Location, subject),
+            Err(StoreError::QuarantineRequiresRepair)
+        );
+        assert!(
+            inspect_quarantine(&mut store, QuarantineScope::LogicalObject, &digest_key(&id))
+                .unwrap()
+                .is_none()
+        );
+        std::fs::write(&path, bytes).unwrap();
+        let first = store
+            .verify_quarantine_repair(QuarantineScope::Location, subject)
+            .unwrap();
+        assert!(!store.object_located(&id).unwrap());
+        drop(store);
+        let mut store = SqlMetadataStore::open(
+            RusqliteEngine::open(&directory.path().join("meta.sqlite")).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            store
+                .release_quarantine_with_receipt(QuarantineScope::Location, subject, &first, 9)
+                .unwrap()
+        );
+        assert!(store.object_located(&id).unwrap());
+        assert!(list_quarantines(&mut store, None).unwrap().is_empty());
+
+        // A second failure needs its own proof even when the physical bytes
+        // are restored identically. No old proof or direct flag clear works.
+        std::fs::write(&path, b"second damage").unwrap();
+        store.set_location_quarantined(&id, subject, true).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let second = store
+            .verify_quarantine_repair(QuarantineScope::Location, subject)
+            .unwrap();
+        assert_ne!(first, second);
+        assert_eq!(
+            store.release_quarantine_with_receipt(QuarantineScope::Location, subject, &first, 10),
+            Err(StoreError::QuarantineRequiresRepair)
+        );
+        assert_eq!(
+            store.set_location_quarantined(&id, subject, false),
+            Err(StoreError::QuarantineRequiresRepair)
+        );
+        assert!(
+            store
+                .release_quarantine_with_receipt(QuarantineScope::Location, subject, &second, 10)
+                .unwrap()
+        );
+
+        // A semantic/device hold is not downgraded by the serving flag API.
+        store
+            .add_quarantine(
+                QuarantineScope::Location,
+                subject,
+                "operator-device-investigation",
+            )
+            .unwrap();
+        store.set_location_quarantined(&id, subject, true).unwrap();
+        assert_eq!(
+            store.verify_quarantine_repair(QuarantineScope::Location, subject),
+            Err(StoreError::QuarantineRequiresRepair)
+        );
+        assert_eq!(
+            inspect_quarantine(&mut store, QuarantineScope::Location, subject)
+                .unwrap()
+                .unwrap()
+                .reason,
+            "operator-device-investigation"
+        );
+    }
+
+    #[test]
+    fn legacy_copy_flags_are_read_only_visible_and_survive_restart_before_repair() {
+        use crate::materialization::{inspect_quarantine, list_quarantines};
+        use crate::startup_reconciliation::{Drift, SetFilesystem, reconcile_startup};
+        let (directory, mut store) = fixture();
+        let bytes = b"legacy replacement bytes";
+        let id = digest_set(bytes, DigestRequest::default(), None)
+            .unwrap()
+            .atp_content_id;
+        let path = directory.path().join("legacy.raw");
+        let subject = path.to_str().unwrap();
+        store
+            .record_object_location(&id, bytes.len() as u64, subject, None, "raw-v1", false)
+            .unwrap();
+        // Exactly the old durable state: one flag, no scoped incident or
+        // repair evidence. The missing copy must remain identifiable.
+        store
+            .engine_mut()
+            .execute("UPDATE object_locations SET quarantined = 1", &[])
+            .unwrap();
+        let key = digest_key(&id);
+        store
+            .add_quarantine(
+                QuarantineScope::LogicalObject,
+                &key,
+                "scrub-all-replicas-corrupt",
+            )
+            .unwrap();
+        store
+            .add_quarantine(QuarantineScope::ActionEntry, "held-action", "trust-revoked")
+            .unwrap();
+        let before = store.differential_snapshot().unwrap();
+        drop(store);
+        let db_path = directory.path().join("meta.sqlite");
+        {
+            let mut reader = SqlMetadataStore::open_inspection(&db_path).unwrap();
+            let all = list_quarantines(&mut reader, None).unwrap();
+            assert_eq!(all.len(), 3);
+            let locations = list_quarantines(&mut reader, Some(QuarantineScope::Location)).unwrap();
+            assert_eq!(locations.len(), 1);
+            assert_eq!(locations[0].subject, subject);
+            assert_eq!(
+                inspect_quarantine(&mut reader, QuarantineScope::Location, subject).unwrap(),
+                Some(locations[0].clone())
+            );
+            assert_eq!(reader.differential_snapshot().unwrap(), before);
+        }
+        let mut store = SqlMetadataStore::open(RusqliteEngine::open(&db_path).unwrap()).unwrap();
+        let startup = reconcile_startup(&mut store, &SetFilesystem::default()).unwrap();
+        assert!(startup.repaired.is_empty());
+        assert!(matches!(
+            startup.reported.as_slice(),
+            [Drift::MissingQuarantinedLocation { object_key, store_path }]
+                if object_key == &key && store_path == subject
+        ));
+        assert_eq!(
+            store.verify_quarantine_repair(QuarantineScope::Location, subject),
+            Err(StoreError::QuarantineRequiresRepair)
+        );
+        assert_eq!(store.differential_snapshot().unwrap(), before);
+        std::fs::write(&path, bytes).unwrap();
+        let repair = store
+            .verify_quarantine_repair(QuarantineScope::Location, subject)
+            .unwrap();
+        assert_eq!(
+            store
+                .verify_quarantine_repair(QuarantineScope::Location, subject)
+                .unwrap(),
+            repair
+        );
+        assert!(
+            store
+                .release_quarantine_with_receipt(QuarantineScope::Location, subject, &repair, 1)
+                .unwrap()
+        );
+        let holds = list_quarantines(&mut store, None).unwrap();
+        assert_eq!(
+            holds.len(),
+            2,
+            "location repair preserves logical and action holds"
+        );
+        let logical = store
+            .verify_quarantine_repair(QuarantineScope::LogicalObject, &key)
+            .unwrap();
+        assert!(
+            store
+                .release_quarantine_with_receipt(QuarantineScope::LogicalObject, &key, &logical, 2)
+                .unwrap()
+        );
+        assert_eq!(list_quarantines(&mut store, None).unwrap().len(), 1);
+        assert!(store.object_located(&id).unwrap());
+        assert!(!store.object_durably_located(&id).unwrap());
     }
 
     #[test]
