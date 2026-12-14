@@ -9288,7 +9288,13 @@ mod tests {
             std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
             let path = root.join("meta.sqlite");
             let mut writer = SqlMetadataStore::open(RusqliteEngine::open(&path).unwrap()).unwrap();
-            writer.acquire_authority(&authority(1)).unwrap();
+            // Reopening the offline owner interns only the coordinator's
+            // production domain. The generic test authority uses a different one.
+            let active = AuthorityRow {
+                digest: digest(crate::publication::AUTHORITY_DIGEST_DOMAIN, 1),
+                ..authority(1)
+            };
+            writer.acquire_authority(&active).unwrap();
             writer
                 .engine
                 .conn
@@ -9301,6 +9307,7 @@ mod tests {
                 "test",
                 |store, fence| {
                     fence.verify(store)?;
+                    assert_eq!(store.active_authority()?.as_ref(), Some(&active));
                     assert!(MountLock::acquire(root).is_err());
                     let other = rusqlite::Connection::open(&path).unwrap();
                     other.busy_timeout(std::time::Duration::ZERO).unwrap();
@@ -9328,7 +9335,11 @@ mod tests {
                     ))
                 },
             );
-            assert!(result.unwrap_err().to_string().contains("interrupted"));
+            assert_eq!(
+                result.unwrap_err(),
+                StoreError::Backend("interrupted after durable intent".into()),
+                "reclamation must reach the injected interruption in {journal}"
+            );
             // TRUNCATE/PERSIST may retain a cold rollback-journal file. A
             // writable reopen performs SQLite's normal recovery; the separate
             // read-only inspection contract deliberately refuses such journals.
@@ -9415,7 +9426,7 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn offline_reclamation_fences_namespace_authority_and_index_replacement() {
-        for fault in ["namespace", "authority", "index", "root", "mount"] {
+        for fault in ["namespace", "domain", "authority", "index", "root", "mount"] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().join("cas");
             std::fs::create_dir(&root).unwrap();
@@ -9423,21 +9434,29 @@ mod tests {
             std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
             let path = root.join("meta.sqlite");
             let mut writer = SqlMetadataStore::open(RusqliteEngine::open(&path).unwrap()).unwrap();
-            writer.acquire_authority(&authority(1)).unwrap();
+            let mut active = authority(1);
+            if fault != "domain" {
+                active.digest = digest(crate::publication::AUTHORITY_DIGEST_DOMAIN, 1);
+            }
+            writer.acquire_authority(&active).unwrap();
             drop(writer);
             let cluster = if fault == "namespace" {
                 "wrong"
             } else {
                 "cluster-a"
             };
+            let mut entered = false;
             let result: Result<(), StoreError> = SqlMetadataStore::with_offline_reclamation(
                 &root,
                 cluster,
                 "test",
                 |store, fence| {
                     assert_ne!(fault, "namespace", "a different namespace cannot enter GC");
+                    assert_ne!(fault, "domain", "an unknown authority cannot enter GC");
+                    fence.verify(store)?;
+                    entered = true;
                     match fault {
-                        "authority" => store.release_authority(&authority(1).digest)?,
+                        "authority" => store.release_authority(&active.digest)?,
                         "index" => {
                             std::fs::rename(&path, root.join("retained-index")).unwrap();
                             std::fs::write(&path, b"replaced index").unwrap();
@@ -9458,7 +9477,27 @@ mod tests {
                     fence.verify(store)
                 },
             );
-            assert!(result.is_err(), "{fault} must fence further physical GC");
+            let error = result.unwrap_err();
+            assert_eq!(entered, !matches!(fault, "namespace" | "domain"), "{error}");
+            match fault {
+                "namespace" => {
+                    assert!(matches!(error, StoreError::AuthorityClusterMismatch { .. }))
+                }
+                "domain" => assert_eq!(
+                    error,
+                    StoreError::DomainNotInterned(active.digest.domain.into())
+                ),
+                _ => {
+                    let reason = match fault {
+                        "authority" => "physical GC database ownership or authority changed",
+                        "index" => "physical GC mount or metadata identity changed",
+                        "root" => "CAS root changed after mounting",
+                        "mount" => "CAS mount lock changed after mounting",
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(error, StoreError::Backend(reason.into()));
+                }
+            }
         }
     }
 
