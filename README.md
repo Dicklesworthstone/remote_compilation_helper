@@ -66,6 +66,7 @@ rch exec --require-remote -- cargo check --workspace
 | Why a command stays on your machine | [How RCH reads a shell command](#how-rch-reads-a-shell-command) |
 | Why two builds land on different workers | [How the daemon chooses a worker](#how-the-daemon-chooses-a-worker) |
 | What survives a disconnected terminal | [Same-identity job recovery](#same-identity-job-recovery) |
+| Did my program fail, or did the output go missing? | [Interpret the receipt](#did-the-command-fail-or-did-its-output-fail-to-arrive) and [check the original job](#reading-a-terminal-job-report) |
 | When a warm worker can skip a compiler invocation | [Worker-local Rust dependency caching](#worker-local-rust-dependency-caching) |
 | What a cache cleanup would actually touch | [Inspecting a RABS store](#inspecting-a-rabs-store) |
 | How to test a small edit in a busy checkout | [Clean Git overlays for shared working trees](#clean-git-overlays-for-shared-working-trees) |
@@ -1689,6 +1690,49 @@ recorded endpoint is unavailable, the job remains unresolved; another daemon's
 missing history cannot settle it. `rch jobs --json` exposes the address as
 `data.jobs[].lease.daemon_socket_path`. Each daemon's background recovery and history
 maintenance leave other daemons' leases alone.
+
+#### Reading a terminal job report
+
+The exit status of `rch jobs attach` or `rch jobs recover` tells you whether
+RCH could report the job. The original job has its own `exit_code`. For
+example, a recovery request can succeed and return `status: recovered`,
+`terminal_acknowledged: true` and `exit_code: 102` together. A terminal
+record can describe a failed delivery. Once that attempt has retired,
+requesting the same record again cannot recreate a missing binary.
+
+Keep the original `exec` receipt so you can compare the wrapper, worker
+and build, then inspect the output you plan to use. Run the following
+example on the dispatcher with the original `RCH_STATE_HOME` setting and
+the remote receipt saved in `receipt.json`. The wrapper ID locates a
+local journal. Copying the receipt alone to another host leaves that
+journal behind.
+
+```bash
+set -o pipefail
+wrapper=$(jq -esr '
+  select(length == 1) | .[0].admission |
+  select(.remote_build_id | type == "string" and test("^[0-9]+$")) |
+  select(.worker_id | type == "string" and length > 0) |
+  .local_wrapper_id | select(type == "string" and length > 0)
+' receipt.json) &&
+rch --json jobs attach "$wrapper" --timeout-secs 5 |
+  jq -e --slurpfile receipt receipt.json '
+    (.data // .) as $job |
+    $receipt[0].admission as $original |
+    select($job.identity.local_wrapper_id == $original.local_wrapper_id
+           and $job.admission.remote_build_id == $original.remote_build_id
+           and $job.admission.worker_id == $original.worker_id) |
+    {status: $job.status, command_started: $job.command_started,
+     exit_code: $job.exit_code, acknowledged: $job.terminal_acknowledged}'
+```
+
+The example requires one receipt and all three identifiers. That prevents
+two missing fields from comparing equal. The admission reference carries
+the build ID as a decimal string. Comparing those strings preserves all
+64 bits in clients that round large JSON numbers.
+Keep a missing `command_started` value distinct from `false`. A resource
+refusal can explicitly say that nothing started, while a program that ran
+and exited 120 can return a complete report and its own output files.
 
 `jobs forget` still accepts a numeric build ID when it identifies a single
 lease. If several wrappers share that ID, use the wrapper ID to select the
