@@ -23,6 +23,7 @@ mod init;
 pub mod jobs;
 mod queue;
 pub mod rabs_gc;
+pub mod rabs_object;
 pub(crate) mod shim;
 mod speedscore;
 mod status;

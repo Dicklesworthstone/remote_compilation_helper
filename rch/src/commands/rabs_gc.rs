@@ -2492,6 +2492,15 @@ pub enum RabsCommand {
         #[arg(long, value_name = "DIR")]
         cas_root: Option<PathBuf>,
     },
+    /// Bounded, read-only inspection of individual CAS objects
+    #[command(
+        after_help = "EXAMPLES:\n    rch rabs object verify <object_key>\n    rch --json rabs object verify <object_key> --max-bytes 67108864\n\nVerification reports observations without repairing copies or releasing quarantine."
+    )]
+    Object {
+        /// Object inspection operation
+        #[command(subcommand)]
+        action: super::rabs_object::ObjectAction,
+    },
     /// Locate physical CAS replicas and quarantine state for an object key (R004)
     Locate {
         /// Object digest key (`domain:hex`)
