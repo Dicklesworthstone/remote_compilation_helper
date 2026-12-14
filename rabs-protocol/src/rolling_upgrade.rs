@@ -1215,6 +1215,7 @@ impl FleetRolloutConfig {
                 return self.apply_incident_quarantine_and_rollback(
                     trigger,
                     expected_cohort,
+                    promote_scope.as_ref(),
                     drain,
                     operation_id,
                 );
@@ -1271,6 +1272,7 @@ impl FleetRolloutConfig {
             return self.apply_incident_quarantine_and_rollback(
                 CanaryIncidentTrigger::PerformanceRegression,
                 expected_cohort,
+                promote_scope.as_ref(),
                 drain,
                 operation_id,
             );
@@ -1311,6 +1313,7 @@ impl FleetRolloutConfig {
         &mut self,
         trigger: CanaryIncidentTrigger,
         cohort: &CanaryCohortSpec,
+        promote_scope: Option<&FeatureModeScope>,
         drain: Option<RolloutDrainReceipt>,
         operation_id: Option<&str>,
     ) -> Result<MatchedCanaryOutcome, RolloutConfigError> {
@@ -1328,9 +1331,33 @@ impl FleetRolloutConfig {
 
         let next_rev = self.revision.saturating_add(1);
 
-        // Restore prior snapshot if present (rolling back only the promoted change while leaving
-        // unaffected cohorts untouched), then layer the new targeted class & worker quarantines.
-        let mut restored = if let Some(prior) = self.prior.as_deref() {
+        // When a scoped canary cohort hits an incident, roll back ONLY that affected scope
+        // while keeping every unrelated cohort's overrides 100% untouched. For a global/fleet
+        // canary (`promote_scope == None`), restore the preserved prior snapshot.
+        let mut restored = if let Some(scope) = promote_scope {
+            let mut copy = self.active.clone();
+            let current_scope_mode = copy
+                .mode_matrix
+                .overrides
+                .iter()
+                .find(|(s, _)| s == scope)
+                .map(|(_, mode)| *mode);
+            let prior_scope_mode = self.prior.as_deref().and_then(|prior| {
+                prior
+                    .mode_matrix
+                    .overrides
+                    .iter()
+                    .find(|(s, _)| s == scope)
+                    .map(|(_, mode)| *mode)
+            });
+            match prior_scope_mode {
+                Some(prior_mode) if Some(prior_mode) != current_scope_mode => copy
+                    .mode_matrix
+                    .set_scoped_override(scope.clone(), prior_mode),
+                _ => copy.mode_matrix.overrides.retain(|(s, _)| s != scope),
+            }
+            copy
+        } else if let Some(prior) = self.prior.as_deref() {
             prior.clone()
         } else {
             let mut copy = self.active.clone();
