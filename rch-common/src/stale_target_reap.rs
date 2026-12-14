@@ -1023,6 +1023,13 @@ fn candidate_discovery_preamble(
     // Resolve the worker temp base exactly as cache creation does. One process
     // census, temp-root walk and dedup serve the whole request; a missing root
     // must not hide the remaining registered aliases.
+    //
+    // Keep the membership check in the shell. Reading the ordered roots file
+    // for each new root cost 14–20 million single-byte reads on busy workers
+    // (bd-jxt2y). LF is forbidden in resolved paths. Quote the full delimited
+    // key so glob characters are literal and a parent never hides a child
+    // with its own depth budget. Unset any inherited export attribute first:
+    // the bounded list can exceed the OS limit on a single environment entry.
     let tmp_base_prelude = crate::gc_roots::remote_cargo_home_base_prelude();
     let tmp_base_var = crate::gc_roots::RCH_CARGO_HOME_BASE_VAR;
     let (root_input, root_loop, root_end) = match roots {
@@ -1084,6 +1091,7 @@ fn candidate_discovery_preamble(
          {DISCOVERY_WALK}\
          {root_input}\
          __gc_select_root=\"\"; \
+         unset __gc_seen; __gc_seen=$__lf; \
          {root_loop}\
            printf 'RCH_GC_ROOT base %s\\n' \"$base\"; \
            if [ ! -d \"$base\" ]; then printf 'RCH_GC_ROOT_SKIPPED %s missing\\n' \"$base\"; continue; fi; \
@@ -1095,15 +1103,13 @@ fn candidate_discovery_preamble(
            case \"$__rt\" in *[[:cntrl:]]*|*..*) printf 'RCH_GC_ROOT_SKIPPED %s unsafe-resolved\\n' \"$base\"; continue;; esac; \
            [ \"$base\" -ef \"$__rt\" ] || {{ printf 'RCH_GC_ROOT_SKIPPED %s changed-resolution\\n' \"$base\"; continue; }}; \
            printf 'RCH_GC_ROOT resolved %s\\n' \"$__rt\"; \
-           __gc_seen=0; \
-           while IFS= read -r __gc_root; do \
-             if [ \"$__gc_root\" = \"$__rt\" ]; then __gc_seen=1; break; fi; \
-           done < \"$__gc_roots\"; \
-           [ \"$__gc_seen\" -eq 0 ] || continue; \
+           case \"$__gc_seen\" in *\"$__lf$__rt$__lf\"*) continue;; esac; \
+           __gc_seen=\"$__gc_seen$__rt$__lf\"; \
            printf '%s\\n' \"$__rt\" >> \"$__gc_roots\" || __gc_discovery_failed; \
            if ! __gc_walk \"$__rt\" 8 {name_alternatives} >> \"$__all\"; \
            then __gc_discovery_failed; fi; \
          {root_end}\
+         unset __gc_seen; \
          printf 'RCH_GC_ROOT tmp %s\\n' \"$__tmpscan\"; \
          if [ -n \"$__tmpscan\" ]; then \
            if ! __gc_walk \"$__tmpscan\" 1 -name \"rch_target_*\" >> \"$__all\"; \
@@ -6759,6 +6765,56 @@ esac
         assert_eq!(reports[2].resolved, reports[3].resolved);
         for path in [unrelated, source, nested_artifact] {
             assert_eq!(std::fs::read(path.join("sentinel")).unwrap(), b"preserved");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn combined_inventory_preserves_nested_depth_and_literal_root_identity() {
+        use std::os::unix::fs::symlink;
+        use std::path::Path;
+        use std::process::Command;
+
+        let retained = posix_inventory_fixture().keep();
+        let parent = retained.join("projects");
+        let child = parent.join("repo");
+        let alias = retained.join("alias");
+        let temporary = retained.join("worker-temp");
+        let literal = retained.join("build[12]*");
+        let sibling = retained.join("build1-longer");
+        // The first target is at depth nine from parent, eight from child.
+        // Treating the literal root as a glob would match the earlier sibling.
+        let deep = child.join("a/b/c/d/e/f/g/.rch-target-w-pool-deep");
+        let common = child.join(".rch-target-w-pool-common");
+        let special = literal.join(".rch-target-w-pool-literal");
+        for path in [&deep, &common, &special, &sibling, &temporary] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        symlink(&child, &alias).unwrap();
+        let roots = [&parent, &sibling, &literal, &child, &alias]
+            .map(|path| path.to_str().unwrap().to_owned());
+        let output = Command::new("sh")
+            .args(["-c", &enumerate_targets_command_for_roots(&roots).unwrap()])
+            .env("TMPDIR", &temporary)
+            .env("RCH_WKR_BIN", retained.join("absent-worker"))
+            .env("__gc_seen", format!("\n{}\n", literal.display()))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let reports = parse_scan_root_reports(&stdout);
+        assert_eq!(reports.len(), roots.len());
+        assert_eq!(reports[3].resolved, reports[4].resolved);
+        let entries = parse_target_entries(&stdout);
+        assert_eq!(entries.len(), 3, "{stdout}");
+        for path in [deep, common, special] {
+            let expected = path.canonicalize().unwrap();
+            assert!(
+                entries
+                    .iter()
+                    .any(|entry| Path::new(&entry.path) == expected),
+                "{stdout}"
+            );
         }
     }
 
