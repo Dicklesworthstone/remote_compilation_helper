@@ -3361,6 +3361,9 @@ fn schema_json_for_command(command: &Option<Commands>) -> Result<String> {
                 eprintln!("  rch --schema config validate   # ConfigValidationResponse");
                 eprintln!("  rch --schema workers list      # WorkersListResponse");
                 eprintln!("  rch --schema daemon status     # DaemonStatusResponse");
+                eprintln!("  rch --schema convergence status   # ConvergenceStatusOutput");
+                eprintln!("  rch --schema convergence dry-run  # ConvergenceDryRunOutput");
+                eprintln!("  rch --schema convergence repair   # ConvergenceRepairOutput");
                 eprintln!("  rch --schema diagnose <cmd>    # DiagnoseResponse");
                 eprintln!("  rch --schema hook install      # HookActionResponse");
                 eprintln!("  rch --schema advise            # AdviseReport");
