@@ -435,8 +435,9 @@ impl LiveCas {
 pub fn janitor_work_with_gc(
     mounted: Result<Arc<LiveCas>, String>,
     quota_bytes: Option<u64>,
+    coord: Arc<crate::coord::live::CoordLive>,
 ) -> SubsystemWork {
-    super::maintenance::work(mounted, quota_bytes)
+    super::maintenance::work(mounted, quota_bytes, coord)
 }
 
 #[cfg(test)]

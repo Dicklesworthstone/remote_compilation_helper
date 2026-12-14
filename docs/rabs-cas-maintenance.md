@@ -1,9 +1,10 @@
-# Recurring CAS maintenance and physical raw-blob reclamation
+# Recurring CAS integrity scrubbing and physical raw-blob reclamation
 
-`rabsd`'s janitor now runs recurring usage scans on one joined maintenance
-thread. The default remains **non-deleting**. A quota breach is advisory; it
-never enables physical deletion, releases a pin, or evicts a published result.
-The previous startup GC audit remains available in this default mode.
+`rabsd`'s janitor runs integrity scrubs and recurring usage scans on one joined
+maintenance thread. Physical reclamation remains **disabled by default**.
+A quota breach is advisory; it never enables physical deletion, releases a pin,
+or evicts a published result. The previous startup GC audit remains available
+in this default mode.
 
 ## Inspecting a store and running offline maintenance
 
@@ -80,6 +81,59 @@ of a compressed representation alone cannot prove its decoded contents.
 Ambiguous paths, digest collisions, manifest validity, trust decisions
 and action conflicts require separate investigation. Keep those holds in
 place. Never edit the quarantine flags or remove the mount lock by hand.
+
+Copies quarantined by delivery or ingestion now appear in `quarantine list`
+and `inspect` as `location-integrity-unverified`. Older flag-only copies are
+also visible through these read-only commands. Restoring bytes and running
+the verify/release pair adopts the old hold into an incident-bound repair;
+clearing a flag alone cannot authorize serving. A missing held copy retains
+its recorded identity across restart.
+
+## Automatic integrity scrubbing
+
+The same joined janitor thread checks stored objects and repairs damaged raw
+replicas from independently verified raw donors. It starts a sweep after one
+hour by default, then continues bounded pages on the normal maintenance
+cadence. A busy coordinator, queued/running Cargo root, active action generation,
+pressure signal or unavailable authority defers work until a later tick.
+No second store writer is started. The ordered cursor survives restart;
+an interrupted page is safe to verify again.
+
+| Setting | Default | Accepted values |
+|---|---:|---|
+| `RABS_SCRUB_ENABLED` | `true` | `1/true/on` or `0/false/off` |
+| `RABS_SCRUB_INTERVAL_SECS` | `3600` | 1–604,800 seconds between complete sweeps |
+| `RABS_SCRUB_MAX_OBJECTS` | `16` | 1–1,024 object keys per page |
+| `RABS_SCRUB_MAX_BYTES` | `8388608` | 1–1,073,741,824 bytes per page |
+
+Each object has a maximum of 32 recorded replicas per background page. The
+byte budget includes streamed verification/copy bytes and conservative
+reservations for the durable repair transactions' extra verification reads.
+Oversized replica sets, paths outside the mounted root, and objects whose
+complete verification/repair bound does not fit are deferred and reported;
+an incomplete inventory never justifies logical-object quarantine. Increase
+the byte bound or use explicit offline verification for those objects.
+
+`janitor-cas-scrub` events report elapsed milliseconds, inspected/deferred
+objects, scanned locations, streamed `scanned_bytes`, actual `repaired_bytes`,
+the separate `proof_read_bytes_reserved` upper bound, quarantine/repair counts,
+and whether the ordered sweep has more objects. The reserved proof bytes are
+not a claim of measured disk traffic. Shutdown and foreground demand are checked
+between streamed reads and repair phases; an already-admitted filesystem call
+or durable verification transaction finishes before the mount is released.
+
+A damaged copy stays quarantined if no healthy donor exists. Later sweeps can
+repair that same target when a donor is registered. Only the scrub's own
+`scrub-all-replicas-corrupt` logical hold can be released automatically after
+content verification. Collision, semantic, action and trust holds remain in
+place. Pack/encoded copies can be checked, but background repair does not
+rewrite a shared pack or infer decoded content from an encoding checksum.
+
+GC and usage scans retain their own deadline. Choosing a shorter scrub interval
+cannot increase the collector's physical deletion rate or trigger extra usage
+walks. Incomplete pages and transient deferrals retry at the shorter of the
+scrub interval and normal maintenance interval; a completed sweep waits for the
+full scrub interval.
 
 ## Explicitly enable physical reclamation
 
@@ -184,7 +238,8 @@ The unit tests use real CAS/filesystem APIs with synthetic objects and clock
 injection. The integration tests use the actual prebuilt `rabsd` binary, verify
 that files disappear only in opt-in mode, retain a pinned blob, require repeated
 passes, and reopen the mount after child shutdown. No nested Cargo build runs.
-Adding these tests is not evidence that they have passed: Rust compilation,
-runtime qualification and fleet behavior remain unverified in the authoring
-environment, which has no Rust toolchain. Native SQLite/filesystem model checks
-are separate supporting evidence, not substitutes for the Rust tests.
+Run the Rust tests on the target build host before rollout. The bounded scrub
+tests also cover corruption recovery, restart cursor continuity, foreground
+deferral, cancellation, and independent GC and scrub schedules. Passing these
+tests does not establish large-store latency or fleet behavior; those require
+qualification against representative deployed stores and workloads.

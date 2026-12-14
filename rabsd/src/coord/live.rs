@@ -2472,6 +2472,34 @@ impl CoordLive {
             .unwrap_or(PressureBand::Normal))
     }
 
+    /// Snapshot the small admission facts needed by idle maintenance without
+    /// waiting behind a foreground broker operation or copying its history.
+    /// This is not a reservation: the caller must still recheck the persisted
+    /// authority and open generations while holding the CAS metadata lock.
+    pub(crate) fn try_idle_maintenance_authority(
+        &self,
+    ) -> Result<CoordinatorAuthority, &'static str> {
+        fn reason<T>(error: std::sync::TryLockError<T>) -> &'static str {
+            match error {
+                std::sync::TryLockError::WouldBlock => "coordinator-busy",
+                std::sync::TryLockError::Poisoned(_) => "coordinator-unavailable",
+            }
+        }
+        let pressure = self.speculation_pressure.try_lock().map_err(reason)?;
+        if pressure.unwrap_or(PressureBand::Normal) != PressureBand::Normal {
+            return Err("pressure");
+        }
+        let broker = self.cargo_root_broker.try_lock().map_err(reason)?;
+        if !broker.active_grants.is_empty() || !broker.queued.is_empty() {
+            return Err("foreground-cargo");
+        }
+        self.authority
+            .try_lock()
+            .map_err(reason)?
+            .clone()
+            .ok_or("no-current-authority")
+    }
+
     /// Whether a work category is admitted under current pressure (cleanup and
     /// object-integrity work remain required at every band; bead Q006 / I012).
     pub fn work_category_admitted(
@@ -5834,6 +5862,72 @@ mod tests {
         coord.acquire_boot_authority("submission-tests").unwrap();
         coord.mark_up();
         (state, coord)
+    }
+
+    #[test]
+    fn idle_maintenance_defers_for_contention_pressure_and_foreground_roots() {
+        assert_eq!(
+            CoordLive::default().try_idle_maintenance_authority(),
+            Err("no-current-authority")
+        );
+        let (_state, coord) = submission_coordinator();
+        assert_eq!(
+            coord.try_idle_maintenance_authority().unwrap(),
+            coord.authority().unwrap()
+        );
+        {
+            let _pressure = coord.speculation_pressure.lock().unwrap();
+            assert_eq!(
+                coord.try_idle_maintenance_authority(),
+                Err("coordinator-busy")
+            );
+        }
+        {
+            let _broker = coord.cargo_root_broker.lock().unwrap();
+            assert_eq!(
+                coord.try_idle_maintenance_authority(),
+                Err("coordinator-busy")
+            );
+        }
+        {
+            let _authority = coord.authority.lock().unwrap();
+            assert_eq!(
+                coord.try_idle_maintenance_authority(),
+                Err("coordinator-busy")
+            );
+        }
+        coord.set_speculation_pressure(PressureBand::Soft).unwrap();
+        assert_eq!(coord.try_idle_maintenance_authority(), Err("pressure"));
+        coord
+            .set_speculation_pressure(PressureBand::Normal)
+            .unwrap();
+        coord
+            .enqueue_cargo_root_request(
+                TenantKey {
+                    agent: "foreground".into(),
+                    project: "package".into(),
+                    ci: false,
+                },
+                "foreground-root",
+                1,
+                0,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            coord.try_idle_maintenance_authority(),
+            Err("foreground-cargo")
+        );
+        coord.admit_next_cargo_root(1).unwrap().unwrap();
+        assert_eq!(
+            coord.try_idle_maintenance_authority(),
+            Err("foreground-cargo")
+        );
+        coord.complete_cargo_root("foreground-root", 2).unwrap();
+        assert_eq!(
+            coord.try_idle_maintenance_authority().unwrap(),
+            coord.authority().unwrap()
+        );
     }
 
     #[test]
