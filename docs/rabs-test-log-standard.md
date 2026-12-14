@@ -1,8 +1,9 @@
 # RABS Test-Log Standard (v1) — bead T053
 
-Every RABS suite (unit, property, lab, chaos, soak, e2e) emits JSON-line
-records so a green checkmark is backed by machine-readable evidence.
-Library: `rabs_protocol::test_log` (`TestLogger`). Format version:
+Every RABS suite (unit, property, lab, chaos, soak, process/e2e, perf) emits
+JSON-line records so a green checkmark is backed by machine-readable evidence.
+Library: `rabs_protocol::test_log` (`TestLogger`, `verify_emitted_diagnostics`,
+`build_runner_terminal_record`). Format version:
 `TEST_LOG_STANDARD_VERSION = 1`.
 
 ## Record format
@@ -12,24 +13,36 @@ One JSON object per line. Required fields on every record:
 | field | meaning |
 |---|---|
 | `v` | standard version (integer, currently `1`) |
-| `suite` | `<class>/<name>`, e.g. `unit/snapshot`, `e2e/freshness` |
-| `test` | test function name |
+| `suite` | `<family>/<name>`, e.g. `unit/snapshot`, `property/limit_fuzzing`, `lab/sequence_domains`, `chaos/delivery_crashes`, `soak/resource_curves`, `perf/wrapper`, `process/rabs_live_test_canonical` |
+| `test` | test function or target name |
 | `trace` | causal trace ID, unique per test run, shared by all its records |
 | `step` | `start`, `finish`, or a suite-defined step name |
-| `elapsed_us` | microseconds since the test's `start` record |
+| `elapsed_us` | monotonic microseconds since the test's `start` record |
 
-Optional per-record fields:
+Build & optional per-record fields:
 
+- `build` — build identity under test (attached automatically via
+  `default_build_identity()` or overridden by `RABS_TEST_BUILD_IDENTITY`);
 - `seed` — the deterministic-replay seed (REQUIRED whenever the test
-  uses randomness);
-- attribution facets per the G001 tracing contract, emitted when known:
-  `region`, `authority`, `operation`, `generation`, `action`, `attempt`;
-- suite-defined string fields (bounded to 2048 chars by the library).
+  uses randomness, e.g. `property` / `fuzz` suites);
+- attribution facets per the G001 tracing contract, emitted ONLY when
+  genuinely known (NEVER fabricated): `region`, `authority`, `operation`,
+  `generation`, `action`, `attempt`;
+- suite-defined string fields (A007-scrubbed and bounded to 2048 bytes);
+- `truncated` (`"true"`) + `truncated_original_bytes` whenever any field
+  or terminal `evidence` exceeded its byte bound.
 
 The terminal record has `step = "finish"` plus:
 
-- `outcome` — `pass` | `fail`;
-- `evidence` — what was PROVEN (not "it ran"); bounded to 4096 chars.
+- `outcome` — `pass` | `fail` | `timeout` | `cancelled` | `skipped`;
+- `evidence` — what was PROVEN or why the run failed/timed out/cancelled/skipped
+  (A007-scrubbed and bounded to 4096 bytes);
+- `exit_code` — original child process exit code when emitted by a supervising
+  runner (retained verbatim; negative values record signal termination);
+- `signal` — signal name (e.g. `SIGTERM` / `SIG15`) on cancellation;
+- `timeout_ms` — enforced deadline in milliseconds on timeout;
+- `missing_evidence` — explicit note whenever expected suite diagnostics were
+  absent or incomplete (never silently upgraded to a pass).
 
 ## Redaction (A007)
 
@@ -38,24 +51,32 @@ The emission path is the redaction boundary:
 - env-shaped observations go through `env_field` (the A007 classifier —
   secret-class values are redacted before serialization);
 - path observations go through `path_field` (user home replaced);
-- all free-text fields are bounded excerpts.
+- free-text `step` values and terminal `evidence` are scrubbed for secret
+  tokens (`Authorization: Bearer ...`, `AWS_SECRET_ACCESS_KEY=...`,
+  `--api-key=...`, URL userinfo, `/home/<user>` / `/Users/<user>`) and bounded
+  with explicit `truncated` metadata.
 
-A suite MUST NOT bypass the library to print raw JSON.
+A suite MUST NOT bypass the library to print raw JSON (e.g. hand-formatted
+`{"v":1,"suite":...}` missing `trace`/`step`/`elapsed_us`/`outcome`).
 
-## Adoption rules
+## Runner integration & equivalent emitters
 
-- New suites adopt at creation; the T002 core deterministic scenarios
-  adopt as part of their own bead.
-- Logs write to stderr locally and to a per-suite `.jsonl` artifact in
-  CI, feeding the R001 decision-receipt pipeline and the T012 failing-
-  trace minimizer.
-- A failing test's records MUST include enough fields to replay it:
-  seed, inputs (redacted), and the divergence evidence.
+- Local and DSR test runners (`rabs-live-test` in `rabs-cli/src/live_test_main.rs`)
+  set `RABS_TEST_LOG_DIR` and `RABS_TEST_BUILD_IDENTITY`, preserve exact child
+  process exit codes and signal deaths, write `<output>/t053-runner.jsonl`, and
+  verify suite JSONL files via `verify_emitted_diagnostics` into `run.json`.
+- Equivalent structured emitters (such as `rch_common::e2e::logging` JSONL) are
+  accepted and normalized by `parse_test_log_line` without fabricating absent
+  `region` or `operation` fields.
+- Timing-sensitive tests (such as `rabs-wrap/tests/overhead_live.rs` and
+  `rabs-cas/tests/t010_soak_resource_curves.rs`) emit step and finish records
+  strictly outside timed / RSS-sampled loops so logging never perturbs measured
+  SLOs or resource curves.
 
 ## Example
 
 ```json
-{"v":1,"suite":"unit/snapshot","test":"mutation_retry","trace":"unit-snapshot-mutation_retry-42","step":"start","elapsed_us":2,"seed":42,"region":"edge"}
-{"v":1,"suite":"unit/snapshot","test":"mutation_retry","trace":"unit-snapshot-mutation_retry-42","step":"scan","elapsed_us":180,"seed":42,"region":"edge","files":"12"}
-{"v":1,"suite":"unit/snapshot","test":"mutation_retry","trace":"unit-snapshot-mutation_retry-42","step":"finish","elapsed_us":1834,"seed":42,"region":"edge","outcome":"pass","evidence":"retry forced; manifest == post-mutation world"}
+{"v":1,"suite":"unit/snapshot","test":"mutation_retry","trace":"unit-snapshot-mutation_retry-42","step":"start","elapsed_us":2,"build":"rabs-2.1.43","seed":42,"region":"edge"}
+{"v":1,"suite":"unit/snapshot","test":"mutation_retry","trace":"unit-snapshot-mutation_retry-42","step":"scan","elapsed_us":180,"build":"rabs-2.1.43","seed":42,"region":"edge","files":"12"}
+{"v":1,"suite":"unit/snapshot","test":"mutation_retry","trace":"unit-snapshot-mutation_retry-42","step":"finish","elapsed_us":1834,"build":"rabs-2.1.43","seed":42,"region":"edge","outcome":"pass","evidence":"retry forced; manifest == post-mutation world"}
 ```

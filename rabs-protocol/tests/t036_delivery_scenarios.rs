@@ -28,6 +28,7 @@ use rabs_protocol::local_protocol::{
 use rabs_protocol::stateful_delivery::{
     DeliveryEngine, DeliveryItemKind, DeliveryPlan, RecoveryClass, VisibleWorld,
 };
+use rabs_protocol::test_log::{CausalAttribution, TestLogger, TestOutcome};
 use rabs_protocol::transcript_sequencing::FrameReader;
 
 /// A long, mixed delivery stream: repeating transcript/stateful groups
@@ -257,4 +258,29 @@ fn t036_neither_lane_alone_may_authorize_a_seamless_rerun() {
         ),
         FallbackAction::RunOriginalSeamless
     );
+
+    let mut logger = TestLogger::start(
+        std::io::stderr(),
+        "chaos/delivery_crashes",
+        "t036_neither_lane_alone_may_authorize_a_seamless_rerun",
+        "chaos-delivery_crashes-two_lane_fallback-7",
+        Some(7),
+        CausalAttribution::default(),
+    )
+    .expect("start T053 chaos logger");
+    logger
+        .step(
+            "fallback-gates",
+            &[
+                ("transcript_uncertain", "forfeited"),
+                ("stateful_pending", "forfeited"),
+                ("clean_pair", "seamless"),
+            ],
+        )
+        .expect("emit chaos step");
+    logger
+        .finish(&TestOutcome::Pass {
+            evidence: "both partial transcript and recorded stateful intent independently forfeited seamless rerun while clean pair remained seamless".into(),
+        })
+        .expect("emit chaos finish");
 }

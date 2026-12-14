@@ -42,6 +42,7 @@ use rabs_cas::pin_leases::{PUBLICATION_PIN_CLASS, Releaser, release_pin_scoped};
 use rabs_cas::publication::authority_digest;
 use rabs_protocol::authority::{ClusterId, CoordinatorAuthority, CoordinatorIncarnationId};
 use rabs_protocol::result_identity::{DigestAlgorithm, TypedDigest};
+use rabs_protocol::test_log::{CausalAttribution, TestLogger, TestOutcome};
 
 /// Lifecycles per soak. Large enough that a one-row-per-cycle leak is
 /// unmistakable against a baseline, small enough to stay a test.
@@ -423,8 +424,48 @@ fn t010_rss_memory_slope_across_sampled_lifecycle_epochs_is_bounded() {
     // (< 512 pages = 2 MiB across 1,000 lifecycles), ruling out unbounded linear RSS leaks.
     let late_growth_pages = epoch_rss[2].saturating_sub(epoch_rss[0]);
     let total_growth_pages = epoch_rss[2].saturating_sub(rss_after_warmup);
+    let within_bound = late_growth_pages <= 512 && total_growth_pages <= 1024;
+
+    // Emit T053 soak evidence strictly AFTER RSS sampling completes so logging
+    // allocations never perturb the resident memory curve.
+    let mut logger = TestLogger::start(
+        std::io::stderr(),
+        "soak/resource_curves",
+        "t010_rss_memory_slope_across_sampled_lifecycle_epochs_is_bounded",
+        "soak-resource_curves-rss_slope-0",
+        None,
+        CausalAttribution::default(),
+    )
+    .expect("start T053 soak logger");
+    let warmup_str = rss_after_warmup.to_string();
+    let late_str = late_growth_pages.to_string();
+    let total_str = total_growth_pages.to_string();
+    logger
+        .step(
+            "rss-sampled",
+            &[
+                ("warmup_rss_pages", &warmup_str),
+                ("late_growth_pages", &late_str),
+                ("total_growth_pages", &total_str),
+            ],
+        )
+        .expect("emit soak step");
+    let evidence = format!(
+        "1500 post-warmup lifecycles: warmup_rss_pages={rss_after_warmup} \
+         late_growth_pages={late_growth_pages} total_growth_pages={total_growth_pages} epochs={epoch_rss:?}"
+    );
+    let outcome = if within_bound {
+        TestOutcome::Pass {
+            evidence: evidence.clone(),
+        }
+    } else {
+        TestOutcome::Fail {
+            evidence: format!("RSS slope exceeded bound: {evidence}"),
+        }
+    };
+    logger.finish(&outcome).expect("emit soak finish");
     assert!(
-        late_growth_pages <= 512 && total_growth_pages <= 1024,
+        within_bound,
         "RSS slope exceeded bound across 1,500 post-warmup lifecycles (warmup={rss_after_warmup}, epochs={epoch_rss:?})"
     );
 }

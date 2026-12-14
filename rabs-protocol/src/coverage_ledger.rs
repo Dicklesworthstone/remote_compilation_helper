@@ -1734,45 +1734,73 @@ fn extract_package_name_from_id(package_id: &str) -> Option<String> {
 // ============================================================================
 
 #[derive(Debug, Clone, PartialEq)]
-enum JsonVal {
+pub(crate) enum JsonVal {
     Null,
     Bool(bool),
-    Number(f64),
+    Uint(u64),
+    Int(i64),
+    Float(f64),
     Str(String),
     Array(Vec<Self>),
     Object(BTreeMap<String, Self>),
 }
 
 impl JsonVal {
-    fn get(&self, key: &str) -> Option<&Self> {
+    pub(crate) fn get(&self, key: &str) -> Option<&Self> {
         match self {
             Self::Object(map) => map.get(key),
             _ => None,
         }
     }
 
-    fn as_str(&self) -> Option<&str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Self::Str(s) => Some(s.as_str()),
             _ => None,
         }
     }
 
-    const fn as_bool(&self) -> Option<bool> {
+    pub(crate) const fn as_bool(&self) -> Option<bool> {
         match self {
             Self::Bool(b) => Some(*b),
             _ => None,
         }
     }
 
-    fn as_array(&self) -> Option<&[Self]> {
+    pub(crate) fn as_u64(&self) -> Option<u64> {
+        match self {
+            Self::Uint(u) => Some(*u),
+            Self::Int(i) => u64::try_from(*i).ok(),
+            Self::Float(_)
+            | Self::Null
+            | Self::Bool(_)
+            | Self::Str(_)
+            | Self::Array(_)
+            | Self::Object(_) => None,
+        }
+    }
+
+    pub(crate) fn as_i64(&self) -> Option<i64> {
+        match self {
+            Self::Int(i) => Some(*i),
+            Self::Uint(u) => i64::try_from(*u).ok(),
+            Self::Float(_)
+            | Self::Null
+            | Self::Bool(_)
+            | Self::Str(_)
+            | Self::Array(_)
+            | Self::Object(_) => None,
+        }
+    }
+
+    pub(crate) fn as_array(&self) -> Option<&[Self]> {
         match self {
             Self::Array(arr) => Some(arr.as_slice()),
             _ => None,
         }
     }
 
-    const fn is_null(&self) -> bool {
+    pub(crate) const fn is_null(&self) -> bool {
         matches!(self, Self::Null)
     }
 }
@@ -1783,7 +1811,7 @@ struct JsonParser<'a> {
     pos: usize,
 }
 
-fn parse_json(src: &str) -> Result<JsonVal, String> {
+pub(crate) fn parse_json(src: &str) -> Result<JsonVal, String> {
     let mut parser = JsonParser {
         src,
         bytes: src.as_bytes(),
@@ -1989,10 +2017,19 @@ impl<'a> JsonParser<'a> {
             }
         }
         let raw = &self.src[start..self.pos];
+        if !raw.contains('.') && !raw.contains('e') && !raw.contains('E') {
+            if raw.starts_with('-') {
+                if let Ok(i) = raw.parse::<i64>() {
+                    return Ok(JsonVal::Int(i));
+                }
+            } else if let Ok(u) = raw.parse::<u64>() {
+                return Ok(JsonVal::Uint(u));
+            }
+        }
         let num = raw
             .parse::<f64>()
             .map_err(|_| format!("invalid JSON number '{raw}'"))?;
-        Ok(JsonVal::Number(num))
+        Ok(JsonVal::Float(num))
     }
 }
 

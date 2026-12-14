@@ -35,6 +35,11 @@ propagate without retries, warmup builds, or Cargo configuration edits.
 
 #[cfg(target_os = "linux")]
 mod runner {
+    use rabs_protocol::release_authorization::default_build_identity;
+    use rabs_protocol::test_log::{
+        CausalAttribution, DiagnosticExpectation, RunnerTerminalEvent, TestLogger, TestOutcome,
+        build_runner_terminal_record, verify_emitted_diagnostics,
+    };
     use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
     use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
     use serde::{Deserialize, Serialize};
@@ -1012,6 +1017,45 @@ mod runner {
                 );
             }
 
+            let suite_log_dir = output.join("test-logs");
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&suite_log_dir)
+                .map_err(|err| format!("create {}: {err}", suite_log_dir.display()))?;
+            let build_id = default_build_identity();
+            env.insert(
+                OsString::from("RABS_TEST_LOG_DIR"),
+                suite_log_dir.as_os_str().to_owned(),
+            );
+            env.insert(
+                OsString::from("RABS_TEST_BUILD_IDENTITY"),
+                OsString::from(&build_id),
+            );
+
+            let runner_log_path = output.join("t053-runner.jsonl");
+            let mut runner_log = create_private_log(&runner_log_path)?;
+            let suite_name = format!("process/rabs_live_test_{}", args.suite.as_str());
+            let trace_id = format!(
+                "runner-{}-{}",
+                args.suite.as_str(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_micros())
+            );
+            // Emit start record (never fabricating region or operation attribution).
+            {
+                let _ = TestLogger::start_with_build(
+                    &mut runner_log,
+                    &suite_name,
+                    args.suite.as_str(),
+                    &trace_id,
+                    Some(build_id.clone()),
+                    None,
+                    CausalAttribution::default(),
+                )
+                .map_err(|err| format!("write {}: {err}", runner_log_path.display()))?;
+            }
+
             eprintln!(
                 "RABS live Cargo tests ({}) -> prepared binaries",
                 args.suite.as_str()
@@ -1029,9 +1073,29 @@ mod runner {
             let test_status = test_cmd
                 .status()
                 .map_err(|err| format!("failed to run Cargo test: {err}"))?;
+            let test_elapsed = started_test.elapsed();
             let test_code = status_to_code(test_status);
-            report["test_seconds"] = json!(started_test.elapsed().as_secs_f64());
+            report["test_seconds"] = json!(test_elapsed.as_secs_f64());
             report["test_exit"] = json!(test_code);
+
+            let diag_summary = finalize_runner_t053_log(
+                &mut runner_log,
+                &suite_log_dir,
+                &suite_name,
+                args.suite.as_str(),
+                &trace_id,
+                &build_id,
+                test_elapsed.as_micros(),
+                test_code,
+            )
+            .map_err(|err| format!("finalize {}: {err}", runner_log_path.display()))?;
+            report["test_log_diagnostics"] = json!({
+                "runner_log": runner_log_path.display().to_string(),
+                "suite_log_dir": suite_log_dir.display().to_string(),
+                "observed_runs": diag_summary.observed_runs,
+                "non_compliant_lines": diag_summary.non_compliant_lines,
+                "missing_evidence": diag_summary.missing_evidence,
+            });
 
             if canonical {
                 for (name, artifact) in &binaries {
@@ -1056,6 +1120,101 @@ mod runner {
             };
         }
         outcome
+    }
+
+    struct RunnerDiagnosticsSummary {
+        observed_runs: usize,
+        non_compliant_lines: Vec<String>,
+        missing_evidence: Vec<String>,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_runner_t053_log(
+        runner_log: &mut impl Write,
+        suite_log_dir: &Path,
+        suite_name: &str,
+        test_name: &str,
+        trace_id: &str,
+        build_id: &str,
+        elapsed_us: u128,
+        exit_code: i32,
+    ) -> io::Result<RunnerDiagnosticsSummary> {
+        let mut collected_jsonl = String::new();
+        if let Ok(entries) = fs::read_dir(suite_log_dir) {
+            let mut paths: Vec<PathBuf> = entries
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|ext| ext == "jsonl"))
+                .collect();
+            paths.sort();
+            for path in paths {
+                if let Ok(content) = fs::read_to_string(&path) {
+                    collected_jsonl.push_str(&content);
+                    if !collected_jsonl.ends_with('\n') {
+                        collected_jsonl.push('\n');
+                    }
+                }
+            }
+        }
+
+        let report = verify_emitted_diagnostics(
+            &collected_jsonl,
+            &DiagnosticExpectation {
+                required_families: &[],
+                require_build: true,
+                require_seed_for_randomized: false,
+                forbidden_canaries: &[],
+            },
+        );
+        let mut missing_evidence = report.missing_evidence.clone();
+        if report.runs.is_empty() {
+            missing_evidence.push(format!(
+                "suite {suite_name} emitted 0 T053 JSONL diagnostics in {}",
+                suite_log_dir.display()
+            ));
+        }
+
+        let outcome = if exit_code == 0 {
+            TestOutcome::Pass {
+                evidence: format!(
+                    "rabs-live-test suite={suite_name} exited 0 with {} suite diagnostic run(s)",
+                    report.runs.len()
+                ),
+            }
+        } else if exit_code < 0 {
+            let sig = exit_code.unsigned_abs();
+            TestOutcome::Cancelled {
+                evidence: format!("rabs-live-test suite={suite_name} terminated by signal {sig}"),
+                signal: Some(format!("SIG{sig}")),
+            }
+        } else {
+            TestOutcome::Fail {
+                evidence: format!(
+                    "rabs-live-test suite={suite_name} exited {exit_code} with {} suite diagnostic run(s)",
+                    report.runs.len()
+                ),
+            }
+        };
+
+        let terminal_line = build_runner_terminal_record(&RunnerTerminalEvent {
+            suite: suite_name,
+            test: test_name,
+            trace_id,
+            build: build_id,
+            elapsed_us,
+            seed: None,
+            exit_code,
+            outcome: &outcome,
+            missing_evidence: &missing_evidence,
+        });
+        writeln!(runner_log, "{terminal_line}")?;
+        runner_log.flush()?;
+
+        Ok(RunnerDiagnosticsSummary {
+            observed_runs: report.runs.len(),
+            non_compliant_lines: report.non_compliant_lines,
+            missing_evidence,
+        })
     }
 
     #[cfg(test)]
@@ -1116,6 +1275,77 @@ mod runner {
             assert_eq!(parsed, json!({"original": true}));
             let mode = fs::metadata(&record).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
+        }
+
+        #[test]
+        fn runner_t053_log_records_missing_evidence_and_preserves_exit_and_signal() {
+            use rabs_protocol::test_log::ObservedOutcome;
+
+            let dir = tempfile::tempdir().unwrap();
+            let empty_logs = dir.path().join("empty-logs");
+            fs::create_dir(&empty_logs).unwrap();
+
+            // 1. Signal cancellation with empty suite logs records missing_evidence explicitly
+            //    and never fabricates region/operation.
+            let mut buf = Vec::new();
+            let summary = finalize_runner_t053_log(
+                &mut buf,
+                &empty_logs,
+                "process/rabs_live_test_canonical",
+                "canonical",
+                "trace-sig-15",
+                "rabs-2.1.43+test",
+                42_000,
+                -15,
+            )
+            .unwrap();
+            assert_eq!(summary.observed_runs, 0);
+            assert_eq!(summary.missing_evidence.len(), 1);
+            let emitted = String::from_utf8(buf).unwrap();
+            let verified = verify_emitted_diagnostics(&emitted, &DiagnosticExpectation::default());
+            assert_eq!(verified.runs.len(), 1);
+            assert_eq!(verified.runs[0].outcome, Some(ObservedOutcome::Cancelled));
+            assert_eq!(verified.runs[0].exit_code, Some(-15));
+            assert_eq!(verified.runs[0].signal.as_deref(), Some("SIG15"));
+            assert!(verified.runs[0].attribution.region.is_none());
+            assert!(verified.runs[0].attribution.operation.is_none());
+
+            // 2. Populated suite JSONL logs resolve cleanly with 0 missing evidence.
+            let populated = dir.path().join("suite-logs");
+            fs::create_dir(&populated).unwrap();
+            let mut suite_buf = Vec::new();
+            let suite_logger = TestLogger::start_with_build(
+                &mut suite_buf,
+                "process/worktrees",
+                "live_case",
+                "trace-live-1",
+                Some("rabs-2.1.43+test".to_owned()),
+                None,
+                CausalAttribution::default(),
+            )
+            .unwrap();
+            suite_logger
+                .finish(&TestOutcome::Pass {
+                    evidence: "real cargo build ok".to_owned(),
+                })
+                .unwrap();
+            fs::write(populated.join("suite.jsonl"), &suite_buf).unwrap();
+
+            let mut ok_buf = Vec::new();
+            let ok_summary = finalize_runner_t053_log(
+                &mut ok_buf,
+                &populated,
+                "process/rabs_live_test_worktrees",
+                "worktrees",
+                "trace-ok-1",
+                "rabs-2.1.43+test",
+                95_000,
+                0,
+            )
+            .unwrap();
+            assert_eq!(ok_summary.observed_runs, 1);
+            assert!(ok_summary.missing_evidence.is_empty());
+            assert!(ok_summary.non_compliant_lines.is_empty());
         }
     }
 }

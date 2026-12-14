@@ -14,6 +14,7 @@ use rabs_protocol::envelope::{
 };
 use rabs_protocol::frame_extensions::decode_extensions;
 use rabs_protocol::framing::{FrameCodec, FrameError};
+use rabs_protocol::test_log::{CausalAttribution, TestLogger, TestOutcome};
 use rabs_protocol::wire_time::PeerId;
 
 /// Deterministic PRNG (splitmix64) — no clocks, no OS randomness.
@@ -65,7 +66,18 @@ fn envelope_with(
 #[test]
 fn fuzzed_envelope_claims_never_panic_and_over_limit_always_rejects() {
     // 5000 adversarial claim tuples: extreme values everywhere.
-    let mut rng = Rng(0xDEAD_BEEF);
+    let seed = 0xDEAD_BEEF_u64;
+    let mut logger = TestLogger::start(
+        std::io::stderr(),
+        "property/limit_fuzzing",
+        "fuzzed_envelope_claims_never_panic_and_over_limit_always_rejects",
+        "property-limit_fuzzing-envelope-deadbeef",
+        Some(seed),
+        CausalAttribution::default(),
+    )
+    .expect("start T053 property logger");
+    let mut rng = Rng(seed);
+    let mut rejected = 0usize;
     for _ in 0..5000 {
         let payload = rng.next();
         let counts = vec![rng.next(), rng.next() % 1000];
@@ -84,7 +96,23 @@ fn fuzzed_envelope_claims_never_panic_and_over_limit_always_rejects() {
             || fanout > DEFAULT_LIMITS.max_manifest_fanout
             || decompressed > DEFAULT_LIMITS.max_decompressed_bytes;
         assert_eq!(verdict.is_err(), over_limit);
+        if verdict.is_err() {
+            rejected += 1;
+        }
     }
+    logger
+        .step(
+            "fuzz-summary",
+            &[("cases", "5000"), ("rejected", &rejected.to_string())],
+        )
+        .expect("emit property step");
+    logger
+        .finish(&TestOutcome::Pass {
+            evidence: format!(
+                "5000 seeded adversarial envelope claims checked (seed={seed:#x}, rejected={rejected}, 0 panics)"
+            ),
+        })
+        .expect("emit property finish");
 }
 
 #[test]

@@ -12,9 +12,19 @@
 use rabs_protocol::generation::LeaseRenewalSeq;
 use rabs_protocol::lease_semantics::{MonotonicLease, RenewalOutcome};
 use rabs_protocol::sequence_domains::{DomainSet, ReceiveOutcome, SequenceDomain as D};
+use rabs_protocol::test_log::{CausalAttribution, TestLogger, TestOutcome};
 
 #[test]
 fn a_bulk_gap_never_delays_cancellation_traffic() {
+    let mut logger = TestLogger::start(
+        std::io::stderr(),
+        "lab/sequence_domains",
+        "a_bulk_gap_never_delays_cancellation_traffic",
+        "lab-sequence_domains-bulk_gap_cancel-0",
+        None,
+        CausalAttribution::default(),
+    )
+    .expect("start T053 lab logger");
     // SCENARIO: a 10-object transfer loses object 2; objects 3..=10
     // buffer behind the gap. Mid-stall, the user hits Ctrl-C: the
     // cancel rides AuthorityControl and must DELIVER immediately.
@@ -46,6 +56,21 @@ fn a_bulk_gap_never_delays_cancellation_traffic() {
         set.window(D::ActionLifecycle).receive(1),
         ReceiveOutcome::Deliver
     );
+    logger
+        .step(
+            "domains-checked",
+            &[
+                ("bulk_hwm", "1"),
+                ("control_hwm", "2"),
+                ("lifecycle_hwm", "1"),
+            ],
+        )
+        .expect("emit lab step");
+    logger
+        .finish(&TestOutcome::Pass {
+            evidence: "bulk gap at seq=2 buffered 3..=10 while AuthorityControl delivered 1..=2 immediately".into(),
+        })
+        .expect("emit lab finish");
 }
 
 #[test]
