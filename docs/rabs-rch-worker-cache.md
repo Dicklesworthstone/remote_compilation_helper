@@ -200,6 +200,28 @@ No serving policy, target ownership rule or RCH artifact-delivery path is
 relaxed. Separate workers retain separate caches; reuse is limited by the
 existing live dependency class and its path/input contracts.
 
+## Reading a warm run
+
+Take a `replay-telemetry` snapshot on the worker's authenticated daemon
+connection before starting the command. Request the next snapshot with
+`since_seq` set to the first response's `seq`. Check that
+`daemon_instance_id` is unchanged and `events_truncated` is false. A
+restart breaks sequence continuity, and a busy daemon can evict events
+from its bounded history. A shared daemon's window can include unrelated
+commands. Use an isolated instance when attributing a window to one build.
+
+| Field | How to read it |
+|---|---|
+| `action_events[].scheduler_wait_us` | Time from dispatch of that admitted decision to the start of its worker closure. A capacity refusal before admission has no measurement. A measured zero is possible at microsecond resolution. |
+| `scheduler_wait_events[]` | Individual lane observations. A queued installation can overlap another request's decision. Never join these to actions by proximity or add an action's wait a second time. |
+| `window_summary.preliminary_hits_failed_materialization` | Offers that failed to deliver. Check this alongside terminal served results and proven compiler skips. |
+| `window_summary.publications_committed` | Completed publications. A verification execution can consume CPU even when the expected output already exists. |
+
+These intervals omit the wrapper's own retry delay and time spent in
+Cargo before it launches a compiler. Keep those costs in the elapsed
+measurement. An idle daemon can have no action events at all during a
+fully fresh Cargo check.
+
 ## Validation boundaries
 
 `rabs-cli/tests/cargo.rs` exercises the native `--rch` frontend with actual

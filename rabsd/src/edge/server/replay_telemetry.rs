@@ -114,28 +114,6 @@ impl EdgeReplayTelemetry {
         u64::try_from(self.started_at.elapsed().as_micros()).unwrap_or(u64::MAX)
     }
 
-    /// Current monotonic telemetry sequence number (read-only; never advances `seq`).
-    pub(super) fn current_seq(&self) -> u64 {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .seq
-    }
-
-    /// Return the most recent genuine action-lane scheduler wait interval recorded
-    /// strictly after `since_seq`, or `None` if no action-lane scheduler wait ran.
-    pub(super) fn latest_wait_us_since(&self, since_seq: u64) -> Option<u64> {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state
-            .scheduler_waits
-            .back()
-            .filter(|event| event.seq > since_seq)
-            .map(|event| event.wait_us)
-    }
-
     /// Record one real scheduler enqueue-to-admit wait interval on an action lane.
     ///
     /// Control-plane lanes (`control`, `sessions`) must NOT call this so read-only

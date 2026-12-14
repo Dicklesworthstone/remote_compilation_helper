@@ -95,15 +95,26 @@ impl Limit {
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
+        self.spawn_with_wait(move |_| work())
+    }
+
+    /// Pass the same measurement to the worker and the lane observer. Other
+    /// admissions can complete in any order before this worker returns.
+    pub(super) fn spawn_with_wait<T, F>(&self, work: F) -> Result<OwnedWork<T>, WorkError>
+    where
+        T: Send + 'static,
+        F: FnOnce(Option<u64>) -> T + Send + 'static,
+    {
         let permit = self.acquire().ok_or(WorkError::Saturated)?;
         let observer = self.wait_observer.clone();
         let enqueued_at = Instant::now();
         permit.finish(move || {
-            if let Some(obs) = observer {
+            let measured = observer.map(|obs| {
                 let wait_us = u64::try_from(enqueued_at.elapsed().as_micros()).unwrap_or(u64::MAX);
                 obs(wait_us, false);
-            }
-            work()
+                wait_us
+            });
+            work(measured)
         })
     }
 }

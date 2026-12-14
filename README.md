@@ -1414,6 +1414,30 @@ includes the time between them. Another agent's success leaves that loop
 open. Read `unresolved_loops` alongside the percentiles to see how much
 work never reached green.
 
+#### Where did a warm build spend its time?
+
+Start with the elapsed time the caller observed. Two jobs can each wait
+100 ms for a worker during the same 100 ms of the build. Summing those
+waits would charge the build twice. Keep the end-to-end clock alongside
+the [daemon's per-action evidence](docs/rabs-rch-worker-cache.md#reading-a-warm-run).
+
+For example, consider an edit that leaves one dependency unchanged and
+forces another to compile. A useful comparison checks three things together.
+
+1. The unchanged unit has a terminal served result, an authorized compiler
+   skip and the same output bytes as an ordinary build. An offer alone can
+   still fail during installation.
+2. The edited unit actually runs, and the final diagnostic or delivered
+   product reflects the edit. A successful exit alone cannot show this.
+3. Ordinary RCH and RABS run the same edit with comparable target state.
+   Include preparation, transfer and delivery in both timings. Repeat
+   ordinary RCH against itself to measure the spread before interpreting
+   small differences.
+
+If Cargo already considers both units fresh, the developer still benefits
+from a fast command. That observation belongs in the elapsed-time sample.
+It supplies no evidence that RABS avoided a compiler invocation.
+
 #### Reading a trace from several callers
 
 Worker placement can vary within a run. The clock that matters belongs to

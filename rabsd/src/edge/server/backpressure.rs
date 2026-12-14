@@ -56,7 +56,7 @@ pub(super) async fn decide(
     lane: &Limit,
     live: Arc<LiveEdge>,
     request: Value,
-) -> Result<Decided, WorkError> {
+) -> Result<(Decided, Option<u64>), WorkError> {
     let may_wait = request.get("wait_for_inflight").and_then(Value::as_bool) == Some(true);
     on_lane(lane, may_wait, move || {
         rustc_request::decide(&live, &request)
@@ -68,10 +68,12 @@ async fn on_lane(
     lane: &Limit,
     may_wait: bool,
     work: impl FnOnce() -> Decided + Send + 'static,
-) -> Result<Decided, WorkError> {
-    match lane.spawn(work) {
+) -> Result<(Decided, Option<u64>), WorkError> {
+    match lane.spawn_with_wait(move |wait_us| (work(), wait_us)) {
         Ok(mut work) => work.wait().await,
-        Err(WorkError::Saturated) => Ok(Decided::Reply(capacity_reply(may_wait, "decision"))),
+        Err(WorkError::Saturated) => {
+            Ok((Decided::Reply(capacity_reply(may_wait, "decision")), None))
+        }
         // Do not broaden this to arbitrary errors. A panic in an admitted
         // decision may already have reserved an attempt; its owner must settle
         // through the existing error path, not a synthetic non-owning wait.
