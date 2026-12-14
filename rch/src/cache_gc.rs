@@ -308,12 +308,41 @@ pub fn human_bytes(bytes: u64) -> String {
     }
 }
 
-/// Outcome of executing a GC plan.
+/// Evidence for one tree whose removal the worker confirmed. The size is the
+/// same revalidated tree measurement used for the aggregate byte count.
+#[derive(Debug, Clone, Serialize)]
+pub struct RemovedStagingTree {
+    pub path: String,
+    pub size_bytes: u64,
+}
+
+/// Outcome of executing a GC plan. A preview can go stale before execution,
+/// so consumers must never infer removed paths from the proposal.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct StagingGcOutcome {
     pub removed_count: usize,
     pub removed_bytes: u64,
     pub failed: Vec<String>,
+    pub removed: Vec<RemovedStagingTree>,
+}
+
+impl StagingGcOutcome {
+    fn record_removal(&mut self, entry: &StagingGcEntry) {
+        self.removed.push(RemovedStagingTree {
+            path: entry.path.clone(),
+            size_bytes: entry.size_bytes,
+        });
+        self.removed_count = self.removed.len();
+        self.removed_bytes = self.removed_bytes.saturating_add(entry.size_bytes);
+    }
+
+    /// Preserve evidence when a single invocation visits multiple staging roots.
+    pub fn merge(&mut self, other: Self) {
+        self.removed.extend(other.removed);
+        self.removed_count = self.removed.len();
+        self.removed_bytes = self.removed_bytes.saturating_add(other.removed_bytes);
+        self.failed.extend(other.failed);
+    }
 }
 
 /// Enrich the age proposal with read-only custody and liveness observations.
@@ -381,8 +410,7 @@ fn execute_staging_gc_with_registry(
             continue;
         }
         if inspect_or_collect(entry, base, registry, true) == "removed" {
-            outcome.removed_count += 1;
-            outcome.removed_bytes = outcome.removed_bytes.saturating_add(entry.size_bytes);
+            outcome.record_removal(entry);
         } else {
             outcome.failed.push(entry.path.clone());
         }
@@ -854,6 +882,12 @@ mod tests {
         });
         let outcome = execute_staging_gc_with_registry(&plan, &base, registry.to_str().unwrap());
         assert_eq!(outcome.removed_count, 1, "{outcome:?}");
+        let json = serde_json::to_value(&outcome).unwrap();
+        assert_eq!(
+            json["removed"],
+            serde_json::json!([{"path": tree_dir, "size_bytes": plan.entries[0].size_bytes}])
+        );
+        assert_eq!(json["removed_bytes"], json["removed"][0]["size_bytes"]);
         assert!(!tree_dir.exists());
         assert_eq!(
             std::fs::read(outside.join("retained")).unwrap(),
@@ -1012,6 +1046,7 @@ mod tests {
             let outcome =
                 execute_staging_gc_with_registry(&preview, &base, registry.to_str().unwrap());
             assert_eq!(outcome.removed_count, 0);
+            assert!(outcome.removed.is_empty());
             assert_eq!(std::fs::read(tree.join("source")).unwrap(), b"protected");
             if let Some(claim) = claim {
                 assert!(claim.is_file(), "active source claim must remain untouched");
@@ -1145,6 +1180,39 @@ mod tests {
         assert!(!registry.join("quarantine").exists());
         assert!(!registry.join("released").exists());
         assert_eq!(std::fs::read(tree.join("source")).unwrap(), b"still open");
+    }
+
+    #[test]
+    fn execute_evidence_merges_successes_and_failures_across_bases() {
+        let mut combined = StagingGcOutcome::default();
+        for (root, bytes) in [("/first", 13), ("/second", 21)] {
+            let path = format!("{root}/project/a \"quoted\" tree");
+            let mut batch = StagingGcOutcome::default();
+            batch.record_removal(&StagingGcEntry {
+                path,
+                size_bytes: bytes,
+                age_secs: 300,
+                action: GcAction::Prune,
+                reason: "test".into(),
+                witness: None,
+                min_age: Duration::ZERO,
+            });
+            batch.failed.push(format!("{root}/project/held"));
+            combined.merge(batch);
+        }
+        combined.merge(StagingGcOutcome::default());
+        assert_eq!(
+            serde_json::to_value(combined).unwrap(),
+            serde_json::json!({
+                "removed_count": 2,
+                "removed_bytes": 34,
+                "failed": ["/first/project/held", "/second/project/held"],
+                "removed": [
+                    {"path": "/first/project/a \"quoted\" tree", "size_bytes": 13},
+                    {"path": "/second/project/a \"quoted\" tree", "size_bytes": 21}
+                ]
+            })
+        );
     }
 
     #[test]
