@@ -1482,6 +1482,16 @@ pub trait RabsMetadataStore {
         durable: bool,
     ) -> Result<(), StoreError>;
 
+    /// Register the members of one published pack atomically. Each member
+    /// retains its logical identity and existing location quarantine. The
+    /// durability claim applies to this pack file only.
+    fn record_pack_locations(
+        &mut self,
+        pack_path: &str,
+        members: &[(&TypedDigest, &crate::pack::PackMember)],
+        durable: bool,
+    ) -> Result<(), StoreError>;
+
     /// Whether the object has at least one durable, non-quarantined
     /// location (H032: the commit-gate durability check).
     fn object_durably_located(&mut self, object: &TypedDigest) -> Result<bool, StoreError>;
@@ -1503,6 +1513,18 @@ pub trait RabsMetadataStore {
         &mut self,
         parent: &TypedDigest,
         child: &TypedDigest,
+        kind: &str,
+    ) -> Result<(), StoreError> {
+        self.add_object_edges(parent, std::slice::from_ref(child), kind)
+    }
+
+    /// Record one manifest's reachability edges in a single transaction.
+    /// A failed insert rolls back the entire batch. Existing edges of other
+    /// kinds and children outside this batch remain untouched.
+    fn add_object_edges(
+        &mut self,
+        parent: &TypedDigest,
+        children: &[TypedDigest],
         kind: &str,
     ) -> Result<(), StoreError>;
 
@@ -4472,6 +4494,39 @@ impl<E: SqlEngine> RabsMetadataStore for SqlMetadataStore<E> {
         })
     }
 
+    fn record_pack_locations(
+        &mut self,
+        pack_path: &str,
+        members: &[(&TypedDigest, &crate::pack::PackMember)],
+        durable: bool,
+    ) -> Result<(), StoreError> {
+        if members.is_empty() {
+            return Ok(());
+        }
+        for (id, member) in members {
+            if digest_key(id) != member.key {
+                return Err(StoreError::Corruption(
+                    "pack member identity mismatch".into(),
+                ));
+            }
+            self.intern(id.domain);
+        }
+        self.in_txn(|engine| {
+            for (id, member) in members {
+                Self::record_object_row(engine, id, to_seq(member.length, "logical_size")?)?;
+                Self::record_location_row(
+                    engine,
+                    id,
+                    &format!("{pack_path}#{}", member.offset),
+                    None,
+                    crate::pack::PACK_PROFILE_V1,
+                    durable,
+                )?;
+            }
+            Ok(())
+        })
+    }
+
     fn object_durably_located(&mut self, object: &TypedDigest) -> Result<bool, StoreError> {
         // Same quarantine rule as `object_located`, plus the H032 gate:
         // only a copy recorded as satisfying the FULL durability policy
@@ -4522,25 +4577,29 @@ impl<E: SqlEngine> RabsMetadataStore for SqlMetadataStore<E> {
         })
     }
 
-    fn add_object_edge(
+    fn add_object_edges(
         &mut self,
         parent: &TypedDigest,
-        child: &TypedDigest,
+        children: &[TypedDigest],
         kind: &str,
     ) -> Result<(), StoreError> {
-        let parent = digest_key(parent);
-        let child = digest_key(child);
-        let kind = kind.to_owned();
+        if children.is_empty() {
+            return Ok(());
+        }
+        let mut params = [
+            SqlValue::Text(digest_key(parent)),
+            SqlValue::Null,
+            SqlValue::Text(kind.to_owned()),
+        ];
         self.in_txn(move |engine| {
-            engine.execute(
-                "INSERT OR REPLACE INTO object_edges (parent_key, child_key, kind) \
-                 VALUES (?1, ?2, ?3)",
-                &[
-                    SqlValue::Text(parent),
-                    SqlValue::Text(child),
-                    SqlValue::Text(kind),
-                ],
-            )?;
+            for child in children {
+                params[1] = SqlValue::Text(digest_key(child));
+                engine.execute(
+                    "INSERT OR REPLACE INTO object_edges (parent_key, child_key, kind) \
+                     VALUES (?1, ?2, ?3)",
+                    &params,
+                )?;
+            }
             Ok(())
         })
     }
@@ -11105,6 +11164,119 @@ mod object_location_tests {
     #[test]
     fn atomic_record_matches_split_metadata_with_one_commit_reference() {
         atomic_record_reopen(RusqliteEngine::open);
+    }
+
+    #[test]
+    fn manifest_edges_commit_once_and_survive_reopen() {
+        let (_directory, mut store) = fixture();
+        let parent = object();
+        let mut children = Vec::new();
+        for byte in 0..32 {
+            children.push(TypedDigest {
+                bytes: [byte; 32],
+                ..object()
+            });
+        }
+        let edges = "SELECT parent_key, child_key, kind FROM object_edges ORDER BY child_key, kind";
+        store.add_object_edges(&parent, &[], "output").unwrap();
+        assert_eq!((store.engine.begins, store.engine.commits), (0, 0));
+        for child in &children {
+            store.add_object_edge(&parent, child, "output").unwrap();
+        }
+        assert_eq!((store.engine.begins, store.engine.commits), (32, 32));
+        let expected = store.query(edges, &[]).unwrap();
+        assert_eq!(expected.len(), 32);
+
+        let (batch_dir, mut batch) = fixture();
+        children.push(children[0].clone());
+        batch
+            .add_object_edges(&parent, &children, "output")
+            .unwrap();
+        assert_eq!((batch.engine.begins, batch.engine.commits), (1, 1));
+        drop(batch);
+        let mut reopened = SqlMetadataStore::open(
+            RusqliteEngine::open(&batch_dir.path().join("meta.sqlite")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reopened.query(edges, &[]).unwrap(), expected);
+    }
+
+    #[test]
+    fn failed_manifest_edge_rolls_back_the_batch_and_preserves_prior_edges() {
+        let (_directory, mut store) = fixture();
+        let parent = object();
+        let first = TypedDigest {
+            bytes: [1; 32],
+            ..object()
+        };
+        let second = TypedDigest {
+            bytes: [2; 32],
+            ..object()
+        };
+        store.add_object_edge(&parent, &first, "prior").unwrap();
+        store
+            .engine
+            .execute(
+                "CREATE TRIGGER refuse_second BEFORE INSERT ON object_edges \
+                 WHEN NEW.kind = 'batch' AND EXISTS (SELECT 1 FROM object_edges WHERE kind = 'batch') \
+                 BEGIN SELECT RAISE(ABORT, 'edge fault'); END",
+                &[],
+            )
+            .unwrap();
+        store.engine.reset_counts();
+        assert!(
+            store
+                .add_object_edges(&parent, &[first, second], "batch")
+                .is_err()
+        );
+        assert_eq!((store.engine.begins, store.engine.commits), (1, 0));
+        assert_eq!(
+            store.query("SELECT kind FROM object_edges", &[]).unwrap(),
+            vec![vec![SqlValue::Text("prior".into())]]
+        );
+    }
+
+    #[test]
+    fn pack_members_commit_together_and_a_late_failure_leaves_no_partial_locations() {
+        let (_directory, mut store) = fixture();
+        let members: Vec<_> = (0..32_u8)
+            .map(|byte| {
+                let bytes = vec![byte; 32];
+                let id = digest_set(&bytes, DigestRequest::default(), None)
+                    .unwrap()
+                    .atp_content_id;
+                (id, bytes)
+            })
+            .collect();
+        let inputs: Vec<_> = members
+            .iter()
+            .map(|(id, bytes)| (id.clone(), bytes.as_slice()))
+            .collect();
+        let pack = crate::pack::build_pack(&inputs).unwrap();
+        let index = crate::pack::PackIndex::parse(&pack).unwrap();
+        let ids: Vec<_> = members.into_iter().map(|(id, _)| id).collect();
+        let register = |store: &mut dyn RabsMetadataStore, path| {
+            crate::pack::record_pack_member_locations(store, path, &index, &ids, true)
+        };
+        store
+            .engine
+            .execute(
+                "CREATE TRIGGER refuse_late BEFORE INSERT ON object_locations \
+                 WHEN NEW.store_path LIKE '/bad#%' AND (SELECT COUNT(*) FROM object_locations) = 31 \
+                 BEGIN SELECT RAISE(ABORT, 'pack fault'); END",
+                &[],
+            )
+            .unwrap();
+        assert!(register(&mut store, "/bad").is_err());
+        assert_eq!((store.engine.begins, store.engine.commits), (1, 0));
+        assert_eq!(snapshot(&mut store).map(|rows| rows.len()), [0, 0]);
+        store.engine.reset_counts();
+        register(&mut store, "/good").unwrap();
+        assert_eq!((store.engine.begins, store.engine.commits), (1, 1));
+        assert_eq!(snapshot(&mut store).map(|rows| rows.len()), [32, 32]);
+        for id in ids {
+            assert!(store.object_durably_located(&id).unwrap());
+        }
     }
 
     #[test]

@@ -1132,6 +1132,45 @@ pub fn put_packed_members(
     })
 }
 
+pub(crate) enum PackRead {
+    Bytes(Vec<u8>),
+    Unavailable,
+    Corrupt,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::object_verification::read_pack_payload;
+
+// Keep the bounded whole-file reader on hosts without native file witnesses.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn read_pack_payload(path: &Path, object: &TypedDigest, offset: u64, maximum: u64) -> PackRead {
+    let limit = maximum
+        .saturating_add(crate::pack::MAX_PACK_INDEX_BYTES)
+        .saturating_add(64 << 20);
+    let Some(bytes) = path
+        .to_str()
+        .and_then(|path| read_regular_bounded(path, limit))
+    else {
+        return PackRead::Unavailable;
+    };
+    let Ok(index) = crate::pack::PackIndex::parse(&bytes) else {
+        return PackRead::Corrupt;
+    };
+    let key = digest_key(object);
+    if !index
+        .members
+        .iter()
+        .any(|m| m.key == key && m.offset == offset)
+    {
+        return PackRead::Corrupt;
+    }
+    match index.member_bytes(&bytes, object) {
+        Some(member) if member.len() as u64 <= maximum => PackRead::Bytes(member.to_vec()),
+        Some(_) => PackRead::Unavailable,
+        None => PackRead::Corrupt,
+    }
+}
+
 /// Read and cryptographically verify one logical object across `raw-v1`,
 /// `pack-v1`, and encoded compression profiles.
 ///
@@ -1176,45 +1215,19 @@ where
             continue;
         }
         if encoding == crate::pack::PACK_PROFILE_V1 {
-            let Some((pack_path, offset_str)) = path.rsplit_once('#') else {
+            let Some((pack_path, offset)) = crate::pack::parse_member_location(&path) else {
                 store.set_location_quarantined(object, &path, true)?;
                 continue;
             };
-            let Ok(declared_offset) = offset_str.parse::<u64>() else {
-                store.set_location_quarantined(object, &path, true)?;
-                continue;
-            };
-            let max_pack_bytes = max_logical_bytes
-                .saturating_add(crate::pack::MAX_PACK_INDEX_BYTES)
-                .saturating_add(64 << 20);
-            let Some(pack_bytes) = read_regular_bounded(pack_path, max_pack_bytes) else {
-                continue;
-            };
-            let Ok(index) = crate::pack::PackIndex::parse(&pack_bytes) else {
-                store.set_location_quarantined(object, &path, true)?;
-                continue;
-            };
-            let key = digest_key(object);
-            let offset_matches = index
-                .members
-                .binary_search_by(|m| m.key.as_str().cmp(key.as_str()))
-                .ok()
-                .is_some_and(|i| index.members[i].offset == declared_offset);
-            if !offset_matches {
-                store.set_location_quarantined(object, &path, true)?;
-                continue;
+            match read_pack_payload(Path::new(pack_path), object, offset, max_logical_bytes) {
+                PackRead::Bytes(bytes) if verify_logical_bytes(&bytes, object) => {
+                    return Ok(Some(bytes));
+                }
+                PackRead::Unavailable => continue,
+                PackRead::Corrupt | PackRead::Bytes(_) => {
+                    store.set_location_quarantined(object, &path, true)?;
+                }
             }
-            let Some(member) = index.member_bytes(&pack_bytes, object) else {
-                store.set_location_quarantined(object, &path, true)?;
-                continue;
-            };
-            if member.len() as u64 > max_logical_bytes {
-                continue;
-            }
-            if verify_logical_bytes(member, object) {
-                return Ok(Some(member.to_vec()));
-            }
-            store.set_location_quarantined(object, &path, true)?;
             continue;
         }
         // Encoded representation (e.g. zstd-3, zstd-1, deflate-v1). Allow small
@@ -2316,6 +2329,15 @@ mod tests {
         assert_eq!(packed.member_count, 2);
         assert!(Path::new(&packed.pack_path).is_file());
 
+        let before = store.object_locations(&a_id).unwrap();
+        assert!(
+            read_verified_object(&mut store, &a_id, a.len() as u64 - 1, |_, _| {
+                DecodedObject::UnsupportedEncoding
+            })
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(store.object_locations(&a_id).unwrap(), before);
         let got_a = read_verified_object(&mut store, &a_id, 4096, |_, _| {
             DecodedObject::UnsupportedEncoding
         })

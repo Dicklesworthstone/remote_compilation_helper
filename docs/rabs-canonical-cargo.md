@@ -38,7 +38,7 @@ lane, or share a cache across workers. It does not make an unsandboxed local
 cache key equivalent to a canonical execution. Those remain separate integration
 and qualification tasks. Unlike `--rabs-remote`, this path does not invoke RCH.
 
-A separate [local canonical compilation profile](#local-canonical-builds-and-checks-with-dependency-caching)
+A separate [local canonical compilation profile](#local-canonical-cargo-commands-with-dependency-caching)
 connects captured Cargo checks and builds to the external-dependency cache, with
 isolated worker execution for eligible Rust archives. Its commands and narrower
 graph requirements are described below.
@@ -4257,6 +4257,21 @@ ordinary live-output timing. The `canonical-compilation-started` record reports
 `whole_command_cache` as `miss`, `hit` or `refused`, with its action key or refusal
 reason. `cargo_executed: false` on a hit refers to the compilation invocation.
 Test, program, benchmark, Clippy and documentation outcomes remain uncached.
+
+For a successful replay, match `action_key` and `manifest_object` in
+`canonical-whole-command-cache-hit` with the earlier publication. A hit
+still reads and hashes the selected wrapper. Only an execution needs an
+installed wrapper and compiler socket. The driver installs the captured
+bytes and checks the keyed executable before handing control to Cargo.
+
+The target manifest lists each regular file separately. The output budget
+charges duplicate contents once per path. During publication, groups of
+up to 32 distinct small objects (1–16,384 bytes each) can share a pack.
+Empty files, larger objects and a final single member use the ordinary
+blob writer. Existing durable copies can be reused. Pack membership
+affects storage layout only. Each logical digest remains independently
+verifiable and each delivered file has a private inode and its recorded
+permission bits. A location held in quarantine stays held across reindexing.
 
 #### Retain private Cargo target state
 

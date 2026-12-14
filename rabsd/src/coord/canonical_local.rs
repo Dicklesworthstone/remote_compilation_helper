@@ -2218,23 +2218,11 @@ fn run_operation_owned(
         )?;
     }
 
-    // Only after graph admission can this exact wrapper and scoped endpoint
-    // enter the namespace. Neither is selected by a source/config/env hint.
+    // Key the executable bytes captured after graph admission. A hit never
+    // starts an endpoint or needs an executable file in the control directory.
     let control = home_root.join("control");
     create_private(&control)?;
-    capture_wrapper(&profile.wrapper, &control.join("rabs-wrap"))?;
-    if native_archive.is_some() {
-        // Read the authenticated copy, not the mutable operator pathname a
-        // second time. Both entrypoints therefore retain identical bytes.
-        capture_wrapper(&control.join("rabs-wrap"), &control.join("rabs-ar"))?;
-    }
-    for (language, _) in &native_compilers {
-        let name = match language {
-            rabs_key::native_compile::NativeCompileLanguage::C => "rabs-cc",
-            rabs_key::native_compile::NativeCompileLanguage::Cxx => "rabs-cxx",
-        };
-        capture_wrapper(&control.join("rabs-wrap"), &control.join(name))?;
-    }
+    let wrapper_bytes = read_wrapper(&profile.wrapper)?;
     // Planning ran without an endpoint. Bind the retained wrapper and complete
     // execution environment before selecting private state for this command.
     spec.env.extend([
@@ -2267,7 +2255,6 @@ fn run_operation_owned(
     }
     let wrapper_sha256: Option<[u8; 32]> =
         if profile.target_cache.is_some() || profile.whole_command_cache.is_some() {
-            let (_, wrapper_bytes) = read_stable(&control.join("rabs-wrap"), 128 * 1024 * 1024)?;
             Some(Sha256::digest(&wrapper_bytes).into())
         } else {
             None
@@ -2597,6 +2584,28 @@ fn run_operation_owned(
             });
         }
     }
+    // Every executable comes from the same retained input, even if the
+    // operator's pathname changed during cache lookup. Verify the installed
+    // file against that input before starting a keyed execution.
+    let installed = control.join("rabs-wrap");
+    install_wrapper(&installed, &wrapper_bytes)?;
+    if wrapper_sha256.is_some() {
+        require(
+            read_wrapper(&installed)? == wrapper_bytes,
+            "installed wrapper differs from the keyed executable",
+        )?;
+    }
+    if native_archive.is_some() {
+        install_wrapper(&control.join("rabs-ar"), &wrapper_bytes)?;
+    }
+    for (language, _) in &native_compilers {
+        let name = match language {
+            rabs_key::native_compile::NativeCompileLanguage::C => "rabs-cc",
+            rabs_key::native_compile::NativeCompileLanguage::Cxx => "rabs-cxx",
+        };
+        install_wrapper(&control.join(name), &wrapper_bytes)?;
+    }
+    drop(wrapper_bytes);
     let cargo_home_baseline = if whole_command_admitted {
         Some(whole_command_cache::snapshot_cargo_home_entries(
             &cargo_root,
@@ -3097,19 +3106,23 @@ fn make_read_only(spec: &mut CanonicalNamespaceSpec, visible: &str) -> io::Resul
     Ok(())
 }
 
-fn capture_wrapper(source: &Path, destination: &Path) -> io::Result<()> {
+fn read_wrapper(source: &Path) -> io::Result<Vec<u8>> {
     let (signature, bytes) = read_stable(source, 128 * 1024 * 1024)?;
     let metadata = fs::symlink_metadata(source)?;
     require(
         FileSig::of(&metadata) == signature && metadata.mode() & 0o111 != 0,
         "wrapper changed while it was captured",
     )?;
+    Ok(bytes)
+}
+
+fn install_wrapper(destination: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o500)
         .open(destination)?;
-    file.write_all(&bytes)?;
+    file.write_all(bytes)?;
     file.sync_all()?;
     fs::set_permissions(destination, fs::Permissions::from_mode(0o500))?;
     Ok(())
@@ -3772,6 +3785,32 @@ mod tests {
                 .iter()
                 .any(|bind| bind.visible == Path::new("/__rabs/home"))
         );
+    }
+
+    #[test]
+    fn whole_command_cache_uses_the_captured_wrapper_after_source_replacement() {
+        let directory = crate::test_util::private_tempdir();
+        let source = directory.path().join("operator-wrapper");
+        let installed = directory.path().join("rabs-wrap");
+        fs::write(&source, b"generation one").unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(read_wrapper(&source).is_err());
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o700)).unwrap();
+        let captured = read_wrapper(&source).unwrap();
+        assert!(!installed.exists());
+        fs::rename(&source, directory.path().join("original")).unwrap();
+        fs::write(&source, b"generation two").unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o700)).unwrap();
+        install_wrapper(&installed, &captured).unwrap();
+        assert_eq!(read_wrapper(&installed).unwrap(), b"generation one");
+        assert_eq!(fs::metadata(&installed).unwrap().mode() & 0o777, 0o500);
+        assert_eq!(
+            install_wrapper(&installed, &read_wrapper(&source).unwrap())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(read_wrapper(&installed).unwrap(), b"generation one");
     }
 
     #[test]

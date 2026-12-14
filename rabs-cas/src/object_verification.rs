@@ -363,6 +363,9 @@ fn verify_replica(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use native::read_pack_payload;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod native {
     use super::*;
     use rustix::fs::{Mode, OFlags};
@@ -614,12 +617,14 @@ mod native {
         result
     }
 
-    fn verify_pack(
+    // Both the inspector and the live reader must validate the complete
+    // index, exact tiling and recorded offset before seeking to a member.
+    fn seek_pack_member(
         opened: &mut ObservedFile,
         object_key: &str,
         offset: Option<u64>,
         budget: &mut ReadBudget,
-    ) -> Result<Observation, Observation> {
+    ) -> Result<u64, Observation> {
         let corrupt = || Observation::new(VerifyOutcome::Corrupt, "invalid-pack-index-or-locator");
         if opened.version.size < 20 {
             return Err(corrupt());
@@ -671,7 +676,17 @@ mod native {
             .file
             .seek(SeekFrom::Start(start))
             .map_err(|_| unreadable())?;
-        let digest = budget.hash(&mut opened.file, member.length, ATP_OBJECT_CONTENT_DOMAIN)?;
+        Ok(member.length)
+    }
+
+    fn verify_pack(
+        opened: &mut ObservedFile,
+        object_key: &str,
+        offset: Option<u64>,
+        budget: &mut ReadBudget,
+    ) -> Result<Observation, Observation> {
+        let length = seek_pack_member(opened, object_key, offset, budget)?;
+        let digest = budget.hash(&mut opened.file, length, ATP_OBJECT_CONTENT_DOMAIN)?;
         Ok(
             if object_key == format!("{ATP_OBJECT_CONTENT_DOMAIN}:{digest}") {
                 Observation::verified(VerifyOutcome::VerifiedLogical)
@@ -679,6 +694,63 @@ mod native {
                 Observation::new(VerifyOutcome::Corrupt, "logical-digest-mismatch")
             },
         )
+    }
+
+    /// Fetch untrusted bytes for the live CAS reader. It still verifies the
+    /// typed digest and enforces quarantine. Only stable structural failures
+    /// can identify a corrupt location. A racing replacement is unavailable.
+    pub(crate) fn read_pack_payload(
+        path: &Path,
+        object: &rabs_protocol::result_identity::TypedDigest,
+        offset: u64,
+        maximum: u64,
+    ) -> crate::blob_store::PackRead {
+        use crate::blob_store::PackRead;
+        let Ok(mut opened) = ObservedFile::open(path) else {
+            return PackRead::Unavailable;
+        };
+        let limit = maximum
+            .saturating_add(crate::pack::MAX_PACK_INDEX_BYTES)
+            .saturating_add(64 << 20);
+        if opened.version.size > limit {
+            return PackRead::Unavailable;
+        }
+        let mut budget = ReadBudget {
+            remaining: maximum.saturating_add(20 + crate::pack::MAX_PACK_INDEX_BYTES),
+            read: 0,
+        };
+        let key = crate::metadata_store::digest_key(object);
+        let result = read_member(&mut opened, &key, offset, maximum, &mut budget);
+        if opened.validate().is_err() {
+            return PackRead::Unavailable;
+        }
+        match result {
+            Ok(bytes) => PackRead::Bytes(bytes),
+            Err(error) if error.outcome == VerifyOutcome::Corrupt => PackRead::Corrupt,
+            Err(_) => PackRead::Unavailable,
+        }
+    }
+
+    pub(super) fn read_member(
+        opened: &mut ObservedFile,
+        key: &str,
+        offset: u64,
+        maximum: u64,
+        budget: &mut ReadBudget,
+    ) -> Result<Vec<u8>, Observation> {
+        let length = seek_pack_member(opened, key, Some(offset), budget)?;
+        if length > maximum {
+            return Err(Observation::new(
+                VerifyOutcome::BudgetExhausted,
+                "member-read-limit",
+            ));
+        }
+        let length = usize::try_from(length).map_err(|_| unsupported())?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(length).map_err(|_| unreadable())?;
+        bytes.resize(length, 0);
+        budget.read_exact(&mut opened.file, &mut bytes)?;
+        Ok(bytes)
     }
 
     fn verify_encoded(
@@ -1043,6 +1115,27 @@ mod tests {
             .unwrap()
             .store_path;
         let (_, offset) = crate::pack::parse_member_location(&locator).unwrap();
+        let path = Path::new(&packed.pack_path);
+        let mut opened = native::ObservedFile::open(path).unwrap();
+        let mut budget = ReadBudget {
+            remaining: needed,
+            read: 0,
+        };
+        let member =
+            native::read_member(&mut opened, &key, offset, bytes.len() as u64, &mut budget)
+                .unwrap();
+        assert_eq!(member, bytes);
+        assert_eq!(budget.read, needed);
+        assert_eq!(budget.remaining, 0);
+        use crate::blob_store::PackRead;
+        assert!(matches!(
+            read_pack_payload(path, &selected, offset, bytes.len() as u64 - 1),
+            PackRead::Unavailable
+        ));
+        assert!(matches!(
+            read_pack_payload(path, &selected, offset + 1, bytes.len() as u64),
+            PackRead::Corrupt
+        ));
         let wrong_offset = format!("{}#{}", packed.pack_path, offset + 1);
         writer
             .add_location(
@@ -1057,6 +1150,10 @@ mod tests {
         let mut malformed_bytes = packed_bytes.clone();
         malformed_bytes.push(0);
         fs::write(&malformed, malformed_bytes).unwrap();
+        assert!(matches!(
+            read_pack_payload(&malformed, &selected, offset, bytes.len() as u64),
+            PackRead::Corrupt
+        ));
         writer
             .add_location(
                 &selected,

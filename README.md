@@ -847,6 +847,81 @@ It uses an explicit captured toolchain, retains one private operation profile,
 and hands off once to the native driver. See the [native command's build and
 usage instructions](docs/rabs-canonical-cargo.md#native-canonical-cargo-entry-point).
 
+### What a repeated Cargo command can reuse
+
+Suppose two agents check the same Rust library in separate checkouts. A
+third agent changes one line and runs the check again. Which work can the
+three share? The answer depends on what stayed identical.
+
+| What stayed the same | Where to look | What can be skipped |
+|---|---|---|
+| An existing target directory still has fresh units | Cargo fingerprints and the `fresh` field of Cargo's JSON artifact messages | Cargo can skip those compiler invocations before a wrapper sees them. |
+| A dependency has the same inputs in a different target directory | The worker's RABS dependency decisions | A verified, eligible result can supply the dependency outputs. Cargo still builds the rest of the graph. |
+| A canonical command can safely restore a private target | `private_target_state` in `canonical-compilation-started` | Cargo can check freshness against a restored copy. Programs and test bodies still run when requested. |
+| A closed check or library build has the same complete inputs | `whole_command_cache` in the same event | A verified hit replays the compilation transcript and delivers the requested library outputs. The driver still captures inputs and asks Cargo to plan the graph. |
+
+#### Try the same check in two checkouts
+
+Start with a [local canonical profile](docs/rabs-canonical-cargo.md#create-and-run-the-local-profile)
+on Linux. Enable [bounded whole-command caching](docs/rabs-canonical-cargo.md#cache-closed-checks-and-library-only-builds)
+in that profile. Keep the profile outside the captured sources. Use the same
+state directory or persistent service, toolchain, wrapper and runtime epoch
+for both copies. These two forms use the same local policy.
+
+```bash
+rabs-cargo --local LOCAL.json -- check --lib
+cargo rabs --rabs-canonical-local LOCAL.json -- check --lib
+```
+
+For the second invocation, point `source_root` at the other checkout. On
+an empty store, a cacheable first check reports `miss`. Look for
+`canonical-whole-command-cache-published` before expecting a hit. On replay,
+compare the action key and manifest object with the publication record.
+`cargo_executed: false` describes the compilation step. Cargo's planning
+query still establishes which units and build scripts the command selects.
+A selected build script or procedural macro makes the command execution-only.
+With a shared remote coordinator, the operator controls this policy.
+
+An edit anywhere in the captured source tree changes the whole-command
+key, even if the edited file never appears in Rust dep-info. For example,
+assembly can include a binary payload directly. The third agent's check
+must account for that edit. Unaffected dependencies may still be reusable.
+An admitted whole-command miss starts with an empty target so its result
+contains only outputs from that invocation.
+
+#### How the store handles a large target tree
+
+Cargo writes many small fingerprint and dependency files alongside its
+archives. RABS records one manifest entry per path, including the file
+mode and length. Identical contents share a logical object. Each path
+still counts toward the output limit and receives its own file on delivery.
+Read-only and executable copies of the same bytes can coexist.
+
+The [pack writer](rabs-cas/src/pack.rs) sorts members by digest and records
+their offsets and lengths. It publishes the pack before registering the
+member locations in one database transaction. A reader checks that the
+index covers the payload exactly, with no gaps or overlaps. On Linux and
+macOS it can then seek to one member, read just that range and verify the
+logical digest. A changed file or an over-budget read cannot supply a hit.
+An invalid index or digest in a stable copy can quarantine that location.
+
+#### How to tell whether caching helps
+
+Time the command from submission through usable output. Record the exit,
+diagnostics and artifact digests alongside elapsed time. Keep fresh targets,
+warm targets, source edits and branch switches separate. Alternate the order
+of ordinary RCH and RABS runs on the same worker and repeat ordinary RCH
+against itself to see how much the host varies. Count setup, queueing,
+input capture, verification, transfer and delivery in both arms. A compiler
+hit saves time only when the work skipped costs more than the extra work
+needed to serve it.
+
+The [measured worker-cache example](docs/rabs-rch-worker-cache.md) shows
+why this matters. All eight eligible dependencies hit, yet the warm command
+took 27.98 seconds against ordinary RCH at 22.75 and 22.80 seconds. That
+experiment used fresh Cargo targets. It leaves the speed of a warm edit
+loop and the separate canonical whole-command path open to measurement.
+
 ### Worker-local Rust dependency caching
 
 RABS is the optional Asupersync-native Accelerated Build Sidecar. It is
