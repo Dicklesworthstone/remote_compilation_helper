@@ -147,11 +147,16 @@ pub mod journal {
             rustix::fs::openat(directory, name, READ_FLAGS, Mode::empty())
                 .map_err(std::io::Error::from)?,
         );
+        let bytes = read_journal_document(&mut file)?;
+        Ok((file, bytes))
+    }
+
+    /// Read one freshly opened journal, enforcing the same limits for the CLI
+    /// and daemon. The caller opens the descriptor with NOFOLLOW and NONBLOCK.
+    pub fn read_journal_document(file: &mut File) -> Result<Vec<u8>> {
         let metadata = file.metadata()?;
         ensure!(metadata.is_file(), "journal is not a regular file");
-        let bytes =
-            read_bounded_journal_bytes(&mut file, metadata.len(), MAX_JOB_LEASE_JOURNAL_BYTES)?;
-        Ok((file, bytes))
+        read_bounded_journal_bytes(file, metadata.len(), MAX_JOB_LEASE_JOURNAL_BYTES)
     }
 
     fn read_bounded_journal_bytes(

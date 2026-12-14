@@ -2414,6 +2414,18 @@ fn absolute_lease_path(path: PathBuf) -> anyhow::Result<PathBuf> {
 
 impl DurableLeaseWriter {
     pub(crate) fn load(wrapper_id: &str) -> anyhow::Result<Self> {
+        let (path, lease) = Self::load_snapshot(wrapper_id)?;
+        Ok(Self {
+            path,
+            lease: Arc::new(Mutex::new(lease)),
+            #[cfg(unix)]
+            recovery_ownership: None,
+        })
+    }
+
+    /// Resolve and validate one wrapper without acquiring recovery ownership
+    /// or cloning the recovery recipe for a read-only observation.
+    pub(crate) fn load_snapshot(wrapper_id: &str) -> anyhow::Result<(PathBuf, DurableJobLease)> {
         anyhow::ensure!(
             wrapper_id.starts_with("rchw-") && uuid::Uuid::parse_str(&wrapper_id[5..]).is_ok(),
             "invalid wrapper identity"
@@ -2426,12 +2438,7 @@ impl DurableLeaseWriter {
                 path.display()
             )
         })?;
-        Ok(Self {
-            path,
-            lease: Arc::new(Mutex::new(lease)),
-            #[cfg(unix)]
-            recovery_ownership: None,
-        })
+        Ok((path, lease))
     }
 
     fn read_journal(path: &Path, wrapper_id: &str) -> anyhow::Result<DurableJobLease> {

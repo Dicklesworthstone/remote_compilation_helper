@@ -18,8 +18,6 @@ pub(crate) fn read_regular_file_at(
     name: &std::ffi::CStr,
 ) -> Result<Vec<u8>> {
     use rustix::fs::{Mode, OFlags};
-    use std::io::Read;
-
     let descriptor = rustix::fs::openat(
         directory,
         name,
@@ -27,12 +25,7 @@ pub(crate) fn read_regular_file_at(
         Mode::empty(),
     )
     .context("journal open without following symlinks failed")?;
-    let mut file = File::from(descriptor);
-    anyhow::ensure!(file.metadata()?.is_file(), "journal is not a regular file");
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .context("journal read failed")?;
-    Ok(bytes)
+    rch_common::job_identity::journal::read_journal_document(&mut File::from(descriptor))
 }
 
 /// Open the journal's parent without following its final symlink, then use the

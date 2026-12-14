@@ -1730,6 +1730,34 @@ missing history cannot settle it. `rch jobs --json` exposes the address as
 `data.jobs[].lease.daemon_socket_path`. Each daemon's background recovery and history
 maintenance leave other daemons' leases alone.
 
+#### Inspecting one job without waiting
+
+When you already have the wrapper ID, `rch jobs show` reads that dispatcher's
+local journal directly. It opens one file even if the directory holds thousands
+of past attempts. It checks the wrapper identity and journal version, observes
+the owner's process identity, and returns immediately without polling either
+daemon. It leaves the journal, recovery locks and output files alone.
+
+```bash
+wrapper=$(jq -er '.admission.local_wrapper_id' receipt.json) &&
+rch --json jobs show "$wrapper" |
+  jq -e '(.data // .) | {local_wrapper_id, remote_build_id, worker_id,
+    state, phase, owner_presence, heartbeat_unix_ms, exit_code, terminal_acknowledged}'
+```
+
+The remote build ID is a decimal string, or `null` before admission. A wrapper
+can span multiple placement attempts, so compare both the worker and remote
+build ID with the original receipt. `owner_presence` describes the wrapper
+process on this dispatcher. An absent wrapper can leave work running elsewhere.
+The recorded phase and heartbeat can also lag behind the worker. Use
+`jobs attach` to follow the job or `jobs recover` to reconcile it.
+
+An unreadable, mismatched or oversized journal returns an error. The CLI
+checks the 64 MiB limit before allocating the document and while reading it.
+The full `rch jobs --json` listing reports unreadable entries in `journal_errors`
+and still includes readable neighbors. A missing file by itself tells you
+nothing about whether a command finished.
+
 #### Reading a terminal job report
 
 The exit status of `rch jobs attach` or `rch jobs recover` tells you whether

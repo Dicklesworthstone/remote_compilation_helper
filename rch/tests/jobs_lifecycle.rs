@@ -1076,6 +1076,97 @@ fn legacy_jobs_without_a_recorded_daemon_use_the_configured_socket() {
 }
 
 #[test]
+fn jobs_show_reads_only_the_requested_wrapper_without_contacting_either_daemon() {
+    let mut fixture = Fixture::new(false);
+    let owner_socket = fixture.root.path().join("owner.sock");
+    let owner = observing_peer(&owner_socket, json!({"status": "not_found"}));
+    let foreign = observing_peer(&fixture.socket, json!({"status": "not_found"}));
+    fixture.lease.schema_version = DURABLE_JOB_LEASE_SCHEMA_VERSION;
+    fixture.lease.daemon_socket_path = Some(owner_socket.clone());
+    // An unrelated corrupt journal makes a complete listing fail.
+    let other = fixture.lease_path.with_file_name("other.json");
+    fs::write(&other, b"broken").unwrap();
+    for phase in ["admission", "sync_up", "finished"] {
+        if phase == "sync_up" {
+            fixture
+                .lease
+                .admit(9_007_199_254_740_993, "worker-a".into(), 1);
+        } else if phase == "finished" {
+            fixture.lease.exit_code = Some(101);
+            fixture.lease.acknowledge_terminal(2);
+        }
+        write_lease(&fixture.lease_path, &fixture.lease);
+        let before = fs::read(&fixture.lease_path).unwrap();
+        let result = output_json(&fixture.spawn("show", None).finish());
+        assert_eq!(
+            result["local_wrapper_id"],
+            fixture.lease.identity.local_wrapper_id
+        );
+        assert_eq!(result["phase"], phase);
+        assert_eq!(result["owner_presence"], "live");
+        assert_eq!(result["daemon_socket_path"], json!(owner_socket));
+        assert_eq!(result["terminal_acknowledged"], phase == "finished");
+        assert_eq!(result["exit_code"], json!(fixture.lease.exit_code));
+        assert!(result.get("recovery").is_none());
+        assert!(result.get("jobs").is_none());
+        if phase == "admission" {
+            assert_eq!(result.get("remote_build_id"), Some(&Value::Null));
+            assert_eq!(result.get("worker_id"), Some(&Value::Null));
+        } else {
+            assert_eq!(result["remote_build_id"], "9007199254740993");
+            assert_eq!(result["worker_id"], "worker-a");
+        }
+        assert_eq!(fs::read(&fixture.lease_path).unwrap(), before);
+    }
+    assert_eq!(fs::read(&other).unwrap(), b"broken");
+    assert!(owner().is_empty());
+    assert!(foreign().is_empty());
+}
+
+#[test]
+fn jobs_show_rejects_missing_mismatched_and_oversized_journals() {
+    let fixture = Fixture::new(true);
+    let other = JobIdentity::new_local();
+    for selector in ["42", "../other", &other.local_wrapper_id] {
+        let output = fixture
+            .jobs_command()
+            .args(["show", selector])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{selector}");
+    }
+    let mut wrong = fixture.lease.clone();
+    wrong.identity.local_wrapper_id = other.local_wrapper_id;
+    write_lease(&fixture.lease_path, &wrong);
+    let output = fixture.spawn("show", None).finish();
+    assert!(!output.status.success());
+    assert!(output_text(&output).contains("identity or schema mismatch"));
+
+    let size = rch_common::job_identity::MAX_JOB_LEASE_JOURNAL_BYTES + 1;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&fixture.lease_path)
+        .unwrap()
+        .set_len(size)
+        .unwrap();
+    let output = fixture.spawn("show", None).finish();
+    assert!(!output.status.success());
+    assert!(output_text(&output).contains("exceeding"), "{output:?}");
+    let listing = fixture.jobs_command().output().unwrap();
+    assert!(!listing.status.success());
+    let document: Value = serde_json::from_slice(&listing.stdout).unwrap();
+    let data = document.get("data").unwrap_or(&document);
+    assert_eq!(data["complete"], false);
+    assert!(
+        data["journal_errors"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("exceeding")
+    );
+    assert_eq!(fs::metadata(&fixture.lease_path).unwrap().len(), size);
+}
+
+#[test]
 fn jobs_json_reports_the_recorded_daemon_without_contacting_it() {
     let mut fixture = Fixture::new(true);
     let owner_socket = fixture.root.path().join("owner.sock");

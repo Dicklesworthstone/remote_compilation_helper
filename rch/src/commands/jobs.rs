@@ -10,6 +10,11 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug, Subcommand)]
 pub enum JobsAction {
+    /// Read one local journal immediately, without waiting or contacting the daemon
+    Show {
+        /// Local wrapper ID (rchw-…) from the original dispatcher
+        wrapper_id: String,
+    },
     /// Follow the original wrapper/result, without starting another build
     Attach {
         wrapper_id: String,
@@ -263,6 +268,15 @@ pub(crate) fn automatic_recovery_ssh_options() -> String {
 
 fn owner_presence(lease: &DurableJobLease) -> OwnerPresence {
     rch_common::process_identity::owner_presence(lease.wrapper_pid, lease.owner_identity().as_ref())
+}
+
+#[cfg(unix)]
+fn presence_label(presence: OwnerPresence) -> &'static str {
+    match presence {
+        OwnerPresence::Live => "live",
+        OwnerPresence::Absent => "absent",
+        OwnerPresence::Unknown => "unknown",
+    }
 }
 
 pub(crate) fn process_matches(lease: &DurableJobLease) -> bool {
@@ -811,15 +825,10 @@ fn read_job_listing(directory: &std::path::Path) -> Result<Value> {
             match observed {
                 Ok(lease) => {
                     let presence = owner_presence(&lease);
-                    let status = match presence {
-                        OwnerPresence::Live => "live",
-                        OwnerPresence::Absent => "absent",
-                        OwnerPresence::Unknown => "unknown",
-                    };
                     jobs.push(json!({
                         "lease": lease,
                         "wrapper_alive": presence == OwnerPresence::Live,
-                        "owner_presence": status,
+                        "owner_presence": presence_label(presence),
                     }));
                 }
                 Err(error) => {
@@ -1016,6 +1025,24 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
     };
     let (wrapper_id, recover, cancel, timeout, cargo_json, local_only, pre_admission) = match action
     {
+        JobsAction::Show { wrapper_id } => {
+            let (_, lease) = DurableLeaseWriter::load_snapshot(&wrapper_id)?;
+            // Report the recorded identity even for an unfinished attempt.
+            // Only attach/recover can supply a reconciled terminal report.
+            let observation = json!({
+                "local_wrapper_id": lease.identity.local_wrapper_id,
+                "remote_build_id": lease.identity.remote_build_id.map(|id| id.to_string()),
+                "worker_id": lease.worker_id,
+                "daemon_socket_path": lease.daemon_socket_path,
+                "state": lease.state,
+                "phase": lease.phase,
+                "owner_presence": presence_label(owner_presence(&lease)),
+                "heartbeat_unix_ms": lease.heartbeat_unix_ms,
+                "exit_code": lease.exit_code,
+                "terminal_acknowledged": lease.terminal_acknowledged,
+            });
+            return emit(ctx, "jobs show", &observation);
+        }
         JobsAction::Forget { job_id } => return forget_build(&job_id, ctx).await,
         JobsAction::Prune { older_than, apply } => return prune_jobs(older_than, apply, ctx).await,
         JobsAction::Attach {
