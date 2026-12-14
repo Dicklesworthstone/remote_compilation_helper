@@ -4660,7 +4660,8 @@ fn exec_result_destination_protects_explicit_cargo_workspace_metadata_before_adm
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "fixture never confirms a worker");
     assert!(!stderr.contains("[RCH-E001]"), "{stderr}");
-    let requests = daemon.finish();
+    let (requests, release_timing) = daemon.finish();
+    assert!(release_timing.is_none(), "no worker was admitted");
     assert_eq!(
         requests.len(),
         2,
