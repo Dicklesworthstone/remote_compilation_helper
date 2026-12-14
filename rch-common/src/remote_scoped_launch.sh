@@ -101,17 +101,27 @@ rch_scope_launch_process() {
         rch_launch_birth=$rch_observed_start
         return 0
     fi
+    # A child can exit between the directory check and stat (bd-1s1an).
+    # Retry once, keeping the original PID even if parsing consumed fields.
+    for rch_launch_pid in "$1" "$1"; do
+        [ -d "/proc/$rch_launch_pid" ] || return 1
+        rch_scope_launch_linux_stat "$rch_launch_pid" && return 0
+        case $? in 1) return 1;; esac
+    done
     [ -d "/proc/$1" ] || return 1
-    IFS= read -r rch_launch_stat < "/proc/$1/stat" 2>/dev/null || return 2
+    return 2
+}
+
+rch_scope_launch_linux_stat() {
+    IFS= read -r rch_launch_stat 2>/dev/null < "/proc/$1/stat" || return 2
     case "$rch_launch_stat" in "$1 ("*") "*) ;; *) return 2;; esac
     rch_launch_stat=${rch_launch_stat##*) }
     set -- $rch_launch_stat
     [ "$#" -ge 20 ] || return 2
     case "$1" in Z|X|x) return 1;; R|S|D|T|t|K|W|P|I) ;; *) return 2;; esac
+    rch_scope_uint "$3" && rch_scope_uint "${20}" && [ "${20}" != 0 ] || return 2
     rch_launch_group=$3
-    shift 19
-    rch_launch_birth=$1
-    rch_scope_uint "$rch_launch_birth" && [ "$rch_launch_birth" != 0 ] || return 2
+    rch_launch_birth=${20}
 }
 
 # Linux uptime is monotonic, including suspend. Keep its hundredths so a cap

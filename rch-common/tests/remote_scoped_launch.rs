@@ -1141,6 +1141,78 @@ rch_scope_launch_clock() {
     }
 
     #[test]
+    fn linux_child_stat_races_preserve_liveness_and_refusal() {
+        // Intercept only read, after the shell opened a real /proc/PID/stat.
+        // A pipe gates the child's exit so the race needs no scheduler luck.
+        let probe = replace_protocol_source(
+            PROTOCOL,
+            "IFS= read -r rch_launch_stat",
+            "IFS= fixture_read -r rch_launch_stat",
+        );
+        let cases = r#"
+fixture_read() {
+    observations=$((observations + 1))
+    case "$fault:$observations" in
+        vanish:1)
+            printf 'exit\n' >&6 || exit 80
+            wait "$child"; result=$?
+            [ "$result" = 125 ] && [ ! -d "/proc/$child" ] || exit 81
+            return 1;;
+        short:1|broken:*) rch_launch_stat="$child (worker) R 2"; return 0;;
+        badbirth:*)
+            rch_launch_stat="$child (worker) R 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 x"
+            return 0;;
+        unreadable:*) return 1;;
+    esac
+    command read "$@"
+}
+mkfifo "$1/gate" || exit 82
+( read -r release < "$1/gate" && exit 125; exit 98 ) &
+child=$!
+exec 6>"$1/gate" || exit 87
+fault=none observations=0
+rch_scope_launch_process "$child" || exit 83
+identity="$rch_launch_group:$rch_launch_birth"
+[ "$observations" = 1 ] && [ -n "$rch_launch_birth" ] || exit 84
+# A successful retry cannot authorize a different birth of the same PID.
+__sl_parent=$child __sl_parent_start=0 fault=short observations=0
+rch_scope_launch_parent_alive && exit 88
+[ "$observations" = 2 ] && [ "$rch_launch_group:$rch_launch_birth" = "$identity" ] || exit 89
+for fault in short broken badbirth unreadable vanish; do
+    observations=0
+    rch_scope_launch_process "$child"
+    code=$?
+    printf '%s %s %s\n' "$fault" "$code" "$observations"
+    if [ "$code" = 0 ]; then
+        [ "$rch_launch_group:$rch_launch_birth" = "$identity" ] || exit 85
+    else
+        [ -z "$rch_launch_group$rch_launch_birth" ] || exit 86
+    fi
+done
+"#;
+        for mut shell in [Command::new("/bin/sh"), Command::new("/bin/bash")] {
+            let dir = tempfile::Builder::new()
+                .prefix("rch-launch-stat-")
+                .disable_cleanup(true)
+                .tempdir()
+                .expect("create the private stat probe directory");
+            let script = dir.path().join("probe.sh");
+            fs::write(&script, format!("{probe}\n{cases}")).expect("write the stat probe");
+            let output = shell
+                .arg(script)
+                .arg(dir.path())
+                .output()
+                .expect("exercise the Linux process probe");
+            assert!(output.status.success(), "{shell:?}: {output:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                "short 0 2\nbroken 2 2\nbadbirth 2 2\nunreadable 2 2\nvanish 1 1\n",
+                "{shell:?}: {output:?}"
+            );
+        }
+    }
+
+    #[test]
     fn scoped_normal_status_waits_for_detached_descendants() {
         for shell in SHELLS {
             let mut f = Fixture::new(shell, false);
