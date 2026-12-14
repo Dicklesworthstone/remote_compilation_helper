@@ -5125,37 +5125,71 @@ impl ClientLeaseCensus {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = progress;
     }
 
-    /// Bind the verdicts to the directory just enumerated and forget names it
-    /// no longer holds. A different directory starts from nothing.
-    fn retain_enumerated(
+    /// Bind the verdicts to the directory just enumerated, drop vanished names,
+    /// and split `journals` into `(reused_count, journals_to_read)` under a
+    /// single mutex acquisition (`bd-sqlbn`).
+    fn partition_reusable(
         &self,
         directory: (u64, u64),
-        present: &std::collections::HashSet<&std::ffi::OsStr>,
-    ) {
+        journals: Vec<(std::ffi::OsString, u64)>,
+        maintenance: bool,
+    ) -> (usize, Vec<(std::ffi::OsString, u64)>) {
         let mut settled = self.settled();
         if settled.directory != Some(directory) {
             settled.journals.clear();
             settled.directory = Some(directory);
         }
-        settled
-            .journals
-            .retain(|name, _| present.contains(name.as_os_str()));
+        if !settled.journals.is_empty() {
+            let present: std::collections::HashSet<&std::ffi::OsStr> =
+                journals.iter().map(|(name, _)| name.as_os_str()).collect();
+            settled
+                .journals
+                .retain(|name, _| present.contains(name.as_os_str()));
+        }
+        if settled.journals.is_empty() {
+            return (0, journals);
+        }
+        let mut reused = 0usize;
+        let mut remaining = Vec::with_capacity(journals.len());
+        for (name, inode) in journals {
+            if inode != 0
+                && settled
+                    .journals
+                    .get(name.as_os_str())
+                    .is_some_and(|verdict| {
+                        verdict.inode == inode && !(maintenance && verdict.reclaimable)
+                    })
+            {
+                reused += 1;
+            } else {
+                remaining.push((name, inode));
+            }
+        }
+        (reused, remaining)
     }
 
-    /// Whether a census may skip this enumerated journal without reading it.
-    fn reuse(
+    fn apply_batch(
         &self,
         directory: (u64, u64),
-        name: &std::ffi::OsStr,
-        inode: u64,
-        maintenance: bool,
-    ) -> bool {
-        let settled = self.settled();
-        inode != 0
-            && settled.directory == Some(directory)
-            && settled.journals.get(name).is_some_and(|verdict| {
-                verdict.inode == inode && !(maintenance && verdict.reclaimable)
-            })
+        remembered: &mut Vec<(std::ffi::OsString, SettledClientLease)>,
+        forgotten: &mut Vec<std::ffi::OsString>,
+    ) {
+        if remembered.is_empty() && forgotten.is_empty() {
+            return;
+        }
+        let mut settled = self.settled();
+        for name in forgotten.drain(..) {
+            settled.journals.remove(&name);
+        }
+        if settled.directory == Some(directory) {
+            for (name, verdict) in remembered.drain(..) {
+                if verdict.inode != 0 {
+                    settled.journals.insert(name, verdict);
+                }
+            }
+        } else {
+            remembered.clear();
+        }
     }
 
     fn remember(&self, directory: (u64, u64), name: &std::ffi::OsStr, verdict: SettledClientLease) {
@@ -5168,6 +5202,224 @@ impl ClientLeaseCensus {
     fn forget(&self, name: &std::ffi::OsStr) {
         self.settled().journals.remove(name);
     }
+}
+
+const ADMISSION_PARALLEL_THRESHOLD: usize = 256;
+const ADMISSION_PARALLEL_MAX_WORKERS: usize = 4;
+const ADMISSION_PARALLEL_CHUNK_SIZE: usize = 64;
+const ADMISSION_CENSUS_FLUSH_BATCH: usize = 256;
+
+enum AdmissionJournalVerdict {
+    Blocked(String),
+    Settled(SettledClientLease),
+    Forget,
+}
+
+struct AdmissionScanContext<'a> {
+    directory: &'a JobLeaseDirectory,
+    lease_dir: &'a std::path::Path,
+    socket: &'a std::path::Path,
+    census_directory: (u64, u64),
+    census: &'a ClientLeaseCensus,
+    progress: &'a ClientLeaseScanProgress,
+    now_unix_ms: u64,
+}
+
+fn inspect_one_admission_journal(
+    scan: &AdmissionScanContext<'_>,
+    name: &std::ffi::OsStr,
+    inode: u64,
+) -> Result<AdmissionJournalVerdict> {
+    let (read_inode, bytes) = match scan.directory.read_lease_bytes_with_inode(name) {
+        Ok(read) => read,
+        Err(error) if lease_journal_not_found(&error) => {
+            // A concurrent supported prune may remove a finished journal
+            // after enumeration. The held parent must still be current;
+            // a renamed/disappeared directory is not proof of quiescence.
+            scan.directory.verify()?;
+            scan.progress.inspected.fetch_add(1, Ordering::Relaxed);
+            return Ok(AdmissionJournalVerdict::Forget);
+        }
+        Err(error) => {
+            return Err(anyhow!(
+                "cannot read {}: {error:#}",
+                scan.lease_dir.join(name).display()
+            ));
+        }
+    };
+    scan.progress.inspected.fetch_add(1, Ordering::Relaxed);
+    if bytes.is_empty() && torn_legacy_lease(&scan.lease_dir.join(name), &bytes) {
+        return Ok(AdmissionJournalVerdict::Forget);
+    }
+    let lease: DurableJobLease = serde_json::from_slice(&bytes).map_err(|error| {
+        anyhow!(
+            "cannot parse {}: {error}",
+            scan.lease_dir.join(name).display()
+        )
+    })?;
+    match lease.is_owned_by_daemon_socket(scan.socket) {
+        Ok(true) => {}
+        Ok(false) => return Ok(AdmissionJournalVerdict::Forget),
+        Err(error) => {
+            return Err(anyhow!(
+                "cannot verify daemon ownership for {}: {error}",
+                scan.lease_dir.join(name).display()
+            ));
+        }
+    }
+    let mut presence = None;
+    if lease_blocks_restart(&lease, scan.now_unix_ms, || {
+        let observed = owner_presence(lease.wrapper_pid, lease.owner_identity().as_ref());
+        presence = Some(observed);
+        observed
+    }) {
+        return Ok(AdmissionJournalVerdict::Blocked(
+            lease.identity.local_wrapper_id,
+        ));
+    }
+    // `lease_reap_candidate` only inspects extension and file stem, so avoid
+    // allocating a full `PathBuf` per settled journal on the cold census path.
+    let reclaimable = lease_reap_candidate(
+        std::path::Path::new(name),
+        &lease,
+        lease.heartbeat_unix_ms,
+        0,
+    ) && lease_bytes_fully_modeled(&bytes, &lease);
+    let settled = (lease.state.is_terminal() && lease.terminal_acknowledged)
+        || (presence == Some(OwnerPresence::Absent)
+            && lease.owner_identity().is_some()
+            && lease.heartbeat_unix_ms <= scan.now_unix_ms);
+    if settled && read_inode == inode {
+        Ok(AdmissionJournalVerdict::Settled(SettledClientLease {
+            inode,
+            reclaimable,
+        }))
+    } else {
+        Ok(AdmissionJournalVerdict::Forget)
+    }
+}
+
+/// Inspect uncached journals in read-only admission mode, fanning out across a
+/// bounded set of scoped worker threads for large directories so a cold 27k+
+/// census stays well within the 3 s restart budget even under worker load
+/// (`bd-sqlbn`). Fails closed on the first read, parse, or ownership error.
+fn inspect_admission_journals(
+    scan: &AdmissionScanContext<'_>,
+    journals: &[(std::ffi::OsString, u64)],
+) -> Result<Vec<String>> {
+    let worker_count = if journals.len() < ADMISSION_PARALLEL_THRESHOLD {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .clamp(1, ADMISSION_PARALLEL_MAX_WORKERS)
+    };
+    if worker_count <= 1 {
+        let mut blocked = Vec::new();
+        let mut remembered = Vec::with_capacity(ADMISSION_CENSUS_FLUSH_BATCH);
+        let mut forgotten = Vec::new();
+        for (name, inode) in journals {
+            match inspect_one_admission_journal(scan, name.as_os_str(), *inode) {
+                Ok(AdmissionJournalVerdict::Blocked(wrapper)) => {
+                    forgotten.push(name.clone());
+                    blocked.push(wrapper);
+                }
+                Ok(AdmissionJournalVerdict::Settled(verdict)) => {
+                    remembered.push((name.clone(), verdict));
+                }
+                Ok(AdmissionJournalVerdict::Forget) => {
+                    forgotten.push(name.clone());
+                }
+                Err(error) => {
+                    scan.census
+                        .apply_batch(scan.census_directory, &mut remembered, &mut forgotten);
+                    return Err(error);
+                }
+            }
+            if remembered.len() + forgotten.len() >= ADMISSION_CENSUS_FLUSH_BATCH {
+                scan.census
+                    .apply_batch(scan.census_directory, &mut remembered, &mut forgotten);
+            }
+        }
+        scan.census
+            .apply_batch(scan.census_directory, &mut remembered, &mut forgotten);
+        return Ok(blocked);
+    }
+
+    let next_index = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let results: Vec<Result<Vec<String>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..worker_count)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut local_blocked = Vec::new();
+                    let mut remembered = Vec::with_capacity(ADMISSION_CENSUS_FLUSH_BATCH);
+                    let mut forgotten = Vec::new();
+                    loop {
+                        if failed.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let start =
+                            next_index.fetch_add(ADMISSION_PARALLEL_CHUNK_SIZE, Ordering::Relaxed);
+                        if start >= journals.len() {
+                            break;
+                        }
+                        let end = (start + ADMISSION_PARALLEL_CHUNK_SIZE).min(journals.len());
+                        for (name, inode) in &journals[start..end] {
+                            if failed.load(Ordering::Acquire) {
+                                break;
+                            }
+                            match inspect_one_admission_journal(scan, name.as_os_str(), *inode) {
+                                Ok(AdmissionJournalVerdict::Blocked(wrapper)) => {
+                                    forgotten.push(name.clone());
+                                    local_blocked.push(wrapper);
+                                }
+                                Ok(AdmissionJournalVerdict::Settled(verdict)) => {
+                                    remembered.push((name.clone(), verdict));
+                                }
+                                Ok(AdmissionJournalVerdict::Forget) => {
+                                    forgotten.push(name.clone());
+                                }
+                                Err(error) => {
+                                    failed.store(true, Ordering::Release);
+                                    scan.census.apply_batch(
+                                        scan.census_directory,
+                                        &mut remembered,
+                                        &mut forgotten,
+                                    );
+                                    return Err(error);
+                                }
+                            }
+                            if remembered.len() + forgotten.len() >= ADMISSION_CENSUS_FLUSH_BATCH {
+                                scan.census.apply_batch(
+                                    scan.census_directory,
+                                    &mut remembered,
+                                    &mut forgotten,
+                                );
+                            }
+                        }
+                    }
+                    scan.census
+                        .apply_batch(scan.census_directory, &mut remembered, &mut forgotten);
+                    Ok(local_blocked)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow!("client lease census worker panicked")))
+            })
+            .collect()
+    });
+    let mut blocked = Vec::new();
+    for result in results {
+        blocked.extend(result?);
+    }
+    Ok(blocked)
 }
 
 #[derive(Clone)]
@@ -5286,23 +5538,50 @@ fn inspect_client_leases(
     progress.enumeration_complete.store(true, Ordering::Release);
 
     let census_directory = directory.identity()?;
-    let present: std::collections::HashSet<&std::ffi::OsStr> =
-        journals.iter().map(|(name, _)| name.as_os_str()).collect();
-    census.retain_enumerated(census_directory, &present);
     // Gates of canonical journals that this enumeration did not see. Each is
     // checked again under its own lock before anything is removed.
-    let orphaned_gates: Vec<String> = gates
-        .iter()
-        .filter_map(|gate| {
-            let wrapper = gate.to_str()?.strip_suffix(".recovery.lock")?;
-            let canonical = wrapper
-                .strip_prefix(LOCAL_WRAPPER_ID_PREFIX)
-                .is_some_and(|id| Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id));
-            let journal = format!("{wrapper}.json");
-            (canonical && !present.contains(std::ffi::OsStr::new(&journal))).then_some(journal)
-        })
-        .collect();
-    drop(present);
+    let orphaned_gates: Vec<String> = if gates.is_empty() {
+        Vec::new()
+    } else {
+        let present: std::collections::HashSet<&std::ffi::OsStr> =
+            journals.iter().map(|(name, _)| name.as_os_str()).collect();
+        gates
+            .iter()
+            .filter_map(|gate| {
+                let wrapper = gate.to_str()?.strip_suffix(".recovery.lock")?;
+                let canonical = wrapper
+                    .strip_prefix(LOCAL_WRAPPER_ID_PREFIX)
+                    .is_some_and(|id| Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id));
+                let journal = format!("{wrapper}.json");
+                (canonical && !present.contains(std::ffi::OsStr::new(&journal))).then_some(journal)
+            })
+            .collect()
+    };
+    let (reused_count, mut journals) =
+        census.partition_reusable(census_directory, journals, maintenance.is_some());
+    if reused_count > 0 {
+        progress
+            .inspected
+            .fetch_add(reused_count, Ordering::Relaxed);
+        progress.reused.fetch_add(reused_count, Ordering::Relaxed);
+    }
+
+    let now_unix_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+    if maintenance.is_none() {
+        let scan = AdmissionScanContext {
+            directory: &directory,
+            lease_dir,
+            socket,
+            census_directory,
+            census,
+            progress,
+            now_unix_ms,
+        };
+        let mut blocked = inspect_admission_journals(&scan, &journals)?;
+        directory.verify()?;
+        blocked.sort();
+        return Ok(blocked);
+    }
 
     if let Some(maintenance) = maintenance {
         journals.sort();
@@ -5317,7 +5596,6 @@ fn inspect_client_leases(
         }
     }
 
-    let now_unix_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
     let mut blocked = Vec::new();
     // Every cleanup attempt, including a no-recipe journal, shares these
     // budgets. Exhaustion defers mutations, never the remaining census.
@@ -5327,11 +5605,6 @@ fn inspect_client_leases(
     let mut cleanup_payload_bytes = rch_common::job_identity::JOB_CUSTODY_RELEASE_MAX_BYTES;
     let mut cleanup_journal_bytes = rch_common::job_identity::MAX_JOB_LEASE_JOURNAL_BYTES;
     for (name, inode) in journals {
-        if census.reuse(census_directory, &name, inode, maintenance.is_some()) {
-            progress.inspected.fetch_add(1, Ordering::Relaxed);
-            progress.reused.fetch_add(1, Ordering::Relaxed);
-            continue;
-        }
         let path = lease_dir.join(&name);
         let (read_inode, bytes) = match directory.read_lease_bytes_with_inode(&name) {
             Ok(read) => read,
@@ -12693,6 +12966,72 @@ mod tests {
             );
             assert!(active_path.exists());
         }
+    }
+
+    #[test]
+    fn parallel_admission_census_fails_closed_on_malformed_tail_and_caches_settled() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        let stale = now - LEASE_REAP_RETENTION_MS - 1;
+        let mut history = make_test_lease(stale, std::process::id());
+        history.acknowledge_terminal(stale);
+        history.recovery = Some(serde_json::json!({"retired": true}));
+        // Exceed ADMISSION_PARALLEL_THRESHOLD (256) so parallel workers run.
+        for index in 0..400u128 {
+            history.identity.local_wrapper_id = format!("rchw-{}", Uuid::from_u128(index + 1));
+            let path = dir
+                .path()
+                .join(format!("{}.json", history.identity.local_wrapper_id));
+            write_private_test_journal(&path, &serde_json::to_vec(&history).unwrap());
+        }
+        let active = make_test_lease(now, std::process::id());
+        let active_path = dir
+            .path()
+            .join(format!("{}.json", active.identity.local_wrapper_id));
+        write_private_test_journal(&active_path, &serde_json::to_vec(&active).unwrap());
+
+        let census = ClientLeaseCensus::default();
+        let progress1 = ClientLeaseScanProgress::default();
+        let blocked1 = inspect_client_leases(
+            dir.path(),
+            std::path::Path::new("/tmp/test.sock"),
+            ClientLeaseScanMode::Admission,
+            &census,
+            &progress1,
+            |_| panic!("admission census must not attempt cleanup"),
+        )
+        .unwrap();
+        assert_eq!(blocked1, vec![active.identity.local_wrapper_id.clone()]);
+        assert_eq!(progress1.inspected.load(Ordering::Relaxed), 401);
+        assert_eq!(progress1.reused.load(Ordering::Relaxed), 0);
+
+        // Second pass reuses all 400 settled journals without rereading them.
+        let progress2 = ClientLeaseScanProgress::default();
+        let blocked2 = inspect_client_leases(
+            dir.path(),
+            std::path::Path::new("/tmp/test.sock"),
+            ClientLeaseScanMode::Admission,
+            &census,
+            &progress2,
+            |_| panic!("admission census must not attempt cleanup"),
+        )
+        .unwrap();
+        assert_eq!(blocked2, vec![active.identity.local_wrapper_id.clone()]);
+        assert_eq!(progress2.inspected.load(Ordering::Relaxed), 401);
+        assert_eq!(progress2.reused.load(Ordering::Relaxed), 400);
+
+        // A malformed journal anywhere in a parallel batch must fail closed.
+        write_private_test_journal(&dir.path().join("rchw-malformed.json"), b"{not valid json");
+        let err = inspect_client_leases(
+            dir.path(),
+            std::path::Path::new("/tmp/test.sock"),
+            ClientLeaseScanMode::Admission,
+            &ClientLeaseCensus::default(),
+            &ClientLeaseScanProgress::default(),
+            |_| panic!("admission census must not attempt cleanup"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("cannot parse"), "{err:#}");
     }
 
     /// Every rch writer publishes a journal by renaming a complete private
