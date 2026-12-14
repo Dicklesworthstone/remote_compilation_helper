@@ -5804,6 +5804,75 @@ sleep() { rch_cancel_test_clock=$((rch_cancel_test_clock + 1500)); }
         }
     }
 
+    // Exercise the actual daemon script and receipt parser, including the V2
+    // systemd lookup after a real leader exits. An unwritable TMPDIR alone
+    // cannot detect shells which fall back to /tmp for a large here-document.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires systemd user scopes, private tmpfs and a matching RCH_WKR_BIN"]
+    fn remote_cancel_on_full_tmpfs() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        const RECORD: &str = "/tmp/rch-full/42.pgid";
+        let launch = format!(
+            "{}\nrch_remote_record \"$1\" 42 || exit $?",
+            rch_common::REMOTE_PROCESS_IDENTITY_SCRIPT
+        );
+        let output = std::process::Command::new("systemd-run")
+            .args([
+                "--user",
+                "--wait",
+                "--pipe",
+                "--collect",
+                "--quiet",
+                "--expand-environment=no",
+                "--property=RuntimeMaxSec=90",
+                "--property=TemporaryFileSystem=/tmp:size=2M,mode=1777,nosuid,nodev",
+                "--",
+                "/bin/sh",
+                "-ec",
+                r#"
+export LC_ALL=C TMPDIR=/tmp HOME=/tmp/rch-full RCH_WKR_BIN="$1"
+stage=isolation
+trap 'rc=$?; if test "$rc" != 0; then echo "failed at $stage ($rc)" >&2; fi' EXIT
+test "$(stat -c %d /tmp)" != "$2"
+test "$(stat -fc %T /tmp)" = tmpfs
+test "$(df -k --output=size /tmp | tail -1 | tr -d ' ')" = 2048
+stage=admission
+umask 077
+mkdir -p "$HOME/.config/rch"
+printf 'version=1\nsystemd_slice=app.slice\n' > "$HOME/.config/rch/worker-execution.conf"
+"$RCH_WKR_BIN" setsid -- /bin/sh -c "$3" rch-test "$4"
+grep -q '^RCH_REMOTE_PROCESS_V2:42:' "$4"
+before=$(cksum "$4")
+stage=fill
+# Exhaust the record directory and the shell's fallback scratch together.
+if failure=$(dd if=/dev/zero of="$HOME/filler" bs=65536 count=33 2>&1); then exit 20; fi
+case "$failure" in *"No space left on device"*) ;; *) echo "$failure" >&2; exit 21;; esac
+test "$(stat -fc %a /tmp)" = 0
+stage=wrong-build
+wrong=0
+/bin/sh -c "$5" || wrong=$?
+test "$wrong" = 43
+stage=confirmation
+/bin/sh -c "$6"
+stage=retention
+test "$(cksum "$4")" = "$before"
+test "$(stat -fc %a /tmp)" = 0
+"#,
+                "rch-full-tmpfs",
+            ])
+            .arg(rch_common::testing::worker_binary())
+            .arg(std::fs::metadata("/tmp").unwrap().dev().to_string())
+            .arg(launch)
+            .arg(RECORD)
+            .arg(build_remote_kill_script(Some(RECORD), 43))
+            .arg(build_remote_kill_script(Some(RECORD), 42))
+            .output()
+            .expect("start isolated systemd worker");
+        assert!(remote_kill_confirmed(&output, 42), "{output:?}");
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn remote_cancel_real_process_group_is_verified_and_retryable() {
