@@ -86,7 +86,9 @@ struct IsolatedEnv {
 /// user repositories are never touched.
 fn create_convergence_harness(test_name: &str) -> HarnessResult<IsolatedEnv> {
     let target_dir = resolve_target_debug_dir();
-    let private_root = tempfile::TempDir::new()?;
+    // Under a worker's TMPDIR the daemon socket path exceeds sun_path, so the
+    // whole fixture lives in a short private directory under /tmp.
+    let private_root = rch_common::testing::short_socket_dir();
     let projects_root = private_root.path().join("projects");
     let xdg_root = private_root.path().join("xdg");
     let xdg_rch = xdg_root.join("rch");
@@ -103,6 +105,28 @@ fn create_convergence_harness(test_name: &str) -> HarnessResult<IsolatedEnv> {
     );
     std::fs::write(xdg_rch.join("config.toml"), config_toml)?;
 
+    // The daemon's socket is also the configured shared socket, so on a host
+    // with an rchd systemd unit (every fleet worker has a user or system one)
+    // it would start that unit and exit instead of serving this fixture. Its
+    // PATH starts with a `systemctl` that reports no rchd unit, as on a host
+    // without one; any other call fails.
+    let no_unit_bin = private_root.path().join("no-rchd-unit-bin");
+    std::fs::create_dir_all(&no_unit_bin)?;
+    let systemctl = no_unit_bin.join("systemctl");
+    std::fs::write(
+        &systemctl,
+        "#!/bin/sh\ncase \" $* \" in\n*\" is-enabled rchd \"*) echo not-found; exit 1;;\n*\" show rchd \"*) exit 0;;\nesac\necho \"unexpected systemctl $*\" >&2\nexit 99\n",
+    )?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let daemon_path = format!(
+        "{}:{}",
+        no_unit_bin.display(),
+        std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string())
+    );
+
     let harness = TestHarnessBuilder::new(test_name)
         .cleanup_on_success(true)
         .cleanup_on_failure(false)
@@ -110,10 +134,11 @@ fn create_convergence_harness(test_name: &str) -> HarnessResult<IsolatedEnv> {
         .rchd_binary(PathBuf::from(env!("CARGO_BIN_EXE_rchd")))
         .rch_binary(target_dir.join("rch"))
         .rch_wkr_binary(target_dir.join("rch-wkr"))
-        .env("XDG_CONFIG_HOME", xdg_root.to_string_lossy())
-        .env("RCH_SOCKET_PATH", socket_path.to_string_lossy())
+        .env("XDG_CONFIG_HOME", &xdg_root.to_string_lossy())
+        .env("RCH_SOCKET_PATH", &socket_path.to_string_lossy())
         .env("RCH_MOCK_SSH", "1")
         .env("RCH_MOCK_SSH_STDOUT", "health_check\n")
+        .env("PATH", &daemon_path)
         .build()?;
 
     Ok(IsolatedEnv {
