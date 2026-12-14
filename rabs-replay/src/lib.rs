@@ -38,7 +38,7 @@ pub mod shadow_pipeline;
 pub mod stratified_selection;
 
 use rabs_protocol::invocation_record::NormalizedOutcome;
-use rabs_protocol::redaction::REDACTED;
+use rabs_protocol::redaction::{REDACTED, TRUNCATED, correlation_hash};
 
 /// One replayable invocation, reconstructed from a corpus line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,18 +90,57 @@ pub fn parse_corpus_line(line: &str) -> Result<ReplayCommand, ReplaySkip> {
             .ok_or_else(|| ReplaySkip::MalformedRecord {
                 detail: "argv element not a string".to_owned(),
             })?;
-        if text.contains(REDACTED) {
+        if text.contains(REDACTED) || text.contains(TRUNCATED) {
             return Err(ReplaySkip::RedactedArgv);
         }
         parts.push(text.to_owned());
     }
-    let command = parts.join(" ");
+    if parts.first().is_none_or(String::is_empty) {
+        return Err(ReplaySkip::MalformedRecord {
+            detail: "missing command".into(),
+        });
+    }
+    let command = match value.get("argv_encoding") {
+        Some(encoding) if encoding == "literal-argv.v1" => {
+            // Reconstruct only byte-identical words. RawBytes escapes non-ASCII,
+            // control bytes and backslashes for display. A digest over those
+            // display bytes cannot stand in for the original argv.
+            let mut raw = Vec::new();
+            for word in &parts {
+                if !word
+                    .bytes()
+                    .all(|b| (0x20..=0x7e).contains(&b) && b != b'\\')
+                {
+                    return Err(ReplaySkip::RedactedArgv);
+                }
+                raw.extend_from_slice(word.as_bytes());
+                raw.push(0);
+            }
+            if value["argv_correlation"].as_u64() != Some(correlation_hash(&raw)) {
+                return Err(ReplaySkip::RedactedArgv);
+            }
+            // Both replay paths use sh -c. Quote even empty words and the
+            // program name so a literal argument cannot become shell syntax.
+            parts
+                .iter()
+                .map(|word| format!("'{}'", word.replace('\'', "'\\''")))
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+        None if value.get("timing").is_none() && !parts.iter().any(|s| s.contains('\\')) => {
+            parts.join(" ")
+        }
+        _ => return Err(ReplaySkip::RedactedArgv),
+    };
     let cwd = value["cwd_redacted"]
         .as_str()
         .ok_or_else(|| ReplaySkip::MalformedRecord {
             detail: "cwd_redacted missing".to_owned(),
         })?
         .to_owned();
+    if cwd.contains('\\') || cwd == "~" || cwd.starts_with("~/") {
+        return Err(ReplaySkip::RedactedArgv);
+    }
     let outcome = match (
         value["outcome_kind"].as_str(),
         value["outcome_value"].as_i64(),
@@ -384,6 +423,40 @@ mod tests {
                 stderr_digest: 0xBEEF,
                 duration_ms: 1,
             }
+        }
+    }
+
+    #[test]
+    fn b007_literal_words_round_trip_but_presentation_bytes_cannot_execute() {
+        let line = |word: &str| {
+            let argv = ["printf", "<%s>", word, ""].map(RawBytes::from);
+            let record = InvocationRecord::capture(
+                ToolKind::CargoWholeCommand,
+                &argv,
+                &[],
+                &RawBytes::from("/tmp"),
+                "",
+                NormalizedOutcome::Exited(0),
+                1,
+            );
+            let mut value: serde_json::Value = serde_json::from_str(&spool_line(&record)).unwrap();
+            value["argv_encoding"] = "literal-argv.v1".into();
+            value
+        };
+        let mut valid = line("two 'words' $HOME");
+        let invocation = parse_corpus_line(&valid.to_string()).unwrap();
+        let result = StockPath.execute(&invocation);
+        assert_eq!(result.outcome, Some(NormalizedOutcome::Exited(0)));
+        assert_eq!(
+            result.stdout_digest,
+            correlation_hash(b"<two 'words' $HOME><>")
+        );
+        valid["argv_redacted"][2] = "changed".into();
+        for rejected in [valid, line("é"), line("a\\b"), line("a\nb"), line(REDACTED)] {
+            assert_eq!(
+                parse_corpus_line(&rejected.to_string()),
+                Err(ReplaySkip::RedactedArgv)
+            );
         }
     }
 

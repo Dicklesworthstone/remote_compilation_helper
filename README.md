@@ -1103,6 +1103,133 @@ hold, verify and release that subject separately using its full object key.
 The [quarantine recovery example](docs/rabs-cas-maintenance.md#recover-a-checksum-failure)
 shows both commands and the limits of byte verification.
 
+### Measuring concurrent builds with rabs-replay
+
+Fifteen commands in a log can describe one agent working through a list or
+fifteen agents waiting for results at the same time. The distinction matters
+when sizing a fleet. Sharing compiler work can help the second group even if
+it makes little difference to the first.
+
+Give each benchmark run a fresh `RCH_BENCH_SESSION` value. Share that value
+across the participating agents and give each agent a stable, distinct
+`RCH_BENCH_AGENT` for the entire run. An agent that retries a command keeps
+its identity. The following example runs one participant in a Rust project.
+Use your own run identifier and project on each participant.
+
+```bash
+RCH_BENCH_SESSION=workspace-trial-17 RCH_BENCH_AGENT=agent-03 \
+  rch exec --require-remote -- cargo check --workspace
+```
+
+The [invocation recorder](rch/src/hook/rabs_recorder.rs) writes a line for
+each observed, completed offload it can represent, including a failed
+compilation. It covers Cargo commands, Nextest, rustc and supported native C
+and C++ compilers. It stores correlation digests of the two labels. Use
+opaque labels and treat the spool as private. Redacted commands and paths
+can still reveal project details. Local fallback, unsupported tools and
+dropped writes leave gaps, so compare the record count with the workload
+you launched.
+
+For `rch exec`, the recorder applies redaction to individual command
+arguments before writing a line. Each argument contributes its own byte
+sequence and a zero separator to the correlation digest. A shell string
+without known boundaries, credential-like flags, configuration expressions,
+URLs, and complex or oversized argument lists leave an opaque marker.
+The environment display keeps only simple toolchain and target tags.
+Identities, durations and outcomes remain useful for counting even if a
+command cannot be reconstructed. For `literal-argv.v1`, the replay reader
+checks the displayed arguments against the digest and quotes each word
+independently. The digest checks consistency. It cannot authenticate a
+file. Only execute traces from a source you trust.
+
+Build the analysis binary from the RCH checkout with
+`cargo build --locked -p rabs-replay --bin rabs-replay`. With the binary on
+your `PATH`, inspect the Linux caller's spool as follows. On macOS, use
+`$HOME/Library/Caches/rch/rabs-corpus/invocations.ndjsonl`.
+
+```bash
+spool="${XDG_CACHE_HOME:-$HOME/.cache}/rch/rabs-corpus/invocations.ndjsonl"
+rabs-replay inspect "$spool" --json | jq '.concurrency, .intent_to_green'
+rabs-replay stratify "$spool" --min-overlap 15 --per-stratum 3 --json |
+  jq '{concurrency, selected_count, selected_indexes, skipped_malformed}'
+```
+
+The spool rotates at 64 MiB with one previous generation under the suffix
+`.1`. For a reproducible trial, take a private snapshot after all participants
+finish and include both generations if the trial crossed a rotation.
+The reports summarize the entire input. Use a distinct spool or extract
+the desired run by its `timing.session` digest when comparing trials.
+
+#### Which interval does a record describe?
+
+| Field | What the caller measured |
+|---|---|
+| `timing.ingress_unix_ms` and `timing.completion_unix_ms` | Wall-clock observations at wrapper ingress and when the remote execution pipeline returns. These help match a trace to external logs. |
+| `timing.start_ns` and `timing.end_ns` | Readings of the caller's monotonic clock. For `rch exec` the interval includes admission, retries, transfer and retrieval up to the result. It excludes the final worker release and spool write. |
+| `timing.elapsed_ns` | Difference between those two readings, checked when replay parses the line. |
+| `duration_ms` | Command duration reported by the execution pipeline, used for duration buckets. |
+| `recorded_at_unix_ms` | Time the spool writer prepared the record. A busy writer can receive several completions together or out of order. |
+
+Suppose one agent runs from millisecond 10 to 110 and another from 110 to
+111. The [overlap calculation](rabs-replay/src/scenario_labels.rs) processes
+the first end before the second start. The peak is one. Counting forward
+from the two completion times would put the first agent in the interval
+`[110, 210)` and invent a second concurrent agent. Counting active identities
+also keeps two overlapping commands from one agent from doubling its weight.
+
+Both reports compute concurrency across the full input before sampling.
+`eligible_records` counts identified invocations with valid version 2 timing.
+`unknown_timing` covers legacy and invalid intervals. `missing_identity`
+counts valid intervals without both tags. Ordinary duration and outcome
+reports still include readable older records. With `--min-overlap`, only
+invocations present during a proven overlap of that size enter the sample.
+`selected_indexes` are zero-based positions among nonempty input lines.
+The cap applies separately to each combination of repository, tool,
+toolchain and duration bucket. A sample of three records can therefore
+come from an observed fifteen-agent storm.
+
+The [intent-to-green report](rabs-replay/src/intent_to_green.rs) follows
+one agent in one repository, run and clock domain. It starts at the first
+invocation after the preceding success and ends at the first successful
+completion in that sequence. A failed check followed by a successful test
+includes the time between them. Another agent's success leaves that loop
+open. Read `unresolved_loops` alongside the percentiles to see how much
+work never reached green.
+
+#### Reading a trace from several callers
+
+Worker placement can vary within a run. The clock that matters belongs to
+the machine running `rch exec`. A reboot or a different Linux time namespace
+can give its monotonic clock a different origin. Within one run, replay
+uses the largest proven peak across those domains as a lower bound. An
+upper bound allows their local peaks to coincide, capped by the number of
+distinct agents. Different runs never add together. If `peak_overlap` is
+14 and `possible_peak_overlap` is 15, `storm_ge_15` stays false.
+
+When an independent clock measurement is available, both commands accept
+`--clock-bounds FILE`. The file maps each participating domain into the
+same reference clock. The following example illustrates the units and
+shape. Substitute measured bounds including drift throughout the validity
+window and use the exact integer digests from the spool.
+
+```json
+{
+  "schema": "rabs.clock-bounds.v1",
+  "bounds": [
+    {"session": 17, "clock_domain": 41, "valid_from_ns": 0, "valid_through_ns": 9000000000, "min_offset_ns": 0, "max_offset_ns": 0},
+    {"session": 17, "clock_domain": 52, "valid_from_ns": 0, "valid_through_ns": 9000000000, "min_offset_ns": -1200000, "max_offset_ns": -800000}
+  ]
+}
+```
+
+Add the signed offset to the local reading to obtain reference time.
+The guaranteed interval uses the latest possible start and earliest
+possible end. The possible interval uses the earliest start and latest
+end. If the calibration window misses even one endpoint for a domain in
+that run, replay retains the local evidence and leaves that domain out of
+the calibrated join. The caller supplies the measurements. Replay cannot
+establish their accuracy from matching wall-clock timestamps.
+
 ### Named Cargo JSON for installer consumers
 
 An installer can request caller-visible Cargo JSON when building named binaries
