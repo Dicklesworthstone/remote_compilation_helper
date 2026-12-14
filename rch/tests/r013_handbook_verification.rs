@@ -334,7 +334,7 @@ fn r013_executes_incident_commands_recovery_proof_faults_and_rollback_against_pa
         let mut store = SqlMetadataStore::open(engine).expect("open metadata store");
 
         let authority = AuthorityRow {
-            digest: td("rabs.authority.sha256.v1", 0xAA),
+            digest: td(rabs_cas::publication::AUTHORITY_DIGEST_DOMAIN, 0xAA),
             cluster_id: "local".to_owned(),
             incarnation: 1,
             term: 1,
@@ -374,8 +374,8 @@ fn r013_executes_incident_commands_recovery_proof_faults_and_rollback_against_pa
                 .expect("record 12-component provenance");
         }
 
-        let manifest_a = td("rabs.manifest.sha256.v1", 0x51);
-        let evidence_a = td("rabs.evidence.sha256.v1", 0x61);
+        let manifest_a = td("rabs.object.sha256.v1", 0x51);
+        let evidence_a = td("rabs.object.sha256.v1", 0x61);
         store.record_object(&manifest_a, 128).expect("manifest obj");
         store
             .record_manifest(&manifest_a, "artifact-bundle", 1)
@@ -392,7 +392,7 @@ fn r013_executes_incident_commands_recovery_proof_faults_and_rollback_against_pa
                 None,
                 &PublicationRow {
                     action_key: key_a_digest.clone(),
-                    descriptor_digest: td("rabs.action-descriptor.sha256.v1", 0x71),
+                    descriptor_digest: td("rabs.descriptor.sha256.v1", 0x71),
                     manifest_digest: manifest_a,
                     evidence_digest: evidence_a,
                     winner_generation: 10,
@@ -406,8 +406,8 @@ fn r013_executes_incident_commands_recovery_proof_faults_and_rollback_against_pa
             .expect("commit publication a");
 
         // Publish and quarantine action_b to exercise recorded-serving-blocker.
-        let manifest_b = td("rabs.manifest.sha256.v1", 0x52);
-        let evidence_b = td("rabs.evidence.sha256.v1", 0x62);
+        let manifest_b = td("rabs.object.sha256.v1", 0x52);
+        let evidence_b = td("rabs.object.sha256.v1", 0x62);
         store.record_object(&manifest_b, 128).expect("manifest b");
         store
             .record_manifest(&manifest_b, "artifact-bundle", 1)
@@ -424,7 +424,7 @@ fn r013_executes_incident_commands_recovery_proof_faults_and_rollback_against_pa
                 None,
                 &PublicationRow {
                     action_key: key_b_digest.clone(),
-                    descriptor_digest: td("rabs.action-descriptor.sha256.v1", 0x72),
+                    descriptor_digest: td("rabs.descriptor.sha256.v1", 0x72),
                     manifest_digest: manifest_b,
                     evidence_digest: evidence_b,
                     winner_generation: 11,
