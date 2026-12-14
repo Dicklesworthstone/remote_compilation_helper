@@ -1964,6 +1964,36 @@ compiler/rsync activity to the normal recovery protocol. See the
 for diagnostics, legacy registry handling, and the native-worker acceptance
 still required for [#111](https://github.com/Dicklesworthstone/remote_compilation_helper/issues/111).
 
+### Why a worker can refuse a build before compilation
+
+A worker can accept a reservation and still be unable to prepare a safe source
+tree. Before uploading files, RCH checks the destination and initializes the
+source registry. The worker supervises that operation in a private session.
+Even if the initializer prints the expected reply, a descendant might still
+hold a lock or write to the tree. The observer checks that the session has
+stopped before it forwards a successful reply.
+
+When `RCH_SOURCE_NAMESPACE_PRE_ADMISSION_FAILED` appears, use the worker, build
+ID and stage to trace that attempt. A metadata-lock timeout means the initializer
+couldn't acquire the registry lock within five seconds. A live-checkout refusal
+protects an occupied destination. `RCH_SOURCE_NAMESPACE_CONTROL_UNSETTLED`
+means the observer couldn't confirm execution or teardown. Its reason can
+distinguish an expired deadline from an incomplete process census.
+
+Linux workers sample `/proc/pressure/io` when reporting an unsettled operation.
+For example, `io_psi_full_avg10=42.00 io_psi_full_avg60=8.50` describes a recent
+spike. The kernel estimates that all non-idle tasks were stalled on I/O for
+42% of the time on the short average, compared with 8.5% on the longer one.
+`io_psi=unavailable` means the worker couldn't obtain a complete sample.
+Older workers can omit the fields entirely.
+
+Use the [incident query](docs/runbooks/reliability-operations.md#reading-source-setup-incidents)
+to compare repeated refusals. The sample covers the whole host. A busy disk
+can still serve other tasks, and a quiet disk at the next poll can miss an
+earlier stall. RCH keeps this observation separate from the admission decision.
+Retry still depends on the daemon confirming the original attempt's terminal
+state and release.
+
 ### Config + Diagnostics
 
 ```bash

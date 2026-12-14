@@ -18,15 +18,17 @@ the reversible, audited primitives below, never blind `pkill`/`rm -rf`.
 
 ### System Posture
 
-| Posture | Meaning |
-|---------|---------|
-| `remote-ready` | All workers healthy, remote compilation available |
-| `degraded` | Some workers unhealthy, partial remote capability |
-| `local-only` | No workers available, builds run locally (fail-open) |
+| JSON posture | Meaning |
+|--------------|---------|
+| `remote_ready` | Remote capacity is available and the fleet is healthy. Individual jobs can still have placement constraints. |
+| `degraded` | Remote capacity remains, with unhealthy or pressure-blocked workers. |
+| `local_only` | No usable remote capacity. Strict remote commands still refuse local execution. |
+| `admission_closed` | The daemon has closed admission even if workers have free slots. |
+| `readiness_unknown` | Readiness evidence is stale, incomplete or inconsistent. Check the daemon before relying on slot counts. |
 
 Check current posture:
 ```bash
-rch status --json | jq '.posture'
+rch status --json | jq -er '.data.posture'
 rch status --remediation            # human bands: fleet, admissibility, proof queue, pressure, telemetry, incidents
 ```
 
@@ -49,11 +51,11 @@ operator runbooks for remediation codes use `RCH-Rnnn` (see
 | Range | Category | Examples |
 |-------|----------|---------|
 | `RCH-E0xx` | Configuration | Missing workers.toml, invalid config |
-| `RCH-E1xx` | Transfer/sync | File transfer failures, hash mismatches |
-| `RCH-E2xx` | Build execution | Compilation failures, timeout |
-| `RCH-E3xx` | Convergence | Repo sync failures, drift detected |
-| `RCH-E4xx` | Daemon/service | Daemon unreachable, timeout, socket errors |
-| `RCH-E5xx` | Storage/disk | Pressure critical, cleanup failed |
+| `RCH-E1xx` | Network | SSH connection, authentication or host key failure |
+| `RCH-E2xx` | Worker | Worker unavailable, storage pressure, missing telemetry |
+| `RCH-E3xx` | Build | Compilation, execution, cancellation or output delivery failure |
+| `RCH-E4xx` | Transfer | Source synchronization or destination path error |
+| `RCH-E5xx` | Internal | Daemon protocol or inter-process communication error |
 
 ## Failure Modes and Remediation
 
@@ -237,12 +239,63 @@ or the word `Killed` alone:
 | `RCH_SOURCE_REGISTRY_INTERRUPTED` | A registry step exited unexpectedly; retain its `operation`, `stage`, `status` and identity. |
 | `RCH_SOURCE_PAIR_PUBLICATION_UNCONFIRMED` | A pair owner or exact release receipt could not complete publication or durability confirmation. Preserve its records and retry the owning lease; a visible record does not by itself acknowledge release. |
 | `RCH_SOURCE_PAIR_OWNERSHIP_UNCONFIRMED` | Pair custody is missing, malformed, changed or inconsistent with the requested identity. A free lock or an old receipt cannot replace conflicting owner evidence. |
-| `RCH_SOURCE_NAMESPACE_PROCESS_TERMINATED`, `RCH_SOURCE_NAMESPACE_CONTROL_UNSETTLED`, or `RCH_SOURCE_NAMESPACE_INTERRUPTED` | The program terminated, teardown was not confirmed, or the worker supplied no diagnostic. These do not establish whether the cause was an external signal, a deadline, OOM, or another infrastructure fault. Since v2.1.44, `CONTROL_UNSETTLED` ends with the check that failed, after `unconfirmed:`; a message that ends at `unconfirmed` comes from an older worker. |
+| `RCH_SOURCE_NAMESPACE_PROCESS_TERMINATED`, `RCH_SOURCE_NAMESPACE_CONTROL_UNSETTLED`, or `RCH_SOURCE_NAMESPACE_INTERRUPTED` | The program terminated, teardown was unconfirmed, or the worker supplied no diagnostic. For `CONTROL_UNSETTLED` read the failed check after `unconfirmed:`. Older workers can end at `unconfirmed`. A signal alone cannot identify its sender. |
 | `RCH_SOURCE_LOCK_HEARTBEAT_EXPIRED`, `RCH_SOURCE_LOCK_DISCONNECTED`, or `RCH_SOURCE_LOCK_RELEASE_TIMEOUT` | The control session expired or lost its release protocol. Durable ownership remains for recovery. |
 | `RCH_SOURCE_LOCK_PROCESS_TERMINATED` or `RCH_SOURCE_LOCK_SUPERVISOR_TERMINATED` | The holder or its supervisor terminated. A process exit alone does not authorize retiring the durable claim. |
 | `RCH_SOURCE_CANCELLATION_UNSETTLED` | Worker evidence or its lock namespace could not be verified. The accompanying reason identifies what must be resolved before retrying. |
 | `RCH_SOURCE_CLAIM_RETENTION_DEFERRED` | Receipt collection could not confirm the retained cancellation fence's durability. Both records remain; this does not grant cleanup authority. |
 | `RCH_GC_LEGACY_SOURCE_OWNERSHIP_UNKNOWN` | A legacy active claim is malformed or unsafe to read. GC cannot prove the candidate unowned and preserves both the record and source tree. |
+
+#### Reading source setup incidents
+
+On the dispatcher, print UTC time, worker, build ID, stage and failed check
+for unsettled setup attempts. If `[remediation.incident_ledger].path` is
+configured, use that path for `ledger`. Keep build IDs as strings because they
+can exceed the exact integer range of a JSON consumer.
+
+```bash
+ledger=${RCH_STATE_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/rch}/incidents.jsonl
+jq -r '
+  (.details.error? // "") as $error
+  | select($error | type == "string")
+  | ($error | capture("RCH_SOURCE_NAMESPACE_PRE_ADMISSION_FAILED worker=(?<worker>[^ ]+) build=(?<id>[0-9]+) stage=(?<stage>[^:]+):")) as $job
+  | ($error | split("RCH_SOURCE_NAMESPACE_CONTROL_UNSETTLED cause=execution-or-process-settlement-unconfirmed")) as $parts
+  | select(($parts | length) == 2)
+  | (if ($error | endswith("…")) then "truncated"
+     elif $parts[1] == "" then "reason unavailable"
+     else ($parts[1] | ltrimstr(": ")) end) as $reason
+  | [(.occurred_at_unix_ms / 1000 | todateiso8601), $job.worker, $job.id,
+     $job.stage, $reason]
+  | @tsv
+' "$ledger"
+```
+
+This lists recorded incidents. A successful retry can leave the earlier
+refusal in the ledger. The hook bounds the error text to 600 characters
+plus an ellipsis. Use the original stderr when the reason is truncated.
+An empty result can also reflect ledger rotation or a missing marker.
+
+On Linux, `io_psi_full_avg10` and `io_psi_full_avg60` are the kernel's
+short and longer averages of the percentage of time all non-idle tasks
+were waiting for I/O. The observer reads them at refusal. A value of
+`0.00` is a measurement. `io_psi=unavailable` means the sample was missing
+or invalid. An older worker can report the failed check without either.
+
+Compare that evidence with the daemon's latest view of the same worker.
+Check the age and freshness before interpreting the busiest device's
+utilization or the memory pressure score.
+
+```bash
+rch status --json | jq '.data.daemon.workers[] |
+  {id, pressure_state, pressure_reason_code, pressure_telemetry_age_secs,
+   pressure_telemetry_fresh, pressure_disk_io_util_pct, pressure_memory_pressure}'
+```
+
+The daemon considers disk headroom, device utilization and memory pressure
+at admission. The worker's I/O stall sample comes later and covers the whole
+host. Compare several attempts on the same worker before attributing delays
+to storage. A failed process census or disconnected guardian merits its own
+investigation even on a busy host.
 
 #### Namespace failure, daemon completion and readmission
 
@@ -926,7 +979,7 @@ worker fixtures:
 **Diagnosis:**
 ```bash
 rch doctor --reliability --scope pressure
-rch status --json | jq '.daemon.workers[] | select(.pressure_state == "critical")'
+rch status --json | jq '.data.daemon.workers[] | select(.pressure_state == "critical")'
 ssh <user>@<host> 'df -h / /tmp'
 ```
 
@@ -956,7 +1009,7 @@ hence the lsof guard and active-build-protected reaper.
 **Diagnosis:**
 ```bash
 rch doctor --reliability --scope convergence
-rch status --json | jq '.convergence.workers[] | select(.drift_state != "ready")'
+rch status --json | jq '.data.convergence | {status, pending: [.workers[]? | select(.drift_state != "ready")]}'
 ```
 
 **Remediation:** the daemon converges drift automatically; to force a repair,
@@ -1015,7 +1068,7 @@ rch doctor --reliability --check-schemas
 atomic, verified deploy (do not hand-patch a worker binary):
 ```bash
 rch fleet deploy --worker <id> --force --verify
-rch status --json | jq '.schema_version'
+rch status --json | jq -er '.data.schema_version'
 ```
 
 If the mismatch is a genuine schema-version bump rather than a stale binary,
@@ -1088,6 +1141,10 @@ RCH_REQUIRE_REMOTE=1 RCH_NO_SELF_HEALING=1 rch --no-self-healing exec -- cargo t
 
 ## Feature Flags and Rollout
 
+These are rollout plan states. Check the active installation with the
+rollout doctor. Its diagnostics cover the local hook, daemon settings,
+socket and compiled capabilities. General status has no `feature_flags` field.
+
 | State | Meaning |
 |-------|---------|
 | `disabled` | Feature completely off |
@@ -1096,7 +1153,7 @@ RCH_REQUIRE_REMOTE=1 RCH_NO_SELF_HEALING=1 rch --no-self-healing exec -- cargo t
 | `enabled` | Feature fully active |
 
 ```bash
-rch status --json | jq '.feature_flags'
+rch doctor --reliability --scope rollout --json | jq '.data.diagnostics[] | {check_name, severity, message}'
 ```
 
 ## SLO Guardrails
@@ -1111,7 +1168,7 @@ rch status --json | jq '.feature_flags'
 
 ## Incident Triage Flowchart
 
-1. **Check posture:** `rch status --fleet` / `rch status --json | jq '.posture'`
+1. **Check posture** with `rch status --fleet` or `rch status --json | jq -er '.data.posture'`.
 2. **If `local-only`:** all workers → network → SSH → daemon; suspect a cloud/VMI
    incident or swarm-load collapse (sections above). Fail-open is correct; fix the
    cause, don't disable desired state.

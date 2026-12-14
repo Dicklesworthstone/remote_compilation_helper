@@ -157,6 +157,24 @@ impl Running {
                 .is_some_and(|rest| rest.starts_with(reason) && rest.lines().count() == 1),
             "{err}"
         );
+        // Exercise the real observer, including the handoff through stderr.
+        // A kernel without PSI must still provide the original refusal.
+        if std::fs::read_to_string("/proc/pressure/io")
+            .ok()
+            .and_then(|sample| rch_telemetry::MemoryPressureStall::parse(&sample))
+            .is_some()
+        {
+            let mut fields = err.split_ascii_whitespace().rev();
+            for key in ["io_psi_full_avg60=", "io_psi_full_avg10="] {
+                let value = fields
+                    .next()
+                    .and_then(|field| field.strip_prefix(key))
+                    .and_then(|value| value.parse::<f64>().ok());
+                assert!(value.is_some_and(|v| (0.0..=100.0).contains(&v)), "{err}");
+            }
+        } else {
+            assert!(err.ends_with(" io_psi=unavailable\n"), "{err}");
+        }
     }
 }
 

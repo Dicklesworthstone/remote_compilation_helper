@@ -89,8 +89,31 @@ mod imp {
         line
     }
 
+    // Linux exposes memory and I/O PSI in the same format. Reuse the strict
+    // parser only, never the memory admission thresholds. Report percentages
+    // from the kernel, never raw procfs text or an invented zero on failure.
+    #[cfg(target_os = "linux")]
+    fn io_psi_suffix(bytes: &[u8]) -> String {
+        let Some(psi) = std::str::from_utf8(bytes)
+            .ok()
+            .and_then(rch_telemetry::MemoryPressureStall::parse)
+        else {
+            return " io_psi=unavailable".to_owned();
+        };
+        format!(
+            " io_psi_full_avg10={:.2} io_psi_full_avg60={:.2}",
+            psi.full_avg10, psi.full_avg60
+        )
+    }
+
     fn unsettled(error: &io::Error) -> Vec<u8> {
-        format!("{UNSETTLED}: {}\n", reason(&error.to_string())).into_bytes()
+        // Observe only after refusal. A later dispatcher poll can miss the
+        // stall entirely. This host-wide sample cannot establish causation.
+        #[cfg(target_os = "linux")]
+        let pressure = io_psi_suffix(&bounded_file("/proc/pressure/io", 512).unwrap_or_default());
+        #[cfg(target_os = "macos")]
+        let pressure = "";
+        format!("{UNSETTLED}: {}{pressure}\n", reason(&error.to_string())).into_bytes()
     }
 
     fn now() -> u64 {
@@ -1560,6 +1583,27 @@ mod imp {
         fn refusal_reason_is_one_bounded_ascii_line() {
             assert_eq!(reason("(a\tb)\nRCH_X é"), "(a\\tb)\\nRCH_X \\u{e9}");
             assert_eq!(reason(&"é".repeat(8192)).len(), REASON_LIMIT);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn refusal_reports_full_io_stalls_and_distinguishes_idle_from_unknown() {
+            let some = "some avg10=98.12 avg60=65.43 avg300=33.33 total=123456\n";
+            let sample = |full: &str| io_psi_suffix(format!("{some}{full}\n").as_bytes());
+            assert_eq!(
+                sample("full avg10=91.23 avg60=54.32 avg300=22.22 total=12345"),
+                " io_psi_full_avg10=91.23 io_psi_full_avg60=54.32"
+            );
+            assert_eq!(
+                sample("full avg10=0 avg60=0 avg300=0 total=0"),
+                " io_psi_full_avg10=0.00 io_psi_full_avg60=0.00"
+            );
+            let missing = " io_psi=unavailable";
+            assert_eq!(io_psi_suffix(b""), missing);
+            assert_eq!(io_psi_suffix(&[0xff]), missing);
+            assert_eq!(sample("full avg10=0 avg60=0"), missing);
+            assert_eq!(sample("full avg10=NaN avg60=0 avg300=0 total=0"), missing);
+            assert_eq!(sample("full avg10=0 avg60=101 avg300=0 total=0"), missing);
         }
 
         #[test]
