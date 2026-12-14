@@ -24,6 +24,7 @@ mod frame_read;
 mod liveness;
 mod metadata_delivery;
 mod remote_dependency;
+mod replay_telemetry;
 mod rustc_outputs;
 mod rustc_request;
 mod speculation;
@@ -90,19 +91,40 @@ struct EdgeLimits {
     remote_execution: Limit,
 }
 impl EdgeLimits {
+    #[cfg(test)]
     fn new(remote_workers: usize) -> Self {
+        Self::with_telemetry(remote_workers, None)
+    }
+
+    fn with_telemetry(
+        remote_workers: usize,
+        telemetry: Option<Arc<replay_telemetry::EdgeReplayTelemetry>>,
+    ) -> Self {
+        let attach = |lane: Limit, name: &'static str| match &telemetry {
+            Some(tel) => {
+                let tel = Arc::clone(tel);
+                lane.with_wait_observer(Arc::new(move |wait_us, queued| {
+                    tel.record_scheduler_wait(name, wait_us, queued);
+                }))
+            }
+            None => lane,
+        };
         Self {
             sessions: Limit::new(MAX_CONNECTIONS),
             control: Limit::new(CONTROL_WORKERS),
             shadow: Limit::new(SHADOW_WORKERS),
-            materialization: Limit::new(MATERIALIZATION_WORKERS),
+            materialization: attach(Limit::new(MATERIALIZATION_WORKERS), "materialization"),
             prepared_admission: Limit::new(PREPARED_ADMISSION_WORKERS),
-            live: Limit::new(LIVE_DECISION_WORKERS),
-            live_completion: Limit::new(LIVE_COMPLETION_WORKERS),
+            live: attach(Limit::new(LIVE_DECISION_WORKERS), "live-decision"),
+            live_completion: attach(Limit::new(LIVE_COMPLETION_WORKERS), "live-completion"),
             // One owned execution lane per configured worker. Long compiler
             // and transfer waits never occupy decisions or cache-hit installs.
-            remote_execution: Limit::new(
-                remote_workers.min(crate::coord::live_dependency::remote::MAX_DEPENDENCY_WORKERS),
+            remote_execution: attach(
+                Limit::new(
+                    remote_workers
+                        .min(crate::coord::live_dependency::remote::MAX_DEPENDENCY_WORKERS),
+                ),
+                "remote-execution",
             ),
         }
     }
@@ -113,6 +135,7 @@ struct EdgeServices {
     shadow: std::sync::Arc<std::sync::Mutex<crate::edge::shadow::ShadowPlane>>,
     incidents: std::sync::Arc<std::sync::Mutex<crate::edge::incident::IncidentStore>>,
     rollout: Option<std::sync::Arc<rabs_cas::rollout_config::FleetRolloutStore>>,
+    replay_telemetry: Arc<replay_telemetry::EdgeReplayTelemetry>,
     coord: crate::coord::live::EdgeSubscriber,
     prepared_operations:
         Option<std::sync::Arc<crate::coord::prepared_operation::PreparedOperationStore>>,
@@ -465,6 +488,8 @@ async fn serve(
     let rollout = Some(std::sync::Arc::new(
         rabs_cas::rollout_config::FleetRolloutStore::new(&config.state_dir),
     ));
+    // Monotonic scheduler-wait and terminal action-disposition telemetry (bd-qyobv).
+    let replay_telemetry = replay_telemetry::EdgeReplayTelemetry::new();
 
     // Acceptor and connections remain region-owned. Each admitted blocking
     // operation also owns a join guard; abort cannot leave a detached writer.
@@ -474,6 +499,7 @@ async fn serve(
         shadow,
         incidents,
         rollout,
+        replay_telemetry: Arc::clone(&replay_telemetry),
         coord: config.coord.clone(),
         prepared_operations: config.prepared_operations.clone(),
         live: config
@@ -496,11 +522,12 @@ async fn serve(
             .as_ref()
             .map(|binding| Arc::clone(&binding.activity)),
     };
-    let limits = EdgeLimits::new(
+    let limits = EdgeLimits::with_telemetry(
         services
             .live
             .as_ref()
             .map_or(0, |live| live.remote_worker_count()),
+        Some(replay_telemetry),
     );
     let acceptor = cx
         .spawn(move |cx| accept_loop(cx, listener, policy, socket_evidence, services, limits))
@@ -659,6 +686,7 @@ async fn handle_connection(
         shadow,
         incidents,
         rollout,
+        replay_telemetry,
         coord,
         prepared_operations,
         live,
@@ -804,6 +832,23 @@ async fn handle_connection(
             {
                 rollout_on_lane(&limits.control, rollout.clone(), value).await
             }
+            Ok(value) if value.get("kind").and_then(|k| k.as_str()) == Some("replay-telemetry") => {
+                let since_seq = value
+                    .get("since_seq")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                let tel = Arc::clone(&replay_telemetry);
+                match limits
+                    .control
+                    .spawn(move || tel.snapshot_json(since_seq).to_string())
+                {
+                    Ok(mut work) => work
+                        .wait()
+                        .await
+                        .unwrap_or_else(|e| refusal("telemetry-unavailable", &e.to_string())),
+                    Err(error) => refusal("telemetry-capacity", &error.to_string()),
+                }
+            }
             Ok(value) if value.get("kind").and_then(|k| k.as_str()) == Some("status") => {
                 let remote = live
                     .as_ref()
@@ -816,6 +861,7 @@ async fn handle_connection(
                     live.is_some(),
                     remote,
                     prepared_operations.clone(),
+                    Arc::clone(&replay_telemetry),
                 )
                 .await
             }
@@ -922,6 +968,8 @@ async fn handle_connection(
                     Some("rustc-request" | "native-request")
                 ) =>
             {
+                let action_class = replay_telemetry::infer_request_action_class(&value);
+                let req_enqueued_at = std::time::Instant::now();
                 let consult_id = parse_consult_id(&value);
                 let may_wait = value
                     .get("wait_for_inflight")
@@ -968,8 +1016,39 @@ async fn handle_connection(
                         }
                     }
                 };
+                let decision_wait_us =
+                    u64::try_from(req_enqueued_at.elapsed().as_micros()).unwrap_or(u64::MAX);
                 match decided {
-                    Ok(rustc_request::Decided::Reply(reply)) => reply,
+                    Ok(rustc_request::Decided::Reply(reply)) => {
+                        let parsed = serde_json::from_str::<serde_json::Value>(&reply).ok();
+                        let decision_str = parsed
+                            .as_ref()
+                            .and_then(|v| v.get("decision"))
+                            .and_then(serde_json::Value::as_str);
+                        let is_capacity = parsed
+                            .as_ref()
+                            .and_then(|v| v.get("reason"))
+                            .and_then(serde_json::Value::as_str)
+                            == Some("edge-capacity");
+                        if is_capacity {
+                            replay_telemetry.record_capacity_refusal();
+                        }
+                        if decision_str != Some("preparing") {
+                            replay_telemetry.record_action(
+                                rabs_protocol::dashboards::TerminalActionOutcome::from_delivery(
+                                    action_class,
+                                    false,
+                                    false,
+                                    false,
+                                    false,
+                                    true,
+                                    false,
+                                    Some(decision_wait_us),
+                                ),
+                            );
+                        }
+                        reply
+                    }
                     Ok(rustc_request::Decided::Shadow(observation)) => {
                         let shadow = std::sync::Arc::clone(&shadow);
                         let coord = coord.clone();
@@ -986,6 +1065,18 @@ async fn handle_connection(
                             Ok(mut work) => work.wait().await,
                             Err(error) => Err(error),
                         };
+                        replay_telemetry.record_action(
+                            rabs_protocol::dashboards::TerminalActionOutcome::from_delivery(
+                                action_class,
+                                false,
+                                false,
+                                false,
+                                false,
+                                true,
+                                false,
+                                Some(decision_wait_us),
+                            ),
+                        );
                         match result {
                             Ok((reply, flight)) => {
                                 if let Some(flight) = flight {
@@ -1002,7 +1093,7 @@ async fn handle_connection(
                         let Some(live) = live.clone() else {
                             break;
                         };
-                        match remote_dependency::complete_on_connection(
+                        let outcome = remote_dependency::complete_on_connection(
                             &limits.remote_execution,
                             &limits.materialization,
                             live,
@@ -1011,8 +1102,15 @@ async fn handle_connection(
                             may_wait,
                             &mut stream,
                         )
-                        .await
-                        {
+                        .await;
+                        replay_telemetry.record_action(
+                            replay_telemetry::classify_remote_execution_outcome(
+                                action_class,
+                                outcome.as_deref(),
+                                decision_wait_us,
+                            ),
+                        );
+                        match outcome {
                             Some(reply) => reply,
                             None => break,
                         }
@@ -1021,15 +1119,22 @@ async fn handle_connection(
                         let Some(live) = live.clone() else {
                             break;
                         };
-                        match remote_dependency::complete_shared_on_connection(
+                        let outcome = remote_dependency::complete_shared_on_connection(
                             &limits.materialization,
                             live,
                             pending,
                             reply,
                             &mut stream,
                         )
-                        .await
-                        {
+                        .await;
+                        replay_telemetry.record_action(
+                            replay_telemetry::classify_remote_execution_outcome(
+                                action_class,
+                                outcome.as_deref(),
+                                decision_wait_us,
+                            ),
+                        );
+                        match outcome {
                             Some(reply) => reply,
                             None => break,
                         }
@@ -1046,6 +1151,19 @@ async fn handle_connection(
                             // This preview owns no writer or compiler attempt.
                             // Drop it before advertising a non-owning retry.
                             drop(pending);
+                            replay_telemetry.record_capacity_refusal();
+                            replay_telemetry.record_action(
+                                rabs_protocol::dashboards::TerminalActionOutcome::from_delivery(
+                                    action_class,
+                                    true,
+                                    false,
+                                    false,
+                                    false,
+                                    true,
+                                    false,
+                                    Some(decision_wait_us),
+                                ),
+                            );
                             if !write_frame(
                                 &mut stream,
                                 &backpressure::capacity_reply(may_wait, "materialization"),
@@ -1082,20 +1200,38 @@ async fn handle_connection(
                             });
                         if !accepted {
                             drop(pending);
+                            replay_telemetry
+                                .record_action(rabs_protocol::dashboards::TerminalActionOutcome {
+                                action_class,
+                                disposition:
+                                    rabs_protocol::dashboards::TerminalActionDisposition::Unknown,
+                                preliminary_hit: true,
+                                materialization_failed: false,
+                                compiler_skip_authorized: false,
+                                publication_committed: false,
+                                scheduler_wait_us: Some(decision_wait_us),
+                            });
                             break;
                         }
                         let Some(live) = live.clone() else {
                             break;
                         };
-                        match metadata_delivery::install(
+                        let install_outcome = metadata_delivery::install(
                             installation,
                             live,
                             pending,
                             metadata,
                             &mut stream,
                         )
-                        .await
-                        {
+                        .await;
+                        replay_telemetry.record_action(
+                            replay_telemetry::classify_hit_install_outcome(
+                                action_class,
+                                install_outcome.as_deref(),
+                                decision_wait_us,
+                            ),
+                        );
+                        match install_outcome {
                             Some(reply) => reply,
                             None => break,
                         }
@@ -1117,27 +1253,57 @@ async fn handle_connection(
                         };
                         match (completion, live.clone()) {
                             (Some(frame), Some(live)) => {
-                                rustc_request::complete_on_lane(
+                                let reply = rustc_request::complete_on_lane(
                                     &limits.live_completion,
                                     live,
                                     attempt,
                                     frame,
                                     &mut stream,
                                 )
-                                .await
+                                .await;
+                                replay_telemetry.record_action(
+                                    replay_telemetry::classify_execute_completion_outcome(
+                                        action_class,
+                                        Some(&reply),
+                                        decision_wait_us,
+                                    ),
+                                );
+                                reply
                             }
-                            _ => match limits.live_completion.spawn(move || {
-                                drop(attempt);
-                                refusal("completion-lost", "")
-                            }) {
-                                Ok(mut work) => work.wait().await.unwrap_or_else(|error| {
-                                    refusal("completion", &error.to_string())
-                                }),
-                                Err(error) => refusal("completion", &error.to_string()),
-                            },
+                            _ => {
+                                replay_telemetry.record_action(
+                                    replay_telemetry::classify_execute_completion_outcome(
+                                        action_class,
+                                        None,
+                                        decision_wait_us,
+                                    ),
+                                );
+                                match limits.live_completion.spawn(move || {
+                                    drop(attempt);
+                                    refusal("completion-lost", "")
+                                }) {
+                                    Ok(mut work) => work.wait().await.unwrap_or_else(|error| {
+                                        refusal("completion", &error.to_string())
+                                    }),
+                                    Err(error) => refusal("completion", &error.to_string()),
+                                }
+                            }
                         }
                     }
                     Err(error) => {
+                        replay_telemetry.record_capacity_refusal();
+                        replay_telemetry.record_action(
+                            rabs_protocol::dashboards::TerminalActionOutcome::from_delivery(
+                                action_class,
+                                false,
+                                false,
+                                false,
+                                false,
+                                true,
+                                false,
+                                Some(decision_wait_us),
+                            ),
+                        );
                         log_line(
                             "rabsd-live-dependency-error",
                             &[("trace", &trace), ("error", &error.to_string())],
@@ -1545,6 +1711,7 @@ async fn status_on_lane(
     prepared_operations: Option<
         std::sync::Arc<crate::coord::prepared_operation::PreparedOperationStore>,
     >,
+    replay_telemetry: Arc<replay_telemetry::EdgeReplayTelemetry>,
 ) -> String {
     // Status can consult release-policy storage and coordinator locks too.
     // Its own lane prevents both inline I/O and bulk-work admission starvation.
@@ -1560,6 +1727,10 @@ async fn status_on_lane(
                 status.insert(
                     "remote_dependency".to_owned(),
                     remote_dependency.unwrap_or(serde_json::Value::Null),
+                );
+                status.insert(
+                    "replay_telemetry".to_owned(),
+                    replay_telemetry.status_summary_json(),
                 );
                 let shadow_status = match shadow.lock() {
                     Ok(plane) => {

@@ -14,12 +14,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::thread::JoinHandle;
+use std::time::Instant;
+
+type WaitObserver = Arc<dyn Fn(u64, bool) + Send + Sync>;
 
 #[derive(Clone)]
 pub(super) struct Limit {
     active: Arc<AtomicUsize>,
     maximum: usize,
     waiters: Arc<Mutex<VecDeque<CapacityWaiter>>>,
+    wait_observer: Option<WaitObserver>,
 }
 
 struct CapacityWaiter {
@@ -35,7 +39,13 @@ impl Limit {
             active: Arc::new(AtomicUsize::new(0)),
             maximum,
             waiters: Arc::new(Mutex::new(VecDeque::new())),
+            wait_observer: None,
         }
+    }
+
+    pub(super) fn with_wait_observer(mut self, observer: WaitObserver) -> Self {
+        self.wait_observer = Some(observer);
+        self
     }
 
     pub(super) fn active_count(&self) -> usize {
@@ -72,6 +82,8 @@ impl Limit {
             limit: self.clone(),
             identity: Arc::new(()),
             registered: false,
+            was_queued: false,
+            enqueued_at: Instant::now(),
             completed: false,
         }
     }
@@ -83,7 +95,16 @@ impl Limit {
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
-        self.acquire().ok_or(WorkError::Saturated)?.finish(work)
+        let permit = self.acquire().ok_or(WorkError::Saturated)?;
+        let observer = self.wait_observer.clone();
+        let enqueued_at = Instant::now();
+        permit.finish(move || {
+            if let Some(obs) = observer {
+                let wait_us = u64::try_from(enqueued_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+                obs(wait_us, false);
+            }
+            work()
+        })
     }
 }
 
@@ -91,6 +112,8 @@ pub(super) struct WaitingPermit {
     limit: Limit,
     identity: Arc<()>,
     registered: bool,
+    was_queued: bool,
+    enqueued_at: Instant,
     completed: bool,
 }
 
@@ -125,6 +148,11 @@ impl Future for WaitingPermit {
             if let Some(waker) = next {
                 waker.wake_by_ref();
             }
+            if let Some(observer) = &this.limit.wait_observer {
+                let wait_us =
+                    u64::try_from(this.enqueued_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+                observer(wait_us, this.was_queued);
+            }
             return Poll::Ready(permit);
         }
         let retired = if let Some(waiter) = waiters
@@ -142,6 +170,7 @@ impl Future for WaitingPermit {
                 waker: Arc::new(incoming),
             });
             this.registered = true;
+            this.was_queued = true;
             None
         };
         drop(waiters);
@@ -809,5 +838,39 @@ mod tests {
         drop(work);
         assert!(checked.load(Ordering::Acquire));
         assert_eq!(limit.active.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn bd_qyobv_wait_observer_records_real_queued_interval_under_contention() {
+        let observed = Arc::new(Mutex::new(Vec::<(u64, bool)>::new()));
+        let sink = Arc::clone(&observed);
+        let limit = Limit::new(1).with_wait_observer(Arc::new(move |wait_us, queued| {
+            sink.lock().unwrap().push((wait_us, queued));
+        }));
+
+        let first = limit.acquire().expect("first permit");
+        let mut waiter = limit.wait();
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(
+            Pin::new(&mut waiter).poll(&mut cx).is_pending(),
+            "second waiter must queue while permit is held"
+        );
+        std::thread::sleep(Duration::from_millis(8));
+        drop(first);
+        let second = match Pin::new(&mut waiter).poll(&mut cx) {
+            Poll::Ready(permit) => permit,
+            Poll::Pending => panic!("queued waiter must be admitted once first drops"),
+        };
+        drop(second);
+
+        let recorded = observed.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert!(recorded[0].1, "contended waiter must record queued=true");
+        assert!(
+            recorded[0].0 >= 5_000,
+            "contended waiter must record real monotonic queue wait_us >= 5ms, got {}us",
+            recorded[0].0
+        );
     }
 }
