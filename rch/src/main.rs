@@ -5290,7 +5290,9 @@ fn gc_root_discovery_failed(report: &serde_json::Value) -> bool {
 
 fn print_gc_root_discovery_warning(report: &serde_json::Value) {
     if gc_root_discovery_failed(report) {
-        eprintln!(
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr().lock(),
             "[rch] {}: source-root discovery unavailable; inventory covers configured roots only: {}",
             report["id"].as_str().unwrap_or("?"),
             report["root_discovery"]["error"]
@@ -6205,8 +6207,11 @@ async fn handle_gc(
         })
     });
     let worker_reports = collect_gc_reports(tasks, |report| {
+        use std::io::Write;
+        // A full diagnostic sink must not discard an already collected
+        // worker result or interrupt the remaining workers.
         print_gc_root_discovery_warning(report);
-        eprintln!("{}", gc_progress(report));
+        let _ = writeln!(std::io::stderr().lock(), "{}", gc_progress(report));
     })
     .await;
     let failed = gc_failed(&worker_reports);
@@ -6744,7 +6749,9 @@ async fn handle_cache_status(
     let worker_reports = collect_gc_reports(tasks, |report| {
         print_gc_root_discovery_warning(report);
         if !ctx.is_json() && workers.len() > 1 {
-            eprintln!(
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr().lock(),
                 "[rch cache status] {}: {} ({} completed root(s))",
                 report["id"].as_str().unwrap_or("?"),
                 if report["ok"] == true {

@@ -1790,7 +1790,8 @@ os = "windows"
     .unwrap();
     for args in [["gc", "--dry-run"], ["gc", "--apply"], ["cache", "status"]] {
         for scenario in ["old", "late", "complete"] {
-            let output = Command::new(env!("CARGO_BIN_EXE_rch"))
+            let mut command = Command::new(env!("CARGO_BIN_EXE_rch"));
+            command
                 .current_dir(home)
                 .env_clear()
                 .env("HOME", home)
@@ -1799,11 +1800,24 @@ os = "windows"
                 .env("SCENARIO", scenario)
                 .args(["--no-self-healing", "--json"])
                 .args(args)
-                .args(["--workers", "win", "--worker-timeout", "5"])
-                .output()
-                .unwrap();
+                .args(["--workers", "win", "--worker-timeout", "5"]);
+            let output = command.output().unwrap();
             let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
             let worker = &response["data"]["workers"][0];
+            // Progress goes to stderr before the JSON report. Even if that
+            // stream is full, the CLI must still deliver exactly one report.
+            let full = std::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap();
+            let blocked = command.stderr(full).output().unwrap();
+            assert_eq!(blocked.status, output.status, "{args:?} {scenario}");
+            let delivered: serde_json::Value = serde_json::from_slice(&blocked.stdout).unwrap();
+            assert_eq!(delivered["success"], response["success"]);
+            assert_eq!(delivered["error"]["code"], response["error"]["code"]);
+            let delivered_worker = &delivered["data"]["workers"][0];
+            assert_eq!(delivered_worker["scanned_roots"], worker["scanned_roots"]);
+            assert_eq!(delivered_worker["failed_root"], worker["failed_root"]);
             if scenario == "complete" {
                 let apply = args[1] == "--apply";
                 assert_eq!(output.status.success(), !apply, "{response}");

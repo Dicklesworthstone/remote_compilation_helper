@@ -752,6 +752,13 @@ results are missing. A worker can have `ok: false` and still report useful
 directories. When no scan completed, an empty list tells you nothing
 about free space.
 
+With `--json`, `rch gc` sends progress to stderr as each worker finishes.
+It writes one fleet report to stdout after collecting the worker results.
+If the progress log fills up, the command can still deliver that report
+through a separate pipe. A failure to write the report itself returns a
+nonzero exit. Keep stderr separate from the JSON stream and check both the
+exit status and the worker results before using a partial inventory.
+
 This Bash example keeps the command's exit status and prints the evidence
 needed to decide whether to retry the scan or check the worker installation.
 
