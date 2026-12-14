@@ -3539,6 +3539,12 @@ pub struct CompilationConfig {
     /// `.cargo/config.toml` `[build] jobs` — explicit intent always wins.
     #[serde(default)]
     pub remote_build_jobs: RemoteBuildJobs,
+    /// Default remote libtest/nextest concurrency when the command or worker
+    /// session has not set it (issue #167). The default `slots` uses the
+    /// positive CPU grant for this attempt; a fixed value is capped by that
+    /// grant. Explicit harness environment settings and flags still win.
+    #[serde(default)]
+    pub remote_test_threads: RemoteTestThreads,
 }
 
 /// How rch derives the `CARGO_BUILD_JOBS` it injects into a remote build.
@@ -3632,6 +3638,99 @@ impl<'de> Deserialize<'de> for RemoteBuildJobs {
     }
 }
 
+/// How RCH supplies default remote libtest and nextest concurrency.
+///
+/// This is a harness default, not kernel enforcement: existing worker-session
+/// variables, inline environment assignments, and runner flags take precedence.
+/// No default is supplied without a positive CPU grant for the current attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RemoteTestThreads {
+    /// Use the CPU slots admitted for this attempt.
+    #[default]
+    Slots,
+    /// Leave harness concurrency unchanged.
+    Off,
+    /// Use a positive fixed default, capped by the admitted CPU slots.
+    Fixed(u32),
+}
+
+impl RemoteTestThreads {
+    /// Parse the config/CLI spelling: `slots`, `off`, or a positive integer.
+    pub fn parse(value: &str) -> Result<Self, String> {
+        let trimmed = value.trim();
+        match trimmed.to_ascii_lowercase().as_str() {
+            "slots" => Ok(Self::Slots),
+            "off" | "none" | "disabled" => Ok(Self::Off),
+            _ => match trimmed.parse::<u32>() {
+                Ok(0) => Err("remote_test_threads must be >= 1; use `off` to disable".to_string()),
+                Ok(n) => Ok(Self::Fixed(n)),
+                Err(_) => Err(format!(
+                    "'{trimmed}' is not a valid remote_test_threads value (expected `slots`, `off`, or a positive integer)"
+                )),
+            },
+        }
+    }
+
+    /// Resolve a default using the actual CPU grant, including retry placement.
+    #[must_use]
+    pub fn for_grant(self, granted_slots: Option<u32>) -> Option<u32> {
+        let grant = granted_slots.filter(|slots| *slots > 0)?;
+        match self {
+            Self::Slots => Some(grant),
+            Self::Fixed(threads) if threads > 0 => Some(threads.min(grant)),
+            Self::Off | Self::Fixed(_) => None,
+        }
+    }
+}
+
+impl std::fmt::Display for RemoteTestThreads {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Slots => f.write_str("slots"),
+            Self::Off => f.write_str("off"),
+            Self::Fixed(n) => write!(f, "{n}"),
+        }
+    }
+}
+
+impl std::str::FromStr for RemoteTestThreads {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value)
+    }
+}
+
+impl Serialize for RemoteTestThreads {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Slots => serializer.serialize_str("slots"),
+            Self::Off => serializer.serialize_str("off"),
+            Self::Fixed(n) => serializer.serialize_u32(*n),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RemoteTestThreads {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Count(u64),
+            Spelling(String),
+        }
+        match Raw::deserialize(deserializer)? {
+            Raw::Count(n) => {
+                let n = u32::try_from(n).map_err(|_| {
+                    serde::de::Error::custom(format!("remote_test_threads {n} is out of range"))
+                })?;
+                Self::parse(&n.to_string()).map_err(serde::de::Error::custom)
+            }
+            Raw::Spelling(s) => Self::parse(&s).map_err(serde::de::Error::custom),
+        }
+    }
+}
+
 impl Default for CompilationConfig {
     fn default() -> Self {
         Self {
@@ -3649,6 +3748,7 @@ impl Default for CompilationConfig {
             external_timeout_enabled: default_external_timeout_enabled(),
             allow_local_fallback: default_allow_local_fallback(),
             remote_build_jobs: RemoteBuildJobs::default(),
+            remote_test_threads: RemoteTestThreads::default(),
         }
     }
 }
@@ -7698,6 +7798,74 @@ retry_max = 2
         );
         let back: RemoteBuildJobs = serde_json::from_str("\"auto\"").unwrap();
         assert_eq!(back, RemoteBuildJobs::Auto);
+    }
+
+    #[test]
+    fn test_remote_test_threads_parse_display_and_serde() {
+        let _guard = test_guard!();
+        assert_eq!(RemoteTestThreads::default(), RemoteTestThreads::Slots);
+        for (spelling, expected) in [
+            ("slots", RemoteTestThreads::Slots),
+            (" SLOTS ", RemoteTestThreads::Slots),
+            ("off", RemoteTestThreads::Off),
+            ("none", RemoteTestThreads::Off),
+            ("4", RemoteTestThreads::Fixed(4)),
+        ] {
+            assert_eq!(spelling.parse::<RemoteTestThreads>().unwrap(), expected);
+            let json = serde_json::to_string(&expected).unwrap();
+            assert_eq!(
+                serde_json::from_str::<RemoteTestThreads>(&json).unwrap(),
+                expected
+            );
+        }
+        for spelling in ["0", "-1", "auto", "many", "4294967296"] {
+            assert!(RemoteTestThreads::parse(spelling).is_err(), "{spelling}");
+        }
+        assert_eq!(RemoteTestThreads::Slots.to_string(), "slots");
+        assert_eq!(RemoteTestThreads::Off.to_string(), "off");
+        assert_eq!(RemoteTestThreads::Fixed(4).to_string(), "4");
+        assert_eq!(
+            serde_json::to_string(&RemoteTestThreads::Fixed(4)).unwrap(),
+            "4"
+        );
+
+        #[derive(Deserialize)]
+        struct Wrap {
+            compilation: CompilationConfig,
+        }
+        for (setting, expected) in [
+            ("", RemoteTestThreads::Slots),
+            ("remote_test_threads = \"slots\"", RemoteTestThreads::Slots),
+            ("remote_test_threads = \"off\"", RemoteTestThreads::Off),
+            ("remote_test_threads = 6", RemoteTestThreads::Fixed(6)),
+            ("remote_test_threads = \"3\"", RemoteTestThreads::Fixed(3)),
+        ] {
+            let config: Wrap = toml::from_str(&format!("[compilation]\n{setting}\n")).unwrap();
+            assert_eq!(config.compilation.remote_test_threads, expected);
+        }
+        for setting in ["0", "-1", "4294967296", "true", "1.5"] {
+            let input = format!("[compilation]\nremote_test_threads = {setting}\n");
+            assert!(toml::from_str::<Wrap>(&input).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn test_remote_test_threads_uses_actual_positive_grant() {
+        let _guard = test_guard!();
+        for policy in [
+            RemoteTestThreads::Slots,
+            RemoteTestThreads::Off,
+            RemoteTestThreads::Fixed(6),
+        ] {
+            assert_eq!(policy.for_grant(None), None);
+            assert_eq!(policy.for_grant(Some(0)), None);
+        }
+        assert_eq!(RemoteTestThreads::Slots.for_grant(Some(3)), Some(3));
+        assert_eq!(RemoteTestThreads::Fixed(6).for_grant(Some(8)), Some(6));
+        // A retry placed with fewer slots must not inherit the earlier grant.
+        assert_eq!(RemoteTestThreads::Fixed(6).for_grant(Some(2)), Some(2));
+        assert_eq!(RemoteTestThreads::Off.for_grant(Some(8)), None);
+        assert_eq!(RemoteTestThreads::Fixed(0).for_grant(Some(8)), None);
     }
 
     #[test]

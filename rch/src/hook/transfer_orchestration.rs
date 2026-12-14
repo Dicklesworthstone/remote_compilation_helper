@@ -2783,7 +2783,8 @@ async fn execute_remote_compilation_inner(
                 .with_env_allowlist(effective_env_allowlist.clone())
                 .with_cargo_profile_forwarding(forward_cargo_profile_settings)
                 .with_disk_budget(execution_disk_budget)
-                .with_cpu_slots(execution_cpu_slots);
+                .with_cpu_slots(execution_cpu_slots)
+                .with_test_thread_slots(worker.reserved_slots);
             // The primary root's pipeline runs the command, so the Layer 0
             // pack belongs here. Until bd-hoxgn it rode only on
             // workspace-metadata roots, which never execute anything.

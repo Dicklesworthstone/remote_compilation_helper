@@ -194,6 +194,25 @@ Use `rch config set timeouts.scale 2.5`, `get`, `reset`,
   ratio (local/remote) required for offloading. Set to `1.0` to always offload
   when other criteria are met. Set higher (e.g., `1.5`) to only offload builds
   predicted to be significantly faster remotely.
+- `remote_test_threads` (`"slots"`, `"off"`, or a positive integer; default
+  `"slots"`) — Supplies a default concurrency for remote Rust test harnesses.
+  `"slots"` uses the actual positive CPU grant for this attempt, including a
+  retry on a different worker. A fixed integer uses the smaller of that value
+  and the grant. `"off"` leaves the harness default unchanged. Missing or zero
+  grants also leave it unchanged. This setting is separate from Cargo build
+  parallelism: `cargo test` receives `RUST_TEST_THREADS`, `cargo nextest` receives
+  `NEXTEST_TEST_THREADS`, and generic remote jobs receive both for child runners.
+  Other command kinds and Windows workers receive neither default.
+  Existing nonempty worker-session values, inline environment assignments, and
+  explicit runner flags such as `--test-threads` retain precedence. Commands and
+  arguments are unchanged. This is a default for cooperating test harnesses,
+  not kernel CPU enforcement, and explicit overrides may exceed the grant.
+  Nextest gives `NEXTEST_TEST_THREADS` precedence over a profile's `test-threads`
+  setting; use `"off"` to retain a profile-only concurrency choice, or supply
+  the runner flag explicitly.
+  Manage it with `rch config set compilation.remote_test_threads slots`, `get`,
+  `reset`, `show --sources`, `diff`, or `export`. The environment override is
+  `RCH_REMOTE_TEST_THREADS` with the same spellings.
 
 ### `[transfer]`
 - `compression_level` (u32, default `3`) — zstd compression level.
@@ -301,6 +320,7 @@ socket_path = "~/.cache/rch/rch.sock"
 confidence_threshold = 0.85
 min_local_time_ms = 2000
 remote_speedup_threshold = 1.2
+remote_test_threads = "slots"
 
 [transfer]
 compression_level = 3
@@ -614,6 +634,7 @@ These are read by the hook configuration loader:
 - `RCH_CONFIDENCE_THRESHOLD`
 - `RCH_MIN_LOCAL_TIME_MS`
 - `RCH_REMOTE_SPEEDUP_THRESHOLD`
+- `RCH_REMOTE_TEST_THREADS` (`slots`, `off`, or a positive integer)
 - `RCH_COMPRESSION_LEVEL`
 - `RCH_COMPRESSION` (legacy alias for `RCH_COMPRESSION_LEVEL`)
 - `RCH_SYNC_TIMEOUT_MS` (per-attempt source-upload timeout; `1000..=3600000`)
