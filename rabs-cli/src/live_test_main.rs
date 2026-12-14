@@ -35,17 +35,22 @@ propagate without retries, warmup builds, or Cargo configuration edits.
 
 #[cfg(target_os = "linux")]
 mod runner {
+    use rabs_protocol::coverage_ledger::{
+        BinaryIdentity, CargoTargetKind, CargoTargetSpec, IndependentTargetExecution,
+        IndependentValidationRequest, SuiteBuildStatus, parse_libtest_terse_list,
+        validate_independent_runner_run,
+    };
     use rabs_protocol::release_authorization::default_build_identity;
     use rabs_protocol::test_log::{
-        CausalAttribution, DiagnosticExpectation, RunnerTerminalEvent, TestLogger, TestOutcome,
-        build_runner_terminal_record, verify_emitted_diagnostics,
+        CausalAttribution, DiagnosticExpectation, RunnerTerminalEvent, TestFamily, TestLogger,
+        TestOutcome, build_runner_terminal_record, verify_emitted_diagnostics,
     };
     use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
     use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
     use serde::{Deserialize, Serialize};
     use serde_json::{Map, Value, json};
     use sha2::{Digest, Sha256};
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::OsString;
     use std::fmt;
     use std::fs::{self, File};
@@ -54,6 +59,7 @@ mod runner {
     use std::os::unix::process::ExitStatusExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, ExitStatus, Stdio};
+    use std::thread;
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
     const SCHEMA_WORKTREES: &str = "rabs.test-binaries";
@@ -307,10 +313,13 @@ mod runner {
         })
     }
 
+    type CollectedArtifacts = (BTreeMap<String, Fingerprint>, BTreeMap<String, Vec<String>>);
+
     struct CargoArtifacts<'a> {
         workspace: &'a Path,
         names: &'a [&'static str],
         executables: BTreeMap<String, PathBuf>,
+        features: BTreeMap<String, Vec<String>>,
         finished: Option<bool>,
     }
 
@@ -320,6 +329,7 @@ mod runner {
                 workspace,
                 names,
                 executables: BTreeMap::new(),
+                features: BTreeMap::new(),
                 finished: None,
             }
         }
@@ -385,11 +395,24 @@ mod runner {
             {
                 return Err(format!("Cargo reported multiple {name} executables"));
             }
+            let mut feats: Vec<String> = value
+                .get("features")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            feats.sort();
+            feats.dedup();
             self.executables.insert(name.to_owned(), exec_path);
+            self.features.insert(name.to_owned(), feats);
             Ok(())
         }
 
-        fn finish(&self) -> Result<BTreeMap<String, Fingerprint>, String> {
+        fn finish(&self) -> Result<CollectedArtifacts, String> {
             if self.finished != Some(true) {
                 return Err("Cargo did not confirm a successful build".to_owned());
             }
@@ -407,11 +430,16 @@ mod runner {
                 ));
             }
             let mut out = BTreeMap::new();
+            let mut feat_out = BTreeMap::new();
             for &name in self.names {
                 let fp = fingerprint(&self.executables[name])?;
                 out.insert(name.to_owned(), fp);
+                feat_out.insert(
+                    name.to_owned(),
+                    self.features.get(name).cloned().unwrap_or_default(),
+                );
             }
-            Ok(out)
+            Ok((out, feat_out))
         }
     }
 
@@ -500,7 +528,7 @@ mod runner {
         env: &BTreeMap<OsString, OsString>,
         log: &mut File,
         names: &[&'static str],
-    ) -> Result<(i32, Option<BTreeMap<String, Fingerprint>>), String> {
+    ) -> Result<(i32, Option<CollectedArtifacts>), String> {
         let mut collector = CargoArtifacts::new(workspace, names);
         // Rust's std::process::Command preserves inherited non-CLOEXEC jobserver
         // descriptors while O_CLOEXEC on our log/manifest descriptors keeps our
@@ -941,7 +969,7 @@ mod runner {
             if status != 0 {
                 return Ok(status);
             }
-            let mut binaries = maybe_binaries
+            let (mut binaries, mut binary_features) = maybe_binaries
                 .ok_or_else(|| "Cargo did not report required binaries".to_owned())?;
             if canonical {
                 let wkr_parent = Path::new(&binaries["rabs-wkr"].path).parent();
@@ -971,9 +999,10 @@ mod runner {
                         return Err(format!("test preparation changed the prepared {name}"));
                     }
                 }
-                let test_bins = maybe_test_bins
+                let (test_bins, test_feats) = maybe_test_bins
                     .ok_or_else(|| "Cargo did not report canonical test binaries".to_owned())?;
                 binaries.extend(test_bins);
+                binary_features.extend(test_feats);
             }
             report["preparation_seconds"] = json!(start.elapsed().as_secs_f64());
 
@@ -1067,20 +1096,19 @@ mod runner {
                 .current_dir(&workspace)
                 .env_clear()
                 .envs(&env)
-                .stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit());
-            let test_status = test_cmd
-                .status()
-                .map_err(|err| format!("failed to run Cargo test: {err}"))?;
+                .stdin(Stdio::inherit());
+            let (test_status, captured_stdout, captured_stderr) =
+                run_and_tee_command(&mut test_cmd, MAX_FRAME)?;
             let test_elapsed = started_test.elapsed();
             let test_code = status_to_code(test_status);
+            let test_signal = test_status.signal();
             report["test_seconds"] = json!(test_elapsed.as_secs_f64());
             report["test_exit"] = json!(test_code);
 
             let diag_summary = finalize_runner_t053_log(
                 &mut runner_log,
                 &suite_log_dir,
+                &captured_stderr,
                 &suite_name,
                 args.suite.as_str(),
                 &trace_id,
@@ -1096,6 +1124,19 @@ mod runner {
                 "non_compliant_lines": diag_summary.non_compliant_lines,
                 "missing_evidence": diag_summary.missing_evidence,
             });
+            report["independent_validation"] = build_independent_validation_json(
+                &workspace,
+                args.suite,
+                &binaries,
+                &binary_features,
+                &build_id,
+                &captured_stdout,
+                &captured_stderr,
+                &diag_summary.collected_jsonl,
+                test_code,
+                test_signal,
+                u64::try_from(test_elapsed.as_micros()).unwrap_or(u64::MAX),
+            );
 
             if canonical {
                 for (name, artifact) in &binaries {
@@ -1126,12 +1167,262 @@ mod runner {
         observed_runs: usize,
         non_compliant_lines: Vec<String>,
         missing_evidence: Vec<String>,
+        collected_jsonl: String,
+    }
+
+    fn run_and_tee_command(
+        cmd: &mut Command,
+        capture_limit: usize,
+    ) -> Result<(ExitStatus, String, String), String> {
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd
+            .spawn()
+            .map_err(|err| format!("failed to run Cargo test: {err}"))?;
+        let child_stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "Cargo test stdout pipe unavailable".to_owned())?;
+        let child_stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| "Cargo test stderr pipe unavailable".to_owned())?;
+
+        let out_handle = thread::spawn(move || tee_stream(child_stdout, true, capture_limit));
+        let err_handle = thread::spawn(move || tee_stream(child_stderr, false, capture_limit));
+
+        let status = child
+            .wait()
+            .map_err(|err| format!("failed waiting on Cargo test: {err}"))?;
+        let captured_stdout = out_handle.join().unwrap_or_default();
+        let captured_stderr = err_handle.join().unwrap_or_default();
+        Ok((status, captured_stdout, captured_stderr))
+    }
+
+    fn tee_stream<R: Read>(mut reader: R, is_stdout: bool, capture_limit: usize) -> String {
+        let mut captured = Vec::new();
+        let mut buf = [0_u8; 16 * 1024];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if is_stdout {
+                        let mut out = io::stdout().lock();
+                        let _ = out.write_all(&buf[..n]);
+                        let _ = out.flush();
+                    } else {
+                        let mut err = io::stderr().lock();
+                        let _ = err.write_all(&buf[..n]);
+                        let _ = err.flush();
+                    }
+                    if captured.len() < capture_limit {
+                        let take = (capture_limit - captured.len()).min(n);
+                        captured.extend_from_slice(&buf[..take]);
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&captured).into_owned()
+    }
+
+    fn try_list_compiled_test_binary(exe: &Path) -> Result<(Vec<String>, Vec<String>), String> {
+        let all_out = Command::new(exe)
+            .args(["--list", "--format", "terse"])
+            .output()
+            .map_err(|err| format!("cannot execute {} --list: {err}", exe.display()))?;
+        if !all_out.status.success() {
+            return Err(format!(
+                "{} --list exited {:?}",
+                exe.display(),
+                all_out.status.code()
+            ));
+        }
+        let ign_out = Command::new(exe)
+            .args(["--list", "--format", "terse", "--ignored"])
+            .output()
+            .map_err(|err| format!("cannot execute {} --list --ignored: {err}", exe.display()))?;
+        let all = parse_libtest_terse_list(&String::from_utf8_lossy(&all_out.stdout));
+        let ignored = if ign_out.status.success() {
+            parse_libtest_terse_list(&String::from_utf8_lossy(&ign_out.stdout))
+        } else {
+            Vec::new()
+        };
+        Ok((all, ignored))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_independent_validation_json(
+        workspace: &Path,
+        suite: Suite,
+        binaries: &BTreeMap<String, Fingerprint>,
+        binary_features: &BTreeMap<String, Vec<String>>,
+        build_id: &str,
+        runner_stdout: &str,
+        runner_stderr: &str,
+        emitted_jsonl: &str,
+        exit_code: i32,
+        signal: Option<i32>,
+        duration_us: u64,
+    ) -> Value {
+        let (crate_name, target_name, rel_src, exe_fp, features) = match suite {
+            Suite::Canonical => (
+                "rabsd",
+                "canonical_check_local",
+                "rabsd/tests/canonical_check_local.rs",
+                binaries.get("canonical_check_local"),
+                binary_features
+                    .get("canonical_check_local")
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
+            Suite::Worktrees => (
+                "rabs-wrap",
+                "live_cargo_worktrees",
+                "rabs-wrap/tests/live_cargo_worktrees.rs",
+                None,
+                binary_features
+                    .get("rabs-wrap")
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
+        };
+
+        let target = CargoTargetSpec {
+            crate_name: crate_name.to_owned(),
+            kind: CargoTargetKind::IntegrationTest,
+            name: target_name.to_owned(),
+            src_path: workspace.join(rel_src).display().to_string(),
+            test_enabled: true,
+            required_features: Vec::new(),
+        };
+
+        let mut list_missing_reason = None;
+        let (listed_all, listed_ignored) = if let Some(fp) = exe_fp {
+            match try_list_compiled_test_binary(Path::new(&fp.path)) {
+                Ok(pair) => pair,
+                Err(reason) => {
+                    list_missing_reason = Some(reason);
+                    (Vec::new(), Vec::new())
+                }
+            }
+        } else {
+            list_missing_reason = Some(format!(
+                "test binary for {target_name} was built inline by `cargo test` without a pre-fingerprinted test artifact"
+            ));
+            (Vec::new(), Vec::new())
+        };
+
+        let binary_identity = exe_fp.map(|fp| BinaryIdentity {
+            path: fp.path.clone(),
+            sha256: Some(fp.sha256.clone()),
+            size_bytes: Some(fp.size),
+            build_identity: Some(build_id.to_owned()),
+        });
+
+        let exec = IndependentTargetExecution {
+            target: target.clone(),
+            build_status: SuiteBuildStatus::Built,
+            binary_identity,
+            features,
+            listed_all,
+            listed_ignored,
+            runner_stdout: runner_stdout.to_owned(),
+            runner_stderr: runner_stderr.to_owned(),
+            emitted_jsonl: emitted_jsonl.to_owned(),
+            exit_code: Some(exit_code),
+            signal,
+            duration_us: Some(duration_us),
+            markers: BTreeSet::new(),
+            declared_families: vec![TestFamily::Process],
+        };
+
+        let report = validate_independent_runner_run(&IndependentValidationRequest {
+            expected_targets: std::slice::from_ref(&target),
+            executions: std::slice::from_ref(&exec),
+            floors: &[],
+            required_executed: &[],
+            required_families: &[TestFamily::Process],
+            require_build_identity: true,
+            require_seed_for_randomized: false,
+            forbidden_canaries: &[],
+            legacy_scans: &[],
+            target_triple: &format!("{}-unknown-linux-gnu", std::env::consts::ARCH),
+            features_summary: "default",
+        });
+
+        let prepared_binaries: Vec<Value> = binaries
+            .iter()
+            .map(|(name, fp)| {
+                json!({
+                    "name": name,
+                    "path": fp.path,
+                    "sha256": fp.sha256,
+                    "size_bytes": fp.size,
+                    "build_identity": build_id,
+                    "features": binary_features.get(name).cloned().unwrap_or_default(),
+                })
+            })
+            .collect();
+
+        let targets_json: Vec<Value> = report
+            .targets
+            .iter()
+            .map(|t| {
+                let mut missing = t.missing_data_reasons.clone();
+                if let Some(ref extra) = list_missing_reason {
+                    missing.push(extra.clone());
+                }
+                let cases_json: Vec<Value> = t
+                    .cases
+                    .iter()
+                    .map(|c| {
+                        json!({
+                            "test_key": c.test_key,
+                            "display_name": c.display_name,
+                            "outcome": c.outcome.as_str(),
+                            "duration_us": c.duration_us,
+                            "seed": c.seed,
+                            "trace_id": c.trace_id,
+                            "missing_data_reasons": c.missing_data_reasons,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "target_id": t.target_id,
+                    "build_status": t.build_status.as_str(),
+                    "binary_identity": t.binary_identity.as_ref().map(|b| json!({
+                        "path": b.path,
+                        "sha256": b.sha256,
+                        "size_bytes": b.size_bytes,
+                        "build_identity": b.build_identity,
+                    })),
+                    "features": t.features,
+                    "exit_code": t.exit_code,
+                    "signal": t.signal,
+                    "duration_us": t.duration_us,
+                    "cases": cases_json,
+                    "missing_data_reasons": missing,
+                })
+            })
+            .collect();
+
+        json!({
+            "prepared_binaries": prepared_binaries,
+            "original_exit_status": report.original_exit_status,
+            "corrected_accept": report.decision.corrected_accept,
+            "corrected_rejection_reasons": report.decision.corrected_rejection_reasons,
+            "hidden_failures": report.hidden_failures,
+            "interrupted_targets": report.interrupted_targets,
+            "sensitive_content_leaks": report.sensitive_content_leaks,
+            "adverse_evidence": report.adverse_evidence,
+            "targets": targets_json,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
     fn finalize_runner_t053_log(
         runner_log: &mut impl Write,
         suite_log_dir: &Path,
+        runner_stderr: &str,
         suite_name: &str,
         test_name: &str,
         trace_id: &str,
@@ -1157,8 +1448,16 @@ mod runner {
             }
         }
 
+        let mut combined_for_verify = collected_jsonl.clone();
+        if !runner_stderr.is_empty() {
+            combined_for_verify.push_str(runner_stderr);
+            if !combined_for_verify.ends_with('\n') {
+                combined_for_verify.push('\n');
+            }
+        }
+
         let report = verify_emitted_diagnostics(
-            &collected_jsonl,
+            &combined_for_verify,
             &DiagnosticExpectation {
                 required_families: &[],
                 require_build: true,
@@ -1214,6 +1513,7 @@ mod runner {
             observed_runs: report.runs.len(),
             non_compliant_lines: report.non_compliant_lines,
             missing_evidence,
+            collected_jsonl,
         })
     }
 
@@ -1291,6 +1591,7 @@ mod runner {
             let summary = finalize_runner_t053_log(
                 &mut buf,
                 &empty_logs,
+                r#"{"metric":"overhead_us","p50_us":42,"test":"timing_direct"}"#,
                 "process/rabs_live_test_canonical",
                 "canonical",
                 "trace-sig-15",
@@ -1301,6 +1602,7 @@ mod runner {
             .unwrap();
             assert_eq!(summary.observed_runs, 0);
             assert_eq!(summary.missing_evidence.len(), 1);
+            assert_eq!(summary.non_compliant_lines.len(), 1);
             let emitted = String::from_utf8(buf).unwrap();
             let verified = verify_emitted_diagnostics(&emitted, &DiagnosticExpectation::default());
             assert_eq!(verified.runs.len(), 1);
@@ -1335,6 +1637,7 @@ mod runner {
             let ok_summary = finalize_runner_t053_log(
                 &mut ok_buf,
                 &populated,
+                "",
                 "process/rabs_live_test_worktrees",
                 "worktrees",
                 "trace-ok-1",

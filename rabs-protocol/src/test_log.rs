@@ -62,6 +62,19 @@ pub struct CausalAttribution {
     pub attempt: Option<u32>,
 }
 
+impl CausalAttribution {
+    /// Whether every optional causal facet is absent (none emitted).
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.region.is_none()
+            && self.authority.is_none()
+            && self.operation.is_none()
+            && self.generation.is_none()
+            && self.action.is_none()
+            && self.attempt.is_none()
+    }
+}
+
 /// Terminal outcome of one test or runner-supervised test invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TestOutcome {
@@ -883,7 +896,50 @@ pub fn parse_test_log_line(line: &str) -> LineParseResult {
         }));
     }
 
+    // Case 3: Direct JSON diagnostic/timing bypasses that omit `v` or `suite` (or omit
+    // required T053 fields) rather than going through `TestLogger` or an equivalent emitter.
+    // Ignore Cargo `--message-format=json` frames (`reason`), daemon event logs (`event`),
+    // and wire protocol frames (`kind`) unless they claim T053 `v`/`suite` fields.
+    let is_non_test_frame = val.get("reason").is_some()
+        || ((val.get("event").is_some() || val.get("kind").is_some())
+            && val.get("v").is_none()
+            && val.get("suite").is_none());
+    if !is_non_test_frame && looks_like_direct_test_or_timing_json(&val) {
+        return LineParseResult::NonCompliant(format!(
+            "direct JSON diagnostic/timing line bypassed T053 standard: {}",
+            crate::redaction::bounded_excerpt(trimmed, 160)
+        ));
+    }
+
     LineParseResult::NotJson
+}
+
+fn looks_like_direct_test_or_timing_json(val: &JsonVal) -> bool {
+    const DIAGNOSTIC_KEYS: &[&str] = &[
+        "v",
+        "suite",
+        "test",
+        "test_name",
+        "trace",
+        "trace_id",
+        "outcome",
+        "elapsed_us",
+        "elapsed_ms",
+        "duration_ms",
+        "duration_us",
+        "metric",
+        "p50",
+        "p50_us",
+        "p95",
+        "p95_us",
+        "p99",
+        "p99_us",
+        "overhead_us",
+        "overhead_ns",
+        "timing",
+        "benchmark",
+    ];
+    DIAGNOSTIC_KEYS.iter().any(|k| val.get(k).is_some())
 }
 
 fn opt_non_empty_str(val: &JsonVal, key: &str) -> Option<String> {
@@ -1353,10 +1409,21 @@ mod tests {
         assert!(equiv.attribution.region.is_none());
         assert!(equiv.attribution.operation.is_none());
 
-        // Raw non-compliant pseudo-JSON (the legacy overhead_live.rs shape) MUST be flagged!
-        let bad = r#"{"v":1,"suite":"perf/wrapper","test":"raw_bypass","p95_us":1234}"#;
+        // Raw non-compliant pseudo-JSON (both with `v` and without `v`/`suite`) MUST be flagged!
+        let bad = concat!(
+            r#"{"v":1,"suite":"perf/wrapper","test":"raw_bypass","p95_us":1234}"#,
+            "\n",
+            r#"{"metric":"overhead_us","p50_us":42,"test":"timing_direct"}"#,
+            "\n",
+            r#"{"reason":"build-finished","success":true}"#,
+            "\n"
+        );
         let bad_report = verify_emitted_diagnostics(bad, &DiagnosticExpectation::default());
         assert!(!bad_report.compliant());
-        assert_eq!(bad_report.non_compliant_lines.len(), 1);
+        assert_eq!(bad_report.non_compliant_lines.len(), 2);
+        assert!(matches!(
+            parse_test_log_line(r#"{"reason":"build-finished","success":true}"#),
+            LineParseResult::NotJson
+        ));
     }
 }
