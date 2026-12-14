@@ -2571,7 +2571,7 @@ impl ConvergenceClosureProber for SshConvergenceClosureProber {
             if rch_common::mock::is_mock_enabled() {
                 return Err("mock ssh mode skips live background probe".to_string());
             }
-            if rch_common::declared_os(&worker.tags) == Some("windows") {
+            if rch_common::declared_os(&worker.tags).as_deref() == Some("windows") {
                 return Err(
                     "posix read-only convergence probe is unsupported on windows workers"
                         .to_string(),
@@ -2969,7 +2969,7 @@ impl ConvergenceLoop {
             .unwrap_or(i64::MAX);
             let mut scheduled: Vec<(rch_common::WorkerConfig, BoundClosure)> = Vec::new();
             for (wid, cfg) in &idle_workers {
-                if rch_common::declared_os(&cfg.tags) == Some("windows") {
+                if rch_common::declared_os(&cfg.tags).as_deref() == Some("windows") {
                     continue;
                 }
                 if self.convergence.get_drift_state(wid).await == ConvergenceDriftState::Converging

@@ -22598,7 +22598,7 @@ mod tests {
             BuildLocation::Remote,
         );
         let reloaded_history =
-            Arc::new(BuildHistory::load_from_file(history_path, 100).expect("reload history"));
+            Arc::new(BuildHistory::load_from_file(&history_path, 100).expect("reload history"));
         assert!(
             reloaded_history
                 .active_build(pre_restart_build.id)
