@@ -89,6 +89,13 @@ the verify/release pair adopts the old hold into an incident-bound repair;
 clearing a flag alone cannot authorize serving. A missing held copy retains
 its recorded identity across restart.
 
+After registering a healthy raw donor, running `rch rabs verify` also repairs
+supported copies quarantined by an earlier verification or serving failure,
+including across restart. The command verifies the donor, restores the retained
+target, and releases only the corresponding integrity holds. An object under a
+stronger physical investigation is deferred without modifying its evidence;
+other objects can still be repaired in the same run.
+
 ## Automatic integrity scrubbing
 
 The same joined janitor thread checks stored objects and repairs damaged raw

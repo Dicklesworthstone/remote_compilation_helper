@@ -1229,6 +1229,13 @@ impl<'a> ScrubReadBudget<'a> {
 // All three reads must fit before admitting that synchronous proof phase.
 const MAX_REPAIR_PROOF_READS: u64 = 3;
 
+fn repairable_location_hold(reason: &str) -> bool {
+    matches!(
+        reason,
+        "scrub-checksum-mismatch" | crate::metadata_store::LOCATION_INTEGRITY_QUARANTINE_REASON
+    )
+}
+
 /// List scoped quarantines and legacy physical-copy holds, optionally filtered
 /// by [`QuarantineScope`]. Reading a flag-only hold never creates an incident;
 /// only successful byte verification may adopt it into the repair lifecycle.
@@ -1597,7 +1604,8 @@ pub fn quarantine_corrupt_location(
 /// Periodic scrub and location-repair workflow (bead H023):
 ///
 /// 1. Scans all recorded locations via `reconciliation_scan()`.
-/// 2. Verifies each non-quarantined `raw-v1` file against its `object_key`.
+/// 2. Verifies non-quarantined copies and retains supported quarantined copies
+///    as repair targets. Stronger physical investigations defer their object.
 /// 3. Any corrupt/unreadable location is quarantined under `QuarantineScope::Location`
 ///    (and `object_locations.quarantined = 1`) with an incident receipt.
 /// 4. If a healthy verified replica exists for the same `object_key`, repairs the
@@ -1614,22 +1622,38 @@ pub fn scrub_and_repair_locations(
     let rows = store.reconciliation_scan()?;
     let mut report = ScrubReport::default();
 
-    // Group non-quarantined locations by object_key so we can cross-check replicas.
+    // Keep the complete replica set, including damage discovered by a previous
+    // sweep or serving reader. Filtering held copies here would let a later
+    // donor restore availability without ever repairing those retained targets.
+    let holds: std::collections::BTreeMap<_, _> =
+        list_quarantines(store, Some(QuarantineScope::Location))?
+            .into_iter()
+            .map(|row| (row.subject, row.reason))
+            .collect();
     let mut by_object: std::collections::BTreeMap<String, Vec<(String, String, bool)>> =
         std::collections::BTreeMap::new();
+    let mut deferred_objects = std::collections::BTreeSet::new();
     for row in rows {
-        if !row.quarantined {
-            by_object.entry(row.object_key).or_default().push((
-                row.store_path,
-                row.encoding,
-                false,
-            ));
+        let hold = holds.get(&row.store_path);
+        if hold.is_some_and(|reason| !repairable_location_hold(reason)) {
+            // Dropping just this copy would make the remaining inventory
+            // incomplete and could authorize a false logical escalation.
+            // Never overwrite evidence held for a stronger investigation.
+            deferred_objects.insert(row.object_key.clone());
         }
+        by_object.entry(row.object_key).or_default().push((
+            row.store_path,
+            row.encoding,
+            row.quarantined || hold.is_some(),
+        ));
     }
 
     let mut receipt_seq = seq.max(1);
     let mut budget = ScrubReadBudget::new(u64::MAX, &|| true);
     for (object_key, entries) in by_object {
+        if deferred_objects.contains(&object_key) {
+            continue;
+        }
         scrub_object_locations(
             store,
             &object_key,
@@ -1726,8 +1750,7 @@ pub fn scrub_and_repair_batch(
             if quarantined
                 && !matches!(reason, SqlValue::Null)
                 && !matches!(reason, SqlValue::Text(reason)
-                    if reason == "scrub-checksum-mismatch"
-                        || reason == crate::metadata_store::LOCATION_INTEGRITY_QUARANTINE_REASON)
+                    if repairable_location_hold(reason))
             {
                 // A checksum sweep cannot overwrite a collision/trust hold
                 // or count its quarantined bytes as a usable donor.
@@ -4013,6 +4036,222 @@ mod tests {
             inspect_quarantine(&mut store, QuarantineScope::LogicalObject, &obj_key)
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn offline_scrub_repairs_retained_damage_after_restart_when_a_donor_arrives() {
+        use crate::metadata_store::{RusqliteEngine, SqlMetadataStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"restore the copy retained by the first offline sweep";
+        let (mut store, _layout, object) = store_with_object(dir.path(), bytes);
+        let key = digest_key(&object);
+        let primary = store.object_locations(&object).unwrap()[0].0.clone();
+        fs::write(&primary, b"retained damaged bytes").unwrap();
+        let first = scrub_and_repair_locations(&mut store, 100).unwrap();
+        assert_eq!(first.quarantined_locations, vec![primary.clone()]);
+        assert_eq!(first.escalated_logical_objects, vec![key.clone()]);
+        store
+            .add_quarantine(QuarantineScope::ActionEntry, "held-action", "trust-revoked")
+            .unwrap();
+        drop(store);
+
+        let reopen = || {
+            SqlMetadataStore::open(RusqliteEngine::open(&dir.path().join("meta.sqlite")).unwrap())
+                .unwrap()
+        };
+        let mut store = reopen();
+        let without_donor = scrub_and_repair_locations(&mut store, 200).unwrap();
+        assert!(without_donor.repaired_locations.is_empty());
+        assert!(!store.object_located(&object).unwrap());
+        assert_eq!(fs::read(&primary).unwrap(), b"retained damaged bytes");
+        assert!(
+            inspect_quarantine(&mut store, QuarantineScope::LogicalObject, &key)
+                .unwrap()
+                .is_some()
+        );
+
+        let donor = dir.path().join("new-donor.raw");
+        fs::write(&donor, bytes).unwrap();
+        fs::File::open(&donor).unwrap().sync_all().unwrap();
+        store
+            .add_location(
+                &object,
+                donor.to_str().unwrap(),
+                Some(2),
+                RAW_PROFILE_V1,
+                true,
+            )
+            .unwrap();
+        let recovered = scrub_and_repair_locations(&mut store, 300).unwrap();
+        assert_eq!(
+            recovered.scanned_locations, 1,
+            "held bytes cannot be donors"
+        );
+        assert_eq!(recovered.healthy_locations, 1);
+        assert_eq!(recovered.repaired_locations, vec![primary.clone()]);
+        assert_eq!(fs::read(&primary).unwrap(), bytes);
+        assert!(
+            inspect_quarantine(&mut store, QuarantineScope::Location, &primary)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            inspect_quarantine(&mut store, QuarantineScope::LogicalObject, &key)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(store.object_locations(&object).unwrap().len(), 2);
+        drop(store);
+
+        let mut store = reopen();
+        let holds = list_quarantines(&mut store, None).unwrap();
+        assert_eq!(holds.len(), 1);
+        assert_eq!(holds[0].scope, QuarantineScope::ActionEntry);
+        assert_eq!(holds[0].reason, "trust-revoked");
+        assert!(store.object_durably_located(&object).unwrap());
+        let repeat = scrub_and_repair_locations(&mut store, 400).unwrap();
+        assert_eq!(repeat.healthy_locations, 2);
+        assert!(repeat.repaired_locations.is_empty());
+        assert!(repeat.quarantined_locations.is_empty());
+    }
+
+    #[test]
+    fn offline_scrub_repairs_serving_and_legacy_copy_holds() {
+        use crate::metadata_store::SqlEngine as _;
+
+        for legacy in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let bytes = b"recover a copy rejected by a serving reader";
+            let (mut store, _layout, object) = store_with_object(dir.path(), bytes);
+            let primary = store.object_locations(&object).unwrap()[0].0.clone();
+            fs::write(&primary, b"bad serving copy").unwrap();
+            if legacy {
+                // Historical durable state had only the physical flag.
+                store
+                    .engine_mut()
+                    .execute(
+                        "UPDATE object_locations SET quarantined = 1 WHERE store_path = ?1",
+                        &[SqlValue::Text(primary.clone())],
+                    )
+                    .unwrap();
+            } else {
+                store
+                    .set_location_quarantined(&object, &primary, true)
+                    .unwrap();
+            }
+            let donor = dir.path().join("verified-donor.raw");
+            fs::write(&donor, bytes).unwrap();
+            store
+                .add_location(
+                    &object,
+                    donor.to_str().unwrap(),
+                    None,
+                    RAW_PROFILE_V1,
+                    false,
+                )
+                .unwrap();
+
+            let report = scrub_and_repair_locations(&mut store, 1).unwrap();
+            assert_eq!(
+                report.repaired_locations,
+                vec![primary.clone()],
+                "legacy={legacy}"
+            );
+            assert_eq!(fs::read(&primary).unwrap(), bytes);
+            assert_eq!(store.object_locations(&object).unwrap().len(), 2);
+            assert!(list_quarantines(&mut store, None).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn offline_scrub_defers_stronger_physical_holds_but_repairs_other_objects() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"this object remains under investigation";
+        let (mut store, _layout, object) = store_with_object(dir.path(), bytes);
+        let key = digest_key(&object);
+        let primary = store.object_locations(&object).unwrap()[0].0.clone();
+        fs::write(&primary, b"physical incident evidence").unwrap();
+        let donor = dir.path().join("held-object-donor.raw");
+        fs::write(&donor, bytes).unwrap();
+        store
+            .add_location(
+                &object,
+                donor.to_str().unwrap(),
+                Some(1),
+                RAW_PROFILE_V1,
+                true,
+            )
+            .unwrap();
+        store
+            .add_quarantine(
+                QuarantineScope::Location,
+                &primary,
+                "operator-investigation",
+            )
+            .unwrap();
+        store
+            .add_quarantine(
+                QuarantineScope::LogicalObject,
+                &key,
+                "scrub-all-replicas-corrupt",
+            )
+            .unwrap();
+        let before = store.differential_snapshot().unwrap();
+        let deferred = scrub_and_repair_locations(&mut store, 1).unwrap();
+        assert_eq!(deferred.scanned_locations, 0);
+        assert!(deferred.repaired_locations.is_empty());
+        assert_eq!(store.differential_snapshot().unwrap(), before);
+        assert_eq!(fs::read(&primary).unwrap(), b"physical incident evidence");
+
+        // A protected object must not suppress repair of an independent object.
+        let other_bytes = b"independent repairable object";
+        let other = crate::digest_set::digest_set(other_bytes, DigestRequest::default(), None)
+            .unwrap()
+            .atp_content_id;
+        let other_bad = dir.path().join("other-damaged.raw");
+        let other_donor = dir.path().join("other-donor.raw");
+        fs::write(&other_bad, b"other damage").unwrap();
+        fs::write(&other_donor, other_bytes).unwrap();
+        store
+            .record_object_location(
+                &other,
+                other_bytes.len() as u64,
+                other_bad.to_str().unwrap(),
+                None,
+                RAW_PROFILE_V1,
+                false,
+            )
+            .unwrap();
+        store
+            .add_location(
+                &other,
+                other_donor.to_str().unwrap(),
+                None,
+                RAW_PROFILE_V1,
+                false,
+            )
+            .unwrap();
+        let repaired = scrub_and_repair_locations(&mut store, 2).unwrap();
+        assert_eq!(repaired.scanned_locations, 2);
+        assert_eq!(
+            repaired.repaired_locations,
+            vec![other_bad.to_str().unwrap().to_owned()]
+        );
+        assert_eq!(fs::read(other_bad).unwrap(), other_bytes);
+        assert_eq!(fs::read(&primary).unwrap(), b"physical incident evidence");
+        assert_eq!(
+            inspect_quarantine(&mut store, QuarantineScope::Location, &primary)
+                .unwrap()
+                .unwrap()
+                .reason,
+            "operator-investigation"
+        );
+        assert!(
+            inspect_quarantine(&mut store, QuarantineScope::LogicalObject, &key)
+                .unwrap()
+                .is_some()
         );
     }
 
