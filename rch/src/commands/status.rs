@@ -742,6 +742,11 @@ fn annotate_live_checkout_refusals(
                 .push("project.live_checkout_refused".to_string());
         }
     }
+    diagnostics.active_project_exclusion_count = diagnostics
+        .workers
+        .iter()
+        .filter(|worker| worker.active_project_excluded)
+        .count();
 }
 
 /// Refine a simulated selection in `rch diagnose` by probing candidate Unix

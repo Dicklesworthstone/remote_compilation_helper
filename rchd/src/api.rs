@@ -5178,16 +5178,17 @@ impl ClientLeaseCensus {
             return;
         }
         let mut settled = self.settled();
-        for name in forgotten.drain(..) {
-            settled.journals.remove(&name);
-        }
         if settled.directory == Some(directory) {
+            for name in forgotten.drain(..) {
+                settled.journals.remove(&name);
+            }
             for (name, verdict) in remembered.drain(..) {
                 if verdict.inode != 0 {
                     settled.journals.insert(name, verdict);
                 }
             }
         } else {
+            forgotten.clear();
             remembered.clear();
         }
     }
