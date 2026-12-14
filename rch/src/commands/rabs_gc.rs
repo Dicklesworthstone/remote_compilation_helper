@@ -3585,6 +3585,101 @@ mod tests {
         assert_eq!(observed, [(false, false), (true, true), (true, false)]);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn r004_verify_repairs_a_retained_quarantine_when_a_donor_arrives() {
+        use rabs_cas::blob_store::RAW_PROFILE_V1;
+        use rabs_cas::digest_set::{DigestRequest, digest_set};
+        use rabs_cas::metadata_store::digest_key;
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let bytes = b"offline verify restores the previously quarantined replica";
+        let object = digest_set(bytes, DigestRequest::default(), None)
+            .unwrap()
+            .atp_content_id;
+        let key = digest_key(&object);
+        let primary = root.join("retained.raw");
+        std::fs::write(&primary, bytes).unwrap();
+        let mut writer = test_index(root);
+        writer
+            .record_object_location(
+                &object,
+                bytes.len() as u64,
+                primary.to_str().unwrap(),
+                Some(1),
+                RAW_PROFILE_V1,
+                true,
+            )
+            .unwrap();
+        drop(writer);
+        std::fs::write(&primary, b"damaged before the first verify").unwrap();
+
+        // Use the same mount fence and maintenance transaction as run_verify.
+        let first = maintain(root, "verify", |store| verify_cas_receipt(store, root)).unwrap();
+        assert_eq!(
+            first.quarantined_locations,
+            vec![primary.to_str().unwrap().to_owned()]
+        );
+        assert_eq!(first.escalated_logical_objects, vec![key.clone()]);
+        assert!(first.repaired_locations.is_empty());
+
+        let donor = root.join("new-donor.raw");
+        std::fs::write(&donor, bytes).unwrap();
+        std::fs::File::open(&donor).unwrap().sync_all().unwrap();
+        let mut writer = test_index(root);
+        writer
+            .add_location(
+                &object,
+                donor.to_str().unwrap(),
+                Some(2),
+                RAW_PROFILE_V1,
+                true,
+            )
+            .unwrap();
+        drop(writer);
+
+        let repaired = maintain(root, "verify", |store| verify_cas_receipt(store, root)).unwrap();
+        assert_eq!(repaired.scanned_locations, 1);
+        assert_eq!(repaired.healthy_locations, 1);
+        assert_eq!(
+            repaired.repaired_locations,
+            vec![primary.to_str().unwrap().to_owned()]
+        );
+        assert!(repaired.quarantined_locations.is_empty());
+        assert!(repaired.escalated_logical_objects.is_empty());
+        assert_eq!(std::fs::read(&primary).unwrap(), bytes);
+        let json = serde_json::to_value(ApiResponse::ok("rabs verify", &repaired)).unwrap();
+        assert_eq!(json["data"]["schema"], VERIFY_SCHEMA);
+        assert_eq!(
+            json["data"]["repaired_locations"][0],
+            primary.to_str().unwrap()
+        );
+
+        let mut inspection = open_store(root).unwrap();
+        let located = locate_object_receipt(&mut inspection, &key).unwrap();
+        assert!(!located.logical_quarantined);
+        assert_eq!(located.replicas.len(), 2);
+        assert!(
+            located
+                .replicas
+                .iter()
+                .all(|copy| copy.verified_raw && !copy.quarantined)
+        );
+        assert_eq!(
+            quarantine_list_receipt(&mut inspection, None)
+                .unwrap()
+                .count,
+            0
+        );
+        assert_eq!(
+            inspection
+                .query("SELECT seq FROM decision_receipts WHERE kind = 'offline-maintenance' AND subject = 'verify'", &[])
+                .unwrap().len(),
+            2
+        );
+    }
+
     #[test]
     fn r004_verify_locate_and_quarantine_list_inspect_release_enforce_receipts() {
         let mut ts = fresh_store("r004");
