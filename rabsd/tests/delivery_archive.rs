@@ -429,6 +429,107 @@ fn corrupt_replica_is_quarantined_and_a_verified_replica_can_restore() {
             .iter()
             .any(|row| row.store_path == original && row.quarantined)
     );
+    let location = QuarantineScope::Location;
+    let first_repair = {
+        let mut store = cas.store().lock().unwrap();
+        let holds = rabs_cas::materialization::list_quarantines(&mut *store, None).unwrap();
+        assert_eq!(
+            holds.len(),
+            1,
+            "delivery corruption must be operator-visible"
+        );
+        assert_eq!(holds[0].scope, location);
+        assert_eq!(holds[0].subject, original);
+        assert!(
+            rabs_cas::materialization::inspect_quarantine(
+                &mut *store,
+                QuarantineScope::LogicalObject,
+                &digest_key(&object),
+            )
+            .unwrap()
+            .is_none(),
+            "a verified alternate keeps the logical object available"
+        );
+        assert!(store.verify_quarantine_repair(location, &original).is_err());
+        // Preserve bad bytes as evidence, then restore from the actual donor.
+        fs::rename(&original, f.destination("original-corruption-evidence")).unwrap();
+        fs::copy(&replica, &original).unwrap();
+        fs::File::open(&original).unwrap().sync_all().unwrap();
+        let proof = store.verify_quarantine_repair(location, &original).unwrap();
+        assert!(
+            store
+                .object_locations(&object)
+                .unwrap()
+                .iter()
+                .all(|row| row.0 != original)
+        );
+        proof
+    };
+    drop(cas);
+    let cas = f.mount();
+    {
+        let mut store = cas.store().lock().unwrap();
+        assert!(
+            store
+                .release_quarantine_with_receipt(location, &original, &first_repair, 1)
+                .unwrap()
+        );
+        assert_eq!(store.object_locations(&object).unwrap().len(), 2);
+    }
+    restore_delivery(
+        &cas,
+        &digest_key(&archive.root),
+        &f.request,
+        "worker",
+        &f.destination("after-repair"),
+        DeliveryTrust::Loopback,
+    )
+    .unwrap();
+    assert_eq!(fs::read(&original).unwrap(), fs::read(&replica).unwrap());
+    assert_eq!(
+        fs::read(f.destination("after-repair").join("artifacts/nested/a")).unwrap(),
+        b"compiled\0\xff"
+    );
+
+    // Detect the same copy's recurrence through real delivery after restart.
+    fs::write(&original, b"corrupt!\0\xff").unwrap();
+    restore_delivery(
+        &cas,
+        &digest_key(&archive.root),
+        &f.request,
+        "worker",
+        &f.destination("recurrence-fallback"),
+        DeliveryTrust::Loopback,
+    )
+    .unwrap();
+    let mut store = cas.store().lock().unwrap();
+    assert!(
+        rabs_cas::materialization::inspect_quarantine(&mut *store, location, &original)
+            .unwrap()
+            .is_some()
+    );
+    fs::rename(&original, f.destination("recurrence-evidence")).unwrap();
+    fs::copy(&replica, &original).unwrap();
+    fs::File::open(&original).unwrap().sync_all().unwrap();
+    assert!(
+        store
+            .release_quarantine_with_receipt(location, &original, &first_repair, 2)
+            .is_err(),
+        "the preceding incident's proof must not release recurrent damage"
+    );
+    let second_repair = store.verify_quarantine_repair(location, &original).unwrap();
+    assert_ne!(first_repair, second_repair);
+    assert!(
+        store
+            .release_quarantine_with_receipt(location, &original, &second_repair, 2)
+            .unwrap()
+    );
+    assert!(
+        rabs_cas::materialization::list_quarantines(&mut *store, None)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(store.object_locations(&object).unwrap().len(), 2);
 }
 
 #[test]

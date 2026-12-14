@@ -7,7 +7,10 @@
 
 use super::reclaim::Reclaimer;
 use super::store::LiveCas;
+use crate::coord::live::CoordLive;
 use rabs_asupersync::daemon_runtime::SubsystemWork;
+use rabs_cas::materialization::{ScrubBatchReport, ScrubLimits, scrub_and_repair_batch};
+use rabs_cas::metadata_store::{RabsMetadataStore, SqlValue};
 use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
@@ -18,9 +21,51 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_USAGE_ENTRIES: usize = 1_000_000;
+const SCRUB_CURSOR: &str = "rabs-background-scrub-cursor-v1";
+
+#[derive(Debug, Clone, Copy)]
+struct ScrubConfig {
+    enabled: bool,
+    interval: Duration,
+    limits: ScrubLimits,
+}
+
+impl ScrubConfig {
+    fn from_values(
+        enabled: Option<&str>,
+        interval: Option<&str>,
+        objects: Option<&str>,
+        bytes: Option<&str>,
+    ) -> Result<Self, String> {
+        let enabled = match enabled.map(str::trim) {
+            None | Some("1" | "true" | "on") => true,
+            Some("0" | "false" | "off") => false,
+            _ => return Err("RABS_SCRUB_ENABLED requires 0/1, false/true, or off/on".into()),
+        };
+        Ok(Self {
+            enabled,
+            interval: Duration::from_secs(number(
+                interval,
+                3600,
+                604_800,
+                "RABS_SCRUB_INTERVAL_SECS",
+            )?),
+            limits: ScrubLimits {
+                max_objects: number(objects, 16, 1024, "RABS_SCRUB_MAX_OBJECTS")? as usize,
+                max_replicas: 32,
+                max_bytes: number(
+                    bytes,
+                    8 * 1024 * 1024,
+                    1024 * 1024 * 1024,
+                    "RABS_SCRUB_MAX_BYTES",
+                )?,
+            },
+        })
+    }
+}
 
 #[cfg(target_os = "linux")]
 static EVENT_OUTPUT: Mutex<()> = Mutex::new(());
@@ -56,6 +101,7 @@ struct Config {
     interval: Duration,
     grace: Duration,
     limit: usize,
+    scrub: ScrubConfig,
 }
 
 impl Config {
@@ -65,12 +111,19 @@ impl Config {
             Err(std::env::VarError::NotPresent) => Ok(None),
             Err(_) => Err(format!("{key} is not UTF-8")),
         };
-        Self::from_values(
+        let mut config = Self::from_values(
             read("RABS_GC_RECLAIM")?.as_deref(),
             read("RABS_GC_INTERVAL_SECS")?.as_deref(),
             read("RABS_GC_GRACE_SECS")?.as_deref(),
             read("RABS_GC_MAX_LOCATIONS")?.as_deref(),
-        )
+        )?;
+        config.scrub = ScrubConfig::from_values(
+            read("RABS_SCRUB_ENABLED")?.as_deref(),
+            read("RABS_SCRUB_INTERVAL_SECS")?.as_deref(),
+            read("RABS_SCRUB_MAX_OBJECTS")?.as_deref(),
+            read("RABS_SCRUB_MAX_BYTES")?.as_deref(),
+        )?;
+        Ok(config)
     }
 
     fn from_values(
@@ -89,6 +142,7 @@ impl Config {
             interval: Duration::from_secs(number(interval, 60, 86_400, "RABS_GC_INTERVAL_SECS")?),
             grace: Duration::from_secs(number(grace, 300, 86_400, "RABS_GC_GRACE_SECS")?),
             limit: number(limit, 64, 1024, "RABS_GC_MAX_LOCATIONS")? as usize,
+            scrub: ScrubConfig::from_values(None, None, None, None)?,
         })
     }
 }
@@ -105,6 +159,125 @@ fn number(value: Option<&str>, default: u64, maximum: u64, key: &str) -> Result<
     parsed.ok_or_else(|| format!("{key} must be an integer in 1..={maximum}"))
 }
 
+/// The mounted store's mutex serializes authority, generation admission,
+/// quarantine changes and cursor progress. Maintenance never waits behind a
+/// busy foreground operation, and checks for new demand between streamed reads.
+fn scrub_pass(
+    cas: &LiveCas,
+    coord: &CoordLive,
+    config: ScrubConfig,
+    stopped: &AtomicBool,
+) -> Result<(&'static str, Option<ScrubBatchReport>), String> {
+    if stopped.load(Ordering::Acquire) {
+        return Ok(("cancelled", None));
+    }
+    if cas.serving_refused {
+        return Ok(("reconciliation-refused", None));
+    }
+    let expected_authority = match coord.try_idle_maintenance_authority() {
+        Ok(authority) => rabs_cas::publication::authority_digest(&authority),
+        Err(state) => return Ok((state, None)),
+    };
+    let mut store = match cas.store().try_lock() {
+        Ok(store) => store,
+        Err(std::sync::TryLockError::WouldBlock) => return Ok(("store-busy", None)),
+        Err(std::sync::TryLockError::Poisoned(_)) => return Err("metadata lock poisoned".into()),
+    };
+    let database_error = |error| format!("scrub metadata: {error:?}");
+    let authority = store.active_authority().map_err(database_error)?;
+    if authority.as_ref().map(|row| &row.digest) != Some(&expected_authority) {
+        return Ok(("no-current-authority", None));
+    }
+    if !store
+        .query(
+            "SELECT 1 FROM action_generations WHERE tombstoned != 1 LIMIT 1",
+            &[],
+        )
+        .map_err(database_error)?
+        .is_empty()
+    {
+        return Ok(("active-generation", None));
+    }
+    cas.verify_mount_path()?;
+    let rows = store
+        .query(
+            "SELECT reason FROM decision_receipts WHERE kind = ?1 \
+         AND subject = 'ordered-object-index' ORDER BY seq DESC LIMIT 1",
+            &[SqlValue::Text(SCRUB_CURSOR.into())],
+        )
+        .map_err(database_error)?;
+    let cursor = match rows.as_slice() {
+        [] => None,
+        [row] => match row.as_slice() {
+            [SqlValue::Text(key)] if key.is_empty() => None,
+            [SqlValue::Text(key)] if key.len() <= 512 => Some(key.clone()),
+            _ => return Err("invalid retained scrub cursor".into()),
+        },
+        _ => return Err("ambiguous retained scrub cursor".into()),
+    };
+    let next_sequence = |store: &mut dyn RabsMetadataStore| -> Result<u64, String> {
+        let rows = store
+            .query("SELECT MAX(seq) FROM decision_receipts", &[])
+            .map_err(database_error)?;
+        let sequence = match rows.as_slice() {
+            [row] => match row.as_slice() {
+                [SqlValue::Null] => 0,
+                [SqlValue::Int(value)] if *value >= 0 => *value,
+                _ => return Err("invalid scrub receipt sequence".into()),
+            },
+            _ => return Err("ambiguous scrub receipt sequence".into()),
+        };
+        sequence
+            .checked_add(1)
+            .filter(|value| *value < i64::MAX)
+            .map(|value| value as u64)
+            .ok_or_else(|| "scrub receipt sequence exhausted".into())
+    };
+    let sequence = next_sequence(&mut *store)?;
+    let report = scrub_and_repair_batch(
+        &mut *store,
+        cas.cas_root(),
+        sequence,
+        cursor.as_deref(),
+        config.limits,
+        &|| {
+            !stopped.load(Ordering::Acquire)
+                && cas.verify_mount_path().is_ok()
+                && coord
+                    .try_idle_maintenance_authority()
+                    .is_ok_and(|authority| {
+                        rabs_cas::publication::authority_digest(&authority) == expected_authority
+                    })
+        },
+    )
+    .map_err(database_error)?;
+    // Retain only completed-object progress. Replaying an interrupted page is
+    // safe, including a copy which was repaired but not yet released.
+    cas.verify_mount_path()?;
+    let sequence = next_sequence(&mut *store)?;
+    store
+        .record_decision_receipt(
+            SCRUB_CURSOR,
+            "ordered-object-index",
+            sequence,
+            if report.interrupted {
+                "interrupted"
+            } else {
+                "completed"
+            },
+            report.next_object_key.as_deref().unwrap_or(""),
+        )
+        .map_err(database_error)?;
+    Ok((
+        if report.interrupted {
+            "interrupted"
+        } else {
+            "completed"
+        },
+        Some(report),
+    ))
+}
+
 struct Worker {
     cancelled: Arc<AtomicBool>,
     wake: mpsc::Sender<()>,
@@ -112,7 +285,12 @@ struct Worker {
 }
 
 impl Worker {
-    fn start(cas: Arc<LiveCas>, quota: Option<u64>, config: Config) -> Result<Self, String> {
+    fn start(
+        cas: Arc<LiveCas>,
+        quota: Option<u64>,
+        config: Config,
+        coord: Arc<CoordLive>,
+    ) -> Result<Self, String> {
         let cancelled = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&cancelled);
         let (wake, receiver) = mpsc::channel();
@@ -121,7 +299,12 @@ impl Worker {
             .spawn(move || {
                 let mut collector = Reclaimer::default();
                 let mut first = true;
+                let mut gc_due = Instant::now();
+                // Continue durable progress at the configured cadence; do not
+                // begin a full integrity sweep on every daemon launch.
+                let mut scrub_due = Instant::now() + config.scrub.interval;
                 while !stop.load(Ordering::Acquire) {
+                    if Instant::now() >= gc_due {
                     if config.reclaim {
                         match collector.sweep(&cas, config.grace, config.limit) {
                             Ok(report) => {
@@ -190,9 +373,53 @@ impl Worker {
                         }
                         Err(_) => break,
                     }
+                    gc_due = Instant::now() + config.interval;
+                    }
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if config.scrub.enabled && Instant::now() >= scrub_due {
+                        let started = Instant::now();
+                        let mut next_delay = config.scrub.interval.min(config.interval);
+                        match scrub_pass(&cas, &coord, config.scrub, &stop) {
+                            Ok((state, report)) => {
+                                if report.as_ref().is_some_and(|r| !r.interrupted && r.next_object_key.is_none()) {
+                                    next_delay = config.scrub.interval;
+                                }
+                                report_event(
+                                    &serde_json::json!({
+                                        "v":1, "kind":"janitor-cas-scrub", "state":state,
+                                        "elapsed_ms":started.elapsed().as_millis(),
+                                        "inspected_objects":report.as_ref().map_or(0, |r| r.inspected_objects),
+                                        "deferred_objects":report.as_ref().map_or(0, |r| r.deferred_objects),
+                                        "scanned_locations":report.as_ref().map_or(0, |r| r.scrub.scanned_locations),
+                                        "scanned_bytes":report.as_ref().map_or(0, |r| r.scanned_bytes),
+                                        "proof_read_bytes_reserved":report.as_ref().map_or(0, |r| r.proof_read_bytes_reserved),
+                                        "repaired_bytes":report.as_ref().map_or(0, |r| r.repaired_bytes),
+                                        "quarantined_locations":report.as_ref().map_or(0, |r| r.scrub.quarantined_locations.len()),
+                                        "repaired_locations":report.as_ref().map_or(0, |r| r.scrub.repaired_locations.len()),
+                                        "escalated_objects":report.as_ref().map_or(0, |r| r.scrub.escalated_logical_objects.len()),
+                                        "more_objects":report.as_ref().is_some_and(|r| r.next_object_key.is_some()),
+                                    }).to_string(),
+                                    &stop,
+                                );
+                            }
+                            Err(reason) => event_error("janitor-cas-scrub-failed", &reason, &stop),
+                        }
+                        // Incomplete pages and foreground deferrals retry at
+                        // ordinary cadence, not after another complete sweep interval.
+                        scrub_due = Instant::now() + next_delay;
+                    }
                     // Delay AFTER a completed pass, not a catch-up interval. A slow
                     // scan cannot queue a second scan or buy another deletion budget.
-                    match receiver.recv_timeout(config.interval) {
+                    // A scrub-only wake never grants another GC deletion budget.
+                    let gc_delay = gc_due.saturating_duration_since(Instant::now());
+                    let delay = if config.scrub.enabled {
+                        gc_delay.min(scrub_due.saturating_duration_since(Instant::now()))
+                    } else {
+                        gc_delay
+                    };
+                    match receiver.recv_timeout(delay) {
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
@@ -274,7 +501,11 @@ fn measure_usage(root: &Path, cancelled: &AtomicBool) -> Result<u64, String> {
     Ok(bytes)
 }
 
-pub(super) fn work(mounted: Result<Arc<LiveCas>, String>, quota: Option<u64>) -> SubsystemWork {
+pub(super) fn work(
+    mounted: Result<Arc<LiveCas>, String>,
+    quota: Option<u64>,
+    coord: Arc<CoordLive>,
+) -> SubsystemWork {
     Box::new(move |cx, mut shutdown| {
         Box::pin(async move {
             let cas = mounted?;
@@ -295,11 +526,15 @@ pub(super) fn work(mounted: Result<Arc<LiveCas>, String>, quota: Option<u64>) ->
                     "v":1,"kind":"janitor-maintenance-config", "physical_reclaim":config.reclaim,
                     "interval_seconds":config.interval.as_secs(), "grace_seconds":config.grace.as_secs(),
                     "max_locations":config.limit, "quota_advisory":true,
+                    "scrub_enabled":config.scrub.enabled,
+                    "scrub_interval_seconds":config.scrub.interval.as_secs(),
+                    "scrub_max_objects":config.scrub.limits.max_objects,
+                    "scrub_max_bytes":config.scrub.limits.max_bytes,
                 })
                 .to_string(),
                 &stopped,
             );
-            let owner = Worker::start(cas, quota, config)?;
+            let owner = Worker::start(cas, quota, config, coord)?;
             cx.trace("janitor region up: recurring joined maintenance outside control reactor");
             shutdown.wait().await;
             drop(owner);
@@ -313,6 +548,7 @@ mod tests {
     use super::*;
     use crate::janitor::store::mount_and_reconcile;
     use crate::test_util::private_tempdir;
+    use rabs_scheduler::speculation_brownout::PressureBand;
     use std::os::unix::fs::symlink;
 
     /// The child enters the test body before stdout becomes unavailable, so
@@ -441,7 +677,7 @@ mod tests {
             let cas = Arc::new(mount_and_reconcile(root.path()).unwrap());
             let weak = Arc::downgrade(&cas);
             let janitor = if recurring {
-                work(Ok(cas), Some(1))
+                work(Ok(cas), Some(1), Arc::new(CoordLive::new()))
             } else {
                 crate::janitor::store::janitor_work_holding(Ok(cas))
             };
@@ -527,6 +763,297 @@ mod tests {
         assert!(Config::from_values(None, None, None, Some("1025")).is_err());
     }
 
+    fn scrub_fixture() -> (tempfile::TempDir, Arc<LiveCas>, Arc<CoordLive>) {
+        let root = private_tempdir();
+        let cas = Arc::new(mount_and_reconcile(root.path()).unwrap());
+        let coord = Arc::new(CoordLive::with_cas(Arc::clone(&cas)));
+        coord
+            .acquire_boot_authority("scheduled-scrub-test")
+            .unwrap();
+        (root, cas, coord)
+    }
+
+    fn put_scrub_object(
+        cas: &LiveCas,
+        bytes: &[u8],
+    ) -> (
+        rabs_protocol::result_identity::TypedDigest,
+        std::path::PathBuf,
+    ) {
+        use rabs_cas::blob_store::{DurabilityPolicy, PutLimits, RAW_PROFILE_V1, put_if_absent};
+        use rabs_cas::digest_set::{DigestRequest, digest_set};
+        let object = digest_set(bytes, DigestRequest::default(), None)
+            .unwrap()
+            .atp_content_id;
+        put_if_absent(
+            cas.layout(),
+            &mut *cas.store().lock().unwrap(),
+            &object,
+            &mut &bytes[..],
+            PutLimits::default(),
+            DurabilityPolicy::FULL,
+        )
+        .unwrap();
+        let path = cas
+            .layout()
+            .published_path(&object, RAW_PROFILE_V1, &object);
+        (object, path)
+    }
+
+    #[test]
+    fn scrub_configuration_is_bounded_and_can_be_disabled() {
+        let defaults = ScrubConfig::from_values(None, None, None, None).unwrap();
+        assert!(defaults.enabled);
+        assert_eq!(defaults.interval, Duration::from_secs(3600));
+        assert_eq!(defaults.limits.max_objects, 16);
+        assert_eq!(defaults.limits.max_replicas, 32);
+        assert_eq!(defaults.limits.max_bytes, 8 * 1024 * 1024);
+        for value in ["0", "false", "off"] {
+            assert!(
+                !ScrubConfig::from_values(Some(value), None, None, None)
+                    .unwrap()
+                    .enabled
+            );
+        }
+        for value in ["1", "true", "on"] {
+            assert!(
+                ScrubConfig::from_values(Some(value), Some("1"), Some("1"), Some("1"))
+                    .unwrap()
+                    .enabled
+            );
+        }
+        let maximum =
+            ScrubConfig::from_values(None, Some("604800"), Some("1024"), Some("1073741824"))
+                .unwrap();
+        assert_eq!(maximum.interval, Duration::from_secs(604_800));
+        assert_eq!(maximum.limits.max_objects, 1024);
+        assert_eq!(maximum.limits.max_bytes, 1024 * 1024 * 1024);
+        for value in ["0", "-1", "", "+1", "1.5", "18446744073709551616"] {
+            assert!(ScrubConfig::from_values(None, Some(value), None, None).is_err());
+            assert!(ScrubConfig::from_values(None, None, Some(value), None).is_err());
+            assert!(ScrubConfig::from_values(None, None, None, Some(value)).is_err());
+        }
+        for value in ["", "yes", "garbage"] {
+            assert!(ScrubConfig::from_values(Some(value), None, None, None).is_err());
+        }
+        assert!(ScrubConfig::from_values(None, Some("604801"), None, None).is_err());
+        assert!(ScrubConfig::from_values(None, None, Some("1025"), None).is_err());
+        assert!(ScrubConfig::from_values(None, None, None, Some("1073741825")).is_err());
+    }
+
+    #[test]
+    fn scrub_defers_pressure_busy_store_cancellation_and_active_generation() {
+        let (_root, cas, coord) = scrub_fixture();
+        let config = ScrubConfig::from_values(None, None, None, None).unwrap();
+        let stop = AtomicBool::new(false);
+        let (_, path) = put_scrub_object(&cas, b"not silently repaired while busy");
+        fs::write(&path, b"damaged").unwrap();
+        coord.set_speculation_pressure(PressureBand::Soft).unwrap();
+        assert_eq!(
+            scrub_pass(&cas, &coord, config, &stop).unwrap().0,
+            "pressure"
+        );
+        coord
+            .set_speculation_pressure(PressureBand::Normal)
+            .unwrap();
+        {
+            let _held = cas.store().lock().unwrap();
+            assert_eq!(
+                scrub_pass(&cas, &coord, config, &stop).unwrap().0,
+                "store-busy"
+            );
+        }
+        stop.store(true, Ordering::Release);
+        assert_eq!(
+            scrub_pass(&cas, &coord, config, &stop).unwrap().0,
+            "cancelled"
+        );
+        stop.store(false, Ordering::Release);
+        {
+            let mut store = cas.store().lock().unwrap();
+            let authority = rabs_cas::publication::authority_digest(&coord.authority().unwrap());
+            let key = rabs_key::typed_digest::compute(
+                rabs_key::typed_digest::DOMAIN_ACTION_KEY,
+                b"foreground compile",
+            );
+            store.allocate_bound_generation(&authority, &key).unwrap();
+        }
+        assert_eq!(
+            scrub_pass(&cas, &coord, config, &stop).unwrap().0,
+            "active-generation"
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"damaged");
+        assert!(
+            rabs_cas::materialization::list_quarantines(&mut *cas.store().lock().unwrap(), None)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            cas.store()
+                .lock()
+                .unwrap()
+                .query(
+                    "SELECT 1 FROM decision_receipts WHERE kind = ?1",
+                    &[SqlValue::Text(SCRUB_CURSOR.into())],
+                )
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn scrub_resumes_its_durable_page_after_a_new_daemon_authority() {
+        use rabs_cas::metadata_store::digest_key;
+        let (root, cas, coord) = scrub_fixture();
+        let a = put_scrub_object(&cas, b"first retained object");
+        let b = put_scrub_object(&cas, b"second retained object");
+        let config = ScrubConfig::from_values(None, None, Some("1"), None).unwrap();
+        let stop = AtomicBool::new(false);
+        let (_, first) = scrub_pass(&cas, &coord, config, &stop).unwrap();
+        let cursor = first.unwrap().next_object_key.unwrap();
+        let later = if digest_key(&a.0) > cursor { a } else { b };
+        assert!(digest_key(&later.0) > cursor);
+        fs::write(&later.1, b"bit rot after first page").unwrap();
+        drop(coord);
+        drop(cas);
+
+        let cas = Arc::new(mount_and_reconcile(root.path()).unwrap());
+        let coord = CoordLive::with_cas(Arc::clone(&cas));
+        coord
+            .acquire_boot_authority("scheduled-scrub-test")
+            .unwrap();
+        let (_, second) = scrub_pass(&cas, &coord, config, &stop).unwrap();
+        let second = second.unwrap();
+        assert_eq!(second.inspected_objects, 1);
+        assert_eq!(
+            second.scrub.quarantined_locations,
+            vec![later.1.to_str().unwrap().to_owned()]
+        );
+        assert_eq!(
+            second.scrub.escalated_logical_objects,
+            vec![digest_key(&later.0)]
+        );
+        assert!(second.next_object_key.is_none());
+        assert!(
+            !cas.store()
+                .lock()
+                .unwrap()
+                .object_located(&later.0)
+                .unwrap(),
+            "an object without a verified donor must remain unavailable"
+        );
+    }
+
+    #[test]
+    fn recurring_owner_detects_and_repairs_corruption_without_manual_verify() {
+        use rabs_cas::blob_store::RAW_PROFILE_V1;
+        use rabs_cas::materialization::inspect_quarantine;
+        use rabs_cas::metadata_store::QuarantineScope;
+        let (root, cas, coord) = scrub_fixture();
+        let bytes = b"replica recovered by the actual recurring janitor";
+        let (object, path) = put_scrub_object(&cas, bytes);
+        let donor = root.path().join("verified-donor.raw");
+        fs::write(&donor, bytes).unwrap();
+        cas.store()
+            .lock()
+            .unwrap()
+            .add_location(
+                &object,
+                donor.to_str().unwrap(),
+                Some(1),
+                RAW_PROFILE_V1,
+                true,
+            )
+            .unwrap();
+        fs::write(&path, b"seeded corruption").unwrap();
+        let mut config = Config::from_values(None, None, None, None).unwrap();
+        config.scrub.interval = Duration::from_millis(25);
+        let owner = Worker::start(Arc::clone(&cas), None, config, Arc::clone(&coord)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if fs::read(&path).unwrap().as_slice() == bytes
+                && inspect_quarantine(
+                    &mut *cas.store().lock().unwrap(),
+                    QuarantineScope::Location,
+                    path.to_str().unwrap(),
+                )
+                .unwrap()
+                .is_none()
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "scheduled scrub did not repair the actual replica"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(owner);
+        assert!(mount_and_reconcile(root.path()).is_err());
+        drop(coord);
+        drop(cas);
+        let reopened = mount_and_reconcile(root.path()).unwrap();
+        assert_eq!(fs::read(&path).unwrap().as_slice(), bytes);
+        assert!(
+            reopened
+                .store()
+                .lock()
+                .unwrap()
+                .object_located(&object)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn fast_scrub_ticks_cannot_spend_extra_physical_gc_budgets() {
+        let (_root, cas, coord) = scrub_fixture();
+        let (_, path) = put_scrub_object(&cas, b"unreachable but still inside the GC interval");
+        let mut config = Config::from_values(Some("on"), Some("60"), Some("1"), None).unwrap();
+        config.grace = Duration::from_millis(50);
+        config.scrub.interval = Duration::from_millis(10);
+        let owner = Worker::start(Arc::clone(&cas), None, config, coord).unwrap();
+        let started = Instant::now();
+        loop {
+            let rows = cas
+                .store()
+                .lock()
+                .unwrap()
+                .query(
+                    "SELECT COUNT(*) FROM decision_receipts WHERE kind = ?1",
+                    &[SqlValue::Text(SCRUB_CURSOR.into())],
+                )
+                .unwrap();
+            let completed = matches!(rows.as_slice(), [row]
+                if matches!(row.as_slice(), [SqlValue::Int(count)] if *count >= 3));
+            if completed && started.elapsed() >= Duration::from_millis(100) {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "recurring scrub did not run"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(owner);
+        assert!(
+            path.is_file(),
+            "a scrub wake incorrectly admitted a second physical GC sweep"
+        );
+        let receipts = cas
+            .store()
+            .lock()
+            .unwrap()
+            .query("SELECT COUNT(*) FROM gc_receipts", &[])
+            .unwrap();
+        // The initial GC pass may legitimately defer while this test polls
+        // the writer mutex. Scrub-only wakes must never admit another pass.
+        assert!(
+            matches!(receipts.as_slice(), [row]
+                if matches!(row.as_slice(), [SqlValue::Int(0 | 1)])),
+            "scrub wakes admitted extra GC passes: {receipts:?}"
+        );
+    }
+
     #[test]
     fn usage_never_follows_directory_links_or_double_counts_hardlinks() {
         let root = private_tempdir();
@@ -566,6 +1093,7 @@ mod tests {
             Arc::clone(&cas),
             None,
             Config::from_values(None, None, None, None).unwrap(),
+            Arc::new(CoordLive::new()),
         )
         .unwrap();
         drop(cas);

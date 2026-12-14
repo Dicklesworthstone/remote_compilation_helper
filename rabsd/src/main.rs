@@ -1570,6 +1570,7 @@ fn main() {
             std::env::var("RABS_QUOTA_BYTES")
                 .ok()
                 .and_then(|v| v.parse::<u64>().ok()),
+            std::sync::Arc::clone(&coord),
         )),
         obligation_tracker: Some(obligation_tracker),
         ..DaemonRunOptions::default()
