@@ -2744,6 +2744,9 @@ async fn dispatch_command(cli: Cli, ctx: Arc<OutputContext>) -> Result<()> {
                 action: commands::rabs_gc::RabsCommand::Verify { cas_root },
             } => commands::rabs_gc::run_verify(cas_root, &ctx).await,
             Commands::Rabs {
+                action: commands::rabs_gc::RabsCommand::Object { action },
+            } => commands::rabs_object::run(action, &ctx),
+            Commands::Rabs {
                 action:
                     commands::rabs_gc::RabsCommand::Locate {
                         object_key,

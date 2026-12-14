@@ -26,6 +26,7 @@ evidence**, and **unsupported legacy commands**):
   - `rch doctor --fleet [--json] [--fleet-manifest <PATH>] [--fleet-timeout-ms <MS>]` — read-only fleet schema/protocol compatibility doctor (exits `0` compatible, `1` partial probe failure, `2` incompatible).
   - `rch rabs doctor [--cas-root <DIR>] [--min-seq-lag <SEQS>]` — read-only stale-operation and stale-pin recommendations (never mutates store).
   - `rch rabs locate <OBJECT_KEY> [--cas-root <DIR>]` — read-only physical replica location and raw checksum check (`verified_raw`).
+  - `rch rabs object verify <OBJECT_KEY> [--cas-root <DIR>]` — bounded read-only checks of raw, packed and encoded replicas, with separate logical and representation verification outcomes; preserves quarantine and repair evidence.
   - `rch rabs quarantine list [--cas-root <DIR>] [--scope <location|logical-object|action-entry>]` and `rch rabs quarantine inspect <SCOPE> <SUBJECT> [--cas-root <DIR>]` — read-only quarantine inspection.
   - `rch rabs quarantine verify <location|logical-object> <SUBJECT> [--cas-root <DIR>]` and `rch rabs quarantine release <SCOPE> <SUBJECT> --receipt-id <ID> [--cas-root <DIR>]` — offline maintenance (drain owning `rabsd` first); issues incident-bound repair receipt and verifies bytes again before releasing hold.
   - `rch rabs verify [--cas-root <DIR>]` — offline CAS integrity scrub and verified-donor repair (drain owning `rabsd` first).
@@ -43,7 +44,7 @@ evidence**, and **unsupported legacy commands**):
 - **Explicitly Unsupported / Not Dispatched Legacy Command Names (fail closed with non-zero CLI parse error):**
   - `rch inspect action`, `rch inspect object`, `rch inspect operation`, `rch inspect worker`, `rch inspect cache` — **UNSUPPORTED**; use `rch why action`, `rch rabs locate`/`verify`/`quarantine`, `rch rabs doctor`/`worker reconcile`, `rch doctor --fleet`, and `rch rabs gc plan`/`inventory`/`telemetry`.
   - `rch why crate`, `rch why rebuild`, `rch why worker`, `rch why volatile`, `rch why slow` — **UNSUPPORTED**; use `rch why {action, miss, refusal, fragmentation}`, `rch rabs doctor`, `rabsd --coord-status`, and `rabs-replay pair`.
-  - `rch rabs status`, `rch rabs replay`, `rch rabs shadow-report`, `rch rabs action`, `rch rabs operation`, `rch rabs object`, `rch rabs cache`, `rch rabs advise`, `rch rabs benchmark`, `rch rabs protocol` — **UNSUPPORTED**; use `rabsd --coord-status`, `rabs-replay`, `rch rabs {telemetry, doctor, locate, verify, quarantine, gc, inventory, worker, mode, canary, rollback, release-verdict}`, and `rch doctor --fleet`.
+  - `rch rabs status`, `rch rabs replay`, `rch rabs shadow-report`, `rch rabs action`, `rch rabs operation`, `rch rabs object stat`, `rch rabs object locate`, `rch rabs cache`, `rch rabs advise`, `rch rabs benchmark`, `rch rabs protocol` — **UNSUPPORTED**; use `rabsd --coord-status`, `rabs-replay`, `rch rabs object verify`, `rch rabs {telemetry, doctor, locate, verify, quarantine, gc, inventory, worker, mode, canary, rollback, release-verdict}`, and `rch doctor --fleet`.
 
 **Read recorded action state**
 
@@ -158,7 +159,9 @@ the two input modes cannot be mixed.
 - **Contain:** automatic — the object is quarantined (never served);
   peers re-fetch from source.
 - **Operate:** `rch rabs locate OBJECT_KEY --cas-root CAS` (read-only raw
-  digest verification); `rch rabs quarantine list --cas-root CAS` (read-only);
+  digest verification); `rch rabs object verify OBJECT_KEY --cas-root CAS`
+  (bounded read-only raw/pack logical and encoded representation checks);
+  `rch rabs quarantine list --cas-root CAS` (read-only);
   after draining `rabsd`, run `rch rabs verify --cas-root CAS`, restore trusted
   bytes, then run `rch rabs quarantine verify location PATH --cas-root CAS` and
   `rch rabs quarantine release location PATH --receipt-id ID --cas-root CAS`.
@@ -407,7 +410,7 @@ the two input modes cannot be mixed.
 - **Companion Document:** `docs/rabs-cas-maintenance.md`
 - **Profile Boundary:** Acyclic bounded tree manifests, content-defined chunking, deterministic small-object packs, two-phase `PreparedResultOffered` -> `ActionResultCommitted` publication, incident-bound quarantine verify/release (schema 27), and pin/lease-respecting GC watermark sweeps.
 - **Non-Claim Boundary:** `NON-CLAIM` serving unverified or partially closed blobs; `REPORTED` pack compaction ratios depend on workload crate graph shape.
-- **Operator Surfaces:** `rch rabs locate`, `rch rabs verify`, `rch rabs gc plan`, `rch rabs gc history`, `rch rabs inventory`, `rch rabs quarantine list`
+- **Operator Surfaces:** `rch rabs locate`, `rch rabs object verify`, `rch rabs verify`, `rch rabs gc plan`, `rch rabs gc history`, `rch rabs inventory`, `rch rabs quarantine list`
 - **Executable Verification:** `rch/tests/r013_handbook_verification.rs`, `rabs-cas` GC/scrub/quarantine tests
 
 ## doc-07-cancellation-and-obligation-contract
@@ -481,7 +484,7 @@ the two input modes cannot be mixed.
 
 - **Standing:** `VERIFIED`
 - **Schemas:** `rabs.reason-codes@1`, `rabs.action-key-breakdown@1`
-- **Profile Boundary:** Bounded JSON/TOON machine-readable outputs on stdout with diagnostics on stderr across real dispatched `rch why {action, miss, refusal, fragmentation}`, `rch rabs {gc, worker, doctor, verify, locate, quarantine, inventory, release-verdict, telemetry, mode, canary, rollback}`, `rch doctor --fleet`, `rabsd --coord-status`, and `rabs-replay {inspect, replay, pair, gate}`. Legacy command names (`rch inspect *`, `rch why {crate,rebuild,worker,volatile,slow}`, `rch rabs {status,replay,shadow-report,action,operation,object,cache,advise,benchmark,protocol}`) are explicitly unsupported and fail closed on CLI dispatch.
+- **Profile Boundary:** Bounded JSON/TOON machine-readable outputs on stdout with diagnostics on stderr across real dispatched `rch why {action, miss, refusal, fragmentation}`, `rch rabs {gc, worker, doctor, verify, locate, quarantine, inventory, release-verdict, telemetry, mode, canary, rollback}`, `rch rabs object verify`, `rch doctor --fleet`, `rabsd --coord-status`, and `rabs-replay {inspect, replay, pair, gate}`. Legacy command names (`rch inspect *`, `rch why {crate,rebuild,worker,volatile,slow}`, `rch rabs {status,replay,shadow-report,action,operation,cache,advise,benchmark,protocol}`, `rch rabs object {stat,locate}`) are explicitly unsupported and fail closed on CLI dispatch.
 - **Non-Claim Boundary:** `NON-CLAIM` unredacted environment/secret values in agent-visible JSON or TOON payloads; unsupported legacy command names never fall through to partial execution.
 - **Operator Surfaces:** `rch why`, `rch rabs`, `rch doctor --fleet`, `rabs-replay`
 - **Executable Verification:** `rch/tests/r013_handbook_verification.rs`

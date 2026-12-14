@@ -8,7 +8,7 @@ in this default mode.
 
 ## Inspecting a store and running offline maintenance
 
-`rch rabs gc plan`, `gc history`, `doctor`, `inventory`, `locate`,
+`rch rabs gc plan`, `gc history`, `doctor`, `inventory`, `locate`, `object verify`,
 `release-verdict show`, `quarantine list` and `quarantine inspect` read a single
 SQLite snapshot per command. Planning leaves the run history untouched. An
 active writer's committed WAL data is visible to a new inspection. A closed
@@ -45,6 +45,34 @@ files without rewriting stored locators. Orphan reports contain unregistered
 payload files under `blobs/`, excluding SQLite files, locks and operator records.
 The command does not remove payload files. Successful metadata repairs, worker
 incarnation release and the offline maintenance receipt commit together.
+
+## Verify one object while the owner is running
+
+Use the complete object key from an inspection result:
+
+```bash
+rch --json rabs object verify "$object_key" --cas-root "$cas"
+```
+
+This command reads one metadata snapshot and checks recorded replicas without
+draining the daemon. It leaves payloads, quarantine holds, repair evidence and
+publication state unchanged. A closed read-only index is also supported.
+
+Each replica has its own outcome. `verified-logical` means the raw file or
+selected pack member matches the requested logical object. `verified-representation`
+means an encoded file matches its representation digest; it does not prove its
+decoded logical contents. A byte-correct copy can still be quarantined. This
+inspection creates no repair receipt and does not authorize serving or release.
+Missing, corrupt, unreadable, changed and unsupported copies are reported
+separately; uncertainty is never converted into a successful content check.
+
+The defaults are 32 replicas and 64 MiB of payload and pack-index reads per
+command. Use `--max-replicas` (up to 256) and `--max-bytes` (up to 1 GiB) to change
+those bounds. A zero byte limit performs no content reads. Omitted replicas set
+`replicas_truncated`; a copy whose verification cannot fit reports
+`budget-exhausted`. Neither result establishes that every recorded copy is
+healthy. The JSON envelope reports successful execution of the inspection;
+consume the individual outcomes and quarantine fields when evaluating a copy.
 
 ## Recover a checksum failure
 
