@@ -2667,17 +2667,35 @@ pub fn retained_source_trees_census_command_with_registry(
     escaped_base: &str,
     registry: &str,
 ) -> String {
-    if !is_safe_reap_base(escaped_base) {
+    retained_census_script(&[escaped_base.to_owned()], registry)
+}
+
+/// Inspect a bounded batch in a single SSH session. A busy registry can add
+/// hundreds of roots, most of which have no retained children.
+#[must_use]
+pub fn retained_source_trees_census_command_for_roots(bases: &[String]) -> String {
+    retained_census_script(bases, SOURCE_CLAIM_REGISTRY)
+}
+
+fn retained_census_script(bases: &[String], registry: &str) -> String {
+    let Ok(roots) = validate_discovery_roots(bases) else {
         return "printf 'RCH_GC_RETAINED_SOURCES skipped-invalid\\n'".to_string();
-    }
-    let registry = shell_escape::escape(registry.into());
+    };
+    // The worker runs POSIX sh even when the dispatcher is on Windows.
+    let operands = roots
+        .into_iter()
+        .map(|base| shell_escape::unix::escape(base.into()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let registry = shell_escape::unix::escape(registry.into());
     format!(
-        r#"base="{escaped_base}"; r={registry};
-if [ ! -d "$base" ] || [ -L "$base" ]; then printf 'RCH_GC_RETAINED_SOURCES none\n'; exit 0; fi;
+        r#"r={registry}; status=none
+for base in {operands}; do
+if [ ! -d "$base" ] || [ -L "$base" ]; then continue; fi;
 base_real=$(cd "$base" 2>/dev/null && pwd -P);
 if [ -z "$base_real" ]; then printf 'RCH_GC_RETAINED_SOURCES unresolvable\n'; exit 0; fi;
 case "$base_real" in /*/*) ;; *) printf 'RCH_GC_RETAINED_SOURCES skipped-shallow\n'; exit 0;; esac;
-printf 'RCH_GC_RETAINED_SOURCES ok\n';
+status=ok
 now=$(date +%s);
 legacy_r="";
 if [ "$r" = "/var/tmp/rch-source-authority-locks/claims-v1" ]; then
@@ -2715,6 +2733,8 @@ for d in "$base_real"/source-content-pair-*.retained-*; do
   fi;
   printf 'RCH_GC_RETAINED %s %s %s %s %s\n' "$v" "$why" "$age" "$kb" "$d";
 done;
+done
+printf 'RCH_GC_RETAINED_SOURCES %s\n' "$status"
 "#
     )
 }
@@ -7059,7 +7079,8 @@ esac
         use std::process::Command;
 
         let tmp = tempfile::tempdir().unwrap();
-        let base = tmp.path().join("rch-base");
+        let base = tmp.path().join("Build Disk's $(printf unexpected) $HOME");
+        assert!(retained_source_trees_census_command("/data/../tmp").contains("skipped-invalid"));
         let registry = tmp.path().join("claims-v1");
         std::fs::create_dir_all(&base).unwrap();
         std::fs::create_dir_all(&registry).unwrap();
@@ -7078,8 +7099,12 @@ esac
         )
         .unwrap();
 
-        let cmd = retained_source_trees_census_command_with_registry(
-            base.to_str().unwrap(),
+        let cmd = retained_census_script(
+            &[
+                tmp.path().join("absent").display().to_string(),
+                base.display().to_string(),
+                tmp.path().join("also absent").display().to_string(),
+            ],
             registry.to_str().unwrap(),
         );
         assert!(
