@@ -649,33 +649,41 @@ mod inventory {
         #[test]
         fn native_inventory_refuses_control_paths_and_non_utf8_without_aliasing() {
             use std::os::unix::ffi::OsStringExt as _;
+            // RCH may set TMPDIR inside a live worker mirror. These fixtures
+            // are retained, so keep malformed names beyond discovery from
+            // the enclosing tree, even if this test aborts (bd-b9rjs).
+            let fixture = fixture();
+            let isolated = (0..BASE_DEPTH.max(TEMP_DEPTH))
+                .fold(fixture.path().to_owned(), |parent, _| parent.join("d"));
+            let normal = isolated.join("physical");
+            fs::create_dir_all(&normal).unwrap();
+            fs::create_dir(normal.join("rch-cargo-cache-wrong-root")).unwrap();
             for name in [
                 OsString::from("physical\n"),
                 OsString::from("physical\r"),
                 OsString::from_vec(b"physical\xff".to_vec()),
             ] {
-                let fixture = fixture();
-                let normal = fixture.path().join("physical");
-                let forged = fixture.path().join(name);
-                fs::create_dir(&normal).unwrap();
+                let forged = isolated.join(name);
                 fs::create_dir(&forged).unwrap();
-                fs::create_dir(normal.join("rch-cargo-cache-wrong-root")).unwrap();
                 for arguments in [arguments(&forged, None), arguments(&normal, Some(&forged))] {
                     let mut output = Vec::new();
                     assert!(run(&arguments, &mut output).is_err());
                     assert!(output.is_empty());
                 }
             }
-            let fixture = fixture();
+            // Scan this directory independently so no other invalid name
+            // can make the forged-record check pass for the wrong reason.
+            let direct = isolated.join("candidate");
+            fs::create_dir(&direct).unwrap();
             fs::create_dir(
-                fixture
-                    .path()
-                    .join(".rch-target-worker-job-forged\nRCH_TARGET_ENTRY 1 9 free free forged"),
+                direct.join(".rch-target-worker-job-forged\nRCH_TARGET_ENTRY 1 9 free free forged"),
             )
             .unwrap();
             let mut output = Vec::new();
-            assert!(run(&arguments(fixture.path(), None), &mut output).is_err());
+            let error = run(&arguments(&direct, None), &mut output).unwrap_err();
+            assert_eq!(error.to_string(), "invalid inventory path");
             assert!(parse_target_entries(&String::from_utf8(output).unwrap()).is_empty());
+            assert!(parse_target_entries(&observe(fixture.path(), None)).is_empty());
         }
     }
 }
