@@ -15281,7 +15281,7 @@ fn test_layer0_pack_respects_profile_settings_the_project_declares() {
 /// so an enabled `[layer0]` changed nothing for an ordinary project.
 #[tokio::test]
 #[serial(mock_global)]
-async fn test_layer0_pack_reaches_the_executed_remote_command() {
+async fn test_layer0_pack_and_remote_test_threads_reach_executed_command() {
     let _lock = test_lock().lock().await;
     let _guard = test_guard!();
     let socket_path = format!(
@@ -15374,6 +15374,12 @@ async fn test_layer0_pack_reaches_the_executed_remote_command() {
         .chars()
         .filter(|c| !matches!(c, '\'' | '\\'))
         .collect();
+    // The actual grant is four; both available slots and the default test
+    // estimate are eight. Only the selected worker's grant may be exported.
+    assert!(
+        unquoted.contains("RUST_TEST_THREADS=4; export RUST_TEST_THREADS;"),
+        "the admitted grant must reach the executed command: {execute_command}"
+    );
     for assignment in [
         "CARGO_PROFILE_DEV_DEBUG=line-tables-only",
         "CARGO_PROFILE_TEST_DEBUG=line-tables-only",

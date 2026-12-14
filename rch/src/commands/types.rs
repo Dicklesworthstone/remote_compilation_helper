@@ -361,6 +361,8 @@ pub struct ConfigCompilationSection {
     pub allow_local_fallback: bool,
     /// `auto`, `off`, or a fixed job count (see `compilation.remote_build_jobs`).
     pub remote_build_jobs: String,
+    /// `slots`, `off`, or a fixed default capped by the admitted CPU slots.
+    pub remote_test_threads: String,
 }
 
 /// Transfer configuration section.

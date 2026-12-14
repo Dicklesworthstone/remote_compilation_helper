@@ -688,6 +688,7 @@ mod tests {
                 external_timeout_enabled: true,
                 allow_local_fallback: true,
                 remote_build_jobs: "auto".to_string(),
+                remote_test_threads: "slots".to_string(),
             },
             transfer: ConfigTransferSection {
                 retrieval_staging_dir: None,

@@ -2367,6 +2367,7 @@ plan for any command is shown by `rch diagnose <command> --json` under
 | Visibility | `RCH_VISIBILITY=none\|summary\|verbose` (`RCH_QUIET`, `RCH_VERBOSE`) | Hook output verbosity. |
 | Target dir | `RCH_DISABLE_TARGET_REUSE` | Legacy unique-per-job remote target dir instead of the pooled, reuse-friendly dir. |
 | Source-sync timeout | `RCH_SYNC_TIMEOUT_MS` | Per-attempt source-upload timeout in milliseconds (1000..=3600000). Unset uses the payload-aware default. This does not change remote Cargo or artifact-return timeouts. |
+| Test-runner default | `RCH_REMOTE_TEST_THREADS` | `slots` (default), `off`, or a positive count capped by the current attempt's admitted CPU slots. Applies to remote Unix libtest/nextest execution, including runners launched inside jobs. |
 
 For example, `RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS=1500 rch exec -- cargo test`
 gives the client 1,500 seconds to receive a selection response. With queueing
@@ -2392,6 +2393,28 @@ reason and reason codes, for example `available slots 2 < 4`
 (`selection.not_requested`), or a project exclusion such as
 `project.live_checkout_fenced`. A daemon older than the client reports no
 inventory after a successful selection.
+
+### Remote test concurrency
+
+Cargo's compiler job count does not limit test-runner concurrency. By default,
+RCH exports `RUST_TEST_THREADS` for `cargo test`, `NEXTEST_TEST_THREADS` for
+`cargo nextest`, and both for `rch exec --job`, using the positive CPU grant
+for the current attempt. Jobs receive these defaults even without a disk
+budget. Retries use their new admission grant. Windows workers and attempts
+without a positive grant receive no test-thread default.
+
+Configure this with `compilation.remote_test_threads = "slots"` (the default),
+`"off"`, or a positive integer. A fixed value is capped by the admission grant;
+for example, a setting of `8` produces a default of `3` when admitted with
+three slots. `RCH_REMOTE_TEST_THREADS` overrides the configuration file.
+
+Nonempty worker-session values, forwarded environment values, inline
+assignments, and explicit runner flags retain their normal precedence. RCH
+does not rewrite the workload's arguments. Nextest's environment setting
+overrides `profile.*.test-threads`; use `"off"` to preserve a profile-only
+choice, or specify the desired runner flag explicitly. These are harness
+defaults, not CPU quotas: custom runners can ignore them, and multiple runners
+started concurrently inside one job each inherit the same default.
 
 ---
 

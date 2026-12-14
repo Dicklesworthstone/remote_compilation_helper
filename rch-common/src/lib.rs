@@ -418,7 +418,7 @@ pub use types::{
     DoctorConfig, DoctorWebhookEndpoint, DoctorWebhookFormat, DoctorWebhooksConfig,
     EnvironmentConfig, ExecutionConfig, FairnessConfig, FleetConfig, GeneralConfig, OS_TAG_PREFIX,
     OutputConfig, OutputVisibility, PathTopologyConfig, RchConfig, ReleaseRequest,
-    ReleaseTransferCounts, RemoteBuildJobs, RequiredRuntime, RetryConfig,
+    ReleaseTransferCounts, RemoteBuildJobs, RemoteTestThreads, RequiredRuntime, RetryConfig,
     SELECTION_RESPONSE_PROTOCOL_VERSION, SavedTimeStats, SelectedWorker, SelectionConfig,
     SelectionDiagnostics, SelectionReason, SelectionRequest, SelectionResponse, SelectionStrategy,
     SelectionWeightConfig, SelfHealingConfig, SelfHealingLogLevel, SelfTestConfig,

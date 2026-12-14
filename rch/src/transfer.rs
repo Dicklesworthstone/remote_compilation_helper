@@ -3718,6 +3718,9 @@ pub struct TransferPipeline {
     /// before a disk-supervised command starts. This is admission, not a
     /// kernel CPU quota or permission to change user compiler flags.
     cpu_slots: Option<u32>,
+    /// Exact scheduler grant for default test-runner concurrency. Unlike
+    /// `cpu_slots`, this also applies to jobs without disk supervision.
+    test_thread_slots: Option<u32>,
     /// Whole selected source root when execution is rebased to a subdirectory.
     /// Disk supervision must keep accounting for writes above the command cwd.
     disk_source_root: Option<String>,
@@ -3934,6 +3937,7 @@ impl TransferPipeline {
             prepared_dependencies: None,
             disk_budget: None,
             cpu_slots: None,
+            test_thread_slots: None,
             disk_source_root: None,
             cargo_disk_cache: None,
             cargo_disk_cache_base: None,
@@ -4977,6 +4981,11 @@ exec env RCH_TIMING_SCALE={scale} "$RCH_WKR" disk-supervise {budget} {floor} {ma
 
     pub(crate) fn with_cpu_slots(mut self, slots: Option<u32>) -> Self {
         self.cpu_slots = slots;
+        self
+    }
+
+    pub(crate) fn with_test_thread_slots(mut self, slots: Option<u32>) -> Self {
+        self.test_thread_slots = slots;
         self
     }
 
@@ -7579,6 +7588,11 @@ mkdir -p {} && rm -f {} && {launch}",
         // `remote_build_jobs_fragment`. Windows workers run Git's sh without
         // nproc/meminfo/sysctl and are skipped.
         let build_jobs_fragment = self.remote_build_jobs_fragment();
+        // Compiler parallelism does not limit libtest or nextest. Give each
+        // test runner the actual admission grant as its default in this same
+        // outer session. Explicit worker, forwarded, inline and argv settings
+        // retain their normal precedence; the workload argv is never rewritten.
+        let test_threads_fragment = self.remote_test_threads_fragment();
         let cargo_home_base = if self.uses_managed_cargo_cache()
             || (!self.cargo_disk_scope_captured && command.contains("cargo"))
         {
@@ -7603,9 +7617,10 @@ mkdir -p {} && rm -f {} && {launch}",
         };
 
         format!(
-            "export LC_ALL=C; {}{}touch {} && cd {} && {}{}",
+            "export LC_ALL=C; {}{}{}touch {} && cd {} && {}{}",
             cargo_home_base,
             build_jobs_fragment,
+            test_threads_fragment,
             escaped_remote_path,
             escaped_remote_path,
             ensure_dirs_command,
@@ -7630,6 +7645,19 @@ mkdir -p {} && rm -f {} && {launch}",
         }
         debug!("Remote build jobs policy: {policy} (CARGO_BUILD_JOBS exported unless already set)");
         remote_build_jobs_fragment(policy, LINUX_MEMINFO_PATH, self.cpu_slots)
+    }
+
+    /// Defaults for the test runner selected by this admission. An unknown
+    /// grant or unsupported worker never invents an execution budget.
+    fn remote_test_threads_fragment(&self) -> String {
+        if self.worker_platform.is_windows() {
+            return String::new();
+        }
+        rch_common::exec_policy::remote_test_threads_shell_exports(
+            self.compilation_config.remote_test_threads,
+            self.compilation_kind,
+            self.test_thread_slots,
+        )
     }
 
     /// Prepare TypeScript and Bun dependencies through the worker's fingerprint
@@ -23320,6 +23348,189 @@ func main() {
             .build_remote_command(&workload, None);
         assert!(windows.contains("export RCH_CH_BASE"));
         assert!(!windows.contains("RCH_CH_BASE=\"$("));
+    }
+
+    // ---- issue #167: admitted test-runner defaults on the worker ----
+
+    #[cfg(unix)]
+    const TEST_THREADS_PROBE: &str = "/bin/sh -c 'printf \"%s:%s\\n\" \"${RUST_TEST_THREADS-unset}\" \"${NEXTEST_TEST_THREADS-unset}\"; for argument; do printf \"<%s>\" \"$argument\"; done' probe";
+
+    #[cfg(unix)]
+    fn test_threads_pipeline(
+        root: &Path,
+        kind: Option<CompilationKind>,
+        grant: Option<u32>,
+        policy: rch_common::RemoteTestThreads,
+    ) -> TransferPipeline {
+        TransferPipeline::new(
+            root.to_path_buf(),
+            "test-threads".to_owned(),
+            "abcd1234".to_owned(),
+            TransferConfig::default(),
+        )
+        .with_remote_path_override(root.to_str().unwrap())
+        .with_env_allowlist(Vec::new())
+        .with_compilation_kind(kind)
+        .with_test_thread_slots(grant)
+        .with_compilation_config(rch_common::CompilationConfig {
+            external_timeout_enabled: false,
+            remote_build_jobs: RemoteBuildJobs::Off,
+            remote_test_threads: policy,
+            ..Default::default()
+        })
+    }
+
+    #[cfg(unix)]
+    fn run_test_threads_pipeline(
+        pipeline: &TransferPipeline,
+        workload: &str,
+        inherited: &[(&str, &str)],
+    ) -> String {
+        let command = pipeline.build_remote_command(workload, None);
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-eu", "-c", &command])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &pipeline.project_root)
+            .envs(inherited.iter().copied())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{command}\n{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_test_threads_job_without_disk_budget_uses_each_attempt_grant() {
+        let _guard = test_guard!();
+        let root = tempfile::tempdir().unwrap().keep();
+        let first = test_threads_pipeline(
+            &root,
+            Some(CompilationKind::Job),
+            Some(6),
+            rch_common::RemoteTestThreads::Fixed(8),
+        );
+        assert!(first.disk_budget.is_none());
+        assert!(first.cpu_slots.is_none());
+        assert_eq!(
+            run_test_threads_pipeline(&first, TEST_THREADS_PROBE, &[]),
+            "6:6\n"
+        );
+
+        let retry = first.with_test_thread_slots(Some(2));
+        assert_eq!(
+            run_test_threads_pipeline(&retry, TEST_THREADS_PROBE, &[]),
+            "2:2\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_test_threads_matches_runner_and_precedes_tracked_launch() {
+        let _guard = test_guard!();
+        let root = tempfile::tempdir().unwrap().keep();
+        for (kind, variable, expected) in [
+            (CompilationKind::CargoTest, "RUST_TEST_THREADS", "3:unset\n"),
+            (
+                CompilationKind::CargoNextest,
+                "NEXTEST_TEST_THREADS",
+                "unset:3\n",
+            ),
+        ] {
+            let pipeline = test_threads_pipeline(
+                &root,
+                Some(kind),
+                Some(3),
+                rch_common::RemoteTestThreads::Slots,
+            );
+            assert_eq!(
+                run_test_threads_pipeline(&pipeline, TEST_THREADS_PROBE, &[]),
+                expected
+            );
+            let tracked = pipeline.with_build_id(Some(17));
+            let command = tracked.build_remote_command(TEST_THREADS_PROBE, None);
+            let export_at = command.find(&format!("export {variable}")).unwrap();
+            assert!(export_at < command.find("&& cd ").unwrap(), "{command}");
+            assert!(
+                export_at < command.find("\"$@\" sh -c").unwrap(),
+                "{command}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_test_threads_preserves_overrides_and_runner_argv() {
+        let _guard = test_guard!();
+        let root = tempfile::tempdir().unwrap().keep();
+        let pipeline = test_threads_pipeline(
+            &root,
+            Some(CompilationKind::Job),
+            Some(3),
+            rch_common::RemoteTestThreads::Slots,
+        );
+        assert_eq!(
+            run_test_threads_pipeline(
+                &pipeline,
+                TEST_THREADS_PROBE,
+                &[("RUST_TEST_THREADS", "9"), ("NEXTEST_TEST_THREADS", "7")],
+            ),
+            "9:7\n"
+        );
+        let forwarded = pipeline
+            .with_env_allowlist(vec![
+                "RUST_TEST_THREADS".into(),
+                "NEXTEST_TEST_THREADS".into(),
+            ])
+            .with_env_overrides(HashMap::from([
+                ("RUST_TEST_THREADS".into(), "5".into()),
+                ("NEXTEST_TEST_THREADS".into(), "4".into()),
+            ]));
+        assert_eq!(
+            run_test_threads_pipeline(&forwarded, TEST_THREADS_PROBE, &[]),
+            "5:4\n"
+        );
+        let inline = format!(
+            "RUST_TEST_THREADS=11 NEXTEST_TEST_THREADS=12 {TEST_THREADS_PROBE} -- --test-threads=7 --jobs 9 'two words'"
+        );
+        assert_eq!(
+            run_test_threads_pipeline(&forwarded, &inline, &[]),
+            "11:12\n<--><--test-threads=7><--jobs><9><two words>"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_test_threads_skips_windows_missing_grants_and_non_test_commands() {
+        let _guard = test_guard!();
+        let root = tempfile::tempdir().unwrap().keep();
+        let baseline = test_threads_pipeline(
+            &root,
+            Some(CompilationKind::Job),
+            Some(3),
+            rch_common::RemoteTestThreads::Slots,
+        );
+        for pipeline in [
+            baseline
+                .clone()
+                .with_worker_platform(WorkerPlatform::Windows),
+            baseline.clone().with_test_thread_slots(None),
+            baseline.clone().with_test_thread_slots(Some(0)),
+            baseline.clone().with_compilation_kind(None),
+            baseline
+                .clone()
+                .with_compilation_kind(Some(CompilationKind::CargoBuild)),
+            test_threads_pipeline(
+                &root,
+                Some(CompilationKind::Job),
+                Some(3),
+                rch_common::RemoteTestThreads::Off,
+            ),
+        ] {
+            let command = pipeline.build_remote_command("printf unchanged", None);
+            assert!(!command.contains("RUST_TEST_THREADS"), "{command}");
+            assert!(!command.contains("NEXTEST_TEST_THREADS"), "{command}");
+        }
     }
 
     // ---- issue #49: per-job CARGO_BUILD_JOBS cap on the worker ----

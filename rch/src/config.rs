@@ -1100,6 +1100,7 @@ struct PartialCompilationConfig {
     external_timeout_enabled: Option<bool>,
     allow_local_fallback: Option<bool>,
     remote_build_jobs: Option<rch_common::RemoteBuildJobs>,
+    remote_test_threads: Option<rch_common::RemoteTestThreads>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1834,6 +1835,7 @@ fn default_sources_map() -> ConfigSourceMap {
         "compilation.external_timeout_enabled",
         "compilation.allow_local_fallback",
         "compilation.remote_build_jobs",
+        "compilation.remote_test_threads",
         "jobs.required_tools",
         "jobs.intercept_enabled",
         "jobs.rules",
@@ -1992,6 +1994,10 @@ fn apply_layer(
     if let Some(remote_build_jobs) = layer.compilation.remote_build_jobs {
         config.compilation.remote_build_jobs = remote_build_jobs;
         set_source(sources, "compilation.remote_build_jobs", source.clone());
+    }
+    if let Some(remote_test_threads) = layer.compilation.remote_test_threads {
+        config.compilation.remote_test_threads = remote_test_threads;
+        set_source(sources, "compilation.remote_test_threads", source.clone());
     }
 
     if let Some(disk_gb_per_slot) = layer.selection.disk_gb_per_slot {
@@ -2506,6 +2512,9 @@ fn merge_compilation(
     if overlay.remote_build_jobs != default.remote_build_jobs {
         base.remote_build_jobs = overlay.remote_build_jobs;
     }
+    if overlay.remote_test_threads != default.remote_test_threads {
+        base.remote_test_threads = overlay.remote_test_threads;
+    }
 }
 
 /// Merge TransferConfig fields.
@@ -2973,6 +2982,18 @@ fn apply_env_overrides_inner(
                 sources,
                 "compilation.test_slots",
                 ConfigValueSource::EnvVar("RCH_TEST_SLOTS".to_string()),
+            );
+        }
+    }
+    if let Some(val) = get_env("RCH_REMOTE_TEST_THREADS")
+        && let Ok(policy) = rch_common::RemoteTestThreads::parse(&val)
+    {
+        config.compilation.remote_test_threads = policy;
+        if let Some(ref mut sources) = sources {
+            set_source(
+                sources,
+                "compilation.remote_test_threads",
+                ConfigValueSource::EnvVar("RCH_REMOTE_TEST_THREADS".to_string()),
             );
         }
     }
@@ -6361,6 +6382,100 @@ check_interval_secs = 70
         let roundtrip: RchConfig =
             toml::from_str(&toml::to_string(&disabled.config).unwrap()).unwrap();
         assert!(!roundtrip.environment.forward_cargo_profile_settings);
+    }
+
+    #[test]
+    fn remote_test_threads_config_defaults_layers_and_environment_precedence() {
+        let _guard = test_guard!();
+        let dir = tempfile::tempdir().expect("tempdir").keep();
+        let user = dir.join("user.toml");
+        let project = dir.join("project.toml");
+        let key = "compilation.remote_test_threads";
+        let mut environment = HashMap::new();
+        let defaults = load_config_with_sources_from_paths(None, None, Some(&environment)).unwrap();
+        assert_eq!(
+            defaults.config.compilation.remote_test_threads,
+            rch_common::RemoteTestThreads::Slots
+        );
+        assert_eq!(defaults.sources.get(key), Some(&ConfigValueSource::Default));
+
+        std::fs::write(&user, "[compilation]\nremote_test_threads = \"off\"\n").unwrap();
+        let user_only =
+            load_config_with_sources_from_paths(Some(&user), None, Some(&environment)).unwrap();
+        assert_eq!(
+            user_only.config.compilation.remote_test_threads,
+            rch_common::RemoteTestThreads::Off
+        );
+        assert_eq!(
+            user_only.sources.get(key),
+            Some(&ConfigValueSource::UserConfig(user.clone()))
+        );
+
+        for (setting, expected) in [
+            ("6", rch_common::RemoteTestThreads::Fixed(6)),
+            ("\"slots\"", rch_common::RemoteTestThreads::Slots),
+        ] {
+            std::fs::write(
+                &project,
+                format!("[compilation]\nremote_test_threads = {setting}\n"),
+            )
+            .unwrap();
+            let layered = load_config_with_sources_from_paths(
+                Some(&user),
+                Some(&project),
+                Some(&environment),
+            )
+            .unwrap();
+            assert_eq!(layered.config.compilation.remote_test_threads, expected);
+            assert_eq!(
+                layered.sources.get(key),
+                Some(&ConfigValueSource::ProjectConfig(project.clone()))
+            );
+        }
+
+        for (setting, expected) in [
+            ("off", rch_common::RemoteTestThreads::Off),
+            ("3", rch_common::RemoteTestThreads::Fixed(3)),
+            ("slots", rch_common::RemoteTestThreads::Slots),
+        ] {
+            environment.insert("RCH_REMOTE_TEST_THREADS".to_string(), setting.to_string());
+            let overridden = load_config_with_sources_from_paths(
+                Some(&user),
+                Some(&project),
+                Some(&environment),
+            )
+            .unwrap();
+            assert_eq!(overridden.config.compilation.remote_test_threads, expected);
+            assert_eq!(
+                overridden.sources.get(key),
+                Some(&ConfigValueSource::EnvVar(
+                    "RCH_REMOTE_TEST_THREADS".to_string()
+                ))
+            );
+            let roundtrip: RchConfig =
+                toml::from_str(&toml::to_string(&overridden.config).unwrap()).unwrap();
+            assert_eq!(roundtrip.compilation.remote_test_threads, expected);
+        }
+
+        // Invalid environment values follow the loader convention: retain the
+        // valid file value and its source instead of attributing an override.
+        for invalid in ["0", "-1", "auto", "4294967296"] {
+            environment.insert("RCH_REMOTE_TEST_THREADS".to_string(), invalid.to_string());
+            let unchanged = load_config_with_sources_from_paths(
+                Some(&user),
+                Some(&project),
+                Some(&environment),
+            )
+            .unwrap();
+            assert_eq!(
+                unchanged.config.compilation.remote_test_threads,
+                rch_common::RemoteTestThreads::Slots
+            );
+            assert_eq!(
+                unchanged.sources.get(key),
+                Some(&ConfigValueSource::ProjectConfig(project.clone()))
+            );
+        }
     }
 
     #[test]

@@ -124,6 +124,13 @@ impl<'a> ConfigDisplay<'a> {
             &self.config.compilation.remote_speedup_threshold.to_string(),
             "compilation.remote_speedup_threshold",
         );
+        self.push_config_line(
+            &mut lines,
+            "  ",
+            "remote_test_threads",
+            &self.config.compilation.remote_test_threads,
+            "compilation.remote_test_threads",
+        );
 
         // Transfer section
         lines.push(format!("{} [transfer]", Icons::tree_branch(self.context)));
@@ -377,6 +384,12 @@ impl<'a> ConfigDisplay<'a> {
             &self.config.compilation.remote_speedup_threshold.to_string(),
             "compilation.remote_speedup_threshold",
         );
+        self.print_plain_value(
+            console,
+            "remote_test_threads",
+            &self.config.compilation.remote_test_threads,
+            "compilation.remote_test_threads",
+        );
 
         // Transfer section
         console.print_plain("");
@@ -550,6 +563,7 @@ mod tests {
                 external_timeout_enabled: true,
                 allow_local_fallback: true,
                 remote_build_jobs: "auto".to_string(),
+                remote_test_threads: "slots".to_string(),
             },
             transfer: ConfigTransferSection {
                 retrieval_staging_dir: None,

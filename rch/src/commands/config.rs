@@ -21,7 +21,7 @@ use super::types::{
 
 const SUPPORTED_CONFIG_KEYS: &str = concat!(
     "timeouts.scale, ",
-    "general.role, general.enabled, general.force_local, general.force_remote, general.log_level, general.socket_path, compilation.confidence_threshold, compilation.min_local_time_ms, compilation.remote_speedup_threshold, compilation.local_slots, compilation.build_slots, compilation.test_slots, compilation.check_slots, compilation.build_timeout_sec, compilation.test_timeout_sec, compilation.bun_timeout_sec, compilation.external_timeout_enabled, compilation.allow_local_fallback, compilation.remote_build_jobs, selection.disk_gb_per_slot, selection.weights.disk, transfer.compression_level, transfer.exclude_patterns, transfer.exclude_defaults_acknowledged, environment.allowlist, environment.forward_cargo_profile_settings, output.visibility, output.first_run_complete, self_healing.hook_starts_daemon, self_healing.daemon_installs_hooks, self_healing.auto_start_cooldown_secs, self_healing.auto_start_timeout_secs, path_topology.canonical_root, path_topology.alias_root, layer0.enabled, layer0.release_lto_thin, layer0.release_codegen_units_1, layer0.debug_line_tables_only, api.bind, api.token, api.token_file, api.no_token, api.allow_any_addr, dashboard.url, ",
+    "general.role, general.enabled, general.force_local, general.force_remote, general.log_level, general.socket_path, compilation.confidence_threshold, compilation.min_local_time_ms, compilation.remote_speedup_threshold, compilation.local_slots, compilation.build_slots, compilation.test_slots, compilation.check_slots, compilation.build_timeout_sec, compilation.test_timeout_sec, compilation.bun_timeout_sec, compilation.external_timeout_enabled, compilation.allow_local_fallback, compilation.remote_build_jobs, compilation.remote_test_threads, selection.disk_gb_per_slot, selection.weights.disk, transfer.compression_level, transfer.exclude_patterns, transfer.exclude_defaults_acknowledged, environment.allowlist, environment.forward_cargo_profile_settings, output.visibility, output.first_run_complete, self_healing.hook_starts_daemon, self_healing.daemon_installs_hooks, self_healing.auto_start_cooldown_secs, self_healing.auto_start_timeout_secs, path_topology.canonical_root, path_topology.alias_root, layer0.enabled, layer0.release_lto_thin, layer0.release_codegen_units_1, layer0.debug_line_tables_only, api.bind, api.token, api.token_file, api.no_token, api.allow_any_addr, dashboard.url, ",
     "selection.disk_warning_free_ratio, selection.disk_warning_ratio_cap_gb, selection.disk_critical_free_ratio, selection.disk_critical_ratio_cap_gb, ",
     "circuit.failure_threshold, circuit.down_after_failures, circuit.success_threshold, circuit.error_rate_threshold, circuit.window_secs, circuit.open_cooldown_secs, circuit.half_open_max_probes, circuit.command_failure_threshold, circuit.open_cooldown_max_secs, circuit.recovery_probe_interval_secs"
 );
@@ -142,6 +142,7 @@ pub fn config_show(show_sources: bool, ctx: &OutputContext) -> Result<()> {
                 external_timeout_enabled: config.compilation.external_timeout_enabled,
                 allow_local_fallback: config.compilation.allow_local_fallback,
                 remote_build_jobs: config.compilation.remote_build_jobs.to_string(),
+                remote_test_threads: config.compilation.remote_test_threads.to_string(),
             },
             transfer: ConfigTransferSection {
                 retrieval_staging_dir: config.transfer.retrieval_staging_dir.clone(),
@@ -385,6 +386,15 @@ pub fn config_show(show_sources: bool, ctx: &OutputContext) -> Result<()> {
         format_with_source(
             "compilation.remote_build_jobs",
             &style.value(&config.compilation.remote_build_jobs.to_string()),
+            &value_sources
+        )
+    );
+    println!(
+        "  {} = {}",
+        style.key("remote_test_threads"),
+        format_with_source(
+            "compilation.remote_test_threads",
+            &style.value(&config.compilation.remote_test_threads.to_string()),
             &value_sources
         )
     );
@@ -994,6 +1004,12 @@ pub(super) fn collect_value_sources(
     );
     push_value_source(
         &mut values,
+        "compilation.remote_test_threads",
+        config.compilation.remote_test_threads.to_string(),
+        sources,
+    );
+    push_value_source(
+        &mut values,
         "selection.disk_gb_per_slot",
         config.selection.disk_gb_per_slot.to_string(),
         sources,
@@ -1582,6 +1598,16 @@ pub(crate) fn apply_config_set(config_path: &Path, key: &str, value: &str) -> Re
                             .to_string(),
                 })?;
         }
+        "compilation.remote_test_threads" => {
+            config.compilation.remote_test_threads = rch_common::RemoteTestThreads::parse(value)
+                .map_err(|reason| ConfigError::InvalidValue {
+                    field: key.to_string(),
+                    reason,
+                    suggestion:
+                        "Use `slots` (the admitted CPU grant), `off`, or a positive thread count"
+                            .to_string(),
+                })?;
+        }
         "transfer.compression_level" => {
             let level = parse_u32(value, key)?;
             if level > 19 {
@@ -1891,6 +1917,10 @@ fn config_reset_at(config_path: &Path, key: &str, ctx: &OutputContext) -> Result
             config.compilation.remote_build_jobs = defaults.compilation.remote_build_jobs;
             config.compilation.remote_build_jobs.to_string()
         }
+        "compilation.remote_test_threads" => {
+            config.compilation.remote_test_threads = defaults.compilation.remote_test_threads;
+            config.compilation.remote_test_threads.to_string()
+        }
         "selection.disk_gb_per_slot" => {
             config.selection.disk_gb_per_slot = defaults.selection.disk_gb_per_slot;
             config.selection.disk_gb_per_slot.to_string()
@@ -2119,6 +2149,10 @@ pub fn config_export(format: &str, ctx: &OutputContext) -> Result<()> {
                 config.compilation.remote_speedup_threshold
             );
             println!(
+                "export RCH_REMOTE_TEST_THREADS={}",
+                config.compilation.remote_test_threads
+            );
+            println!(
                 "export RCH_BUILD_TIMEOUT_SEC={}",
                 config.compilation.build_timeout_sec
             );
@@ -2175,6 +2209,10 @@ pub fn config_export(format: &str, ctx: &OutputContext) -> Result<()> {
                 config.compilation.remote_speedup_threshold
             );
             println!(
+                "RCH_REMOTE_TEST_THREADS={}",
+                config.compilation.remote_test_threads
+            );
+            println!(
                 "RCH_BUILD_TIMEOUT_SEC={}",
                 config.compilation.build_timeout_sec
             );
@@ -2229,6 +2267,7 @@ pub fn config_export(format: &str, ctx: &OutputContext) -> Result<()> {
                         "external_timeout_enabled": config.compilation.external_timeout_enabled,
                         "allow_local_fallback": config.compilation.allow_local_fallback,
                         "remote_build_jobs": config.compilation.remote_build_jobs,
+                        "remote_test_threads": config.compilation.remote_test_threads,
                     },
                     "transfer": {
                         "compression_level": config.transfer.compression_level,
@@ -2777,6 +2816,12 @@ pub fn config_diff(ctx: &OutputContext) -> Result<()> {
         config.compilation.remote_build_jobs,
         defaults.compilation.remote_build_jobs,
         "compilation.remote_build_jobs"
+    );
+    diff_field!(
+        "compilation.remote_test_threads",
+        config.compilation.remote_test_threads,
+        defaults.compilation.remote_test_threads,
+        "compilation.remote_test_threads"
     );
 
     // Transfer section
@@ -3654,6 +3699,44 @@ mod tests {
         let reset: RchConfig = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(reset.environment.forward_cargo_profile_settings);
         assert_eq!(reset.environment.allowlist, config.environment.allowlist);
+    }
+
+    #[test]
+    fn remote_test_threads_config_set_get_reset_and_invalid_values() {
+        let _guard = test_guard!();
+        let dir = tempfile::tempdir().expect("tempdir").keep();
+        let path = dir.join("config.toml");
+        let key = "compilation.remote_test_threads";
+        apply_config_set(&path, "compilation.test_timeout_sec", "777").unwrap();
+        for (setting, expected) in [
+            ("off", rch_common::RemoteTestThreads::Off),
+            ("6", rch_common::RemoteTestThreads::Fixed(6)),
+            ("slots", rch_common::RemoteTestThreads::Slots),
+        ] {
+            apply_config_set(&path, key, setting).unwrap();
+            let bytes = std::fs::read_to_string(&path).unwrap();
+            let current: RchConfig = toml::from_str(&bytes).unwrap();
+            assert_eq!(current.compilation.remote_test_threads, expected);
+            assert_eq!(current.compilation.test_timeout_sec, 777);
+            let source = ConfigValueSource::UserConfig(path.clone());
+            let sources = config::ConfigSourceMap::from([(key.to_string(), source.clone())]);
+            let values = collect_value_sources(&current, &sources);
+            let entry = values.iter().find(|entry| entry.key == key).unwrap();
+            assert_eq!(entry.value, setting);
+            assert_eq!(entry.source, source.label());
+            for invalid in ["0", "-1", "auto", "4294967296"] {
+                assert!(apply_config_set(&path, key, invalid).is_err(), "{invalid}");
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
+            }
+        }
+        apply_config_set(&path, key, "off").unwrap();
+        config_reset_at(&path, key, &plain_context()).unwrap();
+        let reset: RchConfig = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            reset.compilation.remote_test_threads,
+            rch_common::RemoteTestThreads::Slots
+        );
+        assert_eq!(reset.compilation.test_timeout_sec, 777);
     }
 
     #[test]

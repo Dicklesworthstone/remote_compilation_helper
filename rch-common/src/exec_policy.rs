@@ -19,6 +19,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::patterns::classify_command;
+use crate::{CompilationKind, RemoteTestThreads};
 
 /// Stamp the same managed environment onto an RCH-owned worker probe shell.
 /// Exporting covers every command in a compound probe, including rustup's
@@ -32,6 +33,37 @@ pub fn managed_cargo_shell_exports() -> String {
             format!(
                 "export {key}={}; ",
                 shell_escape::escape(std::borrow::Cow::Borrowed(*value))
+            )
+        })
+        .collect()
+}
+
+/// Default test harness concurrency to the current attempt's admitted CPU slots.
+///
+/// The caller must only use this POSIX-shell fragment for non-Windows workers.
+/// A nonempty worker-session value is preserved, while an inline assignment or
+/// runner flag remains free to override the default. No caller command is parsed
+/// or rewritten. Generic jobs receive both defaults for test runners they spawn.
+#[must_use]
+pub fn remote_test_threads_shell_exports(
+    policy: RemoteTestThreads,
+    kind: Option<CompilationKind>,
+    granted_slots: Option<u32>,
+) -> String {
+    let Some(threads) = policy.for_grant(granted_slots) else {
+        return String::new();
+    };
+    let variables: &[&str] = match kind {
+        Some(CompilationKind::CargoTest) => &["RUST_TEST_THREADS"],
+        Some(CompilationKind::CargoNextest) => &["NEXTEST_TEST_THREADS"],
+        Some(CompilationKind::Job) => &["RUST_TEST_THREADS", "NEXTEST_TEST_THREADS"],
+        _ => return String::new(),
+    };
+    variables
+        .iter()
+        .map(|variable| {
+            format!(
+                "if [ -z \"${{{variable}:-}}\" ]; then {variable}={threads}; export {variable}; fi; "
             )
         })
         .collect()
@@ -308,6 +340,141 @@ sh -c 'printf \"%s:%s\\n\" \"$RCH_CARGO_WRAPPER_BYPASS\" \"$RCH_CARGO_WRAPPER_OR
             .unwrap();
         assert!(output.status.success(), "{output:?}");
         assert_eq!(output.stdout, b"1:rch\n1:rch\n");
+    }
+
+    #[cfg(unix)]
+    fn run_test_threads_shell(
+        policy: RemoteTestThreads,
+        kind: Option<CompilationKind>,
+        grant: Option<u32>,
+        inherited: &[(&str, &str)],
+        command: &str,
+    ) -> String {
+        let script = format!(
+            "{}{command}",
+            remote_test_threads_shell_exports(policy, kind, grant)
+        );
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-eu", "-c", &script])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .envs(inherited.iter().copied())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "script: {script}\n{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    #[cfg(unix)]
+    const PRINT_CHILD_TEST_THREADS: &str = "/bin/sh -c 'printf \"%s:%s\\n\" \"${RUST_TEST_THREADS-unset}\" \"${NEXTEST_TEST_THREADS-unset}\"'";
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_test_threads_exports_matching_runner_default_to_children() {
+        for (kind, expected) in [
+            (CompilationKind::CargoTest, "4:unset\n"),
+            (CompilationKind::CargoNextest, "unset:4\n"),
+            (CompilationKind::Job, "4:4\n"),
+        ] {
+            assert_eq!(
+                run_test_threads_shell(
+                    RemoteTestThreads::Slots,
+                    Some(kind),
+                    Some(4),
+                    &[],
+                    PRINT_CHILD_TEST_THREADS,
+                ),
+                expected,
+                "{kind:?}"
+            );
+        }
+        assert_eq!(
+            run_test_threads_shell(
+                RemoteTestThreads::Fixed(8),
+                Some(CompilationKind::Job),
+                Some(2),
+                &[],
+                PRINT_CHILD_TEST_THREADS,
+            ),
+            "2:2\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_test_threads_preserves_worker_and_inline_overrides() {
+        assert_eq!(
+            run_test_threads_shell(
+                RemoteTestThreads::Slots,
+                Some(CompilationKind::Job),
+                Some(4),
+                &[("RUST_TEST_THREADS", "12"), ("NEXTEST_TEST_THREADS", "3")],
+                PRINT_CHILD_TEST_THREADS,
+            ),
+            "12:3\n"
+        );
+        assert_eq!(
+            run_test_threads_shell(
+                RemoteTestThreads::Slots,
+                Some(CompilationKind::Job),
+                Some(4),
+                &[("RUST_TEST_THREADS", ""), ("NEXTEST_TEST_THREADS", "")],
+                PRINT_CHILD_TEST_THREADS,
+            ),
+            "4:4\n"
+        );
+        let inline =
+            format!("RUST_TEST_THREADS=9 NEXTEST_TEST_THREADS=7 {PRINT_CHILD_TEST_THREADS}");
+        assert_eq!(
+            run_test_threads_shell(
+                RemoteTestThreads::Slots,
+                Some(CompilationKind::Job),
+                Some(4),
+                &[("RUST_TEST_THREADS", "12")],
+                &inline,
+            ),
+            "9:7\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_test_threads_skips_disabled_ungranted_and_non_test_commands() {
+        for (policy, kind, grant) in [
+            (RemoteTestThreads::Off, Some(CompilationKind::Job), Some(4)),
+            (
+                RemoteTestThreads::Slots,
+                Some(CompilationKind::CargoTest),
+                None,
+            ),
+            (
+                RemoteTestThreads::Slots,
+                Some(CompilationKind::CargoNextest),
+                Some(0),
+            ),
+            (
+                RemoteTestThreads::Fixed(3),
+                Some(CompilationKind::Job),
+                None,
+            ),
+            (
+                RemoteTestThreads::Fixed(0),
+                Some(CompilationKind::Job),
+                Some(4),
+            ),
+            (
+                RemoteTestThreads::Slots,
+                Some(CompilationKind::CargoBuild),
+                Some(4),
+            ),
+            (RemoteTestThreads::Slots, None, Some(4)),
+        ] {
+            assert!(remote_test_threads_shell_exports(policy, kind, grant).is_empty());
+            assert_eq!(
+                run_test_threads_shell(policy, kind, grant, &[], PRINT_CHILD_TEST_THREADS),
+                "unset:unset\n"
+            );
+        }
     }
 
     #[test]
