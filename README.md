@@ -1746,10 +1746,14 @@ the owner's process identity, and returns immediately without polling either
 daemon. It leaves the journal, recovery locks and output files alone.
 
 ```bash
-wrapper=$(jq -er '.admission.local_wrapper_id' receipt.json) &&
+set -o pipefail
+wrapper=$(jq -esr 'select(length == 1) | .[0].admission.local_wrapper_id |
+  select(type == "string" and length > 0)' receipt.json) &&
 rch --json jobs show "$wrapper" |
-  jq -e '(.data // .) | {local_wrapper_id, remote_build_id, worker_id,
-    state, phase, owner_presence, heartbeat_unix_ms, exit_code, terminal_acknowledged}'
+  jq -e --arg wrapper "$wrapper" '
+    select(.success == true) | .data | select(.local_wrapper_id == $wrapper) |
+    {local_wrapper_id, remote_build_id, worker_id, state, phase, owner_presence,
+     heartbeat_unix_ms, exit_code, terminal_acknowledged}'
 ```
 
 The remote build ID is a decimal string, or `null` before admission. A wrapper
