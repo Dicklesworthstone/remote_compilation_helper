@@ -87,7 +87,7 @@
       }
     },
     "placement": {
-      "schema_version": "1.0.0",
+      "schema_version": "1.1.0",
       "strict_remote_policy": "off",
       "queue_policy": "queue_when_busy",
       "visibility_mode": "default",

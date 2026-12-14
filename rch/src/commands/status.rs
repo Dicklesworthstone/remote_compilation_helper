@@ -24,8 +24,9 @@ use rch_common::fleet_smoke_profile::{
     SmokeScenario, plan_smoke_profile,
 };
 use rch_common::{
-    ApiResponse, PlacementPlan, RequestedWorkerFacts, RequestedWorkerOutcome, RequiredRuntime,
-    WorkerConfig, evaluate_requested_worker, normalize_project_path_with_policy, resolve_placement,
+    ApiResponse, PlacementPlan, RequestedWorkerFacts, RequestedWorkerOutcome,
+    RequestedWorkerStatus, RequiredRuntime, SelectionReason, WorkerConfig,
+    evaluate_requested_worker, normalize_project_path_with_policy, resolve_placement,
 };
 use std::path::Path;
 use tracing::debug;
@@ -592,11 +593,10 @@ fn refine_diagnose_placement(
             .filter(|effective| requested_workers.contains(effective));
         let outcome = if let Some(effective) = effective_requested {
             evaluate_requested_worker(&RequestedWorkerFacts::admissible(effective))
-        } else if let Some(diagnostics) = worker_selection
-            .as_ref()
-            .and_then(|selection| selection.diagnostics.as_ref())
+        } else if let Some(selection) = worker_selection.as_ref()
+            && let Some(diagnostics) = selection.diagnostics.as_ref()
         {
-            requested_workers
+            let outcomes = requested_workers
                 .iter()
                 .map(|requested| {
                     diagnostics
@@ -619,8 +619,18 @@ fn refine_diagnose_placement(
                             },
                         )
                 })
-                .find(|outcome| outcome.status.is_refusal())
-                .unwrap_or_else(RequestedWorkerOutcome::requested)
+                .collect::<Vec<_>>();
+            let preferred_status = match &selection.reason {
+                SelectionReason::AllWorkersBusy => Some(RequestedWorkerStatus::NoFreeSlots),
+                SelectionReason::NoWorkersWithRuntime(_) => {
+                    Some(RequestedWorkerStatus::MissingRuntime)
+                }
+                SelectionReason::AllCircuitsOpen => {
+                    Some(RequestedWorkerStatus::TemporarilyBypassed)
+                }
+                _ => None,
+            };
+            RequestedWorkerOutcome::for_requested_set(&outcomes, preferred_status)
         } else {
             // Daemon unreachable / not intercepted: the request remains
             // pending fleet evaluation unless an in-set worker was selected.
@@ -4622,6 +4632,7 @@ mod tests {
                 runtime_available: true,
                 available_slots: 0,
                 total_slots: 8,
+                configured_total_slots: Some(8),
                 estimated_cores: 2,
                 active_project_excluded: false,
                 final_decision: rch_common::WorkerSelectionDiagnosticDecision::Deny,
@@ -4658,6 +4669,60 @@ mod tests {
         assert_eq!(refined.effective_worker.as_deref(), Some("available"));
     }
 
+    #[test]
+    fn diagnose_allow_set_keeps_transient_refusal_independent_of_worker_order() {
+        let diagnostic = |id: &str, configured: u32, available: u32, code: &str| {
+            rch_common::WorkerSelectionDiagnostic {
+                worker_id: rch_common::WorkerId::new(id),
+                status: "healthy".to_string(),
+                circuit_state: "closed".to_string(),
+                pressure_state: "healthy".to_string(),
+                pressure_reason_code: "pressure.healthy".to_string(),
+                success_rate: Some(1.0),
+                min_success_rate: 0.8,
+                fallback_min_success_rate: 0.5,
+                required_runtime: RequiredRuntime::None,
+                runtime_available: true,
+                available_slots: available,
+                total_slots: configured,
+                configured_total_slots: Some(configured),
+                estimated_cores: 2,
+                active_project_excluded: false,
+                final_decision: rch_common::WorkerSelectionDiagnosticDecision::Deny,
+                final_reason: format!("{id}: {code}"),
+                reason_codes: vec![code.to_string()],
+            }
+        };
+        let selection = Some(DiagnoseWorkerSelection {
+            estimated_cores: 2,
+            cargo_jobs: None,
+            worker: None,
+            reason: SelectionReason::AllWorkersBusy,
+            diagnostics: Some(rch_common::SelectionDiagnostics {
+                required_runtime: RequiredRuntime::None,
+                estimated_cores: 2,
+                min_success_rate: 0.8,
+                fallback_min_success_rate: 0.5,
+                active_project_exclusion_count: 0,
+                workers: vec![
+                    diagnostic("small", 1, 1, "slots.request_exceeds_capacity"),
+                    diagnostic("busy", 8, 0, "slots.insufficient"),
+                ],
+            }),
+            inventory: None,
+        });
+        for requested in ["small,busy", "busy,small"] {
+            let plan =
+                resolve_placement(|key| (key == "RCH_WORKER").then(|| requested.to_string()));
+            let refined = refine_diagnose_placement(plan, &selection);
+            let outcome = refined.requested_worker_outcome;
+            assert_eq!(outcome.status, RequestedWorkerStatus::NoFreeSlots);
+            assert_eq!(outcome.retryable, Some(true));
+            assert!(outcome.next_action.as_deref().unwrap().contains("'busy'"));
+            assert_eq!(serde_json::to_value(&outcome).unwrap()["retryable"], true);
+        }
+    }
+
     /// GH #125: the diagnose inventory lists every worker the daemon
     /// considered, marks the selected one and keeps each other's reason.
     #[test]
@@ -4677,6 +4742,7 @@ mod tests {
                 runtime_available: true,
                 available_slots: 8,
                 total_slots: 8,
+                configured_total_slots: Some(8),
                 estimated_cores: 4,
                 active_project_excluded: false,
                 final_decision: decision,

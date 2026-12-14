@@ -14634,6 +14634,7 @@ mod tests {
             runtime_available: true,
             available_slots: available,
             total_slots: total,
+            configured_total_slots: Some(total),
             estimated_cores: 3,
             active_project_excluded: false,
             final_decision: rch_common::WorkerSelectionDiagnosticDecision::Deny,

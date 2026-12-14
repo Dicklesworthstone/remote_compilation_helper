@@ -1380,6 +1380,7 @@ mod tests {
                     runtime_available: true,
                     available_slots: 8,
                     total_slots: 8,
+                    configured_total_slots: None,
                     estimated_cores: 4,
                     active_project_excluded: false,
                     final_decision: WorkerSelectionDiagnosticDecision::Deny,

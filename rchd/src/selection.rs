@@ -2017,6 +2017,7 @@ impl WorkerSelector {
         for worker in all_workers {
             let config = worker.config.read().await;
             let worker_id = config.id.clone();
+            let configured_total_slots = config.total_slots;
             let declared_os = rch_common::declared_os(&config.tags);
             let topology = self.source_topology_for_worker(request, &config);
             drop(config);
@@ -2497,6 +2498,7 @@ impl WorkerSelector {
                 runtime_available,
                 available_slots,
                 total_slots,
+                configured_total_slots: Some(configured_total_slots),
                 estimated_cores: request.estimated_cores,
                 active_project_excluded,
                 final_decision,
@@ -13356,6 +13358,78 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
     }
 
     #[tokio::test]
+    async fn selection_diagnostics_preserve_configured_capacity_through_holds_and_derating() {
+        let pool = WorkerPool::with_selection_config(&SelectionConfig {
+            min_free_gb: Some(0.0),
+            disk_gb_per_slot: 1.0,
+            ..Default::default()
+        });
+        for (id, configured) in [("startup-held", 8), ("configured-zero", 0)] {
+            pool.add_worker(
+                make_worker(id, configured, 80.0)
+                    .config
+                    .read()
+                    .await
+                    .clone(),
+            )
+            .await;
+        }
+        let held = pool.get(&WorkerId::new("startup-held")).await.unwrap();
+        held.hold_until_capacity_measured(Duration::from_secs(30));
+        let selector = WorkerSelector::default();
+        let request: SelectionRequest = serde_json::from_value(serde_json::json!({
+            "project": "capacity-diagnostics",
+            "estimated_cores": 2,
+            "required_runtime": RequiredRuntime::None,
+        }))
+        .unwrap();
+        let diagnostics = selector
+            .build_selection_diagnostics(&pool, &request, &HashSet::new())
+            .await;
+        for (id, configured) in [("startup-held", 8), ("configured-zero", 0)] {
+            let worker = diagnostics
+                .workers
+                .iter()
+                .find(|worker| worker.worker_id.as_str() == id)
+                .unwrap();
+            assert_eq!(worker.configured_total_slots, Some(configured), "{id}");
+            assert_eq!(worker.total_slots, 0, "{id}");
+            assert_eq!(worker.available_slots, 0, "{id}");
+        }
+
+        // A disk sample ends the startup hold but can still derate capacity.
+        // Later capacity recovery and real slot ownership change availability,
+        // never the configured ceiling reported to the client.
+        for (free_gb, effective, reserved) in [(1.0, 1, 0), (100.0, 8, 3)] {
+            held.set_capabilities(WorkerCapabilities {
+                build_disk_free_gb: Some(free_gb),
+                build_disk_total_gb: Some(200.0),
+                ..Default::default()
+            })
+            .await;
+            if reserved > 0 {
+                assert!(held.reserve_slots(reserved).await);
+            }
+            let diagnostics = selector
+                .build_selection_diagnostics(&pool, &request, &HashSet::new())
+                .await;
+            let worker = diagnostics
+                .workers
+                .iter()
+                .find(|worker| worker.worker_id.as_str() == "startup-held")
+                .unwrap();
+            assert_eq!(worker.configured_total_slots, Some(8));
+            assert_eq!(worker.total_slots, effective);
+            assert_eq!(worker.available_slots, effective - reserved);
+            assert_eq!(
+                held.used_slots(),
+                reserved,
+                "diagnostics never reserve capacity"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn test_worker_selector_impossible_requested_capacity_is_terminal() {
         let pool = WorkerPool::new();
         pool.add_worker(
@@ -13407,6 +13481,7 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
             .iter()
             .find(|worker| worker.worker_id.as_str() == "requested")
             .expect("requested worker diagnostic");
+        assert_eq!(requested.configured_total_slots, Some(1));
         assert!(
             requested
                 .reason_codes
