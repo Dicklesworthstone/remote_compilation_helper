@@ -11,9 +11,9 @@
 use rabs_protocol::incident_bundle::{
     ActionStanding, AuthoritativeIncidentInput, BundleSchemaCompatibility, ContainmentAttempt,
     DetectionObservation, EvidenceObservation, INCIDENT_BUNDLE_SCHEMA_VERSION, IncidentBundle,
-    IncidentClass, LEGACY_INCIDENT_BUNDLE_SCHEMA_VERSION, RecoveryObservation,
-    assemble_authoritative_bundle, generate_bundle, import_legacy_v1_bundle,
-    sanitize_incident_identifier, sanitize_incident_text, validate_bundle_schema_version,
+    IncidentClass, RecoveryObservation, assemble_authoritative_bundle, generate_bundle,
+    import_legacy_v1_bundle, sanitize_incident_identifier, sanitize_incident_text,
+    validate_bundle_schema_version,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1146,7 +1146,9 @@ fn load_durable_decision_receipts(state_dir: &Path) -> BTreeMap<String, DurableD
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rabs_protocol::incident_bundle::ALL_INCIDENT_CLASSES;
+    use rabs_protocol::incident_bundle::{
+        ALL_INCIDENT_CLASSES, LEGACY_INCIDENT_BUNDLE_SCHEMA_VERSION,
+    };
 
     #[test]
     fn durable_store_handles_all_classes_receipts_legacy_v1_redaction_and_restart() {
