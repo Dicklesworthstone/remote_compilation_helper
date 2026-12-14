@@ -151,7 +151,7 @@ pub(super) fn fresh_candidate(
         .then_some(current)
 }
 
-fn record_outcome(
+async fn record_outcome(
     cleanup: &ActiveBuildCleanup,
     backoff: &mut RetryBackoff,
     attempted: RetryStamp,
@@ -167,7 +167,10 @@ fn record_outcome(
     }
     let id = attempted.build_id;
     let worker = attempted.worker_id.clone();
-    let recovery_hint = lease_wakeup::recovery_hint(&attempted);
+    let worker_disk_full =
+        crate::cancellation::worker_zero_bytes_free(&cleanup.context.pool, &worker).await;
+    let recovery_hint = lease_wakeup::recovery_hint(&attempted)
+        .or_else(|| worker_disk_full.then(|| "cancel blocked: worker 0 bytes free".to_owned()));
     // Watch from BEFORE the operation: recovery that races with a failed
     // cancellation must not disappear behind a newly established deadline.
     let delay = backoff.failed_with_lease(attempted, Instant::now(), lease_before);
@@ -360,7 +363,7 @@ pub(super) async fn run(cleanup: ActiveBuildCleanup) {
             }
             (attempted, status, lease_before) = flights.next_completed(), if !flights.running.is_empty() => {
                 if let Some(status) = status {
-                    record_outcome(&cleanup, &mut backoff, attempted, &status, lease_before);
+                    record_outcome(&cleanup, &mut backoff, attempted, &status, lease_before).await;
                 } else {
                     // Fresh evidence vetoed this decision before any operation
                     // was admitted. It is not a failed cancellation or a receipt.
@@ -509,7 +512,7 @@ mod tests {
         let before = serde_json::to_value(&build).unwrap();
         let mut retry = RetryBackoff::default();
         for status in ["failed", "cancelling", "error", "cancelled"] {
-            record_outcome(&cleanup, &mut retry, RetryStamp::of(&build), status, None);
+            record_outcome(&cleanup, &mut retry, RetryStamp::of(&build), status, None).await;
             let retained = context.history.active_build(build.id).unwrap();
             assert_eq!(serde_json::to_value(retained).unwrap(), before);
             assert_eq!(worker.used_slots(), 3);
@@ -538,6 +541,69 @@ mod tests {
         assert!(fresh_candidate(&cleanup, &build, &mut ObservationWindow::default()).is_none());
         assert!(context.history.active_build(build.id).is_some());
         assert!(context.cancellation.active_cancellations().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_cancel_on_zero_byte_worker_surfaces_recovery_hint() {
+        let pool = crate::workers::WorkerPool::new();
+        let worker_id = rch_common::WorkerId::new("zero-bytes-worker");
+        pool.add_worker(rch_common::WorkerConfig {
+            id: worker_id.clone(),
+            total_slots: 2,
+            ..Default::default()
+        })
+        .await;
+        let worker = pool.get(&worker_id).await.unwrap();
+        let caps = rch_common::WorkerCapabilities {
+            disk_free_gb: Some(0.0),
+            build_disk_free_gb: Some(0.0),
+            ..Default::default()
+        };
+        worker.set_capabilities(caps).await;
+
+        let context = crate::test_daemon_context(pool);
+        let mut events = context.events.subscribe();
+        let build = context.history.start_active_build(
+            "enospc-project".into(),
+            worker_id.to_string(),
+            "cargo test".into(),
+            0,
+            1,
+            rch_common::BuildLocation::Remote,
+        );
+        // Simulate a launched remote build whose pgid record exists (where
+        // lease_wakeup::recovery_hint returns None).
+        let launched = context
+            .history
+            .record_build_heartbeat(rch_common::BuildHeartbeatRequest {
+                build_id: build.id,
+                worker_id: worker_id.clone(),
+                hook_pid: None,
+                local_wrapper_id: Some("rchw-10000000-0000-4000-8000-000000000009".into()),
+                remote_pgid_file: Some("/data/tmp/rch/recovery-1.pgid".into()),
+                phase: rch_common::BuildHeartbeatPhase::Execute,
+                detail: Some("Compiling".into()),
+                progress_counter: Some(1),
+                progress_percent: None,
+            })
+            .expect("active build heartbeat");
+        let cleanup = ActiveBuildCleanup::new(context);
+        let mut retry = RetryBackoff::default();
+        record_outcome(
+            &cleanup,
+            &mut retry,
+            RetryStamp::of(&launched),
+            "failed",
+            None,
+        )
+        .await;
+        let event_json = events.try_recv().expect("stuck_detector_retry_scheduled");
+        let parsed: serde_json::Value = serde_json::from_str(&event_json).expect("valid json");
+        assert_eq!(parsed["event"], "stuck_detector_retry_scheduled");
+        assert_eq!(
+            parsed["data"]["recovery_hint"],
+            "cancel blocked: worker 0 bytes free"
+        );
     }
 }
 

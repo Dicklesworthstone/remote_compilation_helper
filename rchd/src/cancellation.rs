@@ -171,6 +171,23 @@ fn has_confirmable_remote_pgid_file(record: &CancellationRecord) -> bool {
     record.remote_pgid_file.is_some() && !is_windows
 }
 
+/// Surface when a worker's latest capability telemetry reports zero free bytes
+/// on its build, tightest, staging, or `/tmp` filesystem (bd-fwc2h).
+pub(crate) async fn worker_zero_bytes_free(
+    pool: &crate::workers::WorkerPool,
+    worker_id: &str,
+) -> bool {
+    let Some(worker) = pool.get(&rch_common::WorkerId::new(worker_id)).await else {
+        return false;
+    };
+    let caps = worker.capabilities().await;
+    let is_zero = |gb: Option<f64>| gb.is_some_and(|free| free.is_finite() && free <= 0.0);
+    is_zero(caps.disk_free_gb)
+        || is_zero(caps.build_disk_free_gb)
+        || is_zero(caps.tmp_disk_free_gb)
+        || is_zero(caps.staging_disk.as_ref().and_then(|probe| probe.free_gb))
+}
+
 fn remote_cancellation_required(record: &CancellationRecord) -> bool {
     has_confirmable_remote_pgid_file(record) || (!record.abandoned_unlaunched && record.slots > 0)
 }
@@ -835,6 +852,9 @@ impl CancellationOrchestrator {
                 .await;
             let missing_endpoint = remote_cancellation_required(&record)
                 && cancellation_transport_endpoint(&record).is_none();
+            let zero_bytes_free = record.state != CancellationState::Completed
+                && !missing_endpoint
+                && worker_zero_bytes_free(&context.pool, &record.worker_id).await;
 
             CancelBuildResponse {
                 status: if record.state == CancellationState::Completed {
@@ -856,6 +876,11 @@ impl CancellationOrchestrator {
                     _ if missing_endpoint => {
                         "Original worker endpoint is unavailable; current inventory cannot prove \
                          historical process absence. Active build and reservations retained"
+                            .to_string()
+                    }
+                    _ if zero_bytes_free => {
+                        "Cancellation unconfirmed (cancel blocked: worker 0 bytes free); \
+                         active build and reservations retained for retry"
                             .to_string()
                     }
                     _ => {
@@ -7644,5 +7669,42 @@ fi
                 .iter()
                 .all(|record| record.cancellation.is_none())
         );
+    }
+
+    #[tokio::test]
+    async fn worker_zero_bytes_free_detects_exhausted_mounts_only() {
+        let pool = WorkerPool::new();
+        let worker_id = rch_common::WorkerId::new("enospc-worker");
+        pool.add_worker(rch_common::WorkerConfig {
+            id: worker_id.clone(),
+            total_slots: 2,
+            ..Default::default()
+        })
+        .await;
+        assert!(!worker_zero_bytes_free(&pool, "unknown-worker").await);
+        assert!(!worker_zero_bytes_free(&pool, worker_id.as_str()).await);
+
+        let worker = pool.get(&worker_id).await.unwrap();
+        let mut caps = rch_common::WorkerCapabilities {
+            disk_free_gb: Some(10.0),
+            build_disk_free_gb: Some(10.0),
+            tmp_disk_free_gb: Some(2.0),
+            ..Default::default()
+        };
+        worker.set_capabilities(caps.clone()).await;
+        assert!(!worker_zero_bytes_free(&pool, worker_id.as_str()).await);
+
+        caps.build_disk_free_gb = Some(0.0);
+        worker.set_capabilities(caps.clone()).await;
+        assert!(worker_zero_bytes_free(&pool, worker_id.as_str()).await);
+
+        caps.build_disk_free_gb = Some(5.0);
+        caps.tmp_disk_free_gb = Some(0.0);
+        worker.set_capabilities(caps.clone()).await;
+        assert!(worker_zero_bytes_free(&pool, worker_id.as_str()).await);
+
+        caps.tmp_disk_free_gb = Some(f64::NAN);
+        worker.set_capabilities(caps).await;
+        assert!(!worker_zero_bytes_free(&pool, worker_id.as_str()).await);
     }
 }

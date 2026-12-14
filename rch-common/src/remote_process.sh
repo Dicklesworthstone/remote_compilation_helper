@@ -1093,13 +1093,35 @@ rch_scope_binding_valid() {
 }
 
 rch_read_scope_record() {
-    IFS=: read -r rch_version rch_record_build rch_boot rch_pgid rch_start \
-        rch_scope_uid rch_scope_manager rch_scope_invocation rch_scope_namespace \
-        rch_scope_root_id rch_scope_node_id rch_scope_cgroup <<EOF_RECORD
-$rch_record
-EOF_RECORD
+    # Parse the 12 colon-separated fields with pure POSIX parameter expansion
+    # instead of a heredoc: dash/bash can spill heredocs to /tmp, which fails
+    # with ENOSPC when cancelling a build that filled its worker to 0 bytes
+    # (bd-fwc2h).
+    rch_fields=$rch_record
+    rch_version=${rch_fields%%:*}
     [ "$rch_version" = RCH_REMOTE_PROCESS_V2 ] || return 42
+    case "$rch_fields" in *:*) rch_fields=${rch_fields#*:};; *) return 42;; esac
+    rch_record_build=${rch_fields%%:*}
     [ "$rch_record_build" = "$2" ] || return 43
+    case "$rch_fields" in *:*) rch_fields=${rch_fields#*:};; *) return 42;; esac
+    rch_boot=${rch_fields%%:*}
+    case "$rch_fields" in *:*) rch_fields=${rch_fields#*:};; *) return 42;; esac
+    rch_pgid=${rch_fields%%:*}
+    case "$rch_fields" in *:*) rch_fields=${rch_fields#*:};; *) return 42;; esac
+    rch_start=${rch_fields%%:*}
+    case "$rch_fields" in *:*) rch_fields=${rch_fields#*:};; *) return 42;; esac
+    rch_scope_uid=${rch_fields%%:*}
+    case "$rch_fields" in *:*) rch_fields=${rch_fields#*:};; *) return 42;; esac
+    rch_scope_manager=${rch_fields%%:*}
+    case "$rch_fields" in *:*) rch_fields=${rch_fields#*:};; *) return 42;; esac
+    rch_scope_invocation=${rch_fields%%:*}
+    case "$rch_fields" in *:*) rch_fields=${rch_fields#*:};; *) return 42;; esac
+    rch_scope_namespace=${rch_fields%%:*}
+    case "$rch_fields" in *:*) rch_fields=${rch_fields#*:};; *) return 42;; esac
+    rch_scope_root_id=${rch_fields%%:*}
+    case "$rch_fields" in *:*) rch_fields=${rch_fields#*:};; *) return 42;; esac
+    rch_scope_node_id=${rch_fields%%:*}
+    case "$rch_fields" in *:*) rch_scope_cgroup=${rch_fields#*:};; *) return 42;; esac
     rch_scope_binding_valid || return 42
     rch_record_bytes=$(LC_ALL=C wc -c < "$1") || return 42
     rch_record_lines=$(LC_ALL=C wc -l < "$1") || return 42
@@ -1126,7 +1148,15 @@ rch_scope_snapshot() {
         -- "$rch_scope_unit") || return 2
     rch_scope_load= rch_scope_active= rch_scope_observed_invocation= rch_scope_observed_cgroup=
     rch_scope_seen=:
-    while IFS= read -r rch_scope_property; do
+    # Parse line-by-line with pure POSIX parameter expansion (no heredoc, no
+    # single quotes that amplify across transport layers; bd-fwc2h).
+    rch_nl="
+"
+    [ -n "$rch_scope_properties" ] || return 2
+    rch_scope_rest="$rch_scope_properties$rch_nl"
+    while [ -n "$rch_scope_rest" ]; do
+        rch_scope_property=${rch_scope_rest%%"$rch_nl"*}
+        rch_scope_rest=${rch_scope_rest#*"$rch_nl"}
         case "$rch_scope_property" in *=*) ;; *) return 2;; esac
         rch_scope_key=${rch_scope_property%%=*}
         rch_scope_value=${rch_scope_property#*=}
@@ -1139,9 +1169,7 @@ rch_scope_snapshot() {
             ControlGroup) rch_scope_observed_cgroup=$rch_scope_value;;
             *) return 2;;
         esac
-    done <<EOF_PROPERTIES
-$rch_scope_properties
-EOF_PROPERTIES
+    done
     for rch_scope_key in LoadState ActiveState InvocationID ControlGroup; do
         case "$rch_scope_seen" in *":$rch_scope_key:"*) ;; *) return 2;; esac
     done

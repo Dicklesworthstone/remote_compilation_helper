@@ -164,4 +164,100 @@ mod tests {
             script.len()
         );
     }
+
+    #[test]
+    fn protocol_contains_no_heredocs_that_can_spill_to_tmp() {
+        // bd-fwc2h: bash/dash can back heredocs with a temporary file in /tmp,
+        // breaking remote cancellation on a worker filled to 0 bytes free.
+        assert!(
+            !LAUNCH_SOURCE.contains("<<"),
+            "worker protocol must not contain heredocs that can spill to /tmp under ENOSPC"
+        );
+        assert!(
+            !REMOTE_PROCESS_IDENTITY_SCRIPT.contains("<<"),
+            "compiled worker protocol must not contain heredocs"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scope_record_and_snapshot_parse_without_heredocs_or_writable_tmpdir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let uid_out = std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .expect("id -u");
+        assert!(uid_out.status.success());
+        let uid = String::from_utf8_lossy(&uid_out.stdout).trim().to_owned();
+        let boot = "0123456789abcdef0123456789abcdef";
+        let inv = "fedcba9876543210fedcba9876543210";
+        let unit = format!("rch-{boot}-4242-99.scope");
+        let cgroup = format!("/user.slice/user-{uid}.slice/{unit}");
+        let record_path = dir.path().join("scope.pgid");
+        let record_line = format!(
+            "RCH_REMOTE_PROCESS_V2:77:{boot}:4242:99:{uid}:user:{inv}:4026531835:0.25:0.9001:{cgroup}\n"
+        );
+        std::fs::write(&record_path, &record_line).expect("write record");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&record_path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod 600");
+
+        // Run with an unwritable/nonexistent TMPDIR so any /tmp spill would fail.
+        let unwritable_tmp = dir.path().join("no-such-tmp/enospc");
+        let script = format!(
+            r#"{REMOTE_PROCESS_IDENTITY_SCRIPT}
+rch_read_record "$1" 77 || exit 11
+[ "$rch_identified" = 1 ] && [ "$rch_scope_bound" = 1 ] || exit 12
+[ "$rch_scope_unit" = "$2" ] && [ "$rch_scope_cgroup" = "$3" ] || exit 13
+rch_read_record "$1" 78; [ "$?" -eq 43 ] || exit 14
+
+rch_control_capture() {{
+    printf '%s\n' \
+        'LoadState=loaded' \
+        'ActiveState=inactive' \
+        'InvocationID={inv}' \
+        'ControlGroup=/user.slice/user-{uid}.slice/rch\x2dtest.scope'
+}}
+rch_scope_manager=user
+rch_scope_unit="$2"
+rch_scope_snapshot || exit 21
+[ "$rch_scope_load" = loaded ] && [ "$rch_scope_active" = inactive ] || exit 22
+[ "$rch_scope_observed_invocation" = "{inv}" ] || exit 23
+[ "$rch_scope_observed_cgroup" = '/user.slice/user-{uid}.slice/rch\x2dtest.scope' ] || exit 24
+
+# Duplicate key must fail closed (exit 2).
+rch_control_capture() {{
+    printf '%s\n' \
+        'LoadState=loaded' \
+        'LoadState=loaded' \
+        'ActiveState=inactive' \
+        'InvocationID={inv}' \
+        'ControlGroup=/x'
+}}
+rch_scope_snapshot; [ "$?" -eq 2 ] || exit 25
+
+# Empty output must fail closed (exit 2).
+rch_control_capture() {{ :; }}
+rch_scope_snapshot; [ "$?" -eq 2 ] || exit 26
+"#
+        );
+        let output = std::process::Command::new("/bin/sh")
+            .env("TMPDIR", &unwritable_tmp)
+            .args([
+                "-c",
+                &script,
+                "bd-fwc2h",
+                record_path.to_str().expect("utf8 path"),
+                &unit,
+                &cgroup,
+            ])
+            .output()
+            .expect("run /bin/sh diskless scope test");
+        assert!(
+            output.status.success(),
+            "diskless scope parser failed (status={:?}): stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
