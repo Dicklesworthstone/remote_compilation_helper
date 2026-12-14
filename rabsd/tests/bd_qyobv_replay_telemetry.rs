@@ -261,7 +261,9 @@ fn drive_live_unit(
     compiler_starts: &mut usize,
 ) -> (String, bool) {
     let request = dep_request_frame(rustc, home, cargo_home, pkg_dir, crate_name, out_dir, false);
-    let deadline = Instant::now() + Duration::from_secs(20);
+    // Cold debug-mode sysroot SHA-256 hashing takes ~25-60s on first daemon boot
+    // (compare `rabs-wrap/tests/live_dependency_e2e.rs` which budgets 600s).
+    let deadline = Instant::now() + Duration::from_secs(300);
     loop {
         let (mut reader, mut writer) = open_session(socket);
         writeln!(writer, "{request}").unwrap();
@@ -276,7 +278,17 @@ fn drive_live_unit(
                     Instant::now() < deadline,
                     "rabsd facts never warmed for {crate_name}: {reply}"
                 );
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Some("pass-through")
+                if reply["reason"].as_str() == Some("edge-capacity")
+                    || reply["retry"].as_str() == Some("decision-capacity-v1") =>
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "rabsd edge-capacity retry timed out for {crate_name}: {reply}"
+                );
+                std::thread::sleep(Duration::from_millis(15));
             }
             Some("hit") => {
                 writeln!(writer, "{}", json!({"kind": "rustc-accept"})).unwrap();
