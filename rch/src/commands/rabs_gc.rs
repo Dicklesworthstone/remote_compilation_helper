@@ -6,10 +6,10 @@
 //! - `plan` — dry-run receipt: what would be reclaimed and why, per
 //!   retention layer, plus every protected location under a stable
 //!   `STORAGE_*` reason code. Nothing is mutated.
-//! - `run` — computes a fresh plan and executes it through
-//!   [`rabs_cas::gc::execute_gc`] with active-build protection supplied by
-//!   the operator (`--protect`, repeatable); the engine persists the
-//!   planned-vs-actual `gc_receipts` row itself.
+//! - `run` — computes a fresh metadata-retirement plan; `--physical` opts
+//!   into the shared daemon collector's durable mark/grace/unlink path.
+//!   Both honor durable pins and operator `--protect` holds and persist
+//!   actual work separately from bounded output listings.
 //! - `history` — prior runs from the store's persisted receipts with
 //!   planned-vs-actual deltas.
 //!
@@ -37,6 +37,9 @@ use rch_common::{ApiError, ApiResponse, ErrorCode};
 pub const DEFAULT_MAX_LISTED: usize = 200;
 /// Default reclaim budget handed to the engine.
 pub const DEFAULT_RECLAIM_BUDGET: usize = 256;
+/// Match the daemon's conservative default monotonic observation interval.
+pub const DEFAULT_PHYSICAL_GRACE_SECS: u64 = 300;
+pub const MAX_PHYSICAL_RECLAIM_BUDGET: usize = 1_024;
 /// Default and maximum number of history rows rendered.
 pub const DEFAULT_HISTORY_LIMIT: usize = 50;
 pub const MAX_HISTORY_LIMIT: usize = 1_000;
@@ -186,6 +189,52 @@ pub struct GcRunReceipt {
     pub quarantine_reclaimed: u64,
 }
 
+/// A physical pass keeps its own sequence and candidate count. A command uses
+/// at most two passes: observation, then a fresh plan after monotonic grace.
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GcPhysicalPassReceipt {
+    pub seq: Option<u64>,
+    pub state: &'static str,
+    pub observed: usize,
+    pub unlinked_files: u64,
+    pub unlinked_bytes: u64,
+    pub recovered_locations: u64,
+    pub retired_locations: u64,
+    pub retained: u64,
+    pub truncated: bool,
+}
+
+/// Actual physical work from one explicitly requested offline command. Listing
+/// limits never alter the totals; bytes are stored lengths, not freed blocks.
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GcPhysicalRunReceipt {
+    pub schema: &'static str,
+    pub state: &'static str,
+    pub mode: &'static str,
+    pub budget: usize,
+    pub grace_secs: u64,
+    pub passes: Vec<GcPhysicalPassReceipt>,
+    pub unlinked_files: u64,
+    pub unlinked_bytes: u64,
+    pub recovered_locations: u64,
+    pub retired_locations: u64,
+    pub unlinked: Vec<LocationDto>,
+    pub unlinked_truncated: bool,
+    pub recovered: Vec<LocationDto>,
+    pub recovered_truncated: bool,
+}
+
+struct PhysicalGcRequest<'a> {
+    mode: GcMode,
+    protect: &'a [String],
+    budget: usize,
+    reconciled: bool,
+    grace_secs: u64,
+    max_listed: usize,
+}
+
 /// One persisted prior run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GcHistoryEntry {
@@ -204,6 +253,14 @@ pub struct GcHistoryEntry {
     /// `planned - reclaimed - skipped`; nonzero means the receipt is
     /// internally inconsistent (a bug worth surfacing, never papering over).
     pub unaccounted: i64,
+    /// Whether `reclaimed` counts metadata locations or physical files.
+    pub reclaim_unit: &'static str,
+    /// Actual physical effects. Old physical receipts lack byte/retirement
+    /// details; missing evidence remains null instead of becoming zero.
+    pub unlinked_files: u64,
+    pub unlinked_bytes: Option<u64>,
+    pub recovered_locations: Option<u64>,
+    pub retired_locations: Option<u64>,
 }
 
 /// History receipt for `rch rabs gc history`.
@@ -219,7 +276,7 @@ pub struct GcHistoryReceipt {
 
 const PLAN_SCHEMA: &str = "rch.rabs-gc-plan.v1";
 const RUN_SCHEMA: &str = "rch.rabs-gc-run.v2";
-const HISTORY_SCHEMA: &str = "rch.rabs-gc-history.v1";
+const HISTORY_SCHEMA: &str = "rch.rabs-gc-history.v2";
 
 /// Next monotonic run sequence: one past the highest persisted receipt.
 ///
@@ -553,6 +610,175 @@ fn execution_receipt(
     }
 }
 
+fn run_physical_gc(
+    root: &Path,
+    request: &PhysicalGcRequest<'_>,
+    ctx: &OutputContext,
+) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        let receipt = physical_run_receipt(root, request)?;
+        if ctx.is_json() || ctx.is_toon() {
+            ctx.json(&ApiResponse::ok("rabs gc run", &receipt))?;
+        } else {
+            println!(
+                "physical GC state={} mode={} unlinked_files={} unlinked_bytes={} retired_locations={} recovered_locations={}",
+                receipt.state, receipt.mode, receipt.unlinked_files, receipt.unlinked_bytes,
+                receipt.retired_locations, receipt.recovered_locations,
+            );
+            print_locations("UNLINKED", &receipt.unlinked);
+            if receipt.unlinked_truncated {
+                println!("UNLINKED ... listing truncated at {}", receipt.unlinked.len());
+            }
+            print_locations("RECOVERED", &receipt.recovered);
+            if receipt.recovered_truncated {
+                println!("RECOVERED ... listing truncated at {}", receipt.recovered.len());
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let PhysicalGcRequest { mode, protect, budget, reconciled, grace_secs, max_listed } = request;
+        let _ = (root, mode, protect, budget, reconciled, grace_secs, max_listed, ctx);
+        anyhow::bail!("STORAGE_GC_PHYSICAL_UNSUPPORTED: physical GC requires native Unix ownership")
+    }
+}
+
+#[cfg(unix)]
+fn physical_run_receipt(
+    root: &Path,
+    request: &PhysicalGcRequest<'_>,
+) -> anyhow::Result<GcPhysicalRunReceipt> {
+    use rabs_cas::blob_store::BlobStoreLayout;
+    use rabs_cas::filesystem_inventory::OsFilesystem;
+    use rabs_cas::physical_gc::{ReclaimContext, ReclaimOptions, ReclaimReport, Reclaimer};
+    use std::os::unix::fs::MetadataExt as _;
+    use std::time::Duration;
+
+    anyhow::ensure!(
+        request.budget <= MAX_PHYSICAL_RECLAIM_BUDGET,
+        "STORAGE_GC_INVALID_LIMIT: physical GC budget must be 0..={MAX_PHYSICAL_RECLAIM_BUDGET}",
+    );
+    anyhow::ensure!(
+        (1..=86_400).contains(&request.grace_secs),
+        "STORAGE_GC_INVALID_GRACE: physical GC grace must be 1..=86400 seconds",
+    );
+    let cluster = match std::env::var("RABS_CLUSTER_ID") {
+        Ok(cluster) if !cluster.trim().is_empty() => cluster,
+        Err(std::env::VarError::NotPresent) => "local".to_owned(),
+        _ => anyhow::bail!("RABS_CLUSTER_ID must be nonempty UTF-8"),
+    };
+    let uid = rustix::process::geteuid().as_raw();
+    anyhow::ensure!(root.metadata()?.uid() == uid, "CAS root belongs to another user");
+    let actor = format!("uid={uid} pid={}", std::process::id());
+    SqlMetadataStore::with_offline_reclamation(root, &cluster, &actor, |store, fence| {
+        let layout = BlobStoreLayout::open_existing(&fence.root().join("blobs"))
+            .map_err(|error| anyhow::anyhow!("physical GC layout: {error:?}"))?;
+        let world = build_world(store, request.protect, request.budget, request.reconciled)?;
+        if request.budget > 0 {
+            // Finish the complete fallible inventory before marking or unlinking.
+            // Do not run reconciliation here: missing locations with durable
+            // unlink intents still need their exact recovery bindings.
+            OsFilesystem::for_cas_root(fence.root(), &store.reconciliation_scan()?)
+                .map_err(|error| anyhow::anyhow!("physical GC inventory refused: {error}"))?;
+        }
+        let verify = |store: &mut SqlMetadataStore<RusqliteEngine>| {
+            fence.verify(store).map_err(|error| error.to_string())
+        };
+        let context = ReclaimContext {
+            cas_root: fence.root(),
+            layout: &layout,
+            verify_owner: &verify,
+        };
+        let grace = Duration::from_secs(request.grace_secs);
+        let mut collector = Reclaimer::default();
+        let first = if store.active_authority()?.is_none() {
+            ReclaimReport::deferred("no-authority")
+        } else {
+            collector.sweep(
+                store, context, ReclaimOptions {
+                    grace,
+                    limit: request.budget,
+                    world: &world,
+                    mode: request.mode,
+                },
+            ).map_err(anyhow::Error::msg)?
+        };
+        // Recoveries consume the same command-wide physical-location budget.
+        // A fresh collector cannot unlink present bytes in its first pass.
+        let remaining = request.budget.saturating_sub(first.recovered_locations as usize);
+        let mut reports = Vec::with_capacity(2);
+        let observe_again = first.state == "completed"
+            && first.observed > first.recovered_locations as usize
+            && remaining > 0;
+        reports.push(first);
+        if observe_again {
+            std::thread::sleep(grace);
+            fence.verify(store)?;
+            let fresh_world = build_world(store, request.protect, remaining, request.reconciled)?;
+            match collector.sweep(
+                store, context, ReclaimOptions {
+                    grace,
+                    limit: remaining,
+                    world: &fresh_world,
+                    mode: request.mode,
+                },
+            ) {
+                Ok(report) => reports.push(report),
+                Err(error) => anyhow::bail!(
+                    "physical GC first pass recovered {} locations and retired {} metadata rows; second pass: {error}",
+                    reports[0].recovered_locations, reports[0].retired_locations,
+                ),
+            }
+        }
+        Ok(physical_execution_receipt(&reports, request))
+    })
+}
+
+#[cfg(unix)]
+fn physical_execution_receipt(
+    reports: &[rabs_cas::physical_gc::ReclaimReport],
+    request: &PhysicalGcRequest<'_>,
+) -> GcPhysicalRunReceipt {
+    let bounded = |locations: Vec<&gc::LocationRef>| {
+        locations.into_iter().take(request.max_listed).map(|location| LocationDto {
+            object_key: location.object_key.clone(),
+            store_path: location.store_path.clone(),
+        }).collect::<Vec<_>>()
+    };
+    let unlinked_files = reports.iter().map(|report| report.unlinked_files).sum();
+    let recovered_locations = reports.iter().map(|report| report.recovered_locations).sum();
+    let unlinked = bounded(reports.iter().flat_map(|report| &report.unlinked).collect());
+    let recovered = bounded(reports.iter().flat_map(|report| &report.recovered).collect());
+    GcPhysicalRunReceipt {
+        schema: "rch.rabs-gc-physical-run.v1",
+        state: reports.last().map_or("not-started", |report| report.state),
+        mode: mode_str(request.mode),
+        budget: request.budget,
+        grace_secs: request.grace_secs,
+        passes: reports.iter().map(|report| GcPhysicalPassReceipt {
+            seq: report.seq,
+            state: report.state,
+            observed: report.observed,
+            unlinked_files: report.unlinked_files,
+            unlinked_bytes: report.unlinked_bytes,
+            recovered_locations: report.recovered_locations,
+            retired_locations: report.retired_locations,
+            retained: report.retained,
+            truncated: report.truncated,
+        }).collect(),
+        unlinked_files,
+        unlinked_bytes: reports.iter().map(|report| report.unlinked_bytes).sum(),
+        recovered_locations,
+        retired_locations: reports.iter().map(|report| report.retired_locations).sum(),
+        unlinked_truncated: unlinked_files > unlinked.len() as u64,
+        unlinked,
+        recovered_truncated: recovered_locations > recovered.len() as u64,
+        recovered,
+    }
+}
+
 /// Prior runs, newest first, from persisted receipts.
 ///
 /// # Errors
@@ -563,8 +789,11 @@ pub fn history_receipt(
     limit: usize,
 ) -> Result<GcHistoryReceipt, StoreError> {
     let rows = store.query(
-        "SELECT seq, mode, planned, reclaimed, skipped, truncated \
-         FROM gc_receipts ORDER BY seq DESC, id DESC LIMIT ?1",
+        "SELECT g.seq, g.mode, g.planned, g.reclaimed, g.skipped, g.truncated, d.reason \
+         FROM gc_receipts g LEFT JOIN decision_receipts d \
+         ON g.mode='physical-blob-v1' AND d.kind='rabs-physical-gc-summary-v1' \
+         AND d.subject='gc' AND d.seq=g.seq \
+         ORDER BY g.seq DESC, g.id DESC LIMIT ?1",
         &[SqlValue::Int(i64::try_from(limit).unwrap_or(i64::MAX))],
     )?;
     let mut entries = Vec::with_capacity(rows.len());
@@ -588,6 +817,25 @@ pub fn history_receipt(
             _ => 0,
         });
         let truncated = matches!(cols.next(), Some(SqlValue::Int(1)));
+        let physical = mode == "physical-blob-v1";
+        let detail = match cols.next() {
+            Some(SqlValue::Text(text)) if physical => {
+                let value: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
+                    StoreError::Corruption(format!("invalid physical GC history: {error}"))
+                })?;
+                if value.get("unlinked_files").and_then(serde_json::Value::as_u64) != Some(reclaimed) {
+                    return Err(StoreError::Corruption("physical GC history count mismatch".into()));
+                }
+                let number = |key: &str| {
+                    value.get(key).and_then(serde_json::Value::as_u64).ok_or_else(|| {
+                        StoreError::Corruption(format!("invalid physical GC history {key}"))
+                    })
+                };
+                Some((number("unlinked_bytes")?, number("recovered_locations")?, number("retired_locations")?))
+            }
+            Some(SqlValue::Null) | None => None,
+            _ => return Err(StoreError::Corruption("unexpected physical GC history detail".into())),
+        };
         entries.push(GcHistoryEntry {
             seq: u64::try_from(seq.max(0)).unwrap_or(0),
             mode,
@@ -598,6 +846,11 @@ pub fn history_receipt(
             unaccounted: i64::try_from(planned).unwrap_or(i64::MAX)
                 - i64::try_from(reclaimed).unwrap_or(i64::MAX)
                 - i64::try_from(skipped).unwrap_or(i64::MAX),
+            reclaim_unit: if physical { "files" } else { "metadata-locations" },
+            unlinked_files: if physical { reclaimed } else { 0 },
+            unlinked_bytes: if physical { detail.map(|value| value.0) } else { Some(0) },
+            recovered_locations: if physical { detail.map(|value| value.1) } else { Some(0) },
+            retired_locations: if physical { detail.map(|value| value.2) } else { Some(reclaimed) },
         });
     }
     Ok(GcHistoryReceipt {
@@ -684,9 +937,18 @@ fn print_history(receipt: &GcHistoryReceipt) {
     println!("history count={}", receipt.count);
     for e in &receipt.entries {
         println!(
-            "run seq={} mode={} planned={} reclaimed={} skipped={} truncated={} unaccounted={}",
-            e.seq, e.mode, e.planned, e.reclaimed, e.skipped, e.truncated, e.unaccounted
+            "run seq={} mode={} planned={} reclaimed={} unit={} skipped={} truncated={} unaccounted={}",
+            e.seq, e.mode, e.planned, e.reclaimed, e.reclaim_unit, e.skipped, e.truncated, e.unaccounted
         );
+        if e.reclaim_unit == "files" {
+            println!(
+                "PHYSICAL unlinked_files={} unlinked_bytes={} retired_locations={} recovered_locations={}",
+                e.unlinked_files,
+                e.unlinked_bytes.map_or_else(|| "unknown".into(), |value| value.to_string()),
+                e.retired_locations.map_or_else(|| "unknown".into(), |value| value.to_string()),
+                e.recovered_locations.map_or_else(|| "unknown".into(), |value| value.to_string()),
+            );
+        }
     }
 }
 
@@ -731,9 +993,26 @@ async fn run_gc_inner(action: GcAction, ctx: &OutputContext) -> anyhow::Result<(
             budget,
             reconciled,
             max_listed,
+            physical,
+            grace_secs,
         } => {
             let parsed = parse_mode(mode.as_deref())?;
             let root = resolve_cas_root(cas_root.as_deref())?;
+            if physical {
+                run_physical_gc(
+                    &root,
+                    &PhysicalGcRequest {
+                        mode: parsed,
+                        protect: &protect,
+                        budget: budget.unwrap_or(DEFAULT_RECLAIM_BUDGET),
+                        reconciled,
+                        grace_secs: grace_secs.unwrap_or(DEFAULT_PHYSICAL_GRACE_SECS),
+                        max_listed,
+                    },
+                    ctx,
+                )?;
+                return Ok(());
+            }
             let receipt = maintain(&root, "gc run", |store| {
                 let world = build_world(
                     store,
@@ -2884,7 +3163,7 @@ pub enum GcAction {
         /// Complete object_key in this store to hold as an active build (repeatable)
         #[arg(long = "protect", value_name = "KEY")]
         protect: Vec<String>,
-        /// Maximum locations to retire (zero still records a run)
+        /// Maximum locations to retire, or physical backing candidates with --physical (zero does no reclamation)
         #[arg(long, value_name = "N")]
         budget: Option<usize>,
         /// Assert reconciliation has completed (unlocks provisional eviction)
@@ -2893,6 +3172,12 @@ pub enum GcAction {
         /// Maximum locations listed per receipt section
         #[arg(long, value_name = "N", default_value_t = DEFAULT_MAX_LISTED)]
         max_listed: usize,
+        /// Unlink eligible payload files under exclusive offline ownership
+        #[arg(long)]
+        physical: bool,
+        /// Positive monotonic grace before a second observation (default: 300)
+        #[arg(long, value_name = "SECONDS", requires = "physical", value_parser = clap::value_parser!(u64).range(1..=86_400))]
+        grace_secs: Option<u64>,
     },
     /// Prior runs with planned-vs-actual deltas
     History {
@@ -2926,6 +3211,154 @@ mod tests {
     fn test_index(cas_root: &Path) -> SqlMetadataStore<RusqliteEngine> {
         let engine = RusqliteEngine::open(&cas_root.join("meta.sqlite")).expect("engine opens");
         SqlMetadataStore::open(engine).expect("store opens")
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn invoke_gc(root: &Path, args: &[&str]) -> anyhow::Result<serde_json::Value> {
+        use clap::Parser as _;
+        let mut argv = vec!["rch".to_owned(), "--json".to_owned(), "rabs".to_owned(), "gc".to_owned()];
+        argv.extend(args.iter().map(|arg| (*arg).to_owned()));
+        argv.extend(["--cas-root".to_owned(), root.to_str().unwrap().to_owned()]);
+        let cli = crate::Cli::try_parse_from(argv)?;
+        let stdout = crate::ui::writer::SharedOutputBuffer::new();
+        let stderr = crate::ui::writer::SharedOutputBuffer::new();
+        let ctx = std::sync::Arc::new(OutputContext::with_writers(
+            crate::ui::context::OutputConfig { json: true, ..Default::default() },
+            stdout.as_writer(false),
+            stderr.as_writer(false),
+        ));
+        crate::dispatch_command(cli, ctx).await?;
+        assert!(stderr.to_string_lossy().is_empty());
+        Ok(serde_json::from_str(&stdout.to_string_lossy())?)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn physical_fixture() -> (TempDir, Vec<(TypedDigest, PathBuf, Vec<u8>)>) {
+        use rabs_cas::blob_store::{BlobStoreLayout, DurabilityPolicy, PutLimits, RAW_PROFILE_V1, put_if_absent};
+        use rabs_cas::digest_set::{DigestRequest, digest_set};
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let layout = BlobStoreLayout::open(&root.join("blobs")).unwrap();
+        let mut store = test_index(&root);
+        store.acquire_authority(&rabs_cas::metadata_store::AuthorityRow {
+            digest: TypedDigest {
+                algorithm: DigestAlgorithm::Sha256V1,
+                domain: rabs_cas::publication::AUTHORITY_DIGEST_DOMAIN,
+                bytes: [31; 32],
+            },
+            cluster_id: std::env::var("RABS_CLUSTER_ID").unwrap_or_else(|_| "local".into()),
+            incarnation: 1,
+            term: 1,
+            acquired_seq: 1,
+        }).unwrap();
+        let mut copies = Vec::new();
+        for bytes in [b"first disposable file".as_slice(), b"second disposable file", b"durable pin", b"operator hold"] {
+            let object = digest_set(bytes, DigestRequest::default(), None).unwrap().atp_content_id;
+            put_if_absent(
+                &layout, &mut store, &object, &mut &bytes[..],
+                PutLimits::default(), DurabilityPolicy::FULL,
+            ).unwrap();
+            copies.push((object.clone(), layout.published_path(&object, RAW_PROFILE_V1, &object), bytes.to_vec()));
+        }
+        store.create_pin(
+            91, &copies[2].0, "physical-cli-test", "open-reader", None, None, true, "physical CLI retention",
+        ).unwrap();
+        (dir, copies)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn physical_gc_dispatch_unlinks_real_files_and_preserves_pins_and_requested_holds() {
+        let (dir, copies) = physical_fixture();
+        let hold = rabs_cas::metadata_store::digest_key(&copies[3].0);
+        let zero = invoke_gc(
+            dir.path(), &["run", "--physical", "--grace-secs", "1", "--budget", "0", "--max-listed", "0"],
+        ).await.unwrap();
+        assert_eq!(zero["data"]["unlinked_files"], 0);
+        assert_eq!(zero["data"]["retired_locations"], 0);
+        for (_, path, bytes) in &copies {
+            assert_eq!(std::fs::read(path).unwrap(), *bytes);
+        }
+        let response = invoke_gc(
+            dir.path(), &["run", "--physical", "--grace-secs", "1", "--budget", "2", "--protect", &hold, "--max-listed", "0"],
+        ).await.unwrap();
+        let report = &response["data"];
+        assert_eq!(response["success"], true);
+        assert_eq!(report["schema"], "rch.rabs-gc-physical-run.v1");
+        assert_eq!(report["state"], "completed");
+        assert_eq!(report["passes"].as_array().unwrap().len(), 2);
+        assert_eq!(report["unlinked_files"], 2);
+        assert_eq!(report["unlinked_bytes"], (copies[0].2.len() + copies[1].2.len()) as u64);
+        assert_eq!(report["retired_locations"], 2);
+        assert_eq!(report["recovered_locations"], 0);
+        assert_eq!(report["unlinked"], serde_json::json!([]));
+        assert_eq!(report["unlinked_truncated"], true);
+        assert!(!copies[0].1.exists());
+        assert!(!copies[1].1.exists());
+        for (_, path, bytes) in &copies[2..] {
+            assert_eq!(std::fs::read(path).unwrap(), *bytes);
+        }
+        let history = invoke_gc(dir.path(), &["history"]).await.unwrap();
+        let actual = &history["data"]["entries"][0];
+        assert_eq!(actual["reclaim_unit"], "files");
+        assert_eq!(actual["unlinked_files"], 2);
+        assert_eq!(actual["unlinked_bytes"], report["unlinked_bytes"]);
+        assert_eq!(actual["retired_locations"], 2);
+        let mut inspection = open_store(dir.path()).unwrap();
+        assert!(inspection.object_locations(&copies[0].0).unwrap().is_empty());
+        assert_eq!(inspection.object_locations(&copies[2].0).unwrap().len(), 1);
+        assert_eq!(inspection.object_locations(&copies[3].0).unwrap().len(), 1);
+        assert_eq!(inspection.pin_released_by_hex(&format!("{:032x}", 91)).unwrap(), Some(false));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn physical_gc_dispatch_refuses_active_owner_and_incomplete_inventory() {
+        let (dir, copies) = physical_fixture();
+        let owner = rabs_cas::startup_reconciliation::MountLock::acquire(dir.path()).unwrap();
+        let args = ["run", "--physical", "--grace-secs", "1", "--budget", "1"];
+        assert!(invoke_gc(dir.path(), &args).await.is_err());
+        drop(owner);
+        let before = open_store(dir.path()).unwrap().differential_snapshot().unwrap();
+        std::os::unix::fs::symlink(&copies[0].1, dir.path().join("blobs/ambiguous-link")).unwrap();
+        assert!(invoke_gc(dir.path(), &args).await.unwrap_err().to_string().contains("inventory"));
+        assert_eq!(open_store(dir.path()).unwrap().differential_snapshot().unwrap(), before);
+        for (_, path, bytes) in &copies {
+            assert_eq!(std::fs::read(path).unwrap(), *bytes);
+        }
+    }
+
+    #[test]
+    fn physical_gc_history_distinguishes_same_sequence_metadata_receipts_and_unknown_old_bytes() {
+        use rabs_cas::metadata_store::{GcReceiptRow, PhysicalGcReceiptRow};
+        let mut ts = fresh_store("physical-history");
+        ts.store.record_gc_receipt(&GcReceiptRow {
+            seq: 1, mode: "normal".into(), planned: 3, reclaimed: 3, skipped: 0, truncated: false,
+        }).unwrap();
+        ts.store.record_physical_gc_receipt(&PhysicalGcReceiptRow {
+            gc: GcReceiptRow {
+                seq: 1, mode: "physical-blob-v1".into(), planned: 1, reclaimed: 1, skipped: 0, truncated: false,
+            },
+            unlinked_bytes: 123,
+            recovered_locations: 0,
+            retired_locations: 3,
+        }).unwrap();
+        ts.store.record_gc_receipt(&GcReceiptRow {
+            seq: 2, mode: "physical-blob-v1".into(), planned: 1, reclaimed: 1, skipped: 0, truncated: false,
+        }).unwrap();
+        let history = history_receipt(&mut ts.store, 10).unwrap();
+        assert_eq!(history.entries.len(), 3);
+        assert_eq!(history.entries[0].unlinked_files, 1);
+        assert_eq!(history.entries[0].unlinked_bytes, None);
+        assert_eq!(history.entries[0].retired_locations, None);
+        assert_eq!(history.entries[1].unlinked_bytes, Some(123));
+        assert_eq!(history.entries[1].retired_locations, Some(3));
+        assert_eq!(history.entries[2].reclaim_unit, "metadata-locations");
+        assert_eq!(history.entries[2].unlinked_files, 0);
+        assert_eq!(history.entries[2].unlinked_bytes, Some(0));
+        assert_eq!(history.entries[2].retired_locations, Some(3));
     }
 
     fn digest(tag: u8) -> TypedDigest {

@@ -1,18 +1,31 @@
 //! Real CAS/filesystem fixtures; no claimed compiler or fleet execution.
 use super::*;
-use crate::coord::live::{CoordLive, read_live_object, store_blob_with_compression_policy};
+use crate::coord::live::{
+    CoordLive, DEFLATE_PROFILE_V1, read_live_object, store_blob_with_compression_policy,
+};
 use crate::janitor::store::mount_and_reconcile;
 use crate::test_util::private_tempdir;
 use rabs_cas::blob_store::{
-    DurabilityPolicy, PackedPutOutcome, PutLimits, PutOutcome, put_if_absent, put_packed_members,
+    DurabilityPolicy, PackedPutOutcome, PutLimits, PutOutcome, RAW_PROFILE_V1, put_if_absent,
+    put_packed_members,
 };
 use rabs_cas::compression_policy::{CpuPressure, ObjectClass};
 use rabs_cas::digest_set::{DigestRequest, digest_set};
+use rabs_cas::gc::LocationRef;
 use rabs_cas::metadata_store::{
-    ActionEntryRow, QuarantineScope, RusqliteEngine, SqlEngine, digest_key,
+    ActionEntryRow, QuarantineScope, RusqliteEngine, SqlEngine, SqlValue, digest_key,
 };
+use rabs_protocol::result_identity::TypedDigest;
+use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+const INTENT: &str = "rabs-physical-gc-unlink-v1";
+
+fn intent_subject(location: &LocationRef) -> String {
+    format!("{}\n{}", location.object_key, location.store_path)
+}
 
 fn fixture() -> (tempfile::TempDir, Arc<LiveCas>) {
     let dir = private_tempdir();
@@ -266,7 +279,18 @@ fn failed_pack_member_retirement_keeps_the_backing_intent_for_recovery() {
     assert!(!Path::new(&packed.pack_path).exists());
     {
         let mut store = cas.store().lock().unwrap();
-        assert!(has_intent(&mut *store, &location).unwrap());
+        assert_eq!(
+            store
+                .query(
+                    "SELECT decision FROM decision_receipts WHERE kind=?1 AND subject=?2 AND seq=0",
+                    &[
+                        SqlValue::Text(INTENT.into()),
+                        SqlValue::Text(intent_subject(&location)),
+                    ],
+                )
+                .unwrap(),
+            vec![vec![SqlValue::Text("unlink".into())]]
+        );
         for object in [&member, &other, &packed.pack_digest] {
             assert_eq!(store.object_locations(object).unwrap().len(), 1);
         }
@@ -289,36 +313,45 @@ fn failed_pack_member_retirement_keeps_the_backing_intent_for_recovery() {
 fn encoded_reclamation_admits_only_its_exact_supported_canonical_path() {
     let (_dir, cas) = fixture();
     let (object, path) = put_compressed(&cas, &b"bounded metadata\n".repeat(512));
-    let location = LocationRef {
-        object_key: digest_key(&object),
-        store_path: path.to_str().unwrap().to_owned(),
-    };
-    assert_eq!(
-        canonical_blob_path(cas.layout(), &location, DEFLATE_PROFILE_V1),
-        Some(path.clone())
-    );
-    assert!(canonical_blob_path(cas.layout(), &location, RAW_PROFILE_V1).is_none());
-    assert!(canonical_blob_path(cas.layout(), &location, "unknown-v1").is_none());
     let basename = path.file_name().unwrap().to_str().unwrap();
     let (prefix, _) = basename.rsplit_once('.').unwrap();
-    for candidate in [
+    let candidates = [
         cas.cas_root().join(basename),
         cas.cas_root().join("objects/wrong-shard").join(basename),
         path.with_file_name(format!("{prefix}.{}", "A".repeat(64))),
         path.with_file_name(format!("{basename}#0")),
-    ] {
-        let changed = LocationRef {
-            object_key: location.object_key.clone(),
-            store_path: candidate.to_str().unwrap().to_owned(),
-        };
-        assert!(canonical_blob_path(cas.layout(), &changed, DEFLATE_PROFILE_V1).is_none());
+    ];
+    {
+        let mut store = cas.store().lock().unwrap();
+        for candidate in &candidates {
+            fs::create_dir_all(candidate.parent().unwrap()).unwrap();
+            fs::copy(&path, candidate).unwrap();
+            store
+                .add_location(
+                    &object,
+                    candidate.to_str().unwrap(),
+                    None,
+                    DEFLATE_PROFILE_V1,
+                    true,
+                )
+                .unwrap();
+        }
     }
-    let packed = LocationRef {
-        object_key: location.object_key,
-        store_path: format!("{}#0", path.display()),
-    };
-    assert!(canonical_blob_path(cas.layout(), &packed, rabs_cas::pack::PACK_PROFILE_V1).is_none());
-    assert!(path.is_file());
+    let mut collector = Reclaimer::default();
+    let start = Instant::now();
+    assert_eq!(sweep(&mut collector, &cas, start, 4).observed, 1);
+    let receipt = sweep(&mut collector, &cas, start + Duration::from_secs(10), 4);
+    assert_eq!(receipt.unlinked_files, 1);
+    assert_eq!(receipt.retired_locations, 1);
+    assert!(!path.exists());
+    assert!(candidates.iter().all(|candidate| candidate.is_file()));
+    let remaining = cas.store().lock().unwrap().object_locations(&object).unwrap();
+    assert_eq!(remaining.len(), candidates.len());
+    assert!(candidates.iter().all(|candidate| {
+        remaining
+            .iter()
+            .any(|(stored, _, _)| Path::new(stored) == candidate)
+    }));
 }
 
 #[test]
@@ -390,7 +423,7 @@ fn new_pin_and_reachability_edge_rescue_a_previously_marked_blob() {
     let result = sweep(&mut collector, &cas, start + Duration::from_secs(100), 4);
     assert_eq!(result.unlinked_files, 0);
     assert!(root_path.is_file() && child_path.is_file());
-    assert!(collector.observed.is_empty());
+    assert_eq!(collector.inner.observed_locations(), 0);
     assert!(
         cas.store()
             .lock()
@@ -558,7 +591,7 @@ fn bounded_passes_prefer_old_observations_and_make_incremental_progress() {
             1,
         );
         assert!(result.observed <= 1 && result.unlinked_files <= 1);
-        assert!(collector.observed.len() <= 1);
+        assert!(collector.inner.observed_locations() <= 1);
         total += result.unlinked_files;
     }
     assert_eq!(total, 5);
