@@ -5017,6 +5017,8 @@ fn selected_reap_workers(worker_filter: &[String]) -> Result<Vec<rch_common::Wor
 /// [`rch_common::gc_roots::derive_gc_roots`], which derives it from the values
 /// that CREATE the dirs rather than from a second hand-maintained list.
 struct ReapSurfaceConfig {
+    /// Only the read-only source census consults the transfer configuration.
+    transfer: rch_common::TransferConfig,
     roots: rch_common::gc_roots::GcRootSet,
     windows_roots: rch_common::gc_roots::GcRootSet,
     policy: rch_common::stale_target_reap::GcPolicy,
@@ -5028,6 +5030,20 @@ struct ReapSurfaceConfig {
 }
 
 impl ReapSurfaceConfig {
+    /// Receipt builds retire under the transfer base, which can differ from
+    /// the pooled target base. Never extend the set of removal candidates here.
+    fn retained_bases(
+        &self,
+        worker: &rch_common::WorkerConfig,
+        scan_bases: &[String],
+    ) -> Result<Vec<String>> {
+        let staging = staging_transfer_config_for_worker(worker, &self.transfer)?.remote_base;
+        let mut bases = Vec::with_capacity(scan_bases.len() + 1);
+        bases.push(staging.clone());
+        bases.extend(scan_bases.iter().filter(|base| **base != staging).cloned());
+        Ok(bases)
+    }
+
     fn roots_for(&self, worker: &rch_common::WorkerConfig) -> rch_common::gc_roots::GcRootSet {
         let roots = if transfer::WorkerPlatform::from_worker(worker).is_windows() {
             self.windows_roots.clone()
@@ -5085,6 +5101,7 @@ fn reap_surface_config(cli_roots: &[String]) -> Result<ReapSurfaceConfig> {
         cache_idle_secs: reap::cargo_cache_idle_minutes_from_days(cache_idle_days).map(|m| m * 60),
     };
     Ok(ReapSurfaceConfig {
+        transfer: rch_config.transfer,
         roots,
         windows_roots,
         policy,
@@ -5972,18 +5989,30 @@ async fn handle_gc(
             let mut retained_entries = Vec::new();
             let mut retained_seen = std::collections::HashSet::new();
             let mut retained_error: Option<String> = None;
-            for base in &bases {
+            let census_bases = surface.retained_bases(worker, &bases).unwrap_or_else(|error| {
+                retained_error = Some(error.to_string());
+                Vec::new()
+            });
+            for batch in census_bases.chunks(GC_COLLECT_BATCH) {
+                let base = &batch[0];
                 match run_gc_surface_command(
                     worker,
-                    &reap::retained_source_trees_census_command(base),
+                    &reap::retained_source_trees_census_command_for_roots(batch),
                     deadline,
                     &mut output_budget,
                 )
                 .await
                 {
                     Ok(result) if result.success() => {
-                        let (_status, reports) =
+                        let (status, reports) =
                             reap::parse_retained_source_reports(&result.stdout);
+                        if !matches!(status.as_deref(), Some("ok" | "none")) {
+                            retained_error = Some(format!(
+                                "retained source census starting at {base}: {}",
+                                status.as_deref().unwrap_or("missing status")
+                            ));
+                            break;
+                        }
                         for r in reports {
                             if retained_seen.insert(r.path.clone()) {
                                 retained_entries.push(r);
@@ -5992,14 +6021,17 @@ async fn handle_gc(
                     }
                     Ok(result) => {
                         retained_error = Some(format!(
-                            "retained source census of {base} exited {}: {}",
+                            "retained source census starting at {base} exited {}: {}",
                             result.exit_code,
                             result.stderr.trim()
                         ));
                         break;
                     }
                     Err(e) => {
-                        retained_error = Some(format!("retained source census of {base}: {e}"));
+                        timed_out |= e.timed_out;
+                        retained_error = Some(format!(
+                            "retained source census starting at {base}: {e}"
+                        ));
                         break;
                     }
                 }
@@ -6070,7 +6102,7 @@ async fn handle_gc(
         serde_json::json!({
             "id": worker.id.as_str(),
             "inventory_only": windows,
-            "partial": root_discovery["status"] == "error",
+            "partial": root_discovery["status"] == "error" || retained_sources["status"] == "error",
             "root_discovery": root_discovery,
             "scan_bases": bases,
             "rejected_roots": roots.rejected.iter().map(|root| serde_json::json!({
@@ -8191,6 +8223,10 @@ mod tests {
         use rch_common::gc_roots::{derive_gc_roots, derive_windows_gc_roots};
         let pooled = rch_common::remediation_config::PooledTargetConfig::default();
         let surface = ReapSurfaceConfig {
+            transfer: rch_common::TransferConfig {
+                remote_base: "/data/tmp/rch".into(),
+                ..Default::default()
+            },
             roots: derive_gc_roots(&pooled, &[]),
             windows_roots: derive_windows_gc_roots(&pooled, &[]),
             policy: rch_common::stale_target_reap::GcPolicy {
@@ -8229,6 +8265,24 @@ mod tests {
             assert!(fleet.iter().any(|root| root.path == expected));
         }
         assert_eq!(surface.roots.scan_bases(), ["/data/projects"]);
+        // The default staging tree was missing from --retained when there
+        // were no live source claims. It must stay out of destructive GC.
+        let ordinary = rch_common::WorkerConfig::default();
+        let targets = surface.roots_for(&ordinary).scan_bases();
+        assert_eq!(
+            surface.retained_bases(&ordinary, &targets).unwrap(),
+            ["/data/tmp/rch", "/data/projects"]
+        );
+        assert_eq!(
+            surface.roots_for(&ordinary).scan_bases(),
+            ["/data/projects"]
+        );
+        assert_eq!(
+            surface
+                .retained_bases(&first, &surface.roots_for(&first).scan_bases())
+                .unwrap(),
+            ["/mnt/worker-one/rch", "/data/projects"]
+        );
         // 28150c04 quotes every GC operand, so a literal storage path with a
         // space is scanned exactly instead of being refused.
         let literal = rch_common::WorkerConfig {
@@ -8249,6 +8303,7 @@ mod tests {
         let rejected = surface.fleet_rejections(std::slice::from_ref(&unsupported));
         assert_eq!(rejected.len(), 1);
         assert_eq!(rejected[0].path, "/mnt/../etc/rch");
+        assert!(surface.retained_bases(&unsupported, &targets).is_err());
         assert_eq!(
             surface.roots_for(&unsupported).scan_bases(),
             ["/data/projects"]
