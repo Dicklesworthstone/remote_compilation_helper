@@ -22,7 +22,10 @@
 //! are pinned by test.
 
 use crate::{Availability, SessionReport};
-use rabs_protocol::dashboards::{ServedFractionStanding, TerminalServedTelemetry};
+use rabs_protocol::dashboards::{
+    ServedFractionStanding, TerminalServedTelemetry, WalLookupQualificationFailure,
+    WalLookupQualificationReport, evaluate_wal_lookup_qualification,
+};
 use rabs_protocol::rolling_upgrade::action_class_token;
 use std::collections::BTreeMap;
 
@@ -1105,6 +1108,11 @@ pub enum CorpusRegressionKind {
     /// Default-on feature lacks rollback posture or decision receipt.
     /// Never waivable by an override.
     MissingRollbackOrReceipt,
+    /// On-disk SQLite WAL metadata lookup exceeded the predeclared `< 2 ms` bound.
+    MetadataLookupSloExceeded,
+    /// Metadata lookup qualification was unmeasured, in-memory, non-WAL, unverified,
+    /// mismatched a raw decision, or attempted to weaken the target. Never waivable.
+    MetadataLookupUnmeasuredOrInvalidBackend,
 }
 
 impl CorpusRegressionKind {
@@ -1120,15 +1128,21 @@ impl CorpusRegressionKind {
             Self::StratifiedCoverageInsufficient => "stratified_coverage_insufficient",
             Self::CancellationOrCleanupDegraded => "cancellation_or_cleanup_degraded",
             Self::MissingRollbackOrReceipt => "missing_rollback_or_receipt",
+            Self::MetadataLookupSloExceeded => "metadata_lookup_slo_exceeded",
+            Self::MetadataLookupUnmeasuredOrInvalidBackend => {
+                "metadata_lookup_unmeasured_or_invalid_backend"
+            }
         }
     }
 
-    /// Correctness and rollback/receipt gates are never waivable by performance overrides.
+    /// Correctness, rollback/receipt, and backend-integrity gates are never waivable.
     #[must_use]
     pub const fn is_waivable(self) -> bool {
         !matches!(
             self,
-            Self::DivergenceRegression | Self::MissingRollbackOrReceipt
+            Self::DivergenceRegression
+                | Self::MissingRollbackOrReceipt
+                | Self::MetadataLookupUnmeasuredOrInvalidBackend
         )
     }
 }
@@ -1352,6 +1366,113 @@ pub fn evaluate_corpus_regression_gate(
         waived_violations,
         override_applied,
     }
+}
+
+/// Serialize a [`WalLookupQualificationReport`] and its live qualification verdict
+/// into the canonical B013 JSON receipt format (bead `rabs-root-4pidu.43`).
+#[must_use]
+pub fn wal_lookup_report_to_json(report: &WalLookupQualificationReport) -> serde_json::Value {
+    let evaluation = evaluate_wal_lookup_qualification(report);
+    let qualified = evaluation.is_ok();
+    let refusal_reasons: Vec<String> = match evaluation {
+        Ok(()) => Vec::new(),
+        Err(failures) => failures.iter().map(|f| format!("{f:?}")).collect(),
+    };
+    let cases: Vec<serde_json::Value> = report
+        .cases
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "case": c.case.as_str(),
+                "p50_us": c.p50_us,
+                "p95_us": c.p95_us,
+                "p99_us": c.p99_us,
+                "max_us": c.max_us,
+                "sample_count": c.sample_count,
+                "warmup_count": c.warmup_count,
+                "raw_decisions_verified": c.raw_decisions_verified,
+                "raw_decision_mismatches": c.raw_decision_mismatches,
+                "backend_kind": c.backend_kind.as_str(),
+                "observed_journal_mode": c.observed_journal_mode,
+                "storage_path": c.storage_path,
+                "file_state_verified": c.file_state_verified,
+                "pinned_row_count": c.pinned_row_count,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "schema": "rabs.wal-metadata-lookup-qualification",
+        "schema_version": 1,
+        "qualified": qualified,
+        "status": if qualified { "QUALIFIED" } else { "REFUSED" },
+        "predeclared_statistic": report.predeclared_statistic,
+        "target_p95_us": report.target_p95_us,
+        "host": report.host,
+        "clock_source": report.clock_source,
+        "binary_identity": report.binary_identity,
+        "cases": cases,
+        "refusal_reasons": refusal_reasons,
+    })
+}
+
+/// Evaluate the B013 CI regression gate together with the live on-disk SQLite WAL
+/// metadata lookup qualification (`rabs-root-4pidu.43`), refusing unmeasured runs,
+/// in-memory substitutes, non-WAL modes, decision mismatches, or `< 2 ms` breaches.
+#[must_use]
+pub fn evaluate_corpus_regression_gate_with_wal_lookup(
+    baseline: &CorpusBaselineSnapshot,
+    candidate: &CorpusCandidateMetrics,
+    wal_lookup: Option<&WalLookupQualificationReport>,
+    override_policy: Option<&RegressionGateOverride>,
+    now_unix_ms: u64,
+) -> CorpusRegressionVerdict {
+    let mut verdict =
+        evaluate_corpus_regression_gate(baseline, candidate, override_policy, now_unix_ms);
+
+    let extra_violations: Vec<CorpusGateViolation> = match wal_lookup {
+        None => vec![CorpusGateViolation {
+            kind: CorpusRegressionKind::MetadataLookupUnmeasuredOrInvalidBackend,
+            detail: "UNMEASURED: live on-disk SQLite WAL metadata lookup (<2ms target) not supplied"
+                .to_owned(),
+        }],
+        Some(report) => match evaluate_wal_lookup_qualification(report) {
+            Ok(()) => Vec::new(),
+            Err(failures) => failures
+                .into_iter()
+                .map(|failure| match failure {
+                    WalLookupQualificationFailure::LatencyBoundExceeded {
+                        case,
+                        statistic,
+                        observed_us,
+                        bound_us,
+                    } => CorpusGateViolation {
+                        kind: CorpusRegressionKind::MetadataLookupSloExceeded,
+                        detail: format!(
+                            "metadata lookup case `{}` {statistic}={observed_us}us >= bound {bound_us}us",
+                            case.as_str()
+                        ),
+                    },
+                    other => CorpusGateViolation {
+                        kind: CorpusRegressionKind::MetadataLookupUnmeasuredOrInvalidBackend,
+                        detail: format!("metadata lookup qualification invalid: {other:?}"),
+                    },
+                })
+                .collect(),
+        },
+    };
+
+    for v in extra_violations {
+        if override_policy.is_some_and(|ov| ov.waives(v.kind, now_unix_ms)) {
+            verdict.waived_violations.push(v);
+            if verdict.override_applied.is_none() {
+                verdict.override_applied = override_policy.map(|ov| ov.override_id.clone());
+            }
+        } else {
+            verdict.unwaived_violations.push(v);
+        }
+    }
+    verdict.passed = verdict.unwaived_violations.is_empty();
+    verdict
 }
 
 /// The four canonical baseline systems required by bead B009 (`plan §140`).

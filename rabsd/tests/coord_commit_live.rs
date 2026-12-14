@@ -84,7 +84,9 @@ use rabs_protocol::worker_fence::{WorkerAdmission, WorkerSessionOffer};
 use rabs_sandbox::snapshot_capture::{SealedSourceSnapshot, capture_sealed_source};
 use rabsd::coord::action_actor::{JoinReceipt, JoinRequest, SubscriptionRequirements};
 use rabsd::coord::live::ActionSubmission;
-use rabsd::coord::live::{CoordLive, ExpectedOutputs, ServeOutcome, cluster_id, load_manifest};
+use rabsd::coord::live::{
+    CoordLive, ExpectedOutputs, MetadataLookupDecision, ServeOutcome, cluster_id, load_manifest,
+};
 use rabsd::janitor::store::{LiveCas, mount_and_reconcile};
 
 // Q004 exercises the public in-process submission/lease APIs and a real shell
@@ -1797,4 +1799,877 @@ fn serving_an_uncommitted_action_is_a_typed_miss_not_an_empty_hit() {
         .expect("serve");
     assert_eq!(outcome, ServeOutcome::NotServable(ServeDecision::NoRecord));
     assert!(!dir.path().join("worktree").exists());
+}
+
+/// Prepare a real distinct offer and pre-store its canonical manifest blob in CAS
+/// (so concurrent writer-overlap measurements contend on real SQLite WAL commits,
+/// not unrelated blob-file fsyncs; bead `rabs-root-4pidu.43`).
+#[allow(clippy::too_many_arguments)]
+fn prepare_distinct_wal_offer(
+    cas: &LiveCas,
+    authority: &rabs_protocol::authority::CoordinatorAuthority,
+    action_key: &rabs_protocol::result_identity::TypedDigest,
+    output_id: &ObjectId,
+    gen_id: u128,
+    per_key_ordinal: u64,
+    attempt_id: u128,
+    lease_id: u128,
+) -> (
+    OfferPreparedActionResult,
+    rabs_protocol::result_identity::TypedDigest,
+) {
+    use rabs_cas::manifest_codec::encode_manifest_v1;
+    use rabs_cas::publication::{OBSERVABLE_PROJECTION_DOMAIN, SEMANTIC_PROJECTION_DOMAIN};
+    use rabs_protocol::generation::{
+        ActionGeneration, ActionGenerationId, AttemptAuthority, AttemptId, ExecutionLeaseId,
+        LeaseRenewalSeq,
+    };
+    use rabs_protocol::result_identity::{
+        AttemptEvidenceBundle, CanonicalActionResultManifest, LogicalOutput, OutputRole, ResultKind,
+    };
+
+    let auth_digest = rabs_cas::publication::authority_digest(authority);
+    // Derive descriptor_digest from action_key so two offers for the SAME action_key
+    // with different outputs classify as SemanticDivergence (not descriptor conflict).
+    let descriptor_digest = compute(
+        "rabs.action-descriptor.sha256.v1",
+        digest_key(action_key).as_bytes(),
+    );
+    let attempt_auth = AttemptAuthority {
+        coordinator: authority.clone(),
+        action_key: action_key.clone(),
+        action_generation: ActionGeneration {
+            generation_id: ActionGenerationId(gen_id),
+            per_key_ordinal,
+            created_under_authority_digest: auth_digest,
+        },
+        attempt_id: AttemptId(attempt_id),
+        execution_lease_id: ExecutionLeaseId(lease_id),
+        lease_renewal_seq: LeaseRenewalSeq(1),
+        worker_peer_id: PeerId("wal-qual-worker".to_owned()),
+        worker_boot_generation: WorkerBootGeneration(1),
+        worker_incarnation_id: WorkerIncarnationId(500),
+    };
+    let manifest_template = CanonicalActionResultManifest {
+        schema_version: 1,
+        action_key: action_key.clone(),
+        descriptor_digest: descriptor_digest.clone(),
+        result_kind: ResultKind::Success,
+        exit_code: 0,
+        outputs: vec![LogicalOutput {
+            role: OutputRole::PrimaryArtifact,
+            virtual_path: RawBytes::new(b"out/lib.rlib".to_vec()),
+            object: output_id.clone(),
+            executable: false,
+            size_bytes: 27,
+        }],
+        semantic_result_digest: compute(
+            SEMANTIC_PROJECTION_DOMAIN,
+            format!("sem-{gen_id}").as_bytes(),
+        ),
+        observable_result_digest: compute(
+            OBSERVABLE_PROJECTION_DOMAIN,
+            format!("obs-{gen_id}").as_bytes(),
+        ),
+        stdout_transcript: None,
+        stderr_transcript: None,
+    };
+    let declared = vec![(
+        OutputRole::PrimaryArtifact,
+        RawBytes::new(b"out/lib.rlib".to_vec()),
+    )];
+    let ev_obj_id = ObjectId(compute(
+        "rabs.object.sha256.v1",
+        format!("wal-qual-ev-{attempt_id}").as_bytes(),
+    ));
+    let obs_digest = compute(
+        "rabs.observation-stream.sha256.v1",
+        format!("wal-qual-obs-{attempt_id}").as_bytes(),
+    );
+    let dummy_manifest_id = ObjectId(compute(
+        "rabs.object.sha256.v1",
+        format!("wal-qual-pre-{attempt_id}").as_bytes(),
+    ));
+    let make_evidence = |manifest_id: &ObjectId| AttemptEvidenceBundle {
+        schema_version: 1,
+        action_key: action_key.clone(),
+        action_generation_id: ActionGenerationId(gen_id),
+        attempt_id: AttemptId(attempt_id),
+        worker_peer_id: PeerId("wal-qual-worker".to_owned()),
+        worker_boot_generation: WorkerBootGeneration(1),
+        worker_incarnation_id: WorkerIncarnationId(500),
+        canonical_result_manifest: manifest_id.clone(),
+        trust_tier_tag: 3,
+        sandbox_profile_tag: 1,
+        verification_passed: true,
+        timing_micros: 120,
+    };
+
+    let pre_offer = OfferPreparedActionResult::build(
+        attempt_auth.clone(),
+        manifest_template,
+        dummy_manifest_id.clone(),
+        make_evidence(&dummy_manifest_id),
+        ev_obj_id.clone(),
+        obs_digest.clone(),
+        &declared,
+        Vec::new(),
+    )
+    .expect("build pre-offer");
+    let manifest_bytes = encode_manifest_v1(&pre_offer.manifest);
+    let manifest_id = ObjectId(
+        digest_set(&manifest_bytes, DigestRequest::default(), None)
+            .expect("hash manifest bytes")
+            .atp_content_id,
+    );
+    let offer = OfferPreparedActionResult::build(
+        attempt_auth,
+        pre_offer.manifest,
+        manifest_id,
+        make_evidence(&ObjectId(
+            digest_set(&manifest_bytes, DigestRequest::default(), None)
+                .expect("hash manifest bytes")
+                .atp_content_id,
+        )),
+        ev_obj_id,
+        obs_digest,
+        &declared,
+        Vec::new(),
+    )
+    .expect("build final offer");
+    store_manifest_object(cas, &offer, &manifest_bytes);
+    (offer, descriptor_digest)
+}
+
+/// Commit a pre-prepared distinct offer through `CoordLive::commit_offer` on an on-disk
+/// SQLite WAL store.
+fn commit_prepared_wal_offer(
+    coord: &CoordLive,
+    cas: &LiveCas,
+    authority: &rabs_protocol::authority::CoordinatorAuthority,
+    offer: &OfferPreparedActionResult,
+    descriptor_digest: &rabs_protocol::result_identity::TypedDigest,
+    seq: u64,
+) -> PublicationOutcome {
+    use rabs_cas::metadata_store::ActionEntryRow;
+
+    let auth_digest = rabs_cas::publication::authority_digest(authority);
+    {
+        let mut store = cas.store().lock().expect("store lock");
+        store
+            .upsert_action_entry(&ActionEntryRow {
+                action_key: offer.authority.action_key.clone(),
+                key_epoch: 1,
+                projection_epoch: 1,
+            })
+            .expect("upsert action entry");
+        store
+            .create_bound_generation(
+                &auth_digest,
+                &offer.authority.action_generation,
+                &offer.authority.action_key,
+            )
+            .expect("create bound generation");
+        store
+            .admit_attempt_lease(&offer.authority, seq, 3_600_000)
+            .expect("admit attempt lease");
+    }
+
+    coord
+        .commit_offer(offer, descriptor_digest)
+        .expect("commit live WAL offer")
+}
+
+#[test]
+fn bd_4pidu_43_live_coordinator_wal_lookup_qualification_and_negative_controls() {
+    use rabs_protocol::dashboards::{
+        LOCAL_METADATA_LOOKUP_TARGET_US, MetadataBackendRuntimeKind, MetadataLookupCase,
+        MetadataLookupCaseMeasurement, WalLookupQualificationFailure, WalLookupQualificationReport,
+        evaluate_wal_lookup_qualification,
+    };
+    use rabs_replay::benchmark_report::{
+        BenchmarkReport, BenchmarkTelemetry, CorpusCandidateMetrics, CorpusRegressionKind,
+        RegressionGateOverride, canonical_ci_baseline_snapshot,
+        evaluate_corpus_regression_gate_with_wal_lookup, wal_lookup_report_to_json,
+    };
+    use rabs_replay::{Availability, DivergenceRecord, SessionReport};
+    use std::time::Instant;
+
+    const INITIAL_COMMITS: usize = 256;
+    const WRITER_OVERLAP_COMMITS: usize = 24;
+    const WARMUP_ITERS: usize = 20;
+    const MEASURED_ITERS: usize = 200;
+
+    let dir = tempfile::tempdir().expect("wal qual tempdir");
+    let cas_root = dir.path().join("cas");
+    let cas = Arc::new(mount_and_reconcile(&cas_root).expect("mount real on-disk WAL CAS"));
+    let coord = Arc::new(CoordLive::with_cas(Arc::clone(&cas)));
+    let authority = coord
+        .acquire_boot_authority(&cluster_id())
+        .expect("acquire coordinator boot authority");
+    coord.mark_up();
+
+    // Admit the worker session once before committing 256 realistic actions.
+    let worker_offer = WorkerSessionOffer {
+        worker_peer_id: PeerId("wal-qual-worker".to_owned()),
+        boot_generation: WorkerBootGeneration(1),
+        incarnation: WorkerIncarnationId(500),
+        reenrollment_proof: None,
+    };
+    let (admitted, _) = coord
+        .admit_worker_session(&worker_offer)
+        .expect("admit worker session");
+    assert_eq!(admitted, WorkerAdmission::AdmitNewGeneration);
+
+    // Store two real artifact blobs (primary + divergent) in the on-disk CAS.
+    let primary_bytes = b"rabs-wal-qual-artifact-v001";
+    let primary_digest = digest_set(primary_bytes, DigestRequest::default(), None)
+        .expect("hash primary")
+        .atp_content_id;
+    let divergent_bytes = b"rabs-wal-qual-artifact-DIFF";
+    let divergent_digest = digest_set(divergent_bytes, DigestRequest::default(), None)
+        .expect("hash divergent")
+        .atp_content_id;
+    {
+        let mut store = cas.store().lock().expect("store lock");
+        let mut c1 = std::io::Cursor::new(primary_bytes.as_slice());
+        let _ = put_if_absent(
+            cas.layout(),
+            &mut *store,
+            &primary_digest,
+            &mut c1,
+            PutLimits::default(),
+            DurabilityPolicy::FULL,
+        )
+        .expect("put primary artifact");
+        let mut c2 = std::io::Cursor::new(divergent_bytes.as_slice());
+        let _ = put_if_absent(
+            cas.layout(),
+            &mut *store,
+            &divergent_digest,
+            &mut c2,
+            PutLimits::default(),
+            DurabilityPolicy::FULL,
+        )
+        .expect("put divergent artifact");
+    }
+    let primary_obj = ObjectId(primary_digest);
+    let divergent_obj = ObjectId(divergent_digest);
+
+    // Populate 256 real committed actions through CoordLive::commit_offer.
+    let mut keys = Vec::with_capacity(INITIAL_COMMITS);
+    for idx in 0..INITIAL_COMMITS {
+        let key = compute(
+            "rabs.action-key.sha256.v1",
+            format!("wal-qual-action-crate-{idx:04}-rustc-metadata").as_bytes(),
+        );
+        let base = (idx as u128) + 1;
+        let (offer, desc) = prepare_distinct_wal_offer(
+            &cas,
+            &authority,
+            &key,
+            &primary_obj,
+            1_000 + base,
+            1,
+            10_000 + base,
+            100_000 + base,
+        );
+        let outcome =
+            commit_prepared_wal_offer(&coord, &cas, &authority, &offer, &desc, (idx as u64) + 10);
+        assert!(
+            matches!(outcome, PublicationOutcome::Committed(_)),
+            "expected commit for action {idx}, got {outcome:?}"
+        );
+        keys.push(key);
+    }
+
+    // Quarantine keys[1] via a REAL conflicting commit (SemanticDivergence).
+    let key_hit = keys[0].clone();
+    let key_quarantined = keys[1].clone();
+    let key_invalidated = keys[2].clone();
+    let key_absent = compute(
+        "rabs.action-key.sha256.v1",
+        b"wal-qual-definitely-absent-action-key",
+    );
+    let (div_offer, div_desc) = prepare_distinct_wal_offer(
+        &cas,
+        &authority,
+        &key_quarantined,
+        &divergent_obj,
+        5_001,
+        2,
+        50_001,
+        500_001,
+    );
+    let div_outcome =
+        commit_prepared_wal_offer(&coord, &cas, &authority, &div_offer, &div_desc, 900);
+    assert!(
+        matches!(
+            div_outcome,
+            PublicationOutcome::Quarantined(ref q) if q.class == DivergenceClass::SemanticDivergence
+        ),
+        "expected semantic divergence quarantine on keys[1], got {div_outcome:?}"
+    );
+
+    // Runtime backend verification (must be on-disk rusqlite WAL, never in-memory!).
+    let backend = coord
+        .inspect_metadata_backend()
+        .expect("inspect live backend");
+    assert_eq!(
+        backend.backend_kind,
+        MetadataBackendRuntimeKind::RusqliteOnDiskWal
+    );
+    assert!(backend.journal_mode.eq_ignore_ascii_case("wal"));
+    assert!(backend.file_state_verified);
+    assert!(backend.storage_path.ends_with("meta.sqlite"));
+    assert_eq!(backend.committed_action_rows, INITIAL_COMMITS as u64);
+
+    let now = now_micros();
+    let host = std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("HOST"))
+        .unwrap_or_else(|_| "local-test-host".to_owned());
+    let binary_identity = coord.build_identity().to_owned();
+
+    // Helper to record one distinct path cleanly without averaging across paths,
+    // verifying the raw decision, storage path, and on-disk file state on EVERY sample.
+    let measure_case = |case: MetadataLookupCase,
+                        backend_info: &rabsd::coord::live::LiveMetadataBackendInfo,
+                        warmups: usize,
+                        samples: usize,
+                        mut op: Box<dyn FnMut(usize) -> bool>|
+     -> MetadataLookupCaseMeasurement {
+        for w in 0..warmups {
+            assert!(op(w), "warmup raw decision mismatch in {}", case.as_str());
+        }
+        let mut durations_us = Vec::with_capacity(samples);
+        let mut verified = 0_u64;
+        let mut mismatches = 0_u64;
+        let mut all_samples_file_state_verified = backend_info.file_state_verified;
+        for idx in 0..samples {
+            let t0 = Instant::now();
+            let ok = op(idx);
+            let elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+            durations_us.push(elapsed_us);
+            if ok {
+                verified += 1;
+            } else {
+                mismatches += 1;
+            }
+            if case.requires_on_disk_wal() {
+                let path_ok = !backend_info.storage_path.trim().is_empty()
+                    && !backend_info.storage_path.contains(":memory:")
+                    && std::fs::metadata(&backend_info.storage_path)
+                        .is_ok_and(|meta| meta.is_file() && meta.len() > 0);
+                if !path_ok {
+                    all_samples_file_state_verified = false;
+                }
+            }
+        }
+        MetadataLookupCaseMeasurement::from_samples_us(
+            case,
+            &durations_us,
+            warmups as u64,
+            verified,
+            mismatches,
+            backend_info.backend_kind,
+            backend_info.journal_mode.clone(),
+            backend_info.storage_path.clone(),
+            all_samples_file_state_verified,
+            backend_info.committed_action_rows,
+        )
+    };
+
+    // 1. L1 cache hit path (warmed then measured separately from SQLite WAL).
+    let _ = coord
+        .lookup_action_entry_l1(&key_hit)
+        .expect("prime l1 cache")
+        .expect("key_hit in store");
+    let m_l1 = measure_case(
+        MetadataLookupCase::L1Hit,
+        &backend,
+        WARMUP_ITERS,
+        MEASURED_ITERS,
+        Box::new(|_| {
+            coord
+                .lookup_action_entry_l1(&key_hit)
+                .is_ok_and(|row| row.is_some())
+        }),
+    );
+
+    // 2. Cold-open SQLite WAL handle + first lookup + serving_gate evaluation (separate path!).
+    let m_cold_open = measure_case(
+        MetadataLookupCase::ColdOpenWal,
+        &backend,
+        0,
+        5,
+        Box::new(|_| {
+            let engine = RusqliteEngine::open(&cas_root.join("meta.sqlite")).expect("cold open");
+            let mut store = SqlMetadataStore::open(engine).expect("open store");
+            let key_str = digest_key(&key_hit);
+            matches!(
+                serving_gate(&mut store, &key_str, now, 0),
+                Ok(ServeDecision::Servable)
+            ) && store
+                .published_manifest_key(&key_hit)
+                .is_ok_and(|m| m.is_some())
+        }),
+    );
+
+    // 3. Steady on-disk WAL lookup -> Hit (`Servable`).
+    let m_steady_hit = measure_case(
+        MetadataLookupCase::SteadyWalHit,
+        &backend,
+        WARMUP_ITERS,
+        MEASURED_ITERS,
+        Box::new(|idx| {
+            let k = &keys[idx % INITIAL_COMMITS];
+            // Skip keys[1] (quarantined) by mapping it to keys[0].
+            let probe = if idx % INITIAL_COMMITS == 1 {
+                &key_hit
+            } else {
+                k
+            };
+            matches!(
+                coord.evaluate_metadata_lookup(probe, now, 0),
+                Ok(MetadataLookupDecision::Servable { .. })
+            )
+        }),
+    );
+
+    // 4. Steady on-disk WAL lookup -> Absent (`NoRecord`).
+    let m_steady_absent = measure_case(
+        MetadataLookupCase::SteadyWalAbsent,
+        &backend,
+        WARMUP_ITERS,
+        MEASURED_ITERS,
+        Box::new(|_| {
+            matches!(
+                coord.evaluate_metadata_lookup(&key_absent, now, 0),
+                Ok(MetadataLookupDecision::NotServable(ServeDecision::NoRecord))
+            )
+        }),
+    );
+
+    // 5. Steady on-disk WAL lookup -> Quarantined refusal.
+    let m_steady_quarantined = measure_case(
+        MetadataLookupCase::SteadyWalQuarantined,
+        &backend,
+        WARMUP_ITERS,
+        MEASURED_ITERS,
+        Box::new(|_| {
+            matches!(
+                coord.evaluate_metadata_lookup(&key_quarantined, now, 0),
+                Ok(MetadataLookupDecision::NotServable(
+                    ServeDecision::NotServable { .. } | ServeDecision::Blocked { .. }
+                ))
+            )
+        }),
+    );
+
+    // 6. Steady on-disk WAL lookup -> Invalidated (clock epoch discontinuity -> ExpiredClockEpoch).
+    let m_steady_invalidated = measure_case(
+        MetadataLookupCase::SteadyWalInvalidated,
+        &backend,
+        WARMUP_ITERS,
+        MEASURED_ITERS,
+        Box::new(|_| {
+            matches!(
+                coord.evaluate_metadata_lookup(&key_invalidated, now, 1),
+                Ok(MetadataLookupDecision::NotServable(
+                    ServeDecision::ExpiredClockEpoch
+                ))
+            )
+        }),
+    );
+
+    // 7. Concurrent writer overlap on the SAME live on-disk WAL database!
+    // Pre-stage the 24 manifest blobs before starting the overlap window so the
+    // background writer contends on real SQLite WAL commits (not unrelated blob fsyncs).
+    // Synchronize via a Barrier after reader warmups so writer commits overlap the
+    // actual measured reads (never completing before measurement starts).
+    let writer_keys: Vec<_> = (0..WRITER_OVERLAP_COMMITS)
+        .map(|i| {
+            compute(
+                "rabs.action-key.sha256.v1",
+                format!("wal-qual-writer-overlap-{i:04}").as_bytes(),
+            )
+        })
+        .collect();
+    let prepared_writer_offers: Vec<_> = writer_keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| {
+            let base = (i as u128) + 1;
+            prepare_distinct_wal_offer(
+                &cas,
+                &authority,
+                key,
+                &primary_obj,
+                7_000 + base,
+                1,
+                70_000 + base,
+                700_000 + base,
+            )
+        })
+        .collect();
+    // Run reader warmups BEFORE releasing the writer barrier.
+    for w in 0..WARMUP_ITERS {
+        let probe = if w % INITIAL_COMMITS == 1 {
+            &key_hit
+        } else {
+            &keys[w % INITIAL_COMMITS]
+        };
+        assert!(matches!(
+            coord.evaluate_metadata_lookup(probe, now, 0),
+            Ok(MetadataLookupDecision::Servable { .. })
+        ));
+    }
+    let overlap_barrier = Arc::new(std::sync::Barrier::new(2));
+    let writer_commits_done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let writer_barrier = Arc::clone(&overlap_barrier);
+    let writer_counter = Arc::clone(&writer_commits_done);
+    let writer_coord = Arc::clone(&coord);
+    let writer_cas = Arc::clone(&cas);
+    let writer_auth = authority.clone();
+    let writer_handle = std::thread::spawn(move || {
+        writer_barrier.wait();
+        for (i, (offer, desc)) in prepared_writer_offers.iter().enumerate() {
+            let outcome = commit_prepared_wal_offer(
+                &writer_coord,
+                &writer_cas,
+                &writer_auth,
+                offer,
+                desc,
+                2_000 + (i as u64),
+            );
+            assert!(
+                matches!(outcome, PublicationOutcome::Committed(_)),
+                "writer overlap commit {i} failed: {outcome:?}"
+            );
+            writer_counter.fetch_add(1, std::sync::atomic::Ordering::Release);
+            std::thread::yield_now();
+        }
+    });
+    overlap_barrier.wait();
+    let mut m_writer_overlap = measure_case(
+        MetadataLookupCase::WriterOverlapWal,
+        &backend,
+        0,
+        MEASURED_ITERS,
+        Box::new(|idx| {
+            let probe = if idx % INITIAL_COMMITS == 1 {
+                &key_hit
+            } else {
+                &keys[idx % INITIAL_COMMITS]
+            };
+            matches!(
+                coord.evaluate_metadata_lookup(probe, now, 0),
+                Ok(MetadataLookupDecision::Servable { .. })
+            )
+        }),
+    );
+    m_writer_overlap.warmup_count = WARMUP_ITERS as u64;
+    writer_handle.join().expect("concurrent WAL writer thread");
+    assert_eq!(
+        writer_commits_done.load(std::sync::atomic::Ordering::Acquire),
+        WRITER_OVERLAP_COMMITS
+    );
+
+    // 8. Independent durable read AFTER full coordinator + LiveCas restart!
+    drop(coord);
+    drop(cas);
+    let cas_restarted = Arc::new(mount_and_reconcile(&cas_root).expect("remount after restart"));
+    let coord_restarted = CoordLive::with_cas(Arc::clone(&cas_restarted));
+    let _authority2 = coord_restarted
+        .acquire_boot_authority(&cluster_id())
+        .expect("reacquire authority after restart");
+    coord_restarted.mark_up();
+
+    let backend_restarted = coord_restarted
+        .inspect_metadata_backend()
+        .expect("inspect restarted backend");
+    assert_eq!(
+        backend_restarted.backend_kind,
+        MetadataBackendRuntimeKind::RusqliteOnDiskWal
+    );
+    assert!(backend_restarted.journal_mode.eq_ignore_ascii_case("wal"));
+    assert!(backend_restarted.file_state_verified);
+    assert_eq!(
+        backend_restarted.committed_action_rows,
+        (INITIAL_COMMITS + WRITER_OVERLAP_COMMITS) as u64
+    );
+    // Independent durability checks after restart:
+    assert!(matches!(
+        coord_restarted.evaluate_metadata_lookup(&writer_keys[0], now, 0),
+        Ok(MetadataLookupDecision::Servable { .. })
+    ));
+    assert!(matches!(
+        coord_restarted.evaluate_metadata_lookup(&key_quarantined, now, 0),
+        Ok(MetadataLookupDecision::NotServable(
+            ServeDecision::NotServable { .. } | ServeDecision::Blocked { .. }
+        ))
+    ));
+    let m_post_restart = measure_case(
+        MetadataLookupCase::PostRestartDurableWal,
+        &backend_restarted,
+        WARMUP_ITERS,
+        MEASURED_ITERS,
+        Box::new(|idx| {
+            let probe = &writer_keys[idx % WRITER_OVERLAP_COMMITS];
+            matches!(
+                coord_restarted.evaluate_metadata_lookup(probe, now, 0),
+                Ok(MetadataLookupDecision::Servable { .. })
+            )
+        }),
+    );
+
+    let report = WalLookupQualificationReport {
+        predeclared_statistic:
+            "per-case nearest-rank p95_us < 2000us (2ms) across unaveraged on-disk SQLite WAL lookup + serving_gate policy paths"
+                .to_owned(),
+        target_p95_us: LOCAL_METADATA_LOOKUP_TARGET_US,
+        host: host.clone(),
+        clock_source: "std::time::Instant::monotonic".to_owned(),
+        binary_identity: binary_identity.clone(),
+        cases: vec![
+            m_l1,
+            m_cold_open,
+            m_steady_hit,
+            m_steady_absent,
+            m_steady_quarantined,
+            m_steady_invalidated,
+            m_writer_overlap,
+            m_post_restart,
+        ],
+    };
+    let report_json = wal_lookup_report_to_json(&report);
+    eprintln!("bd-4pidu.43 WAL_QUALIFICATION_JSON={report_json}");
+    assert_eq!(
+        evaluate_wal_lookup_qualification(&report),
+        Ok(()),
+        "live on-disk WAL qualification must pass <2ms bound: {report_json}"
+    );
+    assert_eq!(report_json["qualified"], true);
+
+    // Feed the live qualification report into the B013 consumer (`rabs-replay`).
+    let baseline = canonical_ci_baseline_snapshot();
+    let mut b013_session = SessionReport::default();
+    for i in 0..4 {
+        b013_session.rows.push(DivergenceRecord {
+            command: format!("cargo check crate-{i}"),
+            cwd: "/workspace".to_owned(),
+            baseline_availability: Availability::Executed,
+            candidate_availability: Availability::CacheHit,
+            baseline_duration_ms: 1_000,
+            candidate_duration_ms: 200,
+            diverged_dimensions: Vec::new(),
+            detail: String::new(),
+        });
+    }
+    let b013_candidate = CorpusCandidateMetrics {
+        benchmark: BenchmarkReport::from_session_with_telemetry(
+            "wal-qual-b013",
+            &b013_session,
+            BenchmarkTelemetry::default(),
+        ),
+        wrapper_p95_us: 3_000,
+        intent_to_result_p95_ms: 1_200,
+        selected_strata: 4,
+        storage_transfer_growth_permille: 0,
+        cancellation_cleanup_healthy: true,
+        has_rollback_and_receipt: true,
+        compensating_benefit_documented: false,
+    };
+    let b013_ok = evaluate_corpus_regression_gate_with_wal_lookup(
+        &baseline,
+        &b013_candidate,
+        Some(&report),
+        None,
+        1_760_100_000_000,
+    );
+    assert!(
+        b013_ok.passed,
+        "B013 consumer must accept qualified WAL report: {b013_ok:?}"
+    );
+
+    // =========================================================================
+    // Mandatory Negative Controls (prove gate FAILS when unmeasured, delayed,
+    // substituted with in-memory SQLite, or mismatched!)
+    // =========================================================================
+
+    // Control A: Unmeasured -> B013 refuses and CANNOT be waived even with an override.
+    let waiver = RegressionGateOverride {
+        override_id: "ovr-attempt".to_owned(),
+        approver: "reviewer".to_owned(),
+        reason: "attempt to waive unmeasured backend".to_owned(),
+        expires_at_unix_ms: 1_760_200_000_000,
+        waived_kinds: BTreeSet::from([
+            CorpusRegressionKind::MetadataLookupUnmeasuredOrInvalidBackend,
+        ]),
+    };
+    let b013_unmeasured = evaluate_corpus_regression_gate_with_wal_lookup(
+        &baseline,
+        &b013_candidate,
+        None,
+        Some(&waiver),
+        1_760_100_000_000,
+    );
+    assert!(!b013_unmeasured.passed);
+    assert!(
+        b013_unmeasured
+            .unwaived_violations
+            .iter()
+            .any(|v| { v.kind == CorpusRegressionKind::MetadataLookupUnmeasuredOrInvalidBackend })
+    );
+
+    // Control B: Real injected >2ms delay in harness -> fails <2ms bound!
+    let delayed_case = measure_case(
+        MetadataLookupCase::SteadyWalHit,
+        &backend_restarted,
+        0,
+        10,
+        Box::new(|_| {
+            std::thread::sleep(Duration::from_millis(3));
+            matches!(
+                coord_restarted.evaluate_metadata_lookup(&key_hit, now, 0),
+                Ok(MetadataLookupDecision::Servable { .. })
+            )
+        }),
+    );
+    let mut delayed_report = report.clone();
+    delayed_report.cases[2] = delayed_case;
+    let delay_err = evaluate_wal_lookup_qualification(&delayed_report)
+        .expect_err("injected 3ms delay MUST fail <2ms WAL qualification");
+    assert!(delay_err.iter().any(|e| matches!(
+        e,
+        WalLookupQualificationFailure::LatencyBoundExceeded {
+            case: MetadataLookupCase::SteadyWalHit,
+            ..
+        }
+    )));
+    let b013_delayed = evaluate_corpus_regression_gate_with_wal_lookup(
+        &baseline,
+        &b013_candidate,
+        Some(&delayed_report),
+        None,
+        1_760_100_000_000,
+    );
+    assert!(!b013_delayed.passed);
+    assert!(
+        b013_delayed
+            .unwaived_violations
+            .iter()
+            .any(|v| { v.kind == CorpusRegressionKind::MetadataLookupSloExceeded })
+    );
+
+    // Control C: Real in-memory SQLite substitution -> detected by the production
+    // `inspect_metadata_store_backend` runtime classifier via PRAGMA, attempt retained,
+    // qualification REFUSED (and unwaivable in B013)!
+    let mem_engine = RusqliteEngine::open_in_memory().expect("in-memory sqlite");
+    let mut mem_store = SqlMetadataStore::open(mem_engine).expect("open in-memory store");
+    let mem_backend = rabsd::coord::live::inspect_metadata_store_backend(&mut mem_store)
+        .expect("inspect in-memory backend");
+    assert_eq!(
+        mem_backend.backend_kind,
+        MetadataBackendRuntimeKind::InMemoryFallback
+    );
+    assert!(!mem_backend.journal_mode.eq_ignore_ascii_case("wal"));
+    assert!(mem_backend.storage_path.is_empty());
+    assert!(!mem_backend.file_state_verified);
+
+    let mut mem_samples = Vec::with_capacity(10);
+    for _ in 0..10 {
+        let t0 = Instant::now();
+        let _ = serving_gate(&mut mem_store, &digest_key(&key_absent), now, 0);
+        mem_samples.push(u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
+    }
+    let mut in_mem_report = report.clone();
+    in_mem_report.cases[3] = MetadataLookupCaseMeasurement::from_samples_us(
+        MetadataLookupCase::SteadyWalAbsent,
+        &mem_samples,
+        0,
+        10,
+        0,
+        mem_backend.backend_kind,
+        mem_backend.journal_mode,
+        mem_backend.storage_path,
+        mem_backend.file_state_verified,
+        INITIAL_COMMITS as u64,
+    );
+    let mem_err = evaluate_wal_lookup_qualification(&in_mem_report)
+        .expect_err("in-memory SQLite substitution MUST refuse qualification");
+    assert!(mem_err.iter().any(|e| matches!(
+        e,
+        WalLookupQualificationFailure::InMemoryOrNonWalBackend {
+            case: MetadataLookupCase::SteadyWalAbsent,
+            ..
+        }
+    )));
+    let b013_in_mem = evaluate_corpus_regression_gate_with_wal_lookup(
+        &baseline,
+        &b013_candidate,
+        Some(&in_mem_report),
+        Some(&waiver),
+        1_760_100_000_000,
+    );
+    assert!(!b013_in_mem.passed);
+    assert!(
+        b013_in_mem
+            .unwaived_violations
+            .iter()
+            .any(|v| { v.kind == CorpusRegressionKind::MetadataLookupUnmeasuredOrInvalidBackend })
+    );
+
+    // Control D: Real on-disk non-WAL journal mode (`PRAGMA journal_mode=DELETE`) ->
+    // detected by production runtime classifier, qualification REFUSED & unwaivable!
+    let non_wal_path = dir.path().join("non_wal.sqlite");
+    let non_wal_engine = RusqliteEngine::open(&non_wal_path).expect("open on-disk sqlite");
+    let mut non_wal_store = SqlMetadataStore::open(non_wal_engine).expect("open non-wal store");
+    let _ = non_wal_store
+        .query("PRAGMA journal_mode=DELETE", &[])
+        .expect("switch to DELETE journal mode");
+    let non_wal_backend = rabsd::coord::live::inspect_metadata_store_backend(&mut non_wal_store)
+        .expect("inspect non-wal backend");
+    assert_eq!(
+        non_wal_backend.backend_kind,
+        MetadataBackendRuntimeKind::NonWalJournalMode
+    );
+    assert!(!non_wal_backend.journal_mode.eq_ignore_ascii_case("wal"));
+    let mut non_wal_report = report;
+    non_wal_report.cases[3] = MetadataLookupCaseMeasurement::from_samples_us(
+        MetadataLookupCase::SteadyWalAbsent,
+        &mem_samples,
+        0,
+        10,
+        0,
+        non_wal_backend.backend_kind,
+        non_wal_backend.journal_mode,
+        non_wal_backend.storage_path,
+        non_wal_backend.file_state_verified,
+        INITIAL_COMMITS as u64,
+    );
+    let non_wal_err = evaluate_wal_lookup_qualification(&non_wal_report)
+        .expect_err("non-WAL journal mode MUST refuse qualification");
+    assert!(non_wal_err.iter().any(|e| matches!(
+        e,
+        WalLookupQualificationFailure::InMemoryOrNonWalBackend {
+            case: MetadataLookupCase::SteadyWalAbsent,
+            backend_kind: MetadataBackendRuntimeKind::NonWalJournalMode,
+            ..
+        }
+    )));
+    let b013_non_wal = evaluate_corpus_regression_gate_with_wal_lookup(
+        &baseline,
+        &b013_candidate,
+        Some(&non_wal_report),
+        Some(&waiver),
+        1_760_100_000_000,
+    );
+    assert!(!b013_non_wal.passed);
+    assert!(
+        b013_non_wal
+            .unwaived_violations
+            .iter()
+            .any(|v| { v.kind == CorpusRegressionKind::MetadataLookupUnmeasuredOrInvalidBackend })
+    );
 }

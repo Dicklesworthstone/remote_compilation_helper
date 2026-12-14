@@ -21,6 +21,7 @@
 
 use crate::decision_receipt::{CacheLookupDecision, DecisionReceipt};
 use crate::descriptor::ActionClass;
+use std::collections::BTreeMap;
 
 /// Long-run §6 goal for fleet `rustc` invocations served rather than
 /// executed (`> 90%` = strictly greater than `900` permille in warm,
@@ -1288,6 +1289,386 @@ pub fn build(inputs: &MetricInputs) -> Dashboard {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Bead rabs-root-4pidu.43: Live coordinator on-disk WAL metadata lookup
+// qualification behind the advertised <2ms bound (plan §6, GATE_LEDGER.md:14)
+// ---------------------------------------------------------------------------
+
+/// Predeclared advertised bound for local on-disk SQLite WAL metadata lookup
+/// plus serving policy evaluation (`< 2 ms` = `2_000` microseconds).
+///
+/// Never weaken this constant to land a change (`GATE_LEDGER.md:14`).
+pub const LOCAL_METADATA_LOOKUP_TARGET_US: u64 = 2_000;
+
+/// Predeclared L1 in-memory action-cache p99 bound (`< 1 ms` = `1_000` us),
+/// retained separately from on-disk WAL lookup paths.
+pub const L1_CACHE_HIT_P99_TARGET_US: u64 = 1_000;
+
+/// Distinct metadata lookup paths that must be measured and reported separately
+/// (never averaged together; bead `rabs-root-4pidu.43`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MetadataLookupCase {
+    /// Warm in-memory L1 action-cache hit path (`CoordLive::lookup_action_entry_l1`).
+    L1Hit,
+    /// Cold-open on-disk SQLite WAL database open + initial lookup + policy evaluation.
+    ColdOpenWal,
+    /// Steady on-disk SQLite WAL lookup + serving-gate policy evaluation -> `Servable` hit.
+    SteadyWalHit,
+    /// Steady on-disk SQLite WAL lookup + serving-gate policy evaluation -> absent `NoRecord`.
+    SteadyWalAbsent,
+    /// Steady on-disk SQLite WAL lookup + serving-gate policy evaluation -> quarantined refusal.
+    SteadyWalQuarantined,
+    /// Steady on-disk SQLite WAL lookup + serving-gate policy evaluation -> invalidated/expired refusal.
+    SteadyWalInvalidated,
+    /// Steady on-disk SQLite WAL lookup + policy evaluation concurrent with an active WAL writer.
+    WriterOverlapWal,
+    /// Independent durable on-disk SQLite WAL lookup + policy evaluation after coordinator restart.
+    PostRestartDurableWal,
+}
+
+/// Complete set of 8 required distinct measurement cases (never averaged across paths).
+pub const ALL_METADATA_LOOKUP_CASES: [MetadataLookupCase; 8] = [
+    MetadataLookupCase::L1Hit,
+    MetadataLookupCase::ColdOpenWal,
+    MetadataLookupCase::SteadyWalHit,
+    MetadataLookupCase::SteadyWalAbsent,
+    MetadataLookupCase::SteadyWalQuarantined,
+    MetadataLookupCase::SteadyWalInvalidated,
+    MetadataLookupCase::WriterOverlapWal,
+    MetadataLookupCase::PostRestartDurableWal,
+];
+
+impl MetadataLookupCase {
+    /// Stable machine token for JSON/NDJSON qualification receipts.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::L1Hit => "l1_hit",
+            Self::ColdOpenWal => "cold_open_wal",
+            Self::SteadyWalHit => "steady_wal_hit",
+            Self::SteadyWalAbsent => "steady_wal_absent",
+            Self::SteadyWalQuarantined => "steady_wal_quarantined",
+            Self::SteadyWalInvalidated => "steady_wal_invalidated",
+            Self::WriterOverlapWal => "writer_overlap_wal",
+            Self::PostRestartDurableWal => "post_restart_durable_wal",
+        }
+    }
+
+    /// True for the six steady/overlap/post-restart on-disk WAL paths governed directly
+    /// by the `< 2 ms` p95 gate (`ColdOpenWal` is reported separately; `L1Hit` uses `< 1 ms` p99).
+    #[must_use]
+    pub const fn is_enforced_wal_steady_path(self) -> bool {
+        matches!(
+            self,
+            Self::SteadyWalHit
+                | Self::SteadyWalAbsent
+                | Self::SteadyWalQuarantined
+                | Self::SteadyWalInvalidated
+                | Self::WriterOverlapWal
+                | Self::PostRestartDurableWal
+        )
+    }
+
+    /// True when this case must execute against a verified on-disk SQLite WAL database.
+    #[must_use]
+    pub const fn requires_on_disk_wal(self) -> bool {
+        !matches!(self, Self::L1Hit)
+    }
+}
+
+/// Runtime-inspected metadata backend classification (never inferred from build features).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetadataBackendRuntimeKind {
+    /// Verified on-disk SQLite (`rusqlite`) with `PRAGMA journal_mode == wal`.
+    RusqliteOnDiskWal,
+    /// In-memory SQLite (`:memory:` / empty `PRAGMA database_list` file) — ALWAYS REFUSED.
+    InMemoryFallback,
+    /// On-disk SQLite using a non-WAL journal mode (e.g. `delete`, `truncate`, `memory`) — REFUSED.
+    NonWalJournalMode,
+    /// Backend probe failed or storage unavailable — REFUSED.
+    Unavailable,
+}
+
+impl MetadataBackendRuntimeKind {
+    /// Stable machine token.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RusqliteOnDiskWal => "rusqlite-on-disk-wal",
+            Self::InMemoryFallback => "in-memory-fallback",
+            Self::NonWalJournalMode => "non-wal-journal-mode",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+/// Measured latency distribution and runtime provenance for ONE distinct lookup path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetadataLookupCaseMeasurement {
+    /// Distinct path measured (never averaged with another path).
+    pub case: MetadataLookupCase,
+    /// Nearest-rank p50 latency in microseconds.
+    pub p50_us: u64,
+    /// Nearest-rank p95 latency in microseconds.
+    pub p95_us: u64,
+    /// Nearest-rank p99 latency in microseconds.
+    pub p99_us: u64,
+    /// Maximum observed sample latency in microseconds.
+    pub max_us: u64,
+    /// Measured sample count (excluding warmups).
+    pub sample_count: u64,
+    /// Warmup iterations discarded before measurement.
+    pub warmup_count: u64,
+    /// Samples whose raw coordinator decision matched expected ground truth.
+    pub raw_decisions_verified: u64,
+    /// Samples whose raw decision disagreed with ground truth (must be `0`).
+    pub raw_decision_mismatches: u64,
+    /// Runtime-observed backend kind (probed from live database handle).
+    pub backend_kind: MetadataBackendRuntimeKind,
+    /// Exact runtime `PRAGMA journal_mode` string returned by SQLite.
+    pub observed_journal_mode: String,
+    /// Exact on-disk database file path reported by `PRAGMA database_list` (empty if `:memory:`).
+    pub storage_path: String,
+    /// True only when on-disk database file state (regular file, non-zero bytes) was verified.
+    pub file_state_verified: bool,
+    /// Pinned number of committed action rows resident in the database during measurement.
+    pub pinned_row_count: u64,
+}
+
+impl MetadataLookupCaseMeasurement {
+    /// Build a measurement from raw microsecond samples using nearest-rank percentiles.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_samples_us(
+        case: MetadataLookupCase,
+        samples_us: &[u64],
+        warmup_count: u64,
+        raw_decisions_verified: u64,
+        raw_decision_mismatches: u64,
+        backend_kind: MetadataBackendRuntimeKind,
+        observed_journal_mode: impl Into<String>,
+        storage_path: impl Into<String>,
+        file_state_verified: bool,
+        pinned_row_count: u64,
+    ) -> Self {
+        let mut sorted = samples_us.to_vec();
+        sorted.sort_unstable();
+        let max_us = sorted.last().copied().unwrap_or(0);
+        Self {
+            case,
+            p50_us: percentile(&sorted, 50),
+            p95_us: percentile(&sorted, 95),
+            p99_us: percentile(&sorted, 99),
+            max_us,
+            sample_count: sorted.len() as u64,
+            warmup_count,
+            raw_decisions_verified,
+            raw_decision_mismatches,
+            backend_kind,
+            observed_journal_mode: observed_journal_mode.into(),
+            storage_path: storage_path.into(),
+            file_state_verified,
+            pinned_row_count,
+        }
+    }
+}
+
+/// Complete live coordinator WAL metadata lookup qualification report (bead `rabs-root-4pidu.43`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalLookupQualificationReport {
+    /// Predeclared statistical criterion evaluated by the gate.
+    pub predeclared_statistic: String,
+    /// Predeclared p95 bound in microseconds (`<= LOCAL_METADATA_LOOKUP_TARGET_US`).
+    pub target_p95_us: u64,
+    /// Host identifier where the live measurement executed.
+    pub host: String,
+    /// Monotonic clock source (`"std::time::Instant::monotonic"`).
+    pub clock_source: String,
+    /// Binary identity of the measured coordinator executable.
+    pub binary_identity: String,
+    /// Per-case unaveraged measurements (all 8 cases required).
+    pub cases: Vec<MetadataLookupCaseMeasurement>,
+}
+
+/// Typed refusal reasons returned when a WAL lookup qualification fails closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WalLookupQualificationFailure {
+    /// No qualification measurement was provided (`UNMEASURED`).
+    Unmeasured,
+    /// Report attempted to weaken the predeclared `< 2 ms` (`2_000` us) bound.
+    TargetWeakened {
+        /// Weakened or zero target supplied in the report.
+        observed_target_us: u64,
+        /// Required maximum target (`LOCAL_METADATA_LOOKUP_TARGET_US`).
+        required_max_target_us: u64,
+    },
+    /// Required provenance metadata (`host`, `clock_source`, `binary_identity`, `predeclared_statistic`) missing.
+    MissingProvenance {
+        /// Name of the empty provenance field.
+        field: &'static str,
+    },
+    /// One of the 8 required distinct lookup paths was omitted.
+    MissingRequiredCase {
+        /// Missing path.
+        case: MetadataLookupCase,
+    },
+    /// A lookup path appeared more than once (duplicate/ambiguous evidence).
+    DuplicateCase {
+        /// Duplicated path.
+        case: MetadataLookupCase,
+    },
+    /// A case recorded zero samples or zero pinned committed rows.
+    EmptySamples {
+        /// Empty path.
+        case: MetadataLookupCase,
+    },
+    /// Runtime backend was in-memory, non-WAL, or unavailable (refuses in-memory substitution!).
+    InMemoryOrNonWalBackend {
+        /// Affected path.
+        case: MetadataLookupCase,
+        /// Runtime-observed backend kind.
+        backend_kind: MetadataBackendRuntimeKind,
+        /// Runtime-observed `PRAGMA journal_mode`.
+        observed_journal_mode: String,
+    },
+    /// On-disk storage file state was not verified or resolved to `:memory:`.
+    StorageFileUnverified {
+        /// Affected path.
+        case: MetadataLookupCase,
+        /// Observed storage path.
+        storage_path: String,
+    },
+    /// Raw decision verification failed or did not cover every measured sample.
+    DecisionVerificationMismatch {
+        /// Affected path.
+        case: MetadataLookupCase,
+        /// Verified decision count.
+        verified: u64,
+        /// Total measured samples.
+        samples: u64,
+        /// Explicit decision mismatches observed.
+        mismatches: u64,
+    },
+    /// Observed latency exceeded the predeclared bound (`p95 >= 2ms` for WAL paths, or `p99 >= 1ms` for L1).
+    LatencyBoundExceeded {
+        /// Affected path.
+        case: MetadataLookupCase,
+        /// Statistic label (`"p95_us"` or `"p99_us"`).
+        statistic: &'static str,
+        /// Observed latency in microseconds.
+        observed_us: u64,
+        /// Predeclared strict upper bound in microseconds.
+        bound_us: u64,
+    },
+}
+
+/// Evaluate a [`WalLookupQualificationReport`] strictly against all `rabs-root-4pidu.43`
+/// criteria without averaging distinct paths or permitting in-memory/non-WAL substitutes.
+///
+/// # Errors
+/// Returns every failing [`WalLookupQualificationFailure`] so callers retain failed
+/// attempts and refuse qualification with exact root causes.
+pub fn evaluate_wal_lookup_qualification(
+    report: &WalLookupQualificationReport,
+) -> Result<(), Vec<WalLookupQualificationFailure>> {
+    let mut failures = Vec::new();
+
+    if report.target_p95_us == 0 || report.target_p95_us > LOCAL_METADATA_LOOKUP_TARGET_US {
+        failures.push(WalLookupQualificationFailure::TargetWeakened {
+            observed_target_us: report.target_p95_us,
+            required_max_target_us: LOCAL_METADATA_LOOKUP_TARGET_US,
+        });
+    }
+    if report.predeclared_statistic.trim().is_empty() {
+        failures.push(WalLookupQualificationFailure::MissingProvenance {
+            field: "predeclared_statistic",
+        });
+    }
+    if report.host.trim().is_empty() {
+        failures.push(WalLookupQualificationFailure::MissingProvenance { field: "host" });
+    }
+    if report.clock_source.trim().is_empty() {
+        failures.push(WalLookupQualificationFailure::MissingProvenance {
+            field: "clock_source",
+        });
+    }
+    if report.binary_identity.trim().is_empty() {
+        failures.push(WalLookupQualificationFailure::MissingProvenance {
+            field: "binary_identity",
+        });
+    }
+
+    let mut seen = BTreeMap::<MetadataLookupCase, usize>::new();
+    for m in &report.cases {
+        let count = seen.entry(m.case).or_insert(0);
+        *count += 1;
+        if *count == 2 {
+            failures.push(WalLookupQualificationFailure::DuplicateCase { case: m.case });
+        }
+        if m.sample_count == 0 || m.pinned_row_count == 0 {
+            failures.push(WalLookupQualificationFailure::EmptySamples { case: m.case });
+        }
+        if m.raw_decision_mismatches > 0 || m.raw_decisions_verified != m.sample_count {
+            failures.push(
+                WalLookupQualificationFailure::DecisionVerificationMismatch {
+                    case: m.case,
+                    verified: m.raw_decisions_verified,
+                    samples: m.sample_count,
+                    mismatches: m.raw_decision_mismatches,
+                },
+            );
+        }
+        if m.case.requires_on_disk_wal() {
+            let wal_ok = m.backend_kind == MetadataBackendRuntimeKind::RusqliteOnDiskWal
+                && m.observed_journal_mode.eq_ignore_ascii_case("wal");
+            if !wal_ok {
+                failures.push(WalLookupQualificationFailure::InMemoryOrNonWalBackend {
+                    case: m.case,
+                    backend_kind: m.backend_kind,
+                    observed_journal_mode: m.observed_journal_mode.clone(),
+                });
+            }
+            if !m.file_state_verified
+                || m.storage_path.trim().is_empty()
+                || m.storage_path.contains(":memory:")
+            {
+                failures.push(WalLookupQualificationFailure::StorageFileUnverified {
+                    case: m.case,
+                    storage_path: m.storage_path.clone(),
+                });
+            }
+        }
+        if m.case == MetadataLookupCase::L1Hit && m.p99_us >= L1_CACHE_HIT_P99_TARGET_US {
+            failures.push(WalLookupQualificationFailure::LatencyBoundExceeded {
+                case: m.case,
+                statistic: "p99_us",
+                observed_us: m.p99_us,
+                bound_us: L1_CACHE_HIT_P99_TARGET_US,
+            });
+        }
+        if m.case.is_enforced_wal_steady_path() && m.p95_us >= report.target_p95_us {
+            failures.push(WalLookupQualificationFailure::LatencyBoundExceeded {
+                case: m.case,
+                statistic: "p95_us",
+                observed_us: m.p95_us,
+                bound_us: report.target_p95_us,
+            });
+        }
+    }
+
+    for required in ALL_METADATA_LOOKUP_CASES {
+        if !seen.contains_key(&required) {
+            failures.push(WalLookupQualificationFailure::MissingRequiredCase { case: required });
+        }
+    }
+
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2007,5 +2388,90 @@ mod tests {
             cert_report.standing,
             ServedFractionStanding::ReportedNotGated
         );
+    }
+
+    #[test]
+    fn bd_4pidu_43_wal_lookup_qualification_enforces_real_wal_bounds_and_rejects_cheating() {
+        let make_case = |case: MetadataLookupCase, samples: &[u64]| {
+            MetadataLookupCaseMeasurement::from_samples_us(
+                case,
+                samples,
+                10,
+                samples.len() as u64,
+                0,
+                MetadataBackendRuntimeKind::RusqliteOnDiskWal,
+                "wal",
+                "/tmp/cas/meta.sqlite",
+                true,
+                256,
+            )
+        };
+        let valid_report = WalLookupQualificationReport {
+            predeclared_statistic: "per-case p95_us < 2000us on verified on-disk SQLite WAL"
+                .to_owned(),
+            target_p95_us: LOCAL_METADATA_LOOKUP_TARGET_US,
+            host: "test-host".to_owned(),
+            clock_source: "std::time::Instant::monotonic".to_owned(),
+            binary_identity: "rabsd-test-v1".to_owned(),
+            cases: ALL_METADATA_LOOKUP_CASES
+                .iter()
+                .map(|&c| {
+                    if c == MetadataLookupCase::ColdOpenWal {
+                        make_case(c, &[2_500, 3_000, 3_500])
+                    } else {
+                        make_case(c, &[50, 80, 120, 180, 250])
+                    }
+                })
+                .collect(),
+        };
+        assert_eq!(evaluate_wal_lookup_qualification(&valid_report), Ok(()));
+
+        // 1. Injected >2ms delay on one steady WAL case MUST refuse even if all other cases are fast!
+        let mut delayed = valid_report.clone();
+        delayed.cases[2] = make_case(MetadataLookupCase::SteadyWalHit, &[2_400, 2_500, 2_600]);
+        let delay_err = evaluate_wal_lookup_qualification(&delayed).unwrap_err();
+        assert!(delay_err.iter().any(|e| matches!(
+            e,
+            WalLookupQualificationFailure::LatencyBoundExceeded {
+                case: MetadataLookupCase::SteadyWalHit,
+                ..
+            }
+        )));
+
+        // 2. In-memory substitution MUST refuse qualification!
+        let mut in_mem = valid_report.clone();
+        in_mem.cases[2].backend_kind = MetadataBackendRuntimeKind::InMemoryFallback;
+        in_mem.cases[2].observed_journal_mode = "memory".to_owned();
+        in_mem.cases[2].storage_path = ":memory:".to_owned();
+        let mem_err = evaluate_wal_lookup_qualification(&in_mem).unwrap_err();
+        assert!(mem_err.iter().any(|e| matches!(
+            e,
+            WalLookupQualificationFailure::InMemoryOrNonWalBackend {
+                case: MetadataLookupCase::SteadyWalHit,
+                ..
+            }
+        )));
+
+        // 3. Target self-weakening (> 2000us) MUST refuse qualification!
+        let mut weakened = valid_report.clone();
+        weakened.target_p95_us = 5_000;
+        let weak_err = evaluate_wal_lookup_qualification(&weakened).unwrap_err();
+        assert!(
+            weak_err
+                .iter()
+                .any(|e| matches!(e, WalLookupQualificationFailure::TargetWeakened { .. }))
+        );
+
+        // 4. Raw decision mismatch MUST refuse qualification!
+        let mut mismatch = valid_report;
+        mismatch.cases[4].raw_decision_mismatches = 1;
+        let mis_err = evaluate_wal_lookup_qualification(&mismatch).unwrap_err();
+        assert!(mis_err.iter().any(|e| matches!(
+            e,
+            WalLookupQualificationFailure::DecisionVerificationMismatch {
+                case: MetadataLookupCase::SteadyWalQuarantined,
+                ..
+            }
+        )));
     }
 }

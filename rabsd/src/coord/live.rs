@@ -71,9 +71,9 @@ use rabs_key::logical_output_map::DOMAIN_ARTIFACT_BUNDLE_ROOT;
 use rabs_key::typed_digest::{DOMAIN_ACTION_KEY, DOMAIN_DESCRIPTOR};
 use rabs_protocol::authority::{ClusterId, CoordinatorAuthority, CoordinatorIncarnationId};
 use rabs_protocol::dashboards::{
-    SpeculationDefaultOnDecisionRecord, SpeculationDefaultOnGateInput, SpeculationDefaultOnPosture,
-    SpeculationRoiPanel, SpeculationRunOutcome, SpeculationRunRecord, build_speculation_roi,
-    evaluate_speculation_default_on_gate,
+    MetadataBackendRuntimeKind, SpeculationDefaultOnDecisionRecord, SpeculationDefaultOnGateInput,
+    SpeculationDefaultOnPosture, SpeculationRoiPanel, SpeculationRunOutcome, SpeculationRunRecord,
+    build_speculation_roi, evaluate_speculation_default_on_gate,
 };
 use rabs_protocol::descriptor::{ActionDescriptor, SubscriberKind};
 use rabs_protocol::durable_ids::BuildOperationId;
@@ -262,6 +262,124 @@ pub enum ReplayRefusal {
     /// One of the result's Rust archives has no current, digest-bound proof
     /// that its packed native payloads contain no deferred external inputs.
     NativeArchive(String),
+}
+
+/// Runtime-inspected metadata store provenance returned by [`CoordLive::inspect_metadata_backend`]
+/// (bead `rabs-root-4pidu.43`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveMetadataBackendInfo {
+    /// Classified backend kind observed from live SQLite PRAGMAs and filesystem checks.
+    pub backend_kind: MetadataBackendRuntimeKind,
+    /// Exact string returned by `PRAGMA journal_mode`.
+    pub journal_mode: String,
+    /// Exact file path returned by `PRAGMA database_list` for `main` (empty for `:memory:`).
+    pub storage_path: String,
+    /// True only when `storage_path` exists on disk as a non-empty regular file.
+    pub file_state_verified: bool,
+    /// True when the companion `-wal` file exists on disk.
+    pub wal_sidecar_present: bool,
+    /// Current `action_entries` row count in the live database.
+    pub committed_action_rows: u64,
+}
+
+/// Inspect any [`RabsMetadataStore`] at runtime via live SQLite `PRAGMA journal_mode`,
+/// `PRAGMA database_list`, on-disk regular-file checks, and `action_entries` row count
+/// (bead `rabs-root-4pidu.43`).
+///
+/// Never assumes WAL mode or on-disk backing from build configuration; an
+/// in-memory or non-WAL store is surfaced explicitly so qualification refuses.
+///
+/// # Errors
+/// Returns [`ServeError::Store`] if the backing store cannot be queried.
+pub fn inspect_metadata_store_backend<S: RabsMetadataStore + ?Sized>(
+    store: &mut S,
+) -> Result<LiveMetadataBackendInfo, ServeError> {
+    let journal_rows = store
+        .query("PRAGMA journal_mode", &[])
+        .map_err(|e| ServeError::Store(format!("{e:?}")))?;
+    let journal_mode = journal_rows
+        .first()
+        .and_then(|row| row.first())
+        .and_then(|val| match val {
+            SqlValue::Text(text) => Some(text.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+
+    let db_rows = store
+        .query("PRAGMA database_list", &[])
+        .map_err(|e| ServeError::Store(format!("{e:?}")))?;
+    let storage_path = db_rows
+        .iter()
+        .find_map(|row| {
+            let is_main = matches!(row.get(1), Some(SqlValue::Text(name)) if name == "main");
+            if is_main {
+                match row.get(2) {
+                    Some(SqlValue::Text(path)) => Some(path.clone()),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default();
+
+    let count_rows = store
+        .query("SELECT COUNT(*) FROM action_entries", &[])
+        .map_err(|e| ServeError::Store(format!("{e:?}")))?;
+    let committed_action_rows = count_rows
+        .first()
+        .and_then(|row| row.first())
+        .and_then(|val| match val {
+            SqlValue::Int(n) => u64::try_from(*n).ok(),
+            _ => None,
+        })
+        .unwrap_or(0);
+
+    let is_memory = storage_path.trim().is_empty() || storage_path.contains(":memory:");
+    let file_state_verified = !is_memory
+        && std::fs::metadata(&storage_path).is_ok_and(|meta| meta.is_file() && meta.len() > 0);
+    let wal_sidecar_present = !is_memory
+        && std::fs::metadata(format!("{storage_path}-wal")).is_ok_and(|meta| meta.is_file());
+
+    let backend_kind = if is_memory {
+        MetadataBackendRuntimeKind::InMemoryFallback
+    } else if !journal_mode.eq_ignore_ascii_case("wal") {
+        MetadataBackendRuntimeKind::NonWalJournalMode
+    } else if file_state_verified {
+        MetadataBackendRuntimeKind::RusqliteOnDiskWal
+    } else {
+        MetadataBackendRuntimeKind::Unavailable
+    };
+
+    Ok(LiveMetadataBackendInfo {
+        backend_kind,
+        journal_mode,
+        storage_path,
+        file_state_verified,
+        wal_sidecar_present,
+        committed_action_rows,
+    })
+}
+
+/// Raw coordinator metadata-lookup + serving-policy outcome returned by
+/// [`CoordLive::evaluate_metadata_lookup`] (bead `rabs-root-4pidu.43`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MetadataLookupDecision {
+    /// Action passed release-standing and `serving_gate` policy checks with a committed manifest.
+    Servable {
+        /// Committed canonical manifest digest key.
+        manifest_key: String,
+    },
+    /// Action refused by `serving_gate` (absent `NoRecord`, quarantined, expired/invalidated, etc.).
+    NotServable(ServeDecision),
+    /// Build lacked required release authorization.
+    ReleaseUnauthorized {
+        /// Evaluated build standing.
+        standing: ReleaseAuthorization,
+    },
+    /// Serving state existed without a publication row (torn store).
+    NoCommit,
 }
 
 /// The answer to a serve request that is not a fault.
@@ -4506,6 +4624,77 @@ impl CoordLive {
         self.l1_cache
             .lock()
             .map_or_else(|_| LookupStats::default(), |l1| l1.0.stats())
+    }
+
+    /// Inspect the live metadata store backend, SQLite `PRAGMA journal_mode`,
+    /// `PRAGMA database_list` file path, on-disk file state, and committed row count
+    /// at runtime (bead `rabs-root-4pidu.43`).
+    ///
+    /// Never assumes WAL mode or on-disk backing from build configuration; an
+    /// in-memory or non-WAL store is surfaced explicitly so qualification refuses.
+    ///
+    /// # Errors
+    /// Returns [`ServeError::NoStore`], [`ServeError::StoreUnavailable`], or
+    /// [`ServeError::Store`] if the backing store cannot be queried.
+    pub fn inspect_metadata_backend(&self) -> Result<LiveMetadataBackendInfo, ServeError> {
+        let cas = self.cas.as_ref().ok_or(ServeError::NoStore)?;
+        let mut store = cas
+            .store()
+            .lock()
+            .map_err(|_| ServeError::StoreUnavailable)?;
+        inspect_metadata_store_backend(&mut *store)
+    }
+
+    /// Execute the live coordinator on-disk SQLite WAL metadata lookup together with
+    /// full release-standing and `serving_gate` policy evaluation (bead `rabs-root-4pidu.43`).
+    ///
+    /// Runs the exact metadata + serving-policy path of [`Self::serve_action`] without
+    /// materializing output blobs into a worktree, enabling isolated latency measurement
+    /// of the advertised `< 2 ms` local metadata lookup bound.
+    ///
+    /// # Errors
+    /// Returns [`ServeError`] if the store is unmounted, poisoned, or returns a storage error.
+    pub fn evaluate_metadata_lookup(
+        &self,
+        action_key: &TypedDigest,
+        now_unix_micros: i64,
+        now_epoch: u64,
+    ) -> Result<MetadataLookupDecision, ServeError> {
+        let cas = self.cas.as_ref().ok_or(ServeError::NoStore)?;
+        let key = digest_key(action_key);
+        let mut store = cas
+            .store()
+            .lock()
+            .map_err(|_| ServeError::StoreUnavailable)?;
+        declare_coordinator_domains(&mut *store);
+
+        let standing = release_standing(
+            store
+                .release_verdict(&self.build_identity)
+                .map_err(|error| ServeError::Store(format!("{error:?}")))?
+                .as_ref(),
+            &self.build_identity,
+            now_unix_micros,
+            now_epoch,
+        );
+        if !standing.permits_serving(self.release_mode) {
+            return Ok(MetadataLookupDecision::ReleaseUnauthorized { standing });
+        }
+
+        match serving_gate(&mut *store, &key, now_unix_micros, now_epoch)
+            .map_err(|e| ServeError::Store(format!("{e:?}")))?
+        {
+            ServeDecision::Servable => {}
+            decision => return Ok(MetadataLookupDecision::NotServable(decision)),
+        }
+
+        match store
+            .published_manifest_key(action_key)
+            .map_err(|e| ServeError::Store(format!("{e:?}")))?
+        {
+            Some(manifest_key) => Ok(MetadataLookupDecision::Servable { manifest_key }),
+            None => Ok(MetadataLookupDecision::NoCommit),
+        }
     }
 
     /// The authority this incarnation holds, if it acquired one.
