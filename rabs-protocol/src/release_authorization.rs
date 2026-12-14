@@ -328,6 +328,7 @@ fn build_info_record(tool: &str, build_identity: &str, primary_source: Option<&s
 // Bead T013: Proof artifacts in the release process (evidence vocabulary)
 // ============================================================================
 
+use crate::coverage_ledger::CoverageLedgerReport;
 use crate::incident_bundle::EvidenceStanding;
 
 /// Canonical non-claim boundaries required in every release proof artifact bundle (bead T013).
@@ -410,7 +411,7 @@ impl ReleaseProofArtifactBundle {
     }
 }
 
-/// Automatically generate a [`ReleaseProofArtifactBundle`] for a release build (bead T013).
+/// Automatically generate a [`ReleaseProofArtifactBundle`] for a release build (bead T013, T001).
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn generate_release_proof_artifact_bundle(
@@ -420,8 +421,7 @@ pub fn generate_release_proof_artifact_bundle(
     now_epoch: u64,
     scenarios_passed: u32,
     soak_hours_completed: u32,
-    coverage_total_tests: u32,
-    coverage_distinct_markers: u32,
+    coverage_ledger: Option<&CoverageLedgerReport>,
     slo_enforcing_targets: u32,
     slo_total_targets: u32,
 ) -> ReleaseProofArtifactBundle {
@@ -432,6 +432,28 @@ pub fn generate_release_proof_artifact_bundle(
         _ => EvidenceStanding::Blocked,
     };
 
+    let coverage_section = match coverage_ledger {
+        Some(report) => ReleaseProofSection {
+            section_id: "coverage_ledger",
+            standing: report.evidence_standing(),
+            profile_boundary: format!(
+                "Compiled Cargo targets & test binary listings (target={} features={})",
+                report.target_triple, report.features
+            ),
+            non_claim_boundary: report.non_claim_boundary(),
+            summary: report.release_summary(),
+        },
+        None => ReleaseProofSection {
+            section_id: "coverage_ledger",
+            standing: EvidenceStanding::Blocked,
+            profile_boundary: "Compiled Cargo targets & test binary listings (absent)".to_owned(),
+            non_claim_boundary:
+                "No compiled coverage ledger report was supplied; coverage cannot be claimed."
+                    .to_owned(),
+            summary: "coverage ledger evidence absent".to_owned(),
+        },
+    };
+
     ReleaseProofArtifactBundle {
         schema: "rabs.release_proof_bundle.v1",
         build_identity: running_build.to_owned(),
@@ -439,7 +461,8 @@ pub fn generate_release_proof_artifact_bundle(
         scenario_results: ReleaseProofSection {
             section_id: "scenario_results",
             standing: EvidenceStanding::Verified,
-            profile_boundary: "Linux x86_64 deterministic lab and process-level scenario harnesses".to_owned(),
+            profile_boundary: "Linux x86_64 deterministic lab and process-level scenario harnesses"
+                .to_owned(),
             non_claim_boundary: RELEASE_PROOF_REQUIRED_NON_CLAIMS[0].to_owned(),
             summary: format!("{scenarios_passed} scenario suites green"),
         },
@@ -465,15 +488,7 @@ pub fn generate_release_proof_artifact_bundle(
                 verdict.map_or(0, |v| v.replayed)
             ),
         },
-        coverage_ledger: ReleaseProofSection {
-            section_id: "coverage_ledger",
-            standing: EvidenceStanding::Verified,
-            profile_boundary: "Workspace-wide compiled #[test] inventory and bead/risk marker floor".to_owned(),
-            non_claim_boundary: "Marker presence proves test coverage floor, not absence of unmodeled environment drift.".to_owned(),
-            summary: format!(
-                "{coverage_total_tests} test fns across {coverage_distinct_markers} distinct markers"
-            ),
-        },
+        coverage_ledger: coverage_section,
         slo_compliance: ReleaseProofSection {
             section_id: "slo_compliance",
             standing: if slo_enforcing_targets == slo_total_targets {
@@ -481,8 +496,11 @@ pub fn generate_release_proof_artifact_bundle(
             } else {
                 EvidenceStanding::Partial
             },
-            profile_boundary: "Section 6 quantitative product targets in benchmarks/GATE_LEDGER.md".to_owned(),
-            non_claim_boundary: "Fleet >90% served-fraction target is ReportedNotGated until M16 frontier review.".to_owned(),
+            profile_boundary: "Section 6 quantitative product targets in benchmarks/GATE_LEDGER.md"
+                .to_owned(),
+            non_claim_boundary:
+                "Fleet >90% served-fraction target is ReportedNotGated until M16 frontier review."
+                    .to_owned(),
             summary: format!("{slo_enforcing_targets}/{slo_total_targets} targets enforcing"),
         },
         non_claims: RELEASE_PROOF_REQUIRED_NON_CLAIMS.to_vec(),
@@ -783,6 +801,44 @@ mod tests {
 
     #[test]
     fn t013_release_proof_artifact_bundle_generation_with_evidence_vocabulary_and_non_claims() {
+        use crate::coverage_ledger::{
+            CargoTargetKind, CargoTargetSpec, ExecutedRequirement, LedgerFloorRow, SuiteCoverage,
+            evaluate_coverage_report, parse_libtest_execution_output,
+        };
+        use std::collections::BTreeSet;
+
+        let target = CargoTargetSpec {
+            crate_name: "rabs-protocol".to_owned(),
+            kind: CargoTargetKind::Lib,
+            name: "rabs_protocol".to_owned(),
+            src_path: "/ws/rabs-protocol/src/lib.rs".to_owned(),
+            test_enabled: true,
+            required_features: Vec::new(),
+        };
+        let exec = parse_libtest_execution_output("test alpha::ok ... ok\n");
+        let suite = SuiteCoverage::from_compiled_listing(
+            target.clone(),
+            Some("/ws/target/debug/deps/rabs_protocol".to_owned()),
+            &["alpha::ok".to_owned()],
+            &[],
+            Some(&exec),
+            BTreeSet::from(["T001".to_owned(), "T013".to_owned()]),
+        );
+        let verified_report = evaluate_coverage_report(
+            "x86_64-unknown-linux-gnu",
+            "default",
+            std::slice::from_ref(&target),
+            vec![suite.clone()],
+            &[LedgerFloorRow {
+                crate_name: "rabs-protocol".to_owned(),
+                min_tests: 1,
+                markers: BTreeSet::from(["T001".to_owned()]),
+            }],
+            &[ExecutedRequirement::TestCase(
+                "rabs-protocol::lib::rabs_protocol::alpha::ok".to_owned(),
+            )],
+        );
+
         let v = verdict("rabs-2.1.34+1e31c8ae", 512);
         let bundle = generate_release_proof_artifact_bundle(
             Some(&v),
@@ -791,8 +847,7 @@ mod tests {
             7,
             52,
             24,
-            1_926,
-            507,
+            Some(&verified_report),
             10,
             11,
         );
@@ -814,10 +869,95 @@ mod tests {
         assert!(md.contains("`VERIFIED`"));
         assert!(md.contains("`OBSERVED`"));
         assert!(md.contains("`PARTIAL`"));
+        assert!(md.contains("suites=1/1 built"));
         assert!(md.contains("Linux/epoll verification does not imply macOS parity"));
         assert!(md.contains("Deterministic lab results do not prove real-network WAN throughput."));
         assert!(md.contains(
             "Action-key soundness does not by itself imply stable fleet cache hit rates."
         ));
+
+        // T001 consumer honesty: absent ledger -> Blocked; unbuilt suite -> Partial;
+        // omitted target or failed case -> Blocked (NEVER Verified).
+        let absent_bundle = generate_release_proof_artifact_bundle(
+            Some(&v),
+            "rabs-2.1.34+1e31c8ae",
+            2_000,
+            7,
+            52,
+            24,
+            None,
+            10,
+            11,
+        );
+        assert_eq!(
+            absent_bundle.coverage_ledger.standing,
+            EvidenceStanding::Blocked
+        );
+
+        let unbuilt_target = CargoTargetSpec {
+            crate_name: "rabsd".to_owned(),
+            kind: CargoTargetKind::Bin,
+            name: "rabsd".to_owned(),
+            src_path: "/ws/rabsd/src/main.rs".to_owned(),
+            test_enabled: true,
+            required_features: Vec::new(),
+        };
+        let partial_report = evaluate_coverage_report(
+            "x86_64-unknown-linux-gnu",
+            "default",
+            &[target.clone(), unbuilt_target.clone()],
+            vec![
+                suite.clone(),
+                SuiteCoverage::unbuilt(unbuilt_target.clone()),
+            ],
+            &[],
+            &[],
+        );
+        let partial_bundle = generate_release_proof_artifact_bundle(
+            Some(&v),
+            "rabs-2.1.34+1e31c8ae",
+            2_000,
+            7,
+            52,
+            24,
+            Some(&partial_report),
+            10,
+            11,
+        );
+        assert_eq!(
+            partial_bundle.coverage_ledger.standing,
+            EvidenceStanding::Partial
+        );
+        assert!(partial_bundle.coverage_ledger.summary.contains("unbuilt=1"));
+
+        let omitted_report = evaluate_coverage_report(
+            "x86_64-unknown-linux-gnu",
+            "default",
+            &[target, unbuilt_target],
+            vec![suite],
+            &[],
+            &[],
+        );
+        let blocked_bundle = generate_release_proof_artifact_bundle(
+            Some(&v),
+            "rabs-2.1.34+1e31c8ae",
+            2_000,
+            7,
+            52,
+            24,
+            Some(&omitted_report),
+            10,
+            11,
+        );
+        assert_eq!(
+            blocked_bundle.coverage_ledger.standing,
+            EvidenceStanding::Blocked
+        );
+        assert!(
+            blocked_bundle
+                .coverage_ledger
+                .summary
+                .contains("omitted_targets=1")
+        );
     }
 }

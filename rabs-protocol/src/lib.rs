@@ -54,6 +54,7 @@ pub mod class_policy;
 pub mod compat_doctor;
 pub mod computation_registry;
 pub mod control_reserve;
+pub mod coverage_ledger;
 pub mod dashboards;
 pub mod decision_receipt;
 pub mod dep_links;
