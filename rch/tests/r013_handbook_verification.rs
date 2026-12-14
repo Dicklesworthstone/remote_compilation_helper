@@ -1079,10 +1079,9 @@ fn r013_executes_incident_commands_recovery_proof_faults_and_rollback_against_pa
         &[],
     );
     assert!(m0.status.success(), "{m0:?}");
-    assert_eq!(
-        parse_json_stdout(&m0, "mode show rev0")["data"]["revision"],
-        0
-    );
+    let m0_json = parse_json_stdout(&m0, "mode show unconfigured default");
+    assert_eq!(m0_json["data"]["configured"], false);
+    assert_eq!(m0_json["data"]["revision"], 1);
 
     let c1 = run_rch(
         &[
@@ -1103,8 +1102,8 @@ fn r013_executes_incident_commands_recovery_proof_faults_and_rollback_against_pa
     );
     assert!(c1.status.success(), "{c1:?}");
     assert_eq!(
-        parse_json_stdout(&c1, "canary configure rev1")["data"]["revision"],
-        1
+        parse_json_stdout(&c1, "canary configure rev2")["data"]["revision"],
+        2
     );
 
     let m2 = run_rch(
@@ -1125,8 +1124,8 @@ fn r013_executes_incident_commands_recovery_proof_faults_and_rollback_against_pa
     );
     assert!(m2.status.success(), "{m2:?}");
     assert_eq!(
-        parse_json_stdout(&m2, "mode set rev2")["data"]["revision"],
-        2
+        parse_json_stdout(&m2, "mode set rev3")["data"]["revision"],
+        3
     );
 
     let r2 = run_rch(
@@ -1175,7 +1174,7 @@ fn r013_executes_incident_commands_recovery_proof_faults_and_rollback_against_pa
     );
     assert_eq!(
         parse_json_stdout(&m_after_refusal, "rev unchanged after refused rollback")["data"]["revision"],
-        2
+        3
     );
 
     // Confirmed drain -> one-command rollback succeeds and returns cohort-a to `off`!
@@ -1198,7 +1197,7 @@ fn r013_executes_incident_commands_recovery_proof_faults_and_rollback_against_pa
     assert!(rb_ok.status.success(), "{rb_ok:?}");
     let rb_json = parse_json_stdout(&rb_ok, "rollback ok");
     assert_eq!(rb_json["success"], true);
-    assert_eq!(rb_json["data"]["revision"], 3);
+    assert_eq!(rb_json["data"]["revision"], 4);
 
     let r_after = run_rch(
         &[
