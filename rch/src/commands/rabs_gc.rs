@@ -319,6 +319,21 @@ pub fn resolve_cas_root(flag: Option<&Path>) -> anyhow::Result<PathBuf> {
     Ok(Path::new(&home).join(".cache/rch/rabs-state/cas"))
 }
 
+/// Resolve `rabsd`'s state root directory (`--state-dir` -> `$RABS_STATE_DIR` -> `~/.cache/rch/rabs-state`).
+#[must_use]
+pub fn resolve_rabs_state_dir(flag: Option<&Path>) -> PathBuf {
+    if let Some(p) = flag {
+        return p.to_path_buf();
+    }
+    if let Ok(state) = std::env::var("RABS_STATE_DIR")
+        && !state.trim().is_empty()
+    {
+        return PathBuf::from(state);
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    Path::new(&home).join(".cache/rch/rabs-state")
+}
+
 /// Pin a single inspection snapshot. No migrations, repairs or journal changes.
 ///
 /// # Errors
@@ -1873,6 +1888,598 @@ pub async fn run_telemetry(cas_root: Option<PathBuf>, ctx: &OutputContext) -> an
     Ok(())
 }
 
+// ---------------------------------------------------------------------
+// R012: Persisted feature modes, canary orchestration, one-command rollback
+// ---------------------------------------------------------------------
+
+const ROLLOUT_MODE_SCHEMA: &str = "rch.rabs-rollout-mode.v1";
+
+#[derive(Debug, Clone, Serialize)]
+struct JsonScopeOverride {
+    scope: String,
+    mode: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct JsonClassQuarantine {
+    action_class: String,
+    reason: String,
+    incident_revision: u64,
+    affected_workload: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct JsonRolloutStateReceipt {
+    schema: &'static str,
+    state_dir: String,
+    configured: bool,
+    schema_version: u32,
+    revision: u64,
+    default_mode: String,
+    prior_default_mode: Option<String>,
+    overrides: Vec<JsonScopeOverride>,
+    canary_coordinator_id: u64,
+    canary_worker_ids: Vec<u64>,
+    quarantined_worker_ids: Vec<u64>,
+    quarantined_action_classes: Vec<JsonClassQuarantine>,
+    selected_workspace_crates: Vec<String>,
+    last_rollback_reason: Option<String>,
+    operation_result: Option<String>,
+}
+
+fn build_rollout_state_receipt(
+    state_dir: &Path,
+    configured: bool,
+    cfg: &rabs_protocol::rolling_upgrade::FleetRolloutConfig,
+    operation_result: Option<String>,
+) -> JsonRolloutStateReceipt {
+    use rabs_protocol::rolling_upgrade::action_class_token;
+
+    JsonRolloutStateReceipt {
+        schema: ROLLOUT_MODE_SCHEMA,
+        state_dir: state_dir.display().to_string(),
+        configured,
+        schema_version: cfg.schema_version,
+        revision: cfg.revision,
+        default_mode: cfg.active.mode_matrix.default_mode.as_str().to_owned(),
+        prior_default_mode: cfg
+            .prior
+            .as_deref()
+            .map(|p| p.mode_matrix.default_mode.as_str().to_owned()),
+        overrides: cfg
+            .active
+            .mode_matrix
+            .overrides
+            .iter()
+            .map(|(s, m)| JsonScopeOverride {
+                scope: s.to_token(),
+                mode: m.as_str().to_owned(),
+            })
+            .collect(),
+        canary_coordinator_id: cfg.active.canary_coordinator_id,
+        canary_worker_ids: cfg.active.canary_worker_ids.clone(),
+        quarantined_worker_ids: cfg.active.quarantined_worker_ids.clone(),
+        quarantined_action_classes: cfg
+            .active
+            .quarantined_action_classes
+            .iter()
+            .map(|q| JsonClassQuarantine {
+                action_class: action_class_token(q.action_class).to_owned(),
+                reason: q.reason.clone(),
+                incident_revision: q.incident_revision,
+                affected_workload: q.affected_workload.clone(),
+            })
+            .collect(),
+        selected_workspace_crates: cfg.active.selected_workspace_crates.clone(),
+        last_rollback_reason: cfg.last_rollback_reason.clone(),
+        operation_result,
+    }
+}
+
+fn print_rollout_state(receipt: &JsonRolloutStateReceipt) {
+    println!(
+        "RABS rollout config (state={}, configured={}, schema=v{}, rev={})",
+        receipt.state_dir, receipt.configured, receipt.schema_version, receipt.revision
+    );
+    println!(
+        "  default_mode={} prior_default_mode={}",
+        receipt.default_mode,
+        receipt.prior_default_mode.as_deref().unwrap_or("(none)")
+    );
+    if !receipt.overrides.is_empty() {
+        println!("  overrides ({}):", receipt.overrides.len());
+        for ov in &receipt.overrides {
+            println!("    {} => {}", ov.scope, ov.mode);
+        }
+    }
+    println!(
+        "  canary: coordinator={} workers={:?} quarantined_workers={:?} quarantined_classes={}",
+        receipt.canary_coordinator_id,
+        receipt.canary_worker_ids,
+        receipt.quarantined_worker_ids,
+        receipt.quarantined_action_classes.len()
+    );
+    if let Some(res) = &receipt.operation_result {
+        println!("  result: {res}");
+    }
+    if let Some(rb) = &receipt.last_rollback_reason {
+        println!("  last_rollback_reason: {rb}");
+    }
+}
+
+/// Entry point for `rch rabs mode <action>` (bead R012).
+///
+/// # Errors
+/// Fails closed on unknown mode tokens, invalid scopes, malformed persisted files,
+/// or optimistic-concurrency revision conflicts.
+pub async fn run_mode(action: ModeAction, ctx: &OutputContext) -> anyhow::Result<()> {
+    use rabs_cas::rollout_config::FleetRolloutStore;
+    use rabs_protocol::rolling_upgrade::{
+        DaemonRoutingContext, FeatureModeScope, FleetRolloutConfig, RabsFeatureMode,
+        RolloutApplyResult, evaluate_daemon_routing, parse_action_class_token,
+        parse_trust_tier_token,
+    };
+
+    match action {
+        ModeAction::Show { state_dir } => {
+            let root = resolve_rabs_state_dir(state_dir.as_deref());
+            let store = FleetRolloutStore::new(&root);
+            let loaded = store.load_optional()?;
+            let (configured, cfg) = match loaded {
+                Some(c) => (true, c),
+                None => (false, FleetRolloutConfig::default()),
+            };
+            let receipt = build_rollout_state_receipt(&root, configured, &cfg, None);
+            if ctx.is_json() || ctx.is_toon() {
+                ctx.json(&ApiResponse::ok("rabs mode show", &receipt))?;
+            } else {
+                print_rollout_state(&receipt);
+            }
+            Ok(())
+        }
+        ModeAction::Set {
+            mode,
+            scope,
+            operation_id,
+            expected_revision,
+            state_dir,
+        } => {
+            let parsed_mode = RabsFeatureMode::from_token(&mode).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "unknown RABS feature mode `{mode}` (expected one of the 14 canonical R012 modes)"
+                )
+            })?;
+            let parsed_scope = match scope {
+                Some(s) => Some(FeatureModeScope::parse_token(&s).map_err(|e| anyhow::anyhow!(e))?),
+                None => None,
+            };
+            let root = resolve_rabs_state_dir(state_dir.as_deref());
+            let store = FleetRolloutStore::new(&root);
+            let (cfg, res) = store.set_mode(
+                parsed_scope,
+                parsed_mode,
+                operation_id.as_deref(),
+                expected_revision,
+            )?;
+            let op_note = match res {
+                RolloutApplyResult::Applied { revision } => format!("applied rev={revision}"),
+                RolloutApplyResult::IdempotentReplay { revision } => {
+                    format!("idempotent-replay rev={revision}")
+                }
+            };
+            let receipt = build_rollout_state_receipt(&root, true, &cfg, Some(op_note));
+            if ctx.is_json() || ctx.is_toon() {
+                ctx.json(&ApiResponse::ok("rabs mode set", &receipt))?;
+            } else {
+                print_rollout_state(&receipt);
+            }
+            Ok(())
+        }
+        ModeAction::Resolve {
+            repo,
+            action_class,
+            worker,
+            trust_tier,
+            crate_name,
+            remote_available,
+            state_dir,
+        } => {
+            let parsed_class = parse_action_class_token(&action_class)
+                .ok_or_else(|| anyhow::anyhow!("unknown action class `{action_class}`"))?;
+            let parsed_tier = parse_trust_tier_token(&trust_tier)
+                .ok_or_else(|| anyhow::anyhow!("unknown trust tier `{trust_tier}`"))?;
+            let root = resolve_rabs_state_dir(state_dir.as_deref());
+            let store = FleetRolloutStore::new(&root);
+            let loaded = store.load_optional()?;
+            let (configured, cfg) = match loaded {
+                Some(c) => (true, c),
+                None => (false, FleetRolloutConfig::default()),
+            };
+            let dec = evaluate_daemon_routing(
+                &cfg,
+                &DaemonRoutingContext {
+                    repo: &repo,
+                    action_class: parsed_class,
+                    worker_id: worker,
+                    trust_tier: parsed_tier,
+                    crate_name: crate_name.as_deref(),
+                    remote_worker_available: remote_available,
+                },
+            );
+            let payload = serde_json::json!({
+                "configured": configured,
+                "config_revision": dec.config_revision,
+                "effective_mode": dec.effective_mode.as_str(),
+                "decision_action": dec.decision_action.as_str(),
+                "quarantined": dec.quarantined,
+                "reason": dec.reason,
+                "record_corpus": dec.record_corpus,
+                "compute_shadow_key": dec.compute_shadow_key,
+                "execute_shadow": dec.execute_shadow,
+                "serve_cache": dec.serve_cache,
+                "route_canary_lane": dec.route_canary_lane,
+                "remote_control_shadow": dec.remote_control_shadow,
+                "native_atp_control_enabled": dec.native_atp_control_enabled,
+                "native_atp_data_enabled": dec.native_atp_data_enabled,
+                "speculation_allowed": dec.speculation_allowed,
+                "tests_cache_allowed": dec.tests_cache_allowed,
+                "incremental_snapshots_allowed": dec.incremental_snapshots_allowed,
+                "require_remote_execution": dec.require_remote_execution,
+            });
+            if ctx.is_json() || ctx.is_toon() {
+                ctx.json(&ApiResponse::ok("rabs mode resolve", &payload))?;
+            } else {
+                println!(
+                    "resolved mode={} action={} serve={} quarantined={} rev={} ({})",
+                    dec.effective_mode.as_str(),
+                    dec.decision_action.as_str(),
+                    dec.serve_cache,
+                    dec.quarantined,
+                    dec.config_revision,
+                    dec.reason
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+fn parse_canary_samples_json(
+    raw: &str,
+) -> anyhow::Result<(
+    rabs_protocol::rolling_upgrade::CanaryCohortSpec,
+    Vec<rabs_protocol::rolling_upgrade::MatchedCanarySample>,
+)> {
+    use rabs_protocol::rolling_upgrade::{
+        CanaryCohortSpec, CanarySampleOutcome, MatchedCanarySample, parse_action_class_token,
+        parse_trust_tier_token,
+    };
+
+    let root: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| anyhow::anyhow!("malformed canary JSON: {e}"))?;
+    let parse_cohort = |obj: &serde_json::Value| -> anyhow::Result<CanaryCohortSpec> {
+        let workload = obj
+            .get("workload")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("cohort missing workload"))?
+            .to_owned();
+        let build_id = obj
+            .get("build_id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("cohort missing build_id"))?
+            .to_owned();
+        let worker_id = obj
+            .get("worker_id")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| anyhow::anyhow!("cohort missing worker_id"))?;
+        let tier_tok = obj
+            .get("trust_tier")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("cohort missing trust_tier"))?;
+        let trust_tier = parse_trust_tier_token(tier_tok)
+            .ok_or_else(|| anyhow::anyhow!("unknown trust_tier `{tier_tok}`"))?;
+        let class_tok = obj
+            .get("action_class")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("cohort missing action_class"))?;
+        let action_class = parse_action_class_token(class_tok)
+            .ok_or_else(|| anyhow::anyhow!("unknown action_class `{class_tok}`"))?;
+        let window_start_unix_secs = obj
+            .get("window_start_unix_secs")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| anyhow::anyhow!("cohort missing window_start_unix_secs"))?;
+        let window_end_unix_secs = obj
+            .get("window_end_unix_secs")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| anyhow::anyhow!("cohort missing window_end_unix_secs"))?;
+        let spec = CanaryCohortSpec {
+            workload,
+            build_id,
+            worker_id,
+            trust_tier,
+            action_class,
+            window_start_unix_secs,
+            window_end_unix_secs,
+        };
+        spec.validate().map_err(|e| anyhow::anyhow!(e))?;
+        Ok(spec)
+    };
+
+    let expected_cohort = parse_cohort(
+        root.get("cohort")
+            .ok_or_else(|| anyhow::anyhow!("missing `cohort` object"))?,
+    )?;
+    let arr = root
+        .get("samples")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| anyhow::anyhow!("missing `samples` array"))?;
+    let mut samples = Vec::with_capacity(arr.len());
+    for item in arr {
+        let sample_cohort = match item.get("cohort") {
+            Some(c) => parse_cohort(c)?,
+            None => expected_cohort.clone(),
+        };
+        let ts = item
+            .get("sample_timestamp_unix_secs")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| anyhow::anyhow!("sample missing sample_timestamp_unix_secs"))?;
+        let outcome_tok = item
+            .get("outcome")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("sample missing outcome"))?;
+        let outcome = CanarySampleOutcome::from_token(outcome_tok)
+            .ok_or_else(|| anyhow::anyhow!("unknown sample outcome `{outcome_tok}`"))?;
+        samples.push(MatchedCanarySample {
+            cohort: sample_cohort,
+            sample_timestamp_unix_secs: ts,
+            baseline_rch_latency_ms: item
+                .get("baseline_rch_latency_ms")
+                .and_then(serde_json::Value::as_u64),
+            canary_rabs_latency_ms: item
+                .get("canary_rabs_latency_ms")
+                .and_then(serde_json::Value::as_u64),
+            outcome,
+            coverage_complete: item
+                .get("coverage_complete")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            cleanup_incident: item
+                .get("cleanup_incident")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            corruption_incident: item
+                .get("corruption_incident")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            identity_incident: item
+                .get("identity_incident")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            divergence_incident: item
+                .get("divergence_incident")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+        });
+    }
+    Ok((expected_cohort, samples))
+}
+
+/// Entry point for `rch rabs canary <action>` (bead R012).
+///
+/// # Errors
+/// Propagates malformed inputs, missing files, or store errors.
+pub async fn run_canary(action: CanaryAction, ctx: &OutputContext) -> anyhow::Result<()> {
+    use rabs_cas::rollout_config::FleetRolloutStore;
+    use rabs_protocol::rolling_upgrade::{
+        FeatureModeScope, MatchedCanaryOutcome, PeerRolloutAck, PeerRolloutStatus, RabsFeatureMode,
+        RolloutApplyResult, RolloutDrainReceipt, action_class_token,
+    };
+
+    match action {
+        CanaryAction::Configure {
+            coordinator,
+            workers,
+            min_samples,
+            max_latency_permille,
+            selected_crates,
+            operation_id,
+            expected_revision,
+            state_dir,
+        } => {
+            let root = resolve_rabs_state_dir(state_dir.as_deref());
+            let store = FleetRolloutStore::new(&root);
+            let (cfg, res) = store.configure_canary(
+                coordinator,
+                workers,
+                min_samples,
+                max_latency_permille,
+                selected_crates,
+                operation_id.as_deref(),
+                expected_revision,
+            )?;
+            let note = match res {
+                RolloutApplyResult::Applied { revision } => format!("configured rev={revision}"),
+                RolloutApplyResult::IdempotentReplay { revision } => {
+                    format!("idempotent-replay rev={revision}")
+                }
+            };
+            let receipt = build_rollout_state_receipt(&root, true, &cfg, Some(note));
+            if ctx.is_json() || ctx.is_toon() {
+                ctx.json(&ApiResponse::ok("rabs canary configure", &receipt))?;
+            } else {
+                print_rollout_state(&receipt);
+            }
+            Ok(())
+        }
+        CanaryAction::Evaluate {
+            samples_file,
+            target_mode,
+            scope,
+            allow_live_fleet_promotion,
+            drained_in_flight,
+            operation_id,
+            expected_revision,
+            state_dir,
+        } => {
+            let parsed_mode = RabsFeatureMode::from_token(&target_mode)
+                .ok_or_else(|| anyhow::anyhow!("unknown target mode `{target_mode}`"))?;
+            let parsed_scope = match scope {
+                Some(s) => Some(FeatureModeScope::parse_token(&s).map_err(|e| anyhow::anyhow!(e))?),
+                None => None,
+            };
+            let raw = std::fs::read_to_string(&samples_file)
+                .map_err(|e| anyhow::anyhow!("read {}: {e}", samples_file.display()))?;
+            let (cohort, samples) = parse_canary_samples_json(&raw)?;
+            let drain = RolloutDrainReceipt {
+                in_flight_drained: drained_in_flight,
+                in_flight_remaining: 0,
+                drain_confirmed: true,
+                ownership_preserved: true,
+                duplicate_work_detected: false,
+            };
+            let root = resolve_rabs_state_dir(state_dir.as_deref());
+            let store = FleetRolloutStore::new(&root);
+            let (cfg, outcome) = store.evaluate_matched_canary(
+                &cohort,
+                &samples,
+                parsed_mode,
+                parsed_scope,
+                allow_live_fleet_promotion,
+                Some(drain),
+                operation_id.as_deref(),
+                expected_revision,
+            )?;
+            let (outcome_kind, detail) = match &outcome {
+                MatchedCanaryOutcome::IdempotentReplay { revision } => {
+                    ("idempotent-replay", format!("rev={revision}"))
+                }
+                MatchedCanaryOutcome::Promoted {
+                    promoted_to,
+                    samples_evaluated,
+                    revision,
+                    ..
+                } => (
+                    "promoted",
+                    format!(
+                        "promoted_to={} samples={} rev={revision}",
+                        promoted_to.as_str(),
+                        samples_evaluated
+                    ),
+                ),
+                MatchedCanaryOutcome::Refused { reason, revision } => {
+                    ("refused", format!("{reason:?} rev={revision}"))
+                }
+                MatchedCanaryOutcome::QuarantinedAndRolledBack {
+                    trigger,
+                    quarantined_action_class,
+                    restored_default_mode,
+                    revision,
+                    ..
+                } => (
+                    "quarantined-and-rolled-back",
+                    format!(
+                        "trigger={trigger:?} class={} restored={} rev={revision}",
+                        action_class_token(*quarantined_action_class),
+                        restored_default_mode.as_str()
+                    ),
+                ),
+            };
+            let receipt = build_rollout_state_receipt(
+                &root,
+                true,
+                &cfg,
+                Some(format!("{outcome_kind}: {detail}")),
+            );
+            if ctx.is_json() || ctx.is_toon() {
+                ctx.json(&ApiResponse::ok("rabs canary evaluate", &receipt))?;
+            } else {
+                print_rollout_state(&receipt);
+            }
+            Ok(())
+        }
+        CanaryAction::PeerAck {
+            peer,
+            revision,
+            status,
+            detail,
+            state_dir,
+        } => {
+            let parsed_status = PeerRolloutStatus::from_token(&status)
+                .ok_or_else(|| anyhow::anyhow!("unknown peer status `{status}`"))?;
+            let root = resolve_rabs_state_dir(state_dir.as_deref());
+            let store = FleetRolloutStore::new(&root);
+            let (_, summary) = store.record_peer_ack(PeerRolloutAck {
+                peer_id: peer,
+                applied_revision: revision,
+                status: parsed_status,
+                detail,
+            })?;
+            let payload = serde_json::json!({
+                "target_revision": summary.target_revision,
+                "fully_converged": summary.fully_converged(),
+                "applied_peers": summary.applied_peers,
+                "pending_peers": summary.pending_peers,
+                "lost_peers": summary.lost_peers,
+            });
+            if ctx.is_json() || ctx.is_toon() {
+                ctx.json(&ApiResponse::ok("rabs canary peer-ack", &payload))?;
+            } else {
+                println!(
+                    "peer rollout target_rev={} converged={} applied={:?} pending={:?} lost={:?}",
+                    summary.target_revision,
+                    summary.fully_converged(),
+                    summary.applied_peers,
+                    summary.pending_peers,
+                    summary.lost_peers
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Entry point for ONE-COMMAND `rch rabs rollback` (bead R012).
+///
+/// # Errors
+/// Refuses rollback when in-flight drain is unconfirmed/incomplete or no prior snapshot exists.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_rollback(
+    state_dir: Option<PathBuf>,
+    reason: String,
+    drained_in_flight: u32,
+    remaining_in_flight: u32,
+    drain_unconfirmed: bool,
+    operation_id: Option<String>,
+    ctx: &OutputContext,
+) -> anyhow::Result<()> {
+    use rabs_cas::rollout_config::FleetRolloutStore;
+    use rabs_protocol::rolling_upgrade::{RolloutApplyResult, RolloutDrainReceipt};
+
+    let root = resolve_rabs_state_dir(state_dir.as_deref());
+    let store = FleetRolloutStore::new(&root);
+    let drain = RolloutDrainReceipt {
+        in_flight_drained: drained_in_flight,
+        in_flight_remaining: remaining_in_flight,
+        drain_confirmed: !drain_unconfirmed,
+        ownership_preserved: true,
+        duplicate_work_detected: false,
+    };
+    let (cfg, res) = store.one_command_rollback(&reason, &drain, operation_id.as_deref())?;
+    let note = match res {
+        RolloutApplyResult::Applied { revision } => format!("rolled-back rev={revision}"),
+        RolloutApplyResult::IdempotentReplay { revision } => {
+            format!("idempotent-replay rev={revision}")
+        }
+    };
+    let receipt = build_rollout_state_receipt(&root, true, &cfg, Some(note));
+    if ctx.is_json() || ctx.is_toon() {
+        ctx.json(&ApiResponse::ok("rabs rollback", &receipt))?;
+    } else {
+        print_rollout_state(&receipt);
+    }
+    Ok(())
+}
+
 /// `rch rabs <group>` command groups (R004 lands `verify`, `locate`,
 /// `quarantine`; R005 lands `gc`; R006 lands `worker` + `doctor`;
 /// `bd-dockb` lands `release-verdict`; M15 lands `telemetry`).
@@ -1959,6 +2566,182 @@ pub enum RabsCommand {
         /// CAS root directory (default: rabsd's state dir)
         #[arg(long, value_name = "DIR")]
         cas_root: Option<PathBuf>,
+    },
+    /// Inspect, set, or resolve persisted RABS rollout feature modes across all 14 modes (R012)
+    #[command(
+        after_help = "EXAMPLES:\n    rch rabs mode show\n    rch rabs mode set serve-dependencies --scope repo:my-app --operation-id op-1\n    rch rabs mode resolve --repo my-app --action-class rustc-dependency-compile --worker 7"
+    )]
+    Mode {
+        /// Feature-mode operation
+        #[command(subcommand)]
+        action: ModeAction,
+    },
+    /// Configure canary cohorts, evaluate matched-cohort samples, or record peer rollout acks (R012)
+    #[command(
+        after_help = "EXAMPLES:\n    rch rabs canary configure --coordinator 1 --worker 7 --min-samples 3\n    rch rabs canary evaluate --samples-file samples.json --target-mode serve-dependencies --scope repo:cohort-a\n    rch rabs canary peer-ack --peer worker-7 --revision 3 --status applied"
+    )]
+    Canary {
+        /// Canary orchestration operation
+        #[command(subcommand)]
+        action: CanaryAction,
+    },
+    /// Execute ONE-COMMAND atomic rollback of persisted RABS rollout configuration after in-flight drain (R012)
+    #[command(
+        after_help = "EXAMPLES:\n    rch rabs rollback --reason \"canary regression\" --drained-in-flight 4 --operation-id rb-1\n    rch --json rabs rollback --state-dir /path/to/rabs-state --reason \"operator rollback\""
+    )]
+    Rollback {
+        /// RABS state directory containing rollout-config.v1.json (default: $RABS_STATE_DIR or ~/.cache/rch/rabs-state)
+        #[arg(long, value_name = "DIR")]
+        state_dir: Option<PathBuf>,
+        /// Human-readable reason for rollback
+        #[arg(
+            long,
+            value_name = "REASON",
+            default_value = "operator one-command rollback"
+        )]
+        reason: String,
+        /// Number of in-flight actions drained before rollback
+        #[arg(long, value_name = "N", default_value_t = 0)]
+        drained_in_flight: u32,
+        /// Remaining undrained in-flight actions (non-zero refuses rollback to prevent lost ownership)
+        #[arg(long, value_name = "N", default_value_t = 0)]
+        remaining_in_flight: u32,
+        /// Mark drain unconfirmed (refuses rollback fail-closed)
+        #[arg(long)]
+        drain_unconfirmed: bool,
+        /// Idempotent operation ID so retries do not double-mutate rollback history
+        #[arg(long, value_name = "ID")]
+        operation_id: Option<String>,
+    },
+}
+
+/// One feature-mode operation (`rch rabs mode ...`; bead R012).
+#[derive(Debug, Subcommand)]
+pub enum ModeAction {
+    /// Show the persisted versioned rollout configuration and all scoped overrides
+    Show {
+        /// RABS state directory (default: $RABS_STATE_DIR or ~/.cache/rch/rabs-state)
+        #[arg(long, value_name = "DIR")]
+        state_dir: Option<PathBuf>,
+    },
+    /// Set the global default or a scoped override to one of the 14 RABS feature modes
+    Set {
+        /// Feature mode token (off|record-only|shadow-key|shadow-execute|serve-dependencies|serve-selected-workspace|serve-all-eligible|remote-control-shadow|native-atp-control|native-atp-data|speculation-enabled|tests-enabled|incremental-snapshots-enabled|require-remote)
+        #[arg(value_name = "MODE")]
+        mode: String,
+        /// Optional override scope (`repo:<name>`, `action-class:<class>`, `worker:<id>`, `trust-tier:<tier>`)
+        #[arg(long, value_name = "SCOPE")]
+        scope: Option<String>,
+        /// Idempotent operation ID
+        #[arg(long, value_name = "ID")]
+        operation_id: Option<String>,
+        /// Expected current configuration revision for optimistic concurrency
+        #[arg(long, value_name = "REV")]
+        expected_revision: Option<u64>,
+        /// RABS state directory (default: $RABS_STATE_DIR or ~/.cache/rch/rabs-state)
+        #[arg(long, value_name = "DIR")]
+        state_dir: Option<PathBuf>,
+    },
+    /// Resolve the live daemon routing decision for a `(repo, action_class, worker, trust_tier)` tuple
+    Resolve {
+        /// Repository / workload identifier
+        #[arg(long, value_name = "REPO", default_value = "default")]
+        repo: String,
+        /// Action class token (e.g. `rustc-dependency-compile`, `rustc-workspace-compile`, `nextest-test-case`)
+        #[arg(long, value_name = "CLASS", default_value = "rustc-dependency-compile")]
+        action_class: String,
+        /// Target worker ID
+        #[arg(long, value_name = "ID", default_value_t = 0)]
+        worker: u64,
+        /// Trust evidence tier token
+        #[arg(long, value_name = "TIER", default_value = "reproducible-cross-worker")]
+        trust_tier: String,
+        /// Optional crate name (consulted by `serve-selected-workspace`)
+        #[arg(long = "crate", value_name = "NAME")]
+        crate_name: Option<String>,
+        /// Whether an eligible remote worker is available
+        #[arg(long)]
+        remote_available: bool,
+        /// RABS state directory (default: $RABS_STATE_DIR or ~/.cache/rch/rabs-state)
+        #[arg(long, value_name = "DIR")]
+        state_dir: Option<PathBuf>,
+    },
+}
+
+/// One canary orchestration operation (`rch rabs canary ...`; bead R012).
+#[derive(Debug, Subcommand)]
+pub enum CanaryAction {
+    /// Persist canary coordinator/worker cohort designations and thresholds
+    Configure {
+        /// Designated canary coordinator ID
+        #[arg(long, value_name = "ID")]
+        coordinator: u64,
+        /// Designated canary worker IDs (repeatable)
+        #[arg(long = "worker", value_name = "ID")]
+        workers: Vec<u64>,
+        /// Minimum clean matched samples required for promotion
+        #[arg(long, value_name = "N", default_value_t = 3)]
+        min_samples: usize,
+        /// Maximum allowed canary latency ratio in permille of baseline (`1050` = +5%)
+        #[arg(long, value_name = "PERMILLE", default_value_t = 1_050)]
+        max_latency_permille: u32,
+        /// Selected workspace crates eligible under `serve-selected-workspace` (repeatable)
+        #[arg(long = "selected-crate", value_name = "NAME")]
+        selected_crates: Vec<String>,
+        /// Idempotent operation ID
+        #[arg(long, value_name = "ID")]
+        operation_id: Option<String>,
+        /// Expected current revision
+        #[arg(long, value_name = "REV")]
+        expected_revision: Option<u64>,
+        /// RABS state directory (default: $RABS_STATE_DIR or ~/.cache/rch/rabs-state)
+        #[arg(long, value_name = "DIR")]
+        state_dir: Option<PathBuf>,
+    },
+    /// Evaluate matched-cohort canary samples from a JSON file (promotes isolated cohort, refuses invalid/unknown data, or quarantines & rolls back on incidents)
+    Evaluate {
+        /// Path to JSON file containing `{ "cohort": {...}, "samples": [...] }`
+        #[arg(long, value_name = "PATH")]
+        samples_file: PathBuf,
+        /// Target feature mode to promote to on clean canary pass
+        #[arg(long, value_name = "MODE")]
+        target_mode: String,
+        /// Isolated scope to promote (e.g. `repo:cohort-a`); omit only with `--allow-live-fleet-promotion`
+        #[arg(long, value_name = "SCOPE")]
+        scope: Option<String>,
+        /// Explicitly allow fleet-wide default promotion (blocked by default)
+        #[arg(long)]
+        allow_live_fleet_promotion: bool,
+        /// In-flight actions drained before incident rollback
+        #[arg(long, value_name = "N", default_value_t = 0)]
+        drained_in_flight: u32,
+        /// Idempotent operation ID
+        #[arg(long, value_name = "ID")]
+        operation_id: Option<String>,
+        /// Expected current revision
+        #[arg(long, value_name = "REV")]
+        expected_revision: Option<u64>,
+        /// RABS state directory (default: $RABS_STATE_DIR or ~/.cache/rch/rabs-state)
+        #[arg(long, value_name = "DIR")]
+        state_dir: Option<PathBuf>,
+    },
+    /// Record a peer rollout acknowledgment or peer loss event
+    PeerAck {
+        /// Peer identifier (e.g. `worker-7`)
+        #[arg(long, value_name = "PEER")]
+        peer: String,
+        /// Last revision applied on that peer
+        #[arg(long, value_name = "REV")]
+        revision: u64,
+        /// Peer status (`applied|pending|lost`)
+        #[arg(long, value_name = "STATUS")]
+        status: String,
+        /// Optional diagnostic detail
+        #[arg(long, value_name = "TEXT")]
+        detail: Option<String>,
+        /// RABS state directory (default: $RABS_STATE_DIR or ~/.cache/rch/rabs-state)
+        #[arg(long, value_name = "DIR")]
+        state_dir: Option<PathBuf>,
     },
 }
 
@@ -3054,5 +3837,151 @@ mod tests {
         assert_eq!(json.l1_live_entries, Some(1));
         assert_eq!(json.l1_hits, Some(1));
         assert_eq!(json.l1_misses, Some(0));
+    }
+
+    #[tokio::test]
+    async fn r012_mode_canary_and_one_command_rollback_cli_persist_and_enforce_gates() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_dir = dir.path().join("rabs-state");
+        let ctx = OutputContext::new(crate::ui::context::OutputConfig {
+            force_mode: Some(crate::ui::context::OutputMode::Plain),
+            ..Default::default()
+        });
+
+        // 1. Default show when unconfigured preserves defaults unchanged.
+        run_mode(
+            ModeAction::Show {
+                state_dir: Some(state_dir.clone()),
+            },
+            &ctx,
+        )
+        .await
+        .expect("show default");
+
+        // 2. Unknown mode fails closed.
+        assert!(
+            run_mode(
+                ModeAction::Set {
+                    mode: "not-a-real-mode".to_owned(),
+                    scope: None,
+                    operation_id: None,
+                    expected_revision: None,
+                    state_dir: Some(state_dir.clone()),
+                },
+                &ctx
+            )
+            .await
+            .is_err()
+        );
+
+        // 3. Configure canary + set unaffected cohort B + isolated cohort A, then rollback.
+        run_canary(
+            CanaryAction::Configure {
+                coordinator: 1,
+                workers: vec![7],
+                min_samples: 2,
+                max_latency_permille: 1_050,
+                selected_crates: vec!["core-crate".to_owned()],
+                operation_id: Some("cli-cfg-1".to_owned()),
+                expected_revision: None,
+                state_dir: Some(state_dir.clone()),
+            },
+            &ctx,
+        )
+        .await
+        .expect("configure canary");
+
+        run_mode(
+            ModeAction::Set {
+                mode: "serve-dependencies".to_owned(),
+                scope: Some("repo:cohort-b".to_owned()),
+                operation_id: Some("cli-mode-b".to_owned()),
+                expected_revision: Some(2),
+                state_dir: Some(state_dir.clone()),
+            },
+            &ctx,
+        )
+        .await
+        .expect("set cohort B");
+
+        run_mode(
+            ModeAction::Set {
+                mode: "serve-selected-workspace".to_owned(),
+                scope: Some("repo:cohort-a".to_owned()),
+                operation_id: Some("cli-mode-a".to_owned()),
+                expected_revision: Some(3),
+                state_dir: Some(state_dir.clone()),
+            },
+            &ctx,
+        )
+        .await
+        .expect("set cohort A");
+
+        // Idempotent retry succeeds without advancing revision.
+        run_mode(
+            ModeAction::Set {
+                mode: "serve-selected-workspace".to_owned(),
+                scope: Some("repo:cohort-a".to_owned()),
+                operation_id: Some("cli-mode-a".to_owned()),
+                expected_revision: Some(3),
+                state_dir: Some(state_dir.clone()),
+            },
+            &ctx,
+        )
+        .await
+        .expect("idempotent retry");
+
+        // Unconfirmed drain refuses rollback!
+        assert!(
+            run_rollback(
+                Some(state_dir.clone()),
+                "test-rollback".to_owned(),
+                1,
+                1,
+                false,
+                Some("cli-rb-bad".to_owned()),
+                &ctx
+            )
+            .await
+            .is_err()
+        );
+
+        // Clean one-command rollback succeeds and persists.
+        run_rollback(
+            Some(state_dir.clone()),
+            "test-rollback".to_owned(),
+            2,
+            0,
+            false,
+            Some("cli-rb-ok".to_owned()),
+            &ctx,
+        )
+        .await
+        .expect("clean rollback");
+
+        let reloaded = rabs_cas::rollout_config::FleetRolloutStore::new(&state_dir)
+            .load_optional()
+            .unwrap()
+            .expect("persisted after rollback");
+        assert_eq!(reloaded.revision, 5);
+        assert_eq!(
+            reloaded.active.mode_matrix.resolve(
+                "cohort-a",
+                rabs_protocol::descriptor::ActionClass::RustcDependencyCompile,
+                7,
+                rabs_protocol::serving::TrustEvidenceTier::ReproducibleCrossWorker
+            ),
+            rabs_protocol::rolling_upgrade::RabsFeatureMode::Off
+        );
+        // Unaffected cohort B stayed intact!
+        assert_eq!(
+            reloaded.active.mode_matrix.resolve(
+                "cohort-b",
+                rabs_protocol::descriptor::ActionClass::RustcDependencyCompile,
+                8,
+                rabs_protocol::serving::TrustEvidenceTier::ReproducibleCrossWorker
+            ),
+            rabs_protocol::rolling_upgrade::RabsFeatureMode::ServeDependencies
+        );
     }
 }

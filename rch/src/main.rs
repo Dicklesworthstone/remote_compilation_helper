@@ -2768,6 +2768,34 @@ async fn dispatch_command(cli: Cli, ctx: Arc<OutputContext>) -> Result<()> {
             Commands::Rabs {
                 action: commands::rabs_gc::RabsCommand::Telemetry { cas_root },
             } => commands::rabs_gc::run_telemetry(cas_root, &ctx).await,
+            Commands::Rabs {
+                action: commands::rabs_gc::RabsCommand::Mode { action },
+            } => commands::rabs_gc::run_mode(action, &ctx).await,
+            Commands::Rabs {
+                action: commands::rabs_gc::RabsCommand::Canary { action },
+            } => commands::rabs_gc::run_canary(action, &ctx).await,
+            Commands::Rabs {
+                action:
+                    commands::rabs_gc::RabsCommand::Rollback {
+                        state_dir,
+                        reason,
+                        drained_in_flight,
+                        remaining_in_flight,
+                        drain_unconfirmed,
+                        operation_id,
+                    },
+            } => {
+                commands::rabs_gc::run_rollback(
+                    state_dir,
+                    reason,
+                    drained_in_flight,
+                    remaining_in_flight,
+                    drain_unconfirmed,
+                    operation_id,
+                    &ctx,
+                )
+                .await
+            }
             Commands::Config { action } => handle_config(action, &ctx).await,
             Commands::Cache { action } => handle_cache(action, &ctx).await,
             Commands::Footprints { action } => commands::footprints::run(action, &ctx).await,
@@ -10976,6 +11004,53 @@ mod tests {
             }
             _ => fail_expected("Expected rabs telemetry command"),
         }
+    }
+
+    #[test]
+    fn cli_parses_rabs_mode_canary_and_rollback() {
+        let _guard = test_guard!();
+        let mode_cli = Cli::try_parse_from([
+            "rch",
+            "--json",
+            "rabs",
+            "mode",
+            "set",
+            "serve-dependencies",
+            "--scope",
+            "repo:cohort-a",
+            "--operation-id",
+            "op-1",
+        ])
+        .unwrap();
+        assert!(matches!(
+            mode_cli.command,
+            Some(Commands::Rabs {
+                action: commands::rabs_gc::RabsCommand::Mode {
+                    action: commands::rabs_gc::ModeAction::Set { .. }
+                }
+            })
+        ));
+
+        let rb_cli = Cli::try_parse_from([
+            "rch",
+            "--json",
+            "rabs",
+            "rollback",
+            "--reason",
+            "canary divergence",
+            "--drained-in-flight",
+            "3",
+        ])
+        .unwrap();
+        assert!(matches!(
+            rb_cli.command,
+            Some(Commands::Rabs {
+                action: commands::rabs_gc::RabsCommand::Rollback {
+                    drained_in_flight: 3,
+                    ..
+                }
+            })
+        ));
     }
 
     #[test]
