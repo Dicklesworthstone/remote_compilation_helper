@@ -189,7 +189,7 @@ mod tests {
             .expect("id -u");
         assert!(uid_out.status.success());
         let uid = String::from_utf8_lossy(&uid_out.stdout).trim().to_owned();
-        let boot = "0123456789abcdef0123456789abcdef";
+        let boot = "01234567-89ab-cdef-0123-456789abcdef";
         let inv = "fedcba9876543210fedcba9876543210";
         let unit = format!("rch-{boot}-4242-99.scope");
         let cgroup = format!("/user.slice/user-{uid}.slice/{unit}");
@@ -235,6 +235,18 @@ rch_control_capture() {{
         'ControlGroup=/x'
 }}
 rch_scope_snapshot; [ "$?" -eq 2 ] || exit 25
+
+# GC'd scope with empty InvocationID= and ControlGroup= must parse cleanly.
+rch_control_capture() {{
+    printf '%s\n' \
+        'LoadState=not-found' \
+        'ActiveState=inactive' \
+        'InvocationID=' \
+        'ControlGroup='
+}}
+rch_scope_snapshot || exit 27
+[ "$rch_scope_load" = not-found ] && [ "$rch_scope_active" = inactive ] || exit 28
+[ -z "$rch_scope_observed_invocation" ] && [ -z "$rch_scope_observed_cgroup" ] || exit 29
 
 # Empty output must fail closed (exit 2).
 rch_control_capture() {{ :; }}
