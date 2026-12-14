@@ -281,12 +281,10 @@ fn observe_reply(record: &mut OperationEventRecord, reply: &str, terminal: bool)
         .or_else(|| value.get("decision"))
         .and_then(Value::as_str)
         .and_then(protocol_code);
-    if let Some(code) = code {
-        if terminal {
-            record.outcome = Some(code.to_owned());
-        } else if record.outcome.is_none() {
-            record.outcome = Some(code.to_owned());
-        }
+    if let Some(code) = code
+        && (terminal || record.outcome.is_none())
+    {
+        record.outcome = Some(code.to_owned());
     }
     if let Some(reason @ ("edge-capacity" | "in-flight")) =
         value.get("reason").and_then(Value::as_str)

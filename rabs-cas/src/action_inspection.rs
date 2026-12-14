@@ -2066,13 +2066,15 @@ mod tests {
         }
         connection
             .execute(
-                "INSERT INTO quarantines VALUES ('logical-object', ?1, 'incident')",
+                "INSERT INTO quarantines (scope, subject, reason) \
+                 VALUES ('logical-object', ?1, 'incident')",
                 [&object_key],
             )
             .unwrap();
         connection
             .execute(
-                "INSERT INTO quarantines VALUES ('location', 'blobs/location-000', 'bad-copy')",
+                "INSERT INTO quarantines (scope, subject, reason) \
+                 VALUES ('location', 'blobs/location-000', 'bad-copy')",
                 [],
             )
             .unwrap();
