@@ -7227,7 +7227,7 @@ mod tests {
         let pool = crate::workers::WorkerPool::new();
         pool.add_worker(WorkerConfig {
             id: WorkerId::new("w-win"),
-            tags: vec!["windows".to_string()],
+            tags: vec!["os:windows".to_string()],
             ..Default::default()
         })
         .await;

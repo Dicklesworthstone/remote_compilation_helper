@@ -1552,7 +1552,7 @@ mod origin_probe_tests {
             fallback
                 .failure
                 .as_deref()
-                .is_some_and(|msg| msg.contains("unparseable")),
+                .is_some_and(|msg| msg.contains("not a valid convergence JSON envelope")),
             "unparseable stdout must carry failure detail: {:?}",
             fallback.failure
         );

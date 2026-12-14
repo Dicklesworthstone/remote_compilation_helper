@@ -5178,16 +5178,17 @@ impl ClientLeaseCensus {
             return;
         }
         let mut settled = self.settled();
-        for name in forgotten.drain(..) {
-            settled.journals.remove(&name);
-        }
         if settled.directory == Some(directory) {
+            for name in forgotten.drain(..) {
+                settled.journals.remove(&name);
+            }
             for (name, verdict) in remembered.drain(..) {
                 if verdict.inode != 0 {
                     settled.journals.insert(name, verdict);
                 }
             }
         } else {
+            forgotten.clear();
             remembered.clear();
         }
     }
@@ -10790,7 +10791,7 @@ mod tests {
             disk_observation_version: 0,
             job_mode: false,
             project: "sbh".to_string(),
-            command: Some("cargo clippy".to_string()),
+            command: Some("cargo build".to_string()),
             command_priority: CommandPriority::Normal,
             estimated_cores: 2,
             disk_headroom_gib: 0,
@@ -22723,6 +22724,9 @@ mod tests {
         pool.set_status(&WorkerId::new("w-disabled"), WorkerStatus::Disabled)
             .await;
         let ctx = make_test_context(pool);
+        ctx.repo_convergence
+            .set_allowed_roots(vec!["/data/projects".into()])
+            .await;
 
         // Seed both workers Ready so we can assert ZERO writes on refusal.
         for id in ["w-disabled", "w-busy"] {

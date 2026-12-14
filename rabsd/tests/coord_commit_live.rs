@@ -837,9 +837,17 @@ fn open_store(state_dir: &std::path::Path) -> SqlMetadataStore<RusqliteEngine> {
     store
 }
 
+fn short_socket_tempdir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir_in("/tmp").expect("create /tmp socket tempdir");
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+        .expect("chmod 0700 socket tempdir");
+    dir
+}
+
 #[test]
 fn daemon_binary_acquires_and_advances_coordinator_authority() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = short_socket_tempdir();
 
     let first = boot_binary(dir.path(), "1200");
     let stdout = String::from_utf8_lossy(&first.stdout);
@@ -898,9 +906,7 @@ struct LiveOutcomes {
 
 #[test]
 fn coordinator_commits_then_quarantines_divergence_under_running_daemon() {
-    let dir = tempfile::tempdir().unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let dir = short_socket_tempdir();
     let state_dir = dir.path().to_path_buf();
     let cas_root = state_dir.join("cas");
 
@@ -1159,9 +1165,7 @@ fn divergence_is_classified_from_cas_bytes_after_a_restart() {
 
 #[test]
 fn committed_state_survives_a_kill_dash_nine_and_reboot() {
-    let dir = tempfile::tempdir().unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let dir = short_socket_tempdir();
     let state_dir = dir.path().to_path_buf();
     let cas_root = state_dir.join("cas");
 
@@ -1829,10 +1833,11 @@ fn prepare_distinct_wal_offer(
     };
 
     let auth_digest = rabs_cas::publication::authority_digest(authority);
-    // Derive descriptor_digest from action_key so two offers for the SAME action_key
-    // with different outputs classify as SemanticDivergence (not descriptor conflict).
+    // Derive descriptor_digest from action_key using the canonical manifest descriptor
+    // domain so `decode_manifest_v1` loads the committed manifest and classifies a
+    // conflicting output as `SemanticDivergence`.
     let descriptor_digest = compute(
-        "rabs.action-descriptor.sha256.v1",
+        "rabs.descriptor.sha256.v1",
         digest_key(action_key).as_bytes(),
     );
     let attempt_auth = AttemptAuthority {
@@ -2000,7 +2005,7 @@ fn bd_4pidu_43_live_coordinator_wal_lookup_qualification_and_negative_controls()
     const WARMUP_ITERS: usize = 20;
     const MEASURED_ITERS: usize = 200;
 
-    let dir = tempfile::tempdir().expect("wal qual tempdir");
+    let dir = short_socket_tempdir();
     let cas_root = dir.path().join("cas");
     let cas = Arc::new(mount_and_reconcile(&cas_root).expect("mount real on-disk WAL CAS"));
     let coord = Arc::new(CoordLive::with_cas(Arc::clone(&cas)));
