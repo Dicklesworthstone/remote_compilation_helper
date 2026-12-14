@@ -3178,7 +3178,6 @@ impl Default for SshPool {
 #[cfg(test)]
 mod capability_probe_tests {
     use super::{capture_control_output, ssh_can_disable_background};
-    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use std::time::Duration;
     use tokio::time::Instant;
@@ -3186,7 +3185,9 @@ mod capability_probe_tests {
     fn executable_client(body: &str) -> PathBuf {
         let directory = tempfile::tempdir().unwrap().keep();
         let program = directory.join("ssh");
-        std::fs::write(
+        // Written by a child process: a sibling test's fork must not inherit a
+        // write descriptor while this program runs (ETXTBSY).
+        crate::testing::write_program(
             &program,
             format!(
                 "#!/bin/sh\n\
@@ -3194,9 +3195,8 @@ mod capability_probe_tests {
                  [ \"$#\" = 5 ] && [ \"$1\" = \"-G\" ] && [ \"$2\" = \"-F\" ] && [ \"$3\" = \"/dev/null\" ] && [ \"$4\" = \"-T\" ] && [ \"$5\" = \"none\" ] || exit 98\n\
                  root=$(dirname \"$0\")\n{body}\n"
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+            0o700,
+        );
         program
     }
 
@@ -5762,8 +5762,9 @@ exec sleep 30
                     .expect("fixture path must be shell-escapable"),
                 mode = shell_escape_value(mode).expect("fixture mode must be shell-escapable"),
             );
-            std::fs::write(&program, script).unwrap();
-            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+            // Written by a child process: a sibling test's fork must not inherit
+            // a write descriptor while this program runs (ETXTBSY).
+            crate::testing::write_program(&program, script, 0o700);
             Self { directory, program }
         }
 

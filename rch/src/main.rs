@@ -4824,11 +4824,7 @@ async fn handle_cache_clean(
         prunable_count: 0,
         total_bytes: 0,
     };
-    let mut outcome = cache_gc::StagingGcOutcome {
-        removed_count: 0,
-        removed_bytes: 0,
-        failed: Vec::new(),
-    };
+    let mut outcome = cache_gc::StagingGcOutcome::default();
     for base in &bases {
         let trees =
             cache_gc::enumerate_staging_trees(base, project.as_deref(), now).map_err(|e| {
@@ -4839,10 +4835,7 @@ async fn handle_cache_clean(
             base,
         );
         if execute {
-            let o = cache_gc::execute_staging_gc(&plan, base);
-            outcome.removed_count += o.removed_count;
-            outcome.removed_bytes += o.removed_bytes;
-            outcome.failed.extend(o.failed);
+            outcome.merge(cache_gc::execute_staging_gc(&plan, base));
         }
         combined.entries.extend(plan.entries);
         combined.prunable_bytes += plan.prunable_bytes;
