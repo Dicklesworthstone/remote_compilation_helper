@@ -1851,17 +1851,19 @@ fn prepare_distinct_wal_offer(
         worker_incarnation_id: WorkerIncarnationId(500),
     };
     let manifest_template = CanonicalActionResultManifest {
-        schema_version: 1,
         action_key: action_key.clone(),
-        descriptor_digest: descriptor_digest.clone(),
+        canonical_descriptor_digest: descriptor_digest.clone(),
+        key_epoch: 1,
+        projection_epoch: 1,
         result_kind: ResultKind::Success,
-        exit_code: 0,
-        outputs: vec![LogicalOutput {
-            role: OutputRole::PrimaryArtifact,
+        artifact_bundle_root: Some(ObjectId(compute(
+            "rabs.object.sha256.v1",
+            format!("wal-qual-bundle-{gen_id}").as_bytes(),
+        ))),
+        logical_outputs: vec![LogicalOutput {
+            role: OutputRole::Materializable,
             virtual_path: RawBytes::new(b"out/lib.rlib".to_vec()),
             object: output_id.clone(),
-            executable: false,
-            size_bytes: 27,
         }],
         semantic_result_digest: compute(
             SEMANTIC_PROJECTION_DOMAIN,
@@ -1871,11 +1873,9 @@ fn prepare_distinct_wal_offer(
             OBSERVABLE_PROJECTION_DOMAIN,
             format!("obs-{gen_id}").as_bytes(),
         ),
-        stdout_transcript: None,
-        stderr_transcript: None,
     };
     let declared = vec![(
-        OutputRole::PrimaryArtifact,
+        OutputRole::Materializable,
         RawBytes::new(b"out/lib.rlib".to_vec()),
     )];
     let ev_obj_id = ObjectId(compute(
@@ -1890,19 +1890,18 @@ fn prepare_distinct_wal_offer(
         "rabs.object.sha256.v1",
         format!("wal-qual-pre-{attempt_id}").as_bytes(),
     ));
+    let snapshot_root = ObjectId(compute("rabs.object.sha256.v1", b"wal-qual-snap"));
+    let observed_inputs = ObjectId(compute("rabs.object.sha256.v1", b"wal-qual-inputs"));
+    let raw_events = ObjectId(compute("rabs.object.sha256.v1", b"wal-qual-events"));
+    let provenance = ObjectId(compute("rabs.object.sha256.v1", b"wal-qual-prov"));
     let make_evidence = |manifest_id: &ObjectId| AttemptEvidenceBundle {
-        schema_version: 1,
         action_key: action_key.clone(),
-        action_generation_id: ActionGenerationId(gen_id),
-        attempt_id: AttemptId(attempt_id),
-        worker_peer_id: PeerId("wal-qual-worker".to_owned()),
-        worker_boot_generation: WorkerBootGeneration(1),
-        worker_incarnation_id: WorkerIncarnationId(500),
-        canonical_result_manifest: manifest_id.clone(),
-        trust_tier_tag: 3,
-        sandbox_profile_tag: 1,
-        verification_passed: true,
-        timing_micros: 120,
+        canonical_result_manifest_id: manifest_id.clone(),
+        execution_snapshot_root: snapshot_root.clone(),
+        observed_input_report: observed_inputs.clone(),
+        raw_process_and_event_evidence: raw_events.clone(),
+        provenance_receipt: provenance.clone(),
+        incremental_snapshot: None,
     };
 
     let pre_offer = OfferPreparedActionResult::build(
@@ -1925,19 +1924,20 @@ fn prepare_distinct_wal_offer(
     let offer = OfferPreparedActionResult::build(
         attempt_auth,
         pre_offer.manifest,
-        manifest_id,
-        make_evidence(&ObjectId(
-            digest_set(&manifest_bytes, DigestRequest::default(), None)
-                .expect("hash manifest bytes")
-                .atp_content_id,
-        )),
+        manifest_id.clone(),
+        make_evidence(&manifest_id),
         ev_obj_id,
         obs_digest,
         &declared,
         Vec::new(),
     )
     .expect("build final offer");
+    assert_eq!(encode_manifest_v1(&offer.manifest), manifest_bytes);
     store_manifest_object(cas, &offer, &manifest_bytes);
+    {
+        let mut store = cas.store().lock().expect("store lock");
+        install_offer_closure(&mut *store, &offer);
+    }
     (offer, descriptor_digest)
 }
 
@@ -2132,12 +2132,13 @@ fn bd_4pidu_43_live_coordinator_wal_lookup_qualification_and_negative_controls()
 
     // Helper to record one distinct path cleanly without averaging across paths,
     // verifying the raw decision, storage path, and on-disk file state on EVERY sample.
-    let measure_case = |case: MetadataLookupCase,
-                        backend_info: &rabsd::coord::live::LiveMetadataBackendInfo,
-                        warmups: usize,
-                        samples: usize,
-                        mut op: Box<dyn FnMut(usize) -> bool>|
-     -> MetadataLookupCaseMeasurement {
+    fn measure_case<F: FnMut(usize) -> bool>(
+        case: MetadataLookupCase,
+        backend_info: &rabsd::coord::live::LiveMetadataBackendInfo,
+        warmups: usize,
+        samples: usize,
+        mut op: F,
+    ) -> MetadataLookupCaseMeasurement {
         for w in 0..warmups {
             assert!(op(w), "warmup raw decision mismatch in {}", case.as_str());
         }
@@ -2177,7 +2178,7 @@ fn bd_4pidu_43_live_coordinator_wal_lookup_qualification_and_negative_controls()
             all_samples_file_state_verified,
             backend_info.committed_action_rows,
         )
-    };
+    }
 
     // 1. L1 cache hit path (warmed then measured separately from SQLite WAL).
     let _ = coord
@@ -2189,31 +2190,25 @@ fn bd_4pidu_43_live_coordinator_wal_lookup_qualification_and_negative_controls()
         &backend,
         WARMUP_ITERS,
         MEASURED_ITERS,
-        Box::new(|_| {
+        |_| {
             coord
                 .lookup_action_entry_l1(&key_hit)
                 .is_ok_and(|row| row.is_some())
-        }),
+        },
     );
 
     // 2. Cold-open SQLite WAL handle + first lookup + serving_gate evaluation (separate path!).
-    let m_cold_open = measure_case(
-        MetadataLookupCase::ColdOpenWal,
-        &backend,
-        0,
-        5,
-        Box::new(|_| {
-            let engine = RusqliteEngine::open(&cas_root.join("meta.sqlite")).expect("cold open");
-            let mut store = SqlMetadataStore::open(engine).expect("open store");
-            let key_str = digest_key(&key_hit);
-            matches!(
-                serving_gate(&mut store, &key_str, now, 0),
-                Ok(ServeDecision::Servable)
-            ) && store
-                .published_manifest_key(&key_hit)
-                .is_ok_and(|m| m.is_some())
-        }),
-    );
+    let m_cold_open = measure_case(MetadataLookupCase::ColdOpenWal, &backend, 0, 5, |_| {
+        let engine = RusqliteEngine::open(&cas_root.join("meta.sqlite")).expect("cold open");
+        let mut store = SqlMetadataStore::open(engine).expect("open store");
+        let key_str = digest_key(&key_hit);
+        matches!(
+            serving_gate(&mut store, &key_str, now, 0),
+            Ok(ServeDecision::Servable)
+        ) && store
+            .published_manifest_key(&key_hit)
+            .is_ok_and(|m| m.is_some())
+    });
 
     // 3. Steady on-disk WAL lookup -> Hit (`Servable`).
     let m_steady_hit = measure_case(
@@ -2221,7 +2216,7 @@ fn bd_4pidu_43_live_coordinator_wal_lookup_qualification_and_negative_controls()
         &backend,
         WARMUP_ITERS,
         MEASURED_ITERS,
-        Box::new(|idx| {
+        |idx| {
             let k = &keys[idx % INITIAL_COMMITS];
             // Skip keys[1] (quarantined) by mapping it to keys[0].
             let probe = if idx % INITIAL_COMMITS == 1 {
@@ -2233,7 +2228,7 @@ fn bd_4pidu_43_live_coordinator_wal_lookup_qualification_and_negative_controls()
                 coord.evaluate_metadata_lookup(probe, now, 0),
                 Ok(MetadataLookupDecision::Servable { .. })
             )
-        }),
+        },
     );
 
     // 4. Steady on-disk WAL lookup -> Absent (`NoRecord`).
@@ -2242,12 +2237,12 @@ fn bd_4pidu_43_live_coordinator_wal_lookup_qualification_and_negative_controls()
         &backend,
         WARMUP_ITERS,
         MEASURED_ITERS,
-        Box::new(|_| {
+        |_| {
             matches!(
                 coord.evaluate_metadata_lookup(&key_absent, now, 0),
                 Ok(MetadataLookupDecision::NotServable(ServeDecision::NoRecord))
             )
-        }),
+        },
     );
 
     // 5. Steady on-disk WAL lookup -> Quarantined refusal.
@@ -2256,14 +2251,14 @@ fn bd_4pidu_43_live_coordinator_wal_lookup_qualification_and_negative_controls()
         &backend,
         WARMUP_ITERS,
         MEASURED_ITERS,
-        Box::new(|_| {
+        |_| {
             matches!(
                 coord.evaluate_metadata_lookup(&key_quarantined, now, 0),
                 Ok(MetadataLookupDecision::NotServable(
                     ServeDecision::NotServable { .. } | ServeDecision::Blocked { .. }
                 ))
             )
-        }),
+        },
     );
 
     // 6. Steady on-disk WAL lookup -> Invalidated (clock epoch discontinuity -> ExpiredClockEpoch).
@@ -2272,14 +2267,14 @@ fn bd_4pidu_43_live_coordinator_wal_lookup_qualification_and_negative_controls()
         &backend,
         WARMUP_ITERS,
         MEASURED_ITERS,
-        Box::new(|_| {
+        |_| {
             matches!(
                 coord.evaluate_metadata_lookup(&key_invalidated, now, 1),
                 Ok(MetadataLookupDecision::NotServable(
                     ServeDecision::ExpiredClockEpoch
                 ))
             )
-        }),
+        },
     );
 
     // 7. Concurrent writer overlap on the SAME live on-disk WAL database!
@@ -2356,7 +2351,7 @@ fn bd_4pidu_43_live_coordinator_wal_lookup_qualification_and_negative_controls()
         &backend,
         0,
         MEASURED_ITERS,
-        Box::new(|idx| {
+        |idx| {
             let probe = if idx % INITIAL_COMMITS == 1 {
                 &key_hit
             } else {
@@ -2366,7 +2361,7 @@ fn bd_4pidu_43_live_coordinator_wal_lookup_qualification_and_negative_controls()
                 coord.evaluate_metadata_lookup(probe, now, 0),
                 Ok(MetadataLookupDecision::Servable { .. })
             )
-        }),
+        },
     );
     m_writer_overlap.warmup_count = WARMUP_ITERS as u64;
     writer_handle.join().expect("concurrent WAL writer thread");
@@ -2414,13 +2409,13 @@ fn bd_4pidu_43_live_coordinator_wal_lookup_qualification_and_negative_controls()
         &backend_restarted,
         WARMUP_ITERS,
         MEASURED_ITERS,
-        Box::new(|idx| {
+        |idx| {
             let probe = &writer_keys[idx % WRITER_OVERLAP_COMMITS];
             matches!(
                 coord_restarted.evaluate_metadata_lookup(probe, now, 0),
                 Ok(MetadataLookupDecision::Servable { .. })
             )
-        }),
+        },
     );
 
     let report = WalLookupQualificationReport {
@@ -2457,18 +2452,19 @@ fn bd_4pidu_43_live_coordinator_wal_lookup_qualification_and_negative_controls()
     for i in 0..4 {
         b013_session.rows.push(DivergenceRecord {
             command: format!("cargo check crate-{i}"),
-            cwd: "/workspace".to_owned(),
+            baseline_path: "stock".to_owned(),
+            candidate_path: "rabs-wal".to_owned(),
             baseline_availability: Availability::Executed,
             candidate_availability: Availability::CacheHit,
+            outcome_diverged: false,
+            stdout_diverged: false,
+            stderr_diverged: false,
             baseline_duration_ms: 1_000,
             candidate_duration_ms: 200,
-            diverged_dimensions: Vec::new(),
-            detail: String::new(),
         });
     }
     let b013_candidate = CorpusCandidateMetrics {
         benchmark: BenchmarkReport::from_session_with_telemetry(
-            "wal-qual-b013",
             &b013_session,
             BenchmarkTelemetry::default(),
         ),
@@ -2528,13 +2524,13 @@ fn bd_4pidu_43_live_coordinator_wal_lookup_qualification_and_negative_controls()
         &backend_restarted,
         0,
         10,
-        Box::new(|_| {
+        |_| {
             std::thread::sleep(Duration::from_millis(3));
             matches!(
                 coord_restarted.evaluate_metadata_lookup(&key_hit, now, 0),
                 Ok(MetadataLookupDecision::Servable { .. })
             )
-        }),
+        },
     );
     let mut delayed_report = report.clone();
     delayed_report.cases[2] = delayed_case;
