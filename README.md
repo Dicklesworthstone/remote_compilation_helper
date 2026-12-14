@@ -735,6 +735,45 @@ kept until native process/handle ownership checks are available; `--apply`
 reports an explicit refusal. See [Windows cache inventory](docs/runbooks/worker-recovery.md#inspecting-windows-build-and-cargo-caches)
 for additional roots and incomplete-scan behavior.
 
+#### Reading a partial Windows inventory
+
+Suppose a worker stores builds under `C:/rch` and has a second cache on
+`D:/extra`. Each root gets its own read-only scan. The first scan also
+measures the worker's temporary Cargo caches. If the second scan fails,
+`rch gc` and `rch cache status` keep the first scan's measurements and
+discard any rows the interrupted scan printed. A directory can grow while
+the helper is walking it, so even a complete measurement describes one
+observation of the tree.
+
+Look at the per-worker fields together. `scanned_roots` records what the
+helper examined, including any skipped roots. `failed_root` identifies
+where enumeration stopped. `partial` on the fleet report warns that some
+results are missing. A worker can have `ok: false` and still report useful
+directories. When no scan completed, an empty list tells you nothing
+about free space.
+
+This Bash example keeps the command's exit status and prints the evidence
+needed to decide whether to retry the scan or check the worker installation.
+
+```bash
+set -o pipefail
+rch --json gc --dry-run --workers wsurf --root 'D:/extra' |
+  jq -e '.data.workers[] |
+    {id, ok, timed_out, failed_root, inventory_upgrade_required,
+     scanned_roots, measured: [.dirs[]? | {path, kb, verdict}]}'
+```
+
+If `inventory_upgrade_required` is true, the dispatcher reached the Windows
+shell but could not verify the native inventory helper. Check the binary
+used by the worker login with `rch-wkr cache-inventory probe`. The expected
+reply is `rch-wkr cache-inventory v1`. A timeout still takes precedence in
+the fleet error, so check the individual worker reports even when the
+command returns `RCH-E104`. If every selected worker is Windows and
+enumeration succeeds, `--apply` reports `RCH-E215`. The measurements remain
+available, and every directory stays in place.
+
+#### Capability refreshes
+
 Capability refreshes skip duplicate requests for a worker while its probe is
 running. Workers reuse verified Rustup inventory across requests and invalidate
 entries when installed toolchains or component metadata change. Inventory runs

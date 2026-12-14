@@ -1724,6 +1724,148 @@ fn dispatcher_local_build_warning_reaches_status_doctor_and_watch_without_daemon
 // Fleet GC Failure-Path Tests
 // =============================================================================
 
+/// Controlled SSH replies exercise the real CLI and both inventory reports.
+/// A helper can write rows before failing. Only a completed root is usable.
+#[cfg(target_os = "linux")]
+#[test]
+fn windows_inventory_keeps_complete_roots_and_identifies_helper_refusals() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let ssh = home.join("ssh");
+    std::fs::write(
+        &ssh,
+        r#"#!/bin/sh
+request=$(cat)
+case "$request" in
+    *"cache-inventory scan"*) ;;
+    *) echo "unexpected command" >&2; exit 97 ;;
+esac
+case "$request" in
+    *C:/rch*)
+        if [ "$SCENARIO" != old ]; then
+            echo 'RCH_GC_ROOT resolved C:/rch'
+            echo 'RCH_GC_GATES handles=0 handles_source=unsupported procs=0'
+            echo 'RCH_TARGET_ENTRY 1 2048 unknown unknown C:/rch/p/.rch-target-w-job-1'
+            exit 0
+        fi ;;
+    *D:/extra*)
+        if [ "$SCENARIO" = complete ]; then
+            echo 'RCH_GC_ROOT resolved D:/extra'
+            echo 'RCH_TARGET_ENTRY 1 8192 free free D:/extra/.rch-target-w-pool-2'
+            exit 0
+        fi ;;
+    *) exit 98 ;;
+esac
+echo 'RCH_TARGET_ENTRY 1 8192 free free D:/extra/.rch-target-w-job-2'
+echo 'SSH banner' >&2
+echo 'RCH_WINDOWS_INVENTORY_UPGRADE_REQUIRED: worker probe failed' >&2
+exit 126
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(
+        home.join("workers.toml"),
+        r#"[[workers]]
+id = "win"
+host = "fixture.invalid"
+user = "fixture"
+identity_file = "missing"
+os = "windows"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("config.toml"),
+        "[remediation.pooled_target]\ngc_extra_roots = [\"D:/extra\"]\n",
+    )
+    .unwrap();
+    let path = std::env::join_paths([
+        home,
+        std::path::Path::new("/usr/bin"),
+        std::path::Path::new("/bin"),
+    ])
+    .unwrap();
+    for args in [["gc", "--dry-run"], ["gc", "--apply"], ["cache", "status"]] {
+        for scenario in ["old", "late", "complete"] {
+            let output = Command::new(env!("CARGO_BIN_EXE_rch"))
+                .current_dir(home)
+                .env_clear()
+                .env("HOME", home)
+                .env("RCH_CONFIG_DIR", home)
+                .env("PATH", &path)
+                .env("SCENARIO", scenario)
+                .args(["--no-self-healing", "--json"])
+                .args(args)
+                .args(["--workers", "win", "--worker-timeout", "5"])
+                .output()
+                .unwrap();
+            let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            let worker = &response["data"]["workers"][0];
+            if scenario == "complete" {
+                let apply = args[1] == "--apply";
+                assert_eq!(output.status.success(), !apply, "{response}");
+                assert_eq!(response["success"], !apply);
+                assert_eq!(worker["scanned_roots"].as_array().unwrap().len(), 2);
+                assert_eq!(worker["inventory_upgrade_required"], false);
+                if apply {
+                    assert_eq!(response["error"]["code"], "RCH-E215");
+                }
+                if args[0] == "gc" {
+                    let dirs = worker["dirs"].as_array().unwrap();
+                    assert_eq!(dirs.len(), 2);
+                    assert!(dirs.iter().all(|dir| dir["verdict"] == "keep"));
+                    assert_eq!(worker["would_remove"], 0);
+                    assert_eq!(worker["removed"], 0);
+                } else {
+                    assert_eq!(worker["total_kb"], 10240);
+                    assert_eq!(worker["reapable_kb"], 0);
+                }
+                continue;
+            }
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            assert_eq!(response["success"], false, "{response}");
+            assert_eq!(response["error"]["code"], "RCH-E203", "{response}");
+            assert!(
+                response["error"]["remediation"]
+                    .to_string()
+                    .contains("cache-inventory probe")
+            );
+            assert_eq!(response["data"]["partial"], true);
+            assert_eq!(worker["inventory_upgrade_required"], true);
+            assert_eq!(worker["ok"], false);
+            assert_eq!(worker["timed_out"], false);
+            assert_eq!(worker["inventory_only"], true);
+            assert!(!worker.to_string().contains(".rch-target-w-job-2"));
+            if scenario == "old" {
+                assert_eq!(worker["failed_root"], "C:/rch");
+                assert_eq!(worker["scanned_roots"], serde_json::json!([]));
+                continue;
+            }
+            assert_eq!(worker["partial"], true);
+            assert_eq!(worker["failed_root"], "D:/extra");
+            assert_eq!(worker["scanned_roots"].as_array().unwrap().len(), 1);
+            let rows = if args[0] == "gc" {
+                assert_eq!(worker["phase"], "enumerate");
+                assert_eq!(worker["would_remove"], 0);
+                assert_eq!(worker["removed"], 0);
+                assert_eq!(worker["apply_outcome_unknown"], false);
+                assert_eq!(worker["dirs"][0]["verdict"], "keep");
+                &worker["dirs"]
+            } else {
+                assert_eq!(worker["total_kb"], 2048);
+                assert_eq!(worker["reapable_kb"], 0);
+                &worker["entries"]
+            };
+            assert_eq!(rows.as_array().unwrap().len(), 1);
+            assert_eq!(rows[0]["kb"], 2048);
+            assert_eq!(rows[0]["path"], "C:/rch/p/.rch-target-w-job-1");
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn gc_timeout_streams_progress_reaps_ssh_and_emits_one_machine_response() {

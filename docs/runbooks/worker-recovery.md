@@ -407,15 +407,28 @@ Additional Windows roots can be configured through `gc_extra_roots` or passed
 to GC with, for example, `--root 'D:/build cache'`. The report lists rejected
 roots and missing build roots; a missing `C:/rch` does not hide Cargo caches
 in the worker's temporary directory. Directory sizes use apparent bytes,
-rounded up to KiB. An incomplete directory or metadata scan fails the worker
-report instead of reporting a complete inventory with missing entries.
+rounded down to whole KiB per tree. A nonempty tree can therefore report
+zero KiB. An incomplete directory or metadata scan fails the worker report.
+Both commands preserve completed roots and drop output from the failed
+scan. Inspect `failed_root` and the `skipped` reason on each scanned root
+before interpreting totals.
+
+When `inventory_upgrade_required` is true, run `rch-wkr cache-inventory probe`
+under the same Windows account used by SSH. Check `RCH_WKR_BIN` if set and
+the worker login's `.local/bin` installation. The probe must return exactly
+`rch-wkr cache-inventory v1` on one line. A missing helper, a failed probe
+or an incompatible reply carries `RCH_WINDOWS_INVENTORY_UPGRADE_REQUIRED`.
+For a single affected worker, the CLI reports `RCH-E203`. Install a compatible
+Windows helper and repeat the preview. In a mixed fleet, any timeout takes
+precedence (`RCH-E104`), and the affected worker still has its own diagnostic.
 
 Windows inventory is read-only: native process/handle ownership cannot yet be
 established by the Git POSIX shell. Every directory class is kept, including
 old per-job trees, and neither age nor a byte cap authorizes deletion.
 `rch gc --apply` reports that Windows collection is unavailable and retains
 the inventory; it does not invoke POSIX claim cleanup or retained-source scans.
-A Windows-only `--apply` invocation exits unsuccessfully. Use the inventory
+A Windows-only `--apply` invocation exits unsuccessfully. When enumeration
+finishes, `RCH-E215` explains the read-only restriction. Use the inventory
 to diagnose space usage, and establish native ownership before any manual
 cleanup. Local shell regression tests do not constitute native Windows
 qualification.

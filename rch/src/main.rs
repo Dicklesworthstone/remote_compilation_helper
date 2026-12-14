@@ -5170,6 +5170,67 @@ fn gc_failed(reports: &[serde_json::Value]) -> bool {
     reports.iter().any(|r| r["timed_out"] == true) || !reports.iter().any(|r| r["ok"] == true)
 }
 
+/// Match the Windows scan prologue's own refusal, even when SSH printed a
+/// banner first. A shell exit or an SSH diagnostic alone is insufficient.
+fn gc_inventory_upgrade_required(windows: bool, result: &rch_common::CommandResult) -> bool {
+    windows
+        && matches!(result.exit_code, 126 | 127)
+        && result
+            .stderr
+            .lines()
+            .any(|line| line.starts_with("RCH_WINDOWS_INVENTORY_UPGRADE_REQUIRED:"))
+}
+
+fn gc_api_error(command: &str, reports: &[serde_json::Value]) -> ApiError {
+    let timed_out: Vec<_> = reports
+        .iter()
+        .filter(|report| report["timed_out"] == true)
+        .filter_map(|report| report["id"].as_str())
+        .collect();
+    if !timed_out.is_empty() {
+        return ApiError::from_code(ErrorCode::SshTimeout).with_details(format!(
+            "{command} timed out on worker(s): {}",
+            timed_out.join(", ")
+        ));
+    }
+
+    let upgrades: Vec<_> = reports
+        .iter()
+        .filter(|report| report["inventory_upgrade_required"] == true)
+        .filter_map(|report| report["id"].as_str())
+        .collect();
+    if !upgrades.is_empty() {
+        let mut error = ApiError::from_code(ErrorCode::WorkerSelfTestFailed);
+        error.message = "Windows cache inventory requires a compatible rch-wkr".into();
+        error.details = Some(format!(
+            "The cache-inventory v1 probe failed on {}. See each worker report for its own scan result.",
+            upgrades.join(", ")
+        ));
+        error.remediation = vec![
+            "Install a Windows rch-wkr with cache-inventory v1 for the worker login.".into(),
+            "Run rch-wkr cache-inventory probe as that login, then repeat the inventory.".into(),
+        ];
+        return error;
+    }
+    if !reports.is_empty()
+        && reports
+            .iter()
+            .all(|r| r["inventory_only"] == true && r["phase"] == "collect")
+    {
+        let mut error = ApiError::from_code(ErrorCode::WorkerReclaimFailed);
+        error.message = "Windows cache inventory is read-only".into();
+        error.details = Some(
+            "Collection requires native process, handle and ownership checks. All directories were kept."
+                .into(),
+        );
+        error.remediation =
+            vec!["Use rch gc --dry-run to inspect the measured directories.".into()];
+        return error;
+    }
+    ApiError::from_code(ErrorCode::SshConnectionFailed)
+        .with_details(format!("{command} failed on every selected worker"))
+}
+
 fn gc_deadline(seconds: u64) -> Result<tokio::time::Instant> {
     tokio::time::Instant::now()
         .checked_add(std::time::Duration::from_secs(seconds))
@@ -5665,7 +5726,10 @@ async fn handle_gc(
         }
         // ── enumerate every root (read-only) ───────────────────────────────
         let mut stdout = String::new();
-        let mut failure: Option<serde_json::Value> = None;
+        let mut failed_root = None;
+        let mut scan_error = None;
+        let mut inventory_upgrade_required = false;
+        let mut timed_out = false;
         let mut scanned_roots: Vec<serde_json::Value> = Vec::new();
         let mut gates_available = reap::GateAvailability {
             handles: true,
@@ -5721,35 +5785,36 @@ async fn handle_gc(
                     stdout.push_str(&result.stdout);
                 }
                 Ok(result) => {
-                    failure = Some(serde_json::json!({
-                        "id": worker.id.as_str(),
-                        "ok": false,
-                        "timed_out": false,
-                        "phase": "enumerate",
-                        "apply_outcome_unknown": false,
-                        "unknown_batch_paths": [],
-                        "error": format!(
-                            "enumeration of {base} exited {}: {}",
-                            result.exit_code,
-                            result.stderr.trim()
-                        ),
-                    }));
+                    inventory_upgrade_required = gc_inventory_upgrade_required(windows, &result);
+                    scan_error = Some(format!(
+                        "enumeration of {base} exited {}: {}",
+                        result.exit_code,
+                        result.stderr.trim()
+                    ));
+                    failed_root = Some(base);
                     break;
                 }
                 Err(e) => {
-                    failure = Some(serde_json::json!({
-                        "id": worker.id.as_str(), "ok": false,
-                        "error": format!("{} enumeration of {base} (worker deadline {worker_timeout}s): {e}", worker.id),
-                        "timed_out": e.timed_out, "phase": "enumerate",
-                        "apply_outcome_unknown": false, "unknown_batch_paths": [],
-                    }));
+                    timed_out = e.timed_out;
+                    scan_error = Some(format!(
+                        "{} enumeration of {base} (worker deadline {worker_timeout}s): {e}", worker.id
+                    ));
+                    failed_root = Some(base);
                     break;
                 }
             }
         }
-        if let Some(mut error) = failure {
-            error["root_discovery"] = root_discovery;
-            return error;
+        // POSIX enumeration is one indivisible snapshot. Windows issues an
+        // independent read-only command per root. Only successful commands
+        // contributed to stdout, so keep their rows if a later scan fails.
+        if scan_error.is_some() && (!windows || scanned_roots.is_empty()) {
+            return serde_json::json!({
+                "id": worker.id.as_str(), "ok": false, "phase": "enumerate",
+                "failed_root": failed_root, "error": scan_error, "timed_out": timed_out,
+                "inventory_only": windows, "inventory_upgrade_required": inventory_upgrade_required,
+                "root_discovery": root_discovery, "scanned_roots": [],
+                "apply_outcome_unknown": false, "unknown_batch_paths": [],
+            });
         }
         if gate_runs == 0 {
             gates_available = reap::GateAvailability::default();
@@ -5849,7 +5914,6 @@ async fn handle_gc(
         let mut apply_error = (apply && windows).then(|| {
             "Windows collection is unavailable without native process/handle and durable ownership checks; inventory was read only".to_string()
         });
-        let mut timed_out = false;
         let mut unknown_batch_paths: Vec<String> = Vec::new();
         // One target that cannot be embedded in a remote command (a space in an
         // ancestor dir, say) used to fail the whole batch, so the worker
@@ -5865,7 +5929,7 @@ async fn handle_gc(
                 None => embeddable.push(target.clone()),
             }
         }
-        if apply && !embeddable.is_empty() {
+        if apply && !windows && !embeddable.is_empty() {
             for (batch_index, batch) in embeddable.chunks(GC_COLLECT_BATCH).enumerate() {
                 let command = match reap::collect_paths_command(batch) {
                     Ok(command) => {
@@ -6098,19 +6162,28 @@ async fn handle_gc(
             })
             .collect();
 
+        let phase = if scan_error.is_some() {
+            "enumerate"
+        } else if apply_error.is_some() {
+            "collect"
+        } else {
+            "complete"
+        };
         serde_json::json!({
             "id": worker.id.as_str(),
             "inventory_only": windows,
-            "partial": root_discovery["status"] == "error" || retained_sources["status"] == "error",
+            "inventory_upgrade_required": inventory_upgrade_required,
+            "failed_root": failed_root,
+            "partial": scan_error.is_some() || root_discovery["status"] == "error" || retained_sources["status"] == "error",
             "root_discovery": root_discovery,
             "scan_bases": bases,
             "rejected_roots": roots.rejected.iter().map(|root| serde_json::json!({
                 "path": root.path, "source": root.source.as_str(), "reason": root.reason,
             })).collect::<Vec<_>>(),
-            "ok": apply_error.is_none(),
-            "error": apply_error,
+            "ok": scan_error.is_none() && apply_error.is_none(),
+            "error": scan_error.or(apply_error),
             "timed_out": timed_out,
-            "phase": if apply_error.is_some() { "collect" } else { "complete" },
+            "phase": phase,
             "apply_outcome_unknown": !unknown_batch_paths.is_empty(),
             "unknown_batch_paths": unknown_batch_paths,
             "gates": {
@@ -6137,20 +6210,7 @@ async fn handle_gc(
     })
     .await;
     let failed = gc_failed(&worker_reports);
-    let timed_out_workers: Vec<&str> = worker_reports
-        .iter()
-        .filter(|report| report["timed_out"] == true)
-        .filter_map(|report| report["id"].as_str())
-        .collect();
-    let api_error = if timed_out_workers.is_empty() {
-        ApiError::from_code(ErrorCode::SshConnectionFailed)
-            .with_details("gc failed on every selected worker")
-    } else {
-        ApiError::from_code(ErrorCode::SshTimeout).with_details(format!(
-            "gc timed out on worker(s): {}",
-            timed_out_workers.join(", ")
-        ))
-    };
+    let api_error = gc_api_error("gc", &worker_reports);
 
     let data = serde_json::json!({
         "dry_run": !apply,
@@ -6246,6 +6306,9 @@ async fn handle_gc(
                 }
                 if report["inventory_only"] != true || !report["dirs"].is_array() {
                     continue;
+                }
+                if let Some(root) = report["failed_root"].as_str() {
+                    println!("    Showing completed roots only. Inventory failed at {root}.");
                 }
             }
             let handles_ok = report["gates"]["open_descriptors"].as_bool() == Some(true);
@@ -6442,6 +6505,7 @@ struct CacheStatusScan {
     completed_roots: Vec<(String, String)>,
     failed_root: Option<String>,
     failure: Option<GcCommandError>,
+    inventory_upgrade_required: bool,
 }
 
 /// Batch POSIX discovery; retain sequential read-only scans on Windows. The
@@ -6490,15 +6554,18 @@ where
                 scan.completed_roots.push((base.clone(), result.stdout));
                 continue;
             }
-            Ok(result) => GcCommandError {
-                message: format!(
-                    "enumeration of {base} exited {}: {}",
-                    result.exit_code,
-                    result.stderr.trim()
-                ),
-                timed_out: false,
-                command_started: true,
-            },
+            Ok(result) => {
+                scan.inventory_upgrade_required = gc_inventory_upgrade_required(windows, &result);
+                GcCommandError {
+                    message: format!(
+                        "enumeration of {base} exited {}: {}",
+                        result.exit_code,
+                        result.stderr.trim()
+                    ),
+                    timed_out: false,
+                    command_started: true,
+                }
+            }
             Err(error) => error,
         };
         scan.failed_root = Some(base.clone());
@@ -6603,6 +6670,7 @@ fn cache_status_worker_report(
         "scan_bases": roots.scan_bases(),
         "scanned_roots": scanned_roots,
         "failed_root": scan.failed_root,
+        "inventory_upgrade_required": scan.inventory_upgrade_required,
         "error": scan.failure.as_ref().map(ToString::to_string),
         "timed_out": scan.failure.as_ref().is_some_and(|error| error.timed_out),
         "command_started": scan.failure.as_ref().map(|error| error.command_started),
@@ -6692,20 +6760,7 @@ async fn handle_cache_status(
     })
     .await;
     let failed = gc_failed(&worker_reports);
-    let timed_out_workers: Vec<_> = worker_reports
-        .iter()
-        .filter(|report| report["timed_out"] == true)
-        .filter_map(|report| report["id"].as_str())
-        .collect();
-    let api_error = if timed_out_workers.is_empty() {
-        ApiError::from_code(ErrorCode::SshConnectionFailed)
-            .with_details("cache status failed on every selected worker")
-    } else {
-        ApiError::from_code(ErrorCode::SshTimeout).with_details(format!(
-            "cache status timed out on worker(s): {}",
-            timed_out_workers.join(", ")
-        ))
-    };
+    let api_error = gc_api_error("cache status", &worker_reports);
 
     let data = serde_json::json!({
         "remote_base": bases.first().cloned().unwrap_or_default(),
@@ -8537,6 +8592,7 @@ mod tests {
                 ),
             ],
             failed_root: Some("E:/rch-cache".into()),
+            inventory_upgrade_required: false,
             failure: Some(GcCommandError {
                 message: "worker deadline expired".into(),
                 timed_out: true,
@@ -8611,6 +8667,34 @@ mod tests {
         );
         assert!(gc_deadline(u64::MAX).is_err());
         assert!(gc_deadline(2).is_ok());
+    }
+
+    #[test]
+    fn gc_inventory_refusals_need_the_windows_probe_and_never_hide_a_timeout() {
+        let mut result = rch_common::CommandResult {
+            exit_code: 127,
+            stdout: String::new(),
+            stderr:
+                "RCH_WINDOWS_INVENTORY_UPGRADE_REQUIRED: install rch-wkr with cache-inventory v1\n"
+                    .into(),
+            duration_ms: 1,
+        };
+        assert!(gc_inventory_upgrade_required(true, &result));
+        assert!(!gc_inventory_upgrade_required(false, &result));
+        result.exit_code = 255;
+        assert!(!gc_inventory_upgrade_required(true, &result));
+        result.exit_code = 126;
+        result.stderr = "permission denied".into();
+        assert!(!gc_inventory_upgrade_required(true, &result));
+        result.stderr = "not a marker: RCH_WINDOWS_INVENTORY_UPGRADE_REQUIRED: old".into();
+        assert!(!gc_inventory_upgrade_required(true, &result));
+
+        let old = serde_json::json!({"id":"win","ok":false,"inventory_upgrade_required":true});
+        let slow = serde_json::json!({"id":"slow","ok":false,"timed_out":true});
+        let unreachable = serde_json::json!({"id":"offline","ok":false});
+        assert_eq!(gc_api_error("gc", &[unreachable]).code, "RCH-E100");
+        assert_eq!(gc_api_error("gc", &[]).code, "RCH-E100");
+        assert_eq!(gc_api_error("gc", &[old, slow]).code, "RCH-E104");
     }
 
     #[test]
