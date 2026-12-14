@@ -1893,7 +1893,7 @@ mod tests {
             assert_eq!(outcome.retryable, None, "one member lacks retry evidence");
         }
         assert_eq!(
-            RequestedWorkerOutcome::for_requested_set(&[small.clone()], None),
+            RequestedWorkerOutcome::for_requested_set(std::slice::from_ref(&small), None),
             small
         );
         for outcomes in [vec![], vec![RequestedWorkerOutcome::requested()]] {
