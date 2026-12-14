@@ -29,6 +29,23 @@ command, actor, index, cluster, authority term and schema. An offline
 `gc run` retires eligible metadata locations. Physical reclamation uses the
 separate daemon settings below.
 
+## Reconcile a departed worker
+
+After draining the owner, run `rch rabs worker reconcile WORKER --cas-root "$cas"`.
+The command captures a complete, bounded inventory before ending worker sessions
+or repairing location and tombstone metadata. An unreadable directory, symlink,
+invalid locator, foreign location or exhausted inventory budget refuses the
+operation and leaves those records unchanged. Fix the obstruction and retry;
+an incomplete walk cannot establish that a copy is missing.
+
+Confirmed missing copies can be reconciled after reopening the store. Copies
+under quarantine retain their identity and evidence for the recovery flow below.
+Raw files, pack members and historical relative paths resolve to their physical
+files without rewriting stored locators. Orphan reports contain unregistered
+payload files under `blobs/`, excluding SQLite files, locks and operator records.
+The command does not remove payload files. Successful metadata repairs, worker
+incarnation release and the offline maintenance receipt commit together.
+
 ## Recover a checksum failure
 
 Use `rch rabs quarantine list --cas-root "$cas"` to identify the exact

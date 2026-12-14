@@ -779,15 +779,7 @@ pub async fn run_worker_reconcile(
 ) -> anyhow::Result<()> {
     let root = resolve_cas_root(cas_root.as_deref())?;
     let report = maintain(&root, "worker reconcile", |store| {
-        let now_seq = operations_watermark(store)?;
-        let fs = CasFilesystem { root: root.clone() };
-        Ok(rabs_cas::worker_reconcile::reconcile_worker(
-            store,
-            &fs,
-            &worker,
-            now_seq,
-            DEFAULT_MIN_SEQ_LAG,
-        )?)
+        worker_reconcile_receipt(store, &root, &worker)
     })?;
     if ctx.is_json() || ctx.is_toon() {
         ctx.json(&ApiResponse::ok(
@@ -932,45 +924,26 @@ fn operations_watermark<E: rabs_cas::metadata_store::SqlEngine>(
     Ok(store.operation_update_high_water()?)
 }
 
-/// The real CAS directory, viewed through [`FilesystemReality`].
-struct CasFilesystem {
-    root: PathBuf,
-}
-
-impl rabs_cas::startup_reconciliation::FilesystemReality for CasFilesystem {
-    fn exists(&self, store_path: &str) -> bool {
-        self.root.join(store_path).exists()
-    }
-
-    fn all_paths(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        self.walk(&self.root, &mut out, 0);
-        out
-    }
-}
-
-impl CasFilesystem {
-    fn walk(&self, dir: &Path, out: &mut Vec<String>, depth: u8) {
-        const MAX_DEPTH: u8 = 8;
-        const MAX_ENTRIES: usize = 50_000;
-        if depth > MAX_DEPTH || out.len() >= MAX_ENTRIES {
-            return;
-        }
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                self.walk(&path, out, depth + 1);
-            } else if let Ok(rel) = path.strip_prefix(&self.root) {
-                out.push(rel.to_string_lossy().into_owned());
-            }
-            if out.len() >= MAX_ENTRIES {
-                return;
-            }
-        }
-    }
+/// Capture a complete physical inventory before ending any worker session or
+/// removing location/tombstone metadata. The caller holds `maintain` ownership
+/// throughout capture, reconciliation and the durable maintenance receipt.
+fn worker_reconcile_receipt(
+    store: &mut SqlMetadataStore<RusqliteEngine>,
+    root: &Path,
+    worker: &str,
+) -> anyhow::Result<rabs_cas::worker_reconcile::WorkerReconcileReport> {
+    let root = std::fs::canonicalize(root)?;
+    let rows = store.reconciliation_scan()?;
+    let filesystem = rabs_cas::filesystem_inventory::OsFilesystem::for_cas_root(&root, &rows)
+        .map_err(anyhow::Error::msg)?;
+    let now_seq = operations_watermark(store)?;
+    Ok(rabs_cas::worker_reconcile::reconcile_worker(
+        store,
+        &filesystem,
+        worker,
+        now_seq,
+        DEFAULT_MIN_SEQ_LAG,
+    )?)
 }
 
 #[derive(Debug, Serialize)]
@@ -3583,6 +3556,171 @@ mod tests {
             .map(|r| (r.exists_on_disk, r.verified_raw))
             .collect();
         assert_eq!(observed, [(false, false), (true, true), (true, false)]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r006_worker_reconcile_defers_incomplete_inventory_then_recovers_exact_state() {
+        use rabs_cas::metadata_store::{AuthorityRow, QuarantineScope};
+        use rabs_cas::publication::authority_digest;
+        use rabs_protocol::authority::{ClusterId, CoordinatorAuthority, CoordinatorIncarnationId};
+        use rabs_protocol::generation::{WorkerBootGeneration, WorkerIncarnationId};
+        use rabs_protocol::wire_time::PeerId;
+        use rabs_protocol::worker_fence::{WorkerAdmission, WorkerSessionOffer};
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let directory = TempDir::new().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::create_dir(root.join("blobs")).unwrap();
+        let raw = root.join("blobs/healthy");
+        let orphan = root.join("blobs/unregistered");
+        std::fs::write(&raw, b"healthy copy").unwrap();
+        std::fs::write(&orphan, b"unregistered bytes are retained").unwrap();
+        let mut writer = test_index(&root);
+        let cluster = std::env::var("RABS_CLUSTER_ID").unwrap_or_else(|_| "local".into());
+        let authority = CoordinatorAuthority {
+            cluster_id: ClusterId(cluster.clone()),
+            credential_generation: 1,
+            term: 1,
+            incarnation_id: CoordinatorIncarnationId(72),
+        };
+        let authority_key = authority_digest(&authority);
+        writer
+            .acquire_authority(&AuthorityRow {
+                digest: authority_key.clone(),
+                cluster_id: cluster,
+                incarnation: 72,
+                term: 1,
+                acquired_seq: 1,
+            })
+            .unwrap();
+        let worker = PeerId("reconcile-worker".into());
+        assert_eq!(
+            writer
+                .admit_worker_session(
+                    &authority_key,
+                    &WorkerSessionOffer {
+                        worker_peer_id: worker.clone(),
+                        boot_generation: WorkerBootGeneration(1),
+                        incarnation: WorkerIncarnationId(9),
+                        reenrollment_proof: None,
+                    },
+                    10,
+                )
+                .unwrap(),
+            WorkerAdmission::AdmitNewGeneration
+        );
+        writer
+            .create_operation(&authority_key, 14, "build", "completed", 100)
+            .unwrap();
+        writer
+            .record_object_location(&digest(71), 12, "blobs/healthy", Some(1), "raw-v1", true)
+            .unwrap();
+        writer
+            .record_object_location(&digest(72), 12, "blobs/missing", Some(1), "raw-v1", true)
+            .unwrap();
+        writer
+            .add_gc_tombstone(&key(72), "blobs/missing", 1, 2)
+            .unwrap();
+        writer
+            .record_object_location(
+                &digest(73),
+                12,
+                "blobs/held-missing",
+                Some(1),
+                "raw-v1",
+                true,
+            )
+            .unwrap();
+        writer
+            .add_quarantine(
+                QuarantineScope::Location,
+                "blobs/held-missing",
+                "trust-review-required",
+            )
+            .unwrap();
+        let before = writer.differential_snapshot().unwrap();
+        drop(writer);
+        let obstruction = root.join("blobs/cycle");
+        symlink(root.join("blobs"), &obstruction).unwrap();
+
+        // Exercise the exact operator ownership transaction and receipt path.
+        // The old walker ignored its depth cutoff and still ended this session.
+        let refused = maintain(&root, "worker reconcile", |store| {
+            worker_reconcile_receipt(store, &root, &worker.0)
+        })
+        .unwrap_err();
+        assert!(refused.to_string().contains("symlink"), "{refused}");
+        let mut inspection = open_store(&root).unwrap();
+        assert_eq!(inspection.differential_snapshot().unwrap(), before);
+        assert_eq!(
+            inspection
+                .worker_incarnation_fence(&worker)
+                .unwrap()
+                .unwrap()
+                .active_incarnation,
+            Some(WorkerIncarnationId(9))
+        );
+        drop(inspection);
+        std::fs::rename(obstruction, root.join("retained-cycle")).unwrap();
+
+        let recovered = maintain(&root, "worker reconcile", |store| {
+            worker_reconcile_receipt(store, &root, &worker.0)
+        })
+        .unwrap();
+        assert_eq!(recovered.sessions_ended, 1);
+        assert_eq!(recovered.repaired.len(), 2);
+        assert_eq!(
+            recovered.reported_orphans,
+            vec![orphan.to_str().unwrap().to_owned()]
+        );
+        let json = serde_json::to_value(ApiResponse::ok(
+            "rabs worker reconcile",
+            &JsonReport::of(&recovered),
+        ))
+        .unwrap();
+        assert_eq!(json["data"]["sessions_ended"], 1);
+        assert_eq!(json["data"]["repaired_count"], 2);
+        assert_eq!(
+            json["data"]["reported_orphans"],
+            serde_json::json!([orphan])
+        );
+        let mut inspection = open_store(&root).unwrap();
+        let locations = inspection.reconciliation_scan().unwrap();
+        assert_eq!(locations.len(), 2);
+        assert!(
+            locations
+                .iter()
+                .any(|row| row.store_path == "blobs/healthy" && !row.quarantined)
+        );
+        assert!(
+            locations
+                .iter()
+                .any(|row| row.store_path == "blobs/held-missing" && row.quarantined)
+        );
+        assert!(inspection.due_gc_tombstones(u64::MAX).unwrap().is_empty());
+        assert_eq!(
+            inspection
+                .worker_incarnation_fence(&worker)
+                .unwrap()
+                .unwrap()
+                .active_incarnation,
+            None
+        );
+        assert_eq!(inspection.query("SELECT seq FROM decision_receipts WHERE kind = 'offline-maintenance' AND subject = 'worker reconcile'", &[]).unwrap().len(), 1);
+        assert_eq!(std::fs::read(raw).unwrap(), b"healthy copy");
+        assert_eq!(
+            std::fs::read(&orphan).unwrap(),
+            b"unregistered bytes are retained"
+        );
+        assert!(root.join("meta.sqlite").is_file());
+        assert!(
+            std::fs::symlink_metadata(root.join("retained-cycle"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
     }
 
     #[cfg(unix)]

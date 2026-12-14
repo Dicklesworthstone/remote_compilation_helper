@@ -231,6 +231,10 @@ pub fn reconcile_worker<E: SqlEngine>(
     //    mutation: without it, ending a journal while leaving its
     //    durable incarnation fence active would report a false recovery.
     let sessions = open_sessions_for_worker(store, worker)?;
+    // Offline maintenance reopens durable metadata with an empty in-memory
+    // digest-domain registry. Decode only this known authority domain; the
+    // operator must not depend on the process that originally admitted it.
+    store.intern_domain(crate::publication::AUTHORITY_DIGEST_DOMAIN);
     let active_authority = store.active_authority()?.map(|row| row.digest);
     if !sessions.is_empty() && active_authority.is_none() {
         return Err(StoreError::NotActiveAuthority);

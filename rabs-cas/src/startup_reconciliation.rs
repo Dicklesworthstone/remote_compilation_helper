@@ -189,6 +189,13 @@ pub trait FilesystemReality {
     fn exists(&self, store_path: &str) -> bool;
     /// Every path present under the store roots (orphan detection).
     fn all_paths(&self) -> Vec<String>;
+    /// Physical spelling used by this captured view. A relative historical
+    /// locator can name the same file as an absolute inventory entry without
+    /// changing its metadata key. Set-backed and already-normalized views
+    /// retain their original spelling.
+    fn normalize_path(&self, store_path: &str) -> String {
+        store_path.to_owned()
+    }
 }
 
 /// A set-backed filesystem view (tests, dry runs, remote reports).
@@ -301,6 +308,18 @@ pub struct StartupReport {
     pub serving: ServingDecision,
 }
 
+pub(crate) fn physical_location_path(
+    row: &crate::metadata_store::ReconciliationRow,
+) -> Result<&str, StoreError> {
+    if row.encoding == crate::pack::PACK_PROFILE_V1 {
+        crate::pack::parse_member_location(&row.store_path)
+            .map(|(path, _)| path)
+            .ok_or_else(|| StoreError::Corruption("malformed pack member location".into()))
+    } else {
+        Ok(&row.store_path)
+    }
+}
+
 /// Run startup reconciliation: repair location/tombstone drift against
 /// filesystem reality, report orphans, and evaluate authoritative
 /// completeness fail-closed.
@@ -321,15 +340,7 @@ pub fn reconcile_startup(
         .reconciliation_scan()?
         .into_iter()
         .map(|row| {
-            let physical = if row.encoding == crate::pack::PACK_PROFILE_V1 {
-                crate::pack::parse_member_location(&row.store_path)
-                    .map(|(path, _)| path.to_owned())
-                    .ok_or_else(|| {
-                        StoreError::Corruption("malformed pack member location".into())
-                    })?
-            } else {
-                row.store_path.clone()
-            };
+            let physical = filesystem.normalize_path(physical_location_path(&row)?);
             Ok((row, physical))
         })
         .collect::<Result<Vec<_>, StoreError>>()?;
