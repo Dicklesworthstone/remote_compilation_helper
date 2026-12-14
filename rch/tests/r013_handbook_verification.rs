@@ -305,6 +305,8 @@ fn r013_all_16_docs_native_guides_copy_parity_and_unsupported_commands_fail_clos
 
 #[test]
 fn r013_executes_incident_commands_recovery_proof_faults_and_rollback_against_packaged_rch() {
+    use std::os::unix::fs::PermissionsExt as _;
+
     let dir = TempDir::new().expect("isolated test tempdir");
     let cas_root = dir.path().join("cas");
     let state_dir = dir.path().join("rabs-state");
@@ -312,6 +314,14 @@ fn r013_executes_incident_commands_recovery_proof_faults_and_rollback_against_pa
     std::fs::create_dir_all(&cas_root).unwrap();
     std::fs::create_dir_all(&state_dir).unwrap();
     std::fs::create_dir_all(&l2_root).unwrap();
+    for private in [
+        dir.path(),
+        cas_root.as_path(),
+        state_dir.as_path(),
+        l2_root.as_path(),
+    ] {
+        std::fs::set_permissions(private, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
 
     // Seed isolated schema-27 CAS store using production rabs-cas APIs:
     // - 2 verified 12-component actions (action_a published, action_b quarantined)
