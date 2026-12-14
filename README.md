@@ -1723,6 +1723,7 @@ contracts; they do not inherit a rule's result directories.
 
 ```bash
 rch jobs                                      # list durable local job leases
+rch jobs pending                              # find wrappers still awaiting settlement
 rch jobs attach <wrapper-id> --timeout-secs 300 # observe the original job
 rch jobs cancel <wrapper-id>                   # cancel the identity-matched job
 rch jobs recover <wrapper-id> --timeout-secs 300
@@ -1768,6 +1769,37 @@ checks the 64 MiB limit before allocating the document and while reading it.
 The full `rch jobs --json` listing reports unreadable entries in `journal_errors`
 and still includes readable neighbors. A missing file by itself tells you
 nothing about whether a command finished.
+
+#### Finding jobs after losing a receipt
+
+Use `rch jobs pending` on the dispatcher where you submitted the command. It
+lists wrappers that lack an acknowledged terminal state, including submissions
+that never received a build ID. Each row has the same fields as `jobs show`.
+For example, to find the oldest heartbeats first and keep a visible warning
+when the directory could only be read in part, run this in Bash.
+
+```bash
+set -o pipefail
+rch --json jobs pending |
+  jq -e 'select(.success == true) | .data |
+    {complete, journal_errors, acknowledged_terminal_count, retained_evidence_count,
+     jobs: (.jobs | sort_by(.heartbeat_unix_ms) |
+       map({local_wrapper_id, remote_build_id, worker_id, state, phase,
+            owner_presence, heartbeat_unix_ms, terminal_acknowledged}))}'
+```
+
+The scan checks each journal and retained snapshot. It discards recovery data
+as it goes and checks process identity only for the wrappers it returns. A
+snapshot from a previous attempt counts as evidence and never creates another
+row. The command can run while the daemon is stopped. If a journal is unreadable,
+the command prints the readable rows, sets `complete` to `false` and exits 1.
+Check that flag before treating an empty array as an all-clear.
+
+`acknowledged_terminal_count` includes acknowledged failures. For example,
+a finished job with exit 102 can have missing outputs. Use the full `rch jobs`
+listing to investigate those jobs. A terminal state without
+acknowledgement stays visible in `pending`, as does a nonterminal state with
+an unexpected acknowledgement. Neither observation authorizes a fresh run.
 
 #### Reading a terminal job report
 
@@ -1817,6 +1849,14 @@ lease. If several wrappers share that ID, use the wrapper ID to select the
 owning daemon. With no matching lease, the numeric ID addresses the configured
 daemon. Older leases without recorded ownership retain the configured-daemon
 behavior; set `RCH_SOCKET_PATH` to their original daemon when recovering them.
+
+Numeric selection scans the directory once for matching ownership records.
+It skips process probes and keeps only matching identities, daemon paths and
+worker IDs. An unreadable journal or snapshot blocks numeric selection even
+when one readable entry matches. Two matching wrappers produce `RCH-E004`
+with their IDs and daemon paths. For a unique match RCH reopens the wrapper's
+journal and compares the build, wrapper, worker and daemon before contacting
+the recorded owner. Use `jobs show` first when you already know the wrapper ID.
 
 To inspect and reclaim old terminal history locally, including while the daemon
 is stopped:

@@ -2,6 +2,8 @@
 use crate::ui::context::OutputContext;
 use anyhow::{Context, Result};
 use clap::Subcommand;
+#[cfg(unix)]
+use rch_common::job_identity::journal::RetainedJournalSnapshot;
 use rch_common::job_identity::{DurableJobLease, default_job_lease_directory};
 use rch_common::process_identity::OwnerPresence;
 use serde_json::{Value, json};
@@ -10,6 +12,8 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug, Subcommand)]
 pub enum JobsAction {
+    /// List local wrappers without an acknowledged terminal state, omitting recovery data
+    Pending,
     /// Read one local journal immediately, without waiting or contacting the daemon
     Show {
         /// Local wrapper ID (rchw-…) from the original dispatcher
@@ -760,14 +764,19 @@ fn job_journal_error(path: &std::path::Path, error: String) -> Value {
     report
 }
 
+/// Visit each journal while the original directory is open. Even selectors
+/// that discard recovery evidence need to know if any of it was unreadable.
+/// A predecessor is never a current attempt or a source of daemon ownership.
 #[cfg(unix)]
-fn read_job_listing(directory: &std::path::Path) -> Result<Value> {
+fn visit_job_journals(
+    directory: &std::path::Path,
+    mut current: impl FnMut(DurableJobLease),
+    mut retained: impl FnMut(&std::path::Path, RetainedJournalSnapshot),
+) -> Result<Vec<Value>> {
     use rch_common::job_identity::journal::{read_retained_snapshot_at, retained_snapshot_kind};
     use rustix::fs::{Dir, Mode, OFlags};
     use std::os::unix::ffi::OsStrExt;
 
-    let mut jobs = Vec::new();
-    let mut retained_evidence = Vec::new();
     let mut journal_errors = Vec::new();
     let descriptor = match rustix::fs::open(
         directory,
@@ -795,21 +804,7 @@ fn read_job_listing(directory: &std::path::Path) -> Result<Value> {
             if retained_snapshot_kind(entry.file_name()).is_some() {
                 let observed = (|| read_retained_snapshot_at(entries.fd()?, entry.file_name()))();
                 match observed {
-                    Ok(snapshot) => {
-                        // A predecessor is inspection evidence, never the
-                        // wrapper's current attempt or replay authority. Its
-                        // old state/PID must not become a live job observation.
-                        let mut report = json!({
-                            "path": path.to_string_lossy(),
-                            "kind": snapshot.kind.as_str(),
-                            "digest": snapshot.digest,
-                            "lease": snapshot.lease,
-                        });
-                        if path.to_str().is_none() {
-                            report["path_bytes"] = json!(path.as_os_str().as_bytes());
-                        }
-                        retained_evidence.push(report);
-                    }
+                    Ok(snapshot) => retained(&path, snapshot),
                     Err(error) => {
                         journal_errors.push(job_journal_error(&path, format!("{error:#}")));
                     }
@@ -820,29 +815,117 @@ fn read_job_listing(directory: &std::path::Path) -> Result<Value> {
                 continue;
             }
             let observed = (|| -> Result<DurableJobLease> {
-                read_job_journal_at(entries.fd()?, entry.file_name())
+                let lease = read_job_journal_at(entries.fd()?, entry.file_name())?;
+                anyhow::ensure!(
+                    lease.has_supported_schema(),
+                    "unsupported job journal schema or missing daemon ownership"
+                );
+                // Preserve arbitrarily named operator copies in the full
+                // census, but never trust a conflicting wrapper binding.
+                if name
+                    .as_bytes()
+                    .starts_with(rch_common::job_identity::LOCAL_WRAPPER_ID_PREFIX.as_bytes())
+                {
+                    anyhow::ensure!(
+                        path.file_stem()
+                            == Some(std::ffi::OsStr::new(&lease.identity.local_wrapper_id)),
+                        "durable lease identity does not match the journal name"
+                    );
+                }
+                Ok(lease)
             })();
             match observed {
-                Ok(lease) => {
-                    let presence = owner_presence(&lease);
-                    jobs.push(json!({
-                        "lease": lease,
-                        "wrapper_alive": presence == OwnerPresence::Live,
-                        "owner_presence": presence_label(presence),
-                    }));
-                }
+                Ok(lease) => current(lease),
                 Err(error) => {
                     journal_errors.push(job_journal_error(&path, format!("{error:#}")));
                 }
             }
         }
     }
-    Ok(json!({
-        "jobs": jobs,
-        "retained_evidence": retained_evidence,
-        "complete": journal_errors.is_empty(),
-        "journal_errors": journal_errors,
-    }))
+    Ok(journal_errors)
+}
+
+#[cfg(unix)]
+fn job_observation(lease: &DurableJobLease) -> Value {
+    json!({
+        "local_wrapper_id": lease.identity.local_wrapper_id,
+        "remote_build_id": lease.identity.remote_build_id.map(|id| id.to_string()),
+        "worker_id": lease.worker_id,
+        "daemon_socket_path": lease.daemon_socket_path,
+        "state": lease.state,
+        "phase": lease.phase,
+        "owner_presence": presence_label(owner_presence(lease)),
+        "heartbeat_unix_ms": lease.heartbeat_unix_ms,
+        "exit_code": lease.exit_code,
+        "terminal_acknowledged": lease.terminal_acknowledged,
+    })
+}
+
+#[cfg(unix)]
+fn listing_fields(jobs: Vec<Value>, errors: Vec<Value>) -> serde_json::Map<String, Value> {
+    // Move the arrays. Passing these through json! serializes every large
+    // recovery recipe into a second tree while the first is still resident.
+    serde_json::Map::from_iter([
+        ("complete".into(), Value::Bool(errors.is_empty())),
+        ("jobs".into(), Value::Array(jobs)),
+        ("journal_errors".into(), Value::Array(errors)),
+    ])
+}
+
+#[cfg(unix)]
+fn read_pending_jobs(directory: &std::path::Path) -> Result<Value> {
+    let mut jobs = Vec::new();
+    let mut acknowledged = 0_usize;
+    let mut snapshots = 0_usize;
+    let errors = visit_job_journals(
+        directory,
+        |lease| {
+            if lease.state.is_terminal() && lease.terminal_acknowledged {
+                acknowledged += 1;
+            } else {
+                jobs.push(job_observation(&lease));
+            }
+        },
+        |_, _| snapshots += 1,
+    )?;
+    let mut report = listing_fields(jobs, errors);
+    report.insert("acknowledged_terminal_count".into(), acknowledged.into());
+    report.insert("retained_evidence_count".into(), snapshots.into());
+    Ok(Value::Object(report))
+}
+
+#[cfg(unix)]
+fn read_job_listing(directory: &std::path::Path) -> Result<Value> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut jobs = Vec::new();
+    let mut retained_evidence = Vec::new();
+    let errors = visit_job_journals(
+        directory,
+        |lease| {
+            let presence = owner_presence(&lease);
+            jobs.push(json!({
+                "lease": lease,
+                "wrapper_alive": presence == OwnerPresence::Live,
+                "owner_presence": presence_label(presence),
+            }));
+        },
+        |path, snapshot| {
+            let mut report = json!({
+                "path": path.to_string_lossy(),
+                "kind": snapshot.kind.as_str(),
+                "digest": snapshot.digest,
+                "lease": snapshot.lease,
+            });
+            if path.to_str().is_none() {
+                report["path_bytes"] = json!(path.as_os_str().as_bytes());
+            }
+            retained_evidence.push(report);
+        },
+    )?;
+    let mut report = listing_fields(jobs, errors);
+    report.insert("retained_evidence".into(), Value::Array(retained_evidence));
+    Ok(Value::Object(report))
 }
 
 /// The daemon decides; this only reports. Exit 1 unless the build was forgotten.
@@ -895,27 +978,41 @@ fn resolve_forget_job(job_id: &str) -> Result<(u64, Option<DurableJobLease>)> {
 
     if let Ok(build_id) = job_id.parse::<u64>() {
         anyhow::ensure!(build_id > 0, "a daemon build id must be greater than zero");
-        let listing = read_job_listing(&default_job_lease_directory())?;
-        anyhow::ensure!(
-            listing["complete"] == true,
-            "job listing is incomplete; use the exact wrapper id with jobs forget to select its daemon safely"
-        );
+        // A numeric selector needs the complete census, but never a process
+        // probe, recovery recipe or JSON rendering for any of the candidates.
         let mut matching = Vec::new();
-        for job in listing["jobs"].as_array().context("invalid job listing")? {
-            if job["lease"]["identity"]["remote_build_id"].as_u64() == Some(build_id) {
-                matching.push(serde_json::from_value::<DurableJobLease>(
-                    job["lease"].clone(),
-                )?);
-            }
+        let errors = visit_job_journals(
+            &default_job_lease_directory(),
+            |lease| {
+                if lease.identity.remote_build_id == Some(build_id) {
+                    matching.push((lease.identity, lease.daemon_socket_path, lease.worker_id));
+                }
+            },
+            |_, _| {},
+        )?;
+        if !errors.is_empty() {
+            let mut error =
+                rch_common::ApiError::from_code(rch_common::ErrorCode::InternalStateError)
+                    .with_message("Cannot determine the owner of the numeric build ID")
+                    .with_details(format!(
+                        "job listing is incomplete ({} journal errors); nothing was forgotten",
+                        errors.len()
+                    ));
+            error.remediation = vec![
+                "Inspect journal_errors in `rch --json jobs pending`".to_owned(),
+                "Verify the original wrapper ID before using `rch jobs forget <wrapper-id>`"
+                    .to_owned(),
+            ];
+            return Err(error.into());
         }
         if matching.len() > 1 {
             let owners = matching
                 .iter()
-                .map(|lease| {
+                .map(|(identity, socket, _)| {
                     format!(
                         "{} ({})",
-                        lease.identity.local_wrapper_id,
-                        lease.daemon_socket_path.as_ref().map_or_else(
+                        identity.local_wrapper_id,
+                        socket.as_ref().map_or_else(
                             || "configured daemon for legacy lease".to_owned(),
                             |path| path.display().to_string(),
                         ),
@@ -923,23 +1020,32 @@ fn resolve_forget_job(job_id: &str) -> Result<(u64, Option<DurableJobLease>)> {
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            anyhow::bail!(
+            let mut error = rch_common::ApiError::from_code(
+                rch_common::ErrorCode::ConfigValidationError,
+            )
+            .with_message("Ambiguous daemon build ID")
+            .with_details(format!(
                 "build id {build_id} is ambiguous across job leases: {owners}; use `rch jobs forget <wrapper-id>`; nothing was forgotten"
-            );
+            ));
+            error.remediation = vec![
+                "Check the owning daemon with `rch jobs show <wrapper-id>`".to_owned(),
+                "Select the exact wrapper with `rch jobs forget <wrapper-id>`".to_owned(),
+            ];
+            return Err(error.into());
         }
-        let Some(observed) = matching.pop() else {
+        let Some((identity, socket, worker)) = matching.pop() else {
             return Ok((build_id, None));
         };
-        let latest = DurableLeaseWriter::load(&observed.identity.local_wrapper_id)?.snapshot();
+        let (_, latest) = DurableLeaseWriter::load_snapshot(&identity.local_wrapper_id)?;
         anyhow::ensure!(
-            observed.identity == latest.identity
-                && observed.daemon_socket_path == latest.daemon_socket_path
-                && observed.worker_id == latest.worker_id,
+            identity == latest.identity
+                && socket == latest.daemon_socket_path
+                && worker == latest.worker_id,
             "job ownership changed while resolving build {build_id}; retry with its wrapper id; nothing was forgotten"
         );
         return Ok((build_id, Some(latest)));
     }
-    let lease = DurableLeaseWriter::load(job_id)?.snapshot();
+    let (_, lease) = DurableLeaseWriter::load_snapshot(job_id)?;
     let build_id = lease
         .identity
         .remote_build_id
@@ -1004,44 +1110,39 @@ async fn prune_jobs(older_than: Duration, apply: bool, ctx: &OutputContext) -> R
 }
 
 #[cfg(unix)]
+fn emit_job_listing(ctx: &OutputContext, command: &str, listing: &Value) -> Result<()> {
+    emit(ctx, command, listing)?;
+    if listing["complete"] != true {
+        use std::io::Write;
+        // The structured listing was already emitted. Returning Err would
+        // append a second JSON error envelope in async_main.
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "[RCH] job listing is incomplete; inspect journal_errors before reconciling ownership"
+        );
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()> {
     use crate::hook::DurableLeaseWriter;
     let Some(action) = action else {
         let listing = read_job_listing(&default_job_lease_directory())?;
-        emit(ctx, "jobs", &listing)?;
-        if listing["complete"] != true {
-            use std::io::Write;
-            // The error document is already delivered and this branch always
-            // exits 1. A closed diagnostic stream must not turn it into a panic.
-            let _ = writeln!(
-                std::io::stderr().lock(),
-                "[RCH] job listing is incomplete; inspect journal_errors before reconciling ownership"
-            );
-            // The structured listing was already emitted. Returning Err
-            // would append a second JSON error envelope in async_main.
-            std::process::exit(1);
-        }
-        return Ok(());
+        return emit_job_listing(ctx, "jobs", &listing);
     };
     let (wrapper_id, recover, cancel, timeout, cargo_json, local_only, pre_admission) = match action
     {
+        JobsAction::Pending => {
+            let listing = read_pending_jobs(&default_job_lease_directory())?;
+            return emit_job_listing(ctx, "jobs pending", &listing);
+        }
         JobsAction::Show { wrapper_id } => {
             let (_, lease) = DurableLeaseWriter::load_snapshot(&wrapper_id)?;
             // Report the recorded identity even for an unfinished attempt.
             // Only attach/recover can supply a reconciled terminal report.
-            let observation = json!({
-                "local_wrapper_id": lease.identity.local_wrapper_id,
-                "remote_build_id": lease.identity.remote_build_id.map(|id| id.to_string()),
-                "worker_id": lease.worker_id,
-                "daemon_socket_path": lease.daemon_socket_path,
-                "state": lease.state,
-                "phase": lease.phase,
-                "owner_presence": presence_label(owner_presence(&lease)),
-                "heartbeat_unix_ms": lease.heartbeat_unix_ms,
-                "exit_code": lease.exit_code,
-                "terminal_acknowledged": lease.terminal_acknowledged,
-            });
-            return emit(ctx, "jobs show", &observation);
+            return emit(ctx, "jobs show", &job_observation(&lease));
         }
         JobsAction::Forget { job_id } => return forget_build(&job_id, ctx).await,
         JobsAction::Prune { older_than, apply } => return prune_jobs(older_than, apply, ctx).await,
@@ -2205,6 +2306,15 @@ mod tests {
             let listing = read_job_listing(&retained).unwrap();
             assert_eq!(listing["complete"], true);
             assert_eq!(listing["journal_errors"], json!([]));
+            let pending = read_pending_jobs(&retained).unwrap();
+            assert_eq!(pending["complete"], true);
+            assert_eq!(pending["jobs"], json!([]));
+            assert_eq!(pending["retained_evidence_count"], 2);
+            assert_eq!(
+                pending["acknowledged_terminal_count"],
+                usize::from(current_present)
+            );
+            assert!(pending.get("retained_evidence").is_none());
             let jobs = listing["jobs"].as_array().unwrap();
             if current_present {
                 assert_eq!(jobs.len(), 1);
@@ -2743,6 +2853,11 @@ mod tests {
         let retained = tempfile::tempdir().unwrap().keep();
         let absent = retained.join("no-journals-yet");
         let listing = read_job_listing(&absent).unwrap();
+        let pending = read_pending_jobs(&absent).unwrap();
+        assert_eq!(pending["complete"], true);
+        assert_eq!(pending["jobs"], json!([]));
+        assert_eq!(pending["retained_evidence_count"], 0);
+        assert_eq!(pending["acknowledged_terminal_count"], 0);
         assert_eq!(
             listing,
             json!({"jobs": [], "retained_evidence": [], "complete": true, "journal_errors": []})

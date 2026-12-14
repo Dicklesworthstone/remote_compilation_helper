@@ -1190,6 +1190,125 @@ fn jobs_json_reports_the_recorded_daemon_without_contacting_it() {
 }
 
 #[test]
+fn jobs_pending_requires_both_terminal_state_and_acknowledgement_to_hide_a_lease() {
+    let mut fixture = Fixture::new(false);
+    let daemon = observing_peer(&fixture.socket, json!({"status": "not_found"}));
+    fixture.lease.recovery = Some(json!({"private": "retained-stage-path"}));
+    write_lease(&fixture.lease_path, &fixture.lease);
+    let mut expected = vec![output_json(&fixture.spawn("show", None).finish())];
+    let mut originals = vec![(
+        fixture.lease_path.clone(),
+        fs::read(&fixture.lease_path).unwrap(),
+    )];
+    for (state, acknowledged, visible) in [
+        (JobLifecycleState::Running, false, true),
+        (JobLifecycleState::Running, true, true),
+        (JobLifecycleState::Finished, false, true),
+        (JobLifecycleState::Abandoned, false, true),
+        (JobLifecycleState::Finished, true, false),
+        (JobLifecycleState::FailedBeforeAdmission, true, false),
+        (JobLifecycleState::Abandoned, true, false),
+    ] {
+        let mut lease = fixture.lease.clone();
+        lease.identity = JobIdentity::new_local();
+        if state != JobLifecycleState::FailedBeforeAdmission {
+            lease.admit(u64::MAX, "worker-a".into(), 5);
+        }
+        lease.state = state;
+        lease.terminal_acknowledged = acknowledged;
+        lease.exit_code = state.is_terminal().then_some(101);
+        let id = &lease.identity.local_wrapper_id;
+        let path = fixture.lease_path.with_file_name(format!("{id}.json"));
+        write_lease(&path, &lease);
+        originals.push((path.clone(), fs::read(&path).unwrap()));
+        if visible {
+            let shown = fixture.jobs_command().args(["show", id]).output().unwrap();
+            let row = output_json(&shown);
+            assert_eq!(row["remote_build_id"], u64::MAX.to_string());
+            expected.push(row);
+        }
+    }
+
+    let output = fixture.jobs_command().arg("pending").output().unwrap();
+    assert!(daemon().is_empty());
+    let report = output_json(&output);
+    let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["command"], "jobs pending");
+    assert_eq!(report["complete"], true);
+    assert_eq!(report["journal_errors"], json!([]));
+    assert_eq!(report["acknowledged_terminal_count"], 3);
+    assert_eq!(report["retained_evidence_count"], 0);
+    assert!(!output_text(&output).contains("retained-stage-path"));
+    let rows = report["jobs"].as_array().unwrap();
+    assert_eq!(rows.len(), expected.len());
+    for row in expected {
+        assert!(rows.contains(&row), "missing {row} in {report}");
+    }
+    for (path, bytes) in originals {
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn jobs_pending_and_numeric_forget_preserve_incomplete_census_evidence() {
+    for case in ["schema", "identity", "retained", "corrupt"] {
+        let fixture = Fixture::new(true);
+        let daemon = observing_peer(&fixture.socket, json!({"status": "forgotten"}));
+        let mut other = fixture.lease.clone();
+        other.identity = JobIdentity::new_local();
+        let other_id = &other.identity.local_wrapper_id;
+        let name = if case == "retained" {
+            format!("{other_id}.recovery-{}.before", "0".repeat(64))
+        } else {
+            format!("{other_id}.json")
+        };
+        let path = fixture.lease_path.with_file_name(name);
+        match case {
+            "schema" => other.schema_version = DURABLE_JOB_LEASE_SCHEMA_VERSION + 1,
+            "identity" => other.identity = JobIdentity::new_local(),
+            _ => {}
+        }
+        if case == "corrupt" {
+            fs::write(&path, b"{").unwrap();
+        } else {
+            write_lease(&path, &other);
+        }
+        let original = fs::read(&fixture.lease_path).unwrap();
+        let evidence = fs::read(&path).unwrap();
+        for action in [None, Some("pending")] {
+            let output = fixture.jobs_command().args(action).output().unwrap();
+            assert_eq!(output.status.code(), Some(1), "{case}");
+            let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+            let report = &envelope["data"];
+            assert_eq!(report["complete"], false);
+            assert_eq!(report["journal_errors"].as_array().unwrap().len(), 1);
+            assert_eq!(report["journal_errors"][0]["path"], json!(path));
+            assert_eq!(report["jobs"].as_array().unwrap().len(), 1);
+            if action.is_some() {
+                assert_eq!(
+                    report["jobs"][0]["local_wrapper_id"],
+                    fixture.lease.identity.local_wrapper_id
+                );
+            }
+        }
+        // Neither the unique observed owner nor a missing ID permits a
+        // daemon request when the census cannot rule out other owners.
+        for build in ["42", "43"] {
+            let output = fixture
+                .jobs_command()
+                .args(["forget", build])
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1), "{case}");
+            assert!(output_text(&output).contains("job listing is incomplete"));
+        }
+        assert!(daemon().is_empty());
+        assert_eq!(fs::read(&fixture.lease_path).unwrap(), original);
+        assert_eq!(fs::read(path).unwrap(), evidence);
+    }
+}
+
+#[test]
 fn forget_routes_wrapper_and_unique_build_ids_to_the_recorded_daemon() {
     for numeric in [false, true] {
         let mut fixture = Fixture::new(true);
@@ -1296,6 +1415,10 @@ fn forget_refuses_build_ids_shared_by_different_daemons_before_any_request() {
     assert!(foreign().is_empty());
     assert!(!output.status.success());
     let text = output_text(&output);
+    let error = &serde_json::from_slice::<Value>(&output.stdout).unwrap()["error"];
+    assert_eq!(error["code"], "RCH-E004");
+    assert!(error["remediation"].to_string().contains("jobs show"));
+    assert!(!text.contains("lock files"));
     assert!(text.contains(&fixture.lease.identity.local_wrapper_id));
     assert!(text.contains(&other_lease.identity.local_wrapper_id));
     assert_eq!(fs::read(&fixture.lease_path).unwrap(), before);
