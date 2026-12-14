@@ -460,7 +460,7 @@ fn main() {
             .open(&counter_file)
             .unwrap();
         writeln!(f, "1").unwrap();
-        let status = Command::new(&rustc)
+        let output = Command::new(&rustc)
             .args([
                 "--crate-name",
                 "dep_stable",
@@ -499,9 +499,13 @@ fn main() {
                 ("CARGO_MAKEFLAGS", "-j --jobserver-fds=3,4"),
                 ("TERM", "xterm"),
             ])
-            .status()
+            .output()
             .expect("run real rustc");
-        assert!(status.success(), "stock rustc compile failed");
+        assert!(
+            output.status.success(),
+            "stock rustc compile failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
     println!("driver-ok");
 }
