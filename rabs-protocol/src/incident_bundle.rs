@@ -1397,6 +1397,61 @@ pub struct RequiredDocumentSpec {
     pub operator_surfaces: &'static [&'static str],
 }
 
+/// Packaged Rust operator commands verified against real CLI dispatch (bead R013).
+pub const DISPATCHED_OPERATOR_COMMANDS: &[&str] = &[
+    "rch why action",
+    "rch why miss",
+    "rch why refusal",
+    "rch why fragmentation",
+    "rch doctor --fleet",
+    "rch rabs doctor",
+    "rch rabs locate",
+    "rch rabs verify",
+    "rch rabs quarantine list",
+    "rch rabs quarantine inspect",
+    "rch rabs quarantine verify",
+    "rch rabs quarantine release",
+    "rch rabs worker reconcile",
+    "rch rabs gc plan",
+    "rch rabs gc run",
+    "rch rabs gc history",
+    "rch rabs inventory",
+    "rch rabs telemetry",
+    "rch rabs release-verdict show",
+    "rch rabs release-verdict record",
+    "rch rabs mode",
+    "rch rabs canary",
+    "rch rabs rollback",
+    "rabsd --coord-status",
+    "rabs-replay",
+];
+
+/// Legacy / unimplemented command prefixes that are NOT dispatched by the packaged
+/// `rch` binary and MUST NEVER be advertised as active operator commands in runbooks
+/// or Section 173 operator surfaces (bead R013).
+pub const UNSUPPORTED_LEGACY_COMMANDS: &[&str] = &[
+    "rch inspect action",
+    "rch inspect object",
+    "rch inspect operation",
+    "rch inspect worker",
+    "rch inspect cache",
+    "rch why crate",
+    "rch why rebuild",
+    "rch why worker",
+    "rch why volatile",
+    "rch why slow",
+    "rch rabs status",
+    "rch rabs replay",
+    "rch rabs shadow-report",
+    "rch rabs action",
+    "rch rabs operation",
+    "rch rabs object",
+    "rch rabs cache",
+    "rch rabs advise",
+    "rch rabs benchmark",
+    "rch rabs protocol",
+];
+
 /// Authoritative registry of all 16 required documents (bead R013; plan §173).
 pub const REQUIRED_DOCUMENTATION_SET: [RequiredDocumentSpec; 16] = [
     RequiredDocumentSpec {
@@ -1407,9 +1462,9 @@ pub const REQUIRED_DOCUMENTATION_SET: [RequiredDocumentSpec; 16] = [
         companion_path: "docs/rabs-incident-runbooks.md#doc-01-architecture-overview",
         standing: EvidenceStanding::Verified,
         governed_schemas: &["rabs.local-wrapper", "rabs.application", "atp.transport"],
-        profile_boundary: "Single-trust-domain fleet (local wrapper, rabsd edge, coordinator, rabs-wkr)",
+        profile_boundary: "Single-trust-domain fleet (native Rust rabs-wrap/rabs-cargo/cargo-rabs, rabsd edge, coordinator, rabs-wkr)",
         non_claim_boundary: "DEFERRED cross-organization untrusted multi-tenant federation",
-        operator_surfaces: &["doctor", "why", "status"],
+        operator_surfaces: &["doctor", "why", "telemetry"],
     },
     RequiredDocumentSpec {
         id: RequiredDocumentId::ActionKeyContract,
@@ -1435,7 +1490,7 @@ pub const REQUIRED_DOCUMENTATION_SET: [RequiredDocumentSpec; 16] = [
         title: "Canonical execroot contract",
         section_anchor: "doc-03-canonical-execroot-contract",
         companion_path: "docs/rabs-incident-runbooks.md#doc-03-canonical-execroot-contract",
-        standing: EvidenceStanding::Verified,
+        standing: EvidenceStanding::Partial,
         governed_schemas: &["rabs.build-path-semantic-policy"],
         profile_boundary: "Canonical /rabs/execroot/{work,out,deps,sysroot,tmp} layout with prefix remapping",
         non_claim_boundary: "PARTIAL macOS host-sandbox path-remapped fallback without Linux userns",
@@ -1447,7 +1502,7 @@ pub const REQUIRED_DOCUMENTATION_SET: [RequiredDocumentSpec; 16] = [
         title: "Sandbox policy matrix",
         section_anchor: "doc-04-sandbox-policy-matrix",
         companion_path: "docs/rabs-incident-runbooks.md#doc-04-sandbox-policy-matrix",
-        standing: EvidenceStanding::Verified,
+        standing: EvidenceStanding::Partial,
         governed_schemas: &[
             "rabs.sandbox-semantic-policy",
             "rabs.isolation-profile",
@@ -1470,7 +1525,7 @@ pub const REQUIRED_DOCUMENTATION_SET: [RequiredDocumentSpec; 16] = [
             "atp.transport",
             "rabs.reason-codes",
         ],
-        profile_boundary: "Length-framed canonical codecs, explicit ATP/0 and RABS/1 negotiation, and control-reserve gate",
+        profile_boundary: "Length-framed canonical codecs, explicit ATP/0, RABS/1, and canonical-compile-remote-v13 negotiation",
         non_claim_boundary: "REJECTED implicit protocol downgrade or non-idempotent 0-RTT mutation",
         operator_surfaces: &["doctor", "incident_bundle"],
     },
@@ -1534,10 +1589,10 @@ pub const REQUIRED_DOCUMENTATION_SET: [RequiredDocumentSpec; 16] = [
         title: "Wrapper/Cargo compatibility matrix",
         section_anchor: "doc-10-wrapper-cargo-compatibility-matrix",
         companion_path: "docs/rabs-canonical-cargo.md",
-        standing: EvidenceStanding::Verified,
+        standing: EvidenceStanding::Partial,
         governed_schemas: &["rabs.local-wrapper", "rabs.invocation-record"],
-        profile_boundary: "RUSTC_WRAPPER interception, Cargo JSON diagnostic + early .rmeta streaming, jobserver hygiene",
-        non_claim_boundary: "PARTIAL proc-macro host dylib cross-target sharing; interactive/watch runs locally",
+        profile_boundary: "Native Rust rabs-wrap/rabs-cargo/cargo-rabs interception, Cargo diagnostics + early .rmeta streaming, nextest run",
+        non_claim_boundary: "PARTIAL proc-macro host dylib cross-target sharing; interactive/watch runs locally; doctests outside nextest",
         operator_surfaces: &["doctor", "why"],
     },
     RequiredDocumentSpec {
@@ -1548,8 +1603,8 @@ pub const REQUIRED_DOCUMENTATION_SET: [RequiredDocumentSpec; 16] = [
         companion_path: "docs/rabs-incident-runbooks.md#doc-11-rollout-and-rollback-guide",
         standing: EvidenceStanding::Verified,
         governed_schemas: &["rabs.application", "rabs.metadata-store"],
-        profile_boundary: "14 scoped feature modes, canary low-risk dependency routing, and one-command rollback",
-        non_claim_boundary: "REJECTED rollback below coordinator N-1 compatibility floor without draining",
+        profile_boundary: "14 scoped feature modes, matched-cohort canary routing, and fail-closed one-command rollback",
+        non_claim_boundary: "REJECTED rollback with undrained in-flight work or below coordinator N-1 compatibility floor",
         operator_surfaces: &["doctor", "why", "incident_bundle"],
     },
     RequiredDocumentSpec {
@@ -1560,7 +1615,7 @@ pub const REQUIRED_DOCUMENTATION_SET: [RequiredDocumentSpec; 16] = [
         companion_path: "docs/rabs-incident-runbooks.md",
         standing: EvidenceStanding::Verified,
         governed_schemas: &["rabs.reason-codes", "rabs.metadata-store"],
-        profile_boundary: "13 incident classes with detection, containment, evidence bundle, recovery, and regression gate",
+        profile_boundary: "13 incident classes with detection, containment, dispatched commands, evidence bundle, recovery, and regression gate",
         non_claim_boundary: "NON-CLAIM automatic containment for HitRateFragmentation (efficiency-only incident)",
         operator_surfaces: &["doctor", "why", "incident_bundle"],
     },
@@ -1572,7 +1627,7 @@ pub const REQUIRED_DOCUMENTATION_SET: [RequiredDocumentSpec; 16] = [
         companion_path: "benchmarks/GATE_LEDGER.md",
         standing: EvidenceStanding::Observed,
         governed_schemas: &["rabs.invocation-record", "rabs.reason-codes"],
-        profile_boundary: "Nearest-rank p50/p95/p99 integer percentiles, live incumbent comparison, and >900 permille long-run target",
+        profile_boundary: "Nearest-rank p50/p95/p99 integer percentiles, live incumbent comparison, real scheduler waits, and >900 permille long-run target",
         non_claim_boundary: "TARGET >90% served fraction is ReportedNotGated until M16 frontier review",
         operator_surfaces: &["why"],
     },
@@ -1584,8 +1639,8 @@ pub const REQUIRED_DOCUMENTATION_SET: [RequiredDocumentSpec; 16] = [
         companion_path: "docs/rabs-incident-runbooks.md#doc-14-agent-command-palette",
         standing: EvidenceStanding::Verified,
         governed_schemas: &["rabs.reason-codes", "rabs.action-key-breakdown"],
-        profile_boundary: "Bounded JSON/TOON stdout payloads across rch why and rch rabs subcommands",
-        non_claim_boundary: "NON-CLAIM unredacted secret or raw env values in agent output",
+        profile_boundary: "Bounded JSON/TOON stdout payloads across verified dispatched rch why, rch rabs, rch doctor --fleet, rabsd, and rabs-replay",
+        non_claim_boundary: "NON-CLAIM unredacted secret or raw env values in agent output; legacy commands fail closed",
         operator_surfaces: &["doctor", "why"],
     },
     RequiredDocumentSpec {
@@ -1603,7 +1658,7 @@ pub const REQUIRED_DOCUMENTATION_SET: [RequiredDocumentSpec; 16] = [
             "rabs.object-manifest",
             "rabs.sandbox-semantic-policy",
         ],
-        profile_boundary: "Dependency-direction DAG, forbid(unsafe_code), cold-namespace epoch bumps, and CI doc-currency gates",
+        profile_boundary: "Dependency-direction DAG, forbid(unsafe_code), Rust-only policy, cold-namespace epoch bumps, and executable doc checks",
         non_claim_boundary: "REJECTED compatibility shims or schema edits without documentation updates",
         operator_surfaces: &["doctor"],
     },
@@ -1646,6 +1701,27 @@ pub enum DocumentationCurrencyError {
         /// Ordinal of the incomplete document.
         ordinal: u8,
     },
+    /// A Section 173 document section is missing a required field or disagrees with its registry standing/schemas.
+    InvalidDocumentSection {
+        /// Ordinal of the document (`1..=16`).
+        ordinal: u8,
+        /// Missing or mismatched field label.
+        missing_field: &'static str,
+    },
+    /// One of the 13 incident runbook sections is missing one of its 6 required facets.
+    MissingIncidentRunbookFacet {
+        /// Incident class missing the facet.
+        class: IncidentClass,
+        /// Missing facet heading (e.g. `"- **Operate:**"`).
+        facet: &'static str,
+    },
+    /// An active `Operate:` or `Operator Surfaces:` clause advertises an unsupported legacy command.
+    UnsupportedCommandAdvertised {
+        /// Section anchor where the unsupported command was advertised.
+        section: String,
+        /// Unsupported legacy command prefix found in the active clause.
+        command: &'static str,
+    },
     /// A schema in `schema_registry::REGISTRY` is not covered by any document in [`REQUIRED_DOCUMENTATION_SET`].
     UncoveredSchema {
         /// Uncovered schema name.
@@ -1660,19 +1736,79 @@ pub enum DocumentationCurrencyError {
     },
 }
 
-/// Verify that all 16 required documents exist, carry profile and non-claim boundaries,
-/// are linked from operator surfaces (`doctor`, `why`, `incident_bundle`), cover every
-/// schema in `schema_registry::REGISTRY`, and match `live_schema_fingerprint` (bead R013).
+fn extract_markdown_section<'a>(handbook: &'a str, anchor: &str) -> Option<&'a str> {
+    let needle = format!("## {anchor}");
+    let mut offset = 0_usize;
+    let mut section_start = None;
+    for line in handbook.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed == needle {
+            section_start = Some(offset + line.len());
+            break;
+        }
+        offset += line.len();
+    }
+    let start = section_start?;
+    let rest = &handbook[start..];
+    let mut end = rest.len();
+    let mut rel = 0_usize;
+    for line in rest.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.starts_with("## ") || trimmed == "---" {
+            end = rel;
+            break;
+        }
+        rel += line.len();
+    }
+    Some(&rest[..end])
+}
+
+fn extract_bullet_clause<'a>(section: &'a str, prefix: &str) -> Option<&'a str> {
+    let mut offset = 0_usize;
+    let mut start = None;
+    for line in section.split_inclusive('\n') {
+        if line.starts_with(prefix) {
+            start = Some(offset);
+            break;
+        }
+        offset += line.len();
+    }
+    let start = start?;
+    let rest = &section[start..];
+    let mut end = rest.len();
+    let mut rel = 0_usize;
+    for (idx, line) in rest.split_inclusive('\n').enumerate() {
+        if idx > 0 && line.starts_with("- **") {
+            end = rel;
+            break;
+        }
+        rel += line.len();
+    }
+    Some(&rest[..end])
+}
+
+fn first_unsupported_command(text: &str) -> Option<&'static str> {
+    UNSUPPORTED_LEGACY_COMMANDS
+        .iter()
+        .copied()
+        .find(|cmd| text.contains(cmd))
+}
+
+/// Validate a handbook document string against all 13 incident runbook facets,
+/// all 16 Section 173 documents (section-local standing, schemas, boundaries,
+/// operator surfaces, and executable verification links), unsupported-command
+/// exclusion on active operate/surface clauses, and `live_schema_fingerprint`.
 ///
 /// # Errors
-/// Returns [`DocumentationCurrencyError`] if any document section is missing or if a
-/// schema change occurred without updating the documentation set.
-pub fn verify_required_documentation_set(
+/// Returns [`DocumentationCurrencyError`] if any structural, schema-coverage, or
+/// unsupported-command rule is violated.
+pub fn verify_handbook_text(
+    handbook: &str,
     live_schema_fingerprint: u64,
 ) -> Result<(), DocumentationCurrencyError> {
     let fingerprint_tag = format!("`{DOCUMENTED_SCHEMA_FINGERPRINT:#x}`");
     if live_schema_fingerprint != DOCUMENTED_SCHEMA_FINGERPRINT
-        || !COMPILED_RABS_HANDBOOK.contains(&fingerprint_tag)
+        || !handbook.contains(&fingerprint_tag)
     {
         return Err(DocumentationCurrencyError::SchemaChangedWithoutDocUpdate {
             live_fingerprint: live_schema_fingerprint,
@@ -1680,26 +1816,112 @@ pub fn verify_required_documentation_set(
         });
     }
 
+    // 1. Validate every one of the 13 incident runbooks inside its exact section body.
+    const INCIDENT_FACETS: [&str; 6] = [
+        "- **Detect:**",
+        "- **Contain:**",
+        "- **Operate:**",
+        "- **Evidence:**",
+        "- **Recover:**",
+        "- **Regression:**",
+    ];
+    for class in ALL_INCIDENT_CLASSES {
+        let anchor = class.profile().runbook_anchor;
+        let Some(section) = extract_markdown_section(handbook, anchor) else {
+            return Err(DocumentationCurrencyError::MissingIncidentRunbookFacet {
+                class,
+                facet: "section-heading",
+            });
+        };
+        for facet in INCIDENT_FACETS {
+            if extract_bullet_clause(section, facet).is_none() {
+                return Err(DocumentationCurrencyError::MissingIncidentRunbookFacet {
+                    class,
+                    facet,
+                });
+            }
+        }
+        if let Some(operate) = extract_bullet_clause(section, "- **Operate:**")
+            && let Some(bad) = first_unsupported_command(operate)
+        {
+            return Err(DocumentationCurrencyError::UnsupportedCommandAdvertised {
+                section: anchor.to_owned(),
+                command: bad,
+            });
+        }
+    }
+
+    // 2. Validate all 16 required Section 173 documents inside each exact section body
+    //    (never treating a bare heading match or file-wide token occurrence as valid).
     for doc in &REQUIRED_DOCUMENTATION_SET {
-        let heading = format!("## {}", doc.section_anchor);
-        if !COMPILED_RABS_HANDBOOK.contains(&heading) {
+        let Some(section) = extract_markdown_section(handbook, doc.section_anchor) else {
             return Err(DocumentationCurrencyError::MissingDocumentSection {
                 ordinal: doc.ordinal,
                 section_anchor: doc.section_anchor,
             });
-        }
+        };
         if doc.profile_boundary.is_empty()
             || doc.non_claim_boundary.is_empty()
             || doc.governed_schemas.is_empty()
             || doc.operator_surfaces.is_empty()
-            || !COMPILED_RABS_HANDBOOK.contains(doc.standing.as_str())
         {
             return Err(DocumentationCurrencyError::IncompleteDocumentMetadata {
                 ordinal: doc.ordinal,
             });
         }
+
+        let expected_standing = format!("- **Standing:** `{}`", doc.standing.as_str());
+        if !section.contains(&expected_standing) {
+            return Err(DocumentationCurrencyError::InvalidDocumentSection {
+                ordinal: doc.ordinal,
+                missing_field: "- **Standing:**",
+            });
+        }
+        for required_field in [
+            "- **Schemas:**",
+            "- **Profile Boundary:**",
+            "- **Non-Claim Boundary:**",
+            "- **Operator Surfaces:**",
+            "- **Executable Verification:**",
+        ] {
+            if extract_bullet_clause(section, required_field).is_none() {
+                return Err(DocumentationCurrencyError::InvalidDocumentSection {
+                    ordinal: doc.ordinal,
+                    missing_field: required_field,
+                });
+            }
+        }
+
+        let Some(schemas_clause) = extract_bullet_clause(section, "- **Schemas:**") else {
+            return Err(DocumentationCurrencyError::InvalidDocumentSection {
+                ordinal: doc.ordinal,
+                missing_field: "- **Schemas:**",
+            });
+        };
+        for schema_name in doc.governed_schemas {
+            let Some(entry) = SCHEMA_REGISTRY.iter().find(|e| e.name == *schema_name) else {
+                return Err(DocumentationCurrencyError::UncoveredSchema { schema_name });
+            };
+            let versioned = format!("`{}@{}`", entry.name, entry.version);
+            if !schemas_clause.contains(&versioned) {
+                return Err(DocumentationCurrencyError::InvalidDocumentSection {
+                    ordinal: doc.ordinal,
+                    missing_field: schema_name,
+                });
+            }
+        }
+
+        if let Some(surfaces) = extract_bullet_clause(section, "- **Operator Surfaces:**")
+            && let Some(bad) = first_unsupported_command(surfaces)
+        {
+            return Err(DocumentationCurrencyError::UnsupportedCommandAdvertised {
+                section: doc.section_anchor.to_owned(),
+                command: bad,
+            });
+        }
     }
 
+    // 3. Every registered schema in `schema_registry::REGISTRY` must be governed by at least one doc.
     for entry in SCHEMA_REGISTRY {
         let covered = REQUIRED_DOCUMENTATION_SET
             .iter()
@@ -1710,7 +1932,7 @@ pub fn verify_required_documentation_set(
             });
         }
         let versioned_token = format!("`{}@{}`", entry.name, entry.version);
-        if !COMPILED_RABS_HANDBOOK.contains(&versioned_token) {
+        if !handbook.contains(&versioned_token) {
             return Err(DocumentationCurrencyError::UncoveredSchema {
                 schema_name: entry.name,
             });
@@ -1718,6 +1940,21 @@ pub fn verify_required_documentation_set(
     }
 
     Ok(())
+}
+
+/// Verify that all 16 required documents and all 13 incident runbooks in
+/// [`COMPILED_RABS_HANDBOOK`] are section-complete, free of unsupported legacy
+/// command advertisements, cover every schema in `schema_registry::REGISTRY`,
+/// and match `live_schema_fingerprint` (bead R013).
+///
+/// # Errors
+/// Returns [`DocumentationCurrencyError`] if any document section is missing,
+/// incomplete, advertises an unsupported legacy command, or if a schema change
+/// occurred without updating the documentation set.
+pub fn verify_required_documentation_set(
+    live_schema_fingerprint: u64,
+) -> Result<(), DocumentationCurrencyError> {
+    verify_handbook_text(COMPILED_RABS_HANDBOOK, live_schema_fingerprint)
 }
 
 // ============================================================================
@@ -2378,6 +2615,46 @@ mod tests {
             Err(DocumentationCurrencyError::SchemaChangedWithoutDocUpdate {
                 live_fingerprint: drifted_fp,
                 documented_fingerprint: DOCUMENTED_SCHEMA_FINGERPRINT,
+            })
+        );
+
+        // Negative checks: heading-only match or unsupported legacy commands MUST fail!
+        let bad_operate = COMPILED_RABS_HANDBOOK.replacen(
+            "- **Operate:** `rch why action KEY --cas-root CAS`",
+            "- **Operate:** `rch inspect action KEY`",
+            1,
+        );
+        assert_eq!(
+            verify_handbook_text(&bad_operate, live_fp),
+            Err(DocumentationCurrencyError::UnsupportedCommandAdvertised {
+                section: "incorrect-result-divergence".to_owned(),
+                command: "rch inspect action",
+            })
+        );
+
+        let bad_surface = COMPILED_RABS_HANDBOOK.replacen(
+            "- **Operator Surfaces:** `rabsd --coord-status`, `rch rabs doctor`, `rch rabs telemetry`, `rch why action`",
+            "- **Operator Surfaces:** `rch rabs status`, `rch rabs doctor`",
+            1,
+        );
+        assert_eq!(
+            verify_handbook_text(&bad_surface, live_fp),
+            Err(DocumentationCurrencyError::UnsupportedCommandAdvertised {
+                section: "doc-01-architecture-overview".to_owned(),
+                command: "rch rabs status",
+            })
+        );
+
+        let missing_exec = COMPILED_RABS_HANDBOOK.replacen(
+            "- **Executable Verification:** `rch/tests/r013_handbook_verification.rs`, `rabsd/tests/r012_canary_rollback_rehearsal.rs`\n",
+            "",
+            1,
+        );
+        assert_eq!(
+            verify_handbook_text(&missing_exec, live_fp),
+            Err(DocumentationCurrencyError::InvalidDocumentSection {
+                ordinal: 1,
+                missing_field: "- **Executable Verification:**",
             })
         );
     }
