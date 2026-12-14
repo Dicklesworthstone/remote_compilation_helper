@@ -905,6 +905,50 @@ macOS it can then seek to one member, read just that range and verify the
 logical digest. A changed file or an over-budget read cannot supply a hit.
 An invalid index or digest in a stable copy can quarantine that location.
 
+#### When the compiler installation dominates the first build
+
+A tiny crate can still require a large transfer. In the canonical worker
+path, the coordinator can supply a complete compiler installation, including
+the sysroot and tools used by the build. Even if the worker has a compiler
+with the same version string, RABS needs evidence that its files match.
+The [toolchain identity](docs/rabs-worker-delivery.md#send-the-selected-toolchain-with-a-prepared-build)
+covers the directory layout, file contents, executable bits and contained
+symlink targets. Two installations can report the same Rust version and
+have different components.
+
+On a Linux worker with an approved local copy of that SDK, an operator
+can populate the durable toolchain cache before starting `rabs-wkr`.
+Use an absolute, private cache directory with no active worker holding
+its lock. This example budgets 4 GiB for retained toolchains. Allow space
+for staging and build outputs separately.
+
+```bash
+export RABS_WORKER_TOOLCHAIN_CACHE_DIR=/absolute/private/rabs-toolchains
+export RABS_WORKER_TOOLCHAIN_CACHE_BYTES=4294967296
+rabs-wkr --warm-toolchain /absolute/path/to/installed/toolchain
+```
+
+Keep both settings in the worker's service environment. Compare the
+`sha256`, `files` and `bytes` fields of the `worker-toolchain-prewarmed`
+receipt with the prepared request's `toolchain_identity`. With negotiated
+reuse and a verified match, the worker can acknowledge a sealed dataset
+at the initial offer. The coordinator can then skip the SDK payload.
+Compilation, output verification and delivery still have their own costs.
+
+| What the worker retains | When it helps | What to measure |
+|---|---|---|
+| A verified complete SDK | Many builds select the same toolchain across worker restarts | Time to populate the pool, then time and bytes per subsequent request |
+| Verified files and partial prefixes | A cold upload is interrupted or two installations share files | Bytes actually resent, verification cost and space consumed by the separate file cache |
+| Published action results | A compiler unit repeats with identical verified inputs | Compiler starts, delivered bytes and end-to-end time |
+
+The [file and prefix cache](docs/rabs-worker-delivery.md#recover-sdk-files-and-partial-prefixes-after-an-interrupted-upload)
+has its own budget. A resumed upload must still pass the complete dataset
+seal. When comparing a worker pool to ordinary RCH, report the first build
+on an empty worker and the cost of prewarming alongside warm results.
+For example, saving two seconds a build after a one-minute setup pays
+back the setup on the thirtieth build, assuming the same SDK stays
+resident and the savings hold.
+
 #### How to tell whether caching helps
 
 Time the command from submission through usable output. Record the exit,
