@@ -931,18 +931,42 @@ async fn handle_connection(
                     Some(live) => {
                         backpressure::decide(&limits.live, std::sync::Arc::clone(live), value).await
                     }
-                    None if value.get("kind").and_then(|kind| kind.as_str()) == Some("native-request") =>
-                        Ok(rustc_request::Decided::Reply("{\"kind\":\"rustc-decision\",\"decision\":\"pass-through\",\"reason\":\"native lane unavailable\",\"compiler_skip_authorized\":false}".into())),
-                    None => Ok(rustc_request::shadow_observation(&value).map_or_else(
-                        || {
-                            rustc_request::Decided::Reply(
-                                "{\"kind\":\"decision\",\"decision\":\"pass-through\",\
-                                 \"mode\":\"unshadowed\"}"
-                                    .to_owned(),
-                            )
-                        },
-                        rustc_request::Decided::Shadow,
-                    )),
+                    None => {
+                        let rollout_override = if let Some(store) = rollout.clone() {
+                            let req_clone = value.clone();
+                            match limits.control.spawn(move || {
+                                rustc_request::enforce_rollout_policy_without_live(
+                                    &store, &req_clone,
+                                )
+                            }) {
+                                Ok(mut work) => work.wait().await.ok().flatten(),
+                                Err(_) => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(decided) = rollout_override {
+                            Ok(decided)
+                        } else if value.get("kind").and_then(|kind| kind.as_str())
+                            == Some("native-request")
+                        {
+                            Ok(rustc_request::Decided::Reply(
+                                "{\"kind\":\"rustc-decision\",\"decision\":\"pass-through\",\"reason\":\"native lane unavailable\",\"compiler_skip_authorized\":false}"
+                                    .into(),
+                            ))
+                        } else {
+                            Ok(rustc_request::shadow_observation(&value).map_or_else(
+                                || {
+                                    rustc_request::Decided::Reply(
+                                        "{\"kind\":\"decision\",\"decision\":\"pass-through\",\
+                                         \"mode\":\"unshadowed\"}"
+                                            .to_owned(),
+                                    )
+                                },
+                                rustc_request::Decided::Shadow,
+                            ))
+                        }
+                    }
                 };
                 match decided {
                     Ok(rustc_request::Decided::Reply(reply)) => reply,

@@ -596,6 +596,42 @@ fn enforce_rollout_policy(
     remote_available: bool,
 ) -> Option<Decided> {
     let store = live.rollout.as_ref()?;
+    enforce_rollout_policy_with_store(
+        store,
+        request,
+        parsed,
+        default_class,
+        unit,
+        remote_available,
+    )
+}
+
+/// Enforce persisted R012 rollout policy on `rustc-request` / `native-request`
+/// frames even when the live dependency serving lane is disabled, so `off`,
+/// targeted quarantines, `require-remote`, and fail-closed malformed configs
+/// govern every running `rabsd` instance uniformly.
+pub(super) fn enforce_rollout_policy_without_live(
+    store: &FleetRolloutStore,
+    request: &Value,
+) -> Option<Decided> {
+    let parsed = parse_request(request)?;
+    let default_class = if request.get("kind").and_then(Value::as_str) == Some("native-request") {
+        ActionClass::NativeCompileC
+    } else {
+        ActionClass::RustcDependencyCompile
+    };
+    let unit = crate_name(&parsed.argv);
+    enforce_rollout_policy_with_store(store, request, &parsed, default_class, unit, false)
+}
+
+fn enforce_rollout_policy_with_store(
+    store: &FleetRolloutStore,
+    request: &Value,
+    parsed: &Parsed,
+    default_class: ActionClass,
+    unit: &str,
+    remote_available: bool,
+) -> Option<Decided> {
     let cfg = match store.load_optional() {
         Ok(Some(cfg)) => cfg,
         Ok(None) => return None,
