@@ -3738,9 +3738,13 @@ mod tests {
         use rabs_cas::blob_store::RAW_PROFILE_V1;
         use rabs_cas::digest_set::{DigestRequest, digest_set};
         use rabs_cas::metadata_store::digest_key;
+        use std::os::unix::fs::PermissionsExt as _;
 
         let dir = TempDir::new().unwrap();
         let root = dir.path();
+        // Offline maintenance mounts the root exclusively, which refuses a
+        // group-writable root; a tempdir follows the umask (002 for non-root).
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
         let bytes = b"offline verify restores the previously quarantined replica";
         let object = digest_set(bytes, DigestRequest::default(), None)
             .unwrap()

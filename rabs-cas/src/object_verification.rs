@@ -739,8 +739,12 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     fn store() -> (tempfile::TempDir, PathBuf, SqlMetadataStore<RusqliteEngine>) {
+        use std::os::unix::fs::PermissionsExt as _;
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
+        // A tempdir follows the umask, and an exclusive mount refuses a
+        // group-writable CAS root (umask 002 on the non-root workers).
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         fs::create_dir(root.join("blobs")).unwrap();
         let store =
             SqlMetadataStore::open(RusqliteEngine::open(&root.join("meta.sqlite")).unwrap())
