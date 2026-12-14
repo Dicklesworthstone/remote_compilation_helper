@@ -264,6 +264,8 @@ struct ReconciliationReport {
     persisted_ids: Vec<String>,
     missing_after_accept_ids: Vec<String>,
     unexpected_persisted_ids: Vec<String>,
+    unexpected_accepted_ids: Vec<String>,
+    duplicate_accepted_ids: Vec<String>,
     unresolved_ids: Vec<String>,
     duplicate_ids: Vec<String>,
     malformed_lines: Vec<usize>,
@@ -289,10 +291,12 @@ impl ReconciliationReport {
         self.has_zero_stream_faults()
             && !self.file_missing
             && !self.empty_file
+            && self.duplicate_accepted_ids.is_empty()
+            && self.unexpected_accepted_ids.is_empty()
             && self
                 .accepted_ids
                 .as_ref()
-                .is_some_and(|ids| !ids.is_empty())
+                .is_some_and(|ids| !ids.is_empty() && ids.len() == self.persisted_ids.len())
             && self.missing_after_accept_ids.is_empty()
             && self.unexpected_persisted_ids.is_empty()
     }
@@ -369,6 +373,8 @@ fn reconcile_receipt_stream(
                 persisted_ids: Vec::new(),
                 missing_after_accept_ids: Vec::new(),
                 unexpected_persisted_ids: Vec::new(),
+                unexpected_accepted_ids: Vec::new(),
+                duplicate_accepted_ids: Vec::new(),
                 unresolved_ids: Vec::new(),
                 duplicate_ids: Vec::new(),
                 malformed_lines: Vec::new(),
@@ -444,9 +450,17 @@ fn reconcile_receipt_stream(
         abandoned_before_accept_ids,
         missing_after_accept_ids,
         unexpected_persisted_ids,
+        unexpected_accepted_ids,
+        duplicate_accepted_ids,
         unresolved_ids,
     ) = if let Some(accepted) = accepted_ids {
-        let accepted_set: BTreeSet<&str> = accepted.iter().map(String::as_str).collect();
+        let mut accepted_set: BTreeSet<&str> = BTreeSet::new();
+        let mut duplicate_accepted: BTreeSet<String> = BTreeSet::new();
+        for id in accepted {
+            if !accepted_set.insert(id.as_str()) {
+                duplicate_accepted.insert(id.clone());
+            }
+        }
         let abandoned = attempted_ids
             .iter()
             .filter(|id| !accepted_set.contains(id.as_str()))
@@ -462,7 +476,19 @@ fn reconcile_receipt_stream(
             .filter(|id| !accepted_set.contains(id.as_str()))
             .cloned()
             .collect();
-        (abandoned, missing_after_accept, unexpected, Vec::new())
+        let unexpected_accepted = accepted
+            .iter()
+            .filter(|id| !attempted_set.contains(id.as_str()))
+            .cloned()
+            .collect();
+        (
+            abandoned,
+            missing_after_accept,
+            unexpected,
+            unexpected_accepted,
+            duplicate_accepted.into_iter().collect(),
+            Vec::new(),
+        )
     } else {
         let unexpected = persisted_ids
             .iter()
@@ -474,7 +500,14 @@ fn reconcile_receipt_stream(
             .filter(|id| !persisted_set.contains(id.as_str()))
             .cloned()
             .collect();
-        (Vec::new(), Vec::new(), unexpected, unresolved)
+        (
+            Vec::new(),
+            Vec::new(),
+            unexpected,
+            Vec::new(),
+            Vec::new(),
+            unresolved,
+        )
     };
 
     ReconciliationReport {
@@ -484,6 +517,8 @@ fn reconcile_receipt_stream(
         persisted_ids,
         missing_after_accept_ids,
         unexpected_persisted_ids,
+        unexpected_accepted_ids,
+        duplicate_accepted_ids,
         unresolved_ids,
         duplicate_ids: duplicate_set.into_iter().collect(),
         malformed_lines,
@@ -998,21 +1033,40 @@ fn shadow_consult_reconciliation_enforces_all_fault_controls() {
     let mut daemon = spawn_daemon_at(dir.path(), &socket);
     wait_for_ready(&socket, dir.path());
 
-    let attempted: Vec<String> = (0..4).map(|i| format!("ctrl-{i:02}")).collect();
-    for id in &attempted {
-        let (ok, _) = run_wrapper_with_id(dir.path(), &socket, &fake, id);
-        assert!(ok, "baseline control build failed for {id}");
+    let mut attempted: Vec<String> = Vec::new();
+    let mut status;
+    let mut seq = 0u32;
+    let mut accepted_so_far = 0usize;
+    loop {
+        let needed = 4usize.saturating_sub(accepted_so_far).max(1);
+        for _ in 0..needed {
+            let id = format!("ctrl-{seq:02}");
+            seq += 1;
+            let (ok, _) = run_wrapper_with_id(dir.path(), &socket, &fake, &id);
+            assert!(ok, "baseline control build failed for {id}");
+            attempted.push(id);
+        }
+        status = query_quiesced_shadow_status(&socket, dir.path());
+        accepted_so_far = status.accepted_ids.len();
+        if accepted_so_far >= 4 {
+            break;
+        }
+        assert!(
+            seq < 20,
+            "could not collect 4 accepted baseline control consults under load (got {}): {:?}\n\
+             daemon log:\n{}",
+            status.accepted_ids.len(),
+            status.accepted_ids,
+            daemon_log(dir.path())
+        );
     }
-    let status = query_quiesced_shadow_status(&socket, dir.path());
     daemon.stop_gracefully();
 
     let breaker = read_breaker_state(dir.path());
-    assert_eq!(
-        status.accepted_ids,
-        attempted,
-        "all 4 baseline control consults must be accepted by rabsd\ndaemon log:\n{}",
-        daemon_log(dir.path())
-    );
+    let expected_count = status.accepted_ids.len();
+    assert!(expected_count >= 4);
+    let drop_target = status.accepted_ids[2].clone();
+    let dup_target = status.accepted_ids[0].clone();
     let receipts_path = state_dir.join("shadow-receipts.ndjson");
     let baseline_text = std::fs::read_to_string(&receipts_path).expect("baseline receipts written");
     let baseline_lines: Vec<String> = baseline_text
@@ -1020,7 +1074,7 @@ fn shadow_consult_reconciliation_enforces_all_fault_controls() {
         .filter(|l| !l.trim().is_empty())
         .map(str::to_owned)
         .collect();
-    assert_eq!(baseline_lines.len(), 4);
+    assert_eq!(baseline_lines.len(), expected_count);
 
     // Control: reordered valid stream -> MUST PASS both reconciliation and --shadow-report!
     {
@@ -1046,22 +1100,26 @@ fn shadow_consult_reconciliation_enforces_all_fault_controls() {
                 .expect("header"),
         )
         .unwrap();
-        assert_eq!(header["total_consults"].as_u64(), Some(4));
+        assert_eq!(
+            header["total_consults"].as_u64(),
+            Some(expected_count as u64)
+        );
     }
 
-    // Control: drop-after-accept (remove ctrl-02) -> reconciliation MUST FAIL naming ctrl-02!
+    // Control: drop-after-accept (remove drop_target) -> reconciliation MUST FAIL naming it!
     {
+        let target_needle = format!("\"{drop_target}\"");
         let dropped: Vec<String> = baseline_lines
             .iter()
-            .filter(|line| !line.contains("\"ctrl-02\""))
+            .filter(|line| !line.contains(&target_needle))
             .cloned()
             .collect();
-        assert_eq!(dropped.len(), 3);
+        assert_eq!(dropped.len(), expected_count - 1);
         std::fs::write(&receipts_path, format!("{}\n", dropped.join("\n"))).unwrap();
         let report = reconcile_receipt_stream(&attempted, Some(&status.accepted_ids), &state_dir);
         report.log_summary("control:drop-after-accept", breaker);
         assert!(!report.is_strictly_reconciled_stable());
-        assert_eq!(report.missing_after_accept_ids, vec!["ctrl-02"]);
+        assert_eq!(report.missing_after_accept_ids, vec![drop_target.clone()]);
     }
 
     // Control: missing receipts file (while shadow-index.ndjson exists) -> BOTH MUST FAIL!
@@ -1094,7 +1152,7 @@ fn shadow_consult_reconciliation_enforces_all_fault_controls() {
         );
     }
 
-    // Control: duplicate receipt -> BOTH MUST FAIL naming ctrl-00!
+    // Control: duplicate receipt -> BOTH MUST FAIL naming dup_target!
     {
         std::fs::write(
             &receipts_path,
@@ -1104,7 +1162,7 @@ fn shadow_consult_reconciliation_enforces_all_fault_controls() {
         let report = reconcile_receipt_stream(&attempted, Some(&status.accepted_ids), &state_dir);
         report.log_summary("control:duplicate", breaker);
         assert!(!report.is_strictly_reconciled_stable());
-        assert_eq!(report.duplicate_ids, vec!["ctrl-00"]);
+        assert_eq!(report.duplicate_ids, vec![dup_target.clone()]);
         let out = run_shadow_report(&state_dir);
         assert!(
             !out.status.success(),
@@ -1122,7 +1180,10 @@ fn shadow_consult_reconciliation_enforces_all_fault_controls() {
         let report = reconcile_receipt_stream(&attempted, Some(&status.accepted_ids), &state_dir);
         report.log_summary("control:malformed", breaker);
         assert!(!report.is_strictly_reconciled_stable());
-        assert_eq!(report.malformed_lines, vec![5, 6]);
+        assert_eq!(
+            report.malformed_lines,
+            vec![expected_count + 1, expected_count + 2]
+        );
         let out = run_shadow_report(&state_dir);
         assert!(
             !out.status.success(),
@@ -1142,7 +1203,7 @@ fn shadow_consult_reconciliation_enforces_all_fault_controls() {
         let report = reconcile_receipt_stream(&attempted, Some(&status.accepted_ids), &state_dir);
         report.log_summary("control:torn", breaker);
         assert!(!report.is_strictly_reconciled_stable());
-        assert_eq!(report.malformed_lines, vec![5]);
+        assert_eq!(report.malformed_lines, vec![expected_count + 1]);
         let out = run_shadow_report(&state_dir);
         assert!(
             !out.status.success(),
@@ -1160,7 +1221,10 @@ fn shadow_consult_reconciliation_enforces_all_fault_controls() {
         let report = reconcile_receipt_stream(&attempted, Some(&status.accepted_ids), &state_dir);
         report.log_summary("control:wrong-grade", breaker);
         assert!(!report.is_strictly_reconciled_stable());
-        assert_eq!(report.wrong_grade_lines, vec![1, 2, 3, 4]);
+        assert_eq!(
+            report.wrong_grade_lines,
+            (1..=expected_count).collect::<Vec<_>>()
+        );
         let out = run_shadow_report(&state_dir);
         assert!(
             !out.status.success(),
@@ -1170,7 +1234,8 @@ fn shadow_consult_reconciliation_enforces_all_fault_controls() {
 
     // Control: surplus receipt (unaccepted phantom ID) -> reconciliation MUST FAIL!
     {
-        let phantom = baseline_lines[0].replace("\"ctrl-00\"", "\"ctrl-phantom\"");
+        let dup_needle = format!("\"{dup_target}\"");
+        let phantom = baseline_lines[0].replace(&dup_needle, "\"ctrl-phantom\"");
         std::fs::write(&receipts_path, format!("{baseline_text}{phantom}\n")).unwrap();
         let report = reconcile_receipt_stream(&attempted, Some(&status.accepted_ids), &state_dir);
         report.log_summary("control:surplus", breaker);

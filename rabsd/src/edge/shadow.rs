@@ -56,9 +56,14 @@ pub struct ShadowDecision {
 }
 
 /// Bounded in-memory retention of accepted consult IDs exposed on daemon status
-/// so long-running production daemons never accumulate unbounded memory while
-/// bounded soak/chaos runs observe exact accepted-ID identity sets.
-pub const MAX_RETAINED_ACCEPTED_IDS: usize = 4096;
+/// so long-running production daemons never accumulate unbounded memory and
+/// `rabsd --coord-status` replies always stay well below frame size limits
+/// (`MAX_FRAME_BYTES = 64 KiB`, CLI `MAX_REPLY_BYTES = 256 KiB`).
+pub const MAX_RETAINED_ACCEPTED_IDS: usize = 512;
+
+/// Hard wire-size budget (in JSON bytes, counting quotes and comma per ID) for
+/// `accepted_ids` in `ShadowStatusSnapshot`.
+pub const MAX_RETAINED_ACCEPTED_ID_BYTES: usize = 32 * 1024;
 
 /// Snapshot of daemon-side shadow consult acceptance and persistence counters.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -433,7 +438,8 @@ pub struct ShadowPlane {
     accepted_consults: u64,
     persisted_receipts: u64,
     failed_receipts: u64,
-    accepted_ids: VecDeque<String>,
+    accepted_ids: VecDeque<(String, usize)>,
+    accepted_id_bytes: usize,
     accepted_ids_truncated: bool,
 }
 
@@ -462,6 +468,7 @@ impl ShadowPlane {
             persisted_receipts: 0,
             failed_receipts: 0,
             accepted_ids: VecDeque::new(),
+            accepted_id_bytes: 0,
             accepted_ids_truncated: false,
         })
     }
@@ -495,11 +502,26 @@ impl ShadowPlane {
             .filter(|id| !id.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| next_fallback_consult_id(trace));
-        if self.accepted_ids.len() >= MAX_RETAINED_ACCEPTED_IDS {
-            self.accepted_ids.pop_front();
+        let consult_id_json =
+            serde_json::to_string(&consult_id).unwrap_or_else(|_| "\"\"".to_string());
+        let entry_wire_bytes = consult_id_json.len().saturating_add(1);
+        while self.accepted_ids.len() >= MAX_RETAINED_ACCEPTED_IDS
+            || (!self.accepted_ids.is_empty()
+                && self.accepted_id_bytes.saturating_add(entry_wire_bytes)
+                    > MAX_RETAINED_ACCEPTED_ID_BYTES)
+        {
+            if let Some((_, evicted_wire_bytes)) = self.accepted_ids.pop_front() {
+                self.accepted_id_bytes = self.accepted_id_bytes.saturating_sub(evicted_wire_bytes);
+                self.accepted_ids_truncated = true;
+            }
+        }
+        if entry_wire_bytes <= MAX_RETAINED_ACCEPTED_ID_BYTES {
+            self.accepted_id_bytes = self.accepted_id_bytes.saturating_add(entry_wire_bytes);
+            self.accepted_ids
+                .push_back((consult_id.clone(), entry_wire_bytes));
+        } else {
             self.accepted_ids_truncated = true;
         }
-        self.accepted_ids.push_back(consult_id.clone());
 
         let descriptor = shadow_descriptor(observation);
         let breakdown = compute_action_key(&descriptor);
@@ -517,8 +539,6 @@ impl ShadowPlane {
             serde_json::to_string(argv_redacted.first().map(String::as_str).unwrap_or(""))
                 .unwrap_or_else(|_| "\"\"".to_string());
         let trace_json = serde_json::to_string(trace).unwrap_or_else(|_| "\"\"".to_string());
-        let consult_id_json =
-            serde_json::to_string(&consult_id).unwrap_or_else(|_| "\"\"".to_string());
         let receipt = format!(
             "{{\"v\":1,\"kind\":\"shadow-receipt\",\"trace\":{trace_json},\
              \"consult_id\":{consult_id_json},\
@@ -566,7 +586,7 @@ impl ShadowPlane {
             persisted_receipts: self.persisted_receipts,
             failed_receipts: self.failed_receipts,
             accepted_ids_truncated: self.accepted_ids_truncated,
-            accepted_ids: self.accepted_ids.iter().cloned().collect(),
+            accepted_ids: self.accepted_ids.iter().map(|(id, _)| id.clone()).collect(),
         }
     }
 }
@@ -768,26 +788,35 @@ pub struct ShadowReconciliation {
     pub persisted_ids: Vec<String>,
     pub missing_after_accept_ids: Vec<String>,
     pub unexpected_persisted_ids: Vec<String>,
+    pub unexpected_accepted_ids: Vec<String>,
+    pub duplicate_accepted_ids: Vec<String>,
     pub unresolved_ids: Vec<String>,
     pub duplicate_ids: Vec<String>,
     pub malformed_lines: Vec<usize>,
     pub wrong_kind_lines: Vec<usize>,
     pub wrong_grade_lines: Vec<usize>,
     pub missing_id_lines: Vec<usize>,
+    pub file_missing: bool,
+    pub empty_file: bool,
     pub read_error: Option<String>,
 }
 
 impl ShadowReconciliation {
     /// True when the receipt stream is readable and clean with zero INV-4 faults,
-    /// accepted IDs are known and non-empty, and `persisted == accepted` 1:1 by identity.
+    /// accepted IDs are known, unique, non-empty, and a subset of attempted IDs,
+    /// and `persisted == accepted` 1:1 by identity.
     #[must_use]
     pub fn is_strictly_reconciled_stable(&self) -> bool {
         self.read_error.is_none()
+            && !self.file_missing
+            && !self.empty_file
             && self.has_zero_stream_faults()
+            && self.duplicate_accepted_ids.is_empty()
+            && self.unexpected_accepted_ids.is_empty()
             && self
                 .accepted_ids
                 .as_ref()
-                .is_some_and(|ids| !ids.is_empty())
+                .is_some_and(|ids| !ids.is_empty() && ids.len() == self.persisted_ids.len())
             && self.missing_after_accept_ids.is_empty()
             && self.unexpected_persisted_ids.is_empty()
     }
@@ -829,12 +858,16 @@ pub fn reconcile_shadow_consults(
                 persisted_ids: Vec::new(),
                 missing_after_accept_ids: Vec::new(),
                 unexpected_persisted_ids: Vec::new(),
+                unexpected_accepted_ids: Vec::new(),
+                duplicate_accepted_ids: Vec::new(),
                 unresolved_ids: Vec::new(),
                 duplicate_ids: Vec::new(),
                 malformed_lines: Vec::new(),
                 wrong_kind_lines: Vec::new(),
                 wrong_grade_lines: Vec::new(),
                 missing_id_lines: Vec::new(),
+                file_missing: false,
+                empty_file: false,
                 read_error: Some(error.to_string()),
             };
         }
@@ -847,9 +880,17 @@ pub fn reconcile_shadow_consults(
         abandoned_before_accept_ids,
         missing_after_accept_ids,
         unexpected_persisted_ids,
+        unexpected_accepted_ids,
+        duplicate_accepted_ids,
         unresolved_ids,
     ) = if let Some(accepted) = accepted_ids {
-        let accepted_set: BTreeSet<&str> = accepted.iter().map(String::as_str).collect();
+        let mut accepted_set: BTreeSet<&str> = BTreeSet::new();
+        let mut duplicate_accepted: BTreeSet<String> = BTreeSet::new();
+        for id in accepted {
+            if !accepted_set.insert(id.as_str()) {
+                duplicate_accepted.insert(id.clone());
+            }
+        }
         let abandoned = attempted_ids
             .iter()
             .filter(|id| !accepted_set.contains(id.as_str()))
@@ -866,7 +907,19 @@ pub fn reconcile_shadow_consults(
             .filter(|id| !accepted_set.contains(id.as_str()))
             .cloned()
             .collect();
-        (abandoned, missing_after_accept, unexpected, Vec::new())
+        let unexpected_accepted = accepted
+            .iter()
+            .filter(|id| !attempted_set.contains(id.as_str()))
+            .cloned()
+            .collect();
+        (
+            abandoned,
+            missing_after_accept,
+            unexpected,
+            unexpected_accepted,
+            duplicate_accepted.into_iter().collect(),
+            Vec::new(),
+        )
     } else {
         let unexpected = audit
             .persisted_ids
@@ -879,7 +932,14 @@ pub fn reconcile_shadow_consults(
             .filter(|id| !persisted_set.contains(id.as_str()))
             .cloned()
             .collect();
-        (Vec::new(), Vec::new(), unexpected, unresolved)
+        (
+            Vec::new(),
+            Vec::new(),
+            unexpected,
+            Vec::new(),
+            Vec::new(),
+            unresolved,
+        )
     };
 
     ShadowReconciliation {
@@ -889,12 +949,16 @@ pub fn reconcile_shadow_consults(
         persisted_ids: audit.persisted_ids,
         missing_after_accept_ids,
         unexpected_persisted_ids,
+        unexpected_accepted_ids,
+        duplicate_accepted_ids,
         unresolved_ids,
         duplicate_ids: audit.duplicate_ids,
         malformed_lines: audit.malformed_lines,
         wrong_kind_lines: audit.wrong_kind_lines,
         wrong_grade_lines: audit.wrong_grade_lines,
         missing_id_lines: audit.missing_id_lines,
+        file_missing: audit.file_missing,
+        empty_file: audit.empty_file,
         read_error: None,
     }
 }
@@ -946,8 +1010,9 @@ pub fn shadow_report(state_dir: &std::path::Path) -> std::io::Result<String> {
         "{{\"v\":1,\"kind\":\"shadow-report\",\"total_consults\":{total},\"grade\":\"shadow-upper-bound\"}}"
     )];
     for (class, (consults, hits)) in audit.per_class {
+        let class_json = serde_json::to_string(&class).unwrap_or_else(|_| "\"\"".to_owned());
         lines.push(format!(
-            "{{\"class\":\"{class}\",\"consults\":{consults},\"hit_upper_bound\":{hits}}}"
+            "{{\"class\":{class_json},\"consults\":{consults},\"hit_upper_bound\":{hits}}}"
         ));
     }
     Ok(lines.join("\n"))
@@ -1401,6 +1466,35 @@ mod tests {
         assert_eq!(crash.persisted_ids, vec!["cid-1"]);
         assert_eq!(crash.unresolved_ids, vec!["cid-2"]);
 
+        // Duplicate or unattempted accepted_ids -> reconciliation MUST reject!
+        std::fs::write(&receipts_path, &first_only).unwrap();
+        let dup_accepted = reconcile_shadow_consults(
+            &["cid-1".into()],
+            Some(&["cid-1".into(), "cid-1".into()]),
+            dir.path(),
+        );
+        assert!(!dup_accepted.is_strictly_reconciled_stable());
+        assert_eq!(dup_accepted.duplicate_accepted_ids, vec!["cid-1"]);
+        let ghost_accepted =
+            reconcile_shadow_consults(&["cid-other".into()], Some(&["cid-1".into()]), dir.path());
+        assert!(!ghost_accepted.is_strictly_reconciled_stable());
+        assert_eq!(ghost_accepted.unexpected_accepted_ids, vec!["cid-1"]);
+
+        // Crafted class name with JSON metacharacters -> shadow_report still emits valid JSON.
+        let escaped_class_row = valid_text
+            .lines()
+            .next()
+            .unwrap()
+            .replace("RustcWorkspaceCompile", r#"Class\"With\\Quotes"#);
+        std::fs::write(&receipts_path, format!("{escaped_class_row}\n")).unwrap();
+        let report_with_quotes = shadow_report(dir.path()).unwrap();
+        for line in report_with_quotes.lines() {
+            assert!(
+                serde_json::from_str::<serde_json::Value>(line).is_ok(),
+                "shadow_report emitted invalid JSON: {line}"
+            );
+        }
+
         // Unreadable receipts path (directory at path) -> fails on root and non-root alike.
         let unreadable_dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(unreadable_dir.path().join("shadow-receipts.ndjson")).unwrap();
@@ -1413,5 +1507,42 @@ mod tests {
         assert!(unreadable_rec.read_error.is_some());
         assert!(!unreadable_rec.is_strictly_reconciled_stable());
         assert!(!unreadable_rec.is_crash_clean());
+    }
+
+    #[test]
+    fn accepted_ids_retention_is_byte_and_count_bounded_for_status_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut plane = ShadowPlane::open(dir.path()).unwrap();
+        let invocation = observation(&["/tc/rustc", "--crate-name", "fx"]);
+
+        // 400 consults with 128-byte IDs = ~52 KiB if unbounded; must cap under 32 KiB
+        // so `rabsd --coord-status` never exceeds frame limits on long-running daemons.
+        let prefix = "x".repeat(120);
+        for i in 0..400u32 {
+            let id = format!("{prefix}-{i:07}");
+            assert_eq!(id.len(), 128);
+            plane
+                .on_consult_with_id("conn", Some(&id), &invocation, |_| "leader")
+                .unwrap();
+        }
+        let snap = plane.status_snapshot();
+        assert_eq!(snap.accepted_consults, 400);
+        assert_eq!(snap.persisted_receipts, 400);
+        assert_eq!(snap.failed_receipts, 0);
+        assert!(
+            snap.accepted_ids_truncated,
+            "byte cap must evict oldest IDs and set accepted_ids_truncated"
+        );
+        assert!(snap.accepted_ids.len() <= MAX_RETAINED_ACCEPTED_IDS);
+        let serialized_len = serde_json::to_string(&snap.accepted_ids).unwrap().len();
+        assert!(
+            serialized_len <= MAX_RETAINED_ACCEPTED_ID_BYTES + 2,
+            "accepted_ids JSON ({serialized_len} bytes) exceeded status frame budget"
+        );
+        assert_eq!(
+            snap.accepted_ids.last().map(String::as_str),
+            Some(format!("{prefix}-0000399").as_str()),
+            "retention ring must preserve the most recent accepted IDs"
+        );
     }
 }
