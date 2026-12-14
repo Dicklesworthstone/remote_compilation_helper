@@ -111,6 +111,7 @@ impl EdgeLimits {
 #[derive(Clone)]
 struct EdgeServices {
     shadow: std::sync::Arc<std::sync::Mutex<crate::edge::shadow::ShadowPlane>>,
+    incidents: std::sync::Arc<std::sync::Mutex<crate::edge::incident::IncidentStore>>,
     coord: crate::coord::live::EdgeSubscriber,
     prepared_operations:
         Option<std::sync::Arc<crate::coord::prepared_operation::PreparedOperationStore>>,
@@ -454,6 +455,11 @@ async fn serve(
         crate::edge::shadow::ShadowPlane::open(&config.state_dir)
             .map_err(|e| format!("shadow plane open: {e}"))?,
     ));
+    // Authoritative incident journal & bundle collector (R008).
+    let incidents = std::sync::Arc::new(std::sync::Mutex::new(
+        crate::edge::incident::IncidentStore::open(&config.state_dir, "rabsd")
+            .map_err(|e| format!("incident store open: {e}"))?,
+    ));
 
     // Acceptor and connections remain region-owned. Each admitted blocking
     // operation also owns a join guard; abort cannot leave a detached writer.
@@ -461,6 +467,7 @@ async fn serve(
     let canonical_only = canonical.is_some();
     let services = EdgeServices {
         shadow,
+        incidents,
         coord: config.coord.clone(),
         prepared_operations: config.prepared_operations.clone(),
         live: config
@@ -644,6 +651,7 @@ async fn handle_connection(
     let mut stream = EdgeStream::with_capacity(FRAME_READ_BUFFER_BYTES, stream);
     let EdgeServices {
         shadow,
+        incidents,
         coord,
         prepared_operations,
         live,
@@ -683,6 +691,20 @@ async fn handle_connection(
             "rabsd-edge-admission-refused",
             &[("trace", &trace), ("refusal", &format!("{refused:?}"))],
         );
+        record_daemon_signal_on_lane(
+            &limits.control,
+            std::sync::Arc::clone(&incidents),
+            crate::edge::incident::DaemonIncidentSignal {
+                class: rabs_protocol::incident_bundle::IncidentClass::WorkerIdentityMismatch,
+                incident_id: format!("edge-admission-{id}"),
+                signal_code: "EDGE-ADMISSION-REFUSED".to_owned(),
+                summary: format!("admission refused for connection {trace}: {refused:?}"),
+                containment_action: Some("connection refused by admission policy".to_owned()),
+                containment_confirmed: true,
+                involved_request_ids: vec![id],
+            },
+        )
+        .await;
         let _ = write_frame(&mut stream, &refusal("admission", &format!("{refused:?}"))).await;
         return;
     }
@@ -715,6 +737,21 @@ async fn handle_connection(
             }
         }
         Negotiation::Refused(refused) => {
+            record_daemon_signal_on_lane(
+                &limits.control,
+                std::sync::Arc::clone(&incidents),
+                crate::edge::incident::DaemonIncidentSignal {
+                    class:
+                        rabs_protocol::incident_bundle::IncidentClass::ProtocolCompatibilityFailure,
+                    incident_id: format!("edge-protocol-refusal-{id}"),
+                    signal_code: "J002-VERSION-REFUSED".to_owned(),
+                    summary: format!("protocol negotiation refused on {trace}: {refused:?}"),
+                    containment_action: Some("refused session without downgrade".to_owned()),
+                    containment_confirmed: true,
+                    involved_request_ids: vec![id],
+                },
+            )
+            .await;
             let _ = write_frame(&mut stream, &refusal("version", &format!("{refused:?}"))).await;
             return;
         }
@@ -739,6 +776,14 @@ async fn handle_connection(
                     "canonical-build-socket",
                     "this operation grants only canonical compiler and selected native requests",
                 )
+            }
+            Ok(value)
+                if matches!(
+                    value.get("kind").and_then(|k| k.as_str()),
+                    Some("incident-record" | "incident-bundle" | "incident-list")
+                ) =>
+            {
+                incident_on_lane(&limits.control, std::sync::Arc::clone(&incidents), value).await
             }
             Ok(value) if value.get("kind").and_then(|k| k.as_str()) == Some("status") => {
                 let remote = live
@@ -1136,6 +1181,98 @@ fn shadow_reply(
         }
     };
     (reply, joined)
+}
+
+async fn record_daemon_signal_on_lane(
+    lane: &Limit,
+    incidents: std::sync::Arc<std::sync::Mutex<crate::edge::incident::IncidentStore>>,
+    signal: crate::edge::incident::DaemonIncidentSignal,
+) {
+    if let Ok(mut work) = lane.spawn(move || {
+        if let Ok(mut store) = incidents.lock() {
+            store.record_daemon_signal(&signal);
+        }
+    }) {
+        let _ = work.wait().await;
+    }
+}
+
+async fn incident_on_lane(
+    lane: &Limit,
+    incidents: std::sync::Arc<std::sync::Mutex<crate::edge::incident::IncidentStore>>,
+    request: serde_json::Value,
+) -> String {
+    let result = match lane.spawn(move || {
+        let kind = request
+            .get("kind")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        match kind {
+            "incident-record" => match incidents.lock() {
+                Ok(mut store) => match store.record_event(&request) {
+                    Ok(reply) => reply.to_string(),
+                    Err(detail) => refusal("bad-incident-record", &detail),
+                },
+                Err(_) => refusal("incident-unavailable", "incident store lock poisoned"),
+            },
+            "incident-bundle" => {
+                if request
+                    .get("advisory")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    let Some(class) = request
+                        .get("class")
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(rabs_protocol::incident_bundle::IncidentClass::from_str_id)
+                    else {
+                        return refusal(
+                            "bad-incident-class",
+                            "advisory bundle requires a valid incident class",
+                        );
+                    };
+                    let seq = request
+                        .get("seq")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    let reqs: Vec<u64> = request
+                        .get("involved_request_ids")
+                        .and_then(serde_json::Value::as_array)
+                        .map(|a| a.iter().filter_map(serde_json::Value::as_u64).collect())
+                        .unwrap_or_default();
+                    return crate::edge::incident::advisory_bundle_json(class, seq, reqs)
+                        .to_string();
+                }
+                let Some(incident_id) = request
+                    .get("incident_id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                else {
+                    return refusal("bad-incident-bundle", "missing incident_id");
+                };
+                let namespace = request.get("namespace").and_then(serde_json::Value::as_str);
+                match incidents.lock() {
+                    Ok(store) => match store.collect_bundle(incident_id, namespace) {
+                        Ok(reply) => reply.to_string(),
+                        Err(detail) => refusal("incident-not-found", &detail),
+                    },
+                    Err(_) => refusal("incident-unavailable", "incident store lock poisoned"),
+                }
+            }
+            "incident-list" => {
+                let namespace = request.get("namespace").and_then(serde_json::Value::as_str);
+                match incidents.lock() {
+                    Ok(store) => store.list_incidents(namespace).to_string(),
+                    Err(_) => refusal("incident-unavailable", "incident store lock poisoned"),
+                }
+            }
+            other => refusal("unknown-incident-frame", other),
+        }
+    }) {
+        Ok(mut work) => work.wait().await,
+        Err(error) => Err(error),
+    };
+    result.unwrap_or_else(|error| refusal("incident-capacity", &error.to_string()))
 }
 
 async fn status_on_lane(

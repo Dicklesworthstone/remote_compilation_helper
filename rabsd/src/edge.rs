@@ -25,6 +25,7 @@
 //!   `coord::live` / `coord::canonical_local`):
 //!   - [`server`]: Unix-socket wrapper server, admission preflight, live-dependency consults
 //!   - [`shadow`]: shadow-plane consult descriptor and receipt/index recorder
+//!   - [`incident`]: live authoritative incident journal, receipt reuse, and v2 bundle collector (R008)
 //!   - [`live_facts`]: descriptor-relative stable file reading and toolchain probing
 //!   - [`dep_info`]: `.d` dep-info parsing and rewriting during output installation
 //!   - [`destination_arbiter`]: atomic scoped output reservation and installation
@@ -41,6 +42,7 @@
 pub mod dep_info;
 pub mod destination_arbiter;
 pub mod diagnostic_rewrite;
+pub mod incident;
 pub mod live_facts;
 pub mod server;
 pub mod shadow;

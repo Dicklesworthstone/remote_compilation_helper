@@ -431,6 +431,10 @@ fn run_connection(
         shadow: Arc::new(std::sync::Mutex::new(
             crate::edge::shadow::ShadowPlane::open(&fixture.root.join("shadow")).unwrap(),
         )),
+        incidents: Arc::new(std::sync::Mutex::new(
+            crate::edge::incident::IncidentStore::open(&fixture.root.join("shadow"), "rabsd-test")
+                .unwrap(),
+        )),
         coord: fixture.coord.edge_subscriber(),
         prepared_operations: None,
         live: Some(Arc::clone(&fixture.live)),
@@ -685,6 +689,13 @@ fn canonical_drain_waits_for_acknowledged_publication_after_wrapper_exit() {
     let services = EdgeServices {
         shadow: Arc::new(std::sync::Mutex::new(
             crate::edge::shadow::ShadowPlane::open(&fixture.root.join("drain-shadow")).unwrap(),
+        )),
+        incidents: Arc::new(std::sync::Mutex::new(
+            crate::edge::incident::IncidentStore::open(
+                &fixture.root.join("drain-shadow"),
+                "rabsd-test",
+            )
+            .unwrap(),
         )),
         coord: fixture.coord.edge_subscriber(),
         prepared_operations: None,

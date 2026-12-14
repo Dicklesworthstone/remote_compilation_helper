@@ -9,8 +9,14 @@
 //! only) and every bundle links its runbook section; the runbook doc
 //! is compiled in so prose and registry cannot drift.
 
+use crate::redaction::{
+    DataClass, REDACTED, bounded_excerpt, classify_env_key, redact_argv, redact_path,
+    scrub_url_userinfo,
+};
+use std::collections::BTreeSet;
+
 /// The thirteen incident classes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[allow(missing_docs)]
 pub enum IncidentClass {
     IncorrectResultDivergence,
@@ -204,29 +210,514 @@ impl IncidentClass {
             },
         }
     }
+    /// Stable kebab-case identifier matching the runbook anchor.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        self.profile().runbook_anchor
+    }
+
+    /// Parse an incident class from either its kebab-case anchor (`"secret-exposure"`)
+    /// or its PascalCase enum name (`"SecretExposure"`).
+    #[must_use]
+    pub fn from_str_id(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "incorrect-result-divergence" | "IncorrectResultDivergence" => {
+                Some(Self::IncorrectResultDivergence)
+            }
+            "object-corruption" | "ObjectCorruption" => Some(Self::ObjectCorruption),
+            "publication-fence-violation" | "PublicationFenceViolation" => {
+                Some(Self::PublicationFenceViolation)
+            }
+            "orphan-process-or-resource" | "OrphanProcessOrResource" => {
+                Some(Self::OrphanProcessOrResource)
+            }
+            "protocol-compatibility-failure" | "ProtocolCompatibilityFailure" => {
+                Some(Self::ProtocolCompatibilityFailure)
+            }
+            "worker-identity-mismatch" | "WorkerIdentityMismatch" => {
+                Some(Self::WorkerIdentityMismatch)
+            }
+            "secret-exposure" | "SecretExposure" => Some(Self::SecretExposure),
+            "storage-exhaustion" | "StorageExhaustion" => Some(Self::StorageExhaustion),
+            "scheduler-pressure-collapse" | "SchedulerPressureCollapse" => {
+                Some(Self::SchedulerPressureCollapse)
+            }
+            "cancellation-hang" | "CancellationHang" => Some(Self::CancellationHang),
+            "reconciliation-conflict" | "ReconciliationConflict" => {
+                Some(Self::ReconciliationConflict)
+            }
+            "key-instability-regression" | "KeyInstabilityRegression" => {
+                Some(Self::KeyInstabilityRegression)
+            }
+            "hit-rate-fragmentation" | "HitRateFragmentation" => Some(Self::HitRateFragmentation),
+            _ => None,
+        }
+    }
 }
 
-/// A generated incident bundle (redaction-safe: ids and stable
-/// strings only).
+/// Schema version of legacy profile-only advisory incident bundles (R008 v1).
+pub const LEGACY_INCIDENT_BUNDLE_SCHEMA_VERSION: u32 = 1;
+
+/// Schema version of authoritative incident bundles distinguishing
+/// recommended, attempted, confirmed, and unavailable observations (R008 v2).
+pub const INCIDENT_BUNDLE_SCHEMA_VERSION: u32 = 2;
+
+/// Maximum characters retained in any free-form incident text field after A007 redaction.
+pub const MAX_INCIDENT_TEXT_CHARS: usize = 256;
+
+/// Maximum observations/attempts retained per section of an incident bundle.
+pub const MAX_INCIDENT_ITEMS: usize = 64;
+
+/// Compatibility classification for a stored incident bundle schema version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BundleSchemaCompatibility {
+    /// Legacy v1 advisory-only bundle; must be imported as advisory and never promoted to confirmed.
+    LegacyV1Advisory,
+    /// Current v2 authoritative incident bundle schema.
+    CurrentV2,
+}
+
+/// Validate a stored incident bundle schema version (fail-closed on unknown versions).
+///
+/// # Errors
+/// Returns a diagnostic describing the unsupported version.
+pub fn validate_bundle_schema_version(version: u32) -> Result<BundleSchemaCompatibility, String> {
+    match version {
+        LEGACY_INCIDENT_BUNDLE_SCHEMA_VERSION => Ok(BundleSchemaCompatibility::LegacyV1Advisory),
+        INCIDENT_BUNDLE_SCHEMA_VERSION => Ok(BundleSchemaCompatibility::CurrentV2),
+        other => Err(format!(
+            "unsupported incident bundle schema version {other} (supported: {}, {})",
+            LEGACY_INCIDENT_BUNDLE_SCHEMA_VERSION, INCIDENT_BUNDLE_SCHEMA_VERSION
+        )),
+    }
+}
+
+/// Epistemic standing of a containment action, evidence item, or recovery step.
+///
+/// Advisory guidance (`Recommended`) is structurally distinct from executed
+/// attempts (`Attempted`), authoritative completions (`Confirmed`), and missing
+/// or stale evidence (`Unavailable`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ActionStanding {
+    /// Static runbook/profile recommendation only; never evidence of execution.
+    Recommended,
+    /// Authoritative process attempted the action (pending or failed).
+    Attempted,
+    /// Authoritative process confirmed completion with a durable observation/receipt.
+    Confirmed,
+    /// Required evidence or authoritative observation is missing, stale, or unreachable.
+    Unavailable,
+}
+
+impl ActionStanding {
+    /// Canonical lowercase wire token.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Recommended => "recommended",
+            Self::Attempted => "attempted",
+            Self::Confirmed => "confirmed",
+            Self::Unavailable => "unavailable",
+        }
+    }
+
+    /// Parse a canonical lowercase wire token.
+    #[must_use]
+    pub fn from_str_id(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "recommended" => Some(Self::Recommended),
+            "attempted" => Some(Self::Attempted),
+            "confirmed" => Some(Self::Confirmed),
+            "unavailable" => Some(Self::Unavailable),
+            _ => None,
+        }
+    }
+}
+
+/// Authoritative lifecycle state of an incident.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IncidentLifecycleState {
+    /// Advisory template or imported legacy v1 bundle (no live authoritative confirmation).
+    AdvisoryOnly,
+    /// Detection observed by authoritative process; containment not yet confirmed.
+    Detected,
+    /// Containment was attempted by authoritative process and failed or remained incomplete.
+    ContainmentFailed,
+    /// Containment confirmed by authoritative process; recovery still pending.
+    Contained,
+    /// Recovery confirmed by authoritative process after containment.
+    Recovered,
+}
+
+impl IncidentLifecycleState {
+    /// Canonical lowercase wire token.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AdvisoryOnly => "advisory-only",
+            Self::Detected => "detected",
+            Self::ContainmentFailed => "containment-failed",
+            Self::Contained => "contained",
+            Self::Recovered => "recovered",
+        }
+    }
+}
+
+/// Redact secrets, URL credentials, `KEY=VALUE` / `KEY: VALUE` / `Bearer <token>`
+/// secret assignments, and raw home paths from free-form incident text, then bound
+/// the result to `MAX_INCIDENT_TEXT_CHARS`.
+#[must_use]
+pub fn sanitize_incident_text(text: &str, home_dir: Option<&str>) -> String {
+    let stripped: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let tokens: Vec<&str> = stripped.split_whitespace().collect();
+    if tokens.is_empty() {
+        return String::new();
+    }
+    let argv_redacted = redact_argv(&tokens);
+    let mut cleaned = Vec::with_capacity(argv_redacted.len());
+    let mut redact_next = false;
+    for token in argv_redacted {
+        if redact_next {
+            if is_auth_scheme_token(&token) {
+                cleaned.push(token);
+                continue;
+            }
+            cleaned.push(REDACTED.to_owned());
+            redact_next = false;
+            continue;
+        }
+        if is_auth_scheme_token(&token) {
+            cleaned.push(token);
+            redact_next = true;
+            continue;
+        }
+        let token = scrub_url_userinfo(&token);
+        let (token, next_is_secret) = redact_inline_secret_assignment(&token, true);
+        let token = redact_home_prefixes(&token, home_dir);
+        cleaned.push(token);
+        if next_is_secret {
+            redact_next = true;
+        }
+    }
+    bounded_excerpt(&cleaned.join(" "), MAX_INCIDENT_TEXT_CHARS)
+}
+
+/// Sanitize structured incident identifiers (`incident_id`, `namespace`, `receipt_ref`,
+/// `item_key`, `signal_code`, build IDs) without corrupting colon-delimited IDs such
+/// as `secret-exposure:42` or `shadow-receipt:token-slot-1`.
+#[must_use]
+pub fn sanitize_incident_identifier(raw: &str, home_dir: Option<&str>) -> String {
+    let stripped: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let tokens: Vec<&str> = stripped.split_whitespace().collect();
+    if tokens.is_empty() {
+        return String::new();
+    }
+    let mut cleaned = Vec::with_capacity(tokens.len());
+    for token in tokens {
+        let token = scrub_url_userinfo(token);
+        let (token, _) = redact_inline_secret_assignment(&token, false);
+        let token = redact_home_prefixes(&token, home_dir);
+        cleaned.push(token);
+    }
+    bounded_excerpt(&cleaned.join(" "), MAX_INCIDENT_TEXT_CHARS)
+}
+
+fn is_auth_scheme_token(token: &str) -> bool {
+    token.eq_ignore_ascii_case("bearer") || token.eq_ignore_ascii_case("basic")
+}
+
+fn redact_inline_secret_assignment(token: &str, redact_colon: bool) -> (String, bool) {
+    if let Some((lhs, _rhs)) = token.split_once('=') {
+        let key = lhs.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
+        if !key.is_empty() && classify_env_key(key) == DataClass::SecretSensitive {
+            return (format!("{lhs}={REDACTED}"), false);
+        }
+    }
+    if redact_colon
+        && !token.contains("://")
+        && let Some((lhs, rhs)) = token.split_once(':')
+    {
+        let key = lhs.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
+        if !key.is_empty() && classify_env_key(key) == DataClass::SecretSensitive {
+            if rhs.is_empty() {
+                // Header/label form like "Authorization:" or "password:" followed by the secret token.
+                return (token.to_owned(), true);
+            }
+            return (format!("{lhs}:{REDACTED}"), false);
+        }
+    }
+    (token.to_owned(), false)
+}
+
+fn redact_home_prefixes(token: &str, home_dir: Option<&str>) -> String {
+    let mut out = if let Some(home) = home_dir {
+        let home = home.trim_end_matches('/');
+        if !home.is_empty() && token.contains(home) {
+            let mut replaced = String::with_capacity(token.len());
+            let mut cursor = token;
+            while let Some(pos) = cursor.find(home) {
+                replaced.push_str(&cursor[..pos]);
+                let after = &cursor[pos + home.len()..];
+                if after.is_empty()
+                    || after.starts_with('/')
+                    || after.starts_with(|c: char| {
+                        !c.is_ascii_alphanumeric() && c != '_' && c != '-' && c != '.'
+                    })
+                {
+                    replaced.push('~');
+                } else {
+                    replaced.push_str(home);
+                }
+                cursor = after;
+            }
+            replaced.push_str(cursor);
+            replaced
+        } else {
+            redact_path(token, home)
+        }
+    } else {
+        token.to_owned()
+    };
+    for prefix in ["/home/", "/Users/"] {
+        let mut replaced = String::with_capacity(out.len());
+        let mut cursor = out.as_str();
+        while let Some(pos) = cursor.find(prefix) {
+            replaced.push_str(&cursor[..pos]);
+            let after = &cursor[pos + prefix.len()..];
+            let user_len = after
+                .find(|c: char| {
+                    c == '/' || (!c.is_ascii_alphanumeric() && c != '_' && c != '-' && c != '.')
+                })
+                .unwrap_or(after.len());
+            if user_len > 0 {
+                replaced.push('~');
+                cursor = &after[user_len..];
+            } else {
+                replaced.push_str(prefix);
+                cursor = after;
+            }
+        }
+        replaced.push_str(cursor);
+        out = replaced;
+    }
+    out
+}
+
+/// One authoritative detection event recorded for an incident.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectionObservation {
+    /// Stable event ID used to deduplicate repeated reports.
+    pub event_id: String,
+    /// Event sequence number.
+    pub seq: u64,
+    /// Stable detection signal or reason code.
+    pub signal_code: String,
+    /// Namespace this observation belongs to.
+    pub namespace: String,
+    /// Affected build IDs associated with this detection.
+    pub affected_build_ids: Vec<String>,
+    /// Involved request IDs associated with this detection.
+    pub involved_request_ids: Vec<u64>,
+    /// Boot generation of the observing process (if known).
+    pub boot_generation: Option<u64>,
+    /// Redacted summary of what was observed.
+    pub summary: String,
+    /// Number of times this event ID was observed (>= 1).
+    pub occurrences: u32,
+}
+
+/// One authoritative containment attempt and its observed outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainmentAttempt {
+    /// Stable attempt ID used to deduplicate repeated submissions.
+    pub attempt_id: String,
+    /// Sequence number when attempted/confirmed.
+    pub seq: u64,
+    /// Containment action attempted (redacted & bounded).
+    pub action: String,
+    /// Authoritative standing (`Attempted`, `Confirmed`, or `Unavailable`; never blindly `Confirmed` on failure).
+    pub standing: ActionStanding,
+    /// Explicit execution outcome when attempted (`Some(true)` = succeeded, `Some(false)` = failed, `None` = unknown/pending).
+    pub succeeded: Option<bool>,
+    /// Namespace this attempt belongs to.
+    pub namespace: String,
+    /// Affected build IDs targeted by this attempt.
+    pub affected_build_ids: Vec<String>,
+    /// Optional durable receipt reference backing this attempt.
+    pub receipt_ref: Option<String>,
+    /// Redacted outcome detail.
+    pub detail: String,
+    /// Number of times this attempt ID was observed (>= 1).
+    pub occurrences: u32,
+}
+
+/// Observed standing of one evidence item in the incident bundle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvidenceObservation {
+    /// Evidence item key (from the class profile or scoped durable receipt).
+    pub item_key: String,
+    /// Standing (`Confirmed`, `Unavailable`, `Attempted`, or `Recommended` for advisory-only bundles).
+    pub standing: ActionStanding,
+    /// Namespace of the observed artifact/receipt.
+    pub namespace: String,
+    /// Optional durable receipt reference (e.g. `shadow-receipt:<id>`).
+    pub receipt_ref: Option<String>,
+    /// True when the reference points to a superseded boot generation or vanished resource.
+    pub stale_reference: bool,
+    /// Redacted, bounded observation detail.
+    pub detail: String,
+}
+
+/// One authoritative recovery observation recorded after containment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryObservation {
+    /// Stable recovery event ID used to deduplicate repeated reports.
+    pub recovery_id: String,
+    /// Sequence number when recorded.
+    pub seq: u64,
+    /// Standing (`Attempted`, `Confirmed`, or `Unavailable`).
+    pub standing: ActionStanding,
+    /// Namespace of the recovery observation.
+    pub namespace: String,
+    /// Optional durable receipt reference backing recovery.
+    pub receipt_ref: Option<String>,
+    /// Redacted recovery detail.
+    pub detail: String,
+    /// Number of times this recovery ID was observed (>= 1).
+    pub occurrences: u32,
+}
+
+/// Explicit remaining work item surfaced in an incident bundle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemainingWorkItem {
+    /// Category (`advisory-only`, `containment`, `evidence`, `stale-reference`, `recovery`, `regression-test`).
+    pub kind: &'static str,
+    /// Bounded actionable description.
+    pub description: String,
+}
+
+/// Scoped authoritative input passed by `rabsd` (or a test harness) to assemble a v2 [`IncidentBundle`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthoritativeIncidentInput {
+    /// Unique incident identifier.
+    pub incident_id: String,
+    /// Incident class (one of the 13 registered classes).
+    pub class: IncidentClass,
+    /// Namespace scoping all reads and observations.
+    pub namespace: String,
+    /// Authoritative process identity (e.g. `"rabsd@pid:1234/gen:7"`).
+    pub authoritative_process: String,
+    /// Current live boot generation of the authoritative process (used for staleness checks).
+    pub current_boot_generation: Option<u64>,
+    /// Sequence number at bundle assembly.
+    pub generated_at_seq: u64,
+    /// Affected build IDs in scope for this incident.
+    pub affected_build_ids: Vec<String>,
+    /// Involved request/operation IDs in scope for this incident.
+    pub involved_request_ids: Vec<u64>,
+    /// Optional user home directory for A007 path redaction.
+    pub home_dir: Option<String>,
+    /// Raw authoritative detections (will be scoped, deduplicated, and A007-redacted).
+    pub detections: Vec<DetectionObservation>,
+    /// Raw authoritative containment attempts (will be scoped, deduplicated, and A007-redacted).
+    pub containment_attempts: Vec<ContainmentAttempt>,
+    /// Scoped evidence observations resolved from durable receipts.
+    pub evidence_observations: Vec<EvidenceObservation>,
+    /// Raw authoritative recovery observations.
+    pub recoveries: Vec<RecoveryObservation>,
+}
+
+/// A redaction-safe incident bundle (v2 authoritative or v1 legacy advisory).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncidentBundle {
-    /// The class.
+    /// Schema version (`2` for authoritative v2 bundles; `1` for imported legacy v1 bundles).
+    pub schema_version: u32,
+    /// True when imported from a legacy v1 advisory bundle.
+    pub legacy_migrated: bool,
+    /// Incident identifier (`"advisory-<class>-<seq>"` for template bundles).
+    pub incident_id: String,
+    /// Namespace to which this bundle's reads and claims are scoped.
+    pub namespace: String,
+    /// The incident class.
     pub class: IncidentClass,
     /// Sequence at generation (the incident's own event domain).
     pub generated_at_seq: u64,
+    /// Authoritative process that collected this bundle (`None` for advisory-only templates).
+    pub authoritative_process: Option<String>,
+    /// Current lifecycle state derived from authoritative observations.
+    pub lifecycle_state: IncidentLifecycleState,
+    /// Affected build IDs in scope.
+    pub affected_build_ids: Vec<String>,
     /// The request/operation ids involved.
     pub involved_request_ids: Vec<u64>,
-    /// The evidence items the bundle must gather (from the profile).
+    /// Deduplicated authoritative detection observations.
+    pub detections: Vec<DetectionObservation>,
+    /// Static runbook/profile containment guidance (ALWAYS labeled recommended, never a claim of execution).
+    pub recommended_containment: &'static str,
+    /// Authoritative standing of containment (`Recommended` for advisory; `Confirmed` ONLY on confirmed attempt).
+    pub containment_standing: ActionStanding,
+    /// Recorded containment attempts and outcomes.
+    pub containment_attempts: Vec<ContainmentAttempt>,
+    /// Required evidence inventory from the class profile.
     pub evidence_items: Vec<&'static str>,
-    /// The automatic containment that was applied.
-    pub containment_applied: &'static str,
+    /// Per-item observed evidence standings (`Confirmed`, `Unavailable`, `Attempted`, or `Recommended`).
+    pub observed_evidence: Vec<EvidenceObservation>,
+    /// Authoritative standing of recovery (`Confirmed` ONLY after containment + confirmed recovery).
+    pub recovery_standing: ActionStanding,
+    /// Recorded recovery observations.
+    pub recoveries: Vec<RecoveryObservation>,
+    /// Explicit remaining work before this incident can be considered contained/recovered/closed.
+    pub remaining_work: Vec<RemainingWorkItem>,
+    /// Count of deduplicated repeated events suppressed during assembly.
+    pub repeated_event_count: u32,
+    /// Explicitly flagged stale references encountered during collection.
+    pub stale_references: Vec<String>,
     /// Link to the runbook section.
     pub runbook_link: String,
     /// The regression-test requirement (closure gate).
     pub regression_requirement: &'static str,
 }
 
-/// Generate the bundle for an incident.
+impl IncidentBundle {
+    /// True ONLY when an authoritative process actually confirmed containment.
+    /// Advisory templates and legacy v1 imports ALWAYS return `false`.
+    #[must_use]
+    pub fn claims_completed_containment(&self) -> bool {
+        self.authoritative_process.is_some()
+            && !self.legacy_migrated
+            && self.containment_standing == ActionStanding::Confirmed
+    }
+
+    /// True ONLY when an authoritative process confirmed recovery after containment.
+    #[must_use]
+    pub fn claims_completed_recovery(&self) -> bool {
+        self.authoritative_process.is_some()
+            && !self.legacy_migrated
+            && self.recovery_standing == ActionStanding::Confirmed
+            && self.lifecycle_state == IncidentLifecycleState::Recovered
+    }
+
+    /// True when this bundle carries advisory guidance only without live authoritative observations.
+    #[must_use]
+    pub fn is_advisory_only(&self) -> bool {
+        self.authoritative_process.is_none()
+            || self.legacy_migrated
+            || self.lifecycle_state == IncidentLifecycleState::AdvisoryOnly
+    }
+}
+
+/// Generate an **advisory-only** incident bundle template from the static class profile.
+///
+/// Advisory guidance NEVER claims containment or recovery was executed:
+/// `authoritative_process` is `None`, `containment_standing` and `recovery_standing`
+/// are strictly [`ActionStanding::Recommended`], and every required evidence item
+/// starts at [`ActionStanding::Recommended`] with explicit remaining work.
 #[must_use]
 pub fn generate_bundle(
     class: IncidentClass,
@@ -234,12 +725,536 @@ pub fn generate_bundle(
     involved_request_ids: Vec<u64>,
 ) -> IncidentBundle {
     let profile = class.profile();
+    let observed_evidence: Vec<EvidenceObservation> = profile
+        .evidence_items
+        .iter()
+        .map(|item| EvidenceObservation {
+            item_key: (*item).to_owned(),
+            standing: ActionStanding::Recommended,
+            namespace: "advisory".to_owned(),
+            receipt_ref: None,
+            stale_reference: false,
+            detail: "advisory template only; collect from authoritative rabsd".to_owned(),
+        })
+        .collect();
+    let mut remaining_work = vec![RemainingWorkItem {
+        kind: "advisory-only",
+        description: "collect live authoritative observations and durable receipts from rabsd"
+            .to_owned(),
+    }];
+    if !profile.containment.starts_with("none") {
+        remaining_work.push(RemainingWorkItem {
+            kind: "containment",
+            description: format!(
+                "recommended containment not yet executed: {}",
+                profile.containment
+            ),
+        });
+    }
+    remaining_work.push(RemainingWorkItem {
+        kind: "regression-test",
+        description: profile.regression_requirement.to_owned(),
+    });
+
     IncidentBundle {
+        schema_version: INCIDENT_BUNDLE_SCHEMA_VERSION,
+        legacy_migrated: false,
+        incident_id: format!("advisory-{}-{generated_at_seq}", class.as_str()),
+        namespace: "advisory".to_owned(),
         class,
         generated_at_seq,
+        authoritative_process: None,
+        lifecycle_state: IncidentLifecycleState::AdvisoryOnly,
+        affected_build_ids: Vec::new(),
         involved_request_ids,
+        detections: Vec::new(),
+        recommended_containment: profile.containment,
+        containment_standing: ActionStanding::Recommended,
+        containment_attempts: Vec::new(),
         evidence_items: profile.evidence_items.to_vec(),
-        containment_applied: profile.containment,
+        observed_evidence,
+        recovery_standing: ActionStanding::Recommended,
+        recoveries: Vec::new(),
+        remaining_work,
+        repeated_event_count: 0,
+        stale_references: Vec::new(),
+        runbook_link: format!("docs/rabs-incident-runbooks.md#{}", profile.runbook_anchor),
+        regression_requirement: profile.regression_requirement,
+    }
+}
+
+/// Import a legacy v1 incident bundle record without ever upgrading its static
+/// advisory text into a confirmed containment claim.
+#[must_use]
+pub fn import_legacy_v1_bundle(
+    incident_id: Option<&str>,
+    class: IncidentClass,
+    generated_at_seq: u64,
+    involved_request_ids: Vec<u64>,
+    legacy_containment_text: Option<&str>,
+    legacy_evidence_items: &[String],
+) -> IncidentBundle {
+    let profile = class.profile();
+    let mut bundle = generate_bundle(class, generated_at_seq, involved_request_ids);
+    bundle.schema_version = LEGACY_INCIDENT_BUNDLE_SCHEMA_VERSION;
+    bundle.legacy_migrated = true;
+    bundle.namespace = "legacy-v1".to_owned();
+    if let Some(id) = incident_id.filter(|s| !s.trim().is_empty()) {
+        let clean = sanitize_incident_identifier(id, None);
+        if !clean.is_empty() {
+            bundle.incident_id = clean;
+        } else {
+            bundle.incident_id = format!("legacy-v1-{}-{generated_at_seq}", class.as_str());
+        }
+    } else {
+        bundle.incident_id = format!("legacy-v1-{}-{generated_at_seq}", class.as_str());
+    }
+    let recorded_text = legacy_containment_text
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| sanitize_incident_text(s, None))
+        .unwrap_or_else(|| profile.containment.to_owned());
+    bundle.observed_evidence = profile
+        .evidence_items
+        .iter()
+        .map(|item| {
+            let listed = legacy_evidence_items.iter().any(|e| e == item);
+            EvidenceObservation {
+                item_key: (*item).to_owned(),
+                standing: ActionStanding::Unavailable,
+                namespace: "legacy-v1".to_owned(),
+                receipt_ref: None,
+                stale_reference: false,
+                detail: if listed {
+                    "legacy v1 bundle named item without durable receipt verification".to_owned()
+                } else {
+                    "missing from legacy v1 bundle".to_owned()
+                },
+            }
+        })
+        .collect();
+    bundle.remaining_work.insert(
+        0,
+        RemainingWorkItem {
+            kind: "advisory-only",
+            description: format!(
+                "legacy v1 bundle downgraded to advisory (recorded text: {recorded_text}); \
+                 re-verify containment and durable receipts on live rabsd"
+            ),
+        },
+    );
+    bundle
+}
+
+/// Assemble an authoritative v2 [`IncidentBundle`] from live daemon observations
+/// and scoped durable receipts.
+///
+/// Enforces:
+/// - strict namespace and build/request scoping (unrelated builds/namespaces excluded);
+/// - deduplication of repeated detection/containment/recovery IDs;
+/// - A007 secret/path redaction and bounded excerpts on all free-form text;
+/// - explicit `Recommended` vs `Attempted` vs `Confirmed` vs `Unavailable` separation;
+/// - stale-reference and missing-receipt surfacing into `stale_references` and `remaining_work`.
+#[must_use]
+pub fn assemble_authoritative_bundle(input: AuthoritativeIncidentInput) -> IncidentBundle {
+    let profile = input.class.profile();
+    let home = input.home_dir.as_deref();
+    let scope_ns = sanitize_incident_identifier(&input.namespace, home);
+    let build_scope: BTreeSet<String> = input
+        .affected_build_ids
+        .iter()
+        .map(|b| sanitize_incident_identifier(b, home))
+        .filter(|b| !b.is_empty())
+        .collect();
+    let request_scope: BTreeSet<u64> = input.involved_request_ids.iter().copied().collect();
+
+    let mut repeated_event_count = 0u32;
+    let mut stale_set: BTreeSet<String> = BTreeSet::new();
+
+    // 1. Scope & deduplicate detections.
+    let mut detections: Vec<DetectionObservation> = Vec::new();
+    for raw in input.detections {
+        let ns = sanitize_incident_identifier(&raw.namespace, home);
+        if ns != scope_ns {
+            continue;
+        }
+        let builds: Vec<String> = raw
+            .affected_build_ids
+            .iter()
+            .map(|b| sanitize_incident_identifier(b, home))
+            .filter(|b| build_scope.is_empty() || build_scope.contains(b))
+            .collect();
+        let reqs: Vec<u64> = raw
+            .involved_request_ids
+            .iter()
+            .copied()
+            .filter(|id| request_scope.is_empty() || request_scope.contains(id))
+            .collect();
+        if !raw.affected_build_ids.is_empty()
+            && !build_scope.is_empty()
+            && builds.is_empty()
+            && reqs.is_empty()
+        {
+            continue;
+        }
+        let event_id = sanitize_incident_identifier(&raw.event_id, home);
+        if let (Some(obs_gen), Some(cur_gen)) = (raw.boot_generation, input.current_boot_generation)
+            && obs_gen < cur_gen
+        {
+            stale_set.insert(format!(
+                "detection:{event_id}:prior-boot-generation:{obs_gen}<{cur_gen}",
+            ));
+        }
+        if let Some(existing) = detections.iter_mut().find(|d| d.event_id == event_id) {
+            let add = raw.occurrences.max(1);
+            existing.occurrences = existing.occurrences.saturating_add(add);
+            repeated_event_count = repeated_event_count.saturating_add(add);
+            continue;
+        }
+        if detections.len() < MAX_INCIDENT_ITEMS {
+            detections.push(DetectionObservation {
+                event_id,
+                seq: raw.seq,
+                signal_code: sanitize_incident_identifier(&raw.signal_code, home),
+                namespace: ns,
+                affected_build_ids: builds,
+                involved_request_ids: reqs,
+                boot_generation: raw.boot_generation,
+                summary: sanitize_incident_text(&raw.summary, home),
+                occurrences: raw.occurrences.max(1),
+            });
+        }
+    }
+
+    // 2. Scope & deduplicate containment attempts.
+    let mut containment_attempts: Vec<ContainmentAttempt> = Vec::new();
+    for raw in input.containment_attempts {
+        let ns = sanitize_incident_identifier(&raw.namespace, home);
+        if ns != scope_ns {
+            continue;
+        }
+        let builds: Vec<String> = raw
+            .affected_build_ids
+            .iter()
+            .map(|b| sanitize_incident_identifier(b, home))
+            .filter(|b| build_scope.is_empty() || build_scope.contains(b))
+            .collect();
+        if !raw.affected_build_ids.is_empty() && !build_scope.is_empty() && builds.is_empty() {
+            continue;
+        }
+        // Confirmed standing requires explicit `succeeded == Some(true)`. Any failed or
+        // unconfirmed outcome downgrades to `Attempted` so attempts and bundle standing never disagree.
+        let standing = match (raw.standing, raw.succeeded) {
+            (ActionStanding::Confirmed, Some(true)) => ActionStanding::Confirmed,
+            (ActionStanding::Confirmed, _) => ActionStanding::Attempted,
+            (ActionStanding::Recommended, _) => ActionStanding::Recommended,
+            (other, _) => other,
+        };
+        let attempt_id = sanitize_incident_identifier(&raw.attempt_id, home);
+        let receipt_ref = raw
+            .receipt_ref
+            .as_deref()
+            .map(|r| sanitize_incident_identifier(r, home))
+            .filter(|r| !r.is_empty());
+        let detail = sanitize_incident_text(&raw.detail, home);
+        if let Some(existing) = containment_attempts
+            .iter_mut()
+            .find(|a| a.attempt_id == attempt_id)
+        {
+            let add = raw.occurrences.max(1);
+            if existing.standing == standing && existing.succeeded == raw.succeeded {
+                existing.occurrences = existing.occurrences.saturating_add(add);
+                repeated_event_count = repeated_event_count.saturating_add(add);
+            } else {
+                // Legitimate state progression on the same attempt_id (e.g. Attempted -> Confirmed or Failed).
+                if standing == ActionStanding::Confirmed && raw.succeeded == Some(true) {
+                    existing.standing = ActionStanding::Confirmed;
+                    existing.succeeded = Some(true);
+                    existing.seq = raw.seq.max(existing.seq);
+                    if receipt_ref.is_some() {
+                        existing.receipt_ref = receipt_ref;
+                    }
+                    existing.detail = detail;
+                } else if existing.standing != ActionStanding::Confirmed && raw.succeeded.is_some()
+                {
+                    existing.standing = standing;
+                    existing.succeeded = raw.succeeded;
+                    existing.seq = raw.seq.max(existing.seq);
+                    if receipt_ref.is_some() {
+                        existing.receipt_ref = receipt_ref;
+                    }
+                    existing.detail = detail;
+                } else {
+                    existing.occurrences = existing.occurrences.saturating_add(add);
+                    repeated_event_count = repeated_event_count.saturating_add(add);
+                }
+            }
+            continue;
+        }
+        if containment_attempts.len() < MAX_INCIDENT_ITEMS {
+            containment_attempts.push(ContainmentAttempt {
+                attempt_id,
+                seq: raw.seq,
+                action: sanitize_incident_text(&raw.action, home),
+                standing,
+                succeeded: raw.succeeded,
+                namespace: ns,
+                affected_build_ids: builds,
+                receipt_ref,
+                detail,
+                occurrences: raw.occurrences.max(1),
+            });
+        }
+    }
+
+    // 3. Scope evidence observations and ensure every required profile evidence item is accounted for.
+    let mut observed_evidence: Vec<EvidenceObservation> = Vec::new();
+    for raw in input.evidence_observations {
+        let ns = sanitize_incident_identifier(&raw.namespace, home);
+        if ns != scope_ns {
+            continue;
+        }
+        let item_key = sanitize_incident_identifier(&raw.item_key, home);
+        let receipt_ref = raw
+            .receipt_ref
+            .as_deref()
+            .map(|r| sanitize_incident_identifier(r, home))
+            .filter(|r| !r.is_empty());
+        if raw.stale_reference {
+            stale_set.insert(format!(
+                "evidence:{item_key}:{}",
+                receipt_ref.as_deref().unwrap_or("stale-ref")
+            ));
+        }
+        let standing = if raw.stale_reference {
+            ActionStanding::Unavailable
+        } else {
+            raw.standing
+        };
+        if let Some(existing) = observed_evidence
+            .iter_mut()
+            .find(|e| e.item_key == item_key && e.receipt_ref == receipt_ref)
+        {
+            repeated_event_count = repeated_event_count.saturating_add(1);
+            // Upgrade Unavailable -> Confirmed only if the new authoritative observation is non-stale Confirmed.
+            if existing.standing != ActionStanding::Confirmed
+                && standing == ActionStanding::Confirmed
+            {
+                existing.standing = ActionStanding::Confirmed;
+                existing.stale_reference = false;
+                existing.detail = sanitize_incident_text(&raw.detail, home);
+            }
+            continue;
+        }
+        if observed_evidence.len() < MAX_INCIDENT_ITEMS {
+            observed_evidence.push(EvidenceObservation {
+                item_key,
+                standing,
+                namespace: ns,
+                receipt_ref,
+                stale_reference: raw.stale_reference,
+                detail: sanitize_incident_text(&raw.detail, home),
+            });
+        }
+    }
+    for required_item in profile.evidence_items {
+        if !observed_evidence
+            .iter()
+            .any(|obs| obs.item_key == *required_item)
+        {
+            observed_evidence.push(EvidenceObservation {
+                item_key: (*required_item).to_owned(),
+                standing: ActionStanding::Unavailable,
+                namespace: scope_ns.clone(),
+                receipt_ref: None,
+                stale_reference: false,
+                detail: format!("required evidence item '{required_item}' not yet collected"),
+            });
+        }
+    }
+
+    // 4. Scope & deduplicate recovery observations.
+    let mut recoveries: Vec<RecoveryObservation> = Vec::new();
+    for raw in input.recoveries {
+        let ns = sanitize_incident_identifier(&raw.namespace, home);
+        if ns != scope_ns {
+            continue;
+        }
+        let recovery_id = sanitize_incident_identifier(&raw.recovery_id, home);
+        let receipt_ref = raw
+            .receipt_ref
+            .as_deref()
+            .map(|r| sanitize_incident_identifier(r, home))
+            .filter(|r| !r.is_empty());
+        let detail = sanitize_incident_text(&raw.detail, home);
+        if let Some(existing) = recoveries.iter_mut().find(|r| r.recovery_id == recovery_id) {
+            let add = raw.occurrences.max(1);
+            if existing.standing != ActionStanding::Confirmed
+                && raw.standing == ActionStanding::Confirmed
+            {
+                existing.standing = ActionStanding::Confirmed;
+                existing.seq = raw.seq.max(existing.seq);
+                if receipt_ref.is_some() {
+                    existing.receipt_ref = receipt_ref;
+                }
+                existing.detail = detail;
+            } else {
+                existing.occurrences = existing.occurrences.saturating_add(add);
+                repeated_event_count = repeated_event_count.saturating_add(add);
+            }
+            continue;
+        }
+        if recoveries.len() < MAX_INCIDENT_ITEMS {
+            recoveries.push(RecoveryObservation {
+                recovery_id,
+                seq: raw.seq,
+                standing: raw.standing,
+                namespace: ns,
+                receipt_ref,
+                detail,
+                occurrences: raw.occurrences.max(1),
+            });
+        }
+    }
+
+    // 5. Derive authoritative containment standing, recovery standing, lifecycle state, and remaining work.
+    let no_auto_containment = profile.containment.starts_with("none");
+    let has_confirmed_containment = containment_attempts
+        .iter()
+        .any(|a| a.standing == ActionStanding::Confirmed && a.succeeded == Some(true));
+    let has_failed_containment = containment_attempts
+        .iter()
+        .any(|a| a.succeeded == Some(false));
+    let has_attempted_containment = containment_attempts
+        .iter()
+        .any(|a| a.standing == ActionStanding::Attempted || a.succeeded.is_some());
+
+    let containment_standing = if has_confirmed_containment {
+        ActionStanding::Confirmed
+    } else if has_attempted_containment {
+        ActionStanding::Attempted
+    } else if containment_attempts
+        .iter()
+        .any(|a| a.standing == ActionStanding::Unavailable)
+    {
+        ActionStanding::Unavailable
+    } else {
+        ActionStanding::Recommended
+    };
+
+    let has_confirmed_recovery_event = recoveries
+        .iter()
+        .any(|r| r.standing == ActionStanding::Confirmed);
+    let has_attempted_recovery_event = recoveries
+        .iter()
+        .any(|r| r.standing == ActionStanding::Attempted);
+
+    // Recovery cannot be confirmed unless containment was confirmed (or the class requires no automatic containment).
+    let containment_satisfied_for_recovery =
+        containment_standing == ActionStanding::Confirmed || no_auto_containment;
+    let recovery_standing = if has_confirmed_recovery_event && containment_satisfied_for_recovery {
+        ActionStanding::Confirmed
+    } else if has_confirmed_recovery_event || has_attempted_recovery_event {
+        ActionStanding::Attempted
+    } else if recoveries
+        .iter()
+        .any(|r| r.standing == ActionStanding::Unavailable)
+    {
+        ActionStanding::Unavailable
+    } else {
+        ActionStanding::Recommended
+    };
+
+    let lifecycle_state = if recovery_standing == ActionStanding::Confirmed {
+        IncidentLifecycleState::Recovered
+    } else if containment_standing == ActionStanding::Confirmed {
+        IncidentLifecycleState::Contained
+    } else if has_failed_containment {
+        IncidentLifecycleState::ContainmentFailed
+    } else if !detections.is_empty() || has_attempted_containment {
+        IncidentLifecycleState::Detected
+    } else {
+        IncidentLifecycleState::AdvisoryOnly
+    };
+
+    let mut remaining_work = Vec::new();
+    if detections.is_empty() {
+        remaining_work.push(RemainingWorkItem {
+            kind: "detection",
+            description: "no authoritative detection event recorded yet for this incident"
+                .to_owned(),
+        });
+    }
+    if !no_auto_containment && containment_standing != ActionStanding::Confirmed {
+        let msg = if has_failed_containment {
+            format!(
+                "automatic containment failed; execute runbook remediation: {}",
+                profile.containment
+            )
+        } else {
+            format!(
+                "containment not yet confirmed (recommended: {})",
+                profile.containment
+            )
+        };
+        remaining_work.push(RemainingWorkItem {
+            kind: "containment",
+            description: msg,
+        });
+    }
+    for obs in &observed_evidence {
+        if obs.standing != ActionStanding::Confirmed {
+            remaining_work.push(RemainingWorkItem {
+                kind: if obs.stale_reference {
+                    "stale-reference"
+                } else {
+                    "evidence"
+                },
+                description: format!(
+                    "evidence '{}' is {}: {}",
+                    obs.item_key,
+                    obs.standing.as_str(),
+                    obs.detail
+                ),
+            });
+        }
+    }
+    if recovery_standing != ActionStanding::Confirmed {
+        remaining_work.push(RemainingWorkItem {
+            kind: "recovery",
+            description: format!("recovery pending: {}", profile.recovery),
+        });
+    }
+    remaining_work.push(RemainingWorkItem {
+        kind: "regression-test",
+        description: profile.regression_requirement.to_owned(),
+    });
+
+    let authoritative_process = (!input.authoritative_process.trim().is_empty())
+        .then(|| sanitize_incident_identifier(&input.authoritative_process, home))
+        .filter(|s| !s.is_empty());
+
+    IncidentBundle {
+        schema_version: INCIDENT_BUNDLE_SCHEMA_VERSION,
+        legacy_migrated: false,
+        incident_id: sanitize_incident_identifier(&input.incident_id, home),
+        namespace: scope_ns,
+        class: input.class,
+        generated_at_seq: input.generated_at_seq,
+        authoritative_process,
+        lifecycle_state,
+        affected_build_ids: build_scope.into_iter().collect(),
+        involved_request_ids: request_scope.into_iter().collect(),
+        detections,
+        recommended_containment: profile.containment,
+        containment_standing,
+        containment_attempts,
+        evidence_items: profile.evidence_items.to_vec(),
+        observed_evidence,
+        recovery_standing,
+        recoveries,
+        remaining_work,
+        repeated_event_count,
+        stale_references: stale_set.into_iter().collect(),
         runbook_link: format!("docs/rabs-incident-runbooks.md#{}", profile.runbook_anchor),
         regression_requirement: profile.regression_requirement,
     }
@@ -899,16 +1914,40 @@ mod tests {
     }
 
     #[test]
-    fn bundle_generation_works_for_every_class() {
-        // THE bundle acceptance: per class, the bundle carries the
-        // class, evidence list, containment, runbook link, and the
-        // regression gate.
+    fn bundle_generation_works_for_every_class_and_advisory_never_claims_completion() {
+        // THE bundle acceptance: per class, the advisory template carries the
+        // class, required evidence list, recommended containment, runbook link,
+        // and regression gate — and NEVER claims containment or recovery completed.
         for class in ALL_INCIDENT_CLASSES {
+            assert_eq!(IncidentClass::from_str_id(class.as_str()), Some(class));
             let bundle = generate_bundle(class, 42, vec![100, 101]);
+            assert_eq!(bundle.schema_version, INCIDENT_BUNDLE_SCHEMA_VERSION);
+            assert!(!bundle.legacy_migrated);
             assert_eq!(bundle.class, class);
             assert_eq!(bundle.generated_at_seq, 42);
             assert_eq!(bundle.involved_request_ids, vec![100, 101]);
             assert!(!bundle.evidence_items.is_empty());
+            assert_eq!(bundle.recommended_containment, class.profile().containment);
+            assert_eq!(bundle.containment_standing, ActionStanding::Recommended);
+            assert_eq!(bundle.recovery_standing, ActionStanding::Recommended);
+            assert_eq!(bundle.lifecycle_state, IncidentLifecycleState::AdvisoryOnly);
+            assert!(bundle.is_advisory_only());
+            assert!(
+                !bundle.claims_completed_containment(),
+                "advisory template for {class:?} must never claim completed containment"
+            );
+            assert!(
+                !bundle.claims_completed_recovery(),
+                "advisory template for {class:?} must never claim completed recovery"
+            );
+            assert!(
+                bundle
+                    .observed_evidence
+                    .iter()
+                    .all(|e| e.standing == ActionStanding::Recommended),
+                "advisory template evidence must stay Recommended"
+            );
+            assert!(!bundle.remaining_work.is_empty());
             assert!(
                 bundle
                     .runbook_link
@@ -916,6 +1955,374 @@ mod tests {
             );
             assert!(!bundle.regression_requirement.is_empty());
         }
+    }
+
+    #[test]
+    fn r008_authoritative_assembly_covers_all_13_classes_faults_scoping_and_redaction() {
+        // 1. All 13 classes assemble authoritatively and preserve profile facets.
+        for (idx, class) in ALL_INCIDENT_CLASSES.iter().copied().enumerate() {
+            let seq = (idx as u64) + 1;
+            let bundle = assemble_authoritative_bundle(AuthoritativeIncidentInput {
+                incident_id: format!("inc-{seq}"),
+                class,
+                namespace: "ns-alpha".to_owned(),
+                authoritative_process: "rabsd@pid:99/gen:3".to_owned(),
+                current_boot_generation: Some(3),
+                generated_at_seq: seq,
+                affected_build_ids: vec!["build-1".to_owned()],
+                involved_request_ids: vec![seq],
+                home_dir: Some("/home/alice".to_owned()),
+                detections: vec![DetectionObservation {
+                    event_id: format!("det-{seq}"),
+                    seq,
+                    signal_code: "RABS-DETECT".to_owned(),
+                    namespace: "ns-alpha".to_owned(),
+                    affected_build_ids: vec!["build-1".to_owned()],
+                    involved_request_ids: vec![seq],
+                    boot_generation: Some(3),
+                    summary: "observed signal".to_owned(),
+                    occurrences: 1,
+                }],
+                containment_attempts: Vec::new(),
+                evidence_observations: Vec::new(),
+                recoveries: Vec::new(),
+            });
+            assert_eq!(bundle.class, class);
+            assert_eq!(bundle.lifecycle_state, IncidentLifecycleState::Detected);
+            assert_eq!(bundle.containment_standing, ActionStanding::Recommended);
+            assert!(!bundle.claims_completed_containment());
+            assert_eq!(
+                bundle.observed_evidence.len(),
+                class.profile().evidence_items.len()
+            );
+            assert!(
+                bundle
+                    .observed_evidence
+                    .iter()
+                    .all(|e| e.standing == ActionStanding::Unavailable),
+                "uncollected required evidence must surface as Unavailable for {class:?}"
+            );
+        }
+
+        // 2. Repeated events, failed containment, stale references, missing receipts,
+        //    redaction, and cross-namespace/unrelated-build exclusion.
+        let oversized = "Z".repeat(2048);
+        let failed = assemble_authoritative_bundle(AuthoritativeIncidentInput {
+            incident_id: "inc-secret-42".to_owned(),
+            class: IncidentClass::SecretExposure,
+            namespace: "ns-prod".to_owned(),
+            authoritative_process: "rabsd@pid:77/gen:5".to_owned(),
+            current_boot_generation: Some(5),
+            generated_at_seq: 100,
+            affected_build_ids: vec!["build-affected".to_owned()],
+            involved_request_ids: vec![42],
+            home_dir: Some("/home/alice".to_owned()),
+            detections: vec![
+                DetectionObservation {
+                    event_id: "det-dup".to_owned(),
+                    seq: 10,
+                    signal_code: "SECRET-LEAK".to_owned(),
+                    namespace: "ns-prod".to_owned(),
+                    affected_build_ids: vec!["build-affected".to_owned()],
+                    involved_request_ids: vec![42],
+                    boot_generation: Some(4), // prior boot generation -> stale!
+                    summary: format!(
+                        "CARGO_REGISTRY_TOKEN=super_secret_canary_99 https://alice:hunter2_canary@git.internal/repo --api-key=flag_secret_77 /home/alice/.ssh/id_ed25519 {oversized}"
+                    ),
+                    occurrences: 1,
+                },
+                // Exact repeated event_id -> deduplicated without inflating claims.
+                DetectionObservation {
+                    event_id: "det-dup".to_owned(),
+                    seq: 11,
+                    signal_code: "SECRET-LEAK".to_owned(),
+                    namespace: "ns-prod".to_owned(),
+                    affected_build_ids: vec!["build-affected".to_owned()],
+                    involved_request_ids: vec![42],
+                    boot_generation: Some(4),
+                    summary: "duplicate detection".to_owned(),
+                    occurrences: 1,
+                },
+                // Unrelated namespace -> MUST be excluded!
+                DetectionObservation {
+                    event_id: "det-other-ns".to_owned(),
+                    seq: 12,
+                    signal_code: "UNRELATED".to_owned(),
+                    namespace: "ns-other".to_owned(),
+                    affected_build_ids: vec!["build-affected".to_owned()],
+                    involved_request_ids: vec![42],
+                    boot_generation: Some(5),
+                    summary: "other namespace leaked data".to_owned(),
+                    occurrences: 1,
+                },
+                // Unrelated build in same namespace -> MUST be excluded!
+                DetectionObservation {
+                    event_id: "det-other-build".to_owned(),
+                    seq: 13,
+                    signal_code: "UNRELATED".to_owned(),
+                    namespace: "ns-prod".to_owned(),
+                    affected_build_ids: vec!["build-unrelated".to_owned()],
+                    involved_request_ids: vec![999],
+                    boot_generation: Some(5),
+                    summary: "unrelated build data".to_owned(),
+                    occurrences: 1,
+                },
+            ],
+            containment_attempts: vec![ContainmentAttempt {
+                attempt_id: "att-1".to_owned(),
+                seq: 20,
+                action: "revoke token slot".to_owned(),
+                // Even if caller mistakenly passed Confirmed alongside succeeded=Some(false),
+                // assembler MUST downgrade to Attempted and refuse to claim completion!
+                standing: ActionStanding::Confirmed,
+                succeeded: Some(false),
+                namespace: "ns-prod".to_owned(),
+                affected_build_ids: vec!["build-affected".to_owned()],
+                receipt_ref: None,
+                detail: "token service returned 503 for PASSWORD=canary_pw_44".to_owned(),
+                occurrences: 1,
+            }],
+            evidence_observations: vec![
+                EvidenceObservation {
+                    item_key: "redaction-outcome".to_owned(),
+                    standing: ActionStanding::Confirmed,
+                    namespace: "ns-prod".to_owned(),
+                    receipt_ref: Some("shadow-receipt:stale-1".to_owned()),
+                    stale_reference: true,
+                    detail: "superseded boot generation".to_owned(),
+                },
+                EvidenceObservation {
+                    item_key: "delivery-audit-trail".to_owned(),
+                    standing: ActionStanding::Unavailable,
+                    namespace: "ns-prod".to_owned(),
+                    receipt_ref: Some("decision-receipt:missing-42".to_owned()),
+                    stale_reference: false,
+                    detail: "missing durable receipt".to_owned(),
+                },
+            ],
+            // Premature recovery claim while containment failed -> MUST NOT become Recovered!
+            recoveries: vec![RecoveryObservation {
+                recovery_id: "rec-premature".to_owned(),
+                seq: 30,
+                standing: ActionStanding::Confirmed,
+                namespace: "ns-prod".to_owned(),
+                receipt_ref: None,
+                detail: "attempted recovery before containment".to_owned(),
+                occurrences: 1,
+            }],
+        });
+
+        assert_eq!(
+            failed.detections.len(),
+            1,
+            "scoped + deduplicated to 1 detection"
+        );
+        assert_eq!(failed.detections[0].occurrences, 2);
+        assert_eq!(failed.repeated_event_count, 1);
+        assert_eq!(
+            failed.lifecycle_state,
+            IncidentLifecycleState::ContainmentFailed
+        );
+        assert_eq!(failed.containment_standing, ActionStanding::Attempted);
+        assert!(!failed.claims_completed_containment());
+        assert_eq!(failed.recovery_standing, ActionStanding::Attempted);
+        assert!(!failed.claims_completed_recovery());
+        assert!(
+            failed.stale_references.len() >= 2,
+            "both prior boot-gen detection and stale evidence ref must be surfaced: {:?}",
+            failed.stale_references
+        );
+        // Secret & path redaction + bounded excerpt checks:
+        let summary = &failed.detections[0].summary;
+        assert!(!summary.contains("super_secret_canary_99"), "{summary}");
+        assert!(!summary.contains("hunter2_canary"), "{summary}");
+        assert!(!summary.contains("flag_secret_77"), "{summary}");
+        assert!(!summary.contains("/home/alice"), "{summary}");
+        assert!(summary.contains("[REDACTED:secret]"), "{summary}");
+        assert!(summary.contains("…[truncated]"), "{summary}");
+        assert!(
+            !failed.containment_attempts[0]
+                .detail
+                .contains("canary_pw_44")
+        );
+        assert!(
+            failed
+                .remaining_work
+                .iter()
+                .any(|w| w.kind == "containment" && w.description.contains("failed")),
+            "failed containment must surface remediation in remaining_work"
+        );
+
+        // 3. Real transition: trigger -> failed attempt -> confirmed containment -> confirmed recovery.
+        let recovered = assemble_authoritative_bundle(AuthoritativeIncidentInput {
+            incident_id: "inc-secret-42".to_owned(),
+            class: IncidentClass::SecretExposure,
+            namespace: "ns-prod".to_owned(),
+            authoritative_process: "rabsd@pid:77/gen:5".to_owned(),
+            current_boot_generation: Some(5),
+            generated_at_seq: 110,
+            affected_build_ids: vec!["build-affected".to_owned()],
+            involved_request_ids: vec![42],
+            home_dir: None,
+            detections: vec![DetectionObservation {
+                event_id: "det-1".to_owned(),
+                seq: 10,
+                signal_code: "SECRET-LEAK".to_owned(),
+                namespace: "ns-prod".to_owned(),
+                affected_build_ids: vec!["build-affected".to_owned()],
+                involved_request_ids: vec![42],
+                boot_generation: Some(5),
+                summary: "slot credential alert".to_owned(),
+                occurrences: 1,
+            }],
+            containment_attempts: vec![
+                ContainmentAttempt {
+                    attempt_id: "att-1".to_owned(),
+                    seq: 20,
+                    action: "revoke token slot".to_owned(),
+                    standing: ActionStanding::Attempted,
+                    succeeded: Some(false),
+                    namespace: "ns-prod".to_owned(),
+                    affected_build_ids: vec!["build-affected".to_owned()],
+                    receipt_ref: None,
+                    detail: "first attempt timed out".to_owned(),
+                    occurrences: 1,
+                },
+                ContainmentAttempt {
+                    attempt_id: "att-2".to_owned(),
+                    seq: 25,
+                    action: "revoke token slot".to_owned(),
+                    standing: ActionStanding::Confirmed,
+                    succeeded: Some(true),
+                    namespace: "ns-prod".to_owned(),
+                    affected_build_ids: vec!["build-affected".to_owned()],
+                    receipt_ref: Some("containment-receipt:att-2".to_owned()),
+                    detail: "token slot revoked and serving pulled".to_owned(),
+                    occurrences: 1,
+                },
+            ],
+            evidence_observations: IncidentClass::SecretExposure
+                .profile()
+                .evidence_items
+                .iter()
+                .map(|item| EvidenceObservation {
+                    item_key: (*item).to_owned(),
+                    standing: ActionStanding::Confirmed,
+                    namespace: "ns-prod".to_owned(),
+                    receipt_ref: Some(format!("receipt:{item}")),
+                    stale_reference: false,
+                    detail: "verified durable receipt".to_owned(),
+                })
+                .collect(),
+            recoveries: vec![RecoveryObservation {
+                recovery_id: "rec-1".to_owned(),
+                seq: 40,
+                standing: ActionStanding::Confirmed,
+                namespace: "ns-prod".to_owned(),
+                receipt_ref: Some("recovery-receipt:rec-1".to_owned()),
+                detail: "secret rotated at source and new slot verified".to_owned(),
+                occurrences: 1,
+            }],
+        });
+        assert_eq!(recovered.lifecycle_state, IncidentLifecycleState::Recovered);
+        assert!(recovered.claims_completed_containment());
+        assert!(recovered.claims_completed_recovery());
+        assert!(recovered.stale_references.is_empty());
+
+        // 4. Legacy v1 bundle import, header/Bearer redaction, structured ID preservation,
+        //    unconfirmed containment downgrade, and schema version validation.
+        assert_eq!(
+            sanitize_incident_identifier("secret-exposure:build-42", Some("/home/alice")),
+            "secret-exposure:build-42",
+            "colon-delimited structured IDs must not be clobbered by secret redaction"
+        );
+        let header_redacted = sanitize_incident_text(
+            "Authorization: Bearer jwt_canary_999 password: pw_space_77 config=/home/alice/.netrc",
+            Some("/home/alice"),
+        );
+        assert!(
+            !header_redacted.contains("jwt_canary_999"),
+            "{header_redacted}"
+        );
+        assert!(
+            !header_redacted.contains("pw_space_77"),
+            "{header_redacted}"
+        );
+        assert!(
+            !header_redacted.contains("/home/alice"),
+            "{header_redacted}"
+        );
+        assert!(
+            header_redacted.contains("config=~/.netrc"),
+            "{header_redacted}"
+        );
+
+        // Confirmed standing without `succeeded: Some(true)` must downgrade to Attempted.
+        let unconfirmed = assemble_authoritative_bundle(AuthoritativeIncidentInput {
+            incident_id: "secret-exposure:unconfirmed".to_owned(),
+            class: IncidentClass::SecretExposure,
+            namespace: "ns-prod".to_owned(),
+            authoritative_process: "rabsd@pid:77/gen:5".to_owned(),
+            current_boot_generation: Some(5),
+            generated_at_seq: 111,
+            affected_build_ids: Vec::new(),
+            involved_request_ids: Vec::new(),
+            home_dir: None,
+            detections: Vec::new(),
+            containment_attempts: vec![ContainmentAttempt {
+                attempt_id: "att-none".to_owned(),
+                seq: 1,
+                action: "revoke".to_owned(),
+                standing: ActionStanding::Confirmed,
+                succeeded: None,
+                namespace: "ns-prod".to_owned(),
+                affected_build_ids: Vec::new(),
+                receipt_ref: None,
+                detail: "no success boolean provided".to_owned(),
+                occurrences: 1,
+            }],
+            evidence_observations: Vec::new(),
+            recoveries: Vec::new(),
+        });
+        assert_eq!(unconfirmed.incident_id, "secret-exposure:unconfirmed");
+        assert_eq!(unconfirmed.containment_standing, ActionStanding::Attempted);
+        assert_eq!(
+            unconfirmed.containment_attempts[0].standing,
+            ActionStanding::Attempted
+        );
+        assert!(!unconfirmed.claims_completed_containment());
+
+        assert_eq!(
+            validate_bundle_schema_version(1),
+            Ok(BundleSchemaCompatibility::LegacyV1Advisory)
+        );
+        assert_eq!(
+            validate_bundle_schema_version(2),
+            Ok(BundleSchemaCompatibility::CurrentV2)
+        );
+        assert!(validate_bundle_schema_version(0).is_err());
+        assert!(validate_bundle_schema_version(3).is_err());
+
+        let legacy = import_legacy_v1_bundle(
+            Some("legacy-inc-7"),
+            IncidentClass::ObjectCorruption,
+            99,
+            vec![7],
+            Some("quarantine the object; peers re-fetch from source"),
+            &["expected-digest".to_owned()],
+        );
+        assert_eq!(legacy.schema_version, LEGACY_INCIDENT_BUNDLE_SCHEMA_VERSION);
+        assert!(legacy.legacy_migrated);
+        assert!(legacy.is_advisory_only());
+        assert!(!legacy.claims_completed_containment());
+        assert!(!legacy.claims_completed_recovery());
+        assert_eq!(legacy.containment_standing, ActionStanding::Recommended);
+        assert!(
+            legacy
+                .observed_evidence
+                .iter()
+                .all(|e| e.standing == ActionStanding::Unavailable)
+        );
     }
 
     #[test]

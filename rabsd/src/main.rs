@@ -799,7 +799,14 @@ fn main() {
                    --speculation-status                Query live pressure, ROI panel, and default-on posture\n\
                    --speculation-gate [request.json]   Record latency/pressure sample and evaluate default-on gate\n\
                    --git-prewarm <event.json>          Trigger post-checkout/post-merge/CI-push critical-path prewarm\n\
-                   --ci-prewarm-promote <claim.json>   Submit a signed S011 CI canonical prewarm trust-tier claim"
+                   --ci-prewarm-promote <claim.json>   Submit a signed S011 CI canonical prewarm trust-tier claim\n\
+                 INCIDENT BUNDLES (R008):\n\
+                   --incident-record <event.json>      Record an authoritative incident event on live rabsd\n\
+                   --incident-bundle <id> [--namespace <ns>] [--offline]\n\
+                                                       Collect an authoritative v2 incident bundle (live or read-only offline)\n\
+                   --incident-advisory <class>         Emit an explicit advisory-only template (never claims containment)\n\
+                   --incident-list [--namespace <ns>] [--offline]\n\
+                                                       List recorded incidents scoped to a namespace"
             );
             return;
         }
@@ -1160,6 +1167,224 @@ fn main() {
                 }
                 Err(error) => {
                     eprintln!("rabsd: shadow report: {error}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some("--incident-advisory") => {
+            if args.len() != 2 {
+                eprintln!("usage: rabsd --incident-advisory <incident-class>");
+                std::process::exit(2);
+            }
+            let Some(class) = rabs_protocol::incident_bundle::IncidentClass::from_str_id(&args[1])
+            else {
+                eprintln!("rabsd: unknown incident class '{}'", args[1]);
+                std::process::exit(2);
+            };
+            println!(
+                "{}",
+                rabsd::edge::incident::advisory_bundle_json(class, 0, Vec::new())
+            );
+            return;
+        }
+        Some("--incident-record") => {
+            if args.len() != 2 {
+                eprintln!("usage: rabsd --incident-record <event.json>");
+                std::process::exit(2);
+            }
+            let mut request = match read_bounded_cli_json(std::path::Path::new(&args[1])) {
+                Ok(value) => value,
+                Err(error) => {
+                    eprintln!("rabsd: --incident-record: {error}");
+                    std::process::exit(2);
+                }
+            };
+            let Some(map) = request.as_object_mut() else {
+                eprintln!("rabsd: --incident-record payload must be a JSON object");
+                std::process::exit(2);
+            };
+            map.insert("kind".to_owned(), serde_json::json!("incident-record"));
+            let config = match load_config() {
+                Ok(config) => config,
+                Err(error) => {
+                    eprintln!("rabsd: config error: {error}");
+                    std::process::exit(1);
+                }
+            };
+            match daemon_json_exchange(&config.socket_path, &request) {
+                Ok(reply) => {
+                    println!("{reply}");
+                    let refused = serde_json::from_str::<serde_json::Value>(&reply)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("kind")
+                                .and_then(serde_json::Value::as_str)
+                                .map(|k| k == "refusal")
+                        })
+                        .unwrap_or(false);
+                    if refused {
+                        std::process::exit(1);
+                    }
+                    return;
+                }
+                Err(error) => {
+                    eprintln!("rabsd: {error}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some("--incident-bundle") => {
+            if args.len() < 2 {
+                eprintln!(
+                    "usage: rabsd --incident-bundle <incident-id> [--namespace <ns>] [--offline]"
+                );
+                std::process::exit(2);
+            }
+            let incident_id = args[1].clone();
+            let mut namespace: Option<String> = None;
+            let mut offline = false;
+            let mut idx = 2usize;
+            while idx < args.len() {
+                match args[idx].as_str() {
+                    "--namespace" => {
+                        idx += 1;
+                        let Some(val) = args.get(idx) else {
+                            eprintln!("rabsd: --namespace requires a value");
+                            std::process::exit(2);
+                        };
+                        namespace = Some(val.clone());
+                    }
+                    "--offline" => offline = true,
+                    other => {
+                        eprintln!("rabsd: unknown --incident-bundle option '{other}'");
+                        std::process::exit(2);
+                    }
+                }
+                idx += 1;
+            }
+            if offline {
+                let state_dir = std::env::var("RABS_STATE_DIR")
+                    .unwrap_or_else(|_| default_under_home(".cache/rch/rabs-state"));
+                let store = match rabsd::edge::incident::IncidentStore::open_read_only(
+                    std::path::Path::new(&state_dir),
+                ) {
+                    Ok(store) => store,
+                    Err(error) => {
+                        eprintln!("rabsd: incident store: {error}");
+                        std::process::exit(1);
+                    }
+                };
+                match store.collect_bundle(&incident_id, namespace.as_deref()) {
+                    Ok(bundle) => {
+                        println!("{bundle}");
+                        return;
+                    }
+                    Err(error) => {
+                        eprintln!("rabsd: {error}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            let config = match load_config() {
+                Ok(config) => config,
+                Err(error) => {
+                    eprintln!("rabsd: config error: {error}");
+                    std::process::exit(1);
+                }
+            };
+            let request = serde_json::json!({
+                "kind": "incident-bundle",
+                "incident_id": incident_id,
+                "namespace": namespace,
+            });
+            match daemon_json_exchange(&config.socket_path, &request) {
+                Ok(reply) => {
+                    println!("{reply}");
+                    let refused = serde_json::from_str::<serde_json::Value>(&reply)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("kind")
+                                .and_then(serde_json::Value::as_str)
+                                .map(|k| k == "refusal")
+                        })
+                        .unwrap_or(false);
+                    if refused {
+                        std::process::exit(1);
+                    }
+                    return;
+                }
+                Err(error) => {
+                    eprintln!("rabsd: {error}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some("--incident-list") => {
+            let mut namespace: Option<String> = None;
+            let mut offline = false;
+            let mut idx = 1usize;
+            while idx < args.len() {
+                match args[idx].as_str() {
+                    "--namespace" => {
+                        idx += 1;
+                        let Some(val) = args.get(idx) else {
+                            eprintln!("rabsd: --namespace requires a value");
+                            std::process::exit(2);
+                        };
+                        namespace = Some(val.clone());
+                    }
+                    "--offline" => offline = true,
+                    other => {
+                        eprintln!("rabsd: unknown --incident-list option '{other}'");
+                        std::process::exit(2);
+                    }
+                }
+                idx += 1;
+            }
+            if offline {
+                let state_dir = std::env::var("RABS_STATE_DIR")
+                    .unwrap_or_else(|_| default_under_home(".cache/rch/rabs-state"));
+                let store = match rabsd::edge::incident::IncidentStore::open_read_only(
+                    std::path::Path::new(&state_dir),
+                ) {
+                    Ok(store) => store,
+                    Err(error) => {
+                        eprintln!("rabsd: incident store: {error}");
+                        std::process::exit(1);
+                    }
+                };
+                println!("{}", store.list_incidents(namespace.as_deref()));
+                return;
+            }
+            let config = match load_config() {
+                Ok(config) => config,
+                Err(error) => {
+                    eprintln!("rabsd: config error: {error}");
+                    std::process::exit(1);
+                }
+            };
+            let request = serde_json::json!({
+                "kind": "incident-list",
+                "namespace": namespace,
+            });
+            match daemon_json_exchange(&config.socket_path, &request) {
+                Ok(reply) => {
+                    println!("{reply}");
+                    let refused = serde_json::from_str::<serde_json::Value>(&reply)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("kind")
+                                .and_then(serde_json::Value::as_str)
+                                .map(|k| k == "refusal")
+                        })
+                        .unwrap_or(false);
+                    if refused {
+                        std::process::exit(1);
+                    }
+                    return;
+                }
+                Err(error) => {
+                    eprintln!("rabsd: {error}");
                     std::process::exit(1);
                 }
             }
