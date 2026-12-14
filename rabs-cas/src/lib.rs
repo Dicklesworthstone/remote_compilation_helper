@@ -60,6 +60,8 @@ pub mod metadata_store;
 pub mod native_children;
 pub mod object_verification;
 pub mod pack;
+#[cfg(unix)]
+pub mod physical_gc;
 pub mod pin_leases;
 pub mod provisional_pins;
 pub mod provisional_recovery;

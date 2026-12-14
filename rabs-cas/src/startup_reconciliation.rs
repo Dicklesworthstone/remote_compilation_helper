@@ -412,15 +412,24 @@ pub fn reconcile_startup(
     })
 }
 
-/// Evaluate authoritative completeness (shared by startup and by the
-/// H037 reset path). A publication whose serving disposition is
+/// Evaluate authoritative completeness without repairing or changing the store.
+///
+/// Startup, the H037 reset path, and the offline physical-GC ownership fence
+/// share this judgment. Physical GC must check it before irreversible work
+/// without running startup's location repair: an absent copy can still need its
+/// durable unlink intent and location binding to finish crash recovery.
+///
+/// A publication whose serving disposition is
 /// `"quarantined"` has already been adjudicated — its torn rows no
 /// longer refuse serving. The history-wide gaps (empty authority
 /// history, missing generation high-water) refuse serving only until an
 /// operator reset has been consumed: the reset opens a NEW authority
 /// lineage in which the old lineage's guarantees are void by
 /// declaration, not by accident.
-fn authoritative_incompleteness(
+///
+/// # Errors
+/// Store errors while reading the retained publication and authority state.
+pub fn authoritative_incompleteness(
     store: &mut dyn RabsMetadataStore,
 ) -> Result<Vec<IncompleteState>, StoreError> {
     let mut incomplete = Vec::new();
@@ -849,6 +858,60 @@ mod tests {
                 IncompleteState::AuthorityHistoryMissing,
                 IncompleteState::GenerationHighWaterMissing,
             ]
+        );
+    }
+
+    #[test]
+    fn authoritative_preflight_preserves_interrupted_gc_in_a_read_only_reopened_store() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("meta.sqlite");
+        let mut writer =
+            SqlMetadataStore::open(RusqliteEngine::open(&database).unwrap()).unwrap();
+        healthy(&mut writer);
+        let action_key = digest_key(&digest("rabs.action-key.sha256.v1", 7));
+        let object_key = digest_key(&object(50));
+        writer
+            .add_gc_tombstone(&object_key, "/cas/50", 10, 11)
+            .unwrap();
+        writer
+            .record_decision_receipt(
+                "rabs-physical-gc-unlink-v1",
+                &format!("{object_key}\n/cas/50"),
+                0,
+                "unlink",
+                "canonical-blob-v1",
+            )
+            .unwrap();
+        // Faults which a live writer cannot produce: the completed
+        // publication survives loss of its pin and winning generation.
+        for sql in ["DELETE FROM pins", "DELETE FROM action_generations"] {
+            writer.engine_mut().execute(sql, &[]).unwrap();
+        }
+        drop(writer);
+
+        let mut reader = SqlMetadataStore::open_inspection(&database).unwrap();
+        let before = reader.differential_snapshot().unwrap();
+        assert_eq!(
+            authoritative_incompleteness(&mut reader).unwrap(),
+            vec![
+                IncompleteState::PublicationPinMissing {
+                    action_key: action_key.clone(),
+                },
+                IncompleteState::PublicationGenerationMissing { action_key },
+            ]
+        );
+        assert_eq!(reader.differential_snapshot().unwrap(), before);
+        let tombstones = reader.due_gc_tombstones(u64::MAX).unwrap();
+        assert_eq!(tombstones.len(), 1);
+        assert_eq!(tombstones[0].object_key, object_key);
+        assert_eq!(tombstones[0].store_path, "/cas/50");
+        assert!(
+            reader
+                .reconciliation_scan()
+                .unwrap()
+                .iter()
+                .any(|row| row.store_path == "/cas/50"),
+            "preflight must preserve the missing copy's recovery binding"
         );
     }
 

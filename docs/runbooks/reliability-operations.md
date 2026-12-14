@@ -57,6 +57,10 @@ operator runbooks for remediation codes use `RCH-Rnnn` (see
 | `RCH-E4xx` | Transfer | Source synchronization or destination path error |
 | `RCH-E5xx` | Internal | Daemon protocol or inter-process communication error |
 
+Build execution failures on the worker (compilation, cancellation, output
+delivery) are `RCH-E3xx`; a source transfer that fails before the build starts
+is `RCH-E4xx`.
+
 ## Failure Modes and Remediation
 
 ### Worker Unreachable
@@ -1048,8 +1052,8 @@ rch status --fleet
 rch doctor
 ```
 
-Local fallback depends on policy. Strict remote commands can queue or
-refuse. Check network, DNS, SSH keys, provider health and simultaneous
+Local fallback (fail-open) depends on policy. Strict remote commands can
+queue or refuse. Check network, DNS, SSH keys, provider health and simultaneous
 worker load. Restore connectivity and confirm that the dispatcher admits
 work again. Keep absent workers in the desired fleet for recovery.
 

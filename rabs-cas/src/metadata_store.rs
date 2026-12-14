@@ -1102,6 +1102,20 @@ pub struct GcReceiptRow {
     pub truncated: bool,
 }
 
+/// Physical work accompanying a GC receipt. These counters are committed with
+/// the ordinary receipt, so history can distinguish files from metadata rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhysicalGcReceiptRow {
+    /// Planned/actual file counts; `reclaimed` counts successful unlinks.
+    pub gc: GcReceiptRow,
+    /// Stored representation lengths, not logical bytes or freed disk blocks.
+    pub unlinked_bytes: u64,
+    /// Already-missing physical locations rolled forward under a durable intent.
+    pub recovered_locations: u64,
+    /// Metadata location rows retired, including members of a reclaimed pack.
+    pub retired_locations: u64,
+}
+
 /// GC snapshot: what the collector must preserve.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GcSnapshot {
@@ -2439,6 +2453,8 @@ enum StoreAccess {
     Normal,
     Inspection { _guard: Option<MountLock> },
     Maintenance,
+    #[cfg(unix)]
+    Reclamation { owner: std::sync::Arc<()> },
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -8321,6 +8337,103 @@ pub struct RusqliteEngine {
     conn: rusqlite::Connection,
 }
 
+/// Exclusive offline ownership across separately committed physical-GC steps.
+///
+/// The SQLite connection retains its exclusive locking mode across commits;
+/// this guard additionally binds the mount, index inode, schema and authority
+/// namespace. It must outlive the connection and every filesystem operation.
+#[cfg(unix)]
+pub struct OfflineReclaimFence {
+    root: std::path::PathBuf,
+    index: std::fs::File,
+    cluster: String,
+    term: u64,
+    authority: Option<AuthorityRow>,
+    owner: std::sync::Arc<()>,
+    mount: MountLock,
+}
+
+#[cfg(unix)]
+impl OfflineReclaimFence {
+    /// Canonical root whose lock and index are held by this owner.
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Revalidate ownership immediately before a physical-GC phase. A failed
+    /// check retains the remaining candidates and any committed unlink intent.
+    pub fn verify(
+        &self,
+        store: &mut SqlMetadataStore<RusqliteEngine>,
+    ) -> Result<(), StoreError> {
+        use std::os::unix::fs::MetadataExt as _;
+        let io = |error: std::io::Error| StoreError::Backend(error.to_string());
+        if !matches!(
+            &store.access,
+            StoreAccess::Reclamation { owner } if std::sync::Arc::ptr_eq(owner, &self.owner)
+        ) {
+            return Err(StoreError::Backend(
+                "physical GC metadata connection does not belong to this owner".into(),
+            ));
+        }
+        self.mount.verify(&self.root).map_err(StoreError::Backend)?;
+        let root = self.root.symlink_metadata().map_err(io)?;
+        let named = self.root.join("meta.sqlite").symlink_metadata().map_err(io)?;
+        let held = self.index.metadata().map_err(io)?;
+        if !root.is_dir()
+            || root.mode() & 0o077 != 0
+            || !named.is_file()
+            || !held.is_file()
+            || named.nlink() != 1
+            || held.nlink() != 1
+            || named.uid() != root.uid()
+            || (named.dev(), named.ino(), named.uid()) != (held.dev(), held.ino(), held.uid())
+        {
+            return Err(StoreError::Backend(
+                "physical GC mount or metadata identity changed".into(),
+            ));
+        }
+        store.ensure_physical_gc_ready()?;
+        let mode: String = store
+            .engine
+            .conn
+            .query_row("PRAGMA locking_mode", [], |row| row.get(0))
+            .map_err(|error| StoreError::Backend(error.to_string()))?;
+        if mode != "exclusive"
+            || store.schema_version()? != SCHEMA_VERSION
+            || store.authority_term_high_water(&self.cluster)? != self.term
+            || store.active_authority()? != self.authority
+        {
+            return Err(StoreError::Backend(
+                "physical GC database ownership or authority changed".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn open_index(path: &Path) -> Result<std::fs::File, StoreError> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use rustix::fs::{Mode, OFlags};
+            rustix::fs::open(
+                path,
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY,
+                Mode::empty(),
+            )
+            .map(std::fs::File::from)
+            .map_err(|error| StoreError::Backend(format!("open physical GC index: {error}")))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = path;
+            Err(StoreError::Backend(
+                "physical GC cannot safely acquire an index on this platform".into(),
+            ))
+        }
+    }
+}
+
 impl SqlMetadataStore<RusqliteEngine> {
     fn existing(engine: RusqliteEngine, access: StoreAccess) -> Result<Self, StoreError> {
         let mut store = Self {
@@ -8348,6 +8461,173 @@ impl SqlMetadataStore<RusqliteEngine> {
             RusqliteEngine { conn },
             StoreAccess::Inspection { _guard: guard },
         )
+    }
+
+    /// Physical unlink cannot be nested in a transaction: the unlink intent
+    /// must already have reached a durable COMMIT before the bytes disappear.
+    /// An in-memory or unjournaled database cannot provide that guarantee.
+    pub fn ensure_physical_gc_ready(&mut self) -> Result<(), StoreError> {
+        if matches!(self.access, StoreAccess::Inspection { .. } | StoreAccess::Maintenance)
+            || !self.engine.conn.is_autocommit()
+        {
+            return Err(StoreError::Backend(
+                "physical GC requires independently committed metadata writes".into(),
+            ));
+        }
+        let sql = |error: rusqlite::Error| StoreError::Backend(error.to_string());
+        let synchronous: u32 = self
+            .engine
+            .conn
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .map_err(sql)?;
+        let journal: String = self
+            .engine
+            .conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .map_err(sql)?;
+        if synchronous < 2
+            || !matches!(journal.as_str(), "wal" | "delete" | "truncate" | "persist")
+        {
+            return Err(StoreError::Backend(
+                "physical GC requires a durable journal and synchronous=FULL or EXTRA".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Publish the GC history row and its physical counters atomically. Older
+    /// metadata-only receipts have no physical summary and remain distinguishable.
+    pub fn record_physical_gc_receipt(
+        &mut self,
+        receipt: &PhysicalGcReceiptRow,
+    ) -> Result<(), StoreError> {
+        self.ensure_physical_gc_ready()?;
+        let gc = &receipt.gc;
+        if gc.mode != "physical-blob-v1" {
+            return Err(StoreError::Corruption("invalid physical GC receipt mode".into()));
+        }
+        let seq = to_seq(gc.seq, "physical GC sequence")?;
+        let planned = to_seq(gc.planned, "physical GC planned")?;
+        let reclaimed = to_seq(gc.reclaimed, "physical GC reclaimed")?;
+        let skipped = to_seq(gc.skipped, "physical GC skipped")?;
+        let detail = format!(
+            "{{\"unlinked_files\":{},\"unlinked_bytes\":{},\"recovered_locations\":{},\"retired_locations\":{}}}",
+            gc.reclaimed, receipt.unlinked_bytes, receipt.recovered_locations, receipt.retired_locations,
+        );
+        self.in_txn(|engine| {
+            engine.execute(
+                "INSERT INTO gc_receipts (seq, mode, planned, reclaimed, skipped, truncated) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                &[
+                    SqlValue::Int(seq),
+                    SqlValue::Text(gc.mode.clone()),
+                    SqlValue::Int(planned),
+                    SqlValue::Int(reclaimed),
+                    SqlValue::Int(skipped),
+                    SqlValue::Int(i64::from(gc.truncated)),
+                ],
+            )?;
+            engine.execute(
+                "INSERT INTO decision_receipts (kind, subject, seq, decision, reason) \
+                 VALUES ('rabs-physical-gc-summary-v1', 'gc', ?1, 'completed', ?2)",
+                &[SqlValue::Int(seq), SqlValue::Text(detail)],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Own an existing offline CAS while applying physical reclamation.
+    ///
+    /// Unlike [`Self::with_offline_maintenance`], there is no enclosing
+    /// transaction. SQLite's EXCLUSIVE locking mode keeps other connections
+    /// excluded across each durable intent/retirement COMMIT. Errors preserve
+    /// that committed progress for recovery; they do not pretend to roll back
+    /// filesystem effects. The callback must verify the fence before every
+    /// irreversible phase, as the shared physical collector does.
+    #[cfg(unix)]
+    pub fn with_offline_reclamation<T, E: From<StoreError>>(
+        root: &Path,
+        cluster: &str,
+        actor: &str,
+        apply: impl FnOnce(&mut Self, &OfflineReclaimFence) -> Result<T, E>,
+    ) -> Result<T, E> {
+        use rusqlite::{Connection, OpenFlags};
+        use std::os::unix::fs::MetadataExt as _;
+        let io = |error: std::io::Error| StoreError::Backend(error.to_string());
+        let sql = |error: rusqlite::Error| StoreError::Backend(error.to_string());
+        let root = root.canonicalize().map_err(io)?;
+        let mount = MountLock::acquire(&root).map_err(StoreError::Backend)?;
+        let path = root.join("meta.sqlite");
+        let named = path.symlink_metadata().map_err(io)?;
+        if !named.is_file() || named.nlink() != 1 {
+            return Err(StoreError::Backend("expected an unaliased regular CAS index".into()).into());
+        }
+        let index = OfflineReclaimFence::open_index(&path)?;
+        let held = index.metadata().map_err(io)?;
+        if (named.dev(), named.ino(), named.uid()) != (held.dev(), held.ino(), held.uid()) {
+            return Err(StoreError::Backend("CAS index changed while opening".into()).into());
+        }
+        // Declare the fence before the connection so every return path drops
+        // SQLite before releasing the process ownership lock.
+        let mut fence = OfflineReclaimFence {
+            root,
+            index,
+            cluster: cluster.to_owned(),
+            term: 0,
+            authority: None,
+            owner: std::sync::Arc::new(()),
+            mount,
+        };
+        let conn = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(sql)?;
+        conn.busy_timeout(std::time::Duration::from_millis(250))
+            .map_err(sql)?;
+        conn.execute_batch(
+            "PRAGMA synchronous=FULL; PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT",
+        )
+        .map_err(sql)?;
+        let mut store = Self::existing(
+            RusqliteEngine { conn },
+            StoreAccess::Reclamation { owner: std::sync::Arc::clone(&fence.owner) },
+        )?;
+        store.intern_domain(crate::publication::AUTHORITY_DIGEST_DOMAIN);
+        fence.term = store.authority_term_high_water(cluster)?;
+        fence.authority = store.active_authority()?;
+        fence.verify(&mut store)?;
+        if !crate::startup_reconciliation::authoritative_incompleteness(&mut store)?.is_empty() {
+            return Err(StoreError::Backend(
+                "physical GC refused: incomplete authoritative CAS metadata".into(),
+            )
+            .into());
+        }
+        let value = apply(&mut store, &fence)?;
+        fence.verify(&mut store)?;
+        let last: i64 = store
+            .engine
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(seq), 0) FROM decision_receipts WHERE kind='offline-maintenance'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sql)?;
+        let seq = last
+            .checked_add(1)
+            .filter(|value| *value > 0)
+            .and_then(|value| u64::try_from(value).ok())
+            .ok_or_else(|| StoreError::Corruption("invalid maintenance sequence".into()))?;
+        store.record_decision_receipt(
+            "offline-maintenance",
+            "gc run --physical",
+            seq,
+            "committed",
+            &format!("actor={actor} cluster={cluster} term={} schema={SCHEMA_VERSION}", fence.term),
+        )?;
+        fence.verify(&mut store)?;
+        Ok(value)
     }
 
     /// Apply one operator command under the daemon's mount fence and SQLite
@@ -8974,6 +9254,205 @@ mod tests {
             let mut reader = SqlMetadataStore::open_inspection(&path).unwrap();
             assert_eq!(reader.differential_snapshot().unwrap(), before);
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn offline_reclamation_keeps_writers_excluded_across_durable_commits_and_errors() {
+        for journal in ["wal", "delete", "truncate", "persist"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let path = root.join("meta.sqlite");
+            let mut writer = SqlMetadataStore::open(RusqliteEngine::open(&path).unwrap()).unwrap();
+            writer.acquire_authority(&authority(1)).unwrap();
+            writer.engine.conn.pragma_update(None, "journal_mode", journal).unwrap();
+            drop(writer);
+            let result: Result<(), StoreError> = SqlMetadataStore::with_offline_reclamation(
+                root, "cluster-a", "test", |store, fence| {
+                    fence.verify(store)?;
+                    assert!(MountLock::acquire(root).is_err());
+                    let other = rusqlite::Connection::open(&path).unwrap();
+                    other.busy_timeout(std::time::Duration::ZERO).unwrap();
+                    assert!(other.execute_batch("BEGIN IMMEDIATE").is_err(), "{journal}");
+                    store.record_decision_receipt(
+                        "physical-gc-test", "durable-before-unlink", 1, "intent", "interruption fixture",
+                    )?;
+                    assert!(store.engine.conn.is_autocommit());
+                    fence.verify(store)?;
+                    assert!(other.execute_batch("BEGIN IMMEDIATE").is_err(), "{journal}");
+                    assert!(
+                        other.query_row("SELECT COUNT(*) FROM decision_receipts", [], |row| {
+                            row.get::<_, i64>(0)
+                        }).is_err(),
+                        "exclusive ownership must also block a new reader in {journal}",
+                    );
+                    Err(StoreError::Backend("interrupted after durable intent".into()))
+                },
+            );
+            assert!(result.unwrap_err().to_string().contains("interrupted"));
+            // TRUNCATE/PERSIST may retain a cold rollback-journal file. A
+            // writable reopen performs SQLite's normal recovery; the separate
+            // read-only inspection contract deliberately refuses such journals.
+            let mut inspection = SqlMetadataStore::open(RusqliteEngine::open(&path).unwrap()).unwrap();
+            assert_eq!(
+                inspection.query(
+                    "SELECT decision FROM decision_receipts WHERE kind='physical-gc-test'", &[],
+                ).unwrap(),
+                vec![vec![SqlValue::Text("intent".into())]],
+                "the error must not roll back the already durable intent in {journal}",
+            );
+            assert!(
+                inspection.query(
+                    "SELECT seq FROM decision_receipts WHERE kind='offline-maintenance'", &[],
+                ).unwrap().is_empty(),
+                "an interrupted command must not acquire a completed receipt",
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn physical_gc_rejects_nested_transactions_and_nondurable_journals() {
+        let mut memory = SqlMetadataStore::open(RusqliteEngine::open_in_memory().unwrap()).unwrap();
+        assert!(memory.ensure_physical_gc_ready().is_err());
+        let dir = tempfile::tempdir().unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("meta.sqlite");
+        let mut writer = SqlMetadataStore::open(RusqliteEngine::open(&path).unwrap()).unwrap();
+        writer.ensure_physical_gc_ready().unwrap();
+        writer.engine.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(writer.ensure_physical_gc_ready().is_err());
+        writer.engine.conn.execute_batch("ROLLBACK").unwrap();
+        writer.engine.conn.pragma_update(None, "synchronous", "NORMAL").unwrap();
+        assert!(writer.ensure_physical_gc_ready().is_err());
+        writer.engine.conn.pragma_update(None, "synchronous", "FULL").unwrap();
+        for journal in ["memory", "off"] {
+            writer.engine.conn.pragma_update(None, "journal_mode", journal).unwrap();
+            assert!(writer.ensure_physical_gc_ready().is_err());
+        }
+        writer.engine.conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        drop(writer);
+        let nested: Result<(), StoreError> = SqlMetadataStore::with_offline_maintenance(
+            dir.path(), "cluster-a", "test", "gc run", false, |store| {
+                assert!(store.ensure_physical_gc_ready().is_err());
+                Ok(())
+            },
+        );
+        nested.unwrap();
+        let mut inspection = SqlMetadataStore::open_inspection(&path).unwrap();
+        assert!(inspection.ensure_physical_gc_ready().is_err());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn offline_reclamation_fences_namespace_authority_and_index_replacement() {
+        for fault in ["namespace", "authority", "index", "root", "mount"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("cas");
+            std::fs::create_dir(&root).unwrap();
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let path = root.join("meta.sqlite");
+            let mut writer = SqlMetadataStore::open(RusqliteEngine::open(&path).unwrap()).unwrap();
+            writer.acquire_authority(&authority(1)).unwrap();
+            drop(writer);
+            let cluster = if fault == "namespace" { "wrong" } else { "cluster-a" };
+            let result: Result<(), StoreError> = SqlMetadataStore::with_offline_reclamation(
+                &root, cluster, "test", |store, fence| {
+                    assert_ne!(fault, "namespace", "a different namespace cannot enter GC");
+                    match fault {
+                        "authority" => store.release_authority(&authority(1).digest)?,
+                        "index" => {
+                            std::fs::rename(&path, root.join("retained-index")).unwrap();
+                            std::fs::write(&path, b"replaced index").unwrap();
+                        }
+                        "root" => {
+                            std::fs::rename(&root, dir.path().join("retained-root")).unwrap();
+                            std::fs::create_dir(&root).unwrap();
+                        }
+                        "mount" => {
+                            let lock = root.join(crate::startup_reconciliation::MOUNT_LOCK);
+                            std::fs::rename(&lock, root.join("retained-lock")).unwrap();
+                            std::fs::write(&lock, b"replaced lock").unwrap();
+                            std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600)).unwrap();
+                        }
+                        _ => unreachable!(),
+                    }
+                    fence.verify(store)
+                },
+            );
+            assert!(result.is_err(), "{fault} must fence further physical GC");
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn offline_reclamation_fence_rejects_another_database_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("meta.sqlite");
+        drop(SqlMetadataStore::open(RusqliteEngine::open(&path).unwrap()).unwrap());
+        let other_dir = tempfile::tempdir().unwrap();
+        let mut other = SqlMetadataStore::open(
+            RusqliteEngine::open(&other_dir.path().join("meta.sqlite")).unwrap(),
+        ).unwrap();
+        let result: Result<(), StoreError> = SqlMetadataStore::with_offline_reclamation(
+            dir.path(), "local", "test", |store, fence| {
+                assert!(
+                    fence.verify(&mut other).unwrap_err().to_string().contains("does not belong")
+                );
+                fence.verify(store)
+            },
+        );
+        result.unwrap();
+    }
+
+    #[test]
+    fn physical_gc_history_and_byte_counters_commit_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("meta.sqlite");
+        let mut store = SqlMetadataStore::open(RusqliteEngine::open(&path).unwrap()).unwrap();
+        let receipt = PhysicalGcReceiptRow {
+            gc: GcReceiptRow {
+                seq: 1,
+                mode: "physical-blob-v1".into(),
+                planned: 3,
+                reclaimed: 2,
+                skipped: 1,
+                truncated: false,
+            },
+            unlinked_bytes: 512,
+            recovered_locations: 1,
+            retired_locations: 7,
+        };
+        store.engine.conn.execute_batch(
+            "CREATE TRIGGER reject_physical_summary BEFORE INSERT ON decision_receipts
+             WHEN NEW.kind = 'rabs-physical-gc-summary-v1'
+             BEGIN SELECT RAISE(ABORT, 'injected history failure'); END",
+        ).unwrap();
+        assert!(store.record_physical_gc_receipt(&receipt).is_err());
+        assert!(store.engine.conn.is_autocommit());
+        assert!(store.query("SELECT seq FROM gc_receipts", &[]).unwrap().is_empty());
+        store.engine.conn.execute_batch("DROP TRIGGER reject_physical_summary").unwrap();
+        store.record_physical_gc_receipt(&receipt).unwrap();
+        drop(store);
+        let mut read = SqlMetadataStore::open_inspection(&path).unwrap();
+        assert_eq!(
+            read.query("SELECT planned, reclaimed, skipped FROM gc_receipts", &[]).unwrap(),
+            vec![vec![SqlValue::Int(3), SqlValue::Int(2), SqlValue::Int(1)]],
+        );
+        assert_eq!(
+            read.query(
+                "SELECT reason FROM decision_receipts WHERE kind='rabs-physical-gc-summary-v1'", &[],
+            ).unwrap(),
+            vec![vec![SqlValue::Text(
+                "{\"unlinked_files\":2,\"unlinked_bytes\":512,\"recovered_locations\":1,\"retired_locations\":7}".into(),
+            )]],
+        );
     }
 
     fn coordinator_authority() -> CoordinatorAuthority {

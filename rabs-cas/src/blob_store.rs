@@ -58,6 +58,10 @@ pub use raw_target_observation::RawTargetObservation;
 /// logical object (encoded digest == logical digest).
 pub const RAW_PROFILE_V1: &str = "raw-v1";
 
+/// Deflate-compressed representation emitted by the live CAS writer. This is
+/// a storage profile, never a logical object or action identity.
+pub const DEFLATE_PROFILE_V1: &str = "deflate-v1";
+
 /// Domain of encoded-representation digests (H030): the digest of the
 /// ENCODED bytes, distinct by construction from the logical content
 /// domain so an encoded digest can never pose as object identity.
@@ -238,6 +242,37 @@ impl BlobStoreLayout {
                 step: "create-layout",
                 error: e.to_string(),
             })?;
+        }
+        Ok(layout)
+    }
+
+    /// Inspect an existing layout without creating or repairing directories.
+    /// A fenced offline owner uses this before physical maintenance so a
+    /// missing or symlinked layout cannot silently become an empty byte store.
+    ///
+    /// # Errors
+    /// [`PutError::Io`] if any expected directory is absent, unreadable, a
+    /// symlink or another non-directory node.
+    pub fn open_existing(root: &Path) -> Result<Self, PutError> {
+        let layout = Self {
+            root: root.to_path_buf(),
+        };
+        for directory in [
+            layout.root.clone(),
+            layout.objects_dir(),
+            layout.staging_dir(),
+            layout.quarantine_dir(),
+        ] {
+            let meta = fs::symlink_metadata(&directory).map_err(|error| PutError::Io {
+                step: "open-existing-layout",
+                error: format!("{}: {error}", directory.display()),
+            })?;
+            if !meta.file_type().is_dir() {
+                return Err(PutError::Io {
+                    step: "open-existing-layout",
+                    error: format!("expected an ordinary directory: {}", directory.display()),
+                });
+            }
         }
         Ok(layout)
     }

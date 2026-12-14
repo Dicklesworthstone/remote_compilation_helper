@@ -199,7 +199,24 @@ mod tests {
             stdout.as_writer(false),
             stderr.as_writer(false),
         ));
-        crate::dispatch_command(cli, ctx).await.unwrap();
+        // `rch` awaits dispatch_command on the process's main thread (8 MiB
+        // stack). A test thread has 2 MiB, which the unoptimized dispatch
+        // future overflows, so dispatch on a thread with the main thread's
+        // stack and wait for it without blocking this test's runtime.
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("rabs-object-cli".to_owned())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let result = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("build the CLI runtime")
+                    .block_on(crate::dispatch_command(cli, ctx));
+                let _ = sender.send(result);
+            })
+            .unwrap();
+        receiver.await.unwrap().unwrap();
         assert!(stderr.to_string_lossy().is_empty());
         serde_json::from_str(&stdout.to_string_lossy()).unwrap()
     }
@@ -208,6 +225,9 @@ mod tests {
     async fn object_verify_dispatch_reads_live_wal_without_releasing_holds_or_repairing() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
+        // An exclusive mount refuses a group-writable root; a tempdir follows
+        // the umask (002 for non-root).
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
         let owner = MountLock::acquire(&root).unwrap();
         std::fs::create_dir(root.join("blobs")).unwrap();
         let bytes = b"independently verified logical bytes";

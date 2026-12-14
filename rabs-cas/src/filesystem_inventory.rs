@@ -321,6 +321,16 @@ mod tests {
         SqlMetadataStore::open(RusqliteEngine::open(&root.join("meta.sqlite")).unwrap()).unwrap()
     }
 
+    /// A tempdir follows the umask, and an exclusive mount refuses a
+    /// group-writable CAS root (umask 002 on the non-root workers), so give
+    /// the fixture root the private mode a real CAS root has.
+    fn private_root(directory: &tempfile::TempDir) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = directory.path().canonicalize().unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        root
+    }
+
     fn record_worker(store: &mut SqlMetadataStore<RusqliteEngine>) {
         let authority = CoordinatorAuthority {
             cluster_id: ClusterId("local".into()),
@@ -472,7 +482,7 @@ mod tests {
         use crate::metadata_store::digest_key;
 
         let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().canonicalize().unwrap();
+        let root = private_root(&directory);
         let layout = BlobStoreLayout::open(&root.join("blobs")).unwrap();
         let mut store = store_at(&root);
         record_worker(&mut store);
@@ -566,7 +576,7 @@ mod tests {
             "entry-budget",
         ] {
             let directory = tempfile::tempdir().unwrap();
-            let root = directory.path().canonicalize().unwrap();
+            let root = private_root(&directory);
             std::fs::create_dir(root.join("blobs")).unwrap();
             let mut store = store_at(&root);
             record_worker(&mut store);

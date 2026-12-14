@@ -1,4 +1,4 @@
-# Recurring CAS integrity scrubbing and physical raw-blob reclamation
+# Recurring CAS integrity scrubbing and physical blob reclamation
 
 `rabsd`'s janitor runs integrity scrubs and recurring usage scans on one joined
 maintenance thread. Physical reclamation remains **disabled by default**.
@@ -23,11 +23,51 @@ and the matching `RABS_CLUSTER_ID` (default `local`). Only release recording
 can initialize a missing index. For a schema upgrade, start the matching
 daemon first. Leave `.mount.lock` in place across restarts.
 
-Each successful offline command commits its metadata changes and an
+Ordinary offline maintenance commits its metadata changes and an
 `offline-maintenance` decision receipt together. The receipt identifies the
-command, actor, index, cluster, authority term and schema. An offline
-`gc run` retires eligible metadata locations. Physical reclamation uses the
-separate daemon settings below.
+command, actor, index, cluster, authority term and schema. `gc run` without
+`--physical` retains its metadata-only behavior; it does not recover disk bytes.
+
+## Reclaim files from an offline store
+
+After draining the owning daemon, explicitly request physical reclamation:
+
+```sh
+rch --json rabs gc run --physical --cas-root "$cas" \
+  --budget 64 --grace-secs 300 --max-listed 20
+```
+
+The CLI uses the same collector as the live janitor. It acquires the mount lock
+and an exclusive SQLite connection, captures a complete filesystem inventory,
+then observes eligible files twice with positive monotonic grace between passes.
+Both ownership locks remain held during that interval. A competing daemon,
+maintenance client, or SQLite writer is refused. Missing authority, open action
+generations, quarantine, divergence, incomplete publication metadata, or an
+uncertain inventory prevents collection.
+
+`--budget` accepts 0–1,024 physical backing candidates for the whole command.
+Recovering an already-missing backing consumes that budget too. Zero does no
+reclamation. A pack can contain many member-location rows, so the file budget
+does not bound metadata scans or member retirement. `--grace-secs` accepts
+1–86,400 and defaults to 300; it requires `--physical`. `--protect KEY` holds
+the named object and its dependency closure in addition to all durable pins.
+`--mode emergency` never overrides those holds or incident evidence.
+
+The receipt reports actual `unlinked_files`, `unlinked_bytes`,
+`recovered_locations`, and `retired_locations`. Stored representation bytes
+are distinct from logical object sizes and freed filesystem blocks. Per-pass
+sequences remain visible, and `--max-listed 0` suppresses only location details.
+`gc history` schema `rch.rabs-gc-history.v2` identifies each row's reclaim unit
+and physical counters. Older physical receipts have unknown byte/retirement
+counts (`null`), rather than fabricated zeros.
+
+Physical reclamation cannot use one transaction around the whole command:
+each unlink intent must commit before its file is removed. SQLite exclusive
+locking remains in force across those commits; the mount, index inode, schema,
+namespace, and authority are rechecked at physical boundaries. An error retains
+committed recovery state. Rerunning `--physical` finishes an interrupted unlink
+without counting an absent file as another deletion. The command does not run
+startup reconciliation first, which could erase that recovery binding.
 
 ## Reconcile a departed worker
 
@@ -220,8 +260,12 @@ Asupersync control reactor, and no nested runtime is started.
 
 ## What can be reclaimed
 
-The first physical collector supports only recorded, unpinned `raw-v1` blobs
-at the exact digest-derived path under this mount's `blobs/objects` namespace.
+The physical collector supports recorded, unpinned `raw-v1` and `deflate-v1`
+blobs at their exact digest-derived paths under this mount's `blobs/objects`
+namespace. It can reclaim a whole pack through its raw backing object only
+when every member's protection permits it. Historical relative member locators
+are normalized against the held root for protection and retirement; their
+stored metadata keys remain unchanged.
 It uses the existing GC planner and pin-reachability closure. Every unreleased
 pin remains a root, including an expired pin that has not passed the separate
 explicit reconciliation/release flow.
@@ -242,7 +286,7 @@ inode, owned real parent directories, and a regular single-link file. It
 refuses symlinked parents, hardlinked blobs, external replica paths, unsupported
 encodings, and noncanonical digest/path spellings. It never walks or deletes
 staging or quarantine trees, unregistered files, publication rows, object/edge
-records, pins, or packed representations.
+records, or pins. A pack member locator is never treated as a pathname to unlink.
 
 The exclusive mount and CAS mutex serialize this operation with participating
 writers, new action admissions, materialization and pin updates. This is **not**
@@ -257,9 +301,9 @@ an absent location only when the matching intent exists and the current
 protection checks still permit it. Absence without an intent belongs to startup
 reconciliation, not to an invented successful collection.
 
-`janitor-physical-gc` reports actual `unlinked_files`, their logical
+`janitor-physical-gc` reports actual `unlinked_files`, their stored
 `unlinked_bytes`, `recovered_locations`, observations and retained candidates.
-Recovery of already-missing files is not counted as another unlink. Logical
+Recovery of already-missing files is not counted as another unlink. Stored
 bytes are not freed-block measurements: an open descriptor can retain blocks.
 A late failure explicitly reports the already-unlinked prefix and leaves
 remaining recovery state rather than claiming nothing happened.
@@ -278,7 +322,7 @@ consultation; this needs real-store latency qualification. Continuous active
 builds or retained incident evidence can defer collection indefinitely.
 
 This does not implement LRU eviction of pinned published actions, automatic pin
-expiry/release, a hard quota guarantee, packed-object collection, or cleanup of
+expiry/release, a hard quota guarantee, individual pack-member compaction, or cleanup of
 unregistered filesystem orphans. It does not add remote Cargo dispatch.
 
 ```sh
