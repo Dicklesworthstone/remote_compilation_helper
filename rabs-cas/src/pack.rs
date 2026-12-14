@@ -202,6 +202,17 @@ impl PackIndex {
     /// # Errors
     /// Typed [`PackError`].
     pub fn parse(pack: &[u8]) -> Result<Self, PackError> {
+        Self::parse_prefix(pack, pack.len() as u64)
+    }
+
+    /// Validate the same grammar using a captured header/index and the length
+    /// of a held file. The caller must bind that length and subsequent member
+    /// reads to one unchanged file generation. This avoids loading unrelated
+    /// payloads merely to inspect a selected member.
+    pub(crate) fn parse_prefix(pack: &[u8], pack_len: u64) -> Result<Self, PackError> {
+        if pack.len() as u64 > pack_len {
+            return Err(PackError::Truncated);
+        }
         let header = pack.get(..20).ok_or(PackError::Truncated)?;
         if &header[..8] != PACK_MAGIC_V1 {
             return Err(PackError::BadMagic);
@@ -274,7 +285,7 @@ impl PackIndex {
         }
         // The payload must be EXACTLY tiled: no trailing garbage, no
         // shortfall.
-        let payload_len = (pack.len() as u64)
+        let payload_len = pack_len
             .checked_sub(index_end)
             .ok_or(PackError::Truncated)?;
         if payload_len != expected_offset {
@@ -297,7 +308,7 @@ impl PackIndex {
         Ok(Self {
             members,
             payload_start: index_end,
-            pack_len: pack.len() as u64,
+            pack_len,
         })
     }
 

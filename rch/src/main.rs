@@ -8263,6 +8263,12 @@ mod tests {
             ["/data/projects", "/mnt/worker-two/rch"]
         );
         assert_eq!(surface.roots_for(&windows).scan_bases(), ["C:/rch"]);
+        assert_eq!(
+            surface
+                .retained_bases(&first, &surface.roots_for(&first).scan_bases())
+                .unwrap(),
+            ["/mnt/worker-one/rch", "/data/projects"]
+        );
         let fleet = surface.fleet_roots(&[first, second, windows]);
         for expected in ["/mnt/worker-one/rch", "/mnt/worker-two/rch", "C:/rch"] {
             assert!(fleet.iter().any(|root| root.path == expected));
@@ -8279,12 +8285,6 @@ mod tests {
         assert_eq!(
             surface.roots_for(&ordinary).scan_bases(),
             ["/data/projects"]
-        );
-        assert_eq!(
-            surface
-                .retained_bases(&first, &surface.roots_for(&first).scan_bases())
-                .unwrap(),
-            ["/mnt/worker-one/rch", "/data/projects"]
         );
         // 28150c04 quotes every GC operand, so a literal storage path with a
         // space is scanned exactly instead of being refused.
