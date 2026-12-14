@@ -20,12 +20,15 @@ evidence**, and **unsupported legacy commands**):
 
 - **Packaged `rch` binary (`rch/src/main.rs`):**
   - `rch why action <KEY> [--cas-root <DIR>]` — read-only single-snapshot inspection of recorded action state (`--json` envelope + human output; never migrates, repairs, or authorizes serving).
+  - `rch rabs action show <KEY> [--cas-root <DIR>]` — the same recorded action view under the RABS inspection commands.
+  - `rch rabs operation show <OPERATION_ID> [--cas-root <DIR>] [--limit <1..=256>]` — read-only durable history for one daemon compiler or native-tool request, with exact action/object references and explicit unknowns.
   - `rch why miss --prior-key <PRIOR> --current-key <CURRENT> [--cas-root <DIR>]` and `rch why miss --prior <FILE> --current <FILE>` — read-only verified key-input diff (`--json` + human; `key_identity_only: true`).
   - `rch why refusal --outcome <first-seen|serving-blocked|trust-refused|materialization-unavailable>` — read-only index-level refusal code explanation (`--json` + human).
   - `rch why fragmentation [--cas-root <DIR>] [--limit <1..=4096>]` — read-only privacy-safe digest fragmentation ranking (`--json` + human).
   - `rch doctor --fleet [--json] [--fleet-manifest <PATH>] [--fleet-timeout-ms <MS>]` — read-only fleet schema/protocol compatibility doctor (exits `0` compatible, `1` partial probe failure, `2` incompatible).
   - `rch rabs doctor [--cas-root <DIR>] [--min-seq-lag <SEQS>]` — read-only stale-operation and stale-pin recommendations (never mutates store).
   - `rch rabs locate <OBJECT_KEY> [--cas-root <DIR>]` — read-only physical replica location and raw checksum check (`verified_raw`).
+  - `rch rabs object stat <OBJECT_KEY> [--cas-root <DIR>] [--max-replicas <N>]` — read-only recorded size, replica counts, verification sequences and holds without opening payloads; zero replica details still returns complete counts.
   - `rch rabs object verify <OBJECT_KEY> [--cas-root <DIR>]` — bounded read-only checks of raw, packed and encoded replicas, with separate logical and representation verification outcomes; preserves quarantine and repair evidence.
   - `rch rabs quarantine list [--cas-root <DIR>] [--scope <location|logical-object|action-entry>]` and `rch rabs quarantine inspect <SCOPE> <SUBJECT> [--cas-root <DIR>]` — read-only quarantine inspection.
   - `rch rabs quarantine verify <location|logical-object> <SUBJECT> [--cas-root <DIR>]` and `rch rabs quarantine release <SCOPE> <SUBJECT> --receipt-id <ID> [--cas-root <DIR>]` — offline maintenance (drain owning `rabsd` first); issues incident-bound repair receipt and verifies bytes again before releasing hold.
@@ -42,17 +45,19 @@ evidence**, and **unsupported legacy commands**):
   - Nine-tool native bundle (`rabs-install`): `cargo-rabs`, `rabs-cargo`, `rabs-wrap`, `rabsd`, `rabs-wkr`, `rabs-cargo-root`, `rabs-delivery-cas`, `rabs-recover`, `rabs-install`.
   - Nextest prerequisite (`rabs-cargo --local|--remote|--worker -- nextest run ...`): the captured toolchain must contain an ordinary executable `bin/cargo-nextest` alongside `bin/cargo`.
 - **Explicitly Unsupported / Not Dispatched Legacy Command Names (fail closed with non-zero CLI parse error):**
-  - `rch inspect action`, `rch inspect object`, `rch inspect operation`, `rch inspect worker`, `rch inspect cache` — **UNSUPPORTED**; use `rch why action`, `rch rabs locate`/`verify`/`quarantine`, `rch rabs doctor`/`worker reconcile`, `rch doctor --fleet`, and `rch rabs gc plan`/`inventory`/`telemetry`.
+  - `rch inspect action`, `rch inspect object`, `rch inspect operation`, `rch inspect worker`, `rch inspect cache` — **UNSUPPORTED**; use `rch rabs action show`, `rch rabs operation show`, `rch rabs object stat`/`verify`, `rch rabs locate`/`quarantine`, `rch rabs doctor`/`worker reconcile`, `rch doctor --fleet`, and `rch rabs gc plan`/`inventory`/`telemetry`.
   - `rch why crate`, `rch why rebuild`, `rch why worker`, `rch why volatile`, `rch why slow` — **UNSUPPORTED**; use `rch why {action, miss, refusal, fragmentation}`, `rch rabs doctor`, `rabsd --coord-status`, and `rabs-replay pair`.
-  - `rch rabs status`, `rch rabs replay`, `rch rabs shadow-report`, `rch rabs action`, `rch rabs operation`, `rch rabs object stat`, `rch rabs object locate`, `rch rabs cache`, `rch rabs advise`, `rch rabs benchmark`, `rch rabs protocol` — **UNSUPPORTED**; use `rabsd --coord-status`, `rabs-replay`, `rch rabs object verify`, `rch rabs {telemetry, doctor, locate, verify, quarantine, gc, inventory, worker, mode, canary, rollback, release-verdict}`, and `rch doctor --fleet`.
+  - `rch rabs status`, `rch rabs replay`, `rch rabs shadow-report`, `rch rabs object locate`, `rch rabs cache`, `rch rabs advise`, `rch rabs benchmark`, `rch rabs protocol` — **UNSUPPORTED**; use `rabsd --coord-status`, `rabs-replay`, `rch rabs {action show, operation show, object stat, object verify}`, `rch rabs {telemetry, doctor, locate, verify, quarantine, gc, inventory, worker, mode, canary, rollback, release-verdict}`, and `rch doctor --fleet`.
 
 **Read recorded action state**
 
-The action lookup used below reads the daemon's existing metadata directly:
+Both action command forms read the daemon's existing metadata directly through
+the same inspection path:
 
 ```sh
 rch why action <64-hex-action-key> --cas-root /path/to/rabs-state/cas
 rch --json why action <action-key> --cas-root /path/to/rabs-state/cas
+rch --json rabs action show <action-key> --cas-root /path/to/rabs-state/cas
 ```
 
 Keys may also use the full `rabs.action-key.sha256.v1:<64-hex>` form. Without
@@ -95,6 +100,65 @@ classes.
 does not evaluate the coordinator's current authority, clock epoch, requested
 trust tier or class-wide gates. Successful inspection does not repair,
 un-quarantine, run a compiler, or start a service.
+
+**Read one daemon request's recorded history**
+
+Use the exact `operation_id` returned by the daemon's compiler or native-tool
+edge response:
+
+```sh
+rch rabs operation show OPERATION_ID --cas-root /path/to/rabs-state/cas
+rch --json rabs operation show OPERATION_ID --cas-root /path/to/rabs-state/cas --limit 64
+```
+
+An operation ID identifies one daemon request. A Cargo build can issue many
+such requests; the report leaves `build_id`, worker identity and other lineage
+unset when the producer did not observe them. It never associates requests by
+matching command text or selecting a recently published action. Recorded
+admission, decision and terminal events survive daemon restart and carry only
+bounded identities, reason/outcome codes and explicitly observed timing or
+delivery facts. Raw commands, environment values and workspace paths are not
+part of these events.
+
+History recording is best effort, so a request can have partial history or no
+retained events. `observed: false` and absent phases leave execution unknown.
+A hit decision alone does not establish successful materialization or compiler
+skip; those fields remain `null` until the edge records the corresponding
+fact. Optional facts that were not observed remain `null` in JSON.
+
+The default window contains the earliest 64 events; `--limit` accepts 1 through
+256. `total_events` counts all retained events for that exact ID and
+`events_truncated` reports omitted rows. `current_actions` and `current_objects`
+contain only exact references found in the returned event window, with their
+own totals and truncation flags. They show current action state and current
+manifest locations or direct child links in the same read snapshot. Those
+current records do not prove historical delivery or current serving authority;
+`serving_authorization_evaluated` remains `false`.
+
+The selected CAS must already exist. Lookup never migrates it, reconstructs
+missing history, starts execution, or repairs objects. Supported older stores
+and requests without versioned receipts remain explicitly unknown. Unsupported
+database schemas and unrecognized receipt versions return an error.
+
+**Read object metadata before checking replicas**
+
+```sh
+rch rabs object stat OBJECT_KEY --cas-root /path/to/rabs-state/cas
+rch --json rabs object stat OBJECT_KEY --cas-root /path/to/rabs-state/cas --max-replicas 0
+```
+
+Use a complete `rabs.object.sha256.v1:<64-lowercase-hex>` object key. Stat reports
+recorded logical size, total/durable/quarantined replica counts, logical-object
+holds and bounded replica details. `--max-replicas 0` omits details while
+preserving the complete recorded counts. An unknown object has
+`known_object: false` and `logical_size: null`; a recorded empty object has size
+zero. Each listed `verified_seq` is retained verification metadata.
+
+Stat has `metadata_only: true`: it does not open or hash payloads, and recorded
+durability or verification does not prove that bytes still exist. Use
+`rch rabs object verify OBJECT_KEY --cas-root CAS` for bounded observations of
+the current replicas. Both commands preserve quarantine and leave serving
+authorization to the coordinator.
 
 **Compare recorded action keys**
 
@@ -158,7 +222,9 @@ the two input modes cannot be mixed.
   or the T044 collision quarantine firing.
 - **Contain:** automatic — the object is quarantined (never served);
   peers re-fetch from source.
-- **Operate:** `rch rabs locate OBJECT_KEY --cas-root CAS` (read-only raw
+- **Operate:** `rch rabs object stat OBJECT_KEY --cas-root CAS` (read-only
+  recorded size, replica counts and holds);
+  `rch rabs locate OBJECT_KEY --cas-root CAS` (read-only raw
   digest verification); `rch rabs object verify OBJECT_KEY --cas-root CAS`
   (bounded read-only raw/pack logical and encoded representation checks);
   `rch rabs quarantine list --cas-root CAS` (read-only);

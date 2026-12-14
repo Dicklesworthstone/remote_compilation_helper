@@ -12,6 +12,11 @@
 //!   on real action or action-lane scheduler events (NEVER on read-only control
 //!   probes like `status` or `replay-telemetry`), enabling stale-counter detection.
 
+use super::liveness::Limit;
+use super::rustc_request::Decided;
+use crate::coord::live::EdgeSubscriber;
+use rabs_cas::action_inspection::{OperationEventRecord, OperationPhase};
+use rabs_cas::metadata_store::digest_key;
 use rabs_protocol::dashboards::{
     TerminalActionDisposition, TerminalActionOutcome, terminal_served_telemetry_from_outcomes,
 };
@@ -32,6 +37,274 @@ pub(super) struct ActionTelemetryEvent {
     pub seq: u64,
     pub monotonic_us: u64,
     pub outcome: TerminalActionOutcome,
+    pub operation_id: Option<String>,
+    pub action_key: Option<String>,
+    pub manifest_key: Option<String>,
+    pub history_recorded: bool,
+}
+
+/// Request-scoped provenance retained across the actual decision and terminal
+/// branches. The coordinator mints its identity only after peer admission; a
+/// caller's labels, argv, environment and paths never become inspection facts.
+/// Losing the connection or task before `finish` leaves incomplete history.
+pub(super) struct OperationObservation {
+    lane: Limit,
+    coord: EdgeSubscriber,
+    record: Option<OperationEventRecord>,
+    persisted: bool,
+}
+
+impl OperationObservation {
+    pub(super) async fn begin(lane: &Limit, coord: EdgeSubscriber) -> Self {
+        // Identity allocation performs no metadata I/O. Even if the optional
+        // history lane is full, the accepted request keeps its own identity.
+        let record = coord.begin_operation_observation().ok();
+        let mut observation = Self {
+            lane: lane.clone(),
+            coord,
+            persisted: record.is_some(),
+            record,
+        };
+        observation.persist().await;
+        observation
+    }
+
+    async fn persist(&mut self) {
+        let Some(record) = self.record.clone() else {
+            return;
+        };
+        let owner = self.coord.clone();
+        let phase_persisted = match self
+            .lane
+            .spawn(move || owner.record_operation_observation(&record))
+        {
+            Ok(mut work) => matches!(work.wait().await, Ok(Ok(()))),
+            Err(_) => false,
+        };
+        if self.persisted && !phase_persisted {
+            super::log_line(
+                "rabsd-operation-history-unavailable",
+                &[("operation_id", self.id().unwrap_or("unknown"))],
+            );
+        }
+        self.persisted &= phase_persisted;
+    }
+
+    fn id(&self) -> Option<&str> {
+        self.record
+            .as_ref()
+            .map(|record| record.operation_id.as_str())
+    }
+
+    /// Optional response fields preserve the existing application protocol:
+    /// older clients keep interpreting the same decision/ACK/terminal fields.
+    pub(super) fn annotate_reply(&self, reply: &mut String) {
+        let Some(id) = self.id() else {
+            return;
+        };
+        if let Ok(mut value) = serde_json::from_str::<Value>(reply)
+            && value.is_object()
+        {
+            value["operation_id"] = json!(id);
+            value["operation_history_recorded"] = json!(self.persisted);
+            *reply = value.to_string();
+        }
+    }
+
+    pub(super) fn annotate_decision(&self, decision: &mut Decided) {
+        match decision {
+            Decided::Reply(reply)
+            | Decided::Execute { reply, .. }
+            | Decided::Hit { reply, .. }
+            | Decided::Remote { reply, .. }
+            | Decided::SharedRemote { reply, .. } => self.annotate_reply(reply),
+            Decided::Shadow(_) => {}
+        }
+    }
+
+    pub(super) async fn decided(
+        &mut self,
+        decision: Option<&mut Decided>,
+        scheduler_wait_us: Option<u64>,
+    ) {
+        let Some(record) = self.record.as_mut() else {
+            return;
+        };
+        record.phase = OperationPhase::Decided;
+        record.outcome = None;
+        record.scheduler_wait_us = scheduler_wait_us;
+        match decision {
+            Some(Decided::Reply(reply)) => {
+                observe_reply(record, reply, false);
+            }
+            Some(Decided::Shadow(_)) => {
+                record.outcome = Some("shadow-pass-through".to_owned());
+            }
+            Some(Decided::Execute { reply, attempt }) => {
+                record.action_key = Some(digest_key(attempt.action_key()));
+                record.outcome = Some("execute".to_owned());
+                observe_reply(record, reply, false);
+            }
+            Some(Decided::Hit { reply, pending, .. }) => {
+                record.action_key = Some(digest_key(pending.action_key()));
+                record.manifest_key = Some(pending.manifest_key().to_owned());
+                record.outcome = Some("hit".to_owned());
+                observe_reply(record, reply, false);
+            }
+            Some(Decided::Remote { reply, pending }) => {
+                record.action_key = Some(digest_key(pending.action_key()));
+                record.outcome = Some("remote".to_owned());
+                observe_reply(record, reply, false);
+            }
+            Some(Decided::SharedRemote { reply, pending }) => {
+                record.action_key = Some(digest_key(pending.action_key()));
+                record.outcome = Some("shared-remote".to_owned());
+                observe_reply(record, reply, false);
+            }
+            None => {
+                record.outcome = Some("refused".to_owned());
+                record.reason_code = Some("edge-capacity".to_owned());
+            }
+        }
+        self.persist().await;
+    }
+
+    /// Input preparation has no action key or terminal compiler disposition.
+    /// Record the completed request without inventing an eligible action in
+    /// the existing replay metrics denominator.
+    pub(super) async fn finish_preparation(&mut self, reply: &str) {
+        if let Some(record) = self.record.as_mut() {
+            record.phase = OperationPhase::Terminal;
+            record.outcome = Some("preparing".to_owned());
+            observe_reply(record, reply, true);
+            self.persist().await;
+        }
+    }
+
+    pub(super) async fn finish(
+        &mut self,
+        telemetry: &EdgeReplayTelemetry,
+        outcome: TerminalActionOutcome,
+        reply: Option<&str>,
+    ) {
+        if let Some(record) = self.record.as_mut() {
+            record.phase = OperationPhase::Terminal;
+            // Metrics classifications are deliberately coarser than the
+            // completion protocol. A rejected completion does not prove a
+            // compiler ran, and a lost reply does not prove delivery.
+            record.outcome = Some("unknown".to_owned());
+            record.scheduler_wait_us = outcome.scheduler_wait_us;
+            // An earlier offer's false value is not evidence about a lost
+            // terminal response. Unknown delivery remains explicitly absent.
+            record.compiler_skip_authorized = None;
+            record.materialization_succeeded = None;
+            record.reason_code = None;
+            if let Some(reply) = reply {
+                observe_reply(record, reply, true);
+            }
+            self.persist().await;
+            telemetry.record_action_for(outcome, self.record.as_ref(), self.persisted);
+        } else {
+            telemetry.record_action(outcome);
+        }
+    }
+}
+
+/// Only daemon-generated, fixed protocol tokens are retained. In particular,
+/// `reason` and `detail` can contain source paths or compiler text and are never
+/// copied into operation history, even when they happen to look like tokens.
+fn protocol_code(value: &str) -> Option<&str> {
+    matches!(
+        value,
+        "hit"
+            | "execute"
+            | "remote"
+            | "wait"
+            | "preparing"
+            | "pass-through"
+            | "served"
+            | "serve-failed"
+            | "remote-complete"
+            | "remote-failed"
+            | "committed"
+            | "verified"
+            | "quarantined"
+            | "refused"
+            | "not-published"
+            | "unconfirmed"
+    )
+    .then_some(value)
+}
+
+fn observed_digest(value: &Value, field: &str, domain: &str) -> Option<String> {
+    let key = value.get(field)?.as_str()?;
+    let (observed_domain, hex) = key.rsplit_once(':')?;
+    (observed_domain == domain
+        && hex.len() == 64
+        && hex
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+    .then(|| key.to_owned())
+}
+
+fn observe_reply(record: &mut OperationEventRecord, reply: &str, terminal: bool) {
+    let Ok(value) = serde_json::from_str::<Value>(reply) else {
+        return;
+    };
+    let action = observed_digest(&value, "action_key", "rabs.action-key.sha256.v1");
+    let manifest = observed_digest(&value, "manifest_key", "rabs.object.sha256.v1");
+    if action.as_ref().is_some_and(|key| {
+        record
+            .action_key
+            .as_ref()
+            .is_some_and(|recorded| recorded != key)
+    }) || manifest.as_ref().is_some_and(|key| {
+        record
+            .manifest_key
+            .as_ref()
+            .is_some_and(|recorded| recorded != key)
+    }) {
+        record.outcome = Some("unknown".to_owned());
+        record.reason_code = Some("terminal-identity-mismatch".to_owned());
+        record.compiler_skip_authorized = None;
+        record.materialization_succeeded = None;
+        return;
+    }
+    if action.is_some() {
+        record.action_key = action;
+    }
+    if manifest.is_some() {
+        record.manifest_key = manifest;
+    }
+    let code = value
+        .get("outcome")
+        .or_else(|| value.get("decision"))
+        .and_then(Value::as_str)
+        .and_then(protocol_code);
+    if let Some(code) = code {
+        if terminal {
+            record.outcome = Some(code.to_owned());
+        } else if record.outcome.is_none() {
+            record.outcome = Some(code.to_owned());
+        }
+    }
+    if let Some(reason @ ("edge-capacity" | "in-flight")) =
+        value.get("reason").and_then(Value::as_str)
+    {
+        record.reason_code = Some(reason.to_owned());
+    }
+    record.compiler_skip_authorized = value
+        .get("compiler_skip_authorized")
+        .and_then(Value::as_bool);
+    if terminal {
+        record.materialization_succeeded = match code {
+            Some("served" | "remote-complete") => Some(true),
+            Some("serve-failed") => Some(false),
+            // A remote failure can precede the installer entirely. Do not
+            // turn a settled compiler or connection failure into delivery.
+            _ => None,
+        };
+    }
 }
 
 /// One recorded scheduler lane enqueue-to-admit wait interval.
@@ -159,6 +432,15 @@ impl EdgeReplayTelemetry {
     /// materialization failed or lacked `compiler_skip_authorized == true`
     /// is never recorded as `Served`.
     pub(super) fn record_action(&self, outcome: TerminalActionOutcome) {
+        self.record_action_for(outcome, None, false);
+    }
+
+    fn record_action_for(
+        &self,
+        outcome: TerminalActionOutcome,
+        operation: Option<&OperationEventRecord>,
+        history_recorded: bool,
+    ) {
         let now_us = self.monotonic_us();
         let mut state = self
             .state
@@ -221,6 +503,10 @@ impl EdgeReplayTelemetry {
             seq,
             monotonic_us: now_us,
             outcome: normalized,
+            operation_id: operation.map(|record| record.operation_id.clone()),
+            action_key: operation.and_then(|record| record.action_key.clone()),
+            manifest_key: operation.and_then(|record| record.manifest_key.clone()),
+            history_recorded,
         });
     }
 
@@ -277,6 +563,10 @@ impl EdgeReplayTelemetry {
                     "compiler_skip_authorized": e.outcome.compiler_skip_authorized,
                     "publication_committed": e.outcome.publication_committed,
                     "scheduler_wait_us": e.outcome.scheduler_wait_us,
+                    "operation_id": e.operation_id,
+                    "action_key": e.action_key,
+                    "manifest_key": e.manifest_key,
+                    "operation_history_recorded": e.history_recorded,
                 })
             })
             .collect();
@@ -543,5 +833,207 @@ pub(super) fn classify_remote_execution_outcome(
             publication_committed: false,
             scheduler_wait_us,
         },
+    }
+}
+
+#[cfg(test)]
+mod operation_history_tests {
+    use super::*;
+    use crate::coord::live::CoordLive;
+    use crate::janitor::store::mount_and_reconcile;
+    use asupersync::runtime::RuntimeBuilder;
+    use rabs_asupersync::daemon_runtime::block_on_top_level;
+    use rabs_cas::action_inspection::inspect_operation;
+    use std::future::Future;
+    use std::task::{Context, Waker};
+
+    fn observation() -> OperationEventRecord {
+        OperationEventRecord::new("edge-request:test:1", OperationPhase::Terminal)
+    }
+
+    fn action(byte: char) -> String {
+        format!("rabs.action-key.sha256.v1:{}", byte.to_string().repeat(64))
+    }
+
+    fn manifest(byte: char) -> String {
+        format!("rabs.object.sha256.v1:{}", byte.to_string().repeat(64))
+    }
+
+    #[test]
+    fn saturated_history_lane_preserves_identity_without_waiting_or_claiming_completeness() {
+        let directory = crate::test_util::private_tempdir();
+        let cas = Arc::new(mount_and_reconcile(directory.path()).unwrap());
+        let coord = Arc::new(CoordLive::with_cas(cas));
+        coord
+            .acquire_boot_authority("operation-history-test")
+            .unwrap();
+        let lane = Limit::new(0);
+        let mut pending = Box::pin(OperationObservation::begin(&lane, coord.edge_subscriber()));
+        let mut context = Context::from_waker(Waker::noop());
+        let mut operation = match pending.as_mut().poll(&mut context) {
+            std::task::Poll::Ready(operation) => operation,
+            std::task::Poll::Pending => panic!("optional history queued behind a saturated lane"),
+        };
+        drop(pending);
+        let identity = operation.id().unwrap().to_owned();
+        assert!(!operation.persisted);
+
+        // Later phases may still be useful, but their successful append cannot
+        // turn a missing admission into a complete history claim.
+        operation.lane = Limit::new(1);
+        let runtime = RuntimeBuilder::current_thread().build().unwrap();
+        block_on_top_level(&runtime, async {
+            let mut decision = Decided::Reply(
+                r#"{"kind":"rustc-decision","decision":"pass-through","compiler_skip_authorized":false}"#.to_owned()
+            );
+            operation.decided(Some(&mut decision), Some(7)).await;
+        });
+        assert!(!operation.persisted);
+        let mut reply = r#"{"kind":"rustc-decision","decision":"pass-through"}"#.to_owned();
+        operation.annotate_reply(&mut reply);
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["operation_id"], identity);
+        assert_eq!(reply["operation_history_recorded"], false);
+        assert_eq!(reply["decision"], "pass-through");
+        let stored =
+            inspect_operation(&directory.path().join("meta.sqlite"), &identity, 32).unwrap();
+        assert_eq!(stored.total_events, 1);
+        assert_eq!(stored.events[0].record.phase, OperationPhase::Decided);
+        assert_eq!(stored.events[0].record.scheduler_wait_us, Some(7));
+    }
+
+    #[test]
+    fn busy_metadata_owner_does_not_block_optional_history() {
+        let directory = crate::test_util::private_tempdir();
+        let cas = Arc::new(mount_and_reconcile(directory.path()).unwrap());
+        let coord = Arc::new(CoordLive::with_cas(Arc::clone(&cas)));
+        coord
+            .acquire_boot_authority("operation-history-test")
+            .unwrap();
+        let subscriber = coord.edge_subscriber();
+        let record = subscriber.begin_operation_observation().unwrap();
+        let held = cas.store().lock().unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            sender
+                .send(subscriber.record_operation_observation(&record))
+                .unwrap();
+        });
+        let outcome = receiver.recv_timeout(std::time::Duration::from_secs(2));
+        // Release before joining even on regression, so a blocking writer
+        // cannot strand the rest of the test process.
+        drop(held);
+        writer.join().unwrap();
+        assert!(
+            outcome
+                .expect("history waited for the metadata owner")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn terminal_installation_facts_preserve_exact_offer_identity() {
+        let mut record = observation();
+        record.action_key = Some(action('a'));
+        record.manifest_key = Some(manifest('b'));
+        observe_reply(
+            &mut record,
+            r#"{"decision":"hit","compiler_skip_authorized":false}"#,
+            false,
+        );
+        assert_eq!(record.outcome.as_deref(), Some("hit"));
+        assert_eq!(record.materialization_succeeded, None);
+        observe_reply(
+            &mut record,
+            r#"{"decision":"serve-failed","compiler_skip_authorized":false,"detail":"/private/target is blocked"}"#,
+            true,
+        );
+        assert_eq!(record.outcome.as_deref(), Some("serve-failed"));
+        assert_eq!(record.compiler_skip_authorized, Some(false));
+        assert_eq!(record.materialization_succeeded, Some(false));
+        assert_eq!(record.action_key.as_deref(), Some(action('a').as_str()));
+        assert_eq!(record.manifest_key.as_deref(), Some(manifest('b').as_str()));
+        assert_eq!(record.reason_code, None);
+    }
+
+    #[test]
+    fn skip_authority_and_remote_execution_are_not_delivery_facts() {
+        let mut record = observation();
+        observe_reply(
+            &mut record,
+            r#"{"decision":"remote","compiler_skip_authorized":true}"#,
+            true,
+        );
+        assert_eq!(record.compiler_skip_authorized, Some(true));
+        assert_eq!(record.materialization_succeeded, None);
+        observe_reply(
+            &mut record,
+            r#"{"decision":"remote-failed","execution_finished":true,"compiler_skip_authorized":false}"#,
+            true,
+        );
+        assert_eq!(record.outcome.as_deref(), Some("remote-failed"));
+        assert_eq!(record.materialization_succeeded, None);
+        observe_reply(
+            &mut record,
+            r#"{"decision":"remote-complete","compiler_skip_authorized":true}"#,
+            true,
+        );
+        assert_eq!(record.materialization_succeeded, Some(true));
+    }
+
+    #[test]
+    fn rejected_completion_does_not_infer_execution_or_caller_lineage() {
+        let mut record = observation();
+        observe_reply(
+            &mut record,
+            &json!({
+                "outcome": "not-published",
+                "reason": "SECRET_TOKEN",
+                "detail": "/private/compiler.rs: SECRET_TOKEN",
+                "request_id": "untrusted-request",
+                "build_id": "untrusted-build",
+                "worker_id": "untrusted-worker",
+                "argv": ["rustc", "/private/compiler.rs"],
+                "env": [["TOKEN", "SECRET_TOKEN"]],
+            })
+            .to_string(),
+            true,
+        );
+        assert_eq!(record.outcome.as_deref(), Some("not-published"));
+        assert_eq!(record.request_id, None);
+        assert_eq!(record.build_id, None);
+        assert_eq!(record.worker_id, None);
+        assert_eq!(record.reason_code, None);
+        assert_eq!(record.compiler_skip_authorized, None);
+        assert_eq!(record.materialization_succeeded, None);
+        assert!(!format!("{record:?}").contains("SECRET_TOKEN"));
+        assert!(!format!("{record:?}").contains("/private"));
+    }
+
+    #[test]
+    fn a_different_terminal_action_never_rebinds_the_request() {
+        let mut record = observation();
+        record.action_key = Some(action('a'));
+        record.manifest_key = Some(manifest('b'));
+        observe_reply(
+            &mut record,
+            &json!({
+                "decision": "served",
+                "action_key": action('c'),
+                "manifest_key": manifest('d'),
+                "compiler_skip_authorized": true,
+            })
+            .to_string(),
+            true,
+        );
+        assert_eq!(record.outcome.as_deref(), Some("unknown"));
+        assert_eq!(
+            record.reason_code.as_deref(),
+            Some("terminal-identity-mismatch")
+        );
+        assert_eq!(record.action_key.as_deref(), Some(action('a').as_str()));
+        assert_eq!(record.manifest_key.as_deref(), Some(manifest('b').as_str()));
+        assert_eq!(record.compiler_skip_authorized, None);
+        assert_eq!(record.materialization_succeeded, None);
     }
 }

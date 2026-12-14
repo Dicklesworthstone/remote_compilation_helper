@@ -8,8 +8,9 @@ in this default mode.
 
 ## Inspecting a store and running offline maintenance
 
-`rch rabs gc plan`, `gc history`, `doctor`, `inventory`, `locate`, `object stat`, `object verify`,
-`release-verdict show`, `quarantine list` and `quarantine inspect` read a single
+`rch rabs gc plan`, `gc history`, `doctor`, `inventory`, `locate`, `action show`,
+`operation show`, `object stat`, `object verify`, `release-verdict show`,
+`quarantine list` and `quarantine inspect` read a single
 SQLite snapshot per command. Planning leaves the run history untouched. An
 active writer's committed WAL data is visible to a new inspection. A closed
 Unix store with no journals can be inspected without creating SQLite sidecars
@@ -85,6 +86,47 @@ files without rewriting stored locators. Orphan reports contain unregistered
 payload files under `blobs/`, excluding SQLite files, locks and operator records.
 The command does not remove payload files. Successful metadata repairs, worker
 incarnation release and the offline maintenance receipt commit together.
+
+## Follow a compiler request to its action and artifacts
+
+Authenticated compiler requests expose an `operation_id` in their daemon replies
+and replay telemetry when coordinator authority is available. The daemon mints
+each identity from its actual authority and causal sequence. Repeating a caller
+label or restarting the daemon does not reuse an earlier request's identity.
+Use that exact value to inspect the durable observations:
+
+```bash
+rch --json rabs operation show "$operation_id" --cas-root "$cas"
+rch --json rabs operation show "$operation_id" --cas-root "$cas" --limit 256
+rch --json rabs action show "$action_key" --cas-root "$cas"
+```
+
+`action show` uses the same read-only action inspector as `rch why action`.
+`operation show` returns admitted, decided and terminal observations in causal
+order, including the exact recorded action and manifest references. Terminal
+outcomes distinguish publication, successful delivery and failed installation.
+Compiler-skip authorization and materialization success are separate facts;
+unknown facts remain `null`. These identities describe individual daemon compiler
+requests. Parent Cargo build, client request and worker identities remain absent
+when the request boundary cannot establish their provenance.
+
+The reply's `operation_history_recorded` field reports whether every observation
+so far was stored. Optional recording can be skipped under contention; a later
+successful write does not erase an earlier gap. Lost replies can also leave an
+unknown terminal outcome. An unobserved ID means this index has no matching
+receipt, not that the request never executed. Older requests have no retroactive
+history, and this command does not infer links from timestamps, filenames or
+command text.
+
+The versioned `rch.rabs-operation.v1` receipt separates event-time facts from
+`current_actions` and `current_objects`, which are read from the same current
+metadata snapshot. Linked rows are restricted to exact references in the returned
+events. `--limit` accepts 1–256 events and defaults to 64; the earliest events are
+returned, with total counts and explicit truncation. Linked metadata has its own
+bounded lists and truncation flags. Current metadata does not prove historical
+serving eligibility, and inspection never authorizes reuse, repairs a store or
+creates a missing index. Use `object stat` for recorded replica metadata and
+`object verify` for a current payload observation.
 
 ## Inspect recorded object metadata
 

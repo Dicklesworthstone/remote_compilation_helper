@@ -402,7 +402,7 @@ pub struct ActionExplanation {
 }
 
 impl ActionExplanation {
-    fn from_inspection(database: &Path, inspection: ActionInspection) -> Self {
+    pub(crate) fn from_inspection(database: &Path, inspection: ActionInspection) -> Self {
         let blocked = inspection.action_quarantine.is_some()
             || inspection.has_unresolved_divergence
             || !inspection.blocking_quarantines.items.is_empty()
@@ -528,6 +528,23 @@ pub fn explain_action(key: &str, cas_root: &Path) -> anyhow::Result<ActionExplan
     let inspection = action_inspection::inspect_action(&database, key)
         .map_err(|error| anyhow::anyhow!("{}: {error}", database.display()))?;
     Ok(ActionExplanation::from_inspection(&database, inspection))
+}
+
+/// Shared read-only action view for `why action` and `rabs action show`.
+pub fn show_action(
+    key: &str,
+    cas_root: Option<&Path>,
+    command: &str,
+    ctx: &OutputContext,
+) -> anyhow::Result<()> {
+    let root = super::rabs_gc::resolve_cas_root(cas_root)?;
+    let explanation = explain_action(key, &root)?;
+    if ctx.is_json() || ctx.is_toon() {
+        ctx.json(&ApiResponse::ok(command, &explanation))?;
+    } else {
+        println!("{}", format_action(&explanation));
+    }
+    Ok(())
 }
 
 fn format_action(explanation: &ActionExplanation) -> String {
@@ -1299,13 +1316,7 @@ fn format_stored_miss(explanation: &StoredMissExplanation) -> String {
 pub async fn run(action: WhyAction, ctx: &OutputContext) -> anyhow::Result<()> {
     match action {
         WhyAction::Action { key, cas_root } => {
-            let root = super::rabs_gc::resolve_cas_root(cas_root.as_deref())?;
-            let explanation = explain_action(&key, &root)?;
-            if ctx.is_json() {
-                ctx.json(&ApiResponse::ok("why action", &explanation))?;
-            } else {
-                println!("{}", format_action(&explanation));
-            }
+            show_action(&key, cas_root.as_deref(), "why action", ctx)?;
         }
         WhyAction::Miss {
             prior,

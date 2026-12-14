@@ -2229,6 +2229,222 @@ pub async fn run_telemetry(cas_root: Option<PathBuf>, ctx: &OutputContext) -> an
     Ok(())
 }
 
+#[derive(Debug, Serialize)]
+struct JsonOperationLinks<T> {
+    total: u64,
+    items: Vec<T>,
+    truncated: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct JsonOperationEvent {
+    seq: u64,
+    schema_version: u32,
+    operation_id: String,
+    phase: &'static str,
+    request_id: Option<String>,
+    build_id: Option<String>,
+    action_key: Option<String>,
+    manifest_key: Option<String>,
+    worker_id: Option<String>,
+    outcome: Option<String>,
+    reason_code: Option<String>,
+    scheduler_wait_us: Option<u64>,
+    compiler_skip_authorized: Option<bool>,
+    materialization_succeeded: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+struct JsonOperationLocation {
+    store_path: String,
+    encoding: String,
+    durable: bool,
+    quarantined: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct JsonOperationObject {
+    object_key: String,
+    logical_size: Option<u64>,
+    quarantined: bool,
+    locations: JsonOperationLinks<JsonOperationLocation>,
+    children: JsonOperationLinks<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct JsonOperationReceipt {
+    schema: &'static str,
+    metadata_path: String,
+    schema_version: u32,
+    operation_id: String,
+    observed: bool,
+    total_events: u64,
+    events_truncated: bool,
+    event_window: &'static str,
+    link_scope: &'static str,
+    serving_authorization_evaluated: bool,
+    events: Vec<JsonOperationEvent>,
+    current_actions: JsonOperationLinks<super::why::ActionExplanation>,
+    current_objects: JsonOperationLinks<JsonOperationObject>,
+}
+
+fn operation_receipt(root: &Path, id: &str, limit: usize) -> anyhow::Result<JsonOperationReceipt> {
+    let database = root.join("meta.sqlite");
+    let inspection = rabs_cas::action_inspection::inspect_operation(&database, id, limit)?;
+    Ok(JsonOperationReceipt {
+        schema: "rch.rabs-operation.v1",
+        metadata_path: database.display().to_string(),
+        schema_version: inspection.schema_version,
+        operation_id: inspection.operation_id,
+        observed: inspection.observed,
+        total_events: inspection.total_events,
+        events_truncated: inspection.truncated,
+        event_window: "earliest-recorded-events",
+        link_scope: "exact-references-in-returned-events",
+        serving_authorization_evaluated: false,
+        events: inspection
+            .events
+            .into_iter()
+            .map(|event| {
+                let record = event.record;
+                JsonOperationEvent {
+                    seq: event.seq,
+                    schema_version: record.schema_version,
+                    operation_id: record.operation_id,
+                    phase: record.phase.as_str(),
+                    request_id: record.request_id,
+                    build_id: record.build_id,
+                    action_key: record.action_key,
+                    manifest_key: record.manifest_key,
+                    worker_id: record.worker_id,
+                    outcome: record.outcome,
+                    reason_code: record.reason_code,
+                    scheduler_wait_us: record.scheduler_wait_us,
+                    compiler_skip_authorized: record.compiler_skip_authorized,
+                    materialization_succeeded: record.materialization_succeeded,
+                }
+            })
+            .collect(),
+        current_actions: JsonOperationLinks {
+            total: inspection.current_actions.total,
+            truncated: inspection.current_actions.truncated,
+            items: inspection
+                .current_actions
+                .items
+                .into_iter()
+                .map(|action| super::why::ActionExplanation::from_inspection(&database, action))
+                .collect(),
+        },
+        current_objects: JsonOperationLinks {
+            total: inspection.current_objects.total,
+            truncated: inspection.current_objects.truncated,
+            items: inspection
+                .current_objects
+                .items
+                .into_iter()
+                .map(|object| JsonOperationObject {
+                    object_key: object.object_key,
+                    logical_size: object.logical_size,
+                    quarantined: object.quarantined,
+                    locations: JsonOperationLinks {
+                        total: object.locations.total,
+                        truncated: object.locations.truncated,
+                        items: object
+                            .locations
+                            .items
+                            .into_iter()
+                            .map(|location| JsonOperationLocation {
+                                store_path: location.store_path,
+                                encoding: location.encoding,
+                                durable: location.durable,
+                                quarantined: location.quarantined,
+                            })
+                            .collect(),
+                    },
+                    children: JsonOperationLinks {
+                        total: object.children.total,
+                        truncated: object.children.truncated,
+                        items: object.children.items,
+                    },
+                })
+                .collect(),
+        },
+    })
+}
+
+/// Inspect one admitted request without creating or changing its store.
+pub fn run_operation(action: OperationAction, ctx: &OutputContext) -> anyhow::Result<()> {
+    let OperationAction::Show {
+        id,
+        cas_root,
+        limit,
+    } = action;
+    let root = resolve_cas_root(cas_root.as_deref())?;
+    let receipt = operation_receipt(&root, &id, limit as usize)?;
+    if ctx.is_json() || ctx.is_toon() {
+        ctx.json(&ApiResponse::ok("rabs operation show", &receipt))?;
+    } else {
+        println!(
+            "operation {}: recorded={} events={} listed={} truncated={}",
+            receipt.operation_id,
+            receipt.observed,
+            receipt.total_events,
+            receipt.events.len(),
+            receipt.events_truncated
+        );
+        if !receipt.observed {
+            println!(
+                "  no retained request history; absence does not establish whether execution occurred"
+            );
+        }
+        for event in &receipt.events {
+            println!(
+                "  seq={} {} outcome={:?} reason={:?}",
+                event.seq, event.phase, event.outcome, event.reason_code
+            );
+            println!(
+                "    action={:?} manifest={:?} worker={:?}",
+                event.action_key, event.manifest_key, event.worker_id
+            );
+            println!(
+                "    scheduler_wait_us={:?} compiler_skip_authorized={:?} materialization_succeeded={:?}",
+                event.scheduler_wait_us,
+                event.compiler_skip_authorized,
+                event.materialization_succeeded
+            );
+        }
+        println!(
+            "  current linked actions: total={} listed={} truncated={}",
+            receipt.current_actions.total,
+            receipt.current_actions.items.len(),
+            receipt.current_actions.truncated
+        );
+        for action in &receipt.current_actions.items {
+            println!("    {}: {}", action.action_key, action.code);
+        }
+        println!(
+            "  current linked objects: total={} listed={} truncated={}",
+            receipt.current_objects.total,
+            receipt.current_objects.items.len(),
+            receipt.current_objects.truncated
+        );
+        for object in &receipt.current_objects.items {
+            println!(
+                "    {} size={:?} quarantined={} replicas={} children={}",
+                object.object_key,
+                object.logical_size,
+                object.quarantined,
+                object.locations.total,
+                object.children.total
+            );
+        }
+        println!(
+            "  links describe current metadata for exact references in listed events; unknown historical facts remain unset"
+        );
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------
 // R012: Persisted feature modes, canary orchestration, one-command rollback
 // ---------------------------------------------------------------------
@@ -2821,11 +3037,50 @@ pub async fn run_rollback(
     Ok(())
 }
 
+/// Read-only inspection of an explicitly selected action.
+#[derive(Debug, Subcommand)]
+pub enum ActionAction {
+    /// Show recorded publication, serving state and exact key components
+    Show {
+        /// Full action key, bare or prefixed with rabs.action-key.sha256.v1:
+        key: String,
+        /// Existing CAS root directory
+        #[arg(long, value_name = "DIR")]
+        cas_root: Option<PathBuf>,
+    },
+}
+
+/// Read-only history of one admitted compiler request.
+#[derive(Debug, Subcommand)]
+pub enum OperationAction {
+    /// Show durable request events and their exact action/object references
+    Show {
+        /// Exact operation_id returned by the edge daemon
+        id: String,
+        /// Existing CAS root directory
+        #[arg(long, value_name = "DIR")]
+        cas_root: Option<PathBuf>,
+        /// Maximum chronological events to display; totals remain complete
+        #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u32).range(1..=256))]
+        limit: u32,
+    },
+}
+
 /// `rch rabs <group>` command groups (R004 lands `verify`, `locate`,
 /// `quarantine`; R005 lands `gc`; R006 lands `worker` + `doctor`;
 /// `bd-dockb` lands `release-verdict`; M15 lands `telemetry`).
 #[derive(Debug, Subcommand)]
 pub enum RabsCommand {
+    /// Inspect an action using the same recorded state as why action
+    Action {
+        #[command(subcommand)]
+        action: ActionAction,
+    },
+    /// Inspect durable admission, decision and terminal delivery history
+    Operation {
+        #[command(subcommand)]
+        action: OperationAction,
+    },
     /// Content-addressed store garbage collection (H014 engine)
     #[command(
         after_help = "EXAMPLES:\n    rch rabs gc plan\n    rch rabs gc plan --mode emergency --protect \"$object_key\" --budget 32\n    rch rabs gc history --limit 20\n\nUse a complete object_key from this store's JSON plan for every --protect."
@@ -2862,7 +3117,7 @@ pub enum RabsCommand {
     },
     /// Bounded, read-only inspection of individual CAS objects
     #[command(
-        after_help = "EXAMPLES:\n    rch rabs object verify <object_key>\n    rch --json rabs object verify <object_key> --max-bytes 67108864\n\nVerification reports observations without repairing copies or releasing quarantine."
+        after_help = "EXAMPLES:\n    rch rabs object stat <object_key>\n    rch --json rabs object stat <object_key> --max-replicas 0\n    rch rabs object verify <object_key>\n    rch --json rabs object verify <object_key> --max-bytes 67108864\n\nStat reads recorded metadata only. Verification reports observations without repairing copies or releasing quarantine."
     )]
     Object {
         /// Object inspection operation
@@ -3304,13 +3559,15 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn invoke_gc(root: &Path, args: &[&str]) -> anyhow::Result<serde_json::Value> {
+        let mut command = vec!["gc"];
+        command.extend_from_slice(args);
+        invoke_rabs(root, &command).await
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn invoke_rabs(root: &Path, args: &[&str]) -> anyhow::Result<serde_json::Value> {
         use clap::Parser as _;
-        let mut argv = vec![
-            "rch".to_owned(),
-            "--json".to_owned(),
-            "rabs".to_owned(),
-            "gc".to_owned(),
-        ];
+        let mut argv = vec!["rch".to_owned(), "--json".to_owned(), "rabs".to_owned()];
         argv.extend(args.iter().map(|arg| (*arg).to_owned()));
         argv.extend(["--cas-root".to_owned(), root.to_str().unwrap().to_owned()]);
         let cli = crate::Cli::try_parse_from(argv)?;
@@ -3324,9 +3581,112 @@ mod tests {
             stdout.as_writer(false),
             stderr.as_writer(false),
         ));
-        crate::dispatch_command(cli, ctx).await?;
+        // Match the executable's main-thread stack when dispatching its large
+        // unoptimized command future from a small Rust test thread.
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("rabs-command-test".to_owned())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let result = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("CLI test runtime")
+                    .block_on(crate::dispatch_command(cli, ctx));
+                let _ = sender.send(result);
+            })?;
+        receiver.await??;
         assert!(stderr.to_string_lossy().is_empty());
         Ok(serde_json::from_str(&stdout.to_string_lossy())?)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn operation_show_dispatch_preserves_history_unknowns_and_read_only_store() {
+        use rabs_cas::action_inspection::{
+            OperationEventRecord, OperationPhase, record_operation_event,
+        };
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let id = "edge-request:authority:7";
+        let key = format!("rabs.action-key.sha256.v1:{}", "ab".repeat(32));
+        let mut store = test_index(root);
+        let admitted = OperationEventRecord::new(id, OperationPhase::Admitted);
+        record_operation_event(&mut store, 1, &admitted).unwrap();
+        let mut terminal = OperationEventRecord::new(id, OperationPhase::Terminal);
+        terminal.action_key = Some(key.clone());
+        terminal.outcome = Some("serve-failed".to_owned());
+        terminal.compiler_skip_authorized = Some(false);
+        terminal.materialization_succeeded = Some(false);
+        record_operation_event(&mut store, 2, &terminal).unwrap();
+        let before_rows = store.differential_snapshot().unwrap();
+        drop(store);
+        let before = std::fs::read(root.join("meta.sqlite")).unwrap();
+        let names = || {
+            root.read_dir()
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let before_names = names();
+
+        let shown = invoke_rabs(root, &["operation", "show", id]).await.unwrap();
+        assert_eq!(shown["command"], "rabs operation show");
+        assert_eq!(shown["data"]["schema"], "rch.rabs-operation.v1");
+        assert_eq!(shown["data"]["total_events"], 2);
+        assert_eq!(shown["data"]["events"][1]["outcome"], "serve-failed");
+        assert_eq!(
+            shown["data"]["events"][1]["materialization_succeeded"],
+            false
+        );
+        assert_eq!(
+            shown["data"]["events"][1]["build_id"],
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            shown["data"]["events"][1]["worker_id"],
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            shown["data"]["current_actions"]["items"][0]["action_key"],
+            key
+        );
+        assert_eq!(shown["data"]["serving_authorization_evaluated"], false);
+        let limited = invoke_rabs(root, &["operation", "show", id, "--limit", "1"])
+            .await
+            .unwrap();
+        assert_eq!(limited["data"]["total_events"], 2);
+        assert_eq!(limited["data"]["events_truncated"], true);
+        assert_eq!(limited["data"]["events"].as_array().unwrap().len(), 1);
+        assert_eq!(limited["data"]["current_actions"]["total"], 0);
+        let unknown = invoke_rabs(root, &["operation", "show", "never-recorded"])
+            .await
+            .unwrap();
+        assert_eq!(unknown["data"]["observed"], false);
+        assert_eq!(unknown["data"]["total_events"], 0);
+        let action = invoke_rabs(root, &["action", "show", &key]).await.unwrap();
+        assert_eq!(action["command"], "rabs action show");
+        assert_eq!(action["data"]["action_key"], key);
+        assert_eq!(std::fs::read(root.join("meta.sqlite")).unwrap(), before);
+        assert_eq!(names(), before_names);
+        assert_eq!(
+            open_store(root).unwrap().differential_snapshot().unwrap(),
+            before_rows
+        );
+        let absent = root.join("absent-store");
+        assert!(
+            invoke_rabs(&absent, &["operation", "show", id])
+                .await
+                .is_err()
+        );
+        assert!(
+            invoke_rabs(root, &["operation", "show", id, "--limit", "0"])
+                .await
+                .is_err()
+        );
+        assert!(!absent.exists());
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

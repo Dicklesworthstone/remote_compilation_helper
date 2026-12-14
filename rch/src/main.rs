@@ -2729,6 +2729,15 @@ async fn dispatch_command(cli: Cli, ctx: Arc<OutputContext>) -> Result<()> {
             } => commands::rabs_gc::run_gc(action, &ctx).await,
             Commands::Rabs {
                 action:
+                    commands::rabs_gc::RabsCommand::Action {
+                        action: commands::rabs_gc::ActionAction::Show { key, cas_root },
+                    },
+            } => commands::why::show_action(&key, cas_root.as_deref(), "rabs action show", &ctx),
+            Commands::Rabs {
+                action: commands::rabs_gc::RabsCommand::Operation { action },
+            } => commands::rabs_gc::run_operation(action, &ctx),
+            Commands::Rabs {
+                action:
                     commands::rabs_gc::RabsCommand::Worker {
                         action: commands::rabs_gc::WorkerAction::Reconcile { worker, cas_root },
                     },
@@ -3268,6 +3277,9 @@ fn schema_json_for_command(command: &Option<Commands>) -> Result<String> {
             }
             Some(Commands::Why {
                 action: commands::why::WhyAction::Action { .. },
+            })
+            | Some(Commands::Rabs {
+                action: commands::rabs_gc::RabsCommand::Action { .. },
             }) => {
                 let schema = SchemaSettings::draft07()
                     .into_generator()

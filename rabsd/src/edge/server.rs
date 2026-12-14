@@ -89,6 +89,9 @@ struct EdgeLimits {
     live: Limit,
     live_completion: Limit,
     remote_execution: Limit,
+    /// Durable request observations use a separate bounded lane so metadata
+    /// writes cannot occupy decision, installation, or read-only status work.
+    operation_history: Limit,
 }
 impl EdgeLimits {
     #[cfg(test)]
@@ -117,6 +120,7 @@ impl EdgeLimits {
             prepared_admission: Limit::new(PREPARED_ADMISSION_WORKERS),
             live: attach(Limit::new(LIVE_DECISION_WORKERS), "live-decision"),
             live_completion: attach(Limit::new(LIVE_COMPLETION_WORKERS), "live-completion"),
+            operation_history: Limit::new(2),
             // One owned execution lane per configured worker. Long compiler
             // and transfer waits never occupy decisions or cache-hit installs.
             remote_execution: attach(
@@ -974,8 +978,13 @@ async fn handle_connection(
                     .get("wait_for_inflight")
                     .and_then(serde_json::Value::as_bool)
                     == Some(true);
+                let mut operation = replay_telemetry::OperationObservation::begin(
+                    &limits.operation_history,
+                    coord.clone(),
+                )
+                .await;
                 let mut decision_wait_us = None;
-                let decided = match &live {
+                let mut decided = match &live {
                     Some(live) => {
                         backpressure::decide(&limits.live, std::sync::Arc::clone(live), value)
                             .await
@@ -1021,7 +1030,13 @@ async fn handle_connection(
                         }
                     }
                 };
-                match decided {
+                operation
+                    .decided(decided.as_mut().ok(), decision_wait_us)
+                    .await;
+                if let Ok(decided) = decided.as_mut() {
+                    operation.annotate_decision(decided);
+                }
+                let mut reply = match decided {
                     Ok(rustc_request::Decided::Reply(reply)) => {
                         let parsed = serde_json::from_str::<serde_json::Value>(&reply).ok();
                         let decision_str = parsed
@@ -1037,18 +1052,24 @@ async fn handle_connection(
                             replay_telemetry.record_capacity_refusal();
                         }
                         if decision_str != Some("preparing") {
-                            replay_telemetry.record_action(
-                                rabs_protocol::dashboards::TerminalActionOutcome::from_delivery(
-                                    action_class,
-                                    false,
-                                    false,
-                                    false,
-                                    false,
-                                    true,
-                                    false,
-                                    decision_wait_us,
-                                ),
-                            );
+                            operation
+                                .finish(
+                                    &replay_telemetry,
+                                    rabs_protocol::dashboards::TerminalActionOutcome::from_delivery(
+                                        action_class,
+                                        false,
+                                        false,
+                                        false,
+                                        false,
+                                        true,
+                                        false,
+                                        decision_wait_us,
+                                    ),
+                                    Some(&reply),
+                                )
+                                .await;
+                        } else {
+                            operation.finish_preparation(&reply).await;
                         }
                         reply
                     }
@@ -1068,18 +1089,22 @@ async fn handle_connection(
                             Ok(mut work) => work.wait().await,
                             Err(error) => Err(error),
                         };
-                        replay_telemetry.record_action(
-                            rabs_protocol::dashboards::TerminalActionOutcome::from_delivery(
-                                action_class,
-                                false,
-                                false,
-                                false,
-                                false,
-                                true,
-                                false,
-                                decision_wait_us,
-                            ),
-                        );
+                        operation
+                            .finish(
+                                &replay_telemetry,
+                                rabs_protocol::dashboards::TerminalActionOutcome::from_delivery(
+                                    action_class,
+                                    false,
+                                    false,
+                                    false,
+                                    false,
+                                    true,
+                                    false,
+                                    decision_wait_us,
+                                ),
+                                result.as_ref().ok().map(|(reply, _)| reply.as_str()),
+                            )
+                            .await;
                         match result {
                             Ok((reply, flight)) => {
                                 if let Some(flight) = flight {
@@ -1106,13 +1131,17 @@ async fn handle_connection(
                             &mut stream,
                         )
                         .await;
-                        replay_telemetry.record_action(
-                            replay_telemetry::classify_remote_execution_outcome(
-                                action_class,
+                        operation
+                            .finish(
+                                &replay_telemetry,
+                                replay_telemetry::classify_remote_execution_outcome(
+                                    action_class,
+                                    outcome.as_deref(),
+                                    decision_wait_us,
+                                ),
                                 outcome.as_deref(),
-                                decision_wait_us,
-                            ),
-                        );
+                            )
+                            .await;
                         match outcome {
                             Some(reply) => reply,
                             None => break,
@@ -1130,13 +1159,17 @@ async fn handle_connection(
                             &mut stream,
                         )
                         .await;
-                        replay_telemetry.record_action(
-                            replay_telemetry::classify_remote_execution_outcome(
-                                action_class,
+                        operation
+                            .finish(
+                                &replay_telemetry,
+                                replay_telemetry::classify_remote_execution_outcome(
+                                    action_class,
+                                    outcome.as_deref(),
+                                    decision_wait_us,
+                                ),
                                 outcome.as_deref(),
-                                decision_wait_us,
-                            ),
-                        );
+                            )
+                            .await;
                         match outcome {
                             Some(reply) => reply,
                             None => break,
@@ -1155,24 +1188,26 @@ async fn handle_connection(
                             // Drop it before advertising a non-owning retry.
                             drop(pending);
                             replay_telemetry.record_capacity_refusal();
-                            replay_telemetry.record_action(
-                                rabs_protocol::dashboards::TerminalActionOutcome::from_delivery(
-                                    action_class,
-                                    true,
-                                    false,
-                                    false,
-                                    false,
-                                    true,
-                                    false,
-                                    decision_wait_us,
-                                ),
-                            );
-                            if !write_frame(
-                                &mut stream,
-                                &backpressure::capacity_reply(may_wait, "materialization"),
-                            )
-                            .await
-                            {
+                            let mut reply =
+                                backpressure::capacity_reply(may_wait, "materialization");
+                            operation
+                                .finish(
+                                    &replay_telemetry,
+                                    rabs_protocol::dashboards::TerminalActionOutcome::from_delivery(
+                                        action_class,
+                                        true,
+                                        false,
+                                        false,
+                                        false,
+                                        true,
+                                        false,
+                                        decision_wait_us,
+                                    ),
+                                    Some(&reply),
+                                )
+                                .await;
+                            operation.annotate_reply(&mut reply);
+                            if !write_frame(&mut stream, &reply).await {
                                 break;
                             }
                             continue;
@@ -1203,8 +1238,9 @@ async fn handle_connection(
                             });
                         if !accepted {
                             drop(pending);
-                            replay_telemetry
-                                .record_action(rabs_protocol::dashboards::TerminalActionOutcome {
+                            operation.finish(
+                                &replay_telemetry,
+                                rabs_protocol::dashboards::TerminalActionOutcome {
                                 action_class,
                                 disposition:
                                     rabs_protocol::dashboards::TerminalActionDisposition::Unknown,
@@ -1213,7 +1249,7 @@ async fn handle_connection(
                                 compiler_skip_authorized: false,
                                 publication_committed: false,
                                 scheduler_wait_us: decision_wait_us,
-                            });
+                            }, None).await;
                             break;
                         }
                         let Some(live) = live.clone() else {
@@ -1227,13 +1263,17 @@ async fn handle_connection(
                             &mut stream,
                         )
                         .await;
-                        replay_telemetry.record_action(
-                            replay_telemetry::classify_hit_install_outcome(
-                                action_class,
+                        operation
+                            .finish(
+                                &replay_telemetry,
+                                replay_telemetry::classify_hit_install_outcome(
+                                    action_class,
+                                    install_outcome.as_deref(),
+                                    decision_wait_us,
+                                ),
                                 install_outcome.as_deref(),
-                                decision_wait_us,
-                            ),
-                        );
+                            )
+                            .await;
                         match install_outcome {
                             Some(reply) => reply,
                             None => break,
@@ -1264,23 +1304,31 @@ async fn handle_connection(
                                     &mut stream,
                                 )
                                 .await;
-                                replay_telemetry.record_action(
-                                    replay_telemetry::classify_execute_completion_outcome(
-                                        action_class,
+                                operation
+                                    .finish(
+                                        &replay_telemetry,
+                                        replay_telemetry::classify_execute_completion_outcome(
+                                            action_class,
+                                            Some(&reply),
+                                            decision_wait_us,
+                                        ),
                                         Some(&reply),
-                                        decision_wait_us,
-                                    ),
-                                );
+                                    )
+                                    .await;
                                 reply
                             }
                             _ => {
-                                replay_telemetry.record_action(
-                                    replay_telemetry::classify_execute_completion_outcome(
-                                        action_class,
+                                operation
+                                    .finish(
+                                        &replay_telemetry,
+                                        replay_telemetry::classify_execute_completion_outcome(
+                                            action_class,
+                                            None,
+                                            decision_wait_us,
+                                        ),
                                         None,
-                                        decision_wait_us,
-                                    ),
-                                );
+                                    )
+                                    .await;
                                 match limits.live_completion.spawn(move || {
                                     drop(attempt);
                                     refusal("completion-lost", "")
@@ -1295,27 +1343,33 @@ async fn handle_connection(
                     }
                     Err(error) => {
                         replay_telemetry.record_capacity_refusal();
-                        replay_telemetry.record_action(
-                            rabs_protocol::dashboards::TerminalActionOutcome::from_delivery(
-                                action_class,
-                                false,
-                                false,
-                                false,
-                                false,
-                                true,
-                                false,
-                                decision_wait_us,
-                            ),
-                        );
+                        let reply = "{\"kind\":\"rustc-decision\",\"decision\":\"pass-through\",\
+                         \"reason\":\"edge-capacity\"}";
+                        operation
+                            .finish(
+                                &replay_telemetry,
+                                rabs_protocol::dashboards::TerminalActionOutcome::from_delivery(
+                                    action_class,
+                                    false,
+                                    false,
+                                    false,
+                                    false,
+                                    true,
+                                    false,
+                                    decision_wait_us,
+                                ),
+                                Some(reply),
+                            )
+                            .await;
                         log_line(
                             "rabsd-live-dependency-error",
                             &[("trace", &trace), ("error", &error.to_string())],
                         );
-                        "{\"kind\":\"rustc-decision\",\"decision\":\"pass-through\",\
-                         \"reason\":\"edge-capacity\"}"
-                            .to_owned()
+                        reply.to_owned()
                     }
-                }
+                };
+                operation.annotate_reply(&mut reply);
+                reply
             }
             Ok(other) => refusal(
                 "unknown-frame",

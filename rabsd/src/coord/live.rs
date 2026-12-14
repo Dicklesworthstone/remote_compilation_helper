@@ -41,6 +41,9 @@ use crate::coord::action_actor::{
 use crate::coord::target_lease::TargetLeaseRegistry;
 use crate::edge::destination_arbiter::{BundleId, DestinationArbiter, reserve_scoped};
 use crate::janitor::store::LiveCas;
+use rabs_cas::action_inspection::{
+    OperationEventRecord, OperationPhase, try_record_operation_event,
+};
 use rabs_cas::blob_store::{
     DecodedObject, DurabilityPolicy, PackedPutOutcome, PolicyPutOutcome, PutError, PutLimits,
     put_packed_members, put_with_compression_policy, read_verified_object,
@@ -1739,6 +1742,48 @@ pub struct EdgeSubscriber {
 }
 
 impl EdgeSubscriber {
+    /// Admit an inspection identity for this authenticated edge request. The
+    /// durable coordinator authority, including its boot term, prevents a new
+    /// daemon from reusing another incarnation's request identity. This is a
+    /// request observation, not permission to execute or skip a compiler.
+    pub(crate) fn begin_operation_observation(
+        &self,
+    ) -> Result<OperationEventRecord, CommitRefusal> {
+        let authority = self.coord.authority().ok_or(CommitRefusal::NoAuthority)?;
+        let seq = self.coord.allocate_seq();
+        let identity = format!(
+            "edge-request:{}:{seq}",
+            digest_key(&authority_digest(&authority))
+        );
+        let mut record = OperationEventRecord::new(identity, OperationPhase::Admitted);
+        record.outcome = Some("request-admitted".to_owned());
+        Ok(record)
+    }
+
+    /// Append only facts observed on this request's own protocol path. No
+    /// command text, caller-provided parent identity, or later publication is
+    /// consulted to fill missing provenance.
+    pub(crate) fn record_operation_observation(
+        &self,
+        record: &OperationEventRecord,
+    ) -> Result<(), CommitRefusal> {
+        self.record_operation_observation_at(self.coord.allocate_seq(), record)
+    }
+
+    fn record_operation_observation_at(
+        &self,
+        seq: u64,
+        record: &OperationEventRecord,
+    ) -> Result<(), CommitRefusal> {
+        let cas = self.coord.live_cas().ok_or(CommitRefusal::NoStore)?;
+        let mut store = cas
+            .store()
+            .try_lock()
+            .map_err(|_| CommitRefusal::StoreUnavailable)?;
+        try_record_operation_event(&mut store, seq, record)
+            .map_err(|error| CommitRefusal::Store(format!("{error:?}")))
+    }
+
     pub fn submit_action(
         &self,
         input: ActionSubmission,

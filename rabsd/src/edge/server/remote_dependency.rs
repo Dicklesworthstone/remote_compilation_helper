@@ -262,7 +262,8 @@ async fn complete_result(
 
 fn install(live: Arc<LiveEdge>, pending: PendingRemoteInstall) -> String {
     let key = digest_key(pending.action_key());
-    installed_reply(live, &key, pending.install())
+    let manifest = pending.capture().to_owned();
+    bind_installed_manifest(installed_reply(live, &key, pending.install()), &manifest)
 }
 
 pub(super) fn install_with_metadata(
@@ -271,7 +272,23 @@ pub(super) fn install_with_metadata(
     callback: &mut dyn FnMut(&[u8]) -> Result<(), String>,
 ) -> String {
     let key = digest_key(pending.action_key());
-    installed_reply(live, &key, pending.install_with_metadata(callback))
+    let manifest = pending.capture().to_owned();
+    bind_installed_manifest(
+        installed_reply(live, &key, pending.install_with_metadata(callback)),
+        &manifest,
+    )
+}
+
+/// Preserve the exact producer result through terminal delivery. A later
+/// publication for the same action cannot substitute its manifest in history.
+fn bind_installed_manifest(reply: String, manifest: &str) -> String {
+    match serde_json::from_str::<Value>(&reply) {
+        Ok(mut value) if value.is_object() => {
+            value["manifest_key"] = json!(manifest);
+            value.to_string()
+        }
+        _ => reply,
+    }
 }
 
 fn installed_reply(live: Arc<LiveEdge>, key: &str, result: InstallResult) -> String {

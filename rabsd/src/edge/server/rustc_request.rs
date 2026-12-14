@@ -1841,6 +1841,7 @@ pub(super) async fn complete_on_lane(
         if let Some(pause) = &live.publication_pause {
             pause.wait();
         }
+        let manifest_key = captured.manifest_key().to_owned();
         let (outcome, known) = captured.publish();
         for output in known {
             live.facts.remember(&output.path, output.sig, output.digest);
@@ -1854,8 +1855,11 @@ pub(super) async fn complete_on_lane(
             outcome.label(),
             &[("key", &finished_key), ("detail", &detail)],
         );
-        json!({"kind": "rustc-completion", "outcome": outcome.label(), "detail": detail})
-            .to_string()
+        json!({
+            "kind": "rustc-completion", "outcome": outcome.label(), "detail": detail,
+            "action_key": finished_key, "manifest_key": manifest_key,
+        })
+        .to_string()
     });
     match finished {
         // A panic here may follow a committed pointer. Do not report a

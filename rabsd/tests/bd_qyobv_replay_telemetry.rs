@@ -17,6 +17,7 @@
 #![cfg(unix)]
 #![forbid(unsafe_code)]
 
+use rabs_cas::action_inspection::{OperationPhase, inspect_operation};
 use rabs_protocol::dashboards::{
     ServedFractionBounds, ServedFractionStanding, TerminalActionDisposition, TerminalActionOutcome,
     terminal_served_telemetry_from_outcomes,
@@ -139,6 +140,123 @@ fn query_telemetry(socket: &Path, since_seq: u64) -> Value {
     let value: Value = serde_json::from_str(&line).expect("replay-telemetry json");
     assert_eq!(value["kind"], "replay-telemetry");
     value
+}
+
+#[test]
+fn operation_history_survives_restart_with_distinct_admitted_ids() {
+    fn rejected_request(socket: &Path) -> Value {
+        let (mut reader, mut writer) = open_session(socket);
+        // Neither a repeated caller label nor sensitive command values may
+        // create inspection identity or lineage. Missing required fields make
+        // this a fast, real production refusal without spawning a compiler.
+        writeln!(
+            writer,
+            "{}",
+            json!({
+                "kind": "rustc-request",
+                "consult_id": "reused-caller-label",
+                "build_id": "caller-claimed-build",
+                "argv": ["/private/compiler", "SECRET_ARGUMENT"],
+                "env": [["TOKEN", "SECRET_ENVIRONMENT"]],
+            })
+        )
+        .unwrap();
+        writer.flush().unwrap();
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["decision"], "pass-through");
+        assert_eq!(reply["operation_history_recorded"], true, "{reply}");
+        reply
+    }
+
+    let dir = socket_test_dir();
+    let root = dir.path().canonicalize().unwrap();
+    let socket = root.join("rabsd.sock");
+    let database = root.join("state/cas/meta.sqlite");
+    let mut daemon = spawn_live_daemon(&root);
+    let first = rejected_request(&socket);
+    let second = rejected_request(&socket);
+    let first_id = first["operation_id"].as_str().expect("admitted ID");
+    let second_id = second["operation_id"].as_str().expect("second admitted ID");
+    assert_ne!(
+        first_id, second_id,
+        "caller labels cannot coalesce requests"
+    );
+    assert!(first_id.starts_with("edge-request:"));
+
+    let telemetry = query_telemetry(&socket, 0);
+    let events = telemetry["action_events"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["operation_id"], first_id);
+    assert_eq!(events[1]["operation_id"], second_id);
+    daemon.stop();
+
+    let database_before = std::fs::read(&database).unwrap();
+    let first_history = inspect_operation(&database, first_id, 32).unwrap();
+    assert!(first_history.observed);
+    assert_eq!(first_history.total_events, 3);
+    assert!(!first_history.truncated);
+    assert_eq!(
+        first_history
+            .events
+            .iter()
+            .map(|event| event.record.phase)
+            .collect::<Vec<_>>(),
+        vec![
+            OperationPhase::Admitted,
+            OperationPhase::Decided,
+            OperationPhase::Terminal
+        ]
+    );
+    assert!(
+        first_history
+            .events
+            .windows(2)
+            .all(|pair| pair[0].seq < pair[1].seq)
+    );
+    let terminal = &first_history.events.last().unwrap().record;
+    assert_eq!(terminal.operation_id, first_id);
+    assert_eq!(terminal.outcome.as_deref(), Some("pass-through"));
+    assert_eq!(terminal.materialization_succeeded, None);
+    assert!(first_history.events.iter().all(|event| {
+        event.record.action_key.is_none()
+            && event.record.manifest_key.is_none()
+            && event.record.request_id.is_none()
+            && event.record.build_id.is_none()
+            && event.record.worker_id.is_none()
+    }));
+    assert_eq!(first_history.current_actions.total, 0);
+    assert_eq!(first_history.current_objects.total, 0);
+    assert!(!format!("{first_history:?}").contains("SECRET_"));
+    assert!(!format!("{first_history:?}").contains("/private/"));
+    assert!(
+        !inspect_operation(&database, "reused-caller-label", 32)
+            .unwrap()
+            .observed
+    );
+    assert_eq!(std::fs::read(&database).unwrap(), database_before);
+
+    daemon = spawn_live_daemon(&root);
+    let third = rejected_request(&socket);
+    let third_id = third["operation_id"].as_str().unwrap();
+    assert_ne!(third_id, first_id, "a restarted daemon must not reuse IDs");
+    assert_ne!(third_id, second_id);
+    let reopened = inspect_operation(&database, first_id, 32).unwrap();
+    assert_eq!(reopened.total_events, first_history.total_events);
+    assert_eq!(
+        reopened
+            .events
+            .iter()
+            .map(|event| (&event.seq, &event.record))
+            .collect::<Vec<_>>(),
+        first_history
+            .events
+            .iter()
+            .map(|event| (&event.seq, &event.record))
+            .collect::<Vec<_>>()
+    );
+    daemon.stop();
 }
 
 fn find_rustc() -> PathBuf {
@@ -527,6 +645,7 @@ fn bd_qyobv_cached_ladder_materialization_failure_queue_intervals_and_controls()
     let dir = socket_test_dir();
     let root = dir.path().canonicalize().unwrap();
     let socket = root.join("rabsd.sock");
+    let database = root.join("state/cas/meta.sqlite");
     let home = root.join("home");
     std::fs::create_dir_all(&home).unwrap();
     let cargo_home = root.join("cargo");
@@ -667,6 +786,40 @@ fn bd_qyobv_cached_ladder_materialization_failure_queue_intervals_and_controls()
     assert_eq!(tel_changed["window_summary"]["unknown"], 0);
     assert_eq!(tel_changed["window_summary"]["compiler_skips_proven"], 1);
     assert_eq!(tel_changed["window_summary"]["publications_committed"], 1);
+    let mut retained_histories = Vec::new();
+    for event in tel_changed["action_events"].as_array().unwrap() {
+        let id = event["operation_id"]
+            .as_str()
+            .expect("real request identity");
+        assert_eq!(event["operation_history_recorded"], true);
+        let history = inspect_operation(&database, id, 32).unwrap();
+        assert_eq!(history.total_events, 3);
+        let terminal = &history.events.last().unwrap().record;
+        assert_eq!(terminal.phase, OperationPhase::Terminal);
+        assert_eq!(terminal.action_key.as_deref(), event["action_key"].as_str());
+        assert_eq!(
+            terminal.manifest_key.as_deref(),
+            event["manifest_key"].as_str()
+        );
+        assert!(terminal.action_key.is_some());
+        assert!(terminal.manifest_key.is_some());
+        assert_eq!(
+            terminal.scheduler_wait_us,
+            event["scheduler_wait_us"].as_u64()
+        );
+        if event["disposition"] == "served" {
+            assert_eq!(terminal.outcome.as_deref(), Some("served"));
+            assert_eq!(terminal.compiler_skip_authorized, Some(true));
+            assert_eq!(terminal.materialization_succeeded, Some(true));
+        } else {
+            assert_eq!(terminal.outcome.as_deref(), Some("committed"));
+            assert_eq!(terminal.compiler_skip_authorized, None);
+            assert_eq!(terminal.materialization_succeeded, None);
+        }
+        assert_eq!(terminal.build_id, None);
+        assert_eq!(terminal.worker_id, None);
+        retained_histories.push((id.to_owned(), history));
+    }
     assert_eq!(
         tel_changed["window_summary"]["bounds"]["lower_permille"],
         500
@@ -745,6 +898,30 @@ fn bd_qyobv_cached_ladder_materialization_failure_queue_intervals_and_controls()
     );
     assert_eq!(tel_fail["window_summary"]["compiler_skips_proven"], 0);
     assert_eq!(tel_fail["window_summary"]["refused"], 1);
+    let failed_event = &tel_fail["action_events"][0];
+    let failed_id = failed_event["operation_id"].as_str().unwrap();
+    assert_eq!(failed_event["operation_history_recorded"], true);
+    let failed_history = inspect_operation(&database, failed_id, 32).unwrap();
+    assert_eq!(failed_history.total_events, 3);
+    let failed_terminal = &failed_history.events.last().unwrap().record;
+    assert_eq!(failed_terminal.outcome.as_deref(), Some("serve-failed"));
+    assert_eq!(failed_terminal.materialization_succeeded, Some(false));
+    assert_eq!(failed_terminal.compiler_skip_authorized, Some(false));
+    let served_terminal = &retained_histories
+        .iter()
+        .find(|(_, history)| {
+            history.events.last().unwrap().record.outcome.as_deref() == Some("served")
+        })
+        .unwrap()
+        .1
+        .events
+        .last()
+        .unwrap()
+        .record;
+    assert_eq!(failed_terminal.action_key, served_terminal.action_key);
+    assert_eq!(failed_terminal.manifest_key, served_terminal.manifest_key);
+    assert_ne!(failed_id, served_terminal.operation_id);
+    retained_histories.push((failed_id.to_owned(), failed_history));
 
     // 4. Unknown disposition (client drops after preliminary `hit` without accepting)
     //    AND Refusal (primary workspace package `CARGO_PRIMARY_PACKAGE=1`).
@@ -1167,4 +1344,22 @@ fn bd_qyobv_cached_ladder_materialization_failure_queue_intervals_and_controls()
     );
 
     daemon.stop();
+    let mut restarted = spawn_live_daemon(&root);
+    for (id, history) in retained_histories {
+        let reopened = inspect_operation(&database, &id, 32).unwrap();
+        assert_eq!(reopened.total_events, history.total_events);
+        assert_eq!(
+            reopened
+                .events
+                .iter()
+                .map(|event| (&event.seq, &event.record))
+                .collect::<Vec<_>>(),
+            history
+                .events
+                .iter()
+                .map(|event| (&event.seq, &event.record))
+                .collect::<Vec<_>>()
+        );
+    }
+    restarted.stop();
 }

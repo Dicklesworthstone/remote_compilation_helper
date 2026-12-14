@@ -1,4 +1,4 @@
-//! Bounded, read-only inspection of the facts recorded for one action.
+//! Versioned operation receipts and bounded, read-only action inspection.
 //!
 //! This path deliberately does not construct `SqlMetadataStore`: opening that
 //! store applies migrations. An inspector must neither create a missing CAS nor
@@ -9,6 +9,7 @@
 //! publication survives quarantine, and a stored `servable` disposition does not
 //! evaluate the coordinator's current clock, authority, or class-wide gates.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
 use std::time::Duration;
@@ -16,6 +17,9 @@ use std::time::Duration;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, Row, Transaction, TransactionBehavior};
 
+use crate::metadata_store::{
+    RabsMetadataStore, RusqliteEngine, SqlEngine, SqlMetadataStore, SqlValue, StoreError,
+};
 use crate::startup_reconciliation::MountLock;
 
 const ACTION_DOMAIN: &str = "rabs.action-key.sha256.v1";
@@ -30,6 +34,13 @@ pub const INSPECTION_ROW_LIMIT: usize = 64;
 
 /// Maximum number of distinct actions sampled by [`inspect_fragmentation_window`].
 pub const FRAGMENTATION_WINDOW_MAX_LIMIT: usize = 4_096;
+
+/// Versioned operation facts share the existing append-only receipt table.
+pub const OPERATION_RECEIPT_KIND: &str = "rabs-operation-event-v1";
+pub const OPERATION_RECEIPT_SCHEMA_VERSION: u32 = 1;
+pub const OPERATION_EVENT_MAX_LIMIT: usize = 256;
+const MAX_OPERATION_ID_BYTES: usize = 256;
+const MAX_OPERATION_CODE_BYTES: usize = 128;
 
 /// A bounded list; truncation means that additional recorded rows exist.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +74,157 @@ pub struct ActionInspection {
     pub blocking_quarantines: InspectionRows<QuarantineInspection>,
     /// Empty means no components were recorded, not that two keys are equal.
     pub breakdown: InspectionRows<BreakdownInspection>,
+}
+
+/// The point at which an operation fact was observed. A decision can offer a
+/// hit without proving that the subscriber received its result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperationPhase {
+    Admitted,
+    Decided,
+    Terminal,
+}
+
+impl OperationPhase {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Admitted => "admitted",
+            Self::Decided => "decided",
+            Self::Terminal => "terminal",
+        }
+    }
+}
+
+/// Bounded facts from one live request, never reconstructed from command text
+/// or a subsequently published action. Unknown links stay absent. IDs and
+/// reason codes contain opaque tokens only; argv, environments and paths have
+/// no place in the persisted event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationEventRecord {
+    pub schema_version: u32,
+    pub operation_id: String,
+    pub phase: OperationPhase,
+    pub request_id: Option<String>,
+    /// The actual parent build operation, when the producer knows it. This is
+    /// not the daemon's release identity or a guessed nearby Cargo command.
+    pub build_id: Option<String>,
+    pub action_key: Option<String>,
+    pub manifest_key: Option<String>,
+    pub worker_id: Option<String>,
+    pub outcome: Option<String>,
+    pub reason_code: Option<String>,
+    pub scheduler_wait_us: Option<u64>,
+    pub compiler_skip_authorized: Option<bool>,
+    pub materialization_succeeded: Option<bool>,
+}
+
+impl OperationEventRecord {
+    #[must_use]
+    pub fn new(operation_id: impl Into<String>, phase: OperationPhase) -> Self {
+        Self {
+            schema_version: OPERATION_RECEIPT_SCHEMA_VERSION,
+            operation_id: operation_id.into(),
+            phase,
+            request_id: None,
+            build_id: None,
+            action_key: None,
+            manifest_key: None,
+            worker_id: None,
+            outcome: None,
+            reason_code: None,
+            scheduler_wait_us: None,
+            compiler_skip_authorized: None,
+            materialization_succeeded: None,
+        }
+    }
+}
+
+/// Attempt one optional history append without waiting for a contending SQLite
+/// writer. The caller exclusively owns the store for this call. Its previous
+/// busy timeout is restored on both successful and rejected appends, leaving
+/// the core metadata path's contention policy unchanged. There are no retries.
+pub fn try_record_operation_event(
+    store: &mut SqlMetadataStore<RusqliteEngine>,
+    seq: u64,
+    record: &OperationEventRecord,
+) -> Result<(), StoreError> {
+    let rows = store.engine_mut().query("PRAGMA busy_timeout", &[])?;
+    let timeout = match rows.first().map(Vec::as_slice) {
+        Some([SqlValue::Int(value)])
+            if rows.len() == 1 && (0..=i64::from(i32::MAX)).contains(value) =>
+        {
+            *value
+        }
+        _ => {
+            return Err(StoreError::Corruption(
+                "invalid SQLite busy timeout before operation history append".into(),
+            ));
+        }
+    };
+    store.engine_mut().query("PRAGMA busy_timeout=0", &[])?;
+    let recorded = record_operation_event(store, seq, record);
+    let restored = store
+        .engine_mut()
+        .query(&format!("PRAGMA busy_timeout={timeout}"), &[]);
+    match (recorded, restored) {
+        (Ok(()), Ok(_)) => Ok(()),
+        (Err(error), Ok(_)) | (Ok(()), Err(error)) => Err(error),
+        (Err(error), Err(restore)) => Err(StoreError::Backend(format!(
+            "operation history append failed ({error}); restoring SQLite busy timeout failed ({restore})"
+        ))),
+    }
+}
+
+/// An event and its durable receipt sequence, in chronological sequence order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationEventInspection {
+    pub seq: u64,
+    pub record: OperationEventRecord,
+}
+
+/// A bounded set of current metadata linked by the returned event window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationLinks<T> {
+    pub total: u64,
+    pub items: Vec<T>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationObjectLocation {
+    pub store_path: String,
+    pub encoding: String,
+    pub durable: bool,
+    pub quarantined: bool,
+}
+
+/// Current metadata for an explicitly recorded result manifest. Locations and
+/// child links do not prove that bytes still exist or were delivered earlier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationObjectInspection {
+    pub object_key: String,
+    pub logical_size: Option<u64>,
+    pub quarantined: bool,
+    pub locations: OperationLinks<OperationObjectLocation>,
+    pub children: OperationLinks<String>,
+}
+
+/// An operation's event history and separately labelled current linked facts,
+/// read together in one snapshot of the explicitly selected local CAS store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationInspection {
+    pub operation_id: String,
+    pub schema_version: u32,
+    pub observed: bool,
+    pub total_events: u64,
+    pub events: Vec<OperationEventInspection>,
+    pub truncated: bool,
+    /// Only action references in `events`, never the newest unrelated action.
+    pub current_actions: OperationLinks<ActionInspection>,
+    /// Only manifest references in `events`, with their direct recorded child
+    /// edges. Neither these edges nor locations authorize object repair.
+    pub current_objects: OperationLinks<OperationObjectInspection>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -192,6 +354,9 @@ pub struct CasTelemetryInspection {
 #[derive(Debug)]
 pub enum InspectionError {
     InvalidActionKey,
+    InvalidOperationId,
+    InvalidOperationLimit,
+    UnsupportedOperationReceiptVersion(u32),
     UnsupportedSchema { expected: u32, found: Option<i64> },
     InvalidMetadata(String),
     Database(rusqlite::Error),
@@ -203,6 +368,18 @@ impl fmt::Display for InspectionError {
             Self::InvalidActionKey => write!(
                 f,
                 "expected 64 hexadecimal action-key digits or {ACTION_DOMAIN}: followed by those digits"
+            ),
+            Self::InvalidOperationId => write!(
+                f,
+                "expected an opaque operation ID of 1..={MAX_OPERATION_ID_BYTES} ASCII letters, digits, '.', '_', ':', or '-'"
+            ),
+            Self::InvalidOperationLimit => write!(
+                f,
+                "operation event limit must be between 1 and {OPERATION_EVENT_MAX_LIMIT}"
+            ),
+            Self::UnsupportedOperationReceiptVersion(version) => write!(
+                f,
+                "operation receipt version {version} is unsupported; expected {OPERATION_RECEIPT_SCHEMA_VERSION}"
             ),
             Self::UnsupportedSchema { expected, found } => match found {
                 Some(found) => write!(
@@ -233,6 +410,441 @@ impl From<rusqlite::Error> for InspectionError {
     fn from(error: rusqlite::Error) -> Self {
         Self::Database(error)
     }
+}
+
+fn operation_token(value: &str, limit: usize) -> bool {
+    !value.is_empty()
+        && value != "-"
+        && value.len() <= limit
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+}
+
+fn operation_digest(value: &str, domain: &str) -> bool {
+    value
+        .strip_prefix(domain)
+        .and_then(|value| value.strip_prefix(':'))
+        .is_some_and(|hex| {
+            hex.len() == 64
+                && hex
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+}
+
+fn validate_operation_event(record: &OperationEventRecord) -> Result<(), InspectionError> {
+    if record.schema_version != OPERATION_RECEIPT_SCHEMA_VERSION {
+        return Err(InspectionError::UnsupportedOperationReceiptVersion(
+            record.schema_version,
+        ));
+    }
+    if !operation_token(&record.operation_id, MAX_OPERATION_ID_BYTES) {
+        return Err(InspectionError::InvalidOperationId);
+    }
+    for (field, value, limit) in [
+        ("request_id", &record.request_id, MAX_OPERATION_ID_BYTES),
+        ("build_id", &record.build_id, MAX_OPERATION_ID_BYTES),
+        ("worker_id", &record.worker_id, MAX_OPERATION_ID_BYTES),
+        ("outcome", &record.outcome, MAX_OPERATION_CODE_BYTES),
+        ("reason_code", &record.reason_code, MAX_OPERATION_CODE_BYTES),
+    ] {
+        if value
+            .as_deref()
+            .is_some_and(|value| !operation_token(value, limit))
+        {
+            return Err(invalid(format!(
+                "operation {field} is not a bounded opaque token"
+            )));
+        }
+    }
+    if record
+        .action_key
+        .as_deref()
+        .is_some_and(|key| !operation_digest(key, ACTION_DOMAIN))
+    {
+        return Err(invalid(
+            "operation action key is not a canonical action digest",
+        ));
+    }
+    if record
+        .manifest_key
+        .as_deref()
+        .is_some_and(|key| !operation_digest(key, crate::digest_set::ATP_OBJECT_CONTENT_DOMAIN))
+    {
+        return Err(invalid(
+            "operation manifest key is not a canonical object digest",
+        ));
+    }
+    Ok(())
+}
+
+// The storage crate deliberately has no general serialization dependency.
+// This fixed-field V1 framing accepts only the typed, delimiter-free values
+// above. Unknown/missing/duplicate fields and noncanonical encodings refuse.
+fn encode_operation_event(record: &OperationEventRecord) -> Result<String, InspectionError> {
+    validate_operation_event(record)?;
+    let version = record.schema_version.to_string();
+    let wait = record
+        .scheduler_wait_us
+        .map_or_else(|| "-".to_owned(), |value| value.to_string());
+    let boolean = |value: Option<bool>| match value {
+        None => "-",
+        Some(true) => "true",
+        Some(false) => "false",
+    };
+    let mut encoded = String::new();
+    for (name, value) in [
+        ("schema_version", version.as_str()),
+        ("operation_id", record.operation_id.as_str()),
+        ("phase", record.phase.as_str()),
+        ("request_id", record.request_id.as_deref().unwrap_or("-")),
+        ("build_id", record.build_id.as_deref().unwrap_or("-")),
+        ("action_key", record.action_key.as_deref().unwrap_or("-")),
+        (
+            "manifest_key",
+            record.manifest_key.as_deref().unwrap_or("-"),
+        ),
+        ("worker_id", record.worker_id.as_deref().unwrap_or("-")),
+        ("outcome", record.outcome.as_deref().unwrap_or("-")),
+        ("reason_code", record.reason_code.as_deref().unwrap_or("-")),
+        ("scheduler_wait_us", wait.as_str()),
+        (
+            "compiler_skip_authorized",
+            boolean(record.compiler_skip_authorized),
+        ),
+        (
+            "materialization_succeeded",
+            boolean(record.materialization_succeeded),
+        ),
+    ] {
+        encoded.push_str(name);
+        encoded.push('=');
+        encoded.push_str(value);
+        encoded.push('\n');
+    }
+    if encoded.len() > MAX_TEXT_BYTES {
+        return Err(invalid("operation receipt exceeds its byte bound"));
+    }
+    Ok(encoded)
+}
+
+fn decode_operation_event(encoded: &str) -> Result<OperationEventRecord, InspectionError> {
+    const FIELDS: [&str; 13] = [
+        "schema_version",
+        "operation_id",
+        "phase",
+        "request_id",
+        "build_id",
+        "action_key",
+        "manifest_key",
+        "worker_id",
+        "outcome",
+        "reason_code",
+        "scheduler_wait_us",
+        "compiler_skip_authorized",
+        "materialization_succeeded",
+    ];
+    if encoded.len() > MAX_TEXT_BYTES {
+        return Err(invalid("operation receipt exceeds its byte bound"));
+    }
+    let mut lines = encoded.lines();
+    let mut values = [""; FIELDS.len()];
+    for (index, expected) in FIELDS.iter().enumerate() {
+        let (field, value) = lines
+            .next()
+            .and_then(|line| line.split_once('='))
+            .ok_or_else(|| invalid("operation receipt has a missing field"))?;
+        if field != *expected {
+            return Err(invalid(
+                "operation receipt has an unknown or out-of-order field",
+            ));
+        }
+        values[index] = value;
+    }
+    if lines.next().is_some() {
+        return Err(invalid("operation receipt has extra fields"));
+    }
+    let optional_text = |value: &str| (value != "-").then(|| value.to_owned());
+    let boolean = |value: &str| match value {
+        "-" => Ok(None),
+        "true" => Ok(Some(true)),
+        "false" => Ok(Some(false)),
+        _ => Err(invalid("operation receipt has an invalid boolean")),
+    };
+    let record = OperationEventRecord {
+        schema_version: values[0]
+            .parse()
+            .map_err(|_| invalid("operation receipt has an invalid schema version"))?,
+        operation_id: values[1].to_owned(),
+        phase: match values[2] {
+            "admitted" => OperationPhase::Admitted,
+            "decided" => OperationPhase::Decided,
+            "terminal" => OperationPhase::Terminal,
+            _ => return Err(invalid("operation receipt has an unknown phase")),
+        },
+        request_id: optional_text(values[3]),
+        build_id: optional_text(values[4]),
+        action_key: optional_text(values[5]),
+        manifest_key: optional_text(values[6]),
+        worker_id: optional_text(values[7]),
+        outcome: optional_text(values[8]),
+        reason_code: optional_text(values[9]),
+        scheduler_wait_us: if values[10] == "-" {
+            None
+        } else {
+            Some(
+                values[10]
+                    .parse()
+                    .map_err(|_| invalid("operation wait is not a u64"))?,
+            )
+        },
+        compiler_skip_authorized: boolean(values[11])?,
+        materialization_succeeded: boolean(values[12])?,
+    };
+    if encode_operation_event(&record)? != encoded {
+        return Err(invalid("operation receipt encoding is not canonical"));
+    }
+    Ok(record)
+}
+
+/// Persist facts observed by the execution owner. Existing identical rows are
+/// idempotent; the metadata store rejects conflicting rewrites. This adds no
+/// schema, creates no execution authority, and never fills unknown facts.
+pub fn record_operation_event(
+    store: &mut dyn RabsMetadataStore,
+    seq: u64,
+    record: &OperationEventRecord,
+) -> Result<(), StoreError> {
+    let payload = encode_operation_event(record)
+        .map_err(|error| StoreError::Corruption(error.to_string()))?;
+    store.record_decision_receipt(
+        OPERATION_RECEIPT_KIND,
+        &record.operation_id,
+        seq,
+        record.phase.as_str(),
+        &payload,
+    )
+}
+
+/// Inspect one exact daemon-assigned operation ID in an existing local store.
+/// The first `limit` events are returned in sequence order. Current linked
+/// metadata refers only to that event window and is not event-time evidence.
+pub fn inspect_operation(
+    database: &Path,
+    operation_id: &str,
+    limit: usize,
+) -> Result<OperationInspection, InspectionError> {
+    if !operation_token(operation_id, MAX_OPERATION_ID_BYTES) {
+        return Err(InspectionError::InvalidOperationId);
+    }
+    if !(1..=OPERATION_EVENT_MAX_LIMIT).contains(&limit) {
+        return Err(InspectionError::InvalidOperationLimit);
+    }
+    with_snapshot(database, |transaction, schema_version| {
+        inspect_operation_snapshot(transaction, operation_id, limit, schema_version)
+    })
+}
+
+fn inspect_operation_snapshot(
+    transaction: &Transaction<'_>,
+    operation_id: &str,
+    limit: usize,
+    schema_version: u32,
+) -> Result<OperationInspection, InspectionError> {
+    // A future receipt must not turn an existing operation into "unknown", or
+    // disappear merely because it falls outside the displayed event window.
+    // Split the primary-key ranges around the known kind. A subject+LIKE
+    // filter would scan unrelated receipt history on every exact-ID lookup.
+    let unknown_kind: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM decision_receipts \
+         WHERE kind >= 'rabs-operation-event-v' AND kind < ?2 AND subject = ?1 \
+         UNION ALL SELECT 1 FROM decision_receipts \
+         WHERE kind > ?2 AND kind < 'rabs-operation-event-w' AND subject = ?1)",
+        [operation_id, OPERATION_RECEIPT_KIND],
+        |row| row.get(0),
+    )?;
+    if unknown_kind {
+        return Err(invalid("operation has an unsupported receipt kind"));
+    }
+    {
+        let header = format!("schema_version={OPERATION_RECEIPT_SCHEMA_VERSION}\n");
+        let mut statement = transaction.prepare(
+            "SELECT reason FROM decision_receipts WHERE kind = ?1 AND subject = ?2 \
+             AND substr(reason, 1, length(?3)) != ?3 LIMIT 1",
+        )?;
+        let mut rows = statement.query([OPERATION_RECEIPT_KIND, operation_id, &header])?;
+        if let Some(row) = rows.next()? {
+            decode_operation_event(&text(row, 0, "operation event payload")?)?;
+            return Err(invalid("operation receipt has an invalid version header"));
+        }
+    }
+    let total_events = {
+        let mut statement = transaction
+            .prepare("SELECT COUNT(*) FROM decision_receipts WHERE kind = ?1 AND subject = ?2")?;
+        let mut rows = statement.query([OPERATION_RECEIPT_KIND, operation_id])?;
+        unsigned(
+            rows.next()?
+                .ok_or_else(|| invalid("operation event count is absent"))?,
+            0,
+            "operation event count",
+        )?
+    };
+    let mut statement = transaction.prepare(
+        "SELECT seq, decision, reason FROM decision_receipts \
+         WHERE kind = ?1 AND subject = ?2 ORDER BY seq LIMIT ?3",
+    )?;
+    let mut rows = statement.query(rusqlite::params![
+        OPERATION_RECEIPT_KIND,
+        operation_id,
+        i64::try_from(limit).map_err(|_| InspectionError::InvalidOperationLimit)?,
+    ])?;
+    let mut events = Vec::new();
+    let mut action_keys = BTreeSet::new();
+    let mut object_keys = BTreeSet::new();
+    while let Some(row) = rows.next()? {
+        let seq = unsigned(row, 0, "operation event sequence")?;
+        let phase = text(row, 1, "operation event phase")?;
+        let record = decode_operation_event(&text(row, 2, "operation event payload")?)?;
+        if record.operation_id != operation_id || record.phase.as_str() != phase {
+            return Err(invalid(
+                "operation payload disagrees with its receipt identity",
+            ));
+        }
+        if let Some(key) = &record.action_key {
+            action_keys.insert(key.clone());
+        }
+        if let Some(key) = &record.manifest_key {
+            object_keys.insert(key.clone());
+        }
+        events.push(OperationEventInspection { seq, record });
+    }
+    let current_actions = inspect_operation_links(action_keys, |key| {
+        inspect_snapshot(transaction, key, schema_version)
+    })?;
+    let current_objects = inspect_operation_links(object_keys, |key| {
+        inspect_operation_object(transaction, key)
+    })?;
+    Ok(OperationInspection {
+        operation_id: operation_id.to_owned(),
+        schema_version,
+        observed: total_events != 0,
+        truncated: total_events > events.len() as u64,
+        total_events,
+        events,
+        current_actions,
+        current_objects,
+    })
+}
+
+fn inspect_operation_links<T>(
+    keys: BTreeSet<String>,
+    inspect: impl Fn(String) -> Result<T, InspectionError>,
+) -> Result<OperationLinks<T>, InspectionError> {
+    let total = keys.len() as u64;
+    let items = keys
+        .into_iter()
+        .take(INSPECTION_ROW_LIMIT)
+        .map(inspect)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(OperationLinks {
+        total,
+        truncated: total > items.len() as u64,
+        items,
+    })
+}
+
+fn operation_link_count(
+    transaction: &Transaction<'_>,
+    query: &str,
+    key: &str,
+    field: &str,
+) -> Result<u64, InspectionError> {
+    let mut statement = transaction.prepare(query)?;
+    let mut rows = statement.query([key])?;
+    unsigned(
+        rows.next()?.ok_or_else(|| invalid("missing link count"))?,
+        0,
+        field,
+    )
+}
+
+fn inspect_operation_object(
+    transaction: &Transaction<'_>,
+    object_key: String,
+) -> Result<OperationObjectInspection, InspectionError> {
+    let logical_size = optional_row(
+        transaction,
+        "SELECT logical_size, algo, domain, bytes FROM objects WHERE key = ?1",
+        Some(&object_key),
+        |row| {
+            let identity = digest(row, 1)?;
+            if format!("{}:{}", identity.domain, identity.digest_hex) != object_key {
+                return Err(invalid("linked object row disagrees with its digest key"));
+            }
+            unsigned(row, 0, "object logical size")
+        },
+    )?;
+    let quarantined = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM quarantines WHERE scope = 'logical-object' AND subject = ?1)",
+        [&object_key],
+        |row| row.get(0),
+    )?;
+    let total_locations = operation_link_count(
+        transaction,
+        "SELECT COUNT(*) FROM object_locations WHERE object_key = ?1",
+        &object_key,
+        "object location count",
+    )?;
+    let locations = bounded_rows(
+        transaction,
+        "SELECT store_path, encoding, durable, quarantined, \
+         EXISTS(SELECT 1 FROM quarantines WHERE scope = 'location' AND subject = store_path) \
+         FROM object_locations WHERE object_key = ?1 ORDER BY store_path LIMIT 65",
+        &object_key,
+        |row| {
+            Ok(OperationObjectLocation {
+                store_path: text(row, 0, "object location path")?,
+                encoding: text(row, 1, "object location encoding")?,
+                durable: boolean(row, 2, "object location durable flag")?,
+                quarantined: boolean(row, 3, "object location quarantine flag")?
+                    || boolean(row, 4, "object location quarantine hold")?,
+            })
+        },
+    )?;
+    let total_children = operation_link_count(
+        transaction,
+        "SELECT COUNT(DISTINCT child_key) FROM object_edges WHERE parent_key = ?1",
+        &object_key,
+        "object child count",
+    )?;
+    let children = bounded_rows(
+        transaction,
+        "SELECT DISTINCT child_key FROM object_edges WHERE parent_key = ?1 ORDER BY child_key LIMIT 65",
+        &object_key,
+        |row| {
+            let key = text(row, 0, "object child key")?;
+            if !operation_digest(&key, crate::digest_set::ATP_OBJECT_CONTENT_DOMAIN) {
+                return Err(invalid("linked child key is not a canonical object digest"));
+            }
+            Ok(key)
+        },
+    )?;
+    Ok(OperationObjectInspection {
+        object_key,
+        logical_size,
+        quarantined,
+        locations: OperationLinks {
+            total: total_locations,
+            items: locations.items,
+            truncated: locations.truncated,
+        },
+        children: OperationLinks {
+            total: total_children,
+            items: children.items,
+            truncated: children.truncated,
+        },
+    })
 }
 
 /// Inspect an existing `meta.sqlite` without creating or migrating it.
@@ -941,6 +1553,14 @@ fn unsigned(row: &Row<'_>, index: usize, field: &str) -> Result<u64, InspectionE
         .map_err(|_| invalid(format!("{field} must not be negative")))
 }
 
+fn boolean(row: &Row<'_>, index: usize, field: &str) -> Result<bool, InspectionError> {
+    match integer(row, index, field)? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(invalid(format!("{field} must be zero or one"))),
+    }
+}
+
 fn unsigned32(row: &Row<'_>, index: usize, field: &str) -> Result<u32, InspectionError> {
     u32::try_from(unsigned(row, index, field)?)
         .map_err(|_| invalid(format!("{field} is outside the u32 range")))
@@ -1001,7 +1621,7 @@ fn digest(row: &Row<'_>, index: usize) -> Result<Digest, InspectionError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::metadata_store::{MIGRATIONS, SCHEMA_VERSION};
+    use crate::metadata_store::{MIGRATIONS, RusqliteEngine, SCHEMA_VERSION, SqlMetadataStore};
     use rusqlite::params;
 
     fn key() -> String {
@@ -1030,6 +1650,498 @@ mod tests {
                 .unwrap();
         }
         (directory, connection)
+    }
+
+    fn insert_operation_event(connection: &Connection, seq: u64, record: &OperationEventRecord) {
+        connection
+            .execute(
+                "INSERT INTO decision_receipts VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    OPERATION_RECEIPT_KIND,
+                    record.operation_id,
+                    i64::try_from(seq).unwrap(),
+                    record.phase.as_str(),
+                    encode_operation_event(record).unwrap(),
+                ],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn unknown_and_legacy_operations_stay_unknown_without_creating_or_migrating_a_store() {
+        let (directory, connection) = database_at_version(LEGACY_SCHEMA_VERSION);
+        connection
+            .execute(
+                "INSERT INTO operations VALUES (?1, ?2, 'build', 'committed', 9)",
+                params!["12".repeat(16), [0x12_u8; 16].as_slice()],
+            )
+            .unwrap();
+        let path = directory.path().join("meta.sqlite");
+        let before = std::fs::read(&path).unwrap();
+        for id in ["unknown-operation".to_owned(), "12".repeat(16)] {
+            let unknown = inspect_operation(&path, &id, 1).unwrap();
+            assert!(!unknown.observed);
+            assert_eq!(unknown.total_events, 0);
+            assert!(!unknown.truncated);
+            assert!(unknown.events.is_empty());
+            assert_eq!(unknown.current_actions.total, 0);
+            assert_eq!(unknown.current_objects.total, 0);
+            assert_eq!(unknown.schema_version, LEGACY_SCHEMA_VERSION);
+        }
+        assert_eq!(before, std::fs::read(&path).unwrap());
+        let absent = directory.path().join("absent.sqlite");
+        assert!(matches!(
+            inspect_operation(&absent, "bad/id", 1),
+            Err(InspectionError::InvalidOperationId)
+        ));
+        for limit in [0, OPERATION_EVENT_MAX_LIMIT + 1, usize::MAX] {
+            assert!(matches!(
+                inspect_operation(&absent, "valid-id", limit),
+                Err(InspectionError::InvalidOperationLimit)
+            ));
+        }
+        assert!(inspect_operation(&absent, "valid-id", 1).is_err());
+        assert!(!absent.exists());
+    }
+
+    #[test]
+    fn operation_events_survive_reopen_and_link_only_the_observed_result() {
+        let (directory, connection) = database();
+        insert_entry(&connection);
+        drop(connection);
+        let path = directory.path().join("meta.sqlite");
+        let mut store = SqlMetadataStore::open(RusqliteEngine::open(&path).unwrap()).unwrap();
+        let manifest = rabs_key::typed_digest::compute(
+            crate::digest_set::ATP_OBJECT_CONTENT_DOMAIN,
+            b"manifest",
+        );
+        let artifact = rabs_key::typed_digest::compute(
+            crate::digest_set::ATP_OBJECT_CONTENT_DOMAIN,
+            b"compiled artifact",
+        );
+        store
+            .record_object_location(&manifest, 8, "blobs/manifest", Some(1), "raw-v1", true)
+            .unwrap();
+        store
+            .record_object_location(&artifact, 17, "blobs/artifact", Some(1), "raw-v1", true)
+            .unwrap();
+        store
+            .add_object_edges(&manifest, std::slice::from_ref(&artifact), "result-output")
+            .unwrap();
+        let operation_id = "coord:0001:0002:19";
+        let admitted = OperationEventRecord::new(operation_id, OperationPhase::Admitted);
+        record_operation_event(&mut store, 19, &admitted).unwrap();
+        record_operation_event(&mut store, 19, &admitted).unwrap();
+        let mut terminal = OperationEventRecord::new(operation_id, OperationPhase::Terminal);
+        terminal.request_id = Some("request:19".to_owned());
+        terminal.action_key = Some(key());
+        terminal.manifest_key = Some(crate::metadata_store::digest_key(&manifest));
+        terminal.outcome = Some("served".to_owned());
+        terminal.scheduler_wait_us = Some(0);
+        terminal.compiler_skip_authorized = Some(true);
+        terminal.materialization_succeeded = Some(true);
+        record_operation_event(&mut store, 24, &terminal).unwrap();
+        let mut conflicting = terminal.clone();
+        conflicting.outcome = Some("unknown".to_owned());
+        assert!(matches!(
+            record_operation_event(&mut store, 24, &conflicting),
+            Err(StoreError::AppendConflict(_))
+        ));
+        let mut other = OperationEventRecord::new("coord:0002:0003:1", OperationPhase::Terminal);
+        other.action_key = Some(format!("{ACTION_DOMAIN}:{}", "cd".repeat(32)));
+        other.manifest_key = Some(crate::metadata_store::digest_key(&artifact));
+        record_operation_event(&mut store, 30, &other).unwrap();
+        drop(store);
+
+        let before = std::fs::read(&path).unwrap();
+        let report = inspect_operation(&path, operation_id, 32).unwrap();
+        assert!(report.observed);
+        assert_eq!(report.total_events, 2);
+        assert!(!report.truncated);
+        assert_eq!(report.events[0].record, admitted);
+        assert_eq!(report.events[1].record, terminal);
+        assert!(report.events[1].record.build_id.is_none());
+        assert!(report.events[1].record.worker_id.is_none());
+        assert_eq!(report.current_actions.total, 1);
+        assert_eq!(report.current_actions.items[0].action_key, key());
+        let object = &report.current_objects.items[0];
+        assert_eq!(report.current_objects.total, 1);
+        assert_eq!(
+            object.object_key,
+            crate::metadata_store::digest_key(&manifest)
+        );
+        assert_eq!(object.logical_size, Some(8));
+        assert_eq!(object.locations.total, 1);
+        assert_eq!(object.locations.items[0].store_path, "blobs/manifest");
+        assert!(object.locations.items[0].durable);
+        assert_eq!(object.children.total, 1);
+        assert_eq!(
+            object.children.items,
+            vec![crate::metadata_store::digest_key(&artifact)]
+        );
+        assert_eq!(before, std::fs::read(&path).unwrap());
+
+        let mut reopened = SqlMetadataStore::open(RusqliteEngine::open(&path).unwrap()).unwrap();
+        reopened
+            .record_object_location(&manifest, 8, "blobs/new-copy", Some(31), "raw-v1", true)
+            .unwrap();
+        drop(reopened);
+        let after = inspect_operation(&path, operation_id, 32).unwrap();
+        assert_eq!(after.events, report.events);
+        assert_eq!(after.current_objects.items[0].locations.total, 2);
+    }
+
+    #[test]
+    fn operation_writer_rejects_unbounded_or_untyped_facts_before_mutation() {
+        let mut store = SqlMetadataStore::open(RusqliteEngine::open_in_memory().unwrap()).unwrap();
+        let valid = OperationEventRecord::new("authority:1:2", OperationPhase::Decided);
+        for case in 0..9 {
+            let mut record = valid.clone();
+            match case {
+                0 => record.operation_id = "-".to_owned(),
+                1 => record.operation_id = "x".repeat(MAX_OPERATION_ID_BYTES + 1),
+                2 => record.request_id = Some("request\nsecret".to_owned()),
+                3 => record.reason_code = Some("private data in reason".to_owned()),
+                4 => record.worker_id = Some("/private/worker".to_owned()),
+                5 => record.action_key = Some("ab".repeat(32)),
+                6 => record.action_key = Some(format!("{ACTION_DOMAIN}:{}", "AB".repeat(32))),
+                7 => record.manifest_key = Some(key()),
+                8 => record.schema_version = 2,
+                _ => unreachable!(),
+            }
+            assert!(
+                record_operation_event(&mut store, case, &record).is_err(),
+                "case {case}"
+            );
+        }
+        assert_eq!(
+            store
+                .query("SELECT COUNT(*) FROM decision_receipts", &[])
+                .unwrap(),
+            vec![vec![crate::metadata_store::SqlValue::Int(0)]]
+        );
+        record_operation_event(&mut store, 10, &valid).unwrap();
+    }
+
+    #[test]
+    fn optional_operation_writer_refuses_contention_and_restores_the_core_timeout() {
+        let (directory, connection) = database();
+        drop(connection);
+        let path = directory.path().join("meta.sqlite");
+        let mut store = SqlMetadataStore::open(RusqliteEngine::open(&path).unwrap()).unwrap();
+        // Cover the supported rollback-journal fallback too. An exclusive
+        // writer blocks the receipt's initial read here, so an unchanged busy
+        // timeout would stall this optional history call for thirty seconds.
+        assert_eq!(
+            store
+                .engine_mut()
+                .query("PRAGMA journal_mode=DELETE", &[])
+                .unwrap(),
+            vec![vec![SqlValue::Text("delete".to_owned())]]
+        );
+        store
+            .engine_mut()
+            .query("PRAGMA busy_timeout=30000", &[])
+            .unwrap();
+        let blocker = Connection::open(&path).unwrap();
+        blocker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let record = OperationEventRecord::new("authority:nonwaiting:1", OperationPhase::Admitted);
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            try_record_operation_event(&mut store, 1, &record),
+            Err(StoreError::Backend(_))
+        ));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "optional operation history waited on a contending metadata writer"
+        );
+        let expected_timeout = vec![vec![SqlValue::Int(30_000)]];
+        assert_eq!(
+            store
+                .engine_mut()
+                .query("PRAGMA busy_timeout", &[])
+                .unwrap(),
+            expected_timeout
+        );
+        blocker.execute_batch("ROLLBACK").unwrap();
+
+        // A refused append leaves no open transaction and is safe to retry
+        // later. Success, append conflict and validation error all restore the
+        // same timeout; the production edge itself does not retry history.
+        try_record_operation_event(&mut store, 1, &record).unwrap();
+        let mut conflicting = record.clone();
+        conflicting.outcome = Some("different".to_owned());
+        assert!(matches!(
+            try_record_operation_event(&mut store, 1, &conflicting),
+            Err(StoreError::AppendConflict(_))
+        ));
+        let mut invalid = record;
+        invalid.schema_version += 1;
+        assert!(try_record_operation_event(&mut store, 2, &invalid).is_err());
+        assert_eq!(
+            store
+                .engine_mut()
+                .query("PRAGMA busy_timeout", &[])
+                .unwrap(),
+            expected_timeout
+        );
+        assert_eq!(
+            store
+                .query("SELECT COUNT(*) FROM decision_receipts", &[])
+                .unwrap(),
+            vec![vec![SqlValue::Int(1)]]
+        );
+    }
+
+    #[test]
+    fn operation_reader_rejects_wrong_identity_phase_version_and_extra_payload() {
+        let operation_id = "authority:1:3";
+        let valid = OperationEventRecord::new(operation_id, OperationPhase::Decided);
+        let encoded = encode_operation_event(&valid).unwrap();
+        for (phase, payload) in [
+            ("terminal", encoded.clone()),
+            ("decided", encoded.replace(operation_id, "authority:1:4")),
+            (
+                "decided",
+                encoded.replace("schema_version=1", "schema_version=2"),
+            ),
+            ("decided", format!("{encoded}argv=private-command\n")),
+            (
+                "decided",
+                encoded.replace("outcome=-", "worker_id=unexpected"),
+            ),
+            (
+                "decided",
+                encoded.replace("scheduler_wait_us=-", "scheduler_wait_us=-2"),
+            ),
+            (
+                "decided",
+                encoded.replace("compiler_skip_authorized=-", "compiler_skip_authorized=yes"),
+            ),
+        ] {
+            let (directory, connection) = database();
+            connection
+                .execute(
+                    "INSERT INTO decision_receipts VALUES (?1, ?2, 1, ?3, ?4)",
+                    params![OPERATION_RECEIPT_KIND, operation_id, phase, payload],
+                )
+                .unwrap();
+            assert!(
+                inspect_operation(&directory.path().join("meta.sqlite"), operation_id, 1).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn operation_reader_rejects_future_versions_even_beyond_the_event_window() {
+        let operation_id = "authority:1:3";
+        let record = OperationEventRecord::new(operation_id, OperationPhase::Admitted);
+        for kind in [
+            OPERATION_RECEIPT_KIND,
+            "rabs-operation-event-v0",
+            "rabs-operation-event-v2",
+        ] {
+            let (directory, connection) = database();
+            insert_operation_event(&connection, 1, &record);
+            connection
+                .execute(
+                    "INSERT INTO decision_receipts VALUES (?1, ?2, 2, 'admitted', ?3)",
+                    params![
+                        kind,
+                        operation_id,
+                        encode_operation_event(&record)
+                            .unwrap()
+                            .replace("schema_version=1", "schema_version=2")
+                    ],
+                )
+                .unwrap();
+            assert!(
+                inspect_operation(&directory.path().join("meta.sqlite"), operation_id, 1).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn operation_event_and_reference_bounds_preserve_totals_and_sequence_order() {
+        let (directory, connection) = database();
+        let operation_id = "authority:1:5";
+        for seq in (1..=OPERATION_EVENT_MAX_LIMIT as u64 + 1).rev() {
+            let mut record = OperationEventRecord::new(operation_id, OperationPhase::Decided);
+            record.action_key = Some(format!("{ACTION_DOMAIN}:{seq:064x}"));
+            record.manifest_key = Some(format!(
+                "{}:{seq:064x}",
+                crate::digest_set::ATP_OBJECT_CONTENT_DOMAIN
+            ));
+            insert_operation_event(&connection, seq, &record);
+        }
+        let path = directory.path().join("meta.sqlite");
+        let first = inspect_operation(&path, operation_id, 1).unwrap();
+        assert_eq!(first.total_events, OPERATION_EVENT_MAX_LIMIT as u64 + 1);
+        assert!(first.truncated);
+        assert_eq!(first.events.len(), 1);
+        assert_eq!(first.events[0].seq, 1);
+        assert_eq!(first.current_actions.total, 1);
+        assert_eq!(first.current_objects.total, 1);
+        let bounded = inspect_operation(&path, operation_id, OPERATION_EVENT_MAX_LIMIT).unwrap();
+        assert_eq!(bounded.total_events, first.total_events);
+        assert!(bounded.truncated);
+        assert_eq!(bounded.events.len(), OPERATION_EVENT_MAX_LIMIT);
+        assert_eq!(
+            bounded.events.last().unwrap().seq,
+            OPERATION_EVENT_MAX_LIMIT as u64
+        );
+        assert_eq!(
+            bounded.current_actions.total,
+            OPERATION_EVENT_MAX_LIMIT as u64
+        );
+        assert_eq!(bounded.current_actions.items.len(), INSPECTION_ROW_LIMIT);
+        assert!(bounded.current_actions.truncated);
+        assert_eq!(
+            bounded.current_objects.total,
+            OPERATION_EVENT_MAX_LIMIT as u64
+        );
+        assert_eq!(bounded.current_objects.items.len(), INSPECTION_ROW_LIMIT);
+        assert!(bounded.current_objects.truncated);
+        assert!(
+            bounded
+                .current_actions
+                .items
+                .iter()
+                .all(|action| !action.observed)
+        );
+        assert!(
+            bounded
+                .current_objects
+                .items
+                .iter()
+                .all(|object| object.logical_size.is_none())
+        );
+    }
+
+    #[test]
+    fn operation_object_locations_children_and_quarantine_are_current_bounded_facts() {
+        let (directory, connection) = database();
+        let object_key = format!(
+            "{}:{}",
+            crate::digest_set::ATP_OBJECT_CONTENT_DOMAIN,
+            "2a".repeat(32)
+        );
+        let mut record = OperationEventRecord::new("authority:1:6", OperationPhase::Terminal);
+        record.manifest_key = Some(object_key.clone());
+        record.outcome = Some("unknown".to_owned());
+        insert_operation_event(&connection, 1, &record);
+        connection
+            .execute(
+                "INSERT INTO objects VALUES (?1, 'sha256-v1', ?2, ?3, 123)",
+                params![
+                    object_key,
+                    crate::digest_set::ATP_OBJECT_CONTENT_DOMAIN,
+                    [42_u8; 32].as_slice()
+                ],
+            )
+            .unwrap();
+        for number in 0..=INSPECTION_ROW_LIMIT {
+            connection
+                .execute(
+                    "INSERT INTO object_locations (object_key, store_path, verified_seq, encoding, quarantined, durable) \
+                     VALUES (?1, ?2, 2, 'raw-v1', 0, 1)",
+                    params![object_key, format!("blobs/location-{number:03}")],
+                )
+                .unwrap();
+            for kind in ["output", "retention"] {
+                connection
+                    .execute(
+                        "INSERT INTO object_edges VALUES (?1, ?2, ?3)",
+                        params![
+                            object_key,
+                            format!(
+                                "{}:{number:064x}",
+                                crate::digest_set::ATP_OBJECT_CONTENT_DOMAIN
+                            ),
+                            kind
+                        ],
+                    )
+                    .unwrap();
+            }
+        }
+        connection
+            .execute(
+                "INSERT INTO quarantines VALUES ('logical-object', ?1, 'incident')",
+                [&object_key],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO quarantines VALUES ('location', 'blobs/location-000', 'bad-copy')",
+                [],
+            )
+            .unwrap();
+        let report = inspect_operation(
+            &directory.path().join("meta.sqlite"),
+            &record.operation_id,
+            1,
+        )
+        .unwrap();
+        assert_eq!(report.events[0].record, record);
+        let object = &report.current_objects.items[0];
+        assert_eq!(object.logical_size, Some(123));
+        assert!(object.quarantined);
+        assert_eq!(object.locations.total, INSPECTION_ROW_LIMIT as u64 + 1);
+        assert_eq!(object.locations.items.len(), INSPECTION_ROW_LIMIT);
+        assert!(object.locations.truncated);
+        assert!(object.locations.items[0].quarantined);
+        assert!(!object.locations.items[1].quarantined);
+        assert_eq!(object.children.total, INSPECTION_ROW_LIMIT as u64 + 1);
+        assert_eq!(object.children.items.len(), INSPECTION_ROW_LIMIT);
+        assert!(object.children.truncated);
+        assert!(report.events[0].record.materialization_succeeded.is_none());
+    }
+
+    #[test]
+    fn operation_history_and_linked_actions_share_one_wal_snapshot() {
+        let (directory, writer) = database();
+        writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+        let mut admitted = OperationEventRecord::new("authority:1:7", OperationPhase::Admitted);
+        admitted.action_key = Some(key());
+        insert_operation_event(&writer, 1, &admitted);
+        let path = directory.path().join("meta.sqlite");
+        let (mut reader, _guard) = inspection_connection(&path).unwrap();
+        let transaction = reader
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .unwrap();
+        let before =
+            inspect_operation_snapshot(&transaction, &admitted.operation_id, 32, SCHEMA_VERSION)
+                .unwrap();
+        assert_eq!(before.total_events, 1);
+        assert!(!before.current_actions.items[0].observed);
+
+        insert_entry(&writer);
+        let mut terminal = admitted.clone();
+        terminal.phase = OperationPhase::Terminal;
+        terminal.outcome = Some("executed".to_owned());
+        insert_operation_event(&writer, 2, &terminal);
+        let same =
+            inspect_operation_snapshot(&transaction, &admitted.operation_id, 32, SCHEMA_VERSION)
+                .unwrap();
+        assert_eq!(same, before);
+        transaction.commit().unwrap();
+        drop(reader);
+        drop(writer);
+
+        let snapshot_files = || {
+            let mut files = BTreeSet::new();
+            for entry in std::fs::read_dir(directory.path()).unwrap() {
+                let entry = entry.unwrap();
+                files.insert((entry.file_name(), std::fs::read(entry.path()).unwrap()));
+            }
+            files
+        };
+        let files_before = snapshot_files();
+        let after = inspect_operation(&path, &admitted.operation_id, 32).unwrap();
+        assert_eq!(after.total_events, 2);
+        assert!(after.current_actions.items[0].observed);
+        assert_eq!(after.events[1].record, terminal);
+        assert_eq!(snapshot_files(), files_before);
     }
 
     fn inspect(directory: &tempfile::TempDir) -> ActionInspection {
