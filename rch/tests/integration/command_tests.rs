@@ -3384,6 +3384,10 @@ impl FallbackDaemonServer {
                                 "reason": "success",
                                 "build_id": 42,
                             }),
+                            // rchd's admission reply always carries the committed
+                            // slot count; only a dry-run preview omits it. Without
+                            // it the client refuses a disk-budgeted command such
+                            // as `cargo check` before transfer (exit 103).
                             FallbackDaemonFixture::MockCompletedJob { .. } => json!({
                                 "worker": {
                                     "id": "mock-job-worker",
@@ -3391,6 +3395,7 @@ impl FallbackDaemonServer {
                                     "user": "fixture",
                                     "identity_file": "/unused/identity",
                                     "slots_available": 4,
+                                    "reserved_slots": 1,
                                     "speed_score": 90.0,
                                 },
                                 "reason": "success",
@@ -3956,12 +3961,7 @@ fn exec_transfer_skip_preserves_cancellation_and_unconfirmed_completion() {
     }
 }
 
-/// rchd records a selection's `classification_us` as the compilation
-/// decision latency (bd-bjk4l). `rch exec` sends the time it spent
-/// classifying the command; a `--job` is admitted without classification and
-/// sends none, rather than a 0 that rchd would count as an instant decision.
-/// Only the selection request matters here, so the fixture daemon leaves each
-/// selection unconfirmed and the run stops there.
+/// A fast failing compilation must reach the spool before process exit.
 #[cfg(target_os = "linux")]
 #[test]
 fn exec_records_boundaries_before_exiting_on_remote_failure() {
@@ -3985,6 +3985,8 @@ fn exec_records_boundaries_before_exiting_on_remote_failure() {
     );
     let after = now();
     assert_eq!(run.status.code(), Some(101), "{}", run.stderr);
+    assert_eq!(run.envelope()["outcome"], "completed", "{}", run.stderr);
+    assert!(!run.local_cargo_ran && !run.ssh_ran, "{}", run.stderr);
     assert_eq!(run.corpus.lines().count(), 1, "{}", run.stderr);
     assert!(!run.corpus.contains("fixture-private-"));
     let record: serde_json::Value = serde_json::from_str(&run.corpus).unwrap();
@@ -4013,6 +4015,12 @@ fn exec_records_boundaries_before_exiting_on_remote_failure() {
     assert_eq!(timing["elapsed_ns"], elapsed);
 }
 
+/// rchd records a selection's `classification_us` as the compilation
+/// decision latency (bd-bjk4l). `rch exec` sends the time it spent
+/// classifying the command. An unclassified `--job` omits the measurement
+/// so rchd cannot count it as an instant decision.
+/// Only the selection request matters here, so the fixture daemon leaves each
+/// selection unconfirmed and the run stops there.
 #[cfg(unix)]
 #[test]
 fn exec_reports_its_classification_time_and_none_for_jobs() {
