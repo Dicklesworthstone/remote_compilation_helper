@@ -860,6 +860,34 @@ fn bd_qyobv_cached_ladder_materialization_failure_queue_intervals_and_controls()
             .any(|e| e["wait_us"].as_u64().unwrap_or(0) > 0),
         "expected non-zero monotonic scheduler wait_us across concurrent requests: {wait_events:?}"
     );
+    assert_eq!(tel_conc["events_truncated"], false);
+    assert_eq!(tel_conc["window_summary"]["served"], conc_served);
+    // A preparing response can contribute a wait without a terminal event.
+    // Each observed terminal wait, however, must consume its own earlier
+    // decision admission. Equal durations at microsecond precision are valid.
+    let mut available = std::collections::BTreeMap::<u64, usize>::new();
+    let mut decisions = wait_events
+        .iter()
+        .filter(|event| event["lane"] == "live-decision")
+        .peekable();
+    for action in tel_conc["action_events"].as_array().unwrap() {
+        let seq = action["seq"].as_u64().unwrap();
+        while let Some(event) = decisions.next_if(|e| e["seq"].as_u64().unwrap() < seq) {
+            *available
+                .entry(event["wait_us"].as_u64().unwrap())
+                .or_default() += 1;
+        }
+        if action["scheduler_wait_us"].is_null() {
+            assert_eq!(action["disposition"], "refused");
+            continue;
+        }
+        let wait = action["scheduler_wait_us"].as_u64().unwrap();
+        let count = available
+            .get_mut(&wait)
+            .expect("missing decision admission");
+        assert!(*count > 0, "decision wait was attributed twice: {action}");
+        *count -= 1;
+    }
 
     // 6. Real `rabs-replay` paired runs against live `rabsd`:
     //    (a) No-socket A/A control -> queue_delay & nested_action_disposition NotInstrumented, self_comparison_not_win=true!
