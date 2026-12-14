@@ -32,8 +32,11 @@ use super::*;
 pub(super) struct RemoteExecutionResult {
     /// This attempt's launcher reported deadline enforcement and exited 137.
     pub(super) deadline_triggered: bool,
-    /// Exit code of the remote command.
+    /// Effective status sent on release and returned to the caller.
     pub(super) exit_code: i32,
+    /// Present only when output delivery overrode the command's status.
+    /// The command itself can exit 102, even when delivery also fails.
+    pub(super) collection_failure: Option<CollectionFailure>,
     /// Standard error output (used for toolchain detection).
     pub(super) stderr: String,
     /// Remote command duration in milliseconds.
@@ -56,6 +59,20 @@ pub(super) struct RemoteExecutionResult {
     pub(super) cargo_stdout: Option<Vec<u8>>,
     /// Completed source preparation. No command ran when this is present.
     pub(super) source_sync: Option<SourceSyncReport>,
+}
+
+#[derive(Debug)]
+pub(super) struct CollectionFailure {
+    pub(super) code: ErrorCode,
+    pub(super) payload_exit_code: i32,
+}
+
+impl RemoteExecutionResult {
+    pub(super) fn payload_exit_code(&self) -> i32 {
+        self.collection_failure
+            .as_ref()
+            .map_or(self.exit_code, |failure| failure.payload_exit_code)
+    }
 }
 
 /// One admitted source root uploaded by a source-only invocation.
@@ -251,6 +268,25 @@ pub(super) fn machine_output() -> bool {
 /// Never prints otherwise; delivery failures use stderr and a nonzero exit.
 pub(super) fn emit_exec_envelope(env: &ExecResultEnvelope<'_>) {
     emit_serialized_envelope(env, env.remote_exit_code);
+}
+
+/// Preserve remote_exit_code as the status recorded in the job journal.
+/// Only failed collection needs a second field for the command's own exit.
+pub(super) fn emit_collection_error(env: &ExecResultEnvelope<'_>, payload_exit_code: i32) {
+    #[derive(serde::Serialize)]
+    struct CollectionErrorEnvelope<'a> {
+        #[serde(flatten)]
+        execution: &'a ExecResultEnvelope<'a>,
+        payload_exit_code: i32,
+    }
+
+    emit_serialized_envelope(
+        &CollectionErrorEnvelope {
+            execution: env,
+            payload_exit_code,
+        },
+        env.remote_exit_code,
+    );
 }
 
 pub(super) fn emit_source_sync_envelope(

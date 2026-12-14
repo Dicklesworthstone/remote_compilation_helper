@@ -45,7 +45,7 @@ use super::formatting::{cache_hit, detect_target_label, emit_job_banner, render_
 use super::progress_reporting::{
     BuildHeartbeatLoop, BuildHeartbeatSnapshot, mark_heartbeat_progress,
 };
-use super::remote_result::{RemoteExecutionResult, transfer_counts};
+use super::remote_result::{CollectionFailure, RemoteExecutionResult, transfer_counts};
 use super::repo_updater::maybe_sync_repo_set_with_repo_updater;
 use super::source_fidelity::{
     PreparedSourceContentRoot, attach_coalesced_source_roots, attach_prepared_attestation,
@@ -3412,6 +3412,7 @@ async fn execute_remote_compilation_inner(
         return Ok(RemoteExecutionResult {
             deadline_triggered: false,
             exit_code: 0,
+            collection_failure: None,
             stderr: String::new(),
             duration_ms: 0,
             timing: CommandTimingBreakdown {
@@ -5019,44 +5020,6 @@ async fn execute_remote_compilation_inner(
         }
     }
 
-    let (crates_compiled, output_snapshot) = {
-        let state = ui_state.borrow();
-        (state.crates_compiled, state.output.clone())
-    };
-
-    if feedback_visible {
-        render_compile_summary(
-            &console,
-            output_ctx,
-            worker,
-            build_id,
-            &sync_result,
-            result.duration_ms,
-            artifacts_result.as_ref(),
-            artifacts_failed,
-            cache_hit(&sync_result),
-            result.success(),
-        );
-    }
-
-    if result.success() {
-        let artifacts_summary = artifacts_result.as_ref().map(|artifact| ArtifactSummary {
-            files: u64::from(artifact.files_transferred),
-            bytes: artifact.bytes_transferred,
-        });
-        let target_label = detect_target_label(command, &output_snapshot);
-
-        let summary = CelebrationSummary::new(project_id.clone(), result.duration_ms)
-            .worker(worker_config.id.as_str())
-            .crates_compiled(crates_compiled)
-            .artifacts(artifacts_summary)
-            .cache_hit(Some(cache_hit(&sync_result)))
-            .target(target_label)
-            .quiet(reporter.visibility == OutputVisibility::None);
-
-        CompletionCelebration::new(summary).record_and_render(output_ctx);
-    }
-
     // Construct per-phase timing breakdown
     let timing = CommandTimingBreakdown {
         sync_up: Some(Duration::from_millis(sync_result.duration_ms)),
@@ -5066,15 +5029,6 @@ async fn execute_remote_compilation_inner(
             .map(|ar| Duration::from_millis(ar.duration_ms)),
         ..Default::default()
     };
-
-    if let Some(loop_ref) = heartbeat_loop.take() {
-        let detail = if result.success() {
-            Some("build_complete".to_string())
-        } else {
-            Some(format!("build_exit_{}", result.exit_code))
-        };
-        loop_ref.finish(BuildHeartbeatPhase::Finalize, detail).await;
-    }
 
     // GitHub #65: a worker is chosen for capacity, not platform, so an
     // UNPINNED build dispatched to a foreign-OS worker returns executables the
@@ -5121,7 +5075,7 @@ async fn execute_remote_compilation_inner(
     // build-failure-class exit code. The retrieval layer already turns exit-0
     // partial transfers into `TransferError::SyncFailed` (transfer.rs); this
     // propagates that as a non-zero hook exit instead of swallowing it.
-    let exit_code = if !result_dir_failures.is_empty() {
+    let collection_error = if !result_dir_failures.is_empty() {
         // Declared job result directories (bd-p0yoo) could not be retrieved.
         // This outranks the job's own exit status: a run whose declared
         // outputs are absent or partial is untrustworthy no matter what the
@@ -5145,20 +5099,20 @@ async fn execute_remote_compilation_inner(
          returning exit {} so the caller knows declared outputs are missing",
             worker_config.id, result.exit_code, EXIT_ARTIFACT_TRANSFER_FAILED
         );
-        EXIT_ARTIFACT_TRANSFER_FAILED
+        Some(code)
     } else if go_evidence_terminal {
-        EXIT_ARTIFACT_TRANSFER_FAILED
+        Some(ErrorCode::BuildArtifactMissing)
     } else if go_coverage_present && artifacts_failed {
         eprintln!(
             "[RCH] Go tests on {} exited {} but their fresh coverage report could not be \
              published; use jobs recover for this attempt (exit {EXIT_ARTIFACT_TRANSFER_FAILED}).",
             worker_config.id, result.exit_code,
         );
-        EXIT_ARTIFACT_TRANSFER_FAILED
+        Some(ErrorCode::BuildArtifactMissing)
     } else if result.success() && platform_rejected {
         // The preflight already reported E327 and left local outputs untouched.
         // Do not replace it with a connectivity diagnosis.
-        EXIT_ARTIFACT_TRANSFER_FAILED
+        Some(ErrorCode::BuildArtifactForeignTarget)
     } else if result.success()
         && artifacts_failed
         && kind_produces_transferable_artifacts(artifact_kind)
@@ -5169,8 +5123,8 @@ async fn execute_remote_compilation_inner(
         eprintln!(
             "[RCH] {} remote compile on {} SUCCEEDED but build artifacts could not be \
              retrieved — the local build is INCOMPLETE (expected binaries/libraries are \
-             missing). Treating as a build failure (exit {EXIT_ARTIFACT_TRANSFER_FAILED}); \
-             re-run to rebuild, or check connectivity to the worker.",
+             missing). Check local disk space and worker connectivity \
+             (exit {EXIT_ARTIFACT_TRANSFER_FAILED}).",
             code.code_string(),
             worker_config.id,
         );
@@ -5181,7 +5135,7 @@ async fn execute_remote_compilation_inner(
             code.code_string(),
             EXIT_ARTIFACT_TRANSFER_FAILED
         );
-        EXIT_ARTIFACT_TRANSFER_FAILED
+        Some(code)
     } else if result.success()
         && !artifacts_failed
         && (verified_zero_outputs_after_cargo_receipt(
@@ -5236,7 +5190,7 @@ async fn execute_remote_compilation_inner(
             code.code_string(),
             EXIT_ARTIFACT_TRANSFER_FAILED
         );
-        EXIT_ARTIFACT_TRANSFER_FAILED
+        Some(code)
     } else if !foreign_artifacts.is_empty() {
         // GitHub #65 loud failure: the sync-back succeeded, but at least one
         // retrieved executable is a container this host cannot run. Surfacing
@@ -5274,16 +5228,41 @@ async fn execute_remote_compilation_inner(
             code.code_string(),
             EXIT_ARTIFACT_TRANSFER_FAILED
         );
+        Some(code)
+    } else {
+        None
+    };
+    let exit_code = if collection_error.is_some() {
         EXIT_ARTIFACT_TRANSFER_FAILED
     } else {
         result.exit_code
     };
+    let succeeded = result.success() && collection_error.is_none();
+    if let Some(loop_ref) = heartbeat_loop.take() {
+        let detail = if succeeded {
+            "build_complete".to_string()
+        } else {
+            format!("build_exit_{exit_code}")
+        };
+        loop_ref
+            .finish(BuildHeartbeatPhase::Finalize, Some(detail))
+            .await;
+    }
     let retrieval_complete = retrieval_reached_terminal_decision(
         artifacts_failed,
         cargo_evidence_terminal || go_evidence_terminal,
         platform_rejected,
         result_dir_failures.is_empty(),
     );
+    if collection_error.is_some()
+        && !retrieval_complete
+        && recovery_session.is_some()
+        && let Some(wrapper) = local_wrapper_id
+    {
+        eprintln!(
+            "[RCH] Delivery is pending. Run `rch jobs recover {wrapper}` to resume this attempt without replaying the command."
+        );
+    }
     if retrieval_complete && let Some(session) = recovery_session.as_mut() {
         session.returned(exit_code)?;
     }
@@ -5291,7 +5270,7 @@ async fn execute_remote_compilation_inner(
         let session = recovery_session
             .as_mut()
             .context("caller Cargo JSON has no recovery session")?;
-        if exit_code == 0 {
+        if succeeded {
             Some(session.caller_cargo_json().await?)
         } else if !result.success() {
             Some(session.failed_cargo_stdout()?)
@@ -5382,6 +5361,40 @@ async fn execute_remote_compilation_inner(
         .into());
     }
 
+    // Machine mode also records successful builds for timing comparisons.
+    // Wait for required outputs and retirement before recording success.
+    if feedback_visible {
+        render_compile_summary(
+            &console,
+            output_ctx,
+            worker,
+            build_id,
+            &sync_result,
+            result.duration_ms,
+            artifacts_result.as_ref(),
+            artifacts_failed || collection_error.is_some(),
+            cache_hit(&sync_result),
+            succeeded,
+        );
+    }
+    if succeeded {
+        let artifacts_summary = artifacts_result.as_ref().map(|artifact| ArtifactSummary {
+            files: u64::from(artifact.files_transferred),
+            bytes: artifact.bytes_transferred,
+        });
+        let summary = {
+            let state = ui_state.borrow();
+            CelebrationSummary::new(project_id.clone(), result.duration_ms)
+                .worker(worker_config.id.as_str())
+                .crates_compiled(state.crates_compiled)
+                .artifacts(artifacts_summary)
+                .cache_hit(Some(cache_hit(&sync_result)))
+                .target(detect_target_label(command, &state.output))
+                .quiet(reporter.visibility == OutputVisibility::None)
+        };
+        CompletionCelebration::new(summary).record_and_render(output_ctx);
+    }
+
     let mut disk_roots: Vec<String> = sync_plan
         .iter()
         .map(|entry| entry.remote_root.clone())
@@ -5393,6 +5406,10 @@ async fn execute_remote_compilation_inner(
     Ok(RemoteExecutionResult {
         deadline_triggered: exit_code == 137 && deadline_triggered.get(),
         exit_code,
+        collection_failure: collection_error.map(|code| CollectionFailure {
+            code,
+            payload_exit_code: result.exit_code,
+        }),
         stderr: stderr_capture,
         duration_ms: result.duration_ms,
         timing,

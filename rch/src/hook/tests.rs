@@ -8527,6 +8527,7 @@ fn runtime_recovery_reporting_only_uses_observed_direct_or_cargo_wrapped_sigill(
         let result = remote_result::RemoteExecutionResult {
             deadline_triggered,
             exit_code,
+            collection_failure: None,
             stderr: stderr.to_owned(),
             duration_ms: 1,
             timing: CommandTimingBreakdown::default(),
@@ -9785,6 +9786,7 @@ fn source_upload_disk_release_never_infers_worker_pressure_from_untyped_transfer
         let result = Ok(remote_result::RemoteExecutionResult {
             deadline_triggered: false,
             exit_code,
+            collection_failure: None,
             stderr: "No space left on device".into(),
             duration_ms: 10,
             timing: Default::default(),
@@ -9831,6 +9833,7 @@ async fn completed_remote_run_release_carries_its_transfer_counts() {
     let completed = Ok(remote_result::RemoteExecutionResult {
         deadline_triggered: false,
         exit_code: 0,
+        collection_failure: None,
         stderr: String::new(),
         duration_ms: 10,
         timing: Default::default(),
@@ -9925,6 +9928,7 @@ fn live_checkout_refusal_reaches_the_release_only_from_the_source_sync() {
     let build = Ok(remote_result::RemoteExecutionResult {
         deadline_triggered: false,
         exit_code: 101,
+        collection_failure: None,
         stderr: refusal.into(),
         duration_ms: 10,
         timing: Default::default(),
@@ -15521,8 +15525,12 @@ async fn test_artifact_sync_failure_fails_an_artifact_producing_build() {
         build.exit_code, EXIT_ARTIFACT_TRANSFER_FAILED,
         "artifact-transfer failure must surface the build-failure-class exit code"
     );
+    let failure = build.collection_failure.expect("failed build delivery");
+    assert_eq!(failure.payload_exit_code, 0);
+    assert_eq!(failure.code, ErrorCode::BuildArtifactMissing);
 
     let test_run = test_run.expect("remote execution should return Ok in mock mode");
+    assert!(test_run.collection_failure.is_none());
     assert_eq!(
         test_run.exit_code, 0,
         "cargo test streams its output; a missing artifact must not fail it"

@@ -601,13 +601,15 @@ fn strict_remote_delivery() -> anyhow::Result<()> {
             "{nonce}: {:?} {stdout} {stderr}",
             output.status
         );
+        // In --json mode the remote process streams to stderr. Any extra
+        // output on stdout would break a consumer reading a single receipt.
         let marker = format!("rch-probe {nonce}");
         ensure!(
-            stdout.lines().filter(|line| *line == marker).count() == 1,
+            stderr.lines().filter(|line| *line == marker).count() == 1,
             "expected one start for {nonce}: {stdout} {stderr}"
         );
-        let receipt: Value =
-            serde_json::from_str(stdout.lines().last().context("missing receipt")?)?;
+        let receipt: Value = serde_json::from_str(stdout)
+            .with_context(|| format!("invalid receipt for {nonce}: {stdout}"))?;
         let admission = &receipt["admission"];
         ensure!(
             receipt["location"] == "remote"

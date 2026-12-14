@@ -3237,6 +3237,8 @@ struct FallbackGateRun {
     lease_at_local_start: Option<rch_common::job_identity::DurableJobLease>,
     #[cfg(target_os = "linux")]
     corpus: String,
+    #[cfg(target_os = "linux")]
+    successful_builds: usize,
     daemon_requests: Vec<String>,
     release_timing: Option<serde_json::Value>,
     ssh_ran: bool,
@@ -3256,6 +3258,7 @@ enum FallbackDaemonFixture {
     MockCompletedJob {
         exit_code: i32,
         stderr: &'static str,
+        fail_collection: bool,
     },
 }
 
@@ -3416,6 +3419,10 @@ impl FallbackDaemonServer {
                             reader.read_line(&mut timing).unwrap();
                             release_timing = Some(serde_json::from_str(&timing).unwrap());
                         }
+                        json!({"status": "ok"})
+                    } else if matches!(fixture, FallbackDaemonFixture::MockCompletedJob { .. })
+                        && route.starts_with("POST /record-build?")
+                    {
                         json!({"status": "ok"})
                     } else if matches!(fixture, FallbackDaemonFixture::MockCompletedJob { .. })
                         && route == "POST /build-heartbeat"
@@ -3765,7 +3772,12 @@ fn run_isolated_exec_with_socket(
     if require_remote {
         command.env("RCH_REQUIRE_REMOTE", "1");
     }
-    if let FallbackDaemonFixture::MockCompletedJob { exit_code, stderr } = daemon_fixture {
+    if let FallbackDaemonFixture::MockCompletedJob {
+        exit_code,
+        stderr,
+        fail_collection,
+    } = daemon_fixture
+    {
         command
             .env("RCH_BENCH_SESSION", "fixture-private-session")
             .env("RCH_BENCH_AGENT", "fixture-private-agent")
@@ -3774,6 +3786,9 @@ fn run_isolated_exec_with_socket(
             .env("RCH_MOCK_SSH_STDERR", stderr)
             .env("RCH_MOCK_RSYNC_FILES", "3")
             .env("RCH_MOCK_RSYNC_BYTES", "128");
+        if fail_collection {
+            command.env("RCH_MOCK_RSYNC_FAIL_ARTIFACTS", "1");
+        }
     }
     let output = command.output().expect("run rch exec");
     let (daemon_requests, release_timing) =
@@ -3821,6 +3836,17 @@ fn run_isolated_exec_with_socket(
         #[cfg(target_os = "linux")]
         corpus: std::fs::read_to_string(home.join(".cache/rch/rabs-corpus/invocations.ndjsonl"))
             .unwrap_or_default(),
+        #[cfg(target_os = "linux")]
+        successful_builds: {
+            let path = home.join(".cache/rch/history.json");
+            if path.try_exists().unwrap() {
+                serde_json::from_slice::<Vec<serde_json::Value>>(&std::fs::read(path).unwrap())
+                    .expect("valid success history")
+                    .len()
+            } else {
+                0
+            }
+        },
         daemon_requests,
         release_timing,
         ssh_ran: ssh_sentinel.exists(),
@@ -4054,6 +4080,7 @@ fn exec_records_boundaries_before_exiting_on_remote_failure() {
         FallbackDaemonFixture::MockCompletedJob {
             exit_code: 101,
             stderr: "compile failed",
+            fail_collection: false,
         },
     );
     let after = now();
@@ -4759,6 +4786,76 @@ fn exec_require_remote_flag_outranks_force_local_config() {
 
 #[cfg(unix)]
 #[test]
+fn failed_collection_keeps_the_payload_exit_and_never_replays_the_command() {
+    let job = ["--job", "--result-dir=reports", "--", "gate-fixture"];
+    let cargo = ["--", "cargo", "build"];
+    for (args, classified, exit_code) in [
+        (cargo.as_slice(), true, 0),
+        (job.as_slice(), false, 0),
+        (job.as_slice(), false, 17),
+        (job.as_slice(), false, 102),
+    ] {
+        let run = run_isolated_exec_with_socket(
+            "",
+            false,
+            classified,
+            true,
+            args,
+            FallbackDaemonFixture::MockCompletedJob {
+                exit_code,
+                // A toolchain-like diagnostic must not turn a delivery
+                // failure after successful execution into a second build.
+                stderr: "error: toolchain example is not installed",
+                fail_collection: true,
+            },
+        );
+        let output = run.envelope();
+        assert_eq!(run.status.code(), Some(102), "{}", run.stderr);
+        assert_eq!(output["outcome"], "collection_error", "{output}");
+        assert_eq!(output["location"], "remote");
+        assert_eq!(output["error_code"], "RCH-E309");
+        assert_eq!(output["remote_exit_code"], 102);
+        assert_eq!(output["payload_exit_code"], exit_code);
+        #[cfg(target_os = "linux")]
+        assert_eq!(run.successful_builds, 0, "{output}");
+        assert!(
+            !run.daemon_requests
+                .iter()
+                .any(|request| request.starts_with("POST /record-build?"))
+        );
+        assert_eq!(run.job_leases.len(), 1);
+        assert_eq!(run.job_leases[0].exit_code, Some(102));
+        assert_eq!(
+            output["admission"]["terminal_acknowledged"],
+            run.job_leases[0].terminal_acknowledged
+        );
+        run.assert_remote_measurements(classified);
+        for route in ["GET /select-worker?", "POST /release-worker?"] {
+            assert_eq!(
+                run.daemon_requests
+                    .iter()
+                    .filter(|request| request.starts_with(route))
+                    .count(),
+                1,
+                "{:?}",
+                run.daemon_requests
+            );
+        }
+        if classified {
+            assert!(
+                !run.daemon_requests
+                    .iter()
+                    .any(|request| request.contains("worker_fault=1"))
+            );
+        } else {
+            assert_eq!(output["result_dirs"][0]["status"], "collection_failed");
+            assert!(!run.local_cargo_ran && !run.ssh_ran);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn completed_jobs_preserve_signal_exits_and_result_collection_without_replay() {
     init_test_logging();
     // Drive the real CLI, run_exec, pipeline and durable lease through an
@@ -4770,6 +4867,8 @@ fn completed_jobs_preserve_signal_exits_and_result_collection_without_replay() {
         "(signal: 4, SIGILL: illegal instruction)"
     );
     for (exit_code, stderr) in [
+        (0, "fixture delivery succeeded"),
+        (102, "fixture payload returned 102"),
         (132, "fixture job exit 132"),
         (137, "fixture job exit 137"),
         (143, "fixture job exit 143"),
@@ -4787,7 +4886,11 @@ fn completed_jobs_preserve_signal_exits_and_result_collection_without_replay() {
                 "gate-fixture",
                 "--mutation",
             ],
-            FallbackDaemonFixture::MockCompletedJob { exit_code, stderr },
+            FallbackDaemonFixture::MockCompletedJob {
+                exit_code,
+                stderr,
+                fail_collection: false,
+            },
         );
         let context = format!("job exit {exit_code}: stderr={}", run.stderr);
         assert_eq!(run.status.code(), Some(exit_code), "{context}");
@@ -4796,6 +4899,21 @@ fn completed_jobs_preserve_signal_exits_and_result_collection_without_replay() {
         assert_eq!(envelope["outcome"], "completed", "{context}");
         assert_eq!(envelope["location"], "remote", "{context}");
         assert_eq!(envelope["remote_exit_code"], exit_code, "{context}");
+        assert!(envelope.get("payload_exit_code").is_none(), "{context}");
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            run.successful_builds,
+            usize::from(exit_code == 0),
+            "{context}"
+        );
+        assert_eq!(
+            run.daemon_requests
+                .iter()
+                .filter(|request| request.starts_with("POST /record-build?"))
+                .count(),
+            usize::from(exit_code == 0),
+            "{context}"
+        );
         assert_eq!(envelope["worker_id"], "mock-job-worker", "{context}");
         assert_eq!(
             envelope["result_dirs"].as_array().unwrap().len(),

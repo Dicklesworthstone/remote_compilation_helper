@@ -1109,7 +1109,9 @@ When a ten-second check spends two seconds running Cargo, the other eight
 seconds can have very different causes. A worker may have been hard to
 reserve, a retry may have repeated the upload, or the caller may still have
 been collecting outputs. Start with the last line of `rch --json exec`.
-The command's own stdout comes first. This Bash example keeps the pipeline
+For a remote job, RCH streams the program's output to stderr and writes
+the receipt to stdout. A locally executed command can write to stdout
+before the receipt. This Bash example keeps the pipeline
 sensitive to a failing command and displays the receipt even for a failed
 compilation.
 
@@ -1118,7 +1120,7 @@ set -o pipefail
 rch --json exec --require-remote -- cargo check --locked |
   tail -n 1 |
   jq -e 'select(.outcome and .location) |
-    {outcome, location, worker_id, remote_exit_code,
+    {outcome, location, worker_id, remote_exit_code, payload_exit_code, error_code,
      acknowledged: .admission.terminal_acknowledged,
      duration_ms, remote_attempts, classification_us,
      admission_ms, pipeline_ms, timing, transfer}'
@@ -1187,6 +1189,15 @@ to each original wrapper to confirm the same build and terminal status.
 Exit 120 here comes from the program itself. A prelaunch refusal with the
 same number would have no matching output. This exercise checks delivery
 and status handling. Only the first command is intended to succeed.
+
+The test treats stdout as one complete JSON document. A start marker on
+that stream would break a script piping the receipt into `jq`. It counts
+the exact marker on stderr, where the program's output appears alongside
+diagnostics. Counting just the identifier would also count a log line that
+quotes the command. The byte comparison catches a different problem. A
+worker can start the right command and still return an old report or split
+`two words` into two arguments. Reattaching by wrapper ID checks that the
+daemon and the caller agree about which attempt finished.
 
 ### Measuring concurrent builds with rabs-replay
 
@@ -1400,6 +1411,50 @@ signal-based rerun heuristics apply. A declared `--result-dir` that is missing o
 partially transferable fails loudly (`RCH-E309`, exit 102) regardless of the
 job's own exit status. Paths must be repository-relative; conflicts with
 `--clean-overlay` / `--source-content-receipt` are refused.
+
+#### Did the command fail, or did its output fail to arrive?
+
+Consider a test runner that writes a report and exits 17. When the report
+arrives, `rch --json exec` reports `completed` and returns 17. If the
+connection drops during report collection, the same test failure can
+produce the following fields in the receipt.
+
+```json
+{
+  "outcome": "collection_error",
+  "location": "remote",
+  "remote_exit_code": 102,
+  "payload_exit_code": 17,
+  "error_code": "RCH-E309"
+}
+```
+
+`remote_exit_code` tracks the status RCH records for the attempt and
+returns to the shell. `payload_exit_code` preserves what the worker
+program returned when delivery failed. Check `outcome` first. A program
+can itself exit 102 and deliver every file successfully. That case has
+`outcome` set to `completed` and no separate `payload_exit_code`.
+
+Inspect `result_dirs` to find the affected path. If RCH reports pending
+delivery, use `rch jobs recover <local_wrapper_id>` with the ID from
+`admission`. Recovery resumes the original attempt. Launching the same
+job again can repeat side effects, overwrite a useful report, or exercise
+different source files. A zero payload exit alone gives no assurance that
+an existing local binary came from this build.
+
+The same distinction matters for timing comparisons. RCH records a
+successful build in the local timing history after checking the required
+outputs. A fast compile with a failed transfer still has an execution time
+in the receipt, but it cannot set a project record or earn a success entry
+for worker selection.
+
+| Remote collection error | What to check |
+|---|---|
+| `RCH-E309` | Check that the job produced each declared path, then check local space and the connection to the worker. |
+| `RCH-E326` | A transfer matched no expected build outputs. Check the selected profile, target and artifact patterns before using an older binary. |
+| `RCH-E327` | The target platform is incompatible with the caller. Check the worker and target triple before running the output. |
+
+#### Choosing where job results land
 
 `--result-dest ROOT` publishes each declared directory beneath an existing,
 absolute, caller-owned output root: `--result-dir reports` becomes

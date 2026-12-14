@@ -623,8 +623,14 @@ fn remote_release_faults<'a>(
     match result {
         Ok(result) => daemon_ipc::ReleaseFaults {
             prelaunch_refused: false,
-            worker_fault: remote_failure_is_worker_fault(&result.stderr, result.exit_code),
-            worker_disk_full: remote_failure_is_disk_full(&result.stderr, result.exit_code),
+            worker_fault: remote_failure_is_worker_fault(
+                &result.stderr,
+                result.payload_exit_code(),
+            ),
+            worker_disk_full: remote_failure_is_disk_full(
+                &result.stderr,
+                result.payload_exit_code(),
+            ),
             worker_disk_roots: &result.disk_roots,
             live_checkout_refused: false,
             source_busy: false,
@@ -6559,6 +6565,34 @@ pub async fn run_exec(
                         )?,
                     });
                     std::process::exit(0);
+                } else if let Some(failure) = &result.collection_failure {
+                    // The command already ran. A diagnostic in its stderr must
+                    // never trigger a second execution after a delivery error.
+                    if release_acknowledged && let Err(error) = durable_lease.acknowledge_terminal()
+                    {
+                        warn!("Output delivery remains unacknowledged: {error}");
+                    }
+                    remote_result::emit_collection_error(
+                        &ExecResultEnvelope {
+                            api_version: "1.0",
+                            command: &remote_command,
+                            outcome: "collection_error",
+                            location: "remote",
+                            fallback_reason: None,
+                            worker_id: Some(worker.id.as_str()),
+                            remote_exit_code: Some(result.exit_code),
+                            measurements: measurements.finish(exec_start.elapsed()),
+                            result_dirs: exec_dir_stats.as_deref(),
+                            error_code: Some(&failure.code.code_string()),
+                            admission: durable_lease.machine_admission_reference(
+                                &wrapper_id,
+                                remote_build_id,
+                                &worker.id,
+                            )?,
+                        },
+                        failure.payload_exit_code,
+                    );
+                    std::process::exit(result.exit_code);
                 // A completed job's exit status is terminal truth. Build-specific
                 // toolchain, dependency and signal heuristics must neither rerun
                 // an arbitrary workload nor quarantine its worker from that
@@ -7972,6 +8006,13 @@ async fn handle_selection_response(
 
                 // Replace original command with a no-op - agent thinks command ran locally
                 HookOutput::allow_with_modified_command("true")
+            } else if let Some(failure) = &result.collection_failure {
+                HookOutput::deny(format!(
+                    "{} Remote command exited {} but output collection failed (exit {}). Do not replay the command locally.",
+                    failure.code.code_string(),
+                    failure.payload_exit_code,
+                    result.exit_code
+                ))
             } else if result.deadline_triggered {
                 reporter.summary(&format!(
                     "[RCH] remote {} exceeded its configured deadline (exit {}); not retrying",

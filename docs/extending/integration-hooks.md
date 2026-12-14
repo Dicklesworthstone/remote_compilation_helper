@@ -77,7 +77,8 @@ reload: no daemon, or a reload it rejected such as an unparseable
 `workers.toml`.
 
 With `--json`, `rch exec` ends its stdout with one JSON line saying where the
-command ran. The command's own output comes first.
+command ran. Remote job output streams to stderr. Local commands can write
+to stdout before the receipt, as in this example.
 
 ```bash
 $ rch --json exec -- echo hi
@@ -92,6 +93,7 @@ hi
 | `worker_id` | Worker that ran it (remote only) |
 | `fallback_reason` | Why it ran locally |
 | `remote_exit_code`, `duration_ms` | Exit status and wall time |
+| `payload_exit_code` | Original command status when remote output collection failed, including zero. The effective status remains 102 in `remote_exit_code`. |
 | `timing`, `result_dirs`, `error_code`, `admission` | Present when they apply |
 | `classification_us` | Recognized compilation decision in microseconds, rounded up. Omitted for explicit jobs. |
 | `remote_attempts` | Number of remote pipeline entries, including attempts that stop before execution |
@@ -104,9 +106,16 @@ missing counters distinct from zero and check `admission.terminal_acknowledged`
 before relying on release. See [the timing example](../../README.md#where-a-remote-build-spends-its-time)
 for the clock boundaries.
 
-The exit status of `rch exec` is the command's own. Codes that RCH itself
+When delivery succeeds, `rch exec` returns the command's own status. Codes that RCH itself
 uses (for example 102 when artifacts or result directories did not come back)
 are listed by `rch capabilities --json | jq .data.exit_codes`.
+
+Handle `collection_error` according to `location`. A local validation error
+(`RCH-E001`, exit 2) has no payload status. A remote collection error means
+the program ran. Preserve the receipt and the original wrapper ID before
+attempting [output recovery](../../README.md#did-the-command-fail-or-did-its-output-fail-to-arrive).
+Do not infer a delivery failure from exit 102 alone. A program can return
+that number with `outcome` set to `completed`.
 
 ### Job mode and job rules
 
