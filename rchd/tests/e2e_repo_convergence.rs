@@ -36,12 +36,51 @@ fn resolve_target_debug_dir() -> PathBuf {
     if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
         PathBuf::from(target_dir).join("debug")
     } else {
-        let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("."));
-        let project_root = manifest_dir.parent().unwrap_or(&manifest_dir);
-        project_root.join("target/debug")
+        workspace_root().join("target/debug")
     }
+}
+
+fn workspace_root() -> PathBuf {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    manifest_dir
+        .parent()
+        .map_or(manifest_dir.clone(), Path::to_path_buf)
+}
+
+/// Resolve the `rch` CLI binary matching this build, compiling it into an
+/// isolated sibling target dir once if `e2e_repo_convergence` was invoked
+/// standalone without a prior `cargo build -p rch --bin rch` (mirroring
+/// `daemon_lifecycle.rs::ensure_rch_cli` so `.cargo-lock` never deadlocks).
+fn ensure_rch_cli() -> &'static Path {
+    static RCH_CLI: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    RCH_CLI
+        .get_or_init(|| {
+            let debug_dir = resolve_target_debug_dir();
+            let cli = debug_dir.join("rch");
+            if cli.is_file() {
+                return cli;
+            }
+            let target_dir = debug_dir
+                .parent()
+                .map_or_else(|| debug_dir.clone(), Path::to_path_buf);
+            let helper_target = target_dir.join("rch-cli-target");
+            let helper_cli = helper_target.join("debug").join("rch");
+            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+            let _ = std::process::Command::new(cargo)
+                .current_dir(workspace_root())
+                .env("CARGO_TARGET_DIR", &helper_target)
+                .env("CARGO_BUILD_BUILD_DIR", &helper_target)
+                .args(["build", "--locked", "-p", "rch", "--bin", "rch", "--quiet"])
+                .status();
+            assert!(
+                helper_cli.is_file(),
+                "expected built rch binary at {} or {} (build -p rch --bin rch alongside rchd E2E tests)",
+                cli.display(),
+                helper_cli.display()
+            );
+            helper_cli
+        })
+        .as_path()
 }
 
 fn current_user() -> String {
@@ -86,7 +125,9 @@ struct IsolatedEnv {
 /// user repositories are never touched.
 fn create_convergence_harness(test_name: &str) -> HarnessResult<IsolatedEnv> {
     let target_dir = resolve_target_debug_dir();
-    let private_root = tempfile::TempDir::new()?;
+    // Under a worker's TMPDIR the daemon socket path exceeds sun_path, so the
+    // whole fixture lives in a short private directory under /tmp.
+    let private_root = rch_common::testing::short_socket_dir();
     let projects_root = private_root.path().join("projects");
     let xdg_root = private_root.path().join("xdg");
     let xdg_rch = xdg_root.join("rch");
@@ -95,13 +136,33 @@ fn create_convergence_harness(test_name: &str) -> HarnessResult<IsolatedEnv> {
     let socket_path = private_root.path().join("rch.sock");
 
     let canonical_projects = std::fs::canonicalize(&projects_root)?;
+    // Keep `--socket` distinct from the default shared socket AND prepend a
+    // stub `systemctl` reporting no rchd unit (as in `daemon_lifecycle.rs`),
+    // so systemd-managed hosts (both user-unit and root/system-unit workers)
+    // never hand off to a pre-installed `rchd` service.
     let config_toml = format!(
-        "[general]\nsocket_path = \"{}\"\n\n[path_topology]\ncanonical_root = \"{}\"\nalias_root = \"{}\"\n",
-        socket_path.display(),
+        "[path_topology]\ncanonical_root = \"{}\"\nalias_root = \"{}\"\n",
         canonical_projects.display(),
         canonical_projects.display(),
     );
     std::fs::write(xdg_rch.join("config.toml"), config_toml)?;
+
+    let no_unit_bin = private_root.path().join("no-rchd-unit-bin");
+    std::fs::create_dir_all(&no_unit_bin)?;
+    let systemctl = no_unit_bin.join("systemctl");
+    std::fs::write(
+        &systemctl,
+        "#!/bin/sh\ncase \" $* \" in\n*\" is-enabled rchd \"*) echo not-found; exit 1;;\n*\" show rchd \"*) exit 0;;\nesac\necho \"unexpected systemctl $*\" >&2\nexit 99\n",
+    )?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let daemon_path = format!(
+        "{}:{}",
+        no_unit_bin.display(),
+        std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string())
+    );
 
     let harness = TestHarnessBuilder::new(test_name)
         .cleanup_on_success(true)
@@ -110,10 +171,10 @@ fn create_convergence_harness(test_name: &str) -> HarnessResult<IsolatedEnv> {
         .rchd_binary(PathBuf::from(env!("CARGO_BIN_EXE_rchd")))
         .rch_binary(target_dir.join("rch"))
         .rch_wkr_binary(target_dir.join("rch-wkr"))
-        .env("XDG_CONFIG_HOME", xdg_root.to_string_lossy())
-        .env("RCH_SOCKET_PATH", socket_path.to_string_lossy())
+        .env("XDG_CONFIG_HOME", &xdg_root.to_string_lossy())
         .env("RCH_MOCK_SSH", "1")
         .env("RCH_MOCK_SSH_STDOUT", "health_check\n")
+        .env("PATH", &daemon_path)
         .build()?;
 
     Ok(IsolatedEnv {
@@ -153,13 +214,8 @@ fn setup_workers_and_start_daemon(
 
 /// Run the real `rch` CLI binary against the isolated daemon socket and XDG config.
 fn run_rch_cli(env: &IsolatedEnv, args: &[&str]) -> std::process::Output {
-    let rch_bin = resolve_target_debug_dir().join("rch");
-    assert!(
-        rch_bin.is_file(),
-        "expected built rch binary at {} (build -p rch --bin rch alongside rchd E2E tests)",
-        rch_bin.display()
-    );
-    std::process::Command::new(&rch_bin)
+    let rch_bin = ensure_rch_cli();
+    std::process::Command::new(rch_bin)
         .args(args)
         .env("XDG_CONFIG_HOME", &env.xdg_root)
         .env("RCH_SOCKET_PATH", &env.socket_path)
@@ -266,10 +322,11 @@ fn release_worker_socket(
     slots: u32,
     build_id: u64,
     wrapper_id: &str,
+    exit_code: i32,
     extra_params: &str,
 ) {
     let req = format!(
-        "POST /release-worker?worker={worker_id}&slots={slots}&build_id={build_id}&local_wrapper_id={wrapper_id}&exit_code=0{extra_params}\n"
+        "POST /release-worker?worker={worker_id}&slots={slots}&build_id={build_id}&local_wrapper_id={wrapper_id}&exit_code={exit_code}{extra_params}\n"
     );
     let resp = send_socket_request(socket_path, &req).expect("POST /release-worker");
     assert!(
@@ -375,6 +432,7 @@ fn test_e2e_repo_convergence_cold_start_and_cli_truth() {
         1,
         build_id,
         "rchw-cold-1",
+        0,
         "",
     );
     assert_eq!(
@@ -471,7 +529,15 @@ fn test_e2e_repo_convergence_two_worker_diverge_preview_repair_and_unrelated_iso
     let resp_a = post_observation(&env.socket_path, &obs_a);
     assert_eq!(resp_a["accepted"], true);
     assert_eq!(resp_a["drift_state"], "ready");
-    release_worker_socket(&env.socket_path, "worker-a", 1, build_a, "rchw-seed-a", "");
+    release_worker_socket(
+        &env.socket_path,
+        "worker-a",
+        1,
+        build_a,
+        "rchw-seed-a",
+        0,
+        "",
+    );
 
     // 2. Seed worker-b missing sibling-dep via real authenticated build -> drifting.
     let sel_b = select_worker_socket(
@@ -505,7 +571,15 @@ fn test_e2e_repo_convergence_two_worker_diverge_preview_repair_and_unrelated_iso
     let resp_b = post_observation(&env.socket_path, &obs_b);
     assert_eq!(resp_b["accepted"], true);
     assert_eq!(resp_b["drift_state"], "drifting");
-    release_worker_socket(&env.socket_path, "worker-b", 1, build_b, "rchw-seed-b", "");
+    release_worker_socket(
+        &env.socket_path,
+        "worker-b",
+        1,
+        build_b,
+        "rchw-seed-b",
+        0,
+        "",
+    );
 
     // 3. Real hook project `<dir>-<hash>` + `cwd` scoped selection MUST route around
     //    higher-priority drifting worker-b and choose converged worker-a.
@@ -530,6 +604,7 @@ fn test_e2e_repo_convergence_two_worker_diverge_preview_repair_and_unrelated_iso
         1,
         routed.build_id.unwrap(),
         "rchw-route-1",
+        0,
         "",
     );
 
@@ -573,7 +648,7 @@ fn test_e2e_repo_convergence_two_worker_diverge_preview_repair_and_unrelated_iso
             ru["drift_state"], "drifting",
             "per-build unrelated failures must stay Drifting, never Failed"
         );
-        release_worker_socket(&env.socket_path, "worker-a", 1, bid, &wid_wrap, "");
+        release_worker_socket(&env.socket_path, "worker-a", 1, bid, &wid_wrap, 0, "");
     }
 
     // Scoped selection for `app` STILL selects worker-a (its `app` closure is Ready).
@@ -598,6 +673,7 @@ fn test_e2e_repo_convergence_two_worker_diverge_preview_repair_and_unrelated_iso
         1,
         after_unrelated.build_id.unwrap(),
         "rchw-route-2",
+        0,
         "",
     );
 
@@ -635,7 +711,15 @@ fn test_e2e_repo_convergence_two_worker_diverge_preview_repair_and_unrelated_iso
     );
 
     // Release active build lock on worker-b -> preview now shows exact scoped candidate repos.
-    release_worker_socket(&env.socket_path, "worker-b", 1, lock_bid, "rchw-lock-b", "");
+    release_worker_socket(
+        &env.socket_path,
+        "worker-b",
+        1,
+        lock_bid,
+        "rchw-lock-b",
+        0,
+        "",
+    );
 
     let dry_ready = run_rch_cli(&env, &["convergence", "dry-run", "worker-b", "--json"]);
     assert!(dry_ready.status.success());
@@ -718,7 +802,15 @@ fn test_e2e_repo_convergence_two_worker_diverge_preview_repair_and_unrelated_iso
     let heal_resp = post_observation(&env.socket_path, &obs_heal);
     assert_eq!(heal_resp["accepted"], true);
     assert_eq!(heal_resp["drift_state"], "ready");
-    release_worker_socket(&env.socket_path, "worker-b", 1, heal_bid, "rchw-heal-b", "");
+    release_worker_socket(
+        &env.socket_path,
+        "worker-b",
+        1,
+        heal_bid,
+        "rchw-heal-b",
+        0,
+        "",
+    );
 
     let final_sel = select_worker_socket(
         &env.socket_path,
@@ -743,6 +835,7 @@ fn test_e2e_repo_convergence_two_worker_diverge_preview_repair_and_unrelated_iso
         1,
         final_sel.build_id.unwrap(),
         "rchw-final",
+        0,
         "",
     );
     assert_eq!(fetch_active_build_count(&env.socket_path), 0);
@@ -843,6 +936,7 @@ fn test_e2e_repo_convergence_stale_reply_restart_and_cancellation() {
         1,
         build_id,
         "rchw-real",
+        1,
         "&worker_live_checkout_refused=1",
     );
     let after_refusal = run_rch_cli(
@@ -893,6 +987,7 @@ fn test_e2e_repo_convergence_stale_reply_restart_and_cancellation() {
         1,
         bid2,
         "rchw-post-restart",
+        0,
         "",
     );
     assert_eq!(fetch_active_build_count(&env.socket_path), 0);

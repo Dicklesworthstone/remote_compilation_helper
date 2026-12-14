@@ -303,7 +303,19 @@ pub async fn run(action: ConvergenceAction, ctx: &OutputContext) -> Result<()> {
     match action {
         ConvergenceAction::Status { worker } => run_status(worker.as_deref(), None, ctx).await,
         ConvergenceAction::DryRun { worker } => run_dry_run(&worker, None, ctx).await,
-        ConvergenceAction::Repair { worker } => run_repair(&worker, None, ctx).await,
+        ConvergenceAction::Repair { worker } => {
+            let report = run_repair_inner(&worker, None, ctx).await?;
+            if report.status == "refused" {
+                // Flush output and exit directly after emitting the single
+                // structured output document so main()'s top-level error
+                // handler never appends a second JSON object to stdout
+                // (matching `rch check` and `rch doctor`).
+                ctx.flush();
+                let _ = std::io::stdout().flush();
+                std::process::exit(1);
+            }
+            Ok(())
+        }
     }
 }
 
@@ -333,7 +345,7 @@ pub(crate) async fn run_status(
     let report = parse_convergence_status_response(&raw)?;
 
     if ctx.is_json() {
-        let _ = ctx.json(&ApiResponse::ok("convergence status", report));
+        ctx.json(&ApiResponse::ok("convergence status", report))?;
         return Ok(());
     }
 
@@ -355,7 +367,7 @@ pub(crate) async fn run_dry_run(
     let report = parse_convergence_dry_run_response(worker, &raw)?;
 
     if ctx.is_json() {
-        let _ = ctx.json(&ApiResponse::ok("convergence dry-run", report));
+        ctx.json(&ApiResponse::ok("convergence dry-run", report))?;
         return Ok(());
     }
 
@@ -364,11 +376,11 @@ pub(crate) async fn run_dry_run(
     Ok(())
 }
 
-pub(crate) async fn run_repair(
+async fn run_repair_inner(
     worker: &str,
     socket_override: Option<&Path>,
     ctx: &OutputContext,
-) -> Result<()> {
+) -> Result<ConvergenceRepairOutput> {
     let request = format!(
         "POST /repo-convergence/repair?worker={}\n",
         urlencoding::encode(worker)
@@ -377,19 +389,22 @@ pub(crate) async fn run_repair(
     let report = parse_convergence_repair_response(worker, &raw)?;
 
     if ctx.is_json() {
-        let _ = ctx.json(&ApiResponse::ok("convergence repair", &report));
-        if report.status == "refused" {
-            anyhow::bail!(
-                "convergence repair refused for '{}': {}",
-                worker,
-                report.message
-            );
-        }
-        return Ok(());
+        ctx.json(&ApiResponse::ok("convergence repair", &report))?;
+        return Ok(report);
     }
 
     let mut out = std::io::stdout().lock();
     render_repair_human(&mut out, &report, ctx.style())?;
+    Ok(report)
+}
+
+#[cfg(test)]
+pub(crate) async fn run_repair(
+    worker: &str,
+    socket_override: Option<&Path>,
+    ctx: &OutputContext,
+) -> Result<()> {
+    let report = run_repair_inner(worker, socket_override, ctx).await?;
     if report.status == "refused" {
         anyhow::bail!(
             "convergence repair refused for '{}': {}",
@@ -755,8 +770,12 @@ mod tests {
         use tokio::net::UnixListener;
 
         let _guard = test_guard!();
-        let tmp = tempfile::TempDir::new().unwrap();
-        let sock_path = tmp.path().join("mock_rchd.sock");
+        let tmp = tempfile::Builder::new()
+            .prefix("rchcv")
+            .tempdir_in("/tmp")
+            .or_else(|_| tempfile::TempDir::new())
+            .unwrap();
+        let sock_path = tmp.path().join("m.sock");
         let listener = UnixListener::bind(&sock_path).unwrap();
 
         let server = tokio::spawn(async move {
