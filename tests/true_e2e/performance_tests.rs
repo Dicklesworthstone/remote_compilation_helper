@@ -550,11 +550,29 @@ fn strict_remote_delivery() -> anyhow::Result<()> {
         ensure!(std::env::var_os(key).is_none(), "unset {key} for live work");
     }
 
+    // The usual system temp directory is outside most fleets' canonical
+    // roots. Exercise the real path policy and keep the reports for inspection.
+    let config = Command::new(env!("CARGO_BIN_EXE_rch"))
+        .args(["--json", "config", "get", "path_topology.canonical_root"])
+        .output()?;
+    ensure!(config.status.success(), "could not query the project root");
+    let config: Value = serde_json::from_slice(&config.stdout)?;
+    let root = config["data"]["value"]
+        .as_str()
+        .context("missing project root")?;
+    let project = tempfile::Builder::new()
+        .prefix("rch-live-fixture-")
+        .disable_cleanup(true)
+        .tempdir_in(root)?;
+    eprintln!("delivery fixture {}", project.path().display());
+    crate::copy_fixture_tree_skip_target(
+        &crate::fixtures_dir().join("hello_world"),
+        project.path(),
+    )?;
     for exit in [0, 17, 120] {
-        let project = crate::isolated_fixture("hello_world");
         let nonce = uuid::Uuid::new_v4().simple().to_string();
         let directory = format!("report-{nonce}");
-        let report = project.join(&directory).join("argv");
+        let report = project.path().join(&directory).join("argv");
         ensure!(!report.try_exists()?, "stale output for {nonce}");
         let code = exit.to_string();
         let args = [
@@ -569,7 +587,7 @@ fn strict_remote_delivery() -> anyhow::Result<()> {
         ];
         let mut command = Command::new(env!("CARGO_BIN_EXE_rch"));
         command
-            .current_dir(&*project)
+            .current_dir(project.path())
             .args(["--json", "exec", "--worker", &worker, "--require-remote"])
             .args(["--job", "--result-dir", &directory, "--"])
             .args(["cargo", "run", "--quiet", "--offline", "-j", "1", "--"])
@@ -636,7 +654,7 @@ fn strict_remote_delivery() -> anyhow::Result<()> {
         );
 
         let attach = Command::new(env!("CARGO_BIN_EXE_rch"))
-            .current_dir(&*project)
+            .current_dir(project.path())
             .args(["--json", "jobs", "attach", wrapper, "--timeout-secs", "5"])
             .output()?;
         ensure!(

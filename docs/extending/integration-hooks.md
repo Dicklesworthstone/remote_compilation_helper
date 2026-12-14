@@ -93,6 +93,16 @@ hi
 | `fallback_reason` | Why it ran locally |
 | `remote_exit_code`, `duration_ms` | Exit status and wall time |
 | `timing`, `result_dirs`, `error_code`, `admission` | Present when they apply |
+| `classification_us` | Recognized compilation decision in microseconds, rounded up. Omitted for explicit jobs. |
+| `remote_attempts` | Number of remote pipeline entries, including attempts that stop before execution |
+| `admission_ms`, `pipeline_ms` | Final attempt's admission wait and pipeline wall time |
+| `transfer` | Final attempt's `upload_bytes`, `upload_files`, `download_bytes` and `download_files`. Downloads include declared result directories. |
+
+When present, `timing.total` matches `duration_ms` and covers earlier attempts
+as well. The daemon release uses `pipeline_ms` as its own timing total. Keep
+missing counters distinct from zero and check `admission.terminal_acknowledged`
+before relying on release. See [the timing example](../../README.md#where-a-remote-build-spends-its-time)
+for the clock boundaries.
 
 The exit status of `rch exec` is the command's own. Codes that RCH itself
 uses (for example 102 when artifacts or result directories did not come back)

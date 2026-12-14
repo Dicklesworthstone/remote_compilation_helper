@@ -1103,6 +1103,91 @@ hold, verify and release that subject separately using its full object key.
 The [quarantine recovery example](docs/rabs-cas-maintenance.md#recover-a-checksum-failure)
 shows both commands and the limits of byte verification.
 
+### Where a remote build spends its time
+
+When a ten-second check spends two seconds running Cargo, the other eight
+seconds can have very different causes. A worker may have been hard to
+reserve, a retry may have repeated the upload, or the caller may still have
+been collecting outputs. Start with the last line of `rch --json exec`.
+The command's own stdout comes first. This Bash example keeps the pipeline
+sensitive to a failing command and displays the receipt even for a failed
+compilation.
+
+```bash
+set -o pipefail
+rch --json exec --require-remote -- cargo check --locked |
+  tail -n 1 |
+  jq -e 'select(.outcome and .location) |
+    {outcome, location, worker_id, remote_exit_code,
+     acknowledged: .admission.terminal_acknowledged,
+     duration_ms, remote_attempts, classification_us,
+     admission_ms, pipeline_ms, timing, transfer}'
+```
+
+Read the [execution receipt](rch/src/hook/remote_result.rs) from the outside
+in. The wrapper uses a monotonic clock. The following intervals overlap.
+
+| Field | What the clock covers |
+|---|---|
+| `duration_ms` and `timing.total` | One sample from entry into `run_exec` to preparation of the terminal receipt. Includes earlier attempts. The caller still has to receive and parse the output. |
+| `classification_us` | Time to classify a recognized compilation, rounded up to at least one microsecond, as reported to the daemon. The millisecond value in `timing.classify` can be zero. An explicit `--job` skips classification. |
+| `admission_ms` | Time spent obtaining the final selection, including any wait for a daemon restart or a place in the queue during that admission. `timing.select` stays null when the daemon supplies no separate selector duration. |
+| `pipeline_ms` | The final call to the remote pipeline, including preparation, execution and retrieval where applicable. This is the total in the timing record sent on ordinary worker release. |
+| `timing.sync_up`, `timing.exec`, `timing.sync_down` | The source transfer, worker command and artifact retrieval within that pipeline, in milliseconds. Declared job directories have separate collection records in `result_dirs`. |
+| `timing.cleanup` | Bookkeeping immediately after the pipeline returns, including release handling and recording the observed exit. Check `admission.terminal_acknowledged` separately for confirmation. |
+
+`remote_attempts` counts entries into the pipeline, including a return to
+the same worker after a disk reservation changes. An attempt can end before
+the command starts. With two attempts, a wrapper total of 10,000 ms and a
+final pipeline of 2,000 ms, the remaining 8,000 ms include the earlier
+attempt and work outside both pipelines. Calling all of that time queueing
+would send you looking in the wrong place.
+
+The final attempt's `transfer` reports `upload_bytes` and `upload_files`
+for source and `download_bytes` and `download_files` for artifacts **plus**
+declared result directories. These are the counters used on worker release.
+Adding `result_dirs[].bytes` again would count those downloads twice.
+Rsync reports bytes moved over the connection, which can be compressed.
+Compare two runs on the same worker after a small edit to see whether the
+upload shrinks. Keep the revision, toolchain and cache state with the sample.
+
+A measured zero is useful. A missing measurement is unknown. A transport
+error can leave a pipeline duration without byte counts or phase timings.
+`--sync-only` can supply an upload measurement with no command exit or
+execution time. Local fallback and early refusals can omit the remote fields.
+The `jq` projection above displays missing fields as null.
+
+For a throughput comparison, keep every attempted command and its process
+status. Count a successful remote delivery only after checking the worker,
+exit, acknowledgement and expected outputs. Measure caller time through
+usable outputs externally. Comparing it with a direct build on the same
+worker under matching conditions answers the overhead question. A local
+build answers a different question about how much time the user saves.
+
+#### Verify a delivery before timing a batch
+
+The [strict delivery test](tests/true_e2e/performance_tests.rs) exercises
+the actual CLI, daemon and one selected Linux worker. Build the `true_e2e`
+test binary with the `true-e2e` feature. Run it on a dispatcher with a
+writable canonical project root and set `RCH_WORKER` to the worker ID.
+In an environment where Cargo runs the test on that dispatcher, use
+
+```bash
+RCH_WORKER=builder-1 cargo test --locked -p rch --features true-e2e --test true_e2e -- \
+  --ignored --exact performance_tests::strict_remote_delivery --nocapture
+```
+
+The test prints the location of a private fixture under the configured
+project root and retains it for inspection. Each job gets a fresh random
+identifier. The Rust program prints that identifier once and writes each
+argument with a zero byte delimiter. The test compares the downloaded bytes
+against the original arguments, including `--help-json`, `--capabilities`
+and a value containing a space. It checks exits 0, 17 and 120 and attaches
+to each original wrapper to confirm the same build and terminal status.
+Exit 120 here comes from the program itself. A prelaunch refusal with the
+same number would have no matching output. This exercise checks delivery
+and status handling. Only the first command is intended to succeed.
+
 ### Measuring concurrent builds with rabs-replay
 
 Fifteen commands in a log can describe one agent working through a list or
