@@ -3238,6 +3238,7 @@ struct FallbackGateRun {
     #[cfg(target_os = "linux")]
     corpus: String,
     daemon_requests: Vec<String>,
+    release_timing: Option<serde_json::Value>,
     ssh_ran: bool,
 }
 
@@ -3259,9 +3260,12 @@ enum FallbackDaemonFixture {
 }
 
 #[cfg(unix)]
+type FallbackDaemonTrace = (Vec<String>, Option<serde_json::Value>);
+
+#[cfg(unix)]
 struct FallbackDaemonServer {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    thread: Option<std::thread::JoinHandle<Vec<String>>>,
+    thread: Option<std::thread::JoinHandle<FallbackDaemonTrace>>,
 }
 
 #[cfg(unix)]
@@ -3331,6 +3335,7 @@ impl FallbackDaemonServer {
             thread: Some(std::thread::spawn(move || {
                 let mut listener = Some(listener);
                 let mut requests = Vec::new();
+                let mut release_timing = None;
                 while !server_stop.load(Ordering::Acquire) {
                     let Some(active) = listener.as_ref() else {
                         break;
@@ -3406,6 +3411,11 @@ impl FallbackDaemonServer {
                             _ => panic!("unexpected live fixture {fixture:?}"),
                         }
                     } else if route.starts_with("POST /release-worker?") {
+                        if matches!(fixture, FallbackDaemonFixture::MockCompletedJob { .. }) {
+                            let mut timing = String::new();
+                            reader.read_line(&mut timing).unwrap();
+                            release_timing = Some(serde_json::from_str(&timing).unwrap());
+                        }
                         json!({"status": "ok"})
                     } else if matches!(fixture, FallbackDaemonFixture::MockCompletedJob { .. })
                         && route == "POST /build-heartbeat"
@@ -3510,12 +3520,12 @@ impl FallbackDaemonServer {
                         panic!("reply to {route}: {error}");
                     }
                 }
-                requests
+                (requests, release_timing)
             })),
         })
     }
 
-    fn finish(mut self) -> Vec<String> {
+    fn finish(mut self) -> FallbackDaemonTrace {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
         self.thread.take().unwrap().join().unwrap()
     }
@@ -3547,6 +3557,54 @@ impl FallbackGateRun {
             .find(|line| !line.trim().is_empty())
             .unwrap_or_else(|| panic!("no exec envelope on stdout; stderr={}", self.stderr));
         serde_json::from_str(line).expect("exec envelope is JSON")
+    }
+
+    fn assert_remote_measurements(&self, classified: bool) {
+        let parameter = |route: &str, name: &str| {
+            self.daemon_requests
+                .iter()
+                .find_map(|request| request.strip_prefix(route))
+                .expect("completed remote work must select and release a worker")
+                .split('&')
+                .filter_map(|pair| pair.split_once('='))
+                .find_map(|(key, value)| (key == name).then(|| value.parse::<u64>().unwrap()))
+        };
+        let output = self.envelope();
+        let classification = parameter("GET /select-worker?", "classification_us");
+        assert_eq!(classification.is_some_and(|us| us > 0), classified);
+        assert_eq!(output["classification_us"].as_u64(), classification);
+        assert_eq!(output.get("classification_us").is_some(), classified);
+        assert_eq!(output["timing"]["classify"].is_u64(), classified);
+        for field in [
+            "upload_bytes",
+            "upload_files",
+            "download_bytes",
+            "download_files",
+        ] {
+            assert_eq!(
+                output["transfer"][field].as_u64().unwrap(),
+                parameter("POST /release-worker?", field).unwrap(),
+                "{field}: {output}"
+            );
+        }
+        assert_eq!(output["transfer"]["upload_bytes"], 128);
+        assert_eq!(output["transfer"]["upload_files"], 3);
+        let release = self.release_timing.as_ref().unwrap();
+        assert_eq!(output["remote_attempts"], 1);
+        assert_eq!(output["pipeline_ms"], release["total"]);
+        let timing = &output["timing"];
+        for phase in ["sync_up", "exec", "sync_down"] {
+            assert_eq!(timing[phase], release[phase], "{phase}: {output}");
+        }
+        assert!(timing["select"].is_null());
+        assert_eq!(timing["total"], output["duration_ms"]);
+        let accounted = output["admission_ms"].as_u64().unwrap()
+            + output["pipeline_ms"].as_u64().unwrap()
+            + timing["cleanup"].as_u64().unwrap();
+        assert!(
+            accounted <= output["duration_ms"].as_u64().unwrap(),
+            "{output}"
+        );
     }
 }
 
@@ -3718,7 +3776,8 @@ fn run_isolated_exec_with_socket(
             .env("RCH_MOCK_RSYNC_BYTES", "128");
     }
     let output = command.output().expect("run rch exec");
-    let daemon_requests = daemon.map(FallbackDaemonServer::finish).unwrap_or_default();
+    let (daemon_requests, release_timing) =
+        daemon.map(FallbackDaemonServer::finish).unwrap_or_default();
     let incidents = std::fs::read_to_string(state_dir.join("incidents.jsonl"))
         .unwrap_or_default()
         .lines()
@@ -3763,6 +3822,7 @@ fn run_isolated_exec_with_socket(
         corpus: std::fs::read_to_string(home.join(".cache/rch/rabs-corpus/invocations.ndjsonl"))
             .unwrap_or_default(),
         daemon_requests,
+        release_timing,
         ssh_ran: ssh_sentinel.exists(),
     }
 }
@@ -3936,6 +3996,9 @@ fn exec_transfer_skip_confirms_release_before_local_fallback() {
             assert_eq!(envelope["outcome"], "completed", "{envelope}");
             assert_eq!(envelope["location"], "local", "{envelope}");
             assert_eq!(envelope["remote_exit_code"], 0, "{envelope}");
+            for key in ["transfer", "timing", "remote_attempts", "pipeline_ms"] {
+                assert!(envelope.get(key).is_none(), "{key}: {envelope}");
+            }
         }
     }
 }
@@ -3997,6 +4060,7 @@ fn exec_records_boundaries_before_exiting_on_remote_failure() {
     assert_eq!(run.status.code(), Some(101), "{}", run.stderr);
     assert_eq!(run.envelope()["outcome"], "completed", "{}", run.stderr);
     assert_eq!(run.envelope()["location"], "remote", "{}", run.stderr);
+    run.assert_remote_measurements(true);
     // Dependency discovery runs one read-only Cargo query. Compare the
     // entire call log so a local build on either side cannot go unnoticed.
     assert!(run.only_locked_metadata && !run.ssh_ran, "{}", run.stderr);
@@ -4747,6 +4811,9 @@ fn completed_jobs_preserve_signal_exits_and_result_collection_without_replay() {
         // they prove the envelope carries the result-dir collection's stats.
         assert_eq!(result["files"], 1, "{context}");
         assert_eq!(result["bytes"], 256, "{context}");
+        run.assert_remote_measurements(false);
+        assert_eq!(envelope["transfer"]["download_bytes"], 256, "{context}");
+        assert_eq!(envelope["transfer"]["download_files"], 1, "{context}");
         assert_eq!(
             run.daemon_requests
                 .iter()

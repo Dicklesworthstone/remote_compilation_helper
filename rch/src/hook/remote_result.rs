@@ -130,6 +130,71 @@ pub(crate) struct ExecAdmissionReference {
     pub caller_command_fingerprint: String,
 }
 
+/// Caller measurements for one invocation. Only the last admitted pipeline
+/// contributes phases and transfer counters. Earlier attempts still cost time
+/// in the wrapper total. A missing remote result cannot establish zero bytes.
+#[derive(Debug, Default, serde::Serialize)]
+pub(super) struct ExecMeasurements {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timing: Option<CommandTimingBreakdown>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transfer: Option<rch_common::ReleaseTransferCounts>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remote_attempts: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    admission_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pipeline_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    classification_us: Option<u64>,
+}
+
+impl ExecMeasurements {
+    pub(super) fn duration_only(duration_ms: Option<u64>) -> Self {
+        Self {
+            duration_ms,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn remote(
+        timing: Option<CommandTimingBreakdown>,
+        transfer: Option<rch_common::ReleaseTransferCounts>,
+        remote_attempts: usize,
+        classification: Option<Duration>,
+        admission: Duration,
+        pipeline: Duration,
+        cleanup: Duration,
+    ) -> Self {
+        Self {
+            duration_ms: None,
+            timing: timing.map(|mut phases| {
+                phases.classify = classification;
+                phases.cleanup = Some(cleanup);
+                // Admission includes queuing and sometimes daemon recovery.
+                // It cannot supply the selector-only measurement.
+                phases
+            }),
+            transfer,
+            remote_attempts: Some(remote_attempts),
+            admission_ms: Some(u64::try_from(admission.as_millis()).unwrap_or(u64::MAX)),
+            pipeline_ms: Some(u64::try_from(pipeline.as_millis()).unwrap_or(u64::MAX)),
+            classification_us: classification.map(reported_classification_us),
+        }
+    }
+
+    /// Sample once at the terminal branch, after bookkeeping and any retries.
+    pub(super) fn finish(mut self, elapsed: Duration) -> Self {
+        self.duration_ms = Some(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
+        if let Some(timing) = &mut self.timing {
+            timing.total = Some(elapsed);
+        }
+        self
+    }
+}
+
 /// Machine-readable result of `exec` (`--json` / `--format`).
 /// `completed` means the remote command ran and its outputs were handled
 /// (whatever the exit code). `refused` has no payload exit, even if a worker
@@ -148,10 +213,8 @@ pub(crate) struct ExecResultEnvelope<'a> {
     pub worker_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_exit_code: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub duration_ms: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub timing: Option<&'a CommandTimingBreakdown>,
+    #[serde(flatten)]
+    pub(super) measurements: ExecMeasurements,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result_dirs: Option<&'a [ExecResultDirStat]>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -546,6 +609,68 @@ mod source_sync_output_tests {
     use super::*;
 
     #[test]
+    fn missing_remote_result_preserves_attempts_without_inventing_phase_or_byte_counts() {
+        let measurements = ExecMeasurements::remote(
+            None,
+            None,
+            2,
+            None,
+            Duration::from_millis(8),
+            Duration::from_millis(31),
+            Duration::ZERO,
+        )
+        .finish(Duration::from_millis(93));
+        assert_eq!(
+            serde_json::to_value(measurements).unwrap(),
+            serde_json::json!({
+                "duration_ms": 93,
+                "remote_attempts": 2,
+                "admission_ms": 8,
+                "pipeline_ms": 31,
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(ExecMeasurements::default()).unwrap(),
+            serde_json::json!({})
+        );
+        assert_eq!(
+            serde_json::to_value(ExecMeasurements::duration_only(Some(0))).unwrap(),
+            serde_json::json!({"duration_ms": 0})
+        );
+    }
+
+    #[test]
+    fn wrapper_total_includes_earlier_attempts_and_keeps_submillisecond_classification() {
+        let measurements = ExecMeasurements::remote(
+            Some(CommandTimingBreakdown {
+                sync_up: Some(Duration::ZERO),
+                exec: Some(Duration::from_millis(16)),
+                ..Default::default()
+            }),
+            Some(rch_common::ReleaseTransferCounts::default()),
+            3,
+            Some(Duration::from_nanos(1_001)),
+            Duration::from_millis(7),
+            Duration::from_millis(23),
+            Duration::from_millis(5),
+        )
+        .finish(Duration::from_millis(118));
+        let output = serde_json::to_value(measurements).unwrap();
+        assert_eq!(output["classification_us"], 2);
+        assert_eq!(output["remote_attempts"], 3);
+        assert_eq!(output["pipeline_ms"], 23);
+        assert_eq!(output["duration_ms"], 118);
+        assert_eq!(output["transfer"]["upload_bytes"], 0);
+        assert_eq!(
+            output["timing"],
+            serde_json::json!({
+                "classify": 0, "select": null, "sync_up": 0, "exec": 16,
+                "sync_down": null, "cleanup": 5, "total": 118
+            })
+        );
+    }
+
+    #[test]
     fn source_sync_output_reports_each_root_without_claiming_command_execution() {
         let report = SourceSyncReport {
             roots: vec![
@@ -569,8 +694,23 @@ mod source_sync_output_tests {
             fallback_reason: None,
             worker_id: Some("worker-a"),
             remote_exit_code: None,
-            duration_ms: Some(125),
-            timing: None,
+            measurements: ExecMeasurements::remote(
+                Some(CommandTimingBreakdown {
+                    sync_up: Some(Duration::from_millis(43)),
+                    ..Default::default()
+                }),
+                Some(rch_common::ReleaseTransferCounts {
+                    upload_files: 7,
+                    upload_bytes: 411,
+                    ..Default::default()
+                }),
+                1,
+                None,
+                Duration::from_millis(12),
+                Duration::from_millis(74),
+                Duration::from_millis(3),
+            )
+            .finish(Duration::from_millis(125)),
             result_dirs: None,
             error_code: None,
             admission: None,
@@ -583,6 +723,11 @@ mod source_sync_output_tests {
         assert_eq!(output["outcome"], "synced");
         assert_eq!(output["command"], "cargo build --release");
         assert_eq!(output["worker_id"], "worker-a");
+        assert_eq!(output["timing"]["total"], 125);
+        assert_eq!(output["timing"]["sync_up"], 43);
+        assert!(output["timing"]["exec"].is_null());
+        assert_eq!(output["transfer"]["upload_bytes"], 411);
+        assert_eq!(output["transfer"]["download_bytes"], 0);
         assert!(output.get("remote_exit_code").is_none());
         assert!(output.get("result_dirs").is_none());
         assert_eq!(

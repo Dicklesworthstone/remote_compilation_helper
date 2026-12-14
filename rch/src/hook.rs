@@ -1629,8 +1629,7 @@ fn exit_with_local_run(
                 fallback_reason: Some(reason),
                 worker_id: None,
                 remote_exit_code: None,
-                duration_ms: None,
-                timing: None,
+                measurements: ExecMeasurements::default(),
                 result_dirs: None,
                 error_code: None,
                 admission: None,
@@ -1672,8 +1671,7 @@ fn exit_with_local_run(
                 fallback_reason: Some(reason),
                 worker_id: None,
                 remote_exit_code: Some(code),
-                duration_ms,
-                timing: None,
+                measurements: ExecMeasurements::duration_only(duration_ms),
                 result_dirs: None,
                 error_code: None,
                 admission: None,
@@ -1690,8 +1688,7 @@ fn exit_with_local_run(
                 fallback_reason: Some(reason),
                 worker_id: None,
                 remote_exit_code: None,
-                duration_ms: None,
-                timing: None,
+                measurements: ExecMeasurements::default(),
                 result_dirs: None,
                 error_code: None,
                 admission: None,
@@ -1840,8 +1837,7 @@ fn exit_with_disabled_local_fallback_refusal(
         fallback_reason: Some(reason),
         worker_id: None,
         remote_exit_code: None,
-        duration_ms: None,
-        timing: None,
+        measurements: ExecMeasurements::default(),
         result_dirs: None,
         error_code: None,
         admission: None,
@@ -3618,8 +3614,7 @@ fn exit_invalid_job_results(command: &str, duration_ms: u64, error: &anyhow::Err
         fallback_reason: None,
         worker_id: None,
         remote_exit_code: None,
-        duration_ms: Some(duration_ms),
-        timing: None,
+        measurements: ExecMeasurements::duration_only(Some(duration_ms)),
         result_dirs: None,
         error_code: Some("RCH-E001"),
         admission: None,
@@ -5251,8 +5246,7 @@ pub async fn run_exec(
             fallback_reason: Some("shell-wrapped cargo command"),
             worker_id: None,
             remote_exit_code: None,
-            duration_ms: Some(exec_start.elapsed().as_millis() as u64),
-            timing: None,
+            measurements: ExecMeasurements::default().finish(exec_start.elapsed()),
             result_dirs: None,
             error_code: Some("RCH-E301"),
             admission: None,
@@ -5350,7 +5344,7 @@ pub async fn run_exec(
     // as its compilation decision latency (bd-bjk4l). A job skips
     // classification and sends none; so does a clean-overlay fmt check, which
     // classifies as a non-compilation command.
-    let (classification, classification_us) = if job {
+    let (classification, classification_elapsed) = if job {
         let classification = Classification::compilation(
             CompilationKind::Job,
             1.0,
@@ -5361,11 +5355,10 @@ pub async fn run_exec(
         let classify_start = Instant::now();
         let classification = classify_command(&command);
         let elapsed = classify_start.elapsed();
-        let classification_us = classification
-            .is_compilation
-            .then(|| reported_classification_us(elapsed));
-        (classification, classification_us)
+        let measured = classification.is_compilation.then_some(elapsed);
+        (classification, measured)
     };
+    let classification_us = classification_elapsed.map(reported_classification_us);
     let clean_overlay_fmt_check =
         is_isolated_source_cargo_fmt_check(clean_overlay, source_content_receipt, &command_parts);
     if !classification.is_compilation && !clean_overlay_fmt_check {
@@ -5661,6 +5654,7 @@ pub async fn run_exec(
     config.general.socket_path =
         durable_lease.bind_daemon_socket(Path::new(&config.general.socket_path))?;
 
+    let mut admission_start = Instant::now();
     // A daemon restart closes admission for its drain window. Wait for it
     // (bounded) instead of failing every build that arrives meanwhile.
     if await_restart_admission(&config.general.socket_path, &durable_lease, &reporter).await?
@@ -5907,6 +5901,7 @@ pub async fn run_exec(
     }
 
     loop {
+        let admission_elapsed = admission_start.elapsed();
         // Retry selection also preserves an explicit no-start cancellation.
         if selection_cancelled_before_start(&response) {
             durable_lease.confirm_selection_cancelled()?;
@@ -5925,8 +5920,7 @@ pub async fn run_exec(
                     fallback_reason: Some("source_topology_incompatible"),
                     worker_id: None,
                     remote_exit_code: None,
-                    duration_ms: None,
-                    timing: None,
+                    measurements: ExecMeasurements::default(),
                     result_dirs: None,
                     error_code: Some("RCH_SOURCE_TOPOLOGY_INCOMPATIBLE"),
                     admission: None,
@@ -6149,11 +6143,12 @@ pub async fn run_exec(
         )
         .await;
         let remote_elapsed = remote_start.elapsed();
+        let cleanup_start = Instant::now();
         let corpus_end = rabs_recorder::Boundary::now();
         // bd-uoh4x: snapshot for envelope emission — the match below may move
         // `result`, and transport-failure paths have no successful result at
         // all (their envelopes carry None for both).
-        let exec_timing = result.as_ref().ok().map(|r| r.timing.clone());
+        let exec_transfer = remote_release_transfer(&result);
         let exec_dir_stats = result.as_ref().ok().map(|r| r.result_dirs.clone());
         if let Err(error) = durable_lease.heartbeat("finalize") {
             warn!(
@@ -6249,7 +6244,7 @@ pub async fn run_exec(
                 Some(remote_build_id),
                 Some(release_exit_code),
                 None,
-                remote_release_transfer(&result),
+                exec_transfer,
                 release_timing.as_ref(),
                 Some(&wrapper_id),
                 release_faults,
@@ -6287,6 +6282,18 @@ pub async fn run_exec(
             return Err(release_unconfirmed_error(&worker.id, remote_build_id));
         }
 
+        // Count actual pipeline entries. A cold re-admission can reuse the
+        // same worker without consuming another worker-fault retry.
+        let measurements = ExecMeasurements::remote(
+            result.as_ref().ok().map(|r| r.timing.clone()),
+            exec_transfer,
+            tried_workers.len(),
+            classification_elapsed,
+            admission_elapsed,
+            remote_elapsed,
+            cleanup_start.elapsed(),
+        );
+
         if !retain_recovery_ownership
             && let Err(error) = result.as_ref()
             && let Some(failure) = error.downcast_ref::<SourceNamespacePreflightFailure>()
@@ -6308,8 +6315,7 @@ pub async fn run_exec(
                     fallback_reason: None,
                     worker_id: Some(worker.id.as_str()),
                     remote_exit_code: Some(130),
-                    duration_ms: Some(exec_start.elapsed().as_millis() as u64),
-                    timing: exec_timing.as_ref(),
+                    measurements: measurements.finish(exec_start.elapsed()),
                     result_dirs: exec_dir_stats.as_deref(),
                     error_code: None,
                     admission: durable_lease.machine_admission_reference(
@@ -6333,6 +6339,7 @@ pub async fn run_exec(
         {
             cold_disk_retried = true;
             durable_lease.ensure_released_for_retry()?;
+            admission_start = Instant::now();
             reporter.verbose(&format!(
                 "[RCH] target pool changed on {}; requesting a cold disk reservation",
                 worker.id
@@ -6418,8 +6425,7 @@ pub async fn run_exec(
                             fallback_reason: None,
                             worker_id: Some(worker.id.as_str()),
                             remote_exit_code: None,
-                            duration_ms: Some(exec_start.elapsed().as_millis() as u64),
-                            timing: Some(&result.timing),
+                            measurements: measurements.finish(exec_start.elapsed()),
                             result_dirs: None,
                             error_code: None,
                             admission: durable_lease.machine_admission_reference(
@@ -6543,8 +6549,7 @@ pub async fn run_exec(
                         fallback_reason: None,
                         worker_id: Some(worker.id.as_str()),
                         remote_exit_code: Some(result.exit_code),
-                        duration_ms: Some(exec_start.elapsed().as_millis() as u64),
-                        timing: Some(&result.timing),
+                        measurements: measurements.finish(exec_start.elapsed()),
                         result_dirs: Some(&result.result_dirs),
                         error_code: None,
                         admission: durable_lease.machine_admission_reference(
@@ -6577,8 +6582,7 @@ pub async fn run_exec(
                         fallback_reason: None,
                         worker_id: Some(worker.id.as_str()),
                         remote_exit_code: Some(result.exit_code),
-                        duration_ms: Some(exec_start.elapsed().as_millis() as u64),
-                        timing: exec_timing.as_ref(),
+                        measurements: measurements.finish(exec_start.elapsed()),
                         result_dirs: exec_dir_stats.as_deref(),
                         error_code: None,
                         admission: durable_lease.machine_admission_reference(
@@ -6739,8 +6743,7 @@ pub async fn run_exec(
                         fallback_reason: None,
                         worker_id: Some(worker.id.as_str()),
                         remote_exit_code: Some(result.exit_code),
-                        duration_ms: Some(exec_start.elapsed().as_millis() as u64),
-                        timing: exec_timing.as_ref(),
+                        measurements: measurements.finish(exec_start.elapsed()),
                         result_dirs: exec_dir_stats.as_deref(),
                         error_code: None,
                         admission: durable_lease.machine_admission_reference(
@@ -6778,8 +6781,7 @@ pub async fn run_exec(
                             fallback_reason: None,
                             worker_id: Some(worker.id.as_str()),
                             remote_exit_code: Some(130),
-                            duration_ms: Some(exec_start.elapsed().as_millis() as u64),
-                            timing: exec_timing.as_ref(),
+                            measurements: measurements.finish(exec_start.elapsed()),
                             result_dirs: exec_dir_stats.as_deref(),
                             error_code: None,
                             admission: durable_lease.machine_admission_reference(
@@ -6894,11 +6896,10 @@ pub async fn run_exec(
                             Some("fail_closed_no_local_fallback")
                         },
                         worker_id: Some(worker.id.as_str()),
-                        timing: exec_timing.as_ref(),
+                        measurements: measurements.finish(exec_start.elapsed()),
                         result_dirs: exec_dir_stats.as_deref(),
                         remote_exit_code: (disk_failure || cancelled_failure)
                             .then_some(release_exit_code),
-                        duration_ms: Some(exec_start.elapsed().as_millis() as u64),
                         error_code: disk_failure.then_some("RCH-E330"),
                         admission: durable_lease.machine_admission_reference(
                             &wrapper_id,
@@ -7036,6 +7037,7 @@ pub async fn run_exec(
             .ensure_released_for_retry()
             .context(crate::transfer::RemoteExecutionUnconfirmed)?;
         // Worker-fault failure: try a bigger/different worker before going terminal.
+        admission_start = Instant::now();
         let retry_selection = try_retry_on_bigger_worker(
             &mut retry_budget,
             &fault,
@@ -7135,8 +7137,7 @@ pub async fn run_exec(
                     fallback_reason: Some("compatible_workers_busy"),
                     worker_id: None,
                     remote_exit_code: None,
-                    duration_ms: Some(exec_start.elapsed().as_millis() as u64),
-                    timing: exec_timing.as_ref(),
+                    measurements: measurements.finish(exec_start.elapsed()),
                     result_dirs: exec_dir_stats.as_deref(),
                     error_code: None,
                     admission: None,
@@ -7160,8 +7161,7 @@ pub async fn run_exec(
                     fallback_reason: Some("source_topology_incompatible"),
                     worker_id: Some(fault.failed_worker.as_str()),
                     remote_exit_code: None,
-                    duration_ms: Some(exec_start.elapsed().as_millis() as u64),
-                    timing: exec_timing.as_ref(),
+                    measurements: measurements.finish(exec_start.elapsed()),
                     result_dirs: exec_dir_stats.as_deref(),
                     error_code: Some("RCH_SOURCE_TOPOLOGY_INCOMPATIBLE"),
                     admission: durable_lease.machine_admission_reference(
@@ -7202,8 +7202,7 @@ pub async fn run_exec(
                     fallback_reason: resource_refusal.map(ResourceRefusal::phase),
                     worker_id: Some(fault.failed_worker.as_str()),
                     remote_exit_code: resource_refusal.is_none().then_some(code),
-                    duration_ms: Some(exec_start.elapsed().as_millis() as u64),
-                    timing: exec_timing.as_ref(),
+                    measurements: measurements.finish(exec_start.elapsed()),
                     result_dirs: exec_dir_stats.as_deref(),
                     error_code,
                     admission: durable_lease.machine_admission_reference(
@@ -7241,8 +7240,7 @@ pub async fn run_exec(
                     fallback_reason: Some("worker_env_remediation"),
                     worker_id: Some(fault.failed_worker.as_str()),
                     remote_exit_code: Some(code),
-                    duration_ms: Some(exec_start.elapsed().as_millis() as u64),
-                    timing: exec_timing.as_ref(),
+                    measurements: measurements.finish(exec_start.elapsed()),
                     result_dirs: exec_dir_stats.as_deref(),
                     error_code: None,
                     admission: durable_lease.machine_admission_reference(
@@ -7485,8 +7483,8 @@ mod source_fidelity;
 // directly from `super::remote_result`.
 mod remote_result;
 use remote_result::{
-    ExecAdmissionReference, ExecResultDirStat, ExecResultEnvelope, SourceSyncReport,
-    SourceSyncRoot, detect_cargo_workspace_inheritance_failure,
+    ExecAdmissionReference, ExecMeasurements, ExecResultDirStat, ExecResultEnvelope,
+    SourceSyncReport, SourceSyncRoot, detect_cargo_workspace_inheritance_failure,
     detect_worker_system_dependency_failure, emit_exec_envelope, emit_source_sync_envelope,
     is_runtime_fault_signal, is_signal_killed, is_toolchain_failure, remote_failure_is_disk_full,
     remote_failure_is_worker_fault, remote_result_requires_runtime_recovery, set_machine_output,
