@@ -269,8 +269,10 @@ the two input modes cannot be mixed.
   (read-only footprint); drain owning `rabsd` before `rch rabs gc run`.
 - **Evidence:** quota counters, largest-namespace table, eviction
   log.
-- **Recover:** raise quota or run offline `rch rabs gc run` with bounded
-  budget; verify headroom via `rch rabs inventory` and `rch rabs telemetry`.
+- **Recover:** raise quota or run offline `rch rabs gc run --physical` with a
+  bounded file budget and positive `--grace-secs`. Inspect actual unlink/byte
+  counters and verify headroom via `rch rabs inventory` and `rch rabs telemetry`.
+  Omitting `--physical` retires metadata only and does not free payload bytes.
 - **Regression:** quota-exhaustion fixture stays bounded (S008).
 
 ## scheduler-pressure-collapse
