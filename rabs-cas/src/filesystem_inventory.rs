@@ -431,7 +431,8 @@ mod tests {
             row("blobs/pack-without-offset", crate::pack::PACK_PROFILE_V1),
             row("blobs/not-a-directory/child", "raw-v1"),
         ] {
-            let error = OsFilesystem::for_cas_root(&root, &[candidate.clone()]).unwrap_err();
+            let error =
+                OsFilesystem::for_cas_root(&root, std::slice::from_ref(&candidate)).unwrap_err();
             assert!(error.contains("CAS inventory"), "{candidate:?}: {error}");
         }
         let outside = tempfile::tempdir().unwrap();
