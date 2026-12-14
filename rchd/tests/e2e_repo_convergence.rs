@@ -134,6 +134,10 @@ struct IsolatedEnv {
 /// transport so shared fleet workers, user repositories, and host hooks/state
 /// are never touched.
 fn create_convergence_harness(test_name: &str) -> HarnessResult<IsolatedEnv> {
+    // Ensure the matching `rch` CLI binary is compiled BEFORE starting the
+    // daemon or seeding observations so a cold build never ages seeded
+    // observations past the 300s staleness TTL mid-test.
+    let _ = ensure_rch_cli();
     let target_dir = resolve_target_debug_dir();
     // Under a worker's TMPDIR the daemon socket path exceeds sun_path, so the
     // whole fixture lives in a short private directory under /tmp.
@@ -807,10 +811,11 @@ fn test_e2e_repo_convergence_two_worker_diverge_preview_repair_and_unrelated_iso
     );
 
     // 6. Authorize targeted repair via real `rch convergence repair worker-b --json`.
-    //    Under RCH_MOCK_SSH=1, the live read-only observation prober is skipped,
-    //    so repair resets budgets/state and honestly reports `status = "degraded"`
-    //    (`new_state = "stale"`, `refreshed_from_observation = false`, non-empty
-    //    `probe_error`, clean single-JSON stdout, non-zero exit).
+    //    Under RCH_MOCK_SSH=1, the live read-only observation prober is skipped
+    //    (`will_probe = false`), so repair refuses to erase known drift and
+    //    honestly reports `status = "degraded"` (`new_state = "drifting"`,
+    //    `refreshed_from_observation = false`, non-empty `probe_error`, clean
+    //    single-JSON stdout, non-zero exit).
     let rep_out = run_rch_cli(&env, &["convergence", "repair", "worker-b", "--json"]);
     assert_eq!(
         rep_out.status.code(),
@@ -825,7 +830,7 @@ fn test_e2e_repo_convergence_two_worker_diverge_preview_repair_and_unrelated_iso
     let rep_json: serde_json::Value = serde_json::from_slice(&rep_out.stdout).expect("repair JSON");
     assert_eq!(rep_json["data"]["status"], "degraded");
     assert_eq!(rep_json["data"]["action"], "reset_without_refresh");
-    assert_eq!(rep_json["data"]["new_state"], "stale");
+    assert_eq!(rep_json["data"]["new_state"], "drifting");
     assert_eq!(rep_json["data"]["refreshed_from_observation"], false);
     assert!(
         rep_json["data"]["probe_error"]
@@ -1068,12 +1073,38 @@ fn test_e2e_repo_convergence_stale_reply_restart_and_cancellation() {
     assert_eq!(post_restart_json["data"]["status"], "unknown");
     assert_eq!(post_restart_json["data"]["summary"]["total_workers"], 0);
 
+    // Persisted live-checkout fence (`bd-1tash`) survives daemon restart:
+    // selecting `worker-a` for the refused project MUST stay excluded until
+    // the fence expires, while an unfenced worker (`worker-b`) remains selectable.
+    let sel_fenced = select_worker_socket(
+        &env.socket_path,
+        "project=app-11223344&cores=1&preferred_worker=worker-a&strict_worker=1&local_wrapper_id=rchw-post-restart-fenced",
+    );
+    assert!(
+        sel_fenced.worker.is_none() && sel_fenced.build_id.is_none(),
+        "worker-a live-checkout fence must persist across daemon restart (bd-1tash): {sel_fenced:?}"
+    );
+    let fenced_diag = sel_fenced
+        .diagnostics
+        .as_ref()
+        .and_then(|d| d.workers.iter().find(|w| w.worker_id.0 == "worker-a"))
+        .expect("worker-a diagnostic after restart");
+    assert!(
+        fenced_diag
+            .reason_codes
+            .iter()
+            .any(|code| code == "project.live_checkout_fenced"),
+        "worker-a must report project.live_checkout_fenced after restart: {:?}",
+        fenced_diag.reason_codes
+    );
+
     let sel2 = select_worker_socket(
         &env.socket_path,
-        "project=app-11223344&cores=1&preferred_worker=worker-a&strict_worker=1&local_wrapper_id=rchw-post-restart",
+        "project=app-11223344&cores=1&preferred_worker=worker-b&strict_worker=1&local_wrapper_id=rchw-post-restart",
     );
     let bid2 = sel2.build_id.expect("bid2");
     let old_inc_obs = rch_common::RepoConvergenceObservationRequest {
+        worker_id: "worker-b".to_string(),
         build_id: bid2,
         local_wrapper_id: "rchw-post-restart".to_string(),
         daemon_incarnation: Some(inc1),
@@ -1086,7 +1117,7 @@ fn test_e2e_repo_convergence_stale_reply_restart_and_cancellation() {
 
     release_worker_socket(
         &env.socket_path,
-        "worker-a",
+        "worker-b",
         1,
         bid2,
         "rchw-post-restart",
