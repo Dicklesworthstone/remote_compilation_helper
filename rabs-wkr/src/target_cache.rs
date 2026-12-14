@@ -50,8 +50,13 @@ fn checkpoint(stopped: &impl Fn() -> bool) -> io::Result<()> {
 }
 
 /// Privacy scope comes from the authenticated connection, not request metadata.
+/// The worker's required confinement policy additionally partitions private
+/// targets so unrestricted build-script effects cannot seed a confined run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TargetCacheScope([u8; 32]);
+pub struct TargetCacheScope {
+    authenticated: [u8; 32],
+    require_landlock: bool,
+}
 
 impl TargetCacheScope {
     #[must_use]
@@ -63,7 +68,20 @@ impl TargetCacheScope {
             ResultRecipient::LoopbackFixture => "explicit-loopback-fixture".to_owned(),
         };
         let encoded = serde_json::to_vec(&(worker, endpoint, recipient)).expect("string encoding");
-        Self(Sha256::digest(encoded).into())
+        Self {
+            authenticated: Sha256::digest(encoded).into(),
+            require_landlock: false,
+        }
+    }
+
+    /// Select the worker-owned requirement without rehashing the authenticated
+    /// identity. Repeated selection is idempotent, and ordinary workers retain
+    /// their existing exact and compatible keys, including persisted seeds.
+    /// This selects cache identity only; execution must still enforce Landlock.
+    #[must_use]
+    pub(crate) fn with_required_landlock(mut self, required: bool) -> Self {
+        self.require_landlock = required;
+        self
     }
 }
 
@@ -222,7 +240,7 @@ fn target_key_description(
     rw.sort();
     let mut value = serde_json::json!({
         "version":"rabs.private-cargo-target.v2",
-        "scope":scope.0,
+        "scope":scope.authenticated,
         "source":inputs.full_source_digest,
         "workspace":inputs.manifest.digest(),
         "projection":inputs.projection.as_ref().map(|home| (home.version(), home.prefix())),
@@ -236,6 +254,11 @@ fn target_key_description(
         "cargo_mode":format!("{:?}", plan.cargo_mode()),
         "runtime":"fresh-home+captured-or-empty-cargo-home+private-fifo-v1",
     });
+    if scope.require_landlock {
+        // Both exact and compatible descriptions retain this versioned policy.
+        // Old ordinary seeds have no such field and cannot cross this boundary.
+        value["landlock_profile"] = serde_json::json!(rabs_sandbox::landlock::PROFILE);
+    }
     if let Some(epoch) = &spec.host_runtime_epoch_digest {
         value["host_runtime_epoch"] = serde_json::json!(epoch);
     }

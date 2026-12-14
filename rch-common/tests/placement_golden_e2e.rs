@@ -37,7 +37,7 @@ fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
     move |k: &str| map.get(k).cloned()
 }
 
-const VERSION: &str = "1.0.0";
+const VERSION: &str = "1.1.0";
 
 #[test]
 fn golden_schema_version_is_pinned() {
@@ -179,12 +179,24 @@ fn golden_requested_worker_refusals() {
             "no_free_slots",
             "RCH-I003",
         ),
+        (
+            RequestedWorkerFacts {
+                has_total_capacity: false,
+                ..RequestedWorkerFacts::admissible("css")
+            },
+            "insufficient_capacity",
+            "RCH-I001",
+        ),
     ];
     for (facts, status, code) in cases {
         let out = evaluate_requested_worker(&facts);
         let v = serde_json::to_value(&out).unwrap();
         assert_eq!(v["status"], status, "status mismatch for {status}");
         assert_eq!(v["reason_code"], code, "reason_code mismatch for {status}");
+        assert!(
+            v["retryable"].is_boolean(),
+            "refusal {status} needs a retry policy"
+        );
         assert!(
             out.next_action.is_some(),
             "refusal {status} must carry a next action"
@@ -242,6 +254,10 @@ fn golden_status_vocabulary_is_complete_and_stable() {
         (RequestedWorkerStatus::MissingRuntime, "missing_runtime"),
         (RequestedWorkerStatus::ProjectExcluded, "project_excluded"),
         (RequestedWorkerStatus::NoFreeSlots, "no_free_slots"),
+        (
+            RequestedWorkerStatus::InsufficientCapacity,
+            "insufficient_capacity",
+        ),
     ] {
         assert_eq!(status.as_str(), token);
         assert_eq!(serde_json::to_value(status).unwrap(), json!(token));

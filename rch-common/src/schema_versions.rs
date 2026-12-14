@@ -88,7 +88,8 @@ pub const fn current_version(component: SchemaComponent) -> &'static str {
         SchemaComponent::WorkerBypassRecord => "1.0.0",
         SchemaComponent::RedactionPolicy => "1.0.0",
         SchemaComponent::RemediationView => "1.0.0",
-        SchemaComponent::PlacementPlan => "1.0.0",
+        // Requested-worker outcomes include capacity refusals and retry policy.
+        SchemaComponent::PlacementPlan => "1.1.0",
         SchemaComponent::FleetDeployAudit => "1.0.0",
     }
 }
@@ -173,7 +174,7 @@ mod tests {
         (SchemaComponent::WorkerBypassRecord, "1.0.0"),
         (SchemaComponent::RedactionPolicy, "1.0.0"),
         (SchemaComponent::RemediationView, "1.0.0"),
-        (SchemaComponent::PlacementPlan, "1.0.0"),
+        (SchemaComponent::PlacementPlan, "1.1.0"),
         (SchemaComponent::FleetDeployAudit, "1.0.0"),
     ];
 

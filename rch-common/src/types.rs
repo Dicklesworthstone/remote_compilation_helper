@@ -1126,8 +1126,13 @@ pub struct WorkerSelectionDiagnostic {
     pub runtime_available: bool,
     /// Available slots at selection time.
     pub available_slots: u32,
-    /// Total configured slots.
+    /// Effective total slots after temporary capacity holds and disk derating.
     pub total_slots: u32,
+    /// Configured capacity before temporary holds or disk derating.
+    /// Older daemons omit this, so an unknown ceiling must not be inferred
+    /// from `total_slots` when deciding whether a refusal is permanent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_total_slots: Option<u32>,
     /// Estimated slots requested by this command.
     pub estimated_cores: u32,
     /// Whether this worker was excluded because it already runs this project.
@@ -6331,6 +6336,7 @@ retry_max = 2
                     runtime_available: true,
                     available_slots: 8,
                     total_slots: 8,
+                    configured_total_slots: None,
                     estimated_cores: 2,
                     active_project_excluded: false,
                     final_decision: WorkerSelectionDiagnosticDecision::Deny,
@@ -6348,6 +6354,36 @@ retry_max = 2
             &fixture["expected_response"],
             FIXTURE_PATH,
         );
+    }
+
+    #[test]
+    fn selection_diagnostics_configured_capacity_preserves_legacy_and_zero() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/goldens/ft_4tp7g/selection_diagnostics_no_workers_passed_health.json"
+        ))
+        .unwrap();
+        let legacy = fixture["expected_response"]["diagnostics"]["workers"][0].clone();
+        let diagnostic: WorkerSelectionDiagnostic = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(diagnostic.configured_total_slots, None);
+        let encoded = serde_json::to_value(&diagnostic).unwrap();
+        assert!(encoded.get("configured_total_slots").is_none());
+        assert_eq!(encoded, legacy, "old diagnostics retain their wire shape");
+
+        for configured in [0, 8] {
+            let mut current = legacy.clone();
+            current["configured_total_slots"] = configured.into();
+            current["total_slots"] = 0.into();
+            current["available_slots"] = 0.into();
+            let diagnostic: WorkerSelectionDiagnostic =
+                serde_json::from_value(current.clone()).unwrap();
+            assert_eq!(diagnostic.configured_total_slots, Some(configured));
+            assert_eq!(diagnostic.total_slots, 0);
+            assert_eq!(
+                serde_json::to_value(diagnostic).unwrap(),
+                current,
+                "configured zero and temporarily unavailable capacity are distinct"
+            );
+        }
     }
 
     #[test]

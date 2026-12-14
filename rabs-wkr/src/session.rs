@@ -1488,12 +1488,12 @@ impl ExecutionResources<'_> {
     }
 
     fn for_isolation(mut self) -> Self {
-        if self.require_landlock {
-            // Existing private seeds may contain effects from an unrestricted
-            // build script. Their keys do not bind this required policy yet.
-            // Immutable source and toolchain byte reuse remains valid.
-            self.target_cache = None;
-        }
+        // The worker's actual requirement owns the seed partition. Never let
+        // private artifacts produced by an unrestricted build script seed a
+        // required-policy execution, including through compatible Cargo keys.
+        self.target_cache = self
+            .target_cache
+            .map(|(cache, scope)| (cache, scope.with_required_landlock(self.require_landlock)));
         self
     }
 }
@@ -3059,9 +3059,22 @@ mod tests {
         assert_eq!(retained_scope, scope);
         resources.require_landlock = true;
         let required = resources.for_isolation();
-        assert!(required.target_cache.is_none());
+        let (strict_owner, strict_scope) = required.target_cache.unwrap();
+        assert!(std::sync::Arc::ptr_eq(strict_owner, &cache));
+        assert_eq!(strict_scope, scope.with_required_landlock(true));
+        assert_ne!(strict_scope, retained_scope);
+        assert_eq!(
+            required.for_isolation().target_cache.unwrap().1,
+            strict_scope
+        );
         assert!(required.require_landlock);
         assert_eq!(required.slots, 3);
+        let mut ordinary_again = required;
+        ordinary_again.require_landlock = false;
+        assert_eq!(
+            ordinary_again.for_isolation().target_cache.unwrap().1,
+            scope
+        );
         assert!(
             resources.target_cache.is_some(),
             "the supplied owner is not consumed"

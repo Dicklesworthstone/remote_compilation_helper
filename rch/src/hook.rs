@@ -1183,11 +1183,12 @@ fn requested_worker_outcome(
 }
 
 /// A structured requested-worker refusal: the human summary line plus the stable
-/// incident reason code, so both the stream summary (#31) and the durable
-/// incident ledger (#35) draw from one selection decision.
+/// incident reason code and retry class, so the stream summary (#31), durable
+/// incident ledger (#35), and terminal exit draw from one selection decision.
 struct RequestedWorkerRefusal {
     summary: String,
     reason_code: IncidentReasonCode,
+    retryable: Option<bool>,
 }
 
 fn requested_worker_refusal(
@@ -1200,12 +1201,7 @@ fn requested_worker_refusal(
 
     let outcomes = requested_workers
         .iter()
-        .map(|worker| {
-            (
-                worker,
-                requested_worker_outcome(worker, response.diagnostics.as_ref()),
-            )
-        })
+        .map(|worker| requested_worker_outcome(worker, response.diagnostics.as_ref()))
         .collect::<Vec<_>>();
     let preferred_status = match response.reason {
         SelectionReason::AllWorkersBusy => Some(RequestedWorkerStatus::NoFreeSlots),
@@ -1213,24 +1209,14 @@ fn requested_worker_refusal(
         SelectionReason::AllCircuitsOpen => Some(RequestedWorkerStatus::TemporarilyBypassed),
         _ => None,
     };
-    let selected = preferred_status
-        .and_then(|status| {
-            outcomes
-                .iter()
-                .find(|(_, outcome)| outcome.status == status)
-        })
-        .or_else(|| {
-            outcomes
-                .iter()
-                .find(|(_, outcome)| outcome.status.is_refusal())
-        });
+    let outcome = RequestedWorkerOutcome::for_requested_set(&outcomes, preferred_status);
     let requested = requested_workers
         .iter()
         .map(WorkerId::as_str)
         .collect::<Vec<_>>()
         .join(",");
 
-    let (code, summary) = if let Some((_, outcome)) = selected {
+    let (code, summary) = if outcome.status.is_refusal() {
         let code = outcome.reason_code.as_deref().unwrap_or("RCH-I001");
         let next_action = outcome
             .next_action
@@ -1257,6 +1243,7 @@ fn requested_worker_refusal(
     Some(RequestedWorkerRefusal {
         summary,
         reason_code,
+        retryable: outcome.retryable,
     })
 }
 
@@ -1355,20 +1342,34 @@ fn remote_required_refusal_is_retryable(reason: &str) -> bool {
         && !ConfigLocalPolicy::is_policy_reason(reason)
 }
 
-fn remote_required_refusal_summary(reason: &str) -> String {
-    if reason == "non-compilation command" {
+/// Keep the message and exit class together: a typed admission refusal must
+/// survive human-readable prefixes such as "job admission exhausted".
+fn remote_required_refusal_exit(reason: &str, retryable: Option<bool>) -> (String, i32) {
+    let retryable = retryable.unwrap_or_else(|| remote_required_refusal_is_retryable(reason));
+    let summary = if reason == "non-compilation command" {
         format!(
             "[RCH] remote required; refusing local fallback [{}] ({reason})",
             ErrorCode::BuildUnknownCommand.code_string()
         )
-    } else if remote_required_refusal_is_retryable(reason) {
+    } else if retryable {
         // Typed, retryable marker so agents react to a signal instead of encoding
         // folklore ("empty rc=1 means slot busy") — the message is now always
         // emitted (summary_critical) and the exit code is distinct.
         format!("[RCH] remote required; refusing local fallback ({reason}) — retryable")
     } else {
         format!("[RCH] remote required; refusing local fallback ({reason})")
-    }
+    };
+    let exit_code = if retryable {
+        EXIT_REMOTE_REQUIRED_REFUSED
+    } else {
+        EXIT_BUILD_ERROR
+    };
+    (summary, exit_code)
+}
+
+#[cfg(test)]
+fn remote_required_refusal_summary(reason: &str) -> String {
+    remote_required_refusal_exit(reason, None).0
 }
 
 /// A stored mapping refusal is permanent for this worker/topology pair. Keep
@@ -1410,7 +1411,7 @@ fn exit_with_local_fallback(
     reason: &str,
     require_remote: bool,
 ) -> ! {
-    exit_with_local_fallback_recording(command, reporter, reason, require_remote, None)
+    exit_with_local_fallback_recording(command, reporter, reason, require_remote, None, None)
 }
 
 /// [`exit_with_local_fallback`] that also records the underlying error chain
@@ -1422,8 +1423,17 @@ fn exit_with_local_fallback_recording(
     reason: &str,
     require_remote: bool,
     error: Option<&str>,
+    refusal_retryable: Option<bool>,
 ) -> ! {
-    exit_with_local_run(command, reporter, reason, require_remote, error, None)
+    exit_with_local_run(
+        command,
+        reporter,
+        reason,
+        require_remote,
+        error,
+        None,
+        refusal_retryable,
+    )
 }
 
 /// The Layer 0 pack's env pairs for one remote run (bd-bqu38). A verification
@@ -1577,6 +1587,7 @@ fn exit_with_local_run(
     require_remote: bool,
     error: Option<&str>,
     timing: Option<LocalRunTiming<'_>>,
+    refusal_retryable: Option<bool>,
 ) -> ! {
     // bd-uoh4x: exactly ONE envelope per invocation, emitted at the
     // TERMINAL path only. A pre-run emit here would double-emit on the
@@ -1608,7 +1619,8 @@ fn exit_with_local_run(
             // stock `output.visibility = "none"` — otherwise a fail-closed refusal
             // is an indistinguishable empty rc=1 (rch#31). Route it through the
             // always-on stderr channel, and give retryable refusals a distinct code.
-            reporter.summary_critical(&remote_required_refusal_summary(reason));
+            let (summary, exit_code) = remote_required_refusal_exit(reason, refusal_retryable);
+            reporter.summary_critical(&summary);
             emit_exec_envelope(&ExecResultEnvelope {
                 api_version: "1.0",
                 command,
@@ -1623,10 +1635,7 @@ fn exit_with_local_run(
                 error_code: None,
                 admission: None,
             });
-            if remote_required_refusal_is_retryable(reason) {
-                std::process::exit(EXIT_REMOTE_REQUIRED_REFUSED);
-            }
-            std::process::exit(EXIT_BUILD_ERROR);
+            std::process::exit(exit_code);
         }
     };
 
@@ -1721,10 +1730,10 @@ fn max_remote_attempts() -> u32 {
 /// An explicit `rch exec --job` invocation requested the remote job rail; a
 /// silent local compile violates that boundary exactly like a strict-remote
 /// violation (the same class the #61 fix closed), so job admission counts as
-/// strict-remote once every remote option is exhausted. The refusal exits
-/// with the retryable [`EXIT_REMOTE_REQUIRED_REFUSED`] code and a `refused`
-/// envelope, so wrappers can back off and retry instead of misreading a
-/// local build's exit status as the remote result.
+/// strict-remote once every remote option is exhausted. The refusal emits a
+/// `refused` envelope and uses [`EXIT_REMOTE_REQUIRED_REFUSED`] for transient
+/// admission failures, so wrappers can retry without mistaking a local build's
+/// exit status for the remote result.
 fn strict_remote_for_exhausted_admission(require_remote: bool, job_admission: bool) -> bool {
     require_remote || job_admission
 }
@@ -1747,18 +1756,24 @@ fn exit_with_gated_local_fallback(
     require_remote: bool,
     allow_local_fallback: bool,
     error: Option<&str>,
+    refusal_retryable: Option<bool>,
 ) -> ! {
     match remote_failure_local_policy(require_remote, allow_local_fallback) {
         // Canonical remote-required refusal (proof mode / RCH_REQUIRE_REMOTE).
-        RemoteFailureLocalPolicy::RefuseRemoteRequired => {
-            exit_with_local_fallback_recording(command, reporter, reason, true, error)
-        }
+        RemoteFailureLocalPolicy::RefuseRemoteRequired => exit_with_local_fallback_recording(
+            command,
+            reporter,
+            reason,
+            true,
+            error,
+            refusal_retryable,
+        ),
         RemoteFailureLocalPolicy::RefuseFallbackDisabled => {
             exit_with_disabled_local_fallback_refusal(command, reporter, reason, error)
         }
         RemoteFailureLocalPolicy::RunLocal => {
             reporter.summary(&format!("[RCH] local ({reason})"));
-            exit_with_local_fallback_recording(command, reporter, reason, false, error)
+            exit_with_local_fallback_recording(command, reporter, reason, false, error, None)
         }
     }
 }
@@ -5452,7 +5467,14 @@ pub async fn run_exec(
         if !refuse_local {
             reporter.summary(&format!("[RCH] local ({reason})"));
         }
-        exit_with_local_fallback(&command, &reporter, &reason, refuse_local);
+        exit_with_local_fallback_recording(
+            &command,
+            &reporter,
+            &reason,
+            refuse_local,
+            None,
+            Some(false),
+        );
     }
 
     // Extract project name honoring configured path topology.
@@ -5494,6 +5516,7 @@ pub async fn run_exec(
                 project: &project,
                 kind: classification.kind,
             }),
+            None,
         );
     }
 
@@ -5772,6 +5795,7 @@ pub async fn run_exec(
                         require_remote,
                         config.compilation.allow_local_fallback,
                         None,
+                        None,
                     );
                 }),
                 // Fail-open convenience lane: run local unless the operator set
@@ -5784,6 +5808,7 @@ pub async fn run_exec(
                         "daemon unavailable",
                         require_remote,
                         config.compilation.allow_local_fallback,
+                        None,
                         None,
                     );
                 }
@@ -5798,6 +5823,7 @@ pub async fn run_exec(
                         "daemon unavailable",
                         require_remote,
                         config.compilation.allow_local_fallback,
+                        None,
                         None,
                     );
                 }
@@ -5937,12 +5963,15 @@ pub async fn run_exec(
                     now_unix_ms(),
                 ));
             }
+            let refusal_retryable = requested_refusal
+                .as_ref()
+                .and_then(|refusal| refusal.retryable);
             let mut reason = requested_refusal
                 .map(|refusal| refusal.summary)
                 .unwrap_or_else(|| response.reason.to_string());
             // Issue #63(c): an explicit --job admission with no admissible
-            // worker refuses (typed, retryable) instead of silently
-            // compiling locally on the orchestrator.
+            // worker refuses instead of silently compiling locally on the
+            // orchestrator. Preserve the admission retry class through this prefix.
             if job && !require_remote {
                 reason = format!("job admission exhausted: {reason}");
             }
@@ -5954,6 +5983,7 @@ pub async fn run_exec(
                 strict_remote_for_exhausted_admission(require_remote, job),
                 allow_local_fallback,
                 None,
+                refusal_retryable,
             );
         };
 
@@ -6003,6 +6033,7 @@ pub async fn run_exec(
                 &format!("durable reservation persistence failed: {error}"),
                 require_remote || job,
                 allow_local_fallback,
+                None,
                 None,
             );
         }
@@ -6062,6 +6093,7 @@ pub async fn run_exec(
                 &reason,
                 require_remote,
                 allow_local_fallback,
+                None,
                 None,
             );
         }
@@ -6790,6 +6822,7 @@ pub async fn run_exec(
                         require_remote,
                         allow_local_fallback,
                         None,
+                        None,
                     );
                 }
 
@@ -6805,6 +6838,7 @@ pub async fn run_exec(
                         &format!("transfer skipped: {reason}"),
                         require_remote,
                         allow_local_fallback,
+                        None,
                         None,
                     );
                 }
@@ -7248,6 +7282,7 @@ pub async fn run_exec(
                     strict_remote,
                     allow_local_fallback,
                     error.as_deref(),
+                    None,
                 );
             }
         }
@@ -8624,6 +8659,205 @@ pub(crate) async fn guarded_go_build_for_test(
     .await?;
     artifact_patterns::direct_compiler::go_build_execution_command(command, &environment, runtime)
         .ok_or_else(|| anyhow::anyhow!("Go build lost its validated output contract"))
+}
+
+#[cfg(test)]
+mod requested_worker_retry_tests {
+    use super::*;
+    use rch_common::{WorkerSelectionDiagnostic, WorkerSelectionDiagnosticDecision};
+
+    fn diagnostic(
+        id: &str,
+        configured_total_slots: Option<u32>,
+        total_slots: u32,
+        available_slots: u32,
+        code: &str,
+    ) -> WorkerSelectionDiagnostic {
+        WorkerSelectionDiagnostic {
+            worker_id: WorkerId::new(id),
+            status: "healthy".to_owned(),
+            circuit_state: "closed".to_owned(),
+            pressure_state: "normal".to_owned(),
+            pressure_reason_code: "normal".to_owned(),
+            success_rate: Some(1.0),
+            min_success_rate: 0.5,
+            fallback_min_success_rate: 0.3,
+            required_runtime: rch_common::RequiredRuntime::Rust,
+            runtime_available: true,
+            available_slots,
+            total_slots,
+            configured_total_slots,
+            estimated_cores: 2,
+            active_project_excluded: false,
+            final_decision: WorkerSelectionDiagnosticDecision::Deny,
+            final_reason: format!("{id} rejected: {code}"),
+            reason_codes: vec![code.to_owned()],
+        }
+    }
+
+    fn response(
+        reason: SelectionReason,
+        workers: Vec<WorkerSelectionDiagnostic>,
+    ) -> SelectionResponse {
+        SelectionResponse {
+            worker: None,
+            reason,
+            build_id: None,
+            diagnostics: Some(SelectionDiagnostics {
+                required_runtime: rch_common::RequiredRuntime::Rust,
+                estimated_cores: 2,
+                min_success_rate: 0.5,
+                fallback_min_success_rate: 0.3,
+                active_project_exclusion_count: 0,
+                workers,
+            }),
+        }
+    }
+
+    #[test]
+    fn configured_capacity_refusal_keeps_permanent_exit_after_job_prefix() {
+        for slots in [0, 1] {
+            let response = response(
+                SelectionReason::NoAdmissibleWorkers("capacity".to_owned()),
+                vec![diagnostic(
+                    "small",
+                    Some(slots),
+                    slots,
+                    slots,
+                    "slots.request_exceeds_capacity",
+                )],
+            );
+            let refusal = requested_worker_refusal(&[WorkerId::new("small")], &response)
+                .expect("the requested worker was refused");
+            assert_eq!(refusal.retryable, Some(false));
+            assert!(refusal.summary.contains("insufficient_capacity"));
+            assert!(!refusal.summary.contains("no_free_slots"));
+            assert!(!refusal.summary.contains("-j 0"));
+
+            let reason = format!("job admission exhausted: {}", refusal.summary);
+            let (summary, exit_code) = remote_required_refusal_exit(&reason, refusal.retryable);
+            assert_eq!(exit_code, EXIT_BUILD_ERROR);
+            assert!(!summary.ends_with("— retryable"));
+            assert!(summary.contains("insufficient_capacity"));
+        }
+    }
+
+    #[test]
+    fn busy_pin_retains_structural_denial_and_permanent_exit() {
+        for code in ["os.declared_mismatch", "tool.required_missing"] {
+            let response = response(
+                SelectionReason::AllWorkersFailedPreflight,
+                vec![diagnostic("incompatible", Some(8), 8, 0, code)],
+            );
+            let refusal = requested_worker_refusal(&[WorkerId::new("incompatible")], &response)
+                .expect("the requested worker was refused");
+            assert_eq!(refusal.retryable, Some(false), "{code}");
+            assert!(refusal.summary.contains(code), "{}", refusal.summary);
+            assert!(!refusal.summary.contains("no_free_slots"));
+            assert!(!refusal.summary.contains("RCH_QUEUE_WHEN_BUSY"));
+            let (summary, exit_code) =
+                remote_required_refusal_exit(&refusal.summary, refusal.retryable);
+            assert_eq!(exit_code, EXIT_BUILD_ERROR);
+            assert!(!summary.ends_with("— retryable"));
+        }
+    }
+
+    #[test]
+    fn requested_allow_set_retries_when_any_worker_can_recover() {
+        let small = diagnostic("small", Some(1), 1, 1, "slots.request_exceeds_capacity");
+        let busy = diagnostic("busy", Some(8), 8, 0, "slots.insufficient");
+        for requested in [["small", "busy"], ["busy", "small"]] {
+            let response = response(
+                SelectionReason::AllWorkersBusy,
+                vec![small.clone(), busy.clone()],
+            );
+            let requested = requested.map(WorkerId::new);
+            let refusal = requested_worker_refusal(&requested, &response)
+                .expect("the requested workers were refused");
+            assert_eq!(refusal.retryable, Some(true));
+            assert!(refusal.summary.contains("'busy'"));
+            assert!(refusal.summary.contains("no_free_slots"));
+            let (summary, exit_code) =
+                remote_required_refusal_exit(&refusal.summary, refusal.retryable);
+            assert_eq!(exit_code, EXIT_REMOTE_REQUIRED_REFUSED);
+            assert!(summary.ends_with("— retryable"));
+        }
+
+        // The aggregate daemon reason may describe the permanent member, but
+        // the summary must explain the member that makes this set retryable.
+        let mut missing = diagnostic("missing-runtime", Some(8), 8, 8, "runtime.unavailable");
+        missing.runtime_available = false;
+        let mut unreachable =
+            diagnostic("unreachable", Some(8), 8, 8, "worker.status_not_assignable");
+        unreachable.status = "unreachable".to_owned();
+        let response = response(
+            SelectionReason::NoWorkersWithRuntime("rust".to_owned()),
+            vec![missing, unreachable],
+        );
+        let refusal = requested_worker_refusal(
+            &[
+                WorkerId::new("missing-runtime"),
+                WorkerId::new("unreachable"),
+            ],
+            &response,
+        )
+        .expect("the requested workers were refused");
+        assert_eq!(refusal.retryable, Some(true));
+        assert!(refusal.summary.contains("'unreachable'"));
+        assert!(!refusal.summary.contains("(missing_runtime)"));
+    }
+
+    #[test]
+    fn derated_and_legacy_capacity_refusals_remain_retryable() {
+        for configured in [Some(8), None] {
+            let response = response(
+                SelectionReason::NoAdmissibleWorkers("capacity".to_owned()),
+                vec![diagnostic(
+                    "temporarily-small",
+                    configured,
+                    1,
+                    1,
+                    "slots.request_exceeds_capacity",
+                )],
+            );
+            let refusal =
+                requested_worker_refusal(&[WorkerId::new("temporarily-small")], &response)
+                    .expect("the requested worker was refused");
+            assert_eq!(refusal.retryable, Some(true), "{configured:?}");
+            let (_, exit_code) = remote_required_refusal_exit(&refusal.summary, refusal.retryable);
+            assert_eq!(exit_code, EXIT_REMOTE_REQUIRED_REFUSED);
+        }
+    }
+
+    #[test]
+    fn missing_diagnostics_do_not_prove_unknown_worker_is_permanent() {
+        let mut response = SelectionResponse {
+            worker: None,
+            reason: SelectionReason::NoMatchingWorkers,
+            build_id: None,
+            diagnostics: None,
+        };
+        let requested = [WorkerId::new("unknown")];
+        let refusal = requested_worker_refusal(&requested, &response).unwrap();
+        assert_eq!(refusal.retryable, None);
+        let (_, exit_code) = remote_required_refusal_exit(&refusal.summary, refusal.retryable);
+        assert_eq!(exit_code, EXIT_REMOTE_REQUIRED_REFUSED);
+
+        response.diagnostics = Some(SelectionDiagnostics {
+            required_runtime: rch_common::RequiredRuntime::Rust,
+            estimated_cores: 2,
+            min_success_rate: 0.5,
+            fallback_min_success_rate: 0.3,
+            active_project_exclusion_count: 0,
+            workers: Vec::new(),
+        });
+        let refusal = requested_worker_refusal(&requested, &response).unwrap();
+        assert_eq!(refusal.retryable, Some(false));
+        let (summary, exit_code) =
+            remote_required_refusal_exit(&refusal.summary, refusal.retryable);
+        assert_eq!(exit_code, EXIT_BUILD_ERROR);
+        assert!(!summary.ends_with("— retryable"));
+    }
 }
 
 #[cfg(test)]
