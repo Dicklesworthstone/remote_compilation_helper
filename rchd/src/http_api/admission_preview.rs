@@ -40,12 +40,19 @@ pub(crate) async fn observe_on_socket(
         return refused("admission_preview_capacity_exhausted");
     };
     let default_job_cores = request.default_job_cores;
+    let excluded_workers = request.excluded_workers.clone();
     let Ok(request) = request.into_selection() else {
         return refused("invalid_admission_preview_request");
     };
     match tokio::time::timeout(
         PREVIEW_TIMEOUT,
-        observe(ctx, request, default_job_cores, Arc::new(permit)),
+        observe(
+            ctx,
+            request,
+            default_job_cores,
+            excluded_workers,
+            Arc::new(permit),
+        ),
     )
     .await
     {
@@ -163,11 +170,20 @@ async fn preview(
     request: PreviewRequest,
 ) -> Response {
     let default_job_cores = request.default_job_cores;
+    let excluded_workers = request.excluded_workers.clone();
     let request = match request.into_selection() {
         Ok(request) => request,
         Err(_) => return error(StatusCode::BAD_REQUEST, "invalid admission-preview request"),
     };
-    match observe(&state.ctx, request, default_job_cores, permit).await {
+    match observe(
+        &state.ctx,
+        request,
+        default_job_cores,
+        excluded_workers,
+        permit,
+    )
+    .await
+    {
         Ok(response) => no_store(Json(response).into_response()),
         Err(message) => error(StatusCode::SERVICE_UNAVAILABLE, message),
     }
@@ -201,6 +217,7 @@ async fn observe(
     ctx: &DaemonContext,
     request: SelectionRequest,
     default_job_cores: bool,
+    excluded_workers: Vec<rch_common::WorkerId>,
     permit: Arc<OwnedSemaphorePermit>,
 ) -> Result<PreviewResponse, &'static str> {
     // A restart cannot close admission between this check and the observation.
@@ -237,6 +254,11 @@ async fn observe(
         }));
         excluded.extend(history.live_checkout_fenced_workers(&project));
         excluded.extend(history.source_busy_fenced_workers(&project));
+        excluded.extend(
+            excluded_workers
+                .into_iter()
+                .map(|worker| worker.as_str().to_owned()),
+        );
         (excluded, permit)
     })
     .await
@@ -354,6 +376,7 @@ mod tests {
             job_mode: false,
             default_job_cores: false,
             required_tools: Vec::new(),
+            excluded_workers: Vec::new(),
         }
     }
 
@@ -1420,6 +1443,22 @@ mod tests {
             assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
             assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 0);
         }
+        assert_unowned(&ctx, 4).await;
+    }
+
+    #[tokio::test]
+    async fn preview_excluded_workers_steers_to_next_candidate_without_ownership() {
+        let _guard = rch_common::test_guard!();
+        let (ctx, _) = fixture().await;
+        let mut request = input();
+        request.preferred_workers.clear();
+        request.excluded_workers = vec![WorkerId::new("requested")];
+        let preview = observe_on_socket(&ctx, request).await;
+        assert_eq!(
+            preview.selection.worker.as_ref().map(|w| w.id.as_str()),
+            Some("alternate")
+        );
+        assert!(preview.selection.build_id.is_none());
         assert_unowned(&ctx, 4).await;
     }
 }

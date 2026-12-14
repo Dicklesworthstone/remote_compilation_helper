@@ -1996,18 +1996,74 @@ impl BuildHistory {
 
     /// Keep `project_id` off `worker_id`: its live checkout refused a sync.
     pub fn fence_live_checkout(&self, project_id: &str, worker_id: &str) {
-        let mut fences = self
-            .live_checkout_fences
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        fences.retain(|_, created| created.elapsed() < LIVE_CHECKOUT_FENCE_MAX_AGE);
-        if fences.len() >= SOURCE_FENCE_LIMIT {
+        if project_id.is_empty() || worker_id.is_empty() {
             return;
         }
-        fences.insert(
-            (project_id.to_owned(), worker_id.to_owned()),
-            Instant::now(),
-        );
+        let updated = {
+            let mut fences = self
+                .live_checkout_fences
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            fences.retain(|_, created| created.elapsed() < LIVE_CHECKOUT_FENCE_MAX_AGE);
+            let key = (project_id.to_owned(), worker_id.to_owned());
+            if !fences.contains_key(&key) && fences.len() >= SOURCE_FENCE_LIMIT {
+                return;
+            }
+            fences.insert(key, Instant::now());
+            true
+        };
+        if updated {
+            self.persist_live_checkout_fences();
+        }
+    }
+
+    /// Persist advisory live-checkout fences to a sibling sidecar file so a
+    /// daemon restart or upgrade does not immediately re-route projects back
+    /// onto dual-role live-checkout hosts (`bd-1tash`).
+    fn persist_live_checkout_fences(&self) {
+        let Some(history_path) = self.persistence_path.as_deref() else {
+            return;
+        };
+        let _io_guard = self
+            .history_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now_unix = Utc::now().timestamp();
+        let snapshot = {
+            let mut fences = self
+                .live_checkout_fences
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            fences.retain(|_, created| created.elapsed() < LIVE_CHECKOUT_FENCE_MAX_AGE);
+            let mut entries: Vec<PersistedLiveCheckoutFence> = fences
+                .iter()
+                .map(|((project_id, worker_id), created)| {
+                    let elapsed = i64::try_from(created.elapsed().as_secs()).unwrap_or(i64::MAX);
+                    PersistedLiveCheckoutFence {
+                        project_id: project_id.clone(),
+                        worker_id: worker_id.clone(),
+                        fenced_at_unix_secs: now_unix.saturating_sub(elapsed),
+                    }
+                })
+                .collect();
+            entries.sort_by(|a, b| {
+                a.project_id
+                    .cmp(&b.project_id)
+                    .then_with(|| a.worker_id.cmp(&b.worker_id))
+            });
+            PersistedLiveCheckoutFences {
+                version: LIVE_CHECKOUT_FENCES_VERSION,
+                fences: entries,
+            }
+        };
+        let path = live_checkout_fence_path(history_path);
+        if let Err(error) = write_live_checkout_fences_atomic(&path, &snapshot) {
+            warn!(
+                path = %path.display(),
+                %error,
+                "Failed to persist advisory live-checkout fences"
+            );
+        }
     }
 
     /// Workers whose live checkout of `project_id` refused a recent sync.
@@ -3280,12 +3336,13 @@ impl BuildHistory {
         prune_terminal_receipts(&mut terminal, Utc::now(), &queue_predecessors);
 
         let excess_on_disk = lines_on_disk.saturating_sub(records.len());
+        let live_checkout_fences = load_live_checkout_fences(&live_checkout_fence_path(path));
         let history = Self {
             records: RwLock::new(records),
             active: RwLock::new(active),
             disk_budget_completed_at: Mutex::new(HashMap::new()),
             source_fences: Mutex::new(source_fences),
-            live_checkout_fences: Mutex::new(HashMap::new()),
+            live_checkout_fences: Mutex::new(live_checkout_fences),
             source_busy_fences: Mutex::new(HashMap::new()),
             source_topology_fences: Mutex::new(source_topology_fences),
             queued: RwLock::new(queued),
@@ -4101,6 +4158,122 @@ fn footprint_path(history_path: &Path) -> PathBuf {
     history_path.with_extension("footprints.json")
 }
 
+/// Advisory live-checkout fences live beside the history log
+/// (`history.live_checkouts.json`) so restarting `rchd` does not wipe learned
+/// dual-role live-checkout exclusions (`bd-1tash`), while leaving
+/// `ownership.json` wire-compatible across rolling upgrades and rollbacks.
+const LIVE_CHECKOUT_FENCES_VERSION: u32 = 1;
+const LIVE_CHECKOUT_FUTURE_SKEW_TOLERANCE_SECS: i64 = 300;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedLiveCheckoutFence {
+    project_id: String,
+    worker_id: String,
+    fenced_at_unix_secs: i64,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PersistedLiveCheckoutFences {
+    version: u32,
+    #[serde(default)]
+    fences: Vec<PersistedLiveCheckoutFence>,
+}
+
+fn live_checkout_fence_path(history_path: &Path) -> PathBuf {
+    history_path.with_extension("live_checkouts.json")
+}
+
+fn write_live_checkout_fences_atomic(
+    path: &Path,
+    snapshot: &PersistedLiveCheckoutFences,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let staged = path.with_extension(format!("tmp.{}", std::process::id()));
+    let encoded = serde_json::to_vec(snapshot)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    std::fs::write(&staged, encoded)?;
+    std::fs::rename(&staged, path)
+}
+
+fn load_live_checkout_fences(path: &Path) -> HashMap<(String, String), Instant> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return HashMap::new(),
+        Err(error) => {
+            warn!(
+                path = %path.display(),
+                %error,
+                "Ignoring unreadable advisory live-checkout fences"
+            );
+            return HashMap::new();
+        }
+    };
+    let parsed: PersistedLiveCheckoutFences = match serde_json::from_slice(&bytes) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            warn!(
+                path = %path.display(),
+                %error,
+                "Ignoring malformed advisory live-checkout fences"
+            );
+            return HashMap::new();
+        }
+    };
+    if parsed.version != LIVE_CHECKOUT_FENCES_VERSION {
+        warn!(
+            path = %path.display(),
+            version = parsed.version,
+            "Ignoring unsupported advisory live-checkout fence version"
+        );
+        return HashMap::new();
+    }
+    let now_unix = Utc::now().timestamp();
+    let max_age_secs = i64::try_from(LIVE_CHECKOUT_FENCE_MAX_AGE.as_secs()).unwrap_or(i64::MAX);
+    // Deduplicate by (project_id, worker_id), keeping the newest valid timestamp.
+    let mut latest: HashMap<(String, String), i64> = HashMap::new();
+    for entry in parsed.fences {
+        if entry.project_id.trim().is_empty() || entry.worker_id.trim().is_empty() {
+            continue;
+        }
+        if entry.fenced_at_unix_secs
+            > now_unix.saturating_add(LIVE_CHECKOUT_FUTURE_SKEW_TOLERANCE_SECS)
+        {
+            continue;
+        }
+        let age_secs = now_unix.saturating_sub(entry.fenced_at_unix_secs).max(0);
+        if age_secs >= max_age_secs {
+            continue;
+        }
+        let key = (entry.project_id, entry.worker_id);
+        latest
+            .entry(key)
+            .and_modify(|existing| {
+                if entry.fenced_at_unix_secs > *existing {
+                    *existing = entry.fenced_at_unix_secs;
+                }
+            })
+            .or_insert(entry.fenced_at_unix_secs);
+    }
+    let mut ordered: Vec<((String, String), i64)> = latest.into_iter().collect();
+    if ordered.len() > SOURCE_FENCE_LIMIT {
+        ordered.sort_by_key(|a| std::cmp::Reverse(a.1));
+        ordered.truncate(SOURCE_FENCE_LIMIT);
+    }
+    let mono_now = Instant::now();
+    ordered
+        .into_iter()
+        .map(|(key, ts)| {
+            let age_secs = u64::try_from(now_unix.saturating_sub(ts).max(0)).unwrap_or(0);
+            let created = mono_now
+                .checked_sub(Duration::from_secs(age_secs))
+                .unwrap_or(mono_now);
+            (key, created)
+        })
+        .collect()
+}
+
 fn reserved_disk_headroom(active: &HashMap<u64, ActiveBuildState>, worker_id: &str) -> u64 {
     active
         .values()
@@ -4268,6 +4441,68 @@ mod tests {
             history.live_checkout_fenced_workers("music"),
             HashSet::from(["ts1".to_owned()])
         );
+    }
+
+    #[test]
+    fn live_checkout_fences_persist_across_restart_and_drop_expired_or_skewed() {
+        let dir = tempfile::tempdir().unwrap();
+        let history_path = dir.path().join("history.jsonl");
+        let history = BuildHistory::new(10).with_persistence(history_path.clone());
+        history.fence_live_checkout("storage_ballast_helper", "ts1");
+        history.fence_live_checkout("storage_ballast_helper", "ovh-a");
+        history.fence_live_checkout("other_proj", "hz2");
+
+        // Reload in a fresh BuildHistory (simulating rchd restart/upgrade).
+        let reloaded = BuildHistory::load_from_file(&history_path, 10).unwrap();
+        assert_eq!(
+            reloaded.live_checkout_fenced_workers("storage_ballast_helper"),
+            HashSet::from(["ts1".to_owned(), "ovh-a".to_owned()])
+        );
+        assert_eq!(
+            reloaded.live_checkout_fenced_workers("other_proj"),
+            HashSet::from(["hz2".to_owned()])
+        );
+
+        // Manually inject expired, far-future, empty, and valid entries into
+        // the sidecar and confirm only the valid non-expired entry survives.
+        let now = Utc::now().timestamp();
+        let sidecar = PersistedLiveCheckoutFences {
+            version: LIVE_CHECKOUT_FENCES_VERSION,
+            fences: vec![
+                PersistedLiveCheckoutFence {
+                    project_id: "sbh".into(),
+                    worker_id: "ts1".into(),
+                    fenced_at_unix_secs: now - 60,
+                },
+                PersistedLiveCheckoutFence {
+                    project_id: "sbh".into(),
+                    worker_id: "expired".into(),
+                    fenced_at_unix_secs: now - (LIVE_CHECKOUT_FENCE_MAX_AGE.as_secs() as i64) - 5,
+                },
+                PersistedLiveCheckoutFence {
+                    project_id: "sbh".into(),
+                    worker_id: "future-skewed".into(),
+                    fenced_at_unix_secs: now + 3600,
+                },
+                PersistedLiveCheckoutFence {
+                    project_id: "".into(),
+                    worker_id: "bad".into(),
+                    fenced_at_unix_secs: now - 10,
+                },
+            ],
+        };
+        write_live_checkout_fences_atomic(&live_checkout_fence_path(&history_path), &sidecar)
+            .unwrap();
+        let reloaded2 = BuildHistory::load_from_file(&history_path, 10).unwrap();
+        assert_eq!(
+            reloaded2.live_checkout_fenced_workers("sbh"),
+            HashSet::from(["ts1".to_owned()])
+        );
+
+        // Corrupt sidecar must degrade cleanly without breaking history load.
+        std::fs::write(live_checkout_fence_path(&history_path), b"{not json").unwrap();
+        let reloaded3 = BuildHistory::load_from_file(&history_path, 10).unwrap();
+        assert!(reloaded3.live_checkout_fenced_workers("sbh").is_empty());
     }
 
     #[test]

@@ -7567,10 +7567,93 @@ use rabs_recorder::record_invocation;
 // path. The timeout helpers and `urlencoding_encode` stay `pub(super)` for tests.
 mod daemon_ipc;
 pub(crate) use daemon_ipc::{
-    RestartAdmissionWait, query_admission_preview, query_daemon, query_daemon_dry_run,
+    RestartAdmissionWait, query_admission_preview, query_daemon, query_daemon_dry_run_excluding,
     release_worker, restart_admission_is_closed, restart_admission_wait_bound,
     wait_for_restart_admission,
 };
+
+/// Extract the human-readable refusal detail from a `live_checkout_sync_guard`
+/// stderr payload (`RCH_SYNC_LIVE_CHECKOUT_REFUSED: <path> (<detail>); ...`).
+pub(crate) fn parse_live_checkout_refusal_stderr(stderr: &str) -> Option<String> {
+    let line = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("RCH_SYNC_LIVE_CHECKOUT_REFUSED: "))?;
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_hint = trimmed
+        .strip_suffix("; use an isolated source mirror")
+        .unwrap_or(trimmed)
+        .trim();
+    Some(without_hint.to_owned())
+}
+
+/// Strictly read-only preflight probe for `rch diagnose` (`bd-1tash`): run
+/// `live_checkout_sync_guard` on the candidate Unix worker over SSH with a
+/// short bounded timeout to detect whether that worker holds a live Git
+/// checkout at `remote_path` before a real build would be deterministically
+/// refused with status 73.
+///
+/// Returns `Some(detail)` ONLY when the remote guard explicitly exits 73 with
+/// the `RCH_SYNC_LIVE_CHECKOUT_REFUSED:` marker. Mock workers, Windows workers,
+/// SSH errors, and timeouts return `None` (never falsely excluding a worker or
+/// hanging `rch diagnose`).
+pub(crate) async fn probe_worker_live_checkout(
+    worker: &rch_common::SelectedWorker,
+    remote_path: &str,
+) -> Option<String> {
+    if worker.declared_os.as_deref() == Some("windows") || worker.project_lane > 0 {
+        return None;
+    }
+    let worker_config = rch_common::WorkerConfig {
+        id: worker.id.clone(),
+        host: worker.host.clone(),
+        user: worker.user.clone(),
+        identity_file: worker.identity_file.clone(),
+        total_slots: worker.slots_available.max(1),
+        priority: 0,
+        tags: worker
+            .declared_os
+            .as_ref()
+            .map(|os| vec![format!("{}{os}", rch_common::OS_TAG_PREFIX)])
+            .unwrap_or_default(),
+        tools: Vec::new(),
+        remote_base: worker.remote_base.clone(),
+    };
+    if ssh::should_skip_remote_preflight(&worker_config) {
+        return None;
+    }
+    let script = format!(
+        "{}\n",
+        crate::transfer::live_checkout_sync_guard(remote_path)
+    );
+    let timeout = rch_common::timing::scale_duration(Duration::from_secs(3));
+    let output = match ssh::run_offload_ssh_command_with_stdin(
+        &worker_config,
+        "sh -s",
+        script.as_bytes(),
+        timeout,
+    )
+    .await
+    {
+        Ok(output) => output,
+        Err(error) => {
+            debug!(
+                worker = %worker.id,
+                remote_path = %remote_path,
+                %error,
+                "Read-only live-checkout diagnostic probe did not complete; keeping selection"
+            );
+            return None;
+        }
+    };
+    if output.status.code() != Some(73) {
+        return None;
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    parse_live_checkout_refusal_stderr(&stderr)
+}
 use daemon_ipc::{
     disable_worker_for_fault, queue_when_busy_enabled, record_build, release_worker_with_fault,
     reported_classification_us,

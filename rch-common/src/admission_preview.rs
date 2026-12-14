@@ -60,6 +60,11 @@ pub struct PreviewRequest {
     pub source_topology: Option<crate::SourceTopology>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub isolated_source: bool,
+    /// Preview-only workers to exclude (e.g., after `rch diagnose` observed a
+    /// deterministic live-checkout refusal on a candidate, `bd-1tash`).
+    /// Omitted when empty so older strict decoders remain wire-compatible.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_workers: Vec<WorkerId>,
 }
 
 impl PreviewRequest {
@@ -101,6 +106,10 @@ impl PreviewRequest {
             .any(|tool| tool.trim().is_empty())
             || self
                 .preferred_workers
+                .iter()
+                .any(|worker| worker.as_str().trim().is_empty())
+            || self
+                .excluded_workers
                 .iter()
                 .any(|worker| worker.as_str().trim().is_empty())
         {
@@ -260,6 +269,7 @@ mod tests {
             job_mode: true,
             default_job_cores: false,
             required_tools: vec!["clang".into(), "llvm-ar".into()],
+            excluded_workers: Vec::new(),
         }
     }
 
@@ -486,6 +496,28 @@ mod tests {
         assert!(matches!(
             response.validate(),
             Err(PreviewError::InconsistentSelection)
+        ));
+    }
+
+    #[test]
+    fn preview_excluded_workers_omitted_when_empty_and_validated() {
+        let mut req = request();
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(
+            !json.contains("excluded_workers"),
+            "empty excluded_workers must stay off the wire for older strict decoders: {json}"
+        );
+        req.excluded_workers = vec![WorkerId::new("ts1"), WorkerId::new("ovh-a")];
+        let line = req.request_line().unwrap();
+        let query = line.trim_end_matches('\n').split_once('?').unwrap().1;
+        let decoded = PreviewRequest::from_query(query).unwrap();
+        assert_eq!(decoded.excluded_workers, req.excluded_workers);
+
+        let mut invalid = request();
+        invalid.excluded_workers = vec![WorkerId::new("   ")];
+        assert!(matches!(
+            invalid.validate(),
+            Err(PreviewError::InvalidRequest(_))
         ));
     }
 }

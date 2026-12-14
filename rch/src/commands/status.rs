@@ -7,8 +7,9 @@ mod load;
 
 use crate::hook::{
     cargo_job_count_for_command, estimate_cores_for_command, extract_project_name_with_policy,
-    job_estimate_is_default, preferred_workers, query_admission_preview, query_daemon_dry_run,
-    required_runtime_for_job, required_runtime_for_kind, resolve_command_toolchain,
+    job_estimate_is_default, preferred_workers, probe_worker_live_checkout,
+    query_admission_preview, query_daemon_dry_run_excluding, required_runtime_for_job,
+    required_runtime_for_kind, resolve_command_toolchain,
 };
 use crate::status_types::{
     DaemonFullStatusResponse, IssueFromApi, SelfTestHistoryResponseFromApi,
@@ -693,6 +694,136 @@ pub(super) fn build_worker_inventory(
     Some(inventory)
 }
 
+/// Bound diagnostic live-checkout SSH probes so `rch diagnose` remains crisp
+/// even if several dual-role hosts hold checkouts of the current project.
+const MAX_DIAGNOSE_LIVE_CHECKOUT_PROBES: usize = 6;
+
+/// Annotate every worker refused by our read-only live-checkout probe in
+/// `response.diagnostics` so both `build_worker_inventory` and
+/// `refine_diagnose_placement` see an explicit, non-retryable
+/// `project.live_checkout_refused` denial (`bd-1tash`).
+fn annotate_live_checkout_refusals(
+    diagnostics: Option<&mut rch_common::SelectionDiagnostics>,
+    refused: &[(rch_common::WorkerId, String)],
+) {
+    let Some(diagnostics) = diagnostics else {
+        return;
+    };
+    for (worker_id, detail) in refused {
+        let Some(entry) = diagnostics
+            .workers
+            .iter_mut()
+            .find(|worker| worker.worker_id == *worker_id)
+        else {
+            continue;
+        };
+        entry.final_decision = rch_common::WorkerSelectionDiagnosticDecision::Deny;
+        entry.active_project_excluded = true;
+        entry.final_reason = format!("this worker holds a live checkout of the project ({detail})");
+        entry
+            .reason_codes
+            .retain(|code| code != "project.preview_excluded");
+        if !entry
+            .reason_codes
+            .iter()
+            .any(|code| code == "active_project_exclusion")
+        {
+            entry
+                .reason_codes
+                .push("active_project_exclusion".to_string());
+        }
+        if !entry
+            .reason_codes
+            .iter()
+            .any(|code| code == "project.live_checkout_refused")
+        {
+            entry
+                .reason_codes
+                .push("project.live_checkout_refused".to_string());
+        }
+    }
+}
+
+/// Refine a simulated selection in `rch diagnose` by probing candidate Unix
+/// canonical-root workers with the read-only live-checkout guard (`bd-1tash`).
+///
+/// Whenever a candidate deterministically refuses with status 73
+/// (`RCH_SYNC_LIVE_CHECKOUT_REFUSED`), re-query the daemon's read-only preview
+/// excluding that worker and annotate every refused worker in `diagnostics`.
+/// Never mutates daemon state or worker files; fails safely against older
+/// daemons that ignore or reject preview exclusions.
+async fn resolve_diagnose_selection_excluding_live_checkouts<FSelect, FutSelect, FProbe, FutProbe>(
+    mut response: rch_common::SelectionResponse,
+    mut select_excluding: FSelect,
+    mut probe_live_checkout: FProbe,
+) -> rch_common::SelectionResponse
+where
+    FSelect: FnMut(&[rch_common::WorkerId]) -> FutSelect,
+    FutSelect: std::future::Future<Output = Result<rch_common::SelectionResponse>>,
+    FProbe: FnMut(&rch_common::SelectedWorker) -> FutProbe,
+    FutProbe: std::future::Future<Output = Option<String>>,
+{
+    let mut excluded_workers: Vec<rch_common::WorkerId> = Vec::new();
+    let mut refused_live_checkouts: Vec<(rch_common::WorkerId, String)> = Vec::new();
+
+    for _ in 0..MAX_DIAGNOSE_LIVE_CHECKOUT_PROBES {
+        let Some(candidate) = response.worker.clone() else {
+            break;
+        };
+        if candidate.declared_os.as_deref() == Some("windows") || candidate.project_lane > 0 {
+            break;
+        }
+        if excluded_workers.contains(&candidate.id) {
+            break;
+        }
+        let Some(detail) = probe_live_checkout(&candidate).await else {
+            break;
+        };
+        debug!(
+            worker = %candidate.id,
+            detail = %detail,
+            "Diagnose probe observed deterministic live-checkout refusal; excluding worker from preview"
+        );
+        refused_live_checkouts.push((candidate.id.clone(), detail.clone()));
+        excluded_workers.push(candidate.id.clone());
+
+        match select_excluding(&excluded_workers).await {
+            Ok(mut next) => {
+                if next
+                    .worker
+                    .as_ref()
+                    .is_some_and(|w| excluded_workers.contains(&w.id))
+                {
+                    // Older daemon ignored `exclude_worker`; never report a
+                    // deterministically inadmissible worker as selected.
+                    if next.diagnostics.is_some() {
+                        response.diagnostics = next.diagnostics.take();
+                    }
+                    response.worker = None;
+                    response.reason = SelectionReason::SelectionError(format!(
+                        "worker {} holds a live checkout of this project ({detail}); daemon does not support preview worker exclusion",
+                        candidate.id
+                    ));
+                    break;
+                }
+                response = next;
+            }
+            Err(error) => {
+                // Older strict `/admission-preview` daemon rejected `excluded_workers`.
+                response.worker = None;
+                response.reason = SelectionReason::SelectionError(format!(
+                    "worker {} holds a live checkout of this project ({detail}); preview re-query failed: {error}",
+                    candidate.id
+                ));
+                break;
+            }
+        }
+    }
+
+    annotate_live_checkout_refusals(response.diagnostics.as_mut(), &refused_live_checkouts);
+    response
+}
+
 fn print_worker_inventory(style: &Theme, selection: &DiagnoseWorkerSelection) {
     let Some(inventory) = selection.inventory.as_ref() else {
         println!(
@@ -894,42 +1025,76 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
             &config.transfer.remote_base,
         )
         .map_err(anyhow::Error::msg)?;
-        let selection = if let Some(rule) = job_rule.as_ref() {
-            let request = rch_common::admission_preview::PreviewRequest {
-                protocol_version: rch_common::admission_preview::PROTOCOL_VERSION,
-                project,
-                command: command.to_string(),
-                estimated_cores,
-                disk_headroom_gib: config.compilation.disk_headroom_gib,
-                preferred_workers,
-                toolchain,
-                required_runtime,
-                job_mode: true,
-                default_job_cores: job_estimate_is_default(command),
-                required_tools: rule.required_tools.clone(),
-                source_topology: Some(source_topology),
-                isolated_source: topology_policy.is_off_root(),
-            };
-            query_admission_preview(&socket_path, &request)
-                .await
-                .map(|preview| preview.selection)
-        } else {
-            query_daemon_dry_run(
-                &socket_path,
-                &project,
-                estimated_cores,
-                config.compilation.disk_headroom_gib,
-                command,
-                toolchain.as_ref(),
-                required_runtime,
-                &preferred_workers,
-                Some(&source_topology),
-                topology_policy.is_off_root(),
-            )
-            .await
+        let query_preview = |excluded: &[rch_common::WorkerId]| {
+            let socket_path = socket_path.clone();
+            let project = project.clone();
+            let command = command.to_string();
+            let preferred_workers = preferred_workers.clone();
+            let toolchain = toolchain.clone();
+            let source_topology = source_topology.clone();
+            let job_rule = job_rule.clone();
+            let disk_headroom_gib = config.compilation.disk_headroom_gib;
+            let isolated_source = topology_policy.is_off_root();
+            let excluded_vec = excluded.to_vec();
+            async move {
+                if let Some(rule) = job_rule.as_ref() {
+                    let request = rch_common::admission_preview::PreviewRequest {
+                        protocol_version: rch_common::admission_preview::PROTOCOL_VERSION,
+                        project,
+                        command: command.clone(),
+                        estimated_cores,
+                        disk_headroom_gib,
+                        preferred_workers,
+                        toolchain,
+                        required_runtime,
+                        job_mode: true,
+                        default_job_cores: job_estimate_is_default(&command),
+                        required_tools: rule.required_tools.clone(),
+                        source_topology: Some(source_topology),
+                        isolated_source,
+                        excluded_workers: excluded_vec,
+                    };
+                    query_admission_preview(&socket_path, &request)
+                        .await
+                        .map(|preview| preview.selection)
+                } else {
+                    query_daemon_dry_run_excluding(
+                        &socket_path,
+                        &project,
+                        estimated_cores,
+                        disk_headroom_gib,
+                        &command,
+                        toolchain.as_ref(),
+                        required_runtime,
+                        &preferred_workers,
+                        Some(&source_topology),
+                        isolated_source,
+                        &excluded_vec,
+                    )
+                    .await
+                }
+            }
         };
+        let selection = query_preview(&[]).await;
         match selection {
-            Ok(response) => {
+            Ok(mut response) => {
+                if !topology_policy.is_off_root()
+                    && let Some(remote_dest) = normalized_project_root
+                        .as_deref()
+                        .and_then(|path| path.to_str())
+                {
+                    let remote_dest = remote_dest.to_owned();
+                    response = resolve_diagnose_selection_excluding_live_checkouts(
+                        response,
+                        query_preview,
+                        |worker| {
+                            let worker = worker.clone();
+                            let remote_dest = remote_dest.clone();
+                            async move { probe_worker_live_checkout(&worker, &remote_dest).await }
+                        },
+                    )
+                    .await;
+                }
                 worker_selection = Some(DiagnoseWorkerSelection {
                     estimated_cores,
                     cargo_jobs,
@@ -1854,6 +2019,7 @@ pub async fn admit(
                 .map_err(anyhow::Error::msg)?,
             ),
             isolated_source: topology_policy.is_off_root(),
+            excluded_workers: Vec::new(),
         };
         match query_admission_preview(&config.general.socket_path, &request).await {
             Ok(preview) => {
@@ -6198,6 +6364,263 @@ output_flag = "--output"
                 "tool:clang",
                 "native-tool:cc",
             ]
+        );
+    }
+
+    fn make_diagnose_selected_worker(id: &str) -> rch_common::SelectedWorker {
+        rch_common::SelectedWorker {
+            id: rch_common::WorkerId::new(id),
+            host: format!("{id}.example.invalid"),
+            user: "ubuntu".to_string(),
+            identity_file: "~/.ssh/id_ed25519".to_string(),
+            remote_base: None,
+            slots_available: 4,
+            reserved_slots: None,
+            speed_score: 50.0,
+            declared_os: None,
+            project_lane: 0,
+            disk_budget: None,
+        }
+    }
+
+    fn make_diagnose_worker_diag(
+        id: &str,
+        excluded: bool,
+    ) -> rch_common::WorkerSelectionDiagnostic {
+        rch_common::WorkerSelectionDiagnostic {
+            worker_id: rch_common::WorkerId::new(id),
+            status: "healthy".to_string(),
+            circuit_state: "closed".to_string(),
+            pressure_state: "healthy".to_string(),
+            pressure_reason_code: "pressure.healthy".to_string(),
+            success_rate: Some(1.0),
+            min_success_rate: 0.8,
+            fallback_min_success_rate: 0.5,
+            required_runtime: RequiredRuntime::None,
+            runtime_available: true,
+            available_slots: 4,
+            total_slots: 4,
+            configured_total_slots: Some(4),
+            estimated_cores: 2,
+            active_project_excluded: excluded,
+            final_decision: if excluded {
+                rch_common::WorkerSelectionDiagnosticDecision::Deny
+            } else {
+                rch_common::WorkerSelectionDiagnosticDecision::Allow
+            },
+            final_reason: if excluded {
+                "excluded by diagnostic preview".to_string()
+            } else {
+                "eligible".to_string()
+            },
+            reason_codes: if excluded {
+                vec![
+                    "active_project_exclusion".to_string(),
+                    "project.preview_excluded".to_string(),
+                ]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    fn make_diagnose_selection_diagnostics(
+        workers: Vec<rch_common::WorkerSelectionDiagnostic>,
+    ) -> rch_common::SelectionDiagnostics {
+        let active_project_exclusion_count = workers
+            .iter()
+            .filter(|worker| worker.active_project_excluded)
+            .count();
+        rch_common::SelectionDiagnostics {
+            required_runtime: RequiredRuntime::None,
+            estimated_cores: 2,
+            min_success_rate: 0.8,
+            fallback_min_success_rate: 0.5,
+            active_project_exclusion_count,
+            workers,
+        }
+    }
+
+    #[tokio::test]
+    async fn diagnose_excludes_live_checkout_workers_and_selects_next_candidate() {
+        let initial = rch_common::SelectionResponse {
+            worker: Some(make_diagnose_selected_worker("ts1")),
+            reason: SelectionReason::Success,
+            build_id: None,
+            diagnostics: Some(make_diagnose_selection_diagnostics(vec![
+                make_diagnose_worker_diag("ts1", false),
+                make_diagnose_worker_diag("ovh-a", false),
+                make_diagnose_worker_diag("vmi1", false),
+            ])),
+        };
+
+        let refined = resolve_diagnose_selection_excluding_live_checkouts(
+            initial,
+            |excluded| {
+                let excluded = excluded.to_vec();
+                async move {
+                    let next = ["ts1", "ovh-a", "vmi1"]
+                        .into_iter()
+                        .find(|id| !excluded.iter().any(|w| w.as_str() == *id));
+                    Ok(rch_common::SelectionResponse {
+                        worker: next.map(make_diagnose_selected_worker),
+                        reason: if next.is_some() {
+                            SelectionReason::Success
+                        } else {
+                            SelectionReason::AllWorkersBusy
+                        },
+                        build_id: None,
+                        diagnostics: Some(make_diagnose_selection_diagnostics(
+                            ["ts1", "ovh-a", "vmi1"]
+                                .into_iter()
+                                .map(|id| {
+                                    make_diagnose_worker_diag(
+                                        id,
+                                        excluded.iter().any(|w| w.as_str() == id),
+                                    )
+                                })
+                                .collect(),
+                        )),
+                    })
+                }
+            },
+            |worker| {
+                let id = worker.id.as_str().to_owned();
+                async move {
+                    match id.as_str() {
+                        "ts1" => Some(
+                            "/data/projects/storage_ballast_helper (Git checkout at /data/projects/storage_ballast_helper)".to_string(),
+                        ),
+                        "ovh-a" => Some(
+                            "/data/projects/storage_ballast_helper (Git checkout at /data/projects/storage_ballast_helper)".to_string(),
+                        ),
+                        _ => None,
+                    }
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(
+            refined.worker.as_ref().map(|w| w.id.as_str()),
+            Some("vmi1"),
+            "diagnose must skip live-checkout hosts ts1 and ovh-a"
+        );
+        let inventory = build_worker_inventory(
+            refined.worker.as_ref().map(|w| &w.id),
+            &refined.reason,
+            refined.diagnostics.as_ref(),
+        )
+        .unwrap();
+        for host in ["ts1", "ovh-a"] {
+            let entry = inventory
+                .iter()
+                .find(|entry| entry.worker_id.as_str() == host)
+                .unwrap();
+            assert_eq!(entry.outcome, DiagnoseWorkerOutcome::Excluded, "{host}");
+            assert!(
+                entry.reason.contains("live checkout"),
+                "{host}: {}",
+                entry.reason
+            );
+            assert_eq!(
+                entry.reason_codes,
+                vec!["active_project_exclusion", "project.live_checkout_refused"],
+                "{host}"
+            );
+        }
+        let selected = inventory
+            .iter()
+            .find(|entry| entry.worker_id.as_str() == "vmi1")
+            .unwrap();
+        assert_eq!(selected.outcome, DiagnoseWorkerOutcome::Selected);
+    }
+
+    #[tokio::test]
+    async fn diagnose_live_checkout_on_older_daemon_never_reports_refused_worker_selected() {
+        let initial = rch_common::SelectionResponse {
+            worker: Some(make_diagnose_selected_worker("ts1")),
+            reason: SelectionReason::Success,
+            build_id: None,
+            diagnostics: Some(make_diagnose_selection_diagnostics(vec![
+                make_diagnose_worker_diag("ts1", false),
+            ])),
+        };
+        let refined = resolve_diagnose_selection_excluding_live_checkouts(
+            initial,
+            |_excluded| async {
+                // Simulate an older rchd that ignores exclude_worker and keeps returning ts1.
+                Ok(rch_common::SelectionResponse {
+                    worker: Some(make_diagnose_selected_worker("ts1")),
+                    reason: SelectionReason::Success,
+                    build_id: None,
+                    diagnostics: Some(make_diagnose_selection_diagnostics(vec![
+                        make_diagnose_worker_diag("ts1", false),
+                    ])),
+                })
+            },
+            |_worker| async {
+                Some("/data/projects/sbh (Git checkout at /data/projects/sbh)".to_string())
+            },
+        )
+        .await;
+        assert!(refined.worker.is_none());
+        assert!(matches!(
+            refined.reason,
+            SelectionReason::SelectionError(ref msg) if msg.contains("live checkout")
+        ));
+        let ts1_diag = refined
+            .diagnostics
+            .as_ref()
+            .unwrap()
+            .workers
+            .iter()
+            .find(|w| w.worker_id.as_str() == "ts1")
+            .unwrap();
+        assert_eq!(
+            ts1_diag.final_decision,
+            rch_common::WorkerSelectionDiagnosticDecision::Deny
+        );
+        assert_eq!(
+            ts1_diag.reason_codes,
+            vec!["active_project_exclusion", "project.live_checkout_refused"]
+        );
+        // Verify placement marks a pinned ts1 as non-retryable active_project_exclusion.
+        let selection = Some(DiagnoseWorkerSelection {
+            estimated_cores: 2,
+            cargo_jobs: None,
+            worker: refined.worker.clone(),
+            reason: refined.reason.clone(),
+            diagnostics: refined.diagnostics.clone(),
+            inventory: build_worker_inventory(
+                refined.worker.as_ref().map(|w| &w.id),
+                &refined.reason,
+                refined.diagnostics.as_ref(),
+            ),
+        });
+        let base_plan = rch_common::placement::resolve_placement_with_role(
+            |key| (key == "RCH_WORKER").then(|| "ts1".to_string()),
+            rch_common::BoxRole::Dispatcher,
+        );
+        let plan = refine_diagnose_placement(base_plan, &selection);
+        assert_eq!(plan.requested_worker_outcome.retryable, Some(false));
+        assert_eq!(plan.effective_worker, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parse_live_checkout_refusal_stderr_extracts_detail_strictly() {
+        let stderr = "warning: unrelated line\n\
+            RCH_SYNC_LIVE_CHECKOUT_REFUSED: /data/projects/sbh (Git checkout at /data/projects/sbh); use an isolated source mirror\n";
+        assert_eq!(
+            crate::hook::parse_live_checkout_refusal_stderr(stderr).as_deref(),
+            Some("/data/projects/sbh (Git checkout at /data/projects/sbh)")
+        );
+        assert_eq!(
+            crate::hook::parse_live_checkout_refusal_stderr(
+                "echo 'RCH_SYNC_LIVE_CHECKOUT_REFUSED: quoted'"
+            ),
+            None
         );
     }
 }

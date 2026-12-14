@@ -528,6 +528,7 @@ pub(crate) async fn query_daemon_cold(
 /// Ask which worker a build would get without reserving anything (`rch
 /// diagnose`). A real selection would open a durable build that a diagnostic
 /// cannot honestly release.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)] // Mirrors query_daemon's routing fields.
 pub(crate) async fn query_daemon_dry_run(
     socket_path: &str,
@@ -541,7 +542,40 @@ pub(crate) async fn query_daemon_dry_run(
     source_topology: Option<&rch_common::SourceTopology>,
     isolated_source: bool,
 ) -> anyhow::Result<SelectionResponse> {
-    query_daemon_with_mode(
+    query_daemon_dry_run_excluding(
+        socket_path,
+        project,
+        cores,
+        disk_headroom_gib,
+        command,
+        toolchain,
+        required_runtime,
+        preferred_workers,
+        source_topology,
+        isolated_source,
+        &[],
+    )
+    .await
+}
+
+/// Ask which worker a build would get without reserving anything, additionally
+/// excluding preview-discovered workers (such as live-checkout refusals in
+/// `rch diagnose`, `bd-1tash`).
+#[allow(clippy::too_many_arguments)] // Mirrors query_daemon's routing fields.
+pub(crate) async fn query_daemon_dry_run_excluding(
+    socket_path: &str,
+    project: &str,
+    cores: u32,
+    disk_headroom_gib: u32,
+    command: &str,
+    toolchain: Option<&ToolchainInfo>,
+    required_runtime: RequiredRuntime,
+    preferred_workers: &[WorkerId],
+    source_topology: Option<&rch_common::SourceTopology>,
+    isolated_source: bool,
+    excluded_workers: &[WorkerId],
+) -> anyhow::Result<SelectionResponse> {
+    query_daemon_with_mode_excluding(
         socket_path,
         project,
         cores,
@@ -560,6 +594,7 @@ pub(crate) async fn query_daemon_dry_run(
         SelectionQueryIntent::Preview,
         source_topology,
         isolated_source,
+        excluded_workers,
     )
     .await
 }
@@ -618,6 +653,52 @@ async fn query_daemon_with_mode(
     intent: SelectionQueryIntent,
     source_topology: Option<&rch_common::SourceTopology>,
     isolated_source: bool,
+) -> anyhow::Result<SelectionResponse> {
+    query_daemon_with_mode_excluding(
+        socket_path,
+        project,
+        cores,
+        disk_headroom_gib,
+        command,
+        toolchain,
+        required_runtime,
+        command_priority,
+        classification_duration_us,
+        hook_pid,
+        local_wrapper_id,
+        wait_for_worker,
+        preferred_workers,
+        job_mode,
+        required_tools,
+        intent,
+        source_topology,
+        isolated_source,
+        &[],
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)] // Command routing query wires many independent fields.
+async fn query_daemon_with_mode_excluding(
+    socket_path: &str,
+    project: &str,
+    cores: impl Into<CoreRequest>,
+    disk_headroom_gib: u32,
+    command: &str,
+    toolchain: Option<&ToolchainInfo>,
+    required_runtime: RequiredRuntime,
+    command_priority: CommandPriority,
+    classification_duration_us: Option<u64>,
+    hook_pid: Option<u32>,
+    local_wrapper_id: Option<&str>,
+    wait_for_worker: bool,
+    preferred_workers: &[WorkerId],
+    job_mode: bool,
+    required_tools: &[String],
+    intent: SelectionQueryIntent,
+    source_topology: Option<&rch_common::SourceTopology>,
+    isolated_source: bool,
+    excluded_workers: &[WorkerId],
 ) -> anyhow::Result<SelectionResponse> {
     let CoreRequest {
         cores,
@@ -787,6 +868,12 @@ async fn query_daemon_with_mode(
 
     if dry_run {
         query.push_str("&dry_run=1");
+        for worker in excluded_workers {
+            query.push_str(&format!(
+                "&exclude_worker={}",
+                urlencoding_encode(worker.as_str())
+            ));
+        }
     }
 
     // Bound writes independently from the longer, queue-aware response wait.
@@ -1970,6 +2057,7 @@ mod bounded_ipc_tests {
             required_tools: vec!["clang".into()],
             source_topology: None,
             isolated_source: false,
+            excluded_workers: Vec::new(),
         };
         let server = async {
             let (stream, _) = listener.accept().await.unwrap();

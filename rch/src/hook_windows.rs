@@ -210,7 +210,8 @@ pub(crate) async fn query_admission_preview(
 /// Ask which worker a build would get without reserving anything.
 ///
 /// On non-Unix platforms this returns an error, like [`query_daemon`].
-pub(crate) async fn query_daemon_dry_run(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn query_daemon_dry_run_excluding(
     _socket_path: &str,
     _project: &str,
     _cores: u32,
@@ -221,8 +222,16 @@ pub(crate) async fn query_daemon_dry_run(
     _preferred_workers: &[WorkerId],
     _source_topology: Option<&rch_common::SourceTopology>,
     _isolated_source: bool,
+    _excluded_workers: &[WorkerId],
 ) -> anyhow::Result<SelectionResponse> {
     Err(PlatformError::UnixSocketUnsupported)?
+}
+
+pub(crate) async fn probe_worker_live_checkout(
+    _worker: &rch_common::SelectedWorker,
+    _remote_path: &str,
+) -> Option<String> {
+    None
 }
 
 /// Release reserved slots on a worker.

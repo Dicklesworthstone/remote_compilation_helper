@@ -144,6 +144,9 @@ enum ApiRequest {
         default_job_cores: bool,
         /// Optional closure-scoped convergence lookup key (`bd-vvmd.3.3`).
         convergence_scope: Option<SelectionConvergenceScope>,
+        /// Preview-only workers to exclude (e.g. live-checkout refusal probe
+        /// during `rch diagnose`, `bd-1tash`). Rejected unless `dry_run == true`.
+        preview_excluded_workers: Vec<WorkerId>,
     },
     ReleaseWorker(Box<ReleaseRequest>),
     ReleaseBeforeLaunch(Box<ReleaseRequest>),
@@ -951,14 +954,16 @@ async fn handle_connection_with_metrics(
             resume_queued,
             default_job_cores,
             convergence_scope,
+            preview_excluded_workers,
         }) => {
             metrics::inc_requests("select-worker");
             let response = if dry_run {
                 let request = fit_default_job_cores(&ctx.pool, &request, default_job_cores).await;
-                handle_select_worker_dry_run_with_convergence(
+                handle_select_worker_dry_run_with_options(
                     &ctx,
                     &request,
                     convergence_scope.as_ref(),
+                    &preview_excluded_workers,
                 )
                 .await
             } else {
@@ -2578,6 +2583,7 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
     let mut convergence_namespace = None;
     let mut convergence_closure_key = None;
     let mut convergence_closure_version = None;
+    let mut preview_excluded_workers = Vec::new();
     let mut dry_run = false;
 
     for param in query.split('&') {
@@ -2702,6 +2708,9 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
             "workers" | "preferred_workers" => {
                 preferred_workers.extend(parse_worker_id_list(value));
             }
+            "exclude_worker" | "exclude_workers" => {
+                preview_excluded_workers.extend(parse_worker_id_list(value));
+            }
             "convergence_namespace" => {
                 convergence_namespace = Some(percent_unescape_query_value(value));
             }
@@ -2763,6 +2772,10 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
             "queued resume requires the original waiting wrapper and process"
         ));
     }
+    anyhow::ensure!(
+        preview_excluded_workers.is_empty() || dry_run,
+        "exclude_worker is only permitted for dry_run preview requests"
+    );
 
     let convergence_scope = match (convergence_namespace, convergence_closure_key) {
         (Some(namespace), Some(closure_key)) => {
@@ -2809,6 +2822,7 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
         // existing refusal on an undersized pin (rch#35).
         default_job_cores: cores_default && job_mode,
         convergence_scope,
+        preview_excluded_workers,
     })
 }
 
@@ -3315,14 +3329,31 @@ async fn handle_select_worker_dry_run(
     handle_select_worker_dry_run_with_convergence(ctx, request, None).await
 }
 
+#[cfg(test)]
 async fn handle_select_worker_dry_run_with_convergence(
     ctx: &DaemonContext,
     request: &SelectionRequest,
     convergence_scope: Option<&SelectionConvergenceScope>,
 ) -> SelectionResponse {
+    handle_select_worker_dry_run_with_options(ctx, request, convergence_scope, &[]).await
+}
+
+async fn handle_select_worker_dry_run_with_options(
+    ctx: &DaemonContext,
+    request: &SelectionRequest,
+    convergence_scope: Option<&SelectionConvergenceScope>,
+    extra_excluded_workers: &[WorkerId],
+) -> SelectionResponse {
     // Same exclusions as a real request: a worker already building this
-    // project would not be handed a second build of it.
-    let exclusions = project_exclusions(ctx, &request.project);
+    // project would not be handed a second build of it. Diagnostic previews
+    // may additionally pass client-discovered exclusions (e.g., live-checkout
+    // refusal probes in `rch diagnose`, `bd-1tash`).
+    let mut exclusions = project_exclusions(ctx, &request.project);
+    for worker_id in extra_excluded_workers {
+        exclusions
+            .entry(worker_id.as_str().to_owned())
+            .or_insert(ProjectExclusion::PreviewExcluded);
+    }
     let excluded_worker_ids: std::collections::HashSet<String> =
         exclusions.keys().cloned().collect();
     // A preview is what `rch diagnose` shows, so it reports every worker's
@@ -5619,6 +5650,9 @@ enum ProjectExclusion {
     LiveCheckout,
     /// Another owner held the project's source there past the admission wait.
     SourceBusy,
+    /// Excluded by a read-only diagnostic preview re-query (e.g., after a
+    /// client-side live-checkout refusal probe, `bd-1tash`).
+    PreviewExcluded,
 }
 
 impl ProjectExclusion {
@@ -5628,6 +5662,7 @@ impl ProjectExclusion {
             Self::SourceFenced(_) => "project.source_fenced",
             Self::LiveCheckout => "project.live_checkout_fenced",
             Self::SourceBusy => "project.source_busy_fenced",
+            Self::PreviewExcluded => "project.preview_excluded",
         }
     }
 
@@ -5641,6 +5676,7 @@ impl ProjectExclusion {
                 "this worker's live checkout of the project refused a source sync".into()
             }
             Self::SourceBusy => "another owner holds this project's source on this worker".into(),
+            Self::PreviewExcluded => "excluded by diagnostic preview".into(),
         }
     }
 }
@@ -10440,6 +10476,85 @@ mod tests {
                 "{id}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn dry_run_preview_exclude_worker_is_preview_only_and_steers_selection() {
+        let _guard = test_guard!();
+        // Real (non-dry-run) selections must reject exclude_worker.
+        assert!(
+            parse_request("GET /select-worker?project=p&cores=2&exclude_worker=ts1").is_err(),
+            "exclude_worker must be rejected when dry_run is false"
+        );
+        let ApiRequest::SelectWorker {
+            dry_run,
+            preview_excluded_workers,
+            ..
+        } = parse_request(
+            "GET /select-worker?project=p&cores=2&dry_run=1&exclude_worker=ts1&exclude_worker=ovh-a",
+        )
+        .unwrap()
+        else {
+            panic!("expected SelectWorker");
+        };
+        assert!(dry_run);
+        assert_eq!(
+            preview_excluded_workers,
+            vec![WorkerId::new("ts1"), WorkerId::new("ovh-a")]
+        );
+
+        let pool = WorkerPool::new();
+        for id in ["ts1", "ovh-a", "vmi1"] {
+            pool.add_worker(make_test_worker(id, 8)).await;
+            set_test_build_disk(&pool, id, 100.0).await;
+        }
+        let ctx = make_test_context(pool);
+        // Existing live-checkout fence on ovh-a should retain its stronger cause.
+        ctx.history.fence_live_checkout("sbh", "ovh-a");
+        let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
+            job_mode: false,
+            project: "sbh".to_string(),
+            command: Some("cargo clippy".to_string()),
+            command_priority: CommandPriority::Normal,
+            estimated_cores: 2,
+            disk_headroom_gib: 0,
+            preferred_workers: vec![],
+            toolchain: None,
+            required_runtime: RequiredRuntime::None,
+            classification_duration_us: None,
+            required_tools: Vec::new(),
+            hook_pid: None,
+        };
+        let response = handle_select_worker_dry_run_with_options(
+            &ctx,
+            &request,
+            None,
+            &[WorkerId::new("ts1"), WorkerId::new("ovh-a")],
+        )
+        .await;
+        assert_eq!(response.worker.as_ref().unwrap().id.as_str(), "vmi1");
+        let diag = response.diagnostics.as_ref().unwrap();
+        let ts1 = diag
+            .workers
+            .iter()
+            .find(|w| w.worker_id.as_str() == "ts1")
+            .unwrap();
+        assert_eq!(
+            ts1.reason_codes,
+            vec!["active_project_exclusion", "project.preview_excluded"]
+        );
+        let ovh = diag
+            .workers
+            .iter()
+            .find(|w| w.worker_id.as_str() == "ovh-a")
+            .unwrap();
+        assert_eq!(
+            ovh.reason_codes,
+            vec!["active_project_exclusion", "project.live_checkout_fenced"]
+        );
     }
 
     #[test]
