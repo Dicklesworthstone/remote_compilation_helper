@@ -1606,15 +1606,14 @@ readiness.
 
 ## Validation and remaining work
 
-The retained legacy launcher regression suite executes the script entry point and
-real exec, filesystem, pipes and signals with a clearly marked native-driver
-**double**. It does not execute Rust, Cargo, TLS or bubblewrap. Python site startup
-is omitted in subprocess fixtures so unrelated installed hooks do not own test
-lifecycle. Separate Rust tests call the actual source preparation API and cover
-exclusive paths, old-checkout independence, malformed specs and recovery refusal.
+The legacy scripted launcher (`scripts/cargo-rabs`) and its Python test script are
+**retired** under RULE 0.75 (Rust-only). Use the native Rust `rabs-cli` executables
+(`cargo-rabs`, `rabs-cargo`, `rabs-recover`, `rabs-install`) and their Rust tests.
+Separate Rust tests call the actual source preparation API and cover exclusive paths,
+old-checkout independence, malformed specs and recovery refusal.
 
 ```sh
-python3 -I -S scripts/tests/test_cargo_rabs_canonical.py -v
+rch exec -- cargo test -p rabs-cli --locked
 rch exec -- cargo test -p rabsd --bin rabsd worker_exec::prepared_build --locked
 rch exec -- cargo test -p rabsd --test cargo_vendor_prepare registry:: --locked
 rch exec -- cargo test -p rabs-sandbox --lib cargo_home --locked
@@ -3716,7 +3715,7 @@ offer or zero. No extra round trip is added, and the existing four-frame upload
 window remains unchanged. The coordinator imports a selected prefix only once,
 checks the complete file and still requires the final complete-tree seal. This
 also applies to declared Cargo-home registry inputs. Wire version
-`canonical-compile-remote-v12` and the exact tool build identity must match before
+`canonical-compile-remote-v13` and the exact tool build identity must match before
 the service admits inputs; update the client and service together.
 
 The preparation budget bounds snapshot capture. Readiness grants the existing
@@ -4116,7 +4115,7 @@ the client and cannot downgrade a client's required release-authorization policy
 Install matching client and coordinator binaries: paged source and artifact
 manifests, source-file and partial-prefix negotiation, SDK file/prefix and image
 reuse, artifact missing-file/prefix selection and operation reattachment use wire
-version `canonical-compile-remote-v12`, while existing client and service JSON
+version `canonical-compile-remote-v13`, while existing client and service JSON
 profile versions remain unchanged. Older wire versions refuse before upload or
 execution.
 

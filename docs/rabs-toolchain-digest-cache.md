@@ -7,7 +7,8 @@ make a cache hit authoritative and does not enable remote worker execution.
 
 ## Using it
 
-The existing `scripts/cargo-rabs` launcher supplies an absolute `RABS_STATE_DIR`.
+The installed native `cargo-rabs` launcher (from `rabs-cli`; the legacy
+`scripts/cargo-rabs` wrapper is retired) supplies an absolute `RABS_STATE_DIR`.
 On qualified Linux x86-64 and AArch64 hosts, the first toolchain warm opens
 `$RABS_STATE_DIR/toolchain-digests.v1`. The state directory must already exist,
 be owned by the daemon's user, and not be writable by group or other users.
@@ -66,8 +67,10 @@ cargo test -p rabsd --lib edge::live_facts::toolchain_hashing --locked
 The tests cover restart reuse through the production hashing path, changed
 inputs, boot/namespace invalidation, corruption, contradictory records, torn
 appends, private-file checks, lock ownership, capacity and typed encoding.
-Running these tests is not a substitute for the real Cargo acceptance suite:
+Running these tests is not a substitute for the native Rust live Cargo acceptance suites
+(the legacy `scripts/test_rabs_live.py` script is retired under RULE 0.75):
 
 ```sh
-python3 scripts/test_rabs_live.py
+cargo test -p rabs-wrap --test live_cargo_layout --locked -- --nocapture
+cargo test -p rabsd --test bd_qyobv_replay_telemetry --locked -- --nocapture
 ```

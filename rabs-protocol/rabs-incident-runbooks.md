@@ -1,15 +1,53 @@
 # RABS Incident Runbooks (bead R008)
 
-Machine-readable twin: `rabs-protocol/src/incident_bundle.rs` — a
-test pins every class anchor below against that registry, so these
-runbooks cannot drift from the code. Each incident class has six
-facets: detection signal, automatic containment, operator commands,
-evidence bundle, recovery path, and a regression-test requirement
-(an incident is not closed until its regression test exists).
+Machine-readable twin: `rabs-protocol/src/incident_bundle.rs` — both
+`rabs-protocol` unit checks and the executable packaged-binary suite in
+`rch/tests/r013_handbook_verification.rs` pin every incident class, required
+Section 173 document, dispatched CLI entry point, and copy-parity invariant
+against the compiled Rust binaries, so these runbooks cannot drift from live
+dispatch. Each incident class has six facets: detection signal, automatic
+containment, operator commands, evidence bundle, recovery path, and a
+regression-test requirement (an incident is not closed until its regression
+test exists).
+
+## Installed Command Prerequisites & Dispatch Contract
+
+Every operator command advertised in this handbook maps to a packaged Rust
+entry point that is executed and verified in isolation (distinguishing
+**read-only inspection**, **recommendations**, **offline maintenance requiring
+daemon drain**, **state-mutating rollout/rollback controls**, **absent
+evidence**, and **unsupported legacy commands**):
+
+- **Packaged `rch` binary (`rch/src/main.rs`):**
+  - `rch why action <KEY> [--cas-root <DIR>]` — read-only single-snapshot inspection of recorded action state (`--json` envelope + human output; never migrates, repairs, or authorizes serving).
+  - `rch why miss --prior-key <PRIOR> --current-key <CURRENT> [--cas-root <DIR>]` and `rch why miss --prior <FILE> --current <FILE>` — read-only verified key-input diff (`--json` + human; `key_identity_only: true`).
+  - `rch why refusal --outcome <first-seen|serving-blocked|trust-refused|materialization-unavailable>` — read-only index-level refusal code explanation (`--json` + human).
+  - `rch why fragmentation [--cas-root <DIR>] [--limit <1..=4096>]` — read-only privacy-safe digest fragmentation ranking (`--json` + human).
+  - `rch doctor --fleet [--json] [--fleet-manifest <PATH>] [--fleet-timeout-ms <MS>]` — read-only fleet schema/protocol compatibility doctor (exits `0` compatible, `1` partial probe failure, `2` incompatible).
+  - `rch rabs doctor [--cas-root <DIR>] [--min-seq-lag <SEQS>]` — read-only stale-operation and stale-pin recommendations (never mutates store).
+  - `rch rabs locate <OBJECT_KEY> [--cas-root <DIR>]` — read-only physical replica location and raw checksum check (`verified_raw`).
+  - `rch rabs quarantine list [--cas-root <DIR>] [--scope <location|logical-object|action-entry>]` and `rch rabs quarantine inspect <SCOPE> <SUBJECT> [--cas-root <DIR>]` — read-only quarantine inspection.
+  - `rch rabs quarantine verify <location|logical-object> <SUBJECT> [--cas-root <DIR>]` and `rch rabs quarantine release <SCOPE> <SUBJECT> --receipt-id <ID> [--cas-root <DIR>]` — offline maintenance (drain owning `rabsd` first); issues incident-bound repair receipt and verifies bytes again before releasing hold.
+  - `rch rabs verify [--cas-root <DIR>]` — offline CAS integrity scrub and verified-donor repair (drain owning `rabsd` first).
+  - `rch rabs worker reconcile <WORKER> [--cas-root <DIR>]` — offline departed-worker session/location reconciliation with complete filesystem inventory precheck (drain owning `rabsd` first).
+  - `rch rabs gc plan [--cas-root <DIR>]` / `rch rabs gc history [--cas-root <DIR>]` (read-only) and `rch rabs gc run [--cas-root <DIR>]` (offline maintenance).
+  - `rch rabs inventory [--cas-root <DIR>] [--l2-root <DIR>] [--allow-namespace <NS>]` — read-only L1/L2 inventory with namespace existence-hiding.
+  - `rch rabs telemetry [--cas-root <DIR>]` — read-only durable CAS telemetry snapshot.
+  - `rch rabs release-verdict show [--cas-root <DIR>] [--build <ID>]` (read-only) and `rch rabs release-verdict record --corpus <NAME> --replayed <N> [--cas-root <DIR>]` (offline maintenance).
+  - `rch rabs mode {show, set, resolve}` / `rch rabs canary {configure, evaluate, peer-ack}` / `rch rabs rollback` — versioned persisted rollout configuration (`rollout-config.v1.json`) and fail-closed one-command rollback requiring confirmed in-flight drain.
+- **Standalone packaged native RABS binaries (installed via `rabs-install`; legacy `scripts/cargo-rabs` scripted launcher is retired):**
+  - `rabsd --coord-status` — read-only live daemon status probe over `RABS_SOCKET_PATH`.
+  - `rabs-replay {inspect, replay, pair, gate}` — standalone corpus inspection, paired stock-vs-RABS replay, and release-gate harness.
+  - Nine-tool native bundle (`rabs-install`): `cargo-rabs`, `rabs-cargo`, `rabs-wrap`, `rabsd`, `rabs-wkr`, `rabs-cargo-root`, `rabs-delivery-cas`, `rabs-recover`, `rabs-install`.
+  - Nextest prerequisite (`rabs-cargo --local|--remote|--worker -- nextest run ...`): the captured toolchain must contain an ordinary executable `bin/cargo-nextest` alongside `bin/cargo`.
+- **Explicitly Unsupported / Not Dispatched Legacy Command Names (fail closed with non-zero CLI parse error):**
+  - `rch inspect action`, `rch inspect object`, `rch inspect operation`, `rch inspect worker`, `rch inspect cache` — **UNSUPPORTED**; use `rch why action`, `rch rabs locate`/`verify`/`quarantine`, `rch rabs doctor`/`worker reconcile`, `rch doctor --fleet`, and `rch rabs gc plan`/`inventory`/`telemetry`.
+  - `rch why crate`, `rch why rebuild`, `rch why worker`, `rch why volatile`, `rch why slow` — **UNSUPPORTED**; use `rch why {action, miss, refusal, fragmentation}`, `rch rabs doctor`, `rabsd --coord-status`, and `rabs-replay pair`.
+  - `rch rabs status`, `rch rabs replay`, `rch rabs shadow-report`, `rch rabs action`, `rch rabs operation`, `rch rabs object`, `rch rabs cache`, `rch rabs advise`, `rch rabs benchmark`, `rch rabs protocol` — **UNSUPPORTED**; use `rabsd --coord-status`, `rabs-replay`, `rch rabs {telemetry, doctor, locate, verify, quarantine, gc, inventory, worker, mode, canary, rollback, release-verdict}`, and `rch doctor --fleet`.
 
 **Read recorded action state**
 
-The action lookup used below now reads the daemon's existing metadata directly:
+The action lookup used below reads the daemon's existing metadata directly:
 
 ```sh
 rch why action <64-hex-action-key> --cas-root /path/to/rabs-state/cas
@@ -18,10 +56,10 @@ rch --json why action <action-key> --cas-root /path/to/rabs-state/cas
 
 Keys may also use the full `rabs.action-key.sha256.v1:<64-hex>` form. Without
 `--cas-root`, lookup uses `RABS_STATE_DIR/cas`, then
-`~/.cache/rch/rabs-state/cas`. The database must already exist and have the
-supported schema (25 or 26). Inspection opens it read-only and does not initialize or
-migrate it. All report sections come from one snapshot, including live WAL
-data while the coordinator is writing.
+`~/.cache/rch/rabs-state/cas`. The database must already exist and have a
+supported schema (25, 26, or 27). Inspection opens it read-only and does not
+initialize or migrate it. All report sections come from one snapshot, including
+live WAL data while the coordinator is writing.
 
 | Observation code | Meaning in the inspected tables |
 | --- | --- |
@@ -47,9 +85,10 @@ it. Matching historical partial records can be completed on a new admission.
 Requests refused by availability, pressure, capacity or authority checks do
 not add component records. Historical actions that are never admitted again
 may still have no component evidence or key header. Schema 25 has no header
-table and reports `breakdown_header: null`; schema 26 also preserves missing
-historical headers until a matching descriptor is admitted again. Runtime
-serving classes are never substituted for canonical numeric action classes.
+table and reports `breakdown_header: null`; schemas 26 and 27 also preserve
+missing historical headers until a matching descriptor is admitted again.
+Runtime serving classes are never substituted for canonical numeric action
+classes.
 
 `serving_authorization_evaluated` is always `false`: a stored `servable` value
 does not evaluate the coordinator's current authority, clock epoch, requested
@@ -100,12 +139,15 @@ the two input modes cannot be mixed.
   candidate classifying `SemanticDivergence` (A018).
 - **Contain:** automatic — quarantine the ACTION key; serving for it
   stops fleet-wide; both candidates preserved.
-- **Operate:** `rch why action KEY`; `rch inspect action KEY`;
-  compare the two attempt evidence bundles.
+- **Operate:** `rch why action KEY --cas-root CAS` (read-only);
+  `rch rabs quarantine list --scope action-entry --cas-root CAS` and
+  `rch rabs quarantine inspect action-entry KEY --cas-root CAS` (read-only);
+  `rch rabs rollback --reason "divergence"` if a canary cohort triggered it.
 - **Evidence:** both canonical manifests, both attempt evidence
   bundles, the key breakdown, the projection decision.
 - **Recover:** root-cause the unsound key component; ship the key
-  fix; epoch-bump if the fix changes key semantics; un-quarantine.
+  fix; epoch-bump if the fix changes key semantics; drain owning `rabsd` and
+  release only after verified repair receipt.
 - **Regression:** a fixture reproducing the divergence must land
   red-then-green with the fix.
 
@@ -115,11 +157,17 @@ the two input modes cannot be mixed.
   or the T044 collision quarantine firing.
 - **Contain:** automatic — the object is quarantined (never served);
   peers re-fetch from source.
-- **Operate:** `rch inspect object DIGEST`; check storage health.
+- **Operate:** `rch rabs locate OBJECT_KEY --cas-root CAS` (read-only raw
+  digest verification); `rch rabs quarantine list --cas-root CAS` (read-only);
+  after draining `rabsd`, run `rch rabs verify --cas-root CAS`, restore trusted
+  bytes, then run `rch rabs quarantine verify location PATH --cas-root CAS` and
+  `rch rabs quarantine release location PATH --receipt-id ID --cas-root CAS`.
 - **Evidence:** the stored bytes (quarantined copy), expected digest,
   observed digest, storage-path metadata.
-- **Recover:** re-ingest from an authoritative source; if disk-level,
-  run storage diagnostics before re-admitting the volume.
+- **Recover:** re-ingest or restore verified raw bytes from an authoritative
+  source; prove bytes match via `rch rabs quarantine verify` and `release`;
+  confirm `rch rabs quarantine list` returns empty and `rch rabs locate`
+  reports `verified_raw: true` before resuming service.
 - **Regression:** corruption-injection fixture over the read path.
 
 ## publication-fence-violation
@@ -128,11 +176,15 @@ the two input modes cannot be mixed.
   incarnation (F029) or after an F031 tombstone.
 - **Contain:** automatic — the publication refuses (fenced); the
   worker's lease is not renewed.
-- **Operate:** `rch why worker DECISION-ID`; inspect fence sequence.
+- **Operate:** `rch rabs doctor --cas-root CAS` (read-only stale-op/pin
+  recommendations); `rch rabs telemetry --cas-root CAS` (read-only counts);
+  after draining `rabsd`, run `rch rabs worker reconcile WORKER --cas-root CAS`
+  to end departed sessions and repair drifted metadata.
 - **Evidence:** the fencing tokens (expected vs presented), the
   publication record, the worker identity row.
-- **Recover:** the worker re-registers with a fresh incarnation;
-  no data repair needed (the fence held).
+- **Recover:** reconcile the departed worker incarnation offline; the worker
+  re-registers with a fresh incarnation; no data repair needed when the fence
+  held.
 - **Regression:** the F029/F031 fence suites already gate; add the
   new ordering if the violation found a hole.
 
@@ -142,11 +194,15 @@ the two input modes cannot be mixed.
   reap sweep finds unowned process groups or temp dirs.
 - **Contain:** automatic — kill the process group; reap the temp
   tree under the crash-cleanup policy.
-- **Operate:** `rch inspect operation OP-ID`; review the crashpack.
+- **Operate:** `rch rabs doctor --cas-root CAS` (read-only stale-operation
+  check); `rabsd --coord-status` (read-only live daemon status); after draining
+  `rabsd`, run `rch rabs worker reconcile WORKER --cas-root CAS` and inspect the
+  offline maintenance receipt and orphan report.
 - **Evidence:** the G011 crash scene, obligation table snapshot,
   process/resource inventory.
-- **Recover:** verify the reap; if obligations leaked, the G-series
-  supervision bug is the incident, not the orphan.
+- **Recover:** verify the reap and post-reconcile `rch rabs doctor`; if
+  obligations leaked, the G-series supervision bug is the incident, not the
+  orphan.
 - **Regression:** a cancellation-at-that-await fixture (G012 lab).
 
 ## protocol-compatibility-failure
@@ -155,10 +211,13 @@ the two input modes cannot be mixed.
   flagging skew.
 - **Contain:** automatic — refused sessions stay refused (fail
   closed); no downgrade.
-- **Operate:** `rch doctor --fleet` (read-only; supports `--json`, `--fleet-manifest <PATH>`, `--fleet-timeout-ms <MS>`; exits `0` healthy, `1` partial failure, `2` incompatible; stale-pin checks remain on `rch rabs doctor`); follow its remediation lines.
+- **Operate:** `rch doctor --fleet` (read-only; supports `--json`,
+  `--fleet-manifest <PATH>`, `--fleet-timeout-ms <MS>`; exits `0` healthy, `1`
+  partial failure, `2` incompatible); stale-pin checks remain on
+  `rch rabs doctor --cas-root CAS`; follow its remediation lines.
 - **Evidence:** both hellos, the doctor report, deploy timeline.
-- **Recover:** upgrade the older side per the doctor; verify with a
-  fresh doctor run.
+- **Recover:** upgrade the older side per the doctor; verify return to normal
+  with a fresh `rch doctor --fleet` exit `0` run.
 - **Regression:** T009 upgrade-matrix case for the failing pair.
 
 ## worker-identity-mismatch
@@ -167,8 +226,10 @@ the two input modes cannot be mixed.
   not match the pinned worker key.
 - **Contain:** automatic — the connection refuses; the worker is
   excluded from scheduling (I008 hard exclusion).
-- **Operate:** `rch inspect worker WORKER-ID`; audit the identity
-  store rotation log.
+- **Operate:** `rch doctor --fleet` (read-only peer compatibility and identity
+  probe); `rch workers list` (configured fleet inventory); after draining
+  `rabsd`, run `rch rabs worker reconcile WORKER --cas-root CAS` to fence any
+  stale sessions for the excluded worker.
 - **Evidence:** presented vs pinned identity, rotation history,
   connection metadata.
 - **Recover:** if legitimate rotation: re-pin through the S001
@@ -183,8 +244,10 @@ the two input modes cannot be mixed.
 - **Contain:** automatic — the artifact's namespace is marked
   nonshareable and pulled from serving; the S003 tokens for the
   affected slot are revoked immediately.
-- **Operate:** rotate the exposed secret at its source FIRST; then
-  `rch inspect object` the exposure path.
+- **Operate:** rotate the exposed secret at its source FIRST; then inspect
+  exposure paths read-only with `rch rabs locate OBJECT_KEY --cas-root CAS`,
+  `rch rabs quarantine list --cas-root CAS`, and
+  `rch why action KEY --cas-root CAS`.
 - **Evidence:** the redaction outcome, the artifact identity, the
   slot name (never the value), the delivery audit trail.
 - **Recover:** rotated secret + re-run of affected actions under the
@@ -197,10 +260,14 @@ the two input modes cannot be mixed.
 - **Detect:** S008 disk/temp quota refusals; store write failures.
 - **Contain:** automatic — per-peer quotas already bound the blast
   radius; retention (P008/H-series) evicts by policy.
-- **Operate:** `rch inspect cache`; review retention policy sizing.
+- **Operate:** `rch rabs gc plan --cas-root CAS` and
+  `rch rabs gc history --cas-root CAS` (read-only dry-run and prior deltas);
+  `rch rabs inventory --cas-root CAS` and `rch rabs telemetry --cas-root CAS`
+  (read-only footprint); drain owning `rabsd` before `rch rabs gc run`.
 - **Evidence:** quota counters, largest-namespace table, eviction
   log.
-- **Recover:** raise quota or tighten retention; verify headroom.
+- **Recover:** raise quota or run offline `rch rabs gc run` with bounded
+  budget; verify headroom via `rch rabs inventory` and `rch rabs telemetry`.
 - **Regression:** quota-exhaustion fixture stays bounded (S008).
 
 ## scheduler-pressure-collapse
@@ -209,9 +276,13 @@ the two input modes cannot be mixed.
   admission refusals spiking.
 - **Contain:** automatic — brownout sheds speculative load first
   (I012); hard exclusions protect collapsing workers (I008).
-- **Operate:** `rch why slow BUILD-ID`; review I014 storm telemetry.
+- **Operate:** `rabsd --coord-status` (read-only live daemon pressure and
+  queue counters); `rch rabs telemetry --cas-root CAS` (read-only durable
+  counts); `rabs-replay pair --rabs-socket SOCK ...` for real monotonic
+  scheduler-wait measurement; `rch rabs mode set` / `rch rabs rollback` if
+  speculation or canary traffic must be shed immediately.
 - **Evidence:** pressure receipts, brownout decisions, queue depths.
-- **Recover:** capacity returns → brownout lifts by its own
+- **Recover:** capacity returns -> brownout lifts by its own
   hysteresis; review pool sizing (I013/I017).
 - **Regression:** an I014 storm scenario at the collapse shape.
 
@@ -221,7 +292,9 @@ the two input modes cannot be mixed.
   obligations after its deadline (G002/G010 supervision).
 - **Contain:** automatic — escalate kill to the process group;
   fence the attempt (F031) so late output is dead.
-- **Operate:** `rch inspect operation OP-ID`; pull the crashpack.
+- **Operate:** `rch rabs doctor --cas-root CAS` (read-only stale-operation
+  diagnosis); `rabsd --coord-status` (read-only live daemon view); after
+  draining `rabsd`, run `rch rabs worker reconcile WORKER --cas-root CAS`.
 - **Evidence:** the cancellation timeline (sequence-stamped), the
   await-point inventory, the crash scene.
 - **Recover:** kill + reap verified; the hang's await point gets a
@@ -235,8 +308,10 @@ the two input modes cannot be mixed.
 - **Contain:** automatic — both records preserved; the identity is
   quarantined from serving (never pick a winner silently — the
   T044/H003 posture).
-- **Operate:** `rch inspect action KEY`; compare publication
-  records.
+- **Operate:** `rch why action KEY --cas-root CAS` (read-only publication
+  comparison); `rch rabs quarantine list --cas-root CAS` and
+  `rch rabs quarantine inspect action-entry KEY --cas-root CAS` (read-only);
+  `rch rabs doctor --cas-root CAS` (read-only recommendations).
 - **Evidence:** both records, their sequence provenance, the
   authority matrix rows in force.
 - **Recover:** the A005 authority rules decide; if they cannot, the
@@ -250,8 +325,9 @@ the two input modes cannot be mixed.
   keys.
 - **Contain:** automatic — affected families demote to the
   path-preserving/local lane (D030) until stable.
-- **Operate:** `rch why miss` on sampled misses; read the component
-  histogram.
+- **Operate:** `rch why miss --prior-key PRIOR --current-key CURRENT --cas-root CAS`
+  on sampled misses (read-only); `rch why fragmentation --cas-root CAS` to read
+  the privacy-safe component histogram (read-only).
 - **Evidence:** breakdown diffs, the fragmenting component's
   histogram, recent key-code changes.
 - **Recover:** fix the unstable component; F014/F015 must pass;
@@ -263,8 +339,9 @@ the two input modes cannot be mixed.
 - **Detect:** hit rate sags while Q011 shows variant spread rising.
 - **Contain:** none automatic — this is an efficiency incident, not
   a correctness one; serving stays sound.
-- **Operate:** run the Q011 analyzer; apply its costed convergence
-  recommendations (R010 dashboard).
+- **Operate:** `rch why fragmentation --cas-root CAS --limit 500` (read-only
+  Q011 component ranker); `rch rabs telemetry --cas-root CAS` (read-only
+  durable serving breakdown).
 - **Evidence:** the analyzer report, per-category waste, the
   convergence deltas over time.
 - **Recover:** converge the top fragmenter; re-measure.
@@ -282,49 +359,56 @@ the two input modes cannot be mixed.
 
 - **Standing:** `VERIFIED`
 - **Schemas:** `rabs.local-wrapper@1`, `rabs.application@1`, `atp.transport@0`
-- **Profile Boundary:** Single-trust-domain fleet (local wrapper, local edge daemon `rabsd`, coordinator, remote workers `rabs-wkr`).
+- **Profile Boundary:** Single-trust-domain fleet (native Rust `rabs-wrap`/`rabs-cargo`/`cargo-rabs` frontends, local edge daemon `rabsd`, coordinator, remote workers `rabs-wkr`; legacy scripted `scripts/cargo-rabs` launcher is retired).
 - **Non-Claim Boundary:** `DEFERRED` cross-organization untrusted multi-tenant federation; `NON-CLAIM` zero-overhead local builds when daemon is unreachable (fail-open bounded to `<5ms`).
-- **Operator Surfaces:** `rch rabs status`, `rch rabs doctor`, `rch why`
+- **Operator Surfaces:** `rabsd --coord-status`, `rch rabs doctor`, `rch rabs telemetry`, `rch why action`
+- **Executable Verification:** `rch/tests/r013_handbook_verification.rs`, `rabsd/tests/r012_canary_rollback_rehearsal.rs`
 
 ## doc-02-action-key-contract
 
 - **Standing:** `VERIFIED`
 - **Schemas:** `rabs.action-key@1`, `rabs.action-family-key@1`, `rabs.action-key-breakdown@1`, `rabs.dependency-projection@1`, `rabs.observed-input-recipe@1`
-- **Profile Boundary:** SHA-256 domain-separated (`rabs.action-key.sha256.v1`) canonical descriptors over byte-exact inputs, rustc compiler identity, and `v1` exact-artifact dependency projection.
+- **Profile Boundary:** SHA-256 domain-separated (`rabs.action-key.sha256.v1`) canonical descriptors over byte-exact inputs, rustc compiler identity, and `v1` exact-artifact dependency projection; CAS inspection supports metadata schemas 25, 26, and 27 read-only.
 - **Non-Claim Boundary:** `REJECTED` path-sensitive raw host strings in portable keys; `OPEN` semantic export-surface `.rmeta` projection until corpus equivalence gates pass.
-- **Operator Surfaces:** `rch why action`, `rch why miss`, `rch rabs action show`
+- **Operator Surfaces:** `rch why action`, `rch why miss`, `rch why refusal`, `rch why fragmentation`
+- **Executable Verification:** `rch/tests/r013_handbook_verification.rs`, `rabs-cas/src/action_inspection.rs`
 
 ## doc-03-canonical-execroot-contract
 
-- **Standing:** `VERIFIED`
+- **Standing:** `PARTIAL`
 - **Schemas:** `rabs.build-path-semantic-policy@1`
 - **Profile Boundary:** Canonical `/rabs/execroot/{work,out,deps,sysroot,tmp}` layout on Linux user/mount namespaces with deterministic `-ffile-prefix-map` / `--remap-path-prefix`.
 - **Non-Claim Boundary:** `PARTIAL` macOS host-sandbox path-remapped fallback when Linux namespace isolation is unavailable; `NON-CLAIM` bit-identical paths for `SubscriberPathPreserving` local lanes.
-- **Operator Surfaces:** `rch rabs doctor`, `rch why volatile`, `incident_bundle`
+- **Operator Surfaces:** `rch rabs doctor`, `rch why refusal`, `incident_bundle`
+- **Executable Verification:** `rabs-sandbox` unit/integration suites, `rch/tests/r013_handbook_verification.rs`
 
 ## doc-04-sandbox-policy-matrix
 
-- **Standing:** `VERIFIED`
+- **Standing:** `PARTIAL`
 - **Schemas:** `rabs.sandbox-semantic-policy@1`, `rabs.isolation-profile@1`, `rabs.source-capture-policy@1`
 - **Profile Boundary:** Per-`ActionClass` hermetic sandbox enforcement (`StrictHermeticLinux`, `StrictHermeticVm`, `HostSandboxAudit`, `DependencyImmutableFastPath`, `VolatileLocal`) with network disabled by default and `.gitignore` never treated as a security boundary.
 - **Non-Claim Boundary:** `BLOCKED` serving from `VolatileLocal` or `HostSandboxAudit` without matching trust policy; `NON-CLAIM` kernel-level containment on unprivileged non-Linux hosts without VM helper.
 - **Operator Surfaces:** `rch rabs doctor`, `rch why action`, `incident_bundle`
+- **Executable Verification:** `rabs-sandbox` policy tests, `rabs-wkr` Landlock/namespace tests, `rch/tests/r013_handbook_verification.rs`
 
 ## doc-05-rabs-atp-protocol-specification
 
 - **Standing:** `VERIFIED`
 - **Schemas:** `rabs.local-wrapper@1`, `rabs.application@1`, `atp.transport@0`, `rabs.reason-codes@1`
-- **Profile Boundary:** Length-framed canonical codecs, explicit `ATP/0` transport and `RABS/1` application negotiation, 0-RTT idempotent-only replay guard, and dedicated control-reserve / saturation latency gate.
+- **Profile Boundary:** Length-framed canonical codecs, explicit `ATP/0` transport and `RABS/1` application negotiation, canonical remote compile wire `canonical-compile-remote-v13` (client and service upgraded together), 0-RTT idempotent-only replay guard, and dedicated control-reserve / saturation latency gate.
 - **Non-Claim Boundary:** `REJECTED` implicit protocol downgrade or unauthenticated 0-RTT state mutation; `HYPOTHESIS` cross-WAN congestion superiority before shadow soak completion.
-- **Operator Surfaces:** `rch rabs protocol compatibility`, `rch rabs doctor`, `incident_bundle`
+- **Operator Surfaces:** `rch doctor --fleet`, `rch rabs doctor`, `rabsd --coord-status`, `incident_bundle`
+- **Executable Verification:** `rch/tests/fleet_compat_doctor_live.rs`, `rch/tests/r013_handbook_verification.rs`, `rabs-protocol` version-negotiation tests
 
 ## doc-06-object-cas-format-and-gc-policy
 
 - **Standing:** `VERIFIED`
 - **Schemas:** `rabs.object-manifest@1`, `rabs.artifact-bundle@1`, `rabs.chunking-profile@1`, `rabs.pack-format@1`, `rabs.metadata-store@1`
-- **Profile Boundary:** Acyclic bounded tree manifests, content-defined chunking, deterministic small-object packs, two-phase `PreparedResultOffered` -> `ActionResultCommitted` publication, and pin/lease-respecting GC watermark sweeps.
+- **Companion Document:** `docs/rabs-cas-maintenance.md`
+- **Profile Boundary:** Acyclic bounded tree manifests, content-defined chunking, deterministic small-object packs, two-phase `PreparedResultOffered` -> `ActionResultCommitted` publication, incident-bound quarantine verify/release (schema 27), and pin/lease-respecting GC watermark sweeps.
 - **Non-Claim Boundary:** `NON-CLAIM` serving unverified or partially closed blobs; `REPORTED` pack compaction ratios depend on workload crate graph shape.
-- **Operator Surfaces:** `rch rabs object stat`, `rch rabs gc plan`, `rch rabs quarantine list`
+- **Operator Surfaces:** `rch rabs locate`, `rch rabs verify`, `rch rabs gc plan`, `rch rabs gc history`, `rch rabs inventory`, `rch rabs quarantine list`
+- **Executable Verification:** `rch/tests/r013_handbook_verification.rs`, `rabs-cas` GC/scrub/quarantine tests
 
 ## doc-07-cancellation-and-obligation-contract
 
@@ -332,7 +416,8 @@ the two input modes cannot be mixed.
 - **Schemas:** `rabs.metadata-store@1`, `rabs.local-wrapper@1`
 - **Profile Boundary:** Reference-counted subscriber interests, quiescent last-subscriber drain, process-group/cgroup kill escalation (`SIGTERM` -> `SIGKILL`), and zero leaked obligations across every await point.
 - **Non-Claim Boundary:** `NON-CLAIM` instant teardown of unkillable kernel D-state I/O; `VERIFIED` attempt fencing ensures late outputs after cancellation are tombstoned.
-- **Operator Surfaces:** `rch rabs operation show`, `rch rabs worker reconcile`, `incident_bundle`
+- **Operator Surfaces:** `rch rabs doctor`, `rch rabs worker reconcile`, `rabsd --coord-status`, `incident_bundle`
+- **Executable Verification:** `rabsd` liveness/completion-reservation tests, `rch/tests/r013_handbook_verification.rs`
 
 ## doc-08-trust-provenance-policy
 
@@ -341,7 +426,8 @@ the two input modes cannot be mixed.
 - **Companion Document:** `docs/rabs-trust-model-v1.md`
 - **Profile Boundary:** Single administrative trust domain (V1), Ed25519 worker identity pinning, `Tier0`–`Tier5` trust evidence tiers, and non-shareable secret-tainted output quarantine.
 - **Non-Claim Boundary:** `DEFERRED` cross-domain peer cache sharing; `REJECTED` promotion of `Tier0`/`Tier1` records into shared remote serving without re-execution.
-- **Operator Surfaces:** `rch rabs quarantine inspect`, `rch why action`, `incident_bundle`
+- **Operator Surfaces:** `rch rabs quarantine inspect`, `rch rabs quarantine list`, `rch why action`, `incident_bundle`
+- **Executable Verification:** `rch/tests/r013_handbook_verification.rs`, `rabs-cas` trust-provenance tests
 
 ## doc-09-worker-admission-policy
 
@@ -349,58 +435,65 @@ the two input modes cannot be mixed.
 - **Schemas:** `rabs.isolation-profile@1`, `rabs.application@1`
 - **Profile Boundary:** Cryptographic identity handshake, toolchain digest equivalence, target-CPU/microarchitecture feature guard, PSI/disk headroom admission, and monotonic `WorkerBootGeneration` / `WorkerIncarnationId` fencing.
 - **Non-Claim Boundary:** `NON-CLAIM` scheduling onto workers with drifted schema fingerprints or unprobed sandbox capabilities.
-- **Operator Surfaces:** `rch rabs doctor`, `rch why worker`, `rch rabs worker reconcile`
+- **Operator Surfaces:** `rch doctor --fleet`, `rch rabs doctor`, `rch rabs worker reconcile`, `rch workers list`
+- **Executable Verification:** `rch/tests/fleet_compat_doctor_live.rs`, `rch/tests/r013_handbook_verification.rs`
 
 ## doc-10-wrapper-cargo-compatibility-matrix
 
-- **Standing:** `VERIFIED`
+- **Standing:** `PARTIAL`
 - **Schemas:** `rabs.local-wrapper@1`, `rabs.invocation-record@1`
 - **Companion Document:** `docs/rabs-canonical-cargo.md`
-- **Profile Boundary:** `RUSTC_WRAPPER` / `RUSTC_WORKSPACE_WRAPPER` interception, Cargo JSON diagnostic + early `.rmeta` pipelining notification, jobserver token hygiene, and `cargo check`/`build`/`test`/`clippy`/`nextest` classification.
-- **Non-Claim Boundary:** `PARTIAL` proc-macro host dylib cross-compilation caching; `BYPASSED` interactive/watch invocations execute locally by design.
-- **Operator Surfaces:** `rch rabs doctor`, `rch why miss`, `rch why rebuild`
+- **Profile Boundary:** Native Rust `rabs-wrap` (`RUSTC_WRAPPER`) / `rabs-cargo` / `cargo-rabs` interception (legacy scripted `scripts/cargo-rabs` is retired), Cargo JSON diagnostic + early `.rmeta` pipelining notification, jobserver token hygiene, and `cargo check`/`build`/`test`/`clippy`/`nextest run` support (`nextest run` requires an ordinary `bin/cargo-nextest` alongside `bin/cargo` in the captured toolchain, uses a separate private compilation family, enforces single-target/partition bounds, and excludes doctests).
+- **Non-Claim Boundary:** `PARTIAL` proc-macro host dylib cross-compilation caching; interactive/watch invocations execute locally by design; doctests are outside `nextest run`.
+- **Operator Surfaces:** `rch rabs doctor`, `rch why miss`, `rch why action`, `rabs-cargo`
+- **Executable Verification:** `rabs-cli` native launcher/nextest tests, `rabs-wrap` live Cargo layout tests, `rch/tests/r013_handbook_verification.rs`
 
 ## doc-11-rollout-and-rollback-guide
 
 - **Standing:** `VERIFIED`
 - **Schemas:** `rabs.application@1`, `rabs.metadata-store@1`
-- **Profile Boundary:** 14 independently scoped feature modes (`off` through `require-remote`), canary coordinator/worker cohort routing low-risk `RustcDependencyCompile` actions first, and one-command rollback (`execute_one_command_rollback`).
-- **Non-Claim Boundary:** `REJECTED` rollback past the coordinator's N-1 protocol compatibility floor without draining in-flight work.
-- **Operator Surfaces:** `rch rabs mode`, `rch rabs shadow-report`, `rch rabs status`
+- **Profile Boundary:** 14 independently scoped feature modes (`off` through `require-remote`) persisted in locked atomic `rollout-config.v1.json`, 6-dimension matched-cohort canary orchestration routing low-risk `RustcDependencyCompile` actions first, and fail-closed one-command rollback (`rch rabs rollback`) requiring confirmed in-flight drain while preserving active quarantines.
+- **Non-Claim Boundary:** `REJECTED` rollback with undrained in-flight actions or past the coordinator's N-1 protocol compatibility floor without draining.
+- **Operator Surfaces:** `rch rabs mode`, `rch rabs canary`, `rch rabs rollback`, `rch rabs release-verdict`, `rabsd --coord-status`
+- **Executable Verification:** `rabsd/tests/r012_canary_rollback_rehearsal.rs`, `rch/tests/r013_handbook_verification.rs`, `rabs-cas` rollout-config tests
 
 ## doc-12-incident-runbooks
 
 - **Standing:** `VERIFIED`
 - **Schemas:** `rabs.reason-codes@1`, `rabs.metadata-store@1`
 - **Companion Document:** `docs/rabs-incident-runbooks.md`
-- **Profile Boundary:** All 13 incident classes (`IncorrectResultDivergence` through `HitRateFragmentation`) with detection signal, automatic containment, operator commands, redaction-safe evidence bundle, recovery path, and regression-test closure gate.
-- **Non-Claim Boundary:** `NON-CLAIM` automatic containment for `HitRateFragmentation` (efficiency incident only; serving remains sound).
-- **Operator Surfaces:** `incident_bundle`, `rch rabs quarantine list`, `rch why`
+- **Profile Boundary:** All 13 incident classes (`IncorrectResultDivergence` through `HitRateFragmentation`) with detection signal, automatic containment, real dispatched operator commands, redaction-safe authoritative v2 evidence bundles, verified manual recovery + restore proof, and regression-test closure gate.
+- **Non-Claim Boundary:** `NON-CLAIM` automatic containment for `HitRateFragmentation` (efficiency incident only; serving remains sound); advisory templates never claim containment or recovery executed.
+- **Operator Surfaces:** `incident_bundle`, `rch rabs quarantine list`, `rch why action`, `rch doctor --fleet`
+- **Executable Verification:** `rch/tests/r013_handbook_verification.rs`, `rabs-protocol` authoritative incident-bundle tests
 
 ## doc-13-benchmark-methodology
 
 - **Standing:** `OBSERVED`
 - **Schemas:** `rabs.invocation-record@1`, `rabs.reason-codes@1`
 - **Companion Document:** `benchmarks/GATE_LEDGER.md`
-- **Profile Boundary:** Nearest-rank p50/p95/p99 integer latency percentiles, warm/cold/noop/leaf-edit/branch-switch scenarios, served-fraction permille accounting (`>900` permille long-run target), and live incumbent vs candidate comparison in the same invocation.
-- **Non-Claim Boundary:** `TARGET` `>90%` fleet `rustc` served fraction is `ReportedNotGated` until the Phase 5 / M16 frontier review; self-speedups are maintenance, never release wins.
-- **Operator Surfaces:** `rch rabs benchmark replay`, `rch rabs shadow-report`, `rch why slow`
+- **Profile Boundary:** Nearest-rank p50/p95/p99 integer latency percentiles, warm/cold/noop/leaf-edit/branch-switch scenarios, real monotonic action-lane scheduler waits and terminal-only served-fraction `[H/N, (H+U)/N]` bounds (`>900` permille long-run target), and live incumbent vs candidate cohort-paired comparison in the same invocation.
+- **Non-Claim Boundary:** `TARGET` `>90%` fleet `rustc` served fraction is `ReportedNotGated` until the Phase 5 / M16 frontier review; self-speedups (A/A) are maintenance, never release wins.
+- **Operator Surfaces:** `rabs-replay`, `rch rabs telemetry`, `rch rabs release-verdict`
+- **Executable Verification:** `rabsd/tests/bd_qyobv_replay_telemetry.rs`, `rabs-replay` CLI/benchmark tests
 
 ## doc-14-agent-command-palette
 
 - **Standing:** `VERIFIED`
 - **Schemas:** `rabs.reason-codes@1`, `rabs.action-key-breakdown@1`
-- **Profile Boundary:** Bounded JSON/TOON machine-readable outputs on stdout with diagnostics on stderr across `rch why {action,crate,miss,rebuild,worker,volatile,slow}` and `rch rabs {status,doctor,mode,replay,shadow-report,action,operation,object,quarantine,gc,worker,cache,advise,benchmark,protocol}`.
-- **Non-Claim Boundary:** `NON-CLAIM` unredacted environment/secret values in agent-visible JSON or TOON payloads.
-- **Operator Surfaces:** `rch why`, `rch rabs status`, `rch rabs advise`
+- **Profile Boundary:** Bounded JSON/TOON machine-readable outputs on stdout with diagnostics on stderr across real dispatched `rch why {action, miss, refusal, fragmentation}`, `rch rabs {gc, worker, doctor, verify, locate, quarantine, inventory, release-verdict, telemetry, mode, canary, rollback}`, `rch doctor --fleet`, `rabsd --coord-status`, and `rabs-replay {inspect, replay, pair, gate}`. Legacy command names (`rch inspect *`, `rch why {crate,rebuild,worker,volatile,slow}`, `rch rabs {status,replay,shadow-report,action,operation,object,cache,advise,benchmark,protocol}`) are explicitly unsupported and fail closed on CLI dispatch.
+- **Non-Claim Boundary:** `NON-CLAIM` unredacted environment/secret values in agent-visible JSON or TOON payloads; unsupported legacy command names never fall through to partial execution.
+- **Operator Surfaces:** `rch why`, `rch rabs`, `rch doctor --fleet`, `rabs-replay`
+- **Executable Verification:** `rch/tests/r013_handbook_verification.rs`
 
 ## doc-15-developer-contribution-guide
 
 - **Standing:** `VERIFIED`
 - **Schemas:** `rabs.action-key@1`, `rabs.local-wrapper@1`, `rabs.application@1`, `rabs.metadata-store@1`, `rabs.object-manifest@1`, `rabs.sandbox-semantic-policy@1`
-- **Profile Boundary:** Crate dependency-direction DAG (`rabs-protocol` leaf without Tokio/Asupersync/FS effects), `#![forbid(unsafe_code)]`, cold-namespace schema epoch bumps, and mandatory coverage-ledger + documentation currency checks in CI.
+- **Profile Boundary:** Crate dependency-direction DAG (`rabs-protocol` leaf without Tokio/Asupersync/FS effects), `#![forbid(unsafe_code)]`, Rust-only policy (RULE 0.75), cold-namespace schema epoch bumps, and mandatory coverage-ledger + executable documentation currency checks in local/RCH/`/dsr` verification.
 - **Non-Claim Boundary:** `REJECTED` compatibility shims, unversioned wire changes, or schema registry edits without matching documentation updates.
-- **Operator Surfaces:** `rch rabs doctor`, `rch rabs protocol compatibility`
+- **Operator Surfaces:** `rch doctor --fleet`, `rch rabs doctor`, `rch rabs release-verdict`
+- **Executable Verification:** `rabs-protocol/tests/dependency_budget.rs`, `rch-common/tests/no_python_guard.rs`, `rch/tests/r013_handbook_verification.rs`
 
 ## doc-16-unsafe-boundary-ledger-and-review-guide
 
@@ -410,4 +503,4 @@ the two input modes cannot be mixed.
 - **Profile Boundary:** Zero inline `unsafe` in RABS libraries; every privilege/namespace/seccomp/tracing boundary is isolated to audited helper binaries tracked with 6 required facets in `docs/rabs-unsafe-boundary-ledger.md`.
 - **Non-Claim Boundary:** `BLOCKED` shipping any privileged helper binary whose path is absent from `docs/rabs-unsafe-boundary-ledger.md` or lacks fuzz/review metadata.
 - **Operator Surfaces:** `rch rabs doctor`, `incident_bundle`
-
+- **Executable Verification:** workspace `#![forbid(unsafe_code)]` compilation, `rch/tests/r013_handbook_verification.rs`

@@ -188,9 +188,10 @@ RABS_DEPENDENCY_WORKER_ID=leaf-worker \
 RABS_DEPENDENCY_WORKER_SPKI_SHA256=REPLACE_WITH_WORKER_SPKI_SHA256 \
 CARGO_RABS_DAEMON="$PWD/target/debug/rabsd" \
 CARGO_RABS_WRAP="$PWD/target/debug/rabs-wrap" \
-  ./scripts/cargo-rabs --rabs-no-start --rabs-require-daemon \
+  cargo-rabs --rabs-no-start --rabs-require-daemon \
     check --locked --manifest-path /absolute/project/Cargo.toml
 ```
+*(Install `cargo-rabs` from `rabs-cli` via `rabs-install`; the legacy `./scripts/cargo-rabs` wrapper is retired.)*
 
 The first eligible request starts a complete toolchain capture in the
 background. A waiting wrapper receives `remote-toolchain-pending` and retries
@@ -442,9 +443,10 @@ RABS_COORD_TLS_CERT=/credentials/coordinator.pem \
 RABS_COORD_TLS_KEY=/credentials/coordinator.key \
 CARGO_RABS_DAEMON="$PWD/target/debug/rabsd" \
 CARGO_RABS_WRAP="$PWD/target/debug/rabs-wrap" \
-  ./scripts/cargo-rabs --rabs-require-daemon \
+  cargo-rabs --rabs-require-daemon \
     check --locked --manifest-path /absolute/project/Cargo.toml
 ```
+*(Uses the installed native `cargo-rabs` binary from `rabs-cli`; `./scripts/cargo-rabs` is retired.)*
 
 This starts a live daemon if needed. Subsequent invocations retain the exported
 pool selection so the launcher checks the attached daemon's exact normalized

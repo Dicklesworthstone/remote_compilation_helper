@@ -48,7 +48,8 @@ combine with `--rabs-remote` or `--rabs-canonical`.
 
 ## Cargo behavior and lifetime
 
-The Python launcher makes one `exec` handoff to the native helper. The helper
+The native `cargo-rabs` launcher (built from `rabs-cli`, replacing the retired
+Python launcher) makes one `exec` handoff to the native helper. The helper
 spawns a self-exec trampoline, which joins and verifies the exact new cgroup
 before executing Cargo. This closes the usual spawn-then-attach race: Cargo
 cannot fork a compiler before attachment. No unsafe `pre_exec` hook is used.
@@ -102,7 +103,7 @@ Cargo-root/frontier broker or distributed fairness work.
 Production-module tests cover strict configuration, actual-cgroup filesystem
 checks, complete `populated` parsing and pidfd signals to an owned real child.
 The shared HostBudget tests cover weighted contention, durable crash quarantine
-and immutable state identity. Python tests exercise the launcher's handoff,
+and immutable state identity. Native `rabs-cli` launcher tests exercise the handoff,
 byte-preserving arguments, inherited jobserver FDs, refusal and installation;
 their native-helper double is not cgroup evidence.
 

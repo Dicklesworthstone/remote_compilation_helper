@@ -130,16 +130,16 @@ continues to use the saved prepared request or original daemon-owned job, not
 fresh values from the profile or current shell. It does not recapture, allocate
 another request, or reexecute the build.
 
-Run the frontend regression suite with:
+Run the native Rust frontend regression suite (the legacy Python launcher and its
+`scripts/tests/test_cargo_rabs_*.py` scripts are retired under RULE 0.75):
 
 ```sh
-python3 -I -S scripts/tests/test_cargo_rabs_environment.py -v
-python3 -I -S scripts/tests/test_cargo_rabs_local.py -v
+cargo test -p rabs-cli --locked
 ```
 
-These tests execute the production Python launcher and real filesystem/process
-handoffs with an explicitly labeled native-driver fixture. They are not evidence
-of Rust compilation, authenticated worker execution, cache hits, or speedup.
+These tests exercise the native Rust `rabs-cli` launcher (`cargo-rabs` / `rabs-cargo`)
+and real filesystem/process handoffs. They are not by themselves evidence of Rust
+compilation, authenticated worker execution, cache hits, or speedup.
 
 The captured-config tests exercise the native preparer, real offline Cargo,
 build scripts, `env!`, and `include_str!` after retiring the original checkout:
