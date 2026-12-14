@@ -460,17 +460,21 @@ impl RepoConvergenceService {
         closures
     }
 
+    /// Return the configured reconciliation policy for this service.
+    #[must_use]
+    pub fn reconciliation(&self) -> &ReconciliationConfig {
+        &self.reconciliation
+    }
+
     /// Effective allowlisted roots for validating `closure`'s repo paths.
-    pub async fn effective_allowed_roots_for_closure(&self, closure: &BoundClosure) -> Vec<String> {
-        let configured = self.allowed_roots.read().await;
-        if !configured.is_empty() {
-            return configured.clone();
-        }
-        closure
-            .namespace
-            .strip_prefix("canonical:")
-            .map(|root| vec![normalize_convergence_repo_path(root)])
-            .unwrap_or_default()
+    ///
+    /// Fails closed when no explicit allowlist roots are configured — never
+    /// trusts client-supplied `closure.namespace` strings as allowlist roots.
+    pub async fn effective_allowed_roots_for_closure(
+        &self,
+        _closure: &BoundClosure,
+    ) -> Vec<String> {
+        self.allowed_roots.read().await.clone()
     }
 
     /// Emit a structured audit event for an operator convergence repair attempt.
@@ -525,7 +529,20 @@ impl RepoConvergenceService {
         scope: Option<&SelectionConvergenceScope>,
     ) -> SelectionConvergenceEvidence {
         let staleness_threshold = Duration::from_secs(self.reconciliation.staleness_threshold_secs);
+        let staleness_threshold_ms = i64::try_from(
+            self.reconciliation
+                .staleness_threshold_secs
+                .saturating_mul(1000),
+        )
+        .unwrap_or(i64::MAX);
         let now_inst = Instant::now();
+        let now_ms = current_unix_ms();
+
+        let is_obs_expired = |obs: &ClosureObservation| -> bool {
+            now_inst.saturating_duration_since(obs.observed_at) >= staleness_threshold
+                || (obs.observed_at_unix_ms > 0
+                    && now_ms.saturating_sub(obs.observed_at_unix_ms) > staleness_threshold_ms)
+        };
 
         // Maintain strict global lock order: `state` -> `observations`.
         let state_guard = self.state.read().await;
@@ -559,7 +576,7 @@ impl RepoConvergenceService {
                 };
             };
 
-            if now_inst.saturating_duration_since(obs.observed_at) > staleness_threshold {
+            if is_obs_expired(obs) {
                 return SelectionConvergenceEvidence {
                     state: ConvergenceDriftState::Stale,
                     closure_scoped: true,
@@ -628,9 +645,7 @@ impl RepoConvergenceService {
         if ws.current_state != ConvergenceDriftState::Converging
             && let Some(map) = obs_guard.get(worker_id.as_str())
             && !map.is_empty()
-            && map.values().all(|obs| {
-                now_inst.saturating_duration_since(obs.observed_at) > staleness_threshold
-            })
+            && map.values().all(is_obs_expired)
         {
             return SelectionConvergenceEvidence {
                 state: ConvergenceDriftState::Stale,
@@ -850,6 +865,11 @@ impl RepoConvergenceService {
                 ConvergenceDriftState::Drifting,
                 format!("partial_failure_{}_repos", failed_count),
             )
+        } else if entry.required_repos.is_empty() && synced_count == 0 {
+            (
+                ConvergenceDriftState::Stale,
+                "no_required_repos".to_string(),
+            )
         } else {
             (ConvergenceDriftState::Ready, "sync_complete".to_string())
         };
@@ -871,10 +891,9 @@ impl RepoConvergenceService {
             }
             entry.current_state = new_state;
             entry.last_transition_at = Some(Instant::now());
-
-            if new_state == ConvergenceDriftState::Ready {
-                entry.reset_budgets(&reconciliation);
-            }
+        }
+        if new_state == ConvergenceDriftState::Ready {
+            entry.reset_budgets(&reconciliation);
         }
 
         let outcome = ConvergenceOutcome {
@@ -912,11 +931,9 @@ impl RepoConvergenceService {
             .or_insert_with(|| WorkerConvergenceState::new(worker_id.as_str(), &reconciliation));
 
         // No hysteresis — mark_converging is a deliberate action.
+        let now_ms = current_unix_ms();
+        entry.last_status_check_unix_ms = now_ms;
         if entry.current_state != ConvergenceDriftState::Converging {
-            let now_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or_default();
             {
                 let mut trans_guard = self.transitions.write().await;
                 self.record_transition_locked(
@@ -997,10 +1014,24 @@ impl RepoConvergenceService {
         };
         let incoming_freshness = (obs.observed_at_unix_ms, obs.build_id, obs.report_seq);
 
+        const MAX_FUTURE_OBSERVATION_SKEW_MS: i64 = 60_000;
+        const MAX_CLOSURES_PER_WORKER: usize = 256;
+
         let reconciliation = self.reconciliation;
         let now_ms = current_unix_ms();
         let now_inst = Instant::now();
-        let threshold_ms = reconciliation.staleness_threshold_secs.saturating_mul(1000) as i64;
+        let threshold_ms =
+            i64::try_from(reconciliation.staleness_threshold_secs.saturating_mul(1000))
+                .unwrap_or(i64::MAX);
+        if obs.observed_at_unix_ms > now_ms.saturating_add(MAX_FUTURE_OBSERVATION_SKEW_MS) {
+            let current = self.get_drift_state(&WorkerId::new(&obs.worker_id)).await;
+            return Ok(ObservationRecordResult {
+                accepted: false,
+                drift_state: current,
+                reason: "observation_timestamp_in_future".to_string(),
+                outcome: None,
+            });
+        }
         if now_ms.saturating_sub(obs.observed_at_unix_ms) > threshold_ms {
             let current = self.get_drift_state(&WorkerId::new(&obs.worker_id)).await;
             return Ok(ObservationRecordResult {
@@ -1077,13 +1108,26 @@ impl RepoConvergenceService {
         let is_clean_observation =
             record.missing_repos.is_empty() && record.failure.is_none() && obs.failed_count == 0;
         worker_obs.insert(key.clone(), record);
+        while worker_obs.len() > MAX_CLOSURES_PER_WORKER {
+            if let Some(oldest_key) = worker_obs
+                .iter()
+                .min_by_key(|(_, o)| (o.observed_at_unix_ms, o.build_id, o.report_seq))
+                .map(|(k, _)| k.clone())
+            {
+                worker_obs.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
 
         // Register canonical closures as active background-refresh targets
         // (`bd-vvmd.3.4`). Isolated and private-lane builds are ephemeral and
         // intentionally excluded from periodic canonical hull polling.
         if namespace.starts_with("canonical:") {
             let worker_bound = bound_guard.entry(obs.worker_id.clone()).or_default();
-            let active_ts = now_ms.max(obs.observed_at_unix_ms);
+            // Clamp active timestamp to local daemon clock so client skew
+            // cannot pin an inactive closure permanently.
+            let active_ts = obs.observed_at_unix_ms.min(now_ms);
             let bound = worker_bound.entry(key).or_insert_with(|| BoundClosure {
                 worker_id: obs.worker_id.clone(),
                 namespace: namespace.clone(),
@@ -1105,6 +1149,17 @@ impl RepoConvergenceService {
                 // Fresh build established a new source baseline; capture new
                 // revision baselines on the next read-only refresh.
                 bound.observed_revisions.clear();
+            }
+            while worker_bound.len() > MAX_CLOSURES_PER_WORKER {
+                if let Some(oldest_key) = worker_bound
+                    .iter()
+                    .min_by_key(|(_, b)| b.last_active_unix_ms)
+                    .map(|(k, _)| k.clone())
+                {
+                    worker_bound.remove(&oldest_key);
+                } else {
+                    break;
+                }
             }
         }
 
@@ -1276,7 +1331,18 @@ impl RepoConvergenceService {
         let now_inst = Instant::now();
         let mut state_guard = self.state.write().await;
         let mut obs_guard = self.observations.write().await;
+        let mut bound_guard = self.bound_closures.write().await;
         let mut trans_guard = self.transitions.write().await;
+
+        if let Some(worker_bound) = bound_guard.get_mut(worker_id.as_str()) {
+            for (k, bound) in worker_bound.iter_mut() {
+                if k.namespace == namespace {
+                    bound.observed_revisions.clear();
+                    bound.consecutive_probe_failures = 0;
+                    bound.next_probe_after_unix_ms = 0;
+                }
+            }
+        }
 
         let Some(worker_obs) = obs_guard.get_mut(worker_id.as_str()) else {
             return;
@@ -1287,6 +1353,7 @@ impl RepoConvergenceService {
             return;
         }
         let empty_after = worker_obs.is_empty();
+        let any_closure_failing = worker_obs.values().any(|o| o.failure.is_some());
         let (hull_required, hull_synced, hull_missing) = if empty_after {
             (Vec::new(), Vec::new(), Vec::new())
         } else {
@@ -1300,7 +1367,9 @@ impl RepoConvergenceService {
             if empty_after {
                 entry.synced_repos.clear();
                 entry.missing_repos = entry.required_repos.clone();
-                if entry.current_state != ConvergenceDriftState::Stale {
+                if entry.current_state != ConvergenceDriftState::Stale
+                    && entry.current_state != ConvergenceDriftState::Converging
+                {
                     let old_state = entry.current_state;
                     self.record_transition_locked(
                         &mut trans_guard,
@@ -1317,12 +1386,17 @@ impl RepoConvergenceService {
                 entry.required_repos = hull_required;
                 entry.synced_repos = hull_synced;
                 entry.missing_repos = hull_missing;
-                let new_state = if entry.required_repos.is_empty() {
+                let new_state = if matches!(
+                    entry.current_state,
+                    ConvergenceDriftState::Failed | ConvergenceDriftState::Converging
+                ) {
+                    entry.current_state
+                } else if entry.required_repos.is_empty() {
                     ConvergenceDriftState::Stale
-                } else if entry.missing_repos.is_empty() {
-                    ConvergenceDriftState::Ready
-                } else {
+                } else if !entry.missing_repos.is_empty() || any_closure_failing {
                     ConvergenceDriftState::Drifting
+                } else {
+                    ConvergenceDriftState::Ready
                 };
                 if new_state != entry.current_state {
                     let old_state = entry.current_state;
@@ -1346,10 +1420,12 @@ impl RepoConvergenceService {
     /// observations.
     async fn expire_stale_for_worker(&self, worker_id: &str) {
         let threshold = Duration::from_secs(self.reconciliation.staleness_threshold_secs);
-        let threshold_ms = self
-            .reconciliation
-            .staleness_threshold_secs
-            .saturating_mul(1000) as i64;
+        let threshold_ms = i64::try_from(
+            self.reconciliation
+                .staleness_threshold_secs
+                .saturating_mul(1000),
+        )
+        .unwrap_or(i64::MAX);
         let now_ms = current_unix_ms();
         let now_inst = Instant::now();
         {
@@ -1383,10 +1459,12 @@ impl RepoConvergenceService {
     /// Fast-path returns immediately when no observations exist or none expired.
     pub async fn expire_stale_observations(&self) {
         let threshold = Duration::from_secs(self.reconciliation.staleness_threshold_secs);
-        let threshold_ms = self
-            .reconciliation
-            .staleness_threshold_secs
-            .saturating_mul(1000) as i64;
+        let threshold_ms = i64::try_from(
+            self.reconciliation
+                .staleness_threshold_secs
+                .saturating_mul(1000),
+        )
+        .unwrap_or(i64::MAX);
         let now_ms = current_unix_ms();
         let now_inst = Instant::now();
         let expired_workers: Vec<String> = {
@@ -1434,10 +1512,12 @@ impl RepoConvergenceService {
         trans_guard: &mut HashMap<String, VecDeque<DriftStateTransition>>,
     ) {
         let threshold = Duration::from_secs(self.reconciliation.staleness_threshold_secs);
-        let threshold_ms = self
-            .reconciliation
-            .staleness_threshold_secs
-            .saturating_mul(1000) as i64;
+        let threshold_ms = i64::try_from(
+            self.reconciliation
+                .staleness_threshold_secs
+                .saturating_mul(1000),
+        )
+        .unwrap_or(i64::MAX);
         let Some(worker_obs) = obs_guard.get_mut(worker_id) else {
             return;
         };
@@ -1451,6 +1531,7 @@ impl RepoConvergenceService {
             return;
         }
         let empty_after = worker_obs.is_empty();
+        let any_closure_failing = worker_obs.values().any(|o| o.failure.is_some());
         let (hull_required, hull_synced, hull_missing) = if empty_after {
             (Vec::new(), Vec::new(), Vec::new())
         } else {
@@ -1465,34 +1546,41 @@ impl RepoConvergenceService {
             if empty_after {
                 entry.synced_repos.clear();
                 entry.missing_repos = entry.required_repos.clone();
-                entry.reset_budgets(&reconciliation);
-                if entry.current_state != ConvergenceDriftState::Stale {
-                    let old_state = entry.current_state;
-                    self.record_transition_locked(
-                        trans_guard,
-                        worker_id,
-                        old_state,
-                        ConvergenceDriftState::Stale,
-                        "observation_expired",
-                        now_ms,
-                    );
-                    entry.current_state = ConvergenceDriftState::Stale;
-                    entry.last_transition_at = Some(now_inst);
-                    warn!(
-                        "Worker {} repo convergence observations expired -> stale",
-                        worker_id
-                    );
+                if entry.current_state != ConvergenceDriftState::Converging {
+                    entry.reset_budgets(&reconciliation);
+                    if entry.current_state != ConvergenceDriftState::Stale {
+                        let old_state = entry.current_state;
+                        self.record_transition_locked(
+                            trans_guard,
+                            worker_id,
+                            old_state,
+                            ConvergenceDriftState::Stale,
+                            "observation_expired",
+                            now_ms,
+                        );
+                        entry.current_state = ConvergenceDriftState::Stale;
+                        entry.last_transition_at = Some(now_inst);
+                        warn!(
+                            "Worker {} repo convergence observations expired -> stale",
+                            worker_id
+                        );
+                    }
                 }
             } else {
                 entry.required_repos = hull_required;
                 entry.synced_repos = hull_synced;
                 entry.missing_repos = hull_missing;
-                let new_state = if entry.required_repos.is_empty() {
+                let new_state = if matches!(
+                    entry.current_state,
+                    ConvergenceDriftState::Failed | ConvergenceDriftState::Converging
+                ) {
+                    entry.current_state
+                } else if entry.required_repos.is_empty() {
                     ConvergenceDriftState::Stale
-                } else if entry.missing_repos.is_empty() {
-                    ConvergenceDriftState::Ready
-                } else {
+                } else if !entry.missing_repos.is_empty() || any_closure_failing {
                     ConvergenceDriftState::Drifting
+                } else {
+                    ConvergenceDriftState::Ready
                 };
                 if new_state != entry.current_state {
                     let old_state = entry.current_state;
@@ -1516,15 +1604,19 @@ impl RepoConvergenceService {
         self.expire_stale_observations().await;
         let reconciliation = self.reconciliation;
         let now_ms = current_unix_ms();
-        let threshold_ms = reconciliation.staleness_threshold_secs.saturating_mul(1000) as i64;
+        let threshold_ms =
+            i64::try_from(reconciliation.staleness_threshold_secs.saturating_mul(1000))
+                .unwrap_or(i64::MAX);
 
         let mut state = self.state.write().await;
         let mut transitions = self.transitions.write().await;
 
         for entry in state.values_mut() {
-            if entry.current_state != ConvergenceDriftState::Stale
-                && entry.last_status_check_unix_ms > 0
-                && (now_ms - entry.last_status_check_unix_ms) > threshold_ms
+            if !matches!(
+                entry.current_state,
+                ConvergenceDriftState::Stale | ConvergenceDriftState::Converging
+            ) && entry.last_status_check_unix_ms > 0
+                && now_ms.saturating_sub(entry.last_status_check_unix_ms) > threshold_ms
                 && entry.can_transition(reconciliation.state_hysteresis_ms)
             {
                 let old_state = entry.current_state;
@@ -1542,10 +1634,128 @@ impl RepoConvergenceService {
                 warn!(
                     "Worker {} repo convergence marked stale (last check {}ms ago)",
                     entry.worker_id,
-                    now_ms - entry.last_status_check_unix_ms
+                    now_ms.saturating_sub(entry.last_status_check_unix_ms)
                 );
             }
         }
+    }
+
+    /// Begin an operator convergence repair atomically (`bd-vvmd.3.5`).
+    ///
+    /// Rejects concurrent repairs while the worker is already `Converging`.
+    /// When `enter_converging` is true (live independent observation probes will
+    /// run), transitions the worker to `Converging` so `/select-worker` and
+    /// concurrent repairs cannot race against the in-flight refresh; callers MUST
+    /// call [`finish_repair_worker`] once probing completes.
+    pub async fn begin_repair_worker(
+        &self,
+        worker_id: &WorkerId,
+        enter_converging: bool,
+    ) -> Result<Option<ConvergenceDriftState>, &'static str> {
+        let reconciliation = self.reconciliation;
+        let mut state = self.state.write().await;
+        let mut observations = self.observations.write().await;
+        let mut bound_closures = self.bound_closures.write().await;
+        let Some(entry) = state.get_mut(worker_id.as_str()) else {
+            return Ok(None);
+        };
+
+        let old_state = entry.current_state;
+        if old_state == ConvergenceDriftState::Converging {
+            return Err("refused_repair_in_progress");
+        }
+
+        // Invalidate cached closure observations, clear revision baselines/backoff
+        // so the refresh probes freshly, and reset budgets.
+        observations.remove(worker_id.as_str());
+        if let Some(worker_bound) = bound_closures.get_mut(worker_id.as_str()) {
+            for bound in worker_bound.values_mut() {
+                bound.consecutive_probe_failures = 0;
+                bound.next_probe_after_unix_ms = 0;
+                bound.observed_revisions.clear();
+            }
+        }
+        entry.synced_repos.clear();
+        entry.missing_repos = entry.required_repos.clone();
+        entry.reset_budgets(&reconciliation);
+
+        let now_ms = current_unix_ms();
+        entry.last_status_check_unix_ms = now_ms;
+
+        let new_state = if enter_converging {
+            ConvergenceDriftState::Converging
+        } else if entry.required_repos.is_empty() {
+            ConvergenceDriftState::Stale
+        } else {
+            ConvergenceDriftState::Drifting
+        };
+
+        if new_state != old_state {
+            let mut transitions = self.transitions.write().await;
+            self.record_transition_locked(
+                &mut transitions,
+                worker_id.as_str(),
+                old_state,
+                new_state,
+                "operator_repair",
+                now_ms,
+            );
+            entry.current_state = new_state;
+            entry.last_transition_at = Some(Instant::now());
+        }
+
+        Ok(Some(old_state))
+    }
+
+    /// Complete an operator convergence repair that entered `Converging`,
+    /// guaranteeing the worker never remains stranded in `Converging` if
+    /// independent probes failed, timed out, or yielded empty observations.
+    ///
+    /// If `any_probe_failed` is true, the worker will NEVER be promoted to
+    /// `Ready` even if other closures succeeded, avoiding false-green status
+    /// when part of the bound closure set could not be independently verified.
+    pub async fn finish_repair_worker(
+        &self,
+        worker_id: &WorkerId,
+        any_probe_failed: bool,
+    ) -> ConvergenceDriftState {
+        let now_ms = current_unix_ms();
+        let now_inst = Instant::now();
+        let mut state_guard = self.state.write().await;
+        let obs_guard = self.observations.read().await;
+        let mut trans_guard = self.transitions.write().await;
+
+        let Some(entry) = state_guard.get_mut(worker_id.as_str()) else {
+            return ConvergenceDriftState::Stale;
+        };
+        if entry.current_state != ConvergenceDriftState::Converging {
+            return entry.current_state;
+        }
+        let worker_obs = obs_guard.get(worker_id.as_str());
+        let any_obs = worker_obs.is_some_and(|m| !m.is_empty());
+        let any_failing = worker_obs.is_some_and(|m| m.values().any(|o| o.failure.is_some()));
+        let new_state = if !entry.missing_repos.is_empty() || any_failing {
+            ConvergenceDriftState::Drifting
+        } else if any_probe_failed || !any_obs || entry.required_repos.is_empty() {
+            ConvergenceDriftState::Stale
+        } else {
+            ConvergenceDriftState::Ready
+        };
+        self.record_transition_locked(
+            &mut trans_guard,
+            worker_id.as_str(),
+            ConvergenceDriftState::Converging,
+            new_state,
+            "operator_repair_complete",
+            now_ms,
+        );
+        entry.current_state = new_state;
+        entry.last_transition_at = Some(now_inst);
+        entry.last_status_check_unix_ms = now_ms;
+        if new_state == ConvergenceDriftState::Ready {
+            entry.reset_budgets(&self.reconciliation);
+        }
+        entry.current_state
     }
 
     /// Operator repair: force-reset a worker's convergence state to Drifting
@@ -1601,6 +1811,19 @@ impl RepoConvergenceService {
         Some(old_state)
     }
 
+    /// Prune cached convergence state for workers that are no longer registered
+    /// in the live worker pool, keeping per-daemon memory bounded.
+    pub async fn prune_removed_workers(&self, active_pool_ids: &std::collections::HashSet<String>) {
+        let mut state = self.state.write().await;
+        let mut obs = self.observations.write().await;
+        let mut bound = self.bound_closures.write().await;
+        let mut trans = self.transitions.write().await;
+        state.retain(|k, _| active_pool_ids.contains(k));
+        obs.retain(|k, _| active_pool_ids.contains(k));
+        bound.retain(|k, _| active_pool_ids.contains(k));
+        trans.retain(|k, _| active_pool_ids.contains(k));
+    }
+
     /// Check if convergence budgets allow another attempt for a worker.
     pub async fn has_budget(&self, worker_id: &WorkerId) -> bool {
         let state = self.state.read().await;
@@ -1649,16 +1872,44 @@ impl RepoConvergenceService {
     /// Record the result of a strictly read-only background probe for a bound
     /// canonical closure (`bd-vvmd.3.4`).
     ///
-    /// Never authorizes repair, never mutates worker sources, and never
-    /// consumes worker-wide `Failed` budgets (`bd-t1jah`). Detects both missing
-    /// directories and unexpected Git HEAD revision drift relative to the
-    /// baseline recorded for this bound closure.
+    /// Never authorizes repair, never mutates worker sources, never overwrites
+    /// an active repair (`Converging`), never clears worker-wide `Failed` state,
+    /// and never consumes worker-wide `Failed` budgets (`bd-t1jah`). Detects
+    /// both missing directories and unexpected Git HEAD revision drift relative
+    /// to the baseline recorded for this bound closure.
     pub async fn record_background_refresh_observation(
         &self,
         worker_id: &WorkerId,
         closure: &BoundClosure,
         outcome: &ClosureProbeOutcome,
         now_unix_ms: i64,
+    ) -> ConvergenceDriftState {
+        self.record_probe_refresh_observation_inner(worker_id, closure, outcome, now_unix_ms, false)
+            .await
+    }
+
+    /// Record the result of an independent read-only probe issued as part of an
+    /// active operator repair (`bd-vvmd.3.5`). Keeps the worker in `Converging`
+    /// while repair is still running; the caller finalizes the state via
+    /// [`finish_repair_worker`].
+    pub async fn record_repair_refresh_observation(
+        &self,
+        worker_id: &WorkerId,
+        closure: &BoundClosure,
+        outcome: &ClosureProbeOutcome,
+        now_unix_ms: i64,
+    ) -> ConvergenceDriftState {
+        self.record_probe_refresh_observation_inner(worker_id, closure, outcome, now_unix_ms, true)
+            .await
+    }
+
+    async fn record_probe_refresh_observation_inner(
+        &self,
+        worker_id: &WorkerId,
+        closure: &BoundClosure,
+        outcome: &ClosureProbeOutcome,
+        now_unix_ms: i64,
+        from_operator_repair: bool,
     ) -> ConvergenceDriftState {
         let reconciliation = self.reconciliation;
         let now_inst = Instant::now();
@@ -1671,6 +1922,36 @@ impl RepoConvergenceService {
         let mut obs_guard = self.observations.write().await;
         let mut bound_guard = self.bound_closures.write().await;
         let mut trans_guard = self.transitions.write().await;
+
+        let current_state = state_guard
+            .get(worker_id.as_str())
+            .map(|e| e.current_state)
+            .unwrap_or(ConvergenceDriftState::Stale);
+
+        // Background probes must never race with or overwrite an in-flight
+        // operator repair (`Converging`).
+        if !from_operator_repair && current_state == ConvergenceDriftState::Converging {
+            return current_state;
+        }
+
+        // Ignore probes for closures that were invalidated/pruned or updated to
+        // a different closure_version while the probe was in flight.
+        let Some(bound) = bound_guard
+            .get_mut(worker_id.as_str())
+            .and_then(|map| map.get_mut(&key))
+            .filter(|b| b.closure_version == closure.closure_version)
+        else {
+            return current_state;
+        };
+
+        // Never overwrite a fresher observation with an older probe result.
+        if obs_guard
+            .get(worker_id.as_str())
+            .and_then(|map| map.get(&key))
+            .is_some_and(|existing| existing.observed_at_unix_ms > now_unix_ms)
+        {
+            return current_state;
+        }
 
         let required_set: BTreeSet<String> = closure.required_repos.iter().cloned().collect();
         let present_set: BTreeSet<String> = outcome
@@ -1692,30 +1973,25 @@ impl RepoConvergenceService {
         // on this bound closure. First healthy observation captures baselines;
         // subsequent divergence without an intervening build marks drift.
         let mut drifted_revisions = Vec::new();
-        if let Some(bound) = bound_guard
-            .get_mut(worker_id.as_str())
-            .and_then(|map| map.get_mut(&key))
-        {
-            bound.last_probed_unix_ms = now_unix_ms;
-            bound.consecutive_probe_failures = 0;
-            bound.next_probe_after_unix_ms = 0;
-            for repo in &present_set {
-                if let Some(current_rev) = outcome
-                    .revisions
-                    .get(repo)
-                    .map(String::as_str)
-                    .filter(|rev| !rev.is_empty() && *rev != "-")
-                {
-                    if let Some(baseline_rev) = bound.observed_revisions.get(repo) {
-                        if baseline_rev != current_rev {
-                            drifted_revisions.push(repo.clone());
-                            missing_set.insert(repo.clone());
-                        }
-                    } else if missing_set.is_empty() {
-                        bound
-                            .observed_revisions
-                            .insert(repo.clone(), current_rev.to_string());
+        bound.last_probed_unix_ms = now_unix_ms;
+        bound.consecutive_probe_failures = 0;
+        bound.next_probe_after_unix_ms = 0;
+        for repo in &present_set {
+            if let Some(current_rev) = outcome
+                .revisions
+                .get(repo)
+                .map(String::as_str)
+                .filter(|rev| !rev.is_empty() && *rev != "-")
+            {
+                if let Some(baseline_rev) = bound.observed_revisions.get(repo) {
+                    if baseline_rev != current_rev {
+                        drifted_revisions.push(repo.clone());
+                        missing_set.insert(repo.clone());
                     }
+                } else if missing_set.is_empty() {
+                    bound
+                        .observed_revisions
+                        .insert(repo.clone(), current_rev.to_string());
                 }
             }
         }
@@ -1732,15 +2008,18 @@ impl RepoConvergenceService {
         };
 
         let worker_obs = obs_guard.entry(worker_id.as_str().to_string()).or_default();
-        let (prev_build_id, prev_seq, prev_failures) = worker_obs
+        let prev_failures = worker_obs
             .get(&key)
-            .map(|o| (o.build_id, o.report_seq, o.consecutive_failures))
-            .unwrap_or((0, 0, 0));
+            .map(|o| o.consecutive_failures)
+            .unwrap_or(0);
         let consecutive_failures = if missing_set.is_empty() && failure_detail.is_none() {
             0
         } else {
             prev_failures.saturating_add(1)
         };
+        // Synthetic probe observations intentionally use `(build_id=0, report_seq=0)`
+        // so they never advance a real build's `(build_id, report_seq)` watermark
+        // and cause a later report from that build to be dropped as reordered.
         let record = ClosureObservation {
             namespace: closure.namespace.clone(),
             closure_key: closure.closure_key.clone(),
@@ -1750,8 +2029,8 @@ impl RepoConvergenceService {
             missing_repos: missing_set,
             failure: failure_detail.clone(),
             consecutive_failures,
-            build_id: prev_build_id,
-            report_seq: prev_seq.saturating_add(1),
+            build_id: 0,
+            report_seq: 0,
             observed_at_unix_ms: now_unix_ms,
             observed_at: now_inst,
         };
@@ -1770,37 +2049,46 @@ impl RepoConvergenceService {
         entry.missing_repos = hull_missing;
         entry.last_status_check_unix_ms = now_unix_ms;
 
-        let (new_state, reason_code) = if entry.required_repos.is_empty() {
-            (
-                ConvergenceDriftState::Stale,
-                "no_required_repos".to_string(),
-            )
-        } else if !entry.missing_repos.is_empty() || any_closure_failing {
-            if entry.current_state == ConvergenceDriftState::Failed {
+        // During an active operator repair, stay in `Converging` until
+        // `finish_repair_worker` aggregates all closure probe outcomes.
+        if from_operator_repair && entry.current_state == ConvergenceDriftState::Converging {
+            return entry.current_state;
+        }
+
+        let (new_state, reason_code) =
+            if !from_operator_repair && entry.current_state == ConvergenceDriftState::Failed {
+                // Read-only background probes must never clear worker-wide `Failed`
+                // budget exhaustion; operator repair or real build convergence is required.
                 (
                     ConvergenceDriftState::Failed,
                     "worker_convergence_failed".to_string(),
                 )
-            } else if !drifted_revisions.is_empty() {
+            } else if entry.required_repos.is_empty() {
                 (
-                    ConvergenceDriftState::Drifting,
-                    format!(
-                        "background_revision_drift_{}_repos",
-                        drifted_revisions.len()
-                    ),
+                    ConvergenceDriftState::Stale,
+                    "no_required_repos".to_string(),
                 )
+            } else if !entry.missing_repos.is_empty() || any_closure_failing {
+                if !drifted_revisions.is_empty() {
+                    (
+                        ConvergenceDriftState::Drifting,
+                        format!(
+                            "background_revision_drift_{}_repos",
+                            drifted_revisions.len()
+                        ),
+                    )
+                } else {
+                    (
+                        ConvergenceDriftState::Drifting,
+                        format!("background_missing_{}_repos", entry.missing_repos.len()),
+                    )
+                }
             } else {
                 (
-                    ConvergenceDriftState::Drifting,
-                    format!("background_missing_{}_repos", entry.missing_repos.len()),
+                    ConvergenceDriftState::Ready,
+                    "background_refresh_converged".to_string(),
                 )
-            }
-        } else {
-            (
-                ConvergenceDriftState::Ready,
-                "background_refresh_converged".to_string(),
-            )
-        };
+            };
 
         if new_state != entry.current_state {
             self.record_transition_locked(
@@ -1843,8 +2131,9 @@ impl RepoConvergenceService {
     /// missing adapter, or allowlist violation) (`bd-vvmd.3.4`).
     ///
     /// Applies exponential backoff to the bound closure and transitions to an
-    /// explicit `Stale` state on loss of evidence — never `Ready`, never
-    /// authorizing repair, and never marking worker-wide `Failed`.
+    /// explicit `Stale` (or `Drifting` if another closure has drift) state on
+    /// loss of evidence — never `Ready`, never authorizing repair, and never
+    /// clearing or mutating worker-wide `Failed` or in-flight `Converging` state.
     #[allow(clippy::too_many_arguments)]
     pub async fn record_background_probe_failure(
         &self,
@@ -1867,22 +2156,41 @@ impl RepoConvergenceService {
         let mut bound_guard = self.bound_closures.write().await;
         let mut trans_guard = self.transitions.write().await;
 
-        if let Some(bound) = bound_guard
+        let current_state = state_guard
+            .get(worker_id.as_str())
+            .map(|e| e.current_state)
+            .unwrap_or(ConvergenceDriftState::Stale);
+
+        let Some(bound) = bound_guard
             .get_mut(worker_id.as_str())
             .and_then(|map| map.get_mut(&key))
+            .filter(|b| b.closure_version == closure.closure_version)
+        else {
+            return current_state;
+        };
+
+        // Ignore stale probe failure if a fresher observation already landed.
+        if obs_guard
+            .get(worker_id.as_str())
+            .and_then(|map| map.get(&key))
+            .is_some_and(|existing| existing.observed_at_unix_ms > now_unix_ms)
         {
-            bound.last_probed_unix_ms = now_unix_ms;
-            bound.consecutive_probe_failures = bound.consecutive_probe_failures.saturating_add(1);
-            let shift = bound.consecutive_probe_failures.saturating_sub(1).min(10);
-            let backoff_ms = base_backoff_ms
-                .saturating_mul(1u64 << shift)
-                .min(max_backoff_ms.max(base_backoff_ms));
-            bound.next_probe_after_unix_ms = now_unix_ms.saturating_add(backoff_ms as i64);
+            return current_state;
         }
+
+        bound.last_probed_unix_ms = now_unix_ms;
+        bound.consecutive_probe_failures = bound.consecutive_probe_failures.saturating_add(1);
+        let shift = bound.consecutive_probe_failures.saturating_sub(1).min(10);
+        let backoff_ms = base_backoff_ms
+            .saturating_mul(1u64 << shift)
+            .min(max_backoff_ms.max(base_backoff_ms));
+        let backoff_i64 = i64::try_from(backoff_ms).unwrap_or(i64::MAX);
+        bound.next_probe_after_unix_ms = now_unix_ms.saturating_add(backoff_i64);
 
         // Loss of evidence drops the stale cached observation for this closure.
         let mut empty_after = true;
         let mut remaining_hull = (Vec::new(), Vec::new(), Vec::new());
+        let mut remaining_any_failing = false;
         if let Some(worker_obs) = obs_guard.get_mut(worker_id.as_str()) {
             worker_obs.remove(&key);
             empty_after = worker_obs.is_empty();
@@ -1890,6 +2198,7 @@ impl RepoConvergenceService {
                 obs_guard.remove(worker_id.as_str());
             } else {
                 remaining_hull = compute_worker_hull_from_observations(worker_obs);
+                remaining_any_failing = worker_obs.values().any(|o| o.failure.is_some());
             }
         }
 
@@ -1899,24 +2208,38 @@ impl RepoConvergenceService {
         if empty_after {
             entry.synced_repos.clear();
             entry.missing_repos = entry.required_repos.clone();
-            entry.reset_budgets(&reconciliation);
-            if entry.current_state != ConvergenceDriftState::Stale {
+        } else {
+            entry.required_repos = remaining_hull.0;
+            entry.synced_repos = remaining_hull.1;
+            entry.missing_repos = remaining_hull.2;
+        }
+
+        // Preserve worker-wide `Failed` (exhausted budgets) and active operator
+        // repair `Converging`; otherwise never stay `Ready` after losing evidence.
+        if !matches!(
+            entry.current_state,
+            ConvergenceDriftState::Failed | ConvergenceDriftState::Converging
+        ) {
+            let new_state = if empty_after {
+                ConvergenceDriftState::Stale
+            } else if !entry.missing_repos.is_empty() || remaining_any_failing {
+                ConvergenceDriftState::Drifting
+            } else {
+                ConvergenceDriftState::Stale
+            };
+            if new_state != entry.current_state {
                 let old_state = entry.current_state;
                 self.record_transition_locked(
                     &mut trans_guard,
                     worker_id.as_str(),
                     old_state,
-                    ConvergenceDriftState::Stale,
+                    new_state,
                     "background_probe_failed",
                     now_unix_ms,
                 );
-                entry.current_state = ConvergenceDriftState::Stale;
+                entry.current_state = new_state;
                 entry.last_transition_at = Some(now_inst);
             }
-        } else {
-            entry.required_repos = remaining_hull.0;
-            entry.synced_repos = remaining_hull.1;
-            entry.missing_repos = remaining_hull.2;
         }
         warn!(
             worker = %worker_id,
@@ -2084,6 +2407,12 @@ pub fn validate_probe_paths_against_allowlist(
     }
     let normalized_roots: Vec<String> = allowed_roots
         .iter()
+        .filter(|root| {
+            !root.chars().any(char::is_control)
+                && !std::path::Path::new(root)
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+        })
         .map(|root| normalize_convergence_repo_path(root))
         .filter(|root| root.starts_with('/') && root != "/")
         .collect();
@@ -2093,7 +2422,7 @@ pub fn validate_probe_paths_against_allowlist(
 
     let mut validated = Vec::with_capacity(required_repos.len());
     for raw in required_repos {
-        if raw.contains('\0') || raw.contains('\n') || raw.contains('\r') {
+        if raw.chars().any(char::is_control) {
             return Err(format!(
                 "repo path contains forbidden control character: {raw:?}"
             ));
@@ -2138,8 +2467,12 @@ pub fn build_readonly_closure_probe_command(validated_paths: &[String]) -> Resul
     }
     Ok(format!(
         "for p in {}; do \
-            if [ -d \"$p\" ]; then \
-                rev=$(git -C \"$p\" rev-parse --verify HEAD 2>/dev/null || printf '-'); \
+            if [ -d \"$p\" ] && [ ! -L \"$p\" ]; then \
+                if [ -e \"$p/.git\" ]; then \
+                    rev=$(git -C \"$p\" -c safe.directory=\"$p\" rev-parse --verify HEAD 2>/dev/null || printf '-'); \
+                else \
+                    rev='-'; \
+                fi; \
                 printf 'PRESENT\\t%s\\t%s\\n' \"$rev\" \"$p\"; \
             else \
                 printf 'MISSING\\t-\\t%s\\n' \"$p\"; \
@@ -2150,7 +2483,8 @@ pub fn build_readonly_closure_probe_command(validated_paths: &[String]) -> Resul
 }
 
 /// Parse stdout emitted by [`build_readonly_closure_probe_command`] into a
-/// [`ClosureProbeOutcome`]. Fails closed if stdout contains no valid markers.
+/// [`ClosureProbeOutcome`]. Fails closed if stdout is empty, truncated, or
+/// omits any requested repository path.
 pub fn parse_readonly_closure_probe_output(
     stdout: &str,
     validated_paths: &[String],
@@ -2159,8 +2493,8 @@ pub fn parse_readonly_closure_probe_output(
     let requested: BTreeSet<String> = validated_paths.iter().cloned().collect();
     let mut present = BTreeSet::new();
     let mut missing = BTreeSet::new();
+    let mut seen = BTreeSet::new();
     let mut revisions = BTreeMap::new();
-    let mut parsed_lines = 0usize;
 
     for line in stdout.lines() {
         let mut parts = line.splitn(3, '\t');
@@ -2177,9 +2511,10 @@ pub fn parse_readonly_closure_probe_output(
         if !requested.contains(&norm) {
             continue;
         }
-        parsed_lines += 1;
         match status {
             "PRESENT" => {
+                seen.insert(norm.clone());
+                missing.remove(&norm);
                 present.insert(norm.clone());
                 let rev_trimmed = rev.trim();
                 if !rev_trimmed.is_empty() && rev_trimmed != "-" {
@@ -2187,19 +2522,21 @@ pub fn parse_readonly_closure_probe_output(
                 }
             }
             "MISSING" => {
+                seen.insert(norm.clone());
+                present.remove(&norm);
+                revisions.remove(&norm);
                 missing.insert(norm);
             }
             _ => {}
         }
     }
 
-    if parsed_lines == 0 && !requested.is_empty() {
-        return Err("read-only closure probe returned no valid status lines".to_string());
-    }
-    for path in &requested {
-        if !present.contains(path) {
-            missing.insert(path.clone());
-        }
+    if seen.len() != requested.len() {
+        return Err(format!(
+            "read-only closure probe returned incomplete status ({}/{} repos reported)",
+            seen.len(),
+            requested.len()
+        ));
     }
 
     Ok(ClosureProbeOutcome {
@@ -2233,6 +2570,12 @@ impl ConvergenceClosureProber for SshConvergenceClosureProber {
         Box::pin(async move {
             if rch_common::mock::is_mock_enabled() {
                 return Err("mock ssh mode skips live background probe".to_string());
+            }
+            if rch_common::declared_os(&worker.tags) == Some("windows") {
+                return Err(
+                    "posix read-only convergence probe is unsupported on windows workers"
+                        .to_string(),
+                );
             }
             if validated_paths.is_empty() {
                 return Err("no allowlisted paths to probe".to_string());
@@ -2519,7 +2862,11 @@ impl ConvergenceLoop {
         x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         x ^= x >> 31;
-        x % (max_ms + 1)
+        if let Some(modulus) = max_ms.checked_add(1) {
+            x % modulus
+        } else {
+            x
+        }
     }
 
     /// Start the background convergence loop with bounded jitter and clean
@@ -2563,15 +2910,8 @@ impl ConvergenceLoop {
         })
     }
 
-    fn effective_allowed_roots(&self, closure: &BoundClosure) -> Vec<String> {
-        if !self.refresh_config.allowed_roots.is_empty() {
-            return self.refresh_config.allowed_roots.clone();
-        }
-        closure
-            .namespace
-            .strip_prefix("canonical:")
-            .map(|root| vec![root.to_string()])
-            .unwrap_or_default()
+    fn effective_allowed_roots(&self, _closure: &BoundClosure) -> Vec<String> {
+        self.refresh_config.allowed_roots.clone()
     }
 
     /// Execute a single convergence tick. Public for deterministic testing.
@@ -2629,6 +2969,13 @@ impl ConvergenceLoop {
             .unwrap_or(i64::MAX);
             let mut scheduled: Vec<(rch_common::WorkerConfig, BoundClosure)> = Vec::new();
             for (wid, cfg) in &idle_workers {
+                if rch_common::declared_os(&cfg.tags) == Some("windows") {
+                    continue;
+                }
+                if self.convergence.get_drift_state(wid).await == ConvergenceDriftState::Converging
+                {
+                    continue;
+                }
                 let active = self
                     .convergence
                     .active_bound_closures(wid, now_ms, inactive_ttl_ms)
@@ -2737,6 +3084,7 @@ impl ConvergenceLoop {
                     continue;
                 };
                 closures_probed += 1;
+                let probe_now_ms = self.clock.now_unix_ms();
                 match outcome {
                     Ok(probe_outcome) => {
                         debug!(
@@ -2751,7 +3099,7 @@ impl ConvergenceLoop {
                                 &wid,
                                 &closure,
                                 &probe_outcome,
-                                now_ms,
+                                probe_now_ms,
                             )
                             .await;
                     }
@@ -2763,7 +3111,7 @@ impl ConvergenceLoop {
                                     &wid,
                                     &closure,
                                     &err,
-                                    now_ms,
+                                    probe_now_ms,
                                     self.refresh_config.backoff_base_ms,
                                     self.refresh_config.backoff_max_ms,
                                 )
@@ -2886,7 +3234,8 @@ impl ConvergenceLoop {
             }
         }
 
-        // Prune tracker entries for workers no longer in the pool.
+        // Clear active alerts for workers removed from the pool and prune
+        // daemon convergence state so stale alerts/entries never linger.
         let pool_ids: std::collections::HashSet<String> = {
             let mut ids = std::collections::HashSet::new();
             for w in &pool_workers {
@@ -2895,7 +3244,15 @@ impl ConvergenceLoop {
             }
             ids
         };
+        if let Some(ref mgr) = self.alert_manager {
+            for (removed_id, state) in &self.tracker {
+                if !pool_ids.contains(removed_id) && state.alert_active {
+                    mgr.handle_repo_convergence_recovered(removed_id);
+                }
+            }
+        }
         self.tracker.retain(|k, _| pool_ids.contains(k));
+        self.convergence.prune_removed_workers(&pool_ids).await;
 
         let duration_ms = u64::try_from(tick_start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
@@ -6682,6 +7039,18 @@ mod tests {
         ];
         let cmd = build_readonly_closure_probe_command(&paths).unwrap();
         assert!(cmd.starts_with("for p in "), "must be pure POSIX sh loop");
+        assert!(
+            cmd.contains("[ ! -L \"$p\" ]"),
+            "must reject symlink escapes"
+        );
+        assert!(
+            cmd.contains("[ -e \"$p/.git\" ]"),
+            "must not walk to parent .git"
+        );
+        assert!(
+            cmd.contains("-c safe.directory=\"$p\""),
+            "must guard against dubious ownership on remote checkouts"
+        );
         assert!(cmd.contains("git -C"), "must probe revision read-only");
         assert!(!cmd.contains("git pull") && !cmd.contains("rm -"));
 
@@ -6697,7 +7066,237 @@ mod tests {
             Some("deadbeef")
         );
 
-        // Empty/truncated output fails closed instead of reporting Ready.
+        // Empty, truncated, or malformed output MUST fail closed.
         assert!(parse_readonly_closure_probe_output("", &paths, 5).is_err());
+        assert!(
+            parse_readonly_closure_probe_output(
+                "PRESENT\tdeadbeef\t/data/projects/app\n",
+                &paths,
+                5
+            )
+            .is_err(),
+            "truncated output missing one requested path must fail closed"
+        );
+        assert!(
+            parse_readonly_closure_probe_output(
+                "GARBAGE\t-\t/data/projects/app\nGARBAGE\t-\t/data/projects/dep one\n",
+                &paths,
+                5
+            )
+            .is_err(),
+            "unrecognized status markers must fail closed"
+        );
+        assert!(
+            validate_probe_paths_against_allowlist(
+                &["/data/projects/bad\x1b[31m".to_string()],
+                &["/data/projects".to_string()],
+            )
+            .is_err(),
+            "control characters in repo paths must be rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_audit_regressions_probe_freshness_fail_closed_allowlist_and_windows_skip() {
+        let _guard = test_guard!();
+        let events = EventBus::new(128);
+        let svc = Arc::new(RepoConvergenceService::new(events.clone()));
+        let wid = WorkerId::new("w-reg");
+        let now = current_unix_ms();
+
+        // 1. Fail-closed allowlist: empty allowed_roots MUST NOT trust client namespace.
+        let obs = make_observation(
+            "w-reg",
+            10,
+            "canonical:/etc",
+            "/etc/app",
+            &["/etc/app"],
+            &["/etc/app"],
+            &[],
+            now,
+            1,
+            Some(svc.daemon_incarnation()),
+        );
+        assert!(svc.record_build_observation(&obs).await.unwrap().accepted);
+        let bound = svc.bound_closures_for_worker(&wid).await;
+        assert_eq!(bound.len(), 1);
+        assert!(
+            svc.effective_allowed_roots_for_closure(&bound[0])
+                .await
+                .is_empty(),
+            "empty daemon allowed_roots must never fall back to client namespace"
+        );
+
+        // 2. Future timestamps beyond skew tolerance are rejected.
+        let future_obs = make_observation(
+            "w-reg",
+            11,
+            "canonical:/etc",
+            "/etc/app",
+            &["/etc/app"],
+            &["/etc/app"],
+            &[],
+            now + 600_000,
+            1,
+            Some(svc.daemon_incarnation()),
+        );
+        let fut_res = svc.record_build_observation(&future_obs).await.unwrap();
+        assert!(!fut_res.accepted);
+        assert_eq!(fut_res.reason, "observation_timestamp_in_future");
+
+        // 3. Background probe writes build_id=0, report_seq=0 so a subsequent report
+        //    from the same build_id (seq=2) is NOT dropped as stale_reordered_observation,
+        //    and an older probe timestamp cannot overwrite a fresher observation.
+        let probe_ok = ClosureProbeOutcome {
+            present_repos: vec!["/etc/app".to_string()],
+            missing_repos: vec![],
+            revisions: BTreeMap::new(),
+            duration_ms: 2,
+        };
+        svc.record_background_refresh_observation(&wid, &bound[0], &probe_ok, now)
+            .await;
+        let same_build_seq2 = make_observation(
+            "w-reg",
+            10,
+            "canonical:/etc",
+            "/etc/app",
+            &["/etc/app"],
+            &["/etc/app"],
+            &[],
+            now,
+            2,
+            Some(svc.daemon_incarnation()),
+        );
+        let seq2_res = svc
+            .record_build_observation(&same_build_seq2)
+            .await
+            .unwrap();
+        assert!(
+            seq2_res.accepted,
+            "subsequent report from same build after background probe must be accepted"
+        );
+
+        // Stale background probe (timestamp < existing) must NOT overwrite Ready with Drifting.
+        let stale_probe_drifting = ClosureProbeOutcome {
+            present_repos: vec![],
+            missing_repos: vec!["/etc/app".to_string()],
+            revisions: BTreeMap::new(),
+            duration_ms: 2,
+        };
+        let state_after_stale = svc
+            .record_background_refresh_observation(
+                &wid,
+                &bound[0],
+                &stale_probe_drifting,
+                now - 5_000,
+            )
+            .await;
+        assert_eq!(state_after_stale, ConvergenceDriftState::Ready);
+
+        // 4. Concurrent repair while Converging is refused, check_staleness preserves
+        //    Converging, and finish_repair_worker with any_probe_failed=true never promotes Ready.
+        let prev = svc
+            .begin_repair_worker(&wid, true)
+            .await
+            .expect("initial repair enters Converging");
+        assert_eq!(prev, Some(ConvergenceDriftState::Ready));
+        assert_eq!(
+            svc.get_drift_state(&wid).await,
+            ConvergenceDriftState::Converging
+        );
+        assert_eq!(
+            svc.begin_repair_worker(&wid, true).await,
+            Err("refused_repair_in_progress")
+        );
+        // Backdate last_status_check and verify check_staleness preserves Converging.
+        svc.set_last_status_check_unix_ms(wid.as_str(), now - 900_000)
+            .await;
+        svc.check_staleness().await;
+        assert_eq!(
+            svc.get_drift_state(&wid).await,
+            ConvergenceDriftState::Converging
+        );
+        // Even if one closure refreshed clean, partial failure MUST NOT promote Ready.
+        svc.record_repair_refresh_observation(&wid, &bound[0], &probe_ok, now + 10)
+            .await;
+        let final_state = svc.finish_repair_worker(&wid, true).await;
+        assert_eq!(final_state, ConvergenceDriftState::Stale);
+
+        // 5. Windows-tagged workers are skipped by ConvergenceLoop POSIX probes, and
+        //    removed alerting workers clear AlertManager alerts on tick.
+        let pool = crate::workers::WorkerPool::new();
+        pool.add_worker(WorkerConfig {
+            id: WorkerId::new("w-win"),
+            tags: vec!["windows".to_string()],
+            ..Default::default()
+        })
+        .await;
+        pool.add_worker(WorkerConfig {
+            id: WorkerId::new("w-gone"),
+            ..Default::default()
+        })
+        .await;
+        let win_obs = make_observation(
+            "w-win",
+            20,
+            "canonical:/data/projects",
+            "/data/projects/app",
+            &["/data/projects/app"],
+            &["/data/projects/app"],
+            &[],
+            now,
+            1,
+            Some(svc.daemon_incarnation()),
+        );
+        assert!(
+            svc.record_build_observation(&win_obs)
+                .await
+                .unwrap()
+                .accepted
+        );
+        svc.update_required_repos(
+            &WorkerId::new("w-gone"),
+            vec!["/data/projects/app".into()],
+            vec![],
+        )
+        .await;
+
+        let prober = Arc::new(RecordingScriptedProber::new(false));
+        let alerts = Arc::new(AlertManager::new(crate::alerts::AlertConfig::default()));
+        let mut cloop = ConvergenceLoop::new(
+            svc.clone(),
+            pool.clone(),
+            events,
+            ConvergenceLoopConfig {
+                sustained_drift_ticks: 1,
+                ..ConvergenceLoopConfig::default()
+            },
+        )
+        .with_prober(prober.clone())
+        .with_alert_manager(alerts.clone())
+        .with_refresh_config(ConvergenceRefreshConfig {
+            allowed_roots: vec!["/data/projects".to_string()],
+            ..ConvergenceRefreshConfig::default()
+        });
+
+        let tick1 = cloop.tick().await;
+        assert_eq!(
+            tick1.closures_probed, 0,
+            "Windows worker must be skipped from POSIX background probes"
+        );
+        assert!(prober.probed().is_empty());
+        assert_eq!(alerts.active_alerts().len(), 1);
+        assert_eq!(alerts.active_alerts()[0].state, "active");
+
+        // Remove w-gone from pool -> next tick must clear its AlertManager alert and prune state.
+        pool.remove_worker(&WorkerId::new("w-gone")).await;
+        let _ = cloop.tick().await;
+        assert_eq!(alerts.active_alerts()[0].state, "cleared_pending_clean");
+        assert!(
+            svc.get_worker_state(&WorkerId::new("w-gone"))
+                .await
+                .is_none(),
+            "removed worker state must be pruned from RepoConvergenceService"
+        );
     }
 }

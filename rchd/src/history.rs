@@ -333,6 +333,10 @@ pub struct ActiveBuildState {
     /// 0s of silence on restart (bd-0grcc).
     #[serde(skip)]
     pub recovered_started_age_floor: Duration,
+    /// True when this active build was recovered from durable disk state after a
+    /// daemon restart rather than admitted by the current daemon incarnation.
+    #[serde(skip)]
+    pub recovered_from_prior_incarnation: bool,
     pub hook_pid: u32,
     #[serde(default)]
     pub hook_process_identity: Option<String>,
@@ -775,6 +779,7 @@ impl BuildHistory {
             hook_process_identity: process_identity(hook_pid),
             started_at_mono,
             recovered_started_age_floor: Duration::ZERO,
+            recovered_from_prior_incarnation: false,
             hook_pid,
             local_wrapper_id,
             remote_pgid_file: None,
@@ -969,6 +974,7 @@ impl BuildHistory {
             hook_process_identity: process_identity(hook_pid),
             started_at_mono,
             recovered_started_age_floor: Duration::ZERO,
+            recovered_from_prior_incarnation: false,
             hook_pid,
             local_wrapper_id,
             remote_pgid_file: None,
@@ -3075,6 +3081,7 @@ impl BuildHistory {
                             "invalid or duplicate active ownership",
                         ));
                     }
+                    state.recovered_from_prior_incarnation = true;
                     let now_mono = Instant::now();
                     let now_utc = Utc::now();
                     for (wall, mono, floor) in [

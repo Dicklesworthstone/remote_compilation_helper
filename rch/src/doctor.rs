@@ -3024,14 +3024,22 @@ fn reliability_repo_diagnostics(
             ("rch convergence status", "rch status --json"),
         )
     } else if !convergence.untracked_workers.is_empty() || convergence.status == "partial" {
-        (
-            ReliabilitySeverity::Warning,
-            ReliabilityReasonCode::RepoConvergenceDrift,
+        let message = if !convergence.untracked_workers.is_empty() {
             format!(
                 "Partial repo-convergence coverage: {} worker(s) untracked ({})",
                 convergence.untracked_workers.len(),
                 convergence.untracked_workers.join(", ")
-            ),
+            )
+        } else {
+            format!(
+                "Partial repo-convergence coverage: {} ready, {} stale",
+                summary.ready, summary.stale
+            )
+        };
+        (
+            ReliabilitySeverity::Warning,
+            ReliabilityReasonCode::RepoConvergenceDrift,
+            message,
             ("rch convergence status", "rch status --workers --json"),
         )
     } else {
@@ -7556,6 +7564,22 @@ mod tests {
         assert_eq!(
             aggregate_verdict(&partial_diags),
             ReliabilityVerdict::Degraded
+        );
+
+        let partial_no_untracked = RepoConvergenceStatusFromApi {
+            status: "partial".to_string(),
+            untracked_workers: vec![],
+            ..partial.clone()
+        };
+        let partial_clean_diags = reliability_repo_diagnostics(Some(&partial_no_untracked));
+        assert_eq!(
+            partial_clean_diags[0].severity,
+            ReliabilitySeverity::Warning
+        );
+        assert!(
+            !partial_clean_diags[0]
+                .message
+                .contains("0 worker(s) untracked")
         );
 
         let healthy = RepoConvergenceStatusFromApi {

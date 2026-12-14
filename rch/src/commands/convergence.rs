@@ -197,9 +197,12 @@ fn parse_http_status_code(raw_response: &str) -> Option<u16> {
     parts.next()?.parse::<u16>().ok()
 }
 
-/// Check whether an HTTP response indicates an older daemon that lacks `/repo-convergence/*`.
+/// Check whether a raw Unix-socket response indicates an older daemon that
+/// lacks `/repo-convergence/*`. Older `rchd` builds close unknown Unix-socket
+/// routes immediately with a 0-byte EOF rather than writing an HTTP 404 body.
 fn is_unsupported_endpoint(raw_response: &str) -> bool {
-    matches!(parse_http_status_code(raw_response), Some(404 | 405 | 501))
+    raw_response.trim().is_empty()
+        || matches!(parse_http_status_code(raw_response), Some(404 | 405 | 501))
 }
 
 /// Parse a raw daemon response for `GET /repo-convergence/status`.
@@ -302,16 +305,24 @@ pub fn parse_convergence_repair_response(
 pub async fn run(action: ConvergenceAction, ctx: &OutputContext) -> Result<()> {
     match action {
         ConvergenceAction::Status { worker } => run_status(worker.as_deref(), None, ctx).await,
-        ConvergenceAction::DryRun { worker } => run_dry_run(&worker, None, ctx).await,
+        ConvergenceAction::DryRun { worker } => {
+            let report = run_dry_run_inner(&worker, None, ctx).await?;
+            if matches!(report.status.as_str(), "refused" | "unknown") {
+                ctx.flush();
+                std::io::stdout().flush()?;
+                std::process::exit(1);
+            }
+            Ok(())
+        }
         ConvergenceAction::Repair { worker } => {
             let report = run_repair_inner(&worker, None, ctx).await?;
-            if report.status == "refused" {
+            if !matches!(report.status.as_str(), "ok" | "noop") {
                 // Flush output and exit directly after emitting the single
                 // structured output document so main()'s top-level error
                 // handler never appends a second JSON object to stdout
                 // (matching `rch check` and `rch doctor`).
                 ctx.flush();
-                let _ = std::io::stdout().flush();
+                std::io::stdout().flush()?;
                 std::process::exit(1);
             }
             Ok(())
@@ -354,11 +365,11 @@ pub(crate) async fn run_status(
     Ok(())
 }
 
-pub(crate) async fn run_dry_run(
+async fn run_dry_run_inner(
     worker: &str,
     socket_override: Option<&Path>,
     ctx: &OutputContext,
-) -> Result<()> {
+) -> Result<ConvergenceDryRunOutput> {
     let request = format!(
         "GET /repo-convergence/dry-run?worker={}\n",
         urlencoding::encode(worker)
@@ -367,12 +378,30 @@ pub(crate) async fn run_dry_run(
     let report = parse_convergence_dry_run_response(worker, &raw)?;
 
     if ctx.is_json() {
-        ctx.json(&ApiResponse::ok("convergence dry-run", report))?;
-        return Ok(());
+        ctx.json(&ApiResponse::ok("convergence dry-run", &report))?;
+        return Ok(report);
     }
 
     let mut out = std::io::stdout().lock();
     render_dry_run_human(&mut out, &report, ctx.style())?;
+    Ok(report)
+}
+
+#[cfg(test)]
+pub(crate) async fn run_dry_run(
+    worker: &str,
+    socket_override: Option<&Path>,
+    ctx: &OutputContext,
+) -> Result<()> {
+    let report = run_dry_run_inner(worker, socket_override, ctx).await?;
+    if matches!(report.status.as_str(), "refused" | "unknown") {
+        anyhow::bail!(
+            "convergence dry-run {} for '{}': {}",
+            report.status,
+            worker,
+            report.reason
+        );
+    }
     Ok(())
 }
 
@@ -405,9 +434,10 @@ pub(crate) async fn run_repair(
     ctx: &OutputContext,
 ) -> Result<()> {
     let report = run_repair_inner(worker, socket_override, ctx).await?;
-    if report.status == "refused" {
+    if !matches!(report.status.as_str(), "ok" | "noop") {
         anyhow::bail!(
-            "convergence repair refused for '{}': {}",
+            "convergence repair {} for '{}': {}",
+            report.status,
             worker,
             report.message
         );
@@ -697,6 +727,21 @@ mod tests {
         assert_eq!(rep.status, "unknown");
         assert_eq!(rep.action, "unsupported_daemon");
         assert!(!rep.refreshed_from_observation);
+
+        // Real older `rchd` closes unknown Unix-socket routes with a 0-byte EOF
+        // instead of an HTTP 404 body; all three commands must still degrade to "unknown".
+        let eof_status = parse_convergence_status_response("").unwrap();
+        assert_eq!(eof_status.status, "unknown");
+        assert_eq!(
+            eof_status.reason.as_deref(),
+            Some("daemon_endpoint_unavailable")
+        );
+        let eof_dry = parse_convergence_dry_run_response("w1", "").unwrap();
+        assert_eq!(eof_dry.status, "unknown");
+        assert!(!eof_dry.would_attempt);
+        let eof_rep = parse_convergence_repair_response("w1", "").unwrap();
+        assert_eq!(eof_rep.status, "unknown");
+        assert_eq!(eof_rep.action, "unsupported_daemon");
     }
 
     #[test]
@@ -861,6 +906,84 @@ mod tests {
             serde_json::from_str(rep_buf.to_string_lossy().trim()).unwrap();
         assert_eq!(rep_json["data"]["status"], "refused");
         assert_eq!(rep_json["data"]["action"], "refused_worker_denied");
+
+        server.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_convergence_cli_eof_older_daemon_and_degraded_repair_exit_errors() {
+        use crate::ui::context::{OutputConfig, OutputMode};
+        use crate::ui::writer::SharedOutputBuffer;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let _guard = test_guard!();
+        let tmp = tempfile::Builder::new()
+            .prefix("rchce")
+            .tempdir_in("/tmp")
+            .or_else(|_| tempfile::TempDir::new())
+            .unwrap();
+        let sock_path = tmp.path().join("m.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server = tokio::spawn(async move {
+            // Connection 1: simulate older rchd closing Unix socket with 0-byte EOF on /status.
+            // Connection 2: 0-byte EOF on /dry-run.
+            // Connection 3: degraded repair response on /repair.
+            for idx in 0..3 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).await.unwrap();
+                if idx == 2 {
+                    let resp = concat!(
+                        "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n",
+                        r#"{"status":"degraded","worker_id":"w1","action":"reset_without_refresh","previous_state":"drifting","new_state":"stale","message":"probe failed","scoped_repos":[],"refreshed_from_observation":false,"probe_error":"ssh timeout","audit_id":"audit-deg-1"}"#
+                    );
+                    write_half.write_all(resp.as_bytes()).await.unwrap();
+                }
+                let _ = write_half.shutdown().await;
+            }
+        });
+
+        let make_ctx = || {
+            let out = SharedOutputBuffer::new();
+            let err = SharedOutputBuffer::new();
+            let ctx = OutputContext::with_writers(
+                OutputConfig {
+                    force_mode: Some(OutputMode::Json),
+                    ..Default::default()
+                },
+                out.as_writer(false),
+                err.as_writer(false),
+            );
+            (out, err, ctx)
+        };
+
+        // 1. 0-byte EOF on status -> status "unknown", Ok(()).
+        let (st_out, st_err, st_ctx) = make_ctx();
+        run_status(None, Some(&sock_path), &st_ctx).await.unwrap();
+        let st_json: serde_json::Value =
+            serde_json::from_str(st_out.to_string_lossy().trim()).unwrap();
+        assert_eq!(st_json["data"]["status"], "unknown");
+        assert!(st_err.to_string_lossy().is_empty());
+
+        // 2. 0-byte EOF on dry-run -> status "unknown" AND non-zero error.
+        let (dr_out, _dr_err, dr_ctx) = make_ctx();
+        assert!(run_dry_run("w1", Some(&sock_path), &dr_ctx).await.is_err());
+        let dr_json: serde_json::Value =
+            serde_json::from_str(dr_out.to_string_lossy().trim()).unwrap();
+        assert_eq!(dr_json["data"]["status"], "unknown");
+
+        // 3. Degraded repair -> structured JSON output AND non-zero error.
+        let (rp_out, _rp_err, rp_ctx) = make_ctx();
+        assert!(run_repair("w1", Some(&sock_path), &rp_ctx).await.is_err());
+        let rp_json: serde_json::Value =
+            serde_json::from_str(rp_out.to_string_lossy().trim()).unwrap();
+        assert_eq!(rp_json["data"]["status"], "degraded");
+        assert_eq!(rp_json["data"]["probe_error"], "ssh timeout");
 
         server.await.unwrap();
     }

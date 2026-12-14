@@ -839,14 +839,22 @@ pub fn generate_convergence_remediations(
             worker_id: None,
         });
     } else if !convergence.untracked_workers.is_empty() || convergence.status == "partial" {
-        hints.push(RemediationHint {
-            reason_code: "convergence_missing_coverage".into(),
-            severity: "warning".into(),
-            message: format!(
+        let message = if !convergence.untracked_workers.is_empty() {
+            format!(
                 "{} assignable worker(s) lack repo convergence coverage: {}",
                 convergence.untracked_workers.len(),
                 convergence.untracked_workers.join(", ")
-            ),
+            )
+        } else {
+            format!(
+                "Partial repo convergence coverage ({} ready, {} stale)",
+                convergence.summary.ready, convergence.summary.stale
+            )
+        };
+        hints.push(RemediationHint {
+            reason_code: "convergence_missing_coverage".into(),
+            severity: "warning".into(),
+            message,
             suggested_action: "rch convergence status".into(),
             worker_id: None,
         });
@@ -2541,6 +2549,26 @@ mod tests {
         assert_eq!(hints[0].reason_code, "convergence_missing_coverage");
         assert_eq!(hints[0].severity, "warning");
         assert_eq!(hints[0].suggested_action, "rch convergence status");
+
+        // Partial status with mixed ready + stale and empty untracked_workers must
+        // render clean coverage counts (never "0 assignable worker(s)...: ").
+        let mixed_partial = RepoConvergenceStatusFromApi {
+            status: "partial".to_string(),
+            workers: vec![],
+            summary: ConvergenceSummaryFromApi {
+                total_workers: 2,
+                ready: 1,
+                drifting: 0,
+                converging: 0,
+                failed: 0,
+                stale: 1,
+            },
+            untracked_workers: vec![],
+        };
+        let mixed_hints = generate_convergence_remediations(&mixed_partial);
+        assert_eq!(mixed_hints.len(), 1);
+        assert!(mixed_hints[0].message.contains("1 ready, 1 stale"));
+        assert!(!mixed_hints[0].message.contains("0 assignable"));
     }
 
     #[test]

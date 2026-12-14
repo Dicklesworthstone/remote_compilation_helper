@@ -2555,9 +2555,18 @@ async fn execute_remote_compilation_inner(
     // repo set from this admitted build's exact sync plan (`bd-vvmd.3.2` / `bd-t1jah`).
     // Use the exact same `convergence_namespace_for_root` helper as `/select-worker`
     // so canonical and isolated selection scopes align with recorded observations.
-    let is_isolated_convergence =
-        clean_overlay.is_some() || source_content_receipt || topology_policy.is_off_root();
-    let convergence_namespace = if is_isolated_convergence {
+    let is_isolated_convergence = clean_overlay.is_some()
+        || source_content_receipt
+        || topology_policy.is_off_root()
+        || worker_is_windows;
+    let convergence_namespace = if worker_is_windows {
+        format!(
+            "windows:{}",
+            rch_common::normalize_convergence_repo_path(
+                crate::transfer::WINDOWS_DEFAULT_REMOTE_BASE
+            )
+        )
+    } else if is_isolated_convergence {
         rch_common::convergence_namespace_for_root(&transfer_config.remote_base, true)
     } else if project_lane > 0 {
         format!(
@@ -2602,6 +2611,7 @@ async fn execute_remote_compilation_inner(
         && !source_content_receipt
         && project_lane == 0
         && !topology_policy.is_off_root()
+        && !worker_is_windows
         && execution_disk_budget.is_none_or(|budget| budget.warm_policy.is_none())
     {
         if let Some(ru_report) = maybe_sync_repo_set_with_repo_updater(

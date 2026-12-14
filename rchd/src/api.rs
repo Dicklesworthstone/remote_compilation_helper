@@ -2462,7 +2462,11 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
                     let key = kv.next().unwrap_or("");
                     let value = kv.next().unwrap_or("");
                     if key == "worker" {
-                        worker_id = Some(WorkerId::new(percent_unescape_query_value(value)));
+                        let decoded = percent_unescape_query_value(value);
+                        let trimmed = decoded.trim();
+                        if !trimmed.is_empty() {
+                            worker_id = Some(WorkerId::new(trimmed));
+                        }
                     }
                 }
                 return Ok(ApiRequest::RepoConvergenceStatus { worker_id });
@@ -2477,7 +2481,11 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
                     let key = kv.next().unwrap_or("");
                     let value = kv.next().unwrap_or("");
                     if key == "worker" {
-                        worker_id = Some(WorkerId::new(percent_unescape_query_value(value)));
+                        let decoded = percent_unescape_query_value(value);
+                        let trimmed = decoded.trim();
+                        if !trimmed.is_empty() {
+                            worker_id = Some(WorkerId::new(trimmed));
+                        }
                     }
                 }
                 return match worker_id {
@@ -2498,7 +2506,11 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
                     let key = kv.next().unwrap_or("");
                     let value = kv.next().unwrap_or("");
                     if key == "worker" {
-                        worker_id = Some(WorkerId::new(percent_unescape_query_value(value)));
+                        let decoded = percent_unescape_query_value(value);
+                        let trimmed = decoded.trim();
+                        if !trimmed.is_empty() {
+                            worker_id = Some(WorkerId::new(trimmed));
+                        }
                     }
                 }
                 return match worker_id {
@@ -7401,11 +7413,16 @@ async fn evaluate_worker_convergence_scope(
             if trimmed.is_empty() {
                 continue;
             }
-            if trimmed.contains('\0') || trimmed.split('/').any(|seg| seg == "..") {
+            if trimmed.chars().any(char::is_control)
+                || trimmed == "/"
+                || std::path::Path::new(trimmed)
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
                 rejected_set.insert(trimmed.to_string());
                 continue;
             }
-            if trimmed.starts_with('/') && !configured_roots.is_empty() {
+            if !configured_roots.is_empty() {
                 match crate::repo_convergence::validate_probe_paths_against_allowlist(
                     &[trimmed.to_string()],
                     &configured_roots,
@@ -7419,6 +7436,9 @@ async fn evaluate_worker_convergence_scope(
                         rejected_set.insert(trimmed.to_string());
                     }
                 }
+            } else if trimmed.starts_with('/') {
+                // Fail closed when absolute paths are present without an explicit allowlist.
+                rejected_set.insert(trimmed.to_string());
             } else if !rejected_set.contains(trimmed) {
                 candidate_set.insert(trimmed.to_string());
             }
@@ -7471,6 +7491,7 @@ pub(crate) async fn handle_repo_convergence_status(
                 } else {
                     "No convergence data — run status refresh.".into()
                 };
+                let rec = svc.reconciliation();
                 // Worker not tracked — return explicit Stale view (never Ready).
                 vec![ConvergenceWorkerView {
                     worker_id: wid.as_str().to_string(),
@@ -7479,8 +7500,8 @@ pub(crate) async fn handle_repo_convergence_status(
                     required_repos: vec![],
                     synced_repos: vec![],
                     missing_repos: vec![],
-                    attempt_budget_remaining: 3,
-                    time_budget_remaining_ms: 120_000,
+                    attempt_budget_remaining: rec.max_attempts,
+                    time_budget_remaining_ms: rec.time_budget_secs.saturating_mul(1_000),
                     last_status_check_unix_ms: 0,
                     remediation: vec![remediation],
                 }]
@@ -7532,7 +7553,7 @@ pub(crate) async fn handle_repo_convergence_status(
         "converging"
     } else if summary.total_workers == 0 || summary.stale == summary.total_workers {
         "unknown"
-    } else if !untracked_workers.is_empty() {
+    } else if !untracked_workers.is_empty() || summary.stale > 0 {
         "partial"
     } else {
         "healthy"
@@ -7574,13 +7595,16 @@ async fn handle_repo_convergence_dry_run(
                 ws.time_budget_remaining_ms,
                 convergence_remediation(ws),
             ),
-            None => (
-                "stale".to_string(),
-                vec![],
-                3,
-                120_000,
-                vec!["No convergence data — run status refresh.".into()],
-            ),
+            None => {
+                let rec = svc.reconciliation();
+                (
+                    "stale".to_string(),
+                    vec![],
+                    rec.max_attempts,
+                    rec.time_budget_secs.saturating_mul(1_000),
+                    vec!["No convergence data — run status refresh.".into()],
+                )
+            }
         };
 
     // 1. Refuse denied or unknown pool workers without writing anything.
@@ -8061,9 +8085,31 @@ async fn handle_repo_convergence_repair(
         });
     }
 
-    // 4. Reset tracked state & budgets, then refresh from independent observation.
-    match svc.repair_worker(worker_id).await {
-        Some(previous_state) => {
+    // 4. Atomically enter repair (refusing concurrent repair while already
+    // `Converging`), reset tracked state & budgets, then refresh from
+    // independent read-only observation within a bounded wall-clock budget.
+    let will_probe =
+        scope.pool_config.is_some() && !scope.bound_closures.is_empty() && scope.prober.is_some();
+    match svc.begin_repair_worker(worker_id, will_probe).await {
+        Err(refusal_action) => {
+            let message = format!(
+                "Refused repair: convergence repair or sync is already in progress on worker '{}'.",
+                worker_id
+            );
+            emit_and_return(RepoConvergenceRepairResponse {
+                status: "refused".into(),
+                worker_id: worker_id.as_str().to_string(),
+                action: refusal_action.into(),
+                previous_state: current_state_str.clone(),
+                new_state: current_state_str,
+                message,
+                scoped_repos: scope.scoped_candidate_repos,
+                refreshed_from_observation: false,
+                probe_error: None,
+                audit_id,
+            })
+        }
+        Ok(Some(previous_state)) => {
             let mut refreshed_from_observation = false;
             let mut refreshed_count = 0usize;
             let mut probe_errors: Vec<String> = Vec::new();
@@ -8072,8 +8118,24 @@ async fn handle_repo_convergence_repair(
                 && !scope.bound_closures.is_empty()
             {
                 if let Some(ref prober) = scope.prober {
-                    let probe_timeout = Duration::from_secs(5);
+                    // Bound total synchronous repair probing under the Unix-socket
+                    // command I/O timeout so multi-closure repairs never hang.
+                    let repair_deadline = Instant::now() + Duration::from_secs(7);
+                    let per_probe_cap = Duration::from_secs(5);
                     for closure in &scope.bound_closures {
+                        let remaining = repair_deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            let err = "independent observation repair deadline exceeded (7000ms)"
+                                .to_string();
+                            let obs_now_ms = chrono::Utc::now().timestamp_millis();
+                            svc.record_background_probe_failure(
+                                worker_id, closure, &err, obs_now_ms, 30_000, 600_000,
+                            )
+                            .await;
+                            probe_errors.push(format!("{}: {}", closure.closure_key, err));
+                            continue;
+                        }
+                        let probe_timeout = remaining.min(per_probe_cap);
                         let roots = svc.effective_allowed_roots_for_closure(closure).await;
                         let validated_paths =
                             match crate::repo_convergence::validate_probe_paths_against_allowlist(
@@ -8082,6 +8144,11 @@ async fn handle_repo_convergence_repair(
                             ) {
                                 Ok(paths) => paths,
                                 Err(err) => {
+                                    let obs_now_ms = chrono::Utc::now().timestamp_millis();
+                                    svc.record_background_probe_failure(
+                                        worker_id, closure, &err, obs_now_ms, 30_000, 600_000,
+                                    )
+                                    .await;
                                     probe_errors.push(format!("{}: {}", closure.closure_key, err));
                                     continue;
                                 }
@@ -8098,16 +8165,18 @@ async fn handle_repo_convergence_repair(
                         .await
                         {
                             Ok(Ok(outcome)) => {
-                                svc.record_background_refresh_observation(
-                                    worker_id, closure, &outcome, now_ms,
+                                let obs_now_ms = chrono::Utc::now().timestamp_millis();
+                                svc.record_repair_refresh_observation(
+                                    worker_id, closure, &outcome, obs_now_ms,
                                 )
                                 .await;
                                 refreshed_count += 1;
                                 refreshed_from_observation = true;
                             }
                             Ok(Err(err)) => {
+                                let obs_now_ms = chrono::Utc::now().timestamp_millis();
                                 svc.record_background_probe_failure(
-                                    worker_id, closure, &err, now_ms, 30_000, 600_000,
+                                    worker_id, closure, &err, obs_now_ms, 30_000, 600_000,
                                 )
                                 .await;
                                 probe_errors.push(format!("{}: {}", closure.closure_key, err));
@@ -8117,8 +8186,9 @@ async fn handle_repo_convergence_repair(
                                     "independent observation probe timed out after {}ms",
                                     probe_timeout.as_millis()
                                 );
+                                let obs_now_ms = chrono::Utc::now().timestamp_millis();
                                 svc.record_background_probe_failure(
-                                    worker_id, closure, &err, now_ms, 30_000, 600_000,
+                                    worker_id, closure, &err, obs_now_ms, 30_000, 600_000,
                                 )
                                 .await;
                                 probe_errors.push(format!("{}: {}", closure.closure_key, err));
@@ -8133,7 +8203,16 @@ async fn handle_repo_convergence_repair(
                 }
             }
 
-            let new_state = svc.get_drift_state(worker_id).await;
+            let new_state = if will_probe {
+                svc.finish_repair_worker(worker_id, !probe_errors.is_empty())
+                    .await
+            } else {
+                svc.get_drift_state(worker_id).await
+            };
+            if new_state == crate::repo_convergence::ConvergenceDriftState::Ready {
+                ctx.alert_manager
+                    .handle_repo_convergence_recovered(worker_id.as_str());
+            }
             let probe_error = if probe_errors.is_empty() {
                 None
             } else {
@@ -8192,7 +8271,7 @@ async fn handle_repo_convergence_repair(
                 audit_id,
             })
         }
-        None => emit_and_return(RepoConvergenceRepairResponse {
+        Ok(None) => emit_and_return(RepoConvergenceRepairResponse {
             status: "noop".into(),
             worker_id: worker_id.as_str().to_string(),
             action: "none".into(),
@@ -8258,6 +8337,20 @@ async fn handle_repo_convergence_observe(
         || active.local_wrapper_id.as_deref() != Some(observation.local_wrapper_id.as_str())
     {
         return reject("build ownership mismatch".into());
+    }
+    if active.recovered_from_prior_incarnation {
+        return reject("daemon_incarnation_mismatch".into());
+    }
+    if observation.namespace.trim().starts_with("canonical:") {
+        let allowed_roots = ctx.repo_convergence.allowed_roots().await;
+        if !allowed_roots.is_empty()
+            && let Err(err) = crate::repo_convergence::validate_probe_paths_against_allowlist(
+                &observation.required_repos,
+                &allowed_roots,
+            )
+        {
+            return reject(format!("allowlist_violation: {err}"));
+        }
     }
 
     match ctx
@@ -22436,6 +22529,10 @@ mod tests {
             ApiResponse::Ok(rep) => {
                 assert_eq!(rep.status, "partial");
                 assert_eq!(rep.action, "reset_and_partial_refresh");
+                assert_ne!(
+                    rep.new_state, "ready",
+                    "partial repair probe failure must never promote worker to ready"
+                );
                 assert!(rep.refreshed_from_observation);
                 assert!(rep.probe_error.is_some());
             }
@@ -22465,6 +22562,198 @@ mod tests {
             }
             ApiResponse::Error(e) => panic!("unexpected error: {}", e.message),
         }
+    }
+
+    #[tokio::test]
+    async fn test_audit_regressions_api_incarnation_allowlist_partial_status_and_concurrent_repair()
+    {
+        let _guard = test_guard!();
+        let pool = WorkerPool::new();
+        for (id, host) in [("w-a", "10.0.9.1"), ("w-b", "10.0.9.2")] {
+            pool.add_worker(rch_common::WorkerConfig {
+                id: WorkerId::new(id),
+                host: host.to_string(),
+                user: "ubuntu".to_string(),
+                identity_file: "~/.ssh/id_rsa".to_string(),
+                total_slots: 4,
+                priority: 100,
+                tags: vec!["rust".to_string()],
+                ..Default::default()
+            })
+            .await;
+        }
+
+        // Persist an active build to disk, then reload into a fresh BuildHistory
+        // to simulate a daemon restart (`recovered_from_prior_incarnation = true`).
+        let persist_dir = tempfile::tempdir().expect("history tempdir");
+        let history_path = persist_dir.path().join("history.json");
+        let saved_history = BuildHistory::new(100).with_persistence(history_path.clone());
+        let pre_restart_build = saved_history.start_active_build_with_wrapper(
+            "app".to_string(),
+            "w-a".to_string(),
+            "cargo check".to_string(),
+            std::process::id(),
+            Some("rchw-pre-restart".to_string()),
+            1,
+            BuildLocation::Remote,
+        );
+        let reloaded_history =
+            Arc::new(BuildHistory::load_from_file(history_path, 100).expect("reload history"));
+        assert!(
+            reloaded_history
+                .active_build(pre_restart_build.id)
+                .expect("recovered active build")
+                .recovered_from_prior_incarnation
+        );
+
+        let mut ctx = make_test_context(pool.clone());
+        ctx.history = reloaded_history;
+        ctx.repo_convergence
+            .set_allowed_roots(vec!["/data/projects".to_string()])
+            .await;
+
+        let now_ms = chrono::Utc::now().timestamp_millis();
+
+        // 1. Pre-restart recovered active build with daemon_incarnation: None MUST be rejected!
+        let replayed = RepoConvergenceObservationRequest {
+            schema_version: rch_common::REPO_CONVERGENCE_OBSERVATION_SCHEMA_VERSION,
+            worker_id: "w-a".to_string(),
+            build_id: pre_restart_build.id,
+            local_wrapper_id: "rchw-pre-restart".to_string(),
+            daemon_incarnation: None,
+            namespace: "canonical:/data/projects".to_string(),
+            closure_key: "/data/projects/app".to_string(),
+            closure_version: rch_common::compute_convergence_closure_version(
+                &["/data/projects/app".to_string()],
+                None,
+            ),
+            required_repos: vec!["/data/projects/app".to_string()],
+            observed_repos: vec!["/data/projects/app".to_string()],
+            missing_repos: vec![],
+            synced_count: 1,
+            skipped_count: 0,
+            failed_count: 0,
+            duration_ms: 5,
+            observed_at_unix_ms: now_ms,
+            report_seq: 1,
+            failure: None,
+        };
+        let replay_resp = handle_repo_convergence_observe(&ctx, replayed).await;
+        assert!(!replay_resp.accepted);
+        assert_eq!(
+            replay_resp.reason.as_deref(),
+            Some("daemon_incarnation_mismatch")
+        );
+
+        // 2. Live post-restart build with out-of-allowlist canonical path MUST be rejected at ingest!
+        let live_build = ctx.history.start_active_build_with_wrapper(
+            "app".to_string(),
+            "w-b".to_string(),
+            "cargo check".to_string(),
+            std::process::id(),
+            Some("rchw-live".to_string()),
+            1,
+            BuildLocation::Remote,
+        );
+        let untrusted_obs = RepoConvergenceObservationRequest {
+            schema_version: rch_common::REPO_CONVERGENCE_OBSERVATION_SCHEMA_VERSION,
+            worker_id: "w-b".to_string(),
+            build_id: live_build.id,
+            local_wrapper_id: "rchw-live".to_string(),
+            daemon_incarnation: Some(ctx.repo_convergence.daemon_incarnation().to_string()),
+            namespace: "canonical:/etc".to_string(),
+            closure_key: "/etc/passwd".to_string(),
+            closure_version: rch_common::compute_convergence_closure_version(
+                &["/etc/passwd".to_string()],
+                None,
+            ),
+            required_repos: vec!["/etc/passwd".to_string()],
+            observed_repos: vec!["/etc/passwd".to_string()],
+            missing_repos: vec![],
+            synced_count: 1,
+            skipped_count: 0,
+            failed_count: 0,
+            duration_ms: 5,
+            observed_at_unix_ms: now_ms,
+            report_seq: 1,
+            failure: None,
+        };
+        let untrusted_resp = handle_repo_convergence_observe(&ctx, untrusted_obs).await;
+        assert!(!untrusted_resp.accepted);
+        assert!(
+            untrusted_resp
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("allowlist_violation")),
+            "expected allowlist_violation, got {:?}",
+            untrusted_resp.reason
+        );
+        let _ = ctx
+            .history
+            .finish_active_build(live_build.id, 0, Some(5), None, None);
+        let _ = ctx
+            .history
+            .finish_active_build(pre_restart_build.id, 0, Some(5), None, None);
+
+        // 3. Mixed ready + stale workers MUST report "partial" (never "healthy").
+        let wid_a = WorkerId::new("w-a");
+        let wid_b = WorkerId::new("w-b");
+        ctx.repo_convergence
+            .update_required_repos(
+                &wid_a,
+                vec!["/data/projects/app".into()],
+                vec!["/data/projects/app".into()],
+            )
+            .await;
+        ctx.repo_convergence
+            .update_required_repos(
+                &wid_b,
+                vec!["/data/projects/app".into()],
+                vec!["/data/projects/app".into()],
+            )
+            .await;
+        ctx.repo_convergence
+            .invalidate_worker(&wid_b, "test_stale")
+            .await;
+        match handle_repo_convergence_status(&ctx, None).await {
+            ApiResponse::Ok(st) => {
+                assert_eq!(st.status, "partial");
+                assert_eq!(st.summary.ready, 1);
+                assert_eq!(st.summary.stale, 1);
+                assert!(st.untracked_workers.is_empty());
+            }
+            ApiResponse::Error(e) => panic!("unexpected error: {}", e.message),
+        }
+
+        // 4. Relative path in tracked_state is refused when allowed_roots is configured.
+        ctx.repo_convergence
+            .update_required_repos(&wid_b, vec!["relative/repo".into()], vec![])
+            .await;
+        match handle_repo_convergence_dry_run(&ctx, &wid_b).await {
+            ApiResponse::Ok(dr) => {
+                assert_eq!(dr.status, "refused");
+                assert_eq!(dr.rejected_repos, vec!["relative/repo"]);
+            }
+            ApiResponse::Error(e) => panic!("unexpected error: {}", e.message),
+        }
+
+        // 5. Concurrent repair while worker is already Converging is refused cleanly.
+        ctx.repo_convergence.mark_converging(&wid_a).await;
+        match handle_repo_convergence_repair(&ctx, &wid_a).await {
+            ApiResponse::Ok(rep) => {
+                assert_eq!(rep.status, "refused");
+                assert_eq!(rep.action, "refused_repair_in_progress");
+            }
+            ApiResponse::Error(e) => panic!("unexpected error: {}", e.message),
+        }
+
+        // 6. Empty `?worker=` parameter is ignored on /status and rejected on /dry-run & /repair.
+        assert!(matches!(
+            parse_request("GET /repo-convergence/status?worker=").unwrap(),
+            ApiRequest::RepoConvergenceStatus { worker_id: None }
+        ));
+        assert!(parse_request("GET /repo-convergence/dry-run?worker=").is_err());
+        assert!(parse_request("POST /repo-convergence/repair?worker=%20").is_err());
     }
 
     #[test]

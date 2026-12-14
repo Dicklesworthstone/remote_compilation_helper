@@ -851,13 +851,18 @@ fn render_convergence_summary_to<W: Write>(
     let s = &convergence.summary;
     let state_display = if s.failed > 0 {
         style.error("failed")
-    } else if s.drifting > 0 || s.converging > 0 {
+    } else if s.drifting > 0 {
         style.warning("drifting")
+    } else if s.converging > 0 {
+        style.info("converging")
     } else if s.total_workers == 0 || convergence.status == "unknown" {
         style.warning("unknown")
     } else if s.stale > 0 && s.ready == 0 {
         style.warning("stale")
-    } else if !convergence.untracked_workers.is_empty() || convergence.status == "partial" {
+    } else if !convergence.untracked_workers.is_empty()
+        || s.stale > 0
+        || convergence.status == "partial"
+    {
         style.warning("partial")
     } else {
         style.success("ready")
@@ -1979,5 +1984,45 @@ mod tests {
         assert!(partial_out.contains("partial (1 ready, 0 drifting, 0 failed, 0 stale)"));
         assert!(partial_out.contains("Untracked"));
         assert!(partial_out.contains("w2"));
+
+        // Mixed ready + stale MUST render "partial" (never "ready").
+        let mixed_stale = crate::status_types::RepoConvergenceStatusFromApi {
+            status: "partial".to_string(),
+            workers: vec![],
+            summary: crate::status_types::ConvergenceSummaryFromApi {
+                total_workers: 2,
+                ready: 1,
+                drifting: 0,
+                converging: 0,
+                failed: 0,
+                stale: 1,
+            },
+            untracked_workers: vec![],
+        };
+        let mut buf = Vec::new();
+        render_convergence_summary_to(&mut buf, &mixed_stale, &style).expect("render mixed stale");
+        let mixed_out = String::from_utf8(buf).expect("utf8");
+        assert!(mixed_out.contains("partial (1 ready, 0 drifting, 0 failed, 1 stale)"));
+        assert!(!mixed_out.contains("State : ready"));
+
+        // Converging without drift MUST render "converging" (not "drifting").
+        let converging_only = crate::status_types::RepoConvergenceStatusFromApi {
+            status: "converging".to_string(),
+            workers: vec![],
+            summary: crate::status_types::ConvergenceSummaryFromApi {
+                total_workers: 1,
+                ready: 0,
+                drifting: 0,
+                converging: 1,
+                failed: 0,
+                stale: 0,
+            },
+            untracked_workers: vec![],
+        };
+        let mut buf = Vec::new();
+        render_convergence_summary_to(&mut buf, &converging_only, &style)
+            .expect("render converging");
+        let conv_out = String::from_utf8(buf).expect("utf8");
+        assert!(conv_out.contains("converging (0 ready, 1 drifting, 0 failed, 0 stale)"));
     }
 }

@@ -1614,30 +1614,40 @@ pub struct RepoConvergenceObservationRequest {
 impl RepoConvergenceObservationRequest {
     /// Validate structural bounds and identity fields before daemon ingestion.
     pub fn validate(&self) -> Result<(), String> {
+        const MAX_FIELD_LEN: usize = 4096;
+        const MAX_VERSION_LEN: usize = 128;
+
+        let check_token = |name: &str, value: &str, max_len: usize| -> Result<(), String> {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return Err(format!("{name} cannot be empty"));
+            }
+            if trimmed.len() > max_len {
+                return Err(format!("{name} exceeds maximum length of {max_len}"));
+            }
+            if trimmed.chars().any(char::is_control) {
+                return Err(format!("{name} cannot contain control characters"));
+            }
+            Ok(())
+        };
+
         if self.schema_version != REPO_CONVERGENCE_OBSERVATION_SCHEMA_VERSION {
             return Err(format!(
                 "unsupported schema_version {} (expected {})",
                 self.schema_version, REPO_CONVERGENCE_OBSERVATION_SCHEMA_VERSION
             ));
         }
-        if self.worker_id.trim().is_empty() {
-            return Err("worker_id cannot be empty".to_string());
-        }
+        check_token("worker_id", &self.worker_id, MAX_VERSION_LEN)?;
         if self.build_id == 0 {
             return Err("build_id must be non-zero".to_string());
         }
-        if self.local_wrapper_id.trim().is_empty() {
-            return Err("local_wrapper_id cannot be empty".to_string());
+        check_token("local_wrapper_id", &self.local_wrapper_id, MAX_FIELD_LEN)?;
+        if let Some(incarnation) = self.daemon_incarnation.as_deref() {
+            check_token("daemon_incarnation", incarnation, MAX_VERSION_LEN)?;
         }
-        if self.namespace.trim().is_empty() {
-            return Err("namespace cannot be empty".to_string());
-        }
-        if self.closure_key.trim().is_empty() {
-            return Err("closure_key cannot be empty".to_string());
-        }
-        if self.closure_version.trim().is_empty() {
-            return Err("closure_version cannot be empty".to_string());
-        }
+        check_token("namespace", &self.namespace, MAX_FIELD_LEN)?;
+        check_token("closure_key", &self.closure_key, MAX_FIELD_LEN)?;
+        check_token("closure_version", &self.closure_version, MAX_VERSION_LEN)?;
         if self.required_repos.is_empty() {
             return Err("required_repos cannot be empty".to_string());
         }
@@ -1648,6 +1658,15 @@ impl RepoConvergenceObservationRequest {
             return Err(format!(
                 "repository list exceeds maximum bound of {MAX_CONVERGENCE_OBSERVATION_REPOS}"
             ));
+        }
+        for (label, list) in [
+            ("required_repos", &self.required_repos),
+            ("observed_repos", &self.observed_repos),
+            ("missing_repos", &self.missing_repos),
+        ] {
+            for repo in list {
+                check_token(label, repo, MAX_FIELD_LEN)?;
+            }
         }
         if self.observed_at_unix_ms <= 0 {
             return Err("observed_at_unix_ms must be positive".to_string());
@@ -2422,8 +2441,29 @@ mod tests {
             .collect();
         assert!(bad.validate().is_err());
 
-        let mut bad = valid;
+        let mut bad = valid.clone();
         bad.observed_at_unix_ms = 0;
+        assert!(bad.validate().is_err());
+
+        // Control characters and oversized identity/path fields are rejected.
+        let mut bad = valid.clone();
+        bad.worker_id = "worker-\x1b[31m".to_string();
+        assert!(bad.validate().is_err());
+
+        let mut bad = valid.clone();
+        bad.worker_id = "w".repeat(129);
+        assert!(bad.validate().is_err());
+
+        let mut bad = valid.clone();
+        bad.namespace = "canonical:/data/projects\n".to_string();
+        assert!(bad.validate().is_err());
+
+        let mut bad = valid.clone();
+        bad.required_repos = vec!["/data/projects/app\0".to_string()];
+        assert!(bad.validate().is_err());
+
+        let mut bad = valid;
+        bad.closure_key = format!("/{}", "a".repeat(4096));
         assert!(bad.validate().is_err());
 
         let scope = SelectionConvergenceScope {

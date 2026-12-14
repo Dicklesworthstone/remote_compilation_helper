@@ -884,9 +884,9 @@ pub(super) fn parse_repo_updater_convergence_report(
     required_repos: Vec<String>,
     duration_ms: u64,
 ) -> RepoUpdaterConvergenceReport {
-    let mut observed_repos = required_repos.clone();
+    let mut observed_repos = Vec::new();
     let mut missing_repos = Vec::new();
-    let mut synced_count = u32::try_from(required_repos.len()).unwrap_or(u32::MAX);
+    let mut synced_count = 0u32;
     let mut failed_count = 0u32;
     let mut skipped_count = 0u32;
     let mut failure = None;
@@ -896,17 +896,27 @@ pub(super) fn parse_repo_updater_convergence_report(
     let mut parsed_repos: Vec<rch_common::repo_updater_contract::RepoUpdaterRepoRecord> =
         Vec::new();
     let mut parsed_exit_code: Option<i32> = None;
+    let mut parsed_contract = false;
 
     if let Ok(parsed) = serde_json::from_slice::<rch_common::RepoUpdaterAdapterResponse>(stdout) {
+        parsed_contract = true;
         parsed_summary = parsed.sync_summary;
         parsed_repos = parsed.repos;
         parsed_exit_code = parsed.envelope_meta.and_then(|meta| meta.exit_code);
         if let Some(f) = parsed.failure {
             failure = Some(format!("{:?}: {}", f.kind, f.message));
+        } else if parsed.status
+            != rch_common::repo_updater_contract::RepoUpdaterResponseStatus::Success
+        {
+            failure = Some(format!(
+                "repo_updater returned non-success status {:?}",
+                parsed.status
+            ));
         }
     } else if let Ok(envelope) =
         serde_json::from_slice::<rch_common::RepoUpdaterJsonEnvelope>(stdout)
     {
+        parsed_contract = true;
         parsed_exit_code = envelope.meta.and_then(|meta| meta.exit_code);
         if let Some(summary_val) = envelope.data.get("summary")
             && let Ok(summary) = serde_json::from_value::<
@@ -930,6 +940,12 @@ pub(super) fn parse_repo_updater_convergence_report(
         {
             failure = Some(err_val.trim().to_string());
         }
+    } else {
+        // Fail closed on unparseable/non-JSON stdout: never assume all required
+        // repos converged when no structured contract envelope was decoded.
+        failure = Some("repo_updater stdout was not a valid convergence JSON envelope".to_string());
+        missing_repos = required_repos.clone();
+        failed_count = u32::try_from(required_repos.len()).unwrap_or(u32::MAX);
     }
 
     if let Some(summary) = parsed_summary {
@@ -996,7 +1012,23 @@ pub(super) fn parse_repo_updater_convergence_report(
         }
     }
 
-    if (failed_count > 0 || failure.is_some()) && missing_repos.is_empty() {
+    // When a valid contract envelope reported no per-repo list:
+    // - If clean (no failure and failed_count == 0), credit required_repos as observed.
+    // - If failed, fail closed by leaving observed_repos empty and marking required_repos missing.
+    if parsed_contract && parsed_repos.is_empty() {
+        if failed_count == 0 && failure.is_none() {
+            observed_repos = required_repos.clone();
+            if synced_count == 0 {
+                synced_count = u32::try_from(required_repos.len()).unwrap_or(u32::MAX);
+            }
+        } else {
+            observed_repos.clear();
+            missing_repos = required_repos.clone();
+            if failed_count == 0 {
+                failed_count = u32::try_from(required_repos.len()).unwrap_or(u32::MAX);
+            }
+        }
+    } else if (failed_count > 0 || failure.is_some()) && missing_repos.is_empty() {
         let obs_set: std::collections::BTreeSet<&str> =
             observed_repos.iter().map(String::as_str).collect();
         let uncovered: Vec<String> = required_repos
@@ -1511,9 +1543,39 @@ mod origin_probe_tests {
             report.failure
         );
 
+        // Unparseable stdout MUST fail closed (never credit required_repos as observed).
         let fallback = parse_repo_updater_convergence_report(b"not json", required.clone(), 10);
-        assert_eq!(fallback.observed_repos, required);
-        assert!(fallback.missing_repos.is_empty());
-        assert!(fallback.failure.is_none());
+        assert!(fallback.observed_repos.is_empty());
+        assert_eq!(fallback.missing_repos, required);
+        assert_eq!(fallback.failed_count, required.len() as u32);
+        assert!(
+            fallback
+                .failure
+                .as_deref()
+                .is_some_and(|msg| msg.contains("unparseable")),
+            "unparseable stdout must carry failure detail: {:?}",
+            fallback.failure
+        );
+
+        // Non-Success wrapped adapter response with empty repos MUST also fail closed.
+        let failed_adapter = br#"{
+            "schema_version": "rch.repo_updater.contract.v1",
+            "correlation_id": "corr-1",
+            "command": "sync_apply",
+            "adapter_version": "1.2.1",
+            "status": "failed",
+            "idempotency_guarantee": "safe_retry",
+            "fallback_applied": false,
+            "sync_summary": null,
+            "repos": [],
+            "envelope_meta": { "duration_seconds": 1, "exit_code": 2 },
+            "failure": null
+        }"#;
+        let failed_report =
+            parse_repo_updater_convergence_report(failed_adapter, required.clone(), 25);
+        assert!(failed_report.observed_repos.is_empty());
+        assert_eq!(failed_report.missing_repos, required);
+        assert_eq!(failed_report.failed_count, required.len() as u32);
+        assert!(failed_report.failure.is_some());
     }
 }

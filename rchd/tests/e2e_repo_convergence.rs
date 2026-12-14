@@ -66,12 +66,17 @@ fn ensure_rch_cli() -> &'static Path {
             let helper_target = target_dir.join("rch-cli-target");
             let helper_cli = helper_target.join("debug").join("rch");
             let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-            let _ = std::process::Command::new(cargo)
+            let build_status = std::process::Command::new(cargo)
                 .current_dir(workspace_root())
                 .env("CARGO_TARGET_DIR", &helper_target)
                 .env("CARGO_BUILD_BUILD_DIR", &helper_target)
                 .args(["build", "--locked", "-p", "rch", "--bin", "rch", "--quiet"])
-                .status();
+                .status()
+                .expect("failed to invoke cargo build for rch CLI");
+            assert!(
+                build_status.success(),
+                "cargo build -p rch --bin rch failed with status {build_status}"
+            );
             assert!(
                 helper_cli.is_file(),
                 "expected built rch binary at {} or {} (build -p rch --bin rch alongside rchd E2E tests)",
@@ -117,31 +122,44 @@ struct IsolatedEnv {
     harness: TestHarness,
     socket_path: PathBuf,
     projects_root: PathBuf,
+    home_root: PathBuf,
     xdg_root: PathBuf,
+    xdg_data: PathBuf,
+    xdg_cache: PathBuf,
+    xdg_state: PathBuf,
 }
 
-/// Build an isolated harness with private XDG config, private canonical root,
-/// isolated Unix socket, and mock SSH transport so shared fleet workers and
-/// user repositories are never touched.
+/// Build an isolated harness with private HOME/XDG dirs, private canonical root,
+/// isolated Unix socket, disabled self-healing hook installation, and mock SSH
+/// transport so shared fleet workers, user repositories, and host hooks/state
+/// are never touched.
 fn create_convergence_harness(test_name: &str) -> HarnessResult<IsolatedEnv> {
     let target_dir = resolve_target_debug_dir();
     // Under a worker's TMPDIR the daemon socket path exceeds sun_path, so the
     // whole fixture lives in a short private directory under /tmp.
     let private_root = rch_common::testing::short_socket_dir();
     let projects_root = private_root.path().join("projects");
+    let home_root = private_root.path().join("home");
     let xdg_root = private_root.path().join("xdg");
+    let xdg_data = private_root.path().join("data");
+    let xdg_cache = private_root.path().join("cache");
+    let xdg_state = private_root.path().join("state");
     let xdg_rch = xdg_root.join("rch");
     std::fs::create_dir_all(&projects_root)?;
+    std::fs::create_dir_all(&home_root)?;
     std::fs::create_dir_all(&xdg_rch)?;
+    std::fs::create_dir_all(&xdg_data)?;
+    std::fs::create_dir_all(&xdg_cache)?;
+    std::fs::create_dir_all(&xdg_state)?;
     let socket_path = private_root.path().join("rch.sock");
 
     let canonical_projects = std::fs::canonicalize(&projects_root)?;
-    // Keep `--socket` distinct from the default shared socket AND prepend a
-    // stub `systemctl` reporting no rchd unit (as in `daemon_lifecycle.rs`),
-    // so systemd-managed hosts (both user-unit and root/system-unit workers)
-    // never hand off to a pre-installed `rchd` service.
+    // Keep `--socket` distinct from the default shared socket, disable
+    // self-healing hook installation, AND prepend a stub `systemctl` reporting
+    // no rchd unit (as in `daemon_lifecycle.rs`), so systemd-managed hosts
+    // never hand off to a pre-installed `rchd` service or touch host hooks.
     let config_toml = format!(
-        "[path_topology]\ncanonical_root = \"{}\"\nalias_root = \"{}\"\n",
+        "[path_topology]\ncanonical_root = \"{}\"\nalias_root = \"{}\"\n\n[self_healing]\ndaemon_installs_hooks = false\n",
         canonical_projects.display(),
         canonical_projects.display(),
     );
@@ -171,7 +189,14 @@ fn create_convergence_harness(test_name: &str) -> HarnessResult<IsolatedEnv> {
         .rchd_binary(PathBuf::from(env!("CARGO_BIN_EXE_rchd")))
         .rch_binary(target_dir.join("rch"))
         .rch_wkr_binary(target_dir.join("rch-wkr"))
+        .env("HOME", &home_root.to_string_lossy())
         .env("XDG_CONFIG_HOME", &xdg_root.to_string_lossy())
+        .env("XDG_DATA_HOME", &xdg_data.to_string_lossy())
+        .env("XDG_CACHE_HOME", &xdg_cache.to_string_lossy())
+        .env("XDG_STATE_HOME", &xdg_state.to_string_lossy())
+        .env("RCH_STATE_HOME", &xdg_state.to_string_lossy())
+        .env("RCH_SOCKET_PATH", &socket_path.to_string_lossy())
+        .env("RCH_DAEMON_SOCKET", &socket_path.to_string_lossy())
         .env("RCH_MOCK_SSH", "1")
         .env("RCH_MOCK_SSH_STDOUT", "health_check\n")
         .env("PATH", &daemon_path)
@@ -182,7 +207,11 @@ fn create_convergence_harness(test_name: &str) -> HarnessResult<IsolatedEnv> {
         harness,
         socket_path,
         projects_root: canonical_projects,
+        home_root,
         xdg_root,
+        xdg_data,
+        xdg_cache,
+        xdg_state,
     })
 }
 
@@ -212,13 +241,19 @@ fn setup_workers_and_start_daemon(
     Ok(pid)
 }
 
-/// Run the real `rch` CLI binary against the isolated daemon socket and XDG config.
+/// Run the real `rch` CLI binary against the isolated daemon socket and private HOME/XDG dirs.
 fn run_rch_cli(env: &IsolatedEnv, args: &[&str]) -> std::process::Output {
     let rch_bin = ensure_rch_cli();
     std::process::Command::new(rch_bin)
         .args(args)
+        .env("HOME", &env.home_root)
         .env("XDG_CONFIG_HOME", &env.xdg_root)
+        .env("XDG_DATA_HOME", &env.xdg_data)
+        .env("XDG_CACHE_HOME", &env.xdg_cache)
+        .env("XDG_STATE_HOME", &env.xdg_state)
+        .env("RCH_STATE_HOME", &env.xdg_state)
         .env("RCH_SOCKET_PATH", &env.socket_path)
+        .env("RCH_DAEMON_SOCKET", &env.socket_path)
         .env("RCH_MOCK_SSH", "1")
         .env("RCH_MOCK_SSH_STDOUT", "health_check\n")
         .env("NO_COLOR", "1")
@@ -638,7 +673,7 @@ fn test_e2e_repo_convergence_two_worker_diverge_preview_repair_and_unrelated_iso
             skipped_count: 0,
             failed_count: 1,
             duration_ms: 4,
-            observed_at_unix_ms: now_unix_ms() + i64::try_from(attempt).unwrap_or(0),
+            observed_at_unix_ms: now_unix_ms(),
             report_seq: attempt,
             failure: Some("unrelated project sync failure".to_string()),
         };
@@ -733,9 +768,27 @@ fn test_e2e_repo_convergence_two_worker_diverge_preview_repair_and_unrelated_iso
     assert!(scoped.iter().any(|v| v.as_str() == Some(app_str.as_str())));
     assert!(scoped.iter().any(|v| v.as_str() == Some(dep_str.as_str())));
 
-    // Confirm unknown worker repair is refused cleanly with zero writes and non-zero exit.
+    // Confirm unknown worker dry-run and repair are refused cleanly with zero writes and non-zero exit.
+    let dry_unknown = run_rch_cli(&env, &["convergence", "dry-run", "worker-ghost", "--json"]);
+    assert!(
+        !dry_unknown.status.success(),
+        "dry-run refusal must exit non-zero"
+    );
+    assert!(
+        dry_unknown.stderr.is_empty(),
+        "JSON refusal must not write to stderr"
+    );
+    let dry_unknown_json: serde_json::Value =
+        serde_json::from_slice(&dry_unknown.stdout).expect("unknown worker dry-run JSON");
+    assert_eq!(dry_unknown_json["data"]["status"], "refused");
+    assert_eq!(dry_unknown_json["data"]["preview_only"], true);
+
     let rep_unknown = run_rch_cli(&env, &["convergence", "repair", "worker-ghost", "--json"]);
     assert!(!rep_unknown.status.success());
+    assert!(
+        rep_unknown.stderr.is_empty(),
+        "JSON refusal must not write to stderr"
+    );
     let rep_unknown_json: serde_json::Value =
         serde_json::from_slice(&rep_unknown.stdout).expect("unknown worker repair JSON");
     assert_eq!(rep_unknown_json["data"]["status"], "refused");
@@ -754,13 +807,32 @@ fn test_e2e_repo_convergence_two_worker_diverge_preview_repair_and_unrelated_iso
     );
 
     // 6. Authorize targeted repair via real `rch convergence repair worker-b --json`.
+    //    Under RCH_MOCK_SSH=1, the live read-only observation prober is skipped,
+    //    so repair resets budgets/state and honestly reports `status = "degraded"`
+    //    (`new_state = "stale"`, `refreshed_from_observation = false`, non-empty
+    //    `probe_error`, clean single-JSON stdout, non-zero exit).
     let rep_out = run_rch_cli(&env, &["convergence", "repair", "worker-b", "--json"]);
+    assert_eq!(
+        rep_out.status.code(),
+        Some(1),
+        "degraded mock-SSH repair must exit 1 (never silently return 0)"
+    );
     assert!(
-        rep_out.status.success(),
-        "authorized repair failed: stderr={}",
+        rep_out.stderr.is_empty(),
+        "JSON degraded repair must emit single JSON doc with empty stderr, got: {}",
         String::from_utf8_lossy(&rep_out.stderr)
     );
     let rep_json: serde_json::Value = serde_json::from_slice(&rep_out.stdout).expect("repair JSON");
+    assert_eq!(rep_json["data"]["status"], "degraded");
+    assert_eq!(rep_json["data"]["action"], "reset_without_refresh");
+    assert_eq!(rep_json["data"]["new_state"], "stale");
+    assert_eq!(rep_json["data"]["refreshed_from_observation"], false);
+    assert!(
+        rep_json["data"]["probe_error"]
+            .as_str()
+            .is_some_and(|e| !e.is_empty()),
+        "degraded repair must surface probe_error"
+    );
     assert!(
         !rep_json["data"]["audit_id"]
             .as_str()
@@ -795,7 +867,7 @@ fn test_e2e_repo_convergence_two_worker_diverge_preview_repair_and_unrelated_iso
         skipped_count: 0,
         failed_count: 0,
         duration_ms: 6,
-        observed_at_unix_ms: now_unix_ms() + 100,
+        observed_at_unix_ms: now_unix_ms(),
         report_seq: 2,
         failure: None,
     };
@@ -929,7 +1001,28 @@ fn test_e2e_repo_convergence_stale_reply_restart_and_cancellation() {
     assert_eq!(stale_resp["accepted"], false);
     assert_eq!(stale_resp["reason"], "stale_reordered_observation");
 
-    // 3. Releasing with `worker_live_checkout_refused=1` invalidates worker-a to stale (never stale ready).
+    // Seed worker-b Ready too so when worker-a invalidates to stale, fleet
+    // status MUST report "partial" (mixed ready + stale, never "healthy").
+    let sel_b = select_worker_socket(
+        &env.socket_path,
+        "project=app-11223344&cores=1&preferred_worker=worker-b&strict_worker=1&local_wrapper_id=rchw-real-b",
+    );
+    let bid_b = sel_b.build_id.expect("bid_b");
+    let valid_b = rch_common::RepoConvergenceObservationRequest {
+        worker_id: "worker-b".to_string(),
+        build_id: bid_b,
+        local_wrapper_id: "rchw-real-b".to_string(),
+        report_seq: 1,
+        ..valid_seq2.clone()
+    };
+    assert_eq!(
+        post_observation(&env.socket_path, &valid_b)["accepted"],
+        true
+    );
+    release_worker_socket(&env.socket_path, "worker-b", 1, bid_b, "rchw-real-b", 0, "");
+
+    // 3. Releasing with `worker_live_checkout_refused=1` invalidates worker-a to stale (never stale ready),
+    //    and fleet status with 1 Ready + 1 Stale MUST report "partial" (never "healthy").
     release_worker_socket(
         &env.socket_path,
         "worker-a",
@@ -949,6 +1042,16 @@ fn test_e2e_repo_convergence_stale_reply_restart_and_cancellation() {
         after_refusal_json["data"]["workers"][0]["drift_state"],
         "stale"
     );
+    let mixed_fleet = run_rch_cli(&env, &["convergence", "status", "--json"]);
+    assert!(mixed_fleet.status.success());
+    let mixed_fleet_json: serde_json::Value =
+        serde_json::from_slice(&mixed_fleet.stdout).expect("mixed fleet status JSON");
+    assert_eq!(
+        mixed_fleet_json["data"]["status"], "partial",
+        "mixed ready + stale fleet must report partial, never healthy"
+    );
+    assert_eq!(mixed_fleet_json["data"]["summary"]["ready"], 1);
+    assert_eq!(mixed_fleet_json["data"]["summary"]["stale"], 1);
 
     // 4. Restart daemon cleanly -> new incarnation, empty/unknown convergence (never stale ready),
     //    and replayed pre-restart incarnation observation is rejected cleanly.
